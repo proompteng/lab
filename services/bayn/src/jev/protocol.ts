@@ -49,6 +49,8 @@ import {
   isJevProtocolV53,
   isJevProtocolV53OrNewer,
   isJevProtocolV54,
+  isJevProtocolV55,
+  isJevProtocolV55OrNewer,
   usesJev116,
 } from './protocol-features'
 import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
@@ -78,6 +80,12 @@ import {
   v54MaximumGrossWeight,
   v54MaximumPositions,
   v54MaximumSymbolWeight,
+  v55EquityPolicyHash,
+  v55HorizonMinutes,
+  v55MaximumGrossWeight,
+  v55MaximumHoldingMinutes,
+  v55MaximumPositions,
+  v55MaximumSymbolWeight,
 } from './v47-equity-policy'
 import {
   V48DeterministicCoreProtocolSchema,
@@ -145,6 +153,7 @@ const retainedMarketQuestionPolicyHash = Result.getOrThrow(
 )
 
 const Minutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60))
+const SessionMinutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390))
 const Weight = UnitIntervalSchema.check(Schema.isGreaterThan(0))
 const GrossWeight = Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(2))
 
@@ -321,7 +330,10 @@ export const JevProtocolSchema = Schema.Struct({
     'bayn.jev.protocol.v52',
     'bayn.jev.protocol.v53',
     'bayn.jev.protocol.v54',
+    'bayn.jev.protocol.v55',
   ]),
+  horizonMinutes: SessionMinutes,
+  maximumHoldingMinutes: SessionMinutes,
   model: Schema.Literals([retainedJevModelV49, jevModel]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
@@ -349,6 +361,7 @@ export const JevProtocolSchema = Schema.Struct({
       v52EquityPolicyHash,
       v53EquityPolicyHash,
       v54EquityPolicyHash,
+      v55EquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([
@@ -361,9 +374,11 @@ export const JevProtocolSchema = Schema.Struct({
   Schema.makeFilter((protocol) => [
     ...validateProtocol(
       protocol,
-      hasPostStopCooldownProtocol(protocol)
-        ? 60
-        : Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
+      isJevProtocolV55OrNewer(protocol)
+        ? v55MaximumHoldingMinutes
+        : hasPostStopCooldownProtocol(protocol)
+          ? 60
+          : Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
       IntradayCandidateEvidencePolicy.MarketQuotesV2,
       true,
       protocol.schemaVersion === 'bayn.jev.protocol.v40'
@@ -378,15 +393,17 @@ export const JevProtocolSchema = Schema.Struct({
     ...((
       hasCompositeEntryProtocol(protocol)
         ? protocol.equityPolicyHash ===
-          (isJevProtocolV54(protocol)
-            ? v54EquityPolicyHash
-            : isJevProtocolV53(protocol)
-              ? v53EquityPolicyHash
-              : isJevProtocolV52(protocol)
-                ? v52EquityPolicyHash
-                : isJevProtocolV51(protocol)
-                  ? v51EquityPolicyHash
-                  : v47EquityPolicyHash)
+          (isJevProtocolV55(protocol)
+            ? v55EquityPolicyHash
+            : isJevProtocolV54(protocol)
+              ? v54EquityPolicyHash
+              : isJevProtocolV53(protocol)
+                ? v53EquityPolicyHash
+                : isJevProtocolV52(protocol)
+                  ? v52EquityPolicyHash
+                  : isJevProtocolV51(protocol)
+                    ? v51EquityPolicyHash
+                    : v47EquityPolicyHash)
         : protocol.equityPolicyHash === undefined
     )
       ? []
@@ -419,17 +436,20 @@ export const JevProtocolSchema = Schema.Struct({
                 : compositeQuestionPolicyHash) &&
           protocol.maximumEntryQuoteDriftBps === 5 &&
           protocol.maximumEntryLimitSlippageBps === 5 &&
-          (isJevProtocolV54(protocol)
-            ? protocol.maximumGrossWeight === v54MaximumGrossWeight &&
-              protocol.maximumSymbolWeight === v54MaximumSymbolWeight
-            : isJevProtocolV53(protocol)
-              ? protocol.maximumGrossWeight === v53MaximumGrossWeight &&
-                protocol.maximumSymbolWeight === v53MaximumSymbolWeight
-              : isJevProtocolV52(protocol)
-                ? protocol.maximumGrossWeight === v52MaximumGrossWeight &&
-                  protocol.maximumSymbolWeight === v52MaximumSymbolWeight
-                : protocol.maximumGrossWeight <= 0.2) &&
-          protocol.horizonMinutes === 45 &&
+          (isJevProtocolV55(protocol)
+            ? protocol.maximumGrossWeight === v55MaximumGrossWeight &&
+              protocol.maximumSymbolWeight === v55MaximumSymbolWeight
+            : isJevProtocolV54(protocol)
+              ? protocol.maximumGrossWeight === v54MaximumGrossWeight &&
+                protocol.maximumSymbolWeight === v54MaximumSymbolWeight
+              : isJevProtocolV53(protocol)
+                ? protocol.maximumGrossWeight === v53MaximumGrossWeight &&
+                  protocol.maximumSymbolWeight === v53MaximumSymbolWeight
+                : isJevProtocolV52(protocol)
+                  ? protocol.maximumGrossWeight === v52MaximumGrossWeight &&
+                    protocol.maximumSymbolWeight === v52MaximumSymbolWeight
+                  : protocol.maximumGrossWeight <= 0.2) &&
+          protocol.horizonMinutes === (isJevProtocolV55OrNewer(protocol) ? v55HorizonMinutes : 45) &&
           (isJevProtocolV52OrNewer(protocol)
             ? Schema.is(V52EquityOnlyJevMarketProfilesSchema)(protocol.marketProfiles)
             : Schema.is(EquityOnlyJevMarketProfilesSchema)(protocol.marketProfiles)) &&
@@ -856,6 +876,17 @@ export const candidateJevProtocolV54Document = Object.freeze({
   maximumSymbolWeight: v54MaximumSymbolWeight,
 } as const)
 
+export const candidateJevProtocolV55Document = Object.freeze({
+  ...candidateJevProtocolV54Document,
+  schemaVersion: 'bayn.jev.protocol.v55',
+  equityPolicyHash: v55EquityPolicyHash,
+  horizonMinutes: v55HorizonMinutes,
+  maximumHoldingMinutes: v55MaximumHoldingMinutes,
+  maximumPositions: v55MaximumPositions,
+  maximumGrossWeight: v55MaximumGrossWeight,
+  maximumSymbolWeight: v55MaximumSymbolWeight,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -894,6 +925,7 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v52': candidateJevProtocolV52Document,
   'bayn.jev.protocol.v53': candidateJevProtocolV53Document,
   'bayn.jev.protocol.v54': candidateJevProtocolV54Document,
+  'bayn.jev.protocol.v55': candidateJevProtocolV55Document,
 } as const
 
 export const decodeChartJevProtocol = (input: unknown) =>
@@ -982,6 +1014,22 @@ export const candidateJevProtocolV54Identity = Object.freeze({
       behaviorHash: jevBehaviorHash,
       parameterHash: v54ParameterHash,
       parameterSchemaVersion: candidateJevProtocolV54Document.schemaVersion,
+    }),
+  ),
+})
+
+const v55ParameterHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV55Document))
+export const candidateJevProtocolV55Identity = Object.freeze({
+  schemaVersion: candidateJevProtocolV55Document.schemaVersion,
+  behaviorHash: jevBehaviorHash,
+  parameterHash: v55ParameterHash,
+  equityPolicyHash: v55EquityPolicyHash,
+  protocolHash: Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v55ParameterHash,
+      parameterSchemaVersion: candidateJevProtocolV55Document.schemaVersion,
     }),
   ),
 })

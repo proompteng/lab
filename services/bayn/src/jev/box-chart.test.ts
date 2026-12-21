@@ -196,3 +196,14 @@ test('accepts nullable Box confidence per TypeSafe OpenAPI 3.1 and falls back to
   expect(assessed.base.first).toEqual({ status: 'ASSESSED', barId: chart.bars[2]?.id, probability: 0.81 })
   expect(assessed.base.last).toEqual({ status: 'ASSESSED', barId: chart.bars[3]?.id, probability: 0.81 })
 })
+
+test('buildChartJevRequest memoizes identical frozen requests and rejects stale image bytes on mismatch', () => {
+  const first = Result.getOrThrow(buildChartJevRequest(source))
+  const second = Result.getOrThrow(buildChartJevRequest(source))
+  expect(second).toBe(first)
+  expect(second.requestHash).toBe(first.requestHash)
+  const alteredImage = { ...source.chart, image: `${source.chart.image}AAAA` }
+  const third = Result.getOrThrow(buildChartJevRequest({ ...source, chart: alteredImage }))
+  expect(third).not.toBe(first)
+  expect(third.requestHash).not.toBe(first.requestHash)
+})

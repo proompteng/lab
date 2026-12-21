@@ -61,7 +61,9 @@ export const makeIntradayMomentumTestSnapshot = (
     left.eventAt.localeCompare(right.eventAt) || left.symbol.localeCompare(right.symbol)
   const quoteOnly = request.purpose !== undefined
   const bars =
-    quoteOnly && request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion
+    quoteOnly &&
+    request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion &&
+    request.purpose !== IntradaySnapshotPurpose.BreadthRegime
       ? []
       : requestedSymbols
           .flatMap((symbol, symbolIndex) =>

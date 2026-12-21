@@ -13,6 +13,7 @@ import { prepareJevDecisionEvidence, prepareRestoredJevDecisionEvidence } from '
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
+  candidateJevProtocolV55Document,
   candidateJevProtocolV54Document,
   defaultJevProtocolDocument,
 } from '../jev/protocol'
@@ -288,7 +289,8 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV54Document.schemaVersion ||
+  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV55Document.schemaVersion ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV54Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV53Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV52Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === defaultJevProtocolDocument.schemaVersion

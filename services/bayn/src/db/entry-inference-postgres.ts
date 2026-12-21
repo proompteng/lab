@@ -55,6 +55,38 @@ export const recordEntryVisualClaim = (sql: PgClient.PgClient, input: StagedDisp
     return { dispatchAllowed: rows.length === 1 }
   })
 
+export const recordInitialEntryVisualClaims = (
+  sql: PgClient.PgClient,
+  entries: readonly { readonly request: JevEvaluationRequest; readonly claim: StagedDispatchClaim }[],
+) =>
+  Effect.gen(function* () {
+    if (entries.length === 0) return { dispatchAllowed: true }
+    if (new Set(entries.map(({ claim }) => claim.requestId)).size !== entries.length)
+      return yield* failed('Initial visual claims repeat a request identity')
+    for (const { request, claim } of entries) {
+      yield* Effect.fromResult(decodeStagedCheckpoint(request, { claims: [claim], terminals: [], skips: [] }))
+    }
+    const rows = yield* sql`INSERT INTO jev_staged_dispatch_claims (request_id, stage, claim_hash, payload)
+      SELECT expected.request_id, expected.stage, expected.claim_hash, expected.payload
+      FROM jsonb_to_recordset(${sql.json(
+        entries.map(({ claim }) => ({
+          request_id: claim.requestId,
+          stage: claim.stage,
+          claim_hash: claim.claimHash,
+          expires_at: claim.expiresAt,
+          payload: claim,
+        })),
+      )}::jsonb) AS expected(request_id text, stage text, claim_hash text, expires_at text, payload jsonb)
+      JOIN jev_evaluation_requests request ON request.request_id = expected.request_id
+      JOIN autonomous_cycles cycle USING (cycle_id)
+      WHERE execution_account_commit_now(cycle.account_id) < expected.expires_at::timestamptz
+        AND NOT EXISTS (SELECT 1 FROM jev_evaluation_resolutions WHERE request_id = expected.request_id)
+        AND NOT EXISTS (SELECT 1 FROM jev_inference_handoffs WHERE request_id = expected.request_id)
+      ORDER BY expected.request_id COLLATE "C", expected.stage COLLATE "C"
+      RETURNING request_id`
+    return { dispatchAllowed: rows.length === entries.length }
+  })
+
 const transitionId = (input: EntryStageTransition) =>
   input.terminal === null ? input.successor.handoff.requestId : input.terminal.requestId
 

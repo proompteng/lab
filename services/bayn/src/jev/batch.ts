@@ -161,9 +161,24 @@ const PreparedRequestedCandidateSchema = Schema.Struct({
   request: Schema.Unknown,
 })
 
+const StoredCandidatePlanSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal(JevCandidatePlanStatus.Requested),
+    symbol: SymbolSchema,
+    request: Schema.Unknown,
+  }),
+  JevCandidateExclusionSchema,
+])
+const StoredPlanMaterialSchema = Schema.Struct({
+  ...PlanBindingSchema.fields,
+  questionSetHash: Sha256Schema,
+  candidates: Schema.Array(StoredCandidatePlanSchema),
+})
+const StoredJevBatchPlanSchema = Schema.Struct({ ...StoredPlanMaterialSchema.fields, batchId: Sha256Schema })
+
 const sealJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
-  proposed: readonly (PreparedJevBatchCandidate | typeof CandidatePlanSchema.Type)[],
+  proposed: readonly (PreparedJevBatchCandidate | typeof StoredCandidatePlanSchema.Type)[],
   declaredQuestionSetHash?: string,
 ) =>
   Result.gen(function* () {
@@ -254,16 +269,25 @@ export const prepareJevBatchPlan = (
     return yield* sealJevBatchPlan(decoded, verified)
   })
 
-const prepareStoredJevBatchMaterial = ({ questionSetHash, candidates, ...binding }: typeof PlanMaterialSchema.Type) =>
-  sealJevBatchPlan(binding, candidates, questionSetHash)
+const prepareStoredJevBatchMaterial = (
+  { questionSetHash, candidates, ...binding }: typeof StoredPlanMaterialSchema.Type,
+  malformedMessage: string,
+) =>
+  sealJevBatchPlan(binding, candidates, questionSetHash).pipe(
+    Result.mapError((error) =>
+      error instanceof JevEvidenceError && error.message === 'Stored entry request is malformed or does not reproduce'
+        ? new JevEvidenceError({ message: malformedMessage })
+        : error,
+    ),
+  )
 
 export const makeJevBatchPlan = (input: unknown) =>
   Schema.decodeUnknownResult(
-    PlanMaterialSchema,
+    StoredPlanMaterialSchema,
     strictParseOptions,
   )(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })),
-    Result.flatMap(prepareStoredJevBatchMaterial),
+    Result.flatMap((material) => prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed')),
     Result.map(({ plan }) => plan),
   )
 
@@ -273,10 +297,10 @@ const decodePreparedJevBatchPlan = (input: unknown) =>
       typeof input === 'object' && input !== null ? preparedPlansByPlan.get(input as JevBatchPlan) : undefined
     if (existing !== undefined && existing.plan === input) return existing
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
-      JevBatchPlanSchema,
+      StoredJevBatchPlanSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Stored Jev batch plan is malformed' })))
-    const prepared = yield* prepareStoredJevBatchMaterial(material)
+    const prepared = yield* prepareStoredJevBatchMaterial(material, 'Stored Jev batch plan is malformed')
     if (prepared.plan.batchId !== batchId) return yield* invalid('Stored Jev batch identity differs')
     return prepared
   })
