@@ -8,6 +8,8 @@ import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
+import { marketHistoryMinutes } from '../market-data/history'
+import { utcInstantFromEpochMillis } from '../time'
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
@@ -340,11 +342,22 @@ const jevBarSignalFor = (
               { status: scalar.status, value: scalar.value === null ? null : Number(scalar.value) / 1_000_000 },
             ]),
           )
-    const first = bars[0]
-    const last = bars[bars.length - 1]
-    if (first === undefined || last === undefined) return yield* unavailable('Jev rolling signal window is empty')
     const rangeEndMs = index.rangeEndMs
-    if (eventMs[bars.length - 1] !== rangeEndMs - 60_000)
+    const equityMaxWindowMs = marketHistoryMinutes[MarketKind.Equity] * 60_000
+    const chartWindowStartMs =
+      manifest.feed !== 'us' && rangeEndMs - index.rangeStartMs > equityMaxWindowMs
+        ? Math.max(index.rangeStartMs, rangeEndMs - equityMaxWindowMs)
+        : index.rangeStartMs
+    const chartStartAt =
+      chartWindowStartMs === index.rangeStartMs ? manifest.rangeStartAt : utcInstantFromEpochMillis(chartWindowStartMs)
+    const sliceStart =
+      chartWindowStartMs === index.rangeStartMs ? 0 : eventMs.findIndex((ms) => ms >= chartWindowStartMs)
+    const windowBars = sliceStart <= 0 ? (sliceStart < 0 ? [] : bars) : bars.slice(sliceStart)
+    const windowEventMs = sliceStart <= 0 ? (sliceStart < 0 ? [] : eventMs) : eventMs.slice(sliceStart)
+    const first = windowBars[0]
+    const last = windowBars[windowBars.length - 1]
+    if (first === undefined || last === undefined) return yield* unavailable('Jev rolling signal window is empty')
+    if (windowEventMs[windowBars.length - 1] !== rangeEndMs - 60_000)
       return yield* unavailable('Jev signals require the latest completed minute')
     const returnsBps: Record<string, number | null> = {}
     for (const minutes of [1, 5, 15, 30]) {
@@ -363,9 +376,9 @@ const jevBarSignalFor = (
     let cryptoHigh = -Infinity
     let cryptoLow = Infinity
     let cryptoVolume = 0
-    const bars1m = Array.from({ length: bars.length }, (_, i) => {
-      const bar = bars[i]!
-      const ms = eventMs[i]!
+    const bars1m = Array.from({ length: windowBars.length }, (_, i) => {
+      const bar = windowBars[i]!
+      const ms = windowEventMs[i]!
       if (ms >= earlyStart && ms < midpoint) {
         earlyCount += 1
         earlyVolume += bar.volume
@@ -374,8 +387,8 @@ const jevBarSignalFor = (
         recentCount += 1
         recentVolume += bar.volume
       }
-      if (i > 0 && ms - eventMs[i - 1]! === 60_000) {
-        const ret = Math.log(bar.close / bars[i - 1]!.close)
+      if (i > 0 && ms - windowEventMs[i - 1]! === 60_000) {
+        const ret = Math.log(bar.close / windowBars[i - 1]!.close)
         minuteReturns.push(ret)
         minuteReturnSum += ret
       }
@@ -421,12 +434,12 @@ const jevBarSignalFor = (
         symbol,
         bars1m,
         priceWindow: {
-          contextStartAt: manifest.rangeStartAt,
+          contextStartAt: chartStartAt,
           contextEndAt: manifest.rangeEndAt,
           referenceAt: first.eventAt,
-          observedBarCount: bars.length,
-          expectedBarCount: (rangeEndMs - index.rangeStartMs) / 60_000,
-          missingMinuteAt: missingMinuteBars(bars, manifest.rangeStartAt, manifest.rangeEndAt),
+          observedBarCount: windowBars.length,
+          expectedBarCount: (rangeEndMs - chartWindowStartMs) / 60_000,
+          missingMinuteAt: missingMinuteBars(windowBars, chartStartAt, manifest.rangeEndAt),
           referencePrice: values.reference,
           rangeHigh: values.high,
           rangeLow: values.low,

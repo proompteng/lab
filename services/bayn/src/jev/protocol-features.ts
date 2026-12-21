@@ -7,7 +7,10 @@ export const isJevProtocolV51 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV52 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v52'
 export const isJevProtocolV53 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v53'
 export const isJevProtocolV54 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v54'
-export const isJevProtocolV54OrNewer = (protocol: Version) => isJevProtocolV54(protocol)
+export const isJevProtocolV55 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v55'
+export const isJevProtocolV55OrNewer = (protocol: Version) => isJevProtocolV55(protocol)
+export const isJevProtocolV54OrNewer = (protocol: Version) =>
+  isJevProtocolV54(protocol) || isJevProtocolV55OrNewer(protocol)
 export const isJevProtocolV53OrNewer = (protocol: Version) =>
   isJevProtocolV53(protocol) || isJevProtocolV54OrNewer(protocol)
 export const isJevProtocolV52OrNewer = (protocol: Version) =>
@@ -18,6 +21,9 @@ export const hasVerifiedStopProtocol = (protocol: Version) =>
   protocol.schemaVersion === 'bayn.jev.protocol.v49' || usesJev116(protocol)
 export const hasCompositeEntryProtocol = (protocol: Version) =>
   protocol.schemaVersion === 'bayn.jev.protocol.v47' || hasVerifiedStopProtocol(protocol)
+
+export const hasBreakevenRatchetProtocol = (protocol: Version) =>
+  hasCompositeEntryProtocol(protocol) && !isJevProtocolV55OrNewer(protocol)
 
 export const isJevProtocolV48 = (protocol: Version): protocol is { readonly schemaVersion: 'bayn.jev.protocol.v48' } =>
   protocol.schemaVersion === 'bayn.jev.protocol.v48'

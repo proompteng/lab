@@ -84,6 +84,7 @@ describe('jevExitReasonToUrgency', () => {
     expect(jevExitReasonToUrgency(JevExitReason.ProtectiveStop)).toBe('URGENT_CLOSE')
     expect(jevExitReasonToUrgency(JevExitReason.ProtectionReleased)).toBe('URGENT_CLOSE')
     expect(jevExitReasonToUrgency(JevExitReason.OppositeBandExit)).toBe('URGENT_CLOSE')
+    expect(jevExitReasonToUrgency(JevExitReason.RegimeFlipExit)).toBe('URGENT_CLOSE')
   })
 })
 
