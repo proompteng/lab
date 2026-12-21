@@ -17,7 +17,7 @@ import {
   equityKTrancheShadowReceiptSchemaVersion,
 } from '@/tools/equity-ktranche-runner/receipt'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import {
@@ -1423,4 +1423,126 @@ test('CLI --session requires --postgres and validates ISO dates', async () => {
   if (Result.isFailure(validPostgresSession)) {
     expect(validPostgresSession.failure.message).toBe('Invalid PAPER audit account binding')
   }
+})
+
+test('JEV_V58 accepts multi-horizon Xenon v2d hold durations and rejects mismatched tag holds', () => {
+  const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
+  const makeV58Audit = (holdMinutes: number, xenonTag?: 'F1_MEGA_HEDGE' | 'F3_W1B_ETF' | 'P2_MID_SEMI') => {
+    const audit = report(calendar[0], '14180000', 'JEV_V58', 'NVDA', holdMinutes)
+    const firstEntry = audit.sessions[0]!.entries[0]!
+    if (xenonTag !== undefined) {
+      audit.sessions[0]!.entries[0] = { ...firstEntry, xenonTag }
+    }
+    return audit
+  }
+
+  for (const [hold, tag] of [
+    [119, 'F1_MEGA_HEDGE'],
+    [90, 'F3_W1B_ETF'],
+    [149, 'P2_MID_SEMI'],
+    [119, undefined],
+    [90, undefined],
+    [149, undefined],
+  ] as const) {
+    const card = scoreJevDay(makeV58Audit(hold, tag), v58Protocol)
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(card.sessions[0]!.critical).toEqual([])
+    expect(card.intraday.cumulativeNetMicros).toBe('14180000')
+    expect(card.intraday.slippage).toMatchObject({ cohort: 'JEV_V58', strategyProtocol: v58Protocol })
+    expect(card).toHaveProperty('xenonDiagnostics')
+  }
+
+  for (const [hold, tag] of [
+    [45, undefined],
+    [150, undefined],
+    [149, 'F1_MEGA_HEDGE'],
+    [119, 'F3_W1B_ETF'],
+    [119, 'P2_MID_SEMI'],
+  ] as const) {
+    const card = scoreJevDay(makeV58Audit(hold, tag), v58Protocol)
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Fail)
+    expect(card.sessions[0]!.critical.join(' ')).toContain('Jev v58')
+  }
+})
+
+test('scorecard attaches shadowComparison and renders Xenon diagnostics & challenger markdown', () => {
+  const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
+  const audit = report(calendar[0], '14180000', 'JEV_V58', 'NVDA', 119)
+  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  const { roundTrip: _rt, ...baseMetrics } = audit.sessions[0]!.metrics
+  audit.sessions[0]!.byTag = [
+    {
+      tag: 'F1_DIR_SEMI',
+      ...baseMetrics,
+      roundTrip: { samples: 1, meanBps: 1, medianBps: 1 },
+    },
+  ]
+  audit.sessions[0]!.skipAttribution = {
+    totalSkipped: 1,
+    byReason: { SHORT_BID_DEPTH: 1 },
+    byTagAndReason: [
+      { tag: 'F3_W1A_S', reason: EntrySkipReason.ShortBidDepth, count: 1, plannedNotionalMicros: '21000000000' },
+    ],
+    legs: [
+      {
+        id: 'skip-1',
+        sleeve: 'JEV_V58',
+        symbol: 'AMD',
+        side: OrderSide.Sell,
+        xenonTag: 'F3_W1A_S',
+        reason: EntrySkipReason.ShortBidDepth,
+        stage: 'PRE_SUBMIT',
+        plannedNotionalMicros: '21000000000',
+        barCloseAt: '2026-11-27T15:00:00.000Z',
+        decidedAt: '2026-11-27T15:00:01.000Z',
+        detail: 'Displayed bid depth below minimum',
+      },
+    ],
+  }
+  const challengerMaterial = {
+    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    challengerId: 'jev-v57-shadow',
+    strategyName: 'jev',
+    protocolSchemaVersion: 'bayn.jev.protocol.v57',
+    sessionDate: calendar[0].date,
+    status: 'MEASURED' as const,
+    entries: 1,
+    fills: 2,
+    grossPnlMicros: '25000000',
+    feesMicros: '0',
+    netPnlMicros: '25000000',
+    tradedNotionalMicros: '10000000000',
+    entryFillRate: 1,
+    entryVsSignalMedianBps: 0.5,
+    entryVsReferenceMedianBps: 0.25,
+    roundTrip: { samples: 1, meanBps: 1.5, medianBps: 1.5 },
+  }
+  const card = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [audit],
+        shadowChallengers: [{ ...challengerMaterial, contentHash: hash(challengerMaterial) }],
+      },
+      { ...jevScope, strategyProtocol: v58Protocol },
+    ),
+  )
+  expect(card.shadowComparison?.challengers[0]).toMatchObject({
+    challengerId: 'jev-v57-shadow',
+    matchedSessions: 1,
+    cumulativeLiveNetMicros: '14180000',
+    cumulativeChallengerNetMicros: '25000000',
+    cumulativeExcessNetMicros: '10820000',
+  })
+  const md = renderScorecardMarkdown(card)
+  expect(md).toContain('Xenon v2d per-tag attribution')
+  expect(md).toContain('F1_DIR_SEMI')
+  expect(md).toContain('SHORT_BID_DEPTH=1')
+  expect(md).toContain('jev-v57-shadow')
+
+  // Legacy JEV_V49 scorecard must NOT include xenonDiagnostics or shadowComparison keys.
+  const legacyCard = scoreJevDay(jevDay())
+  expect('xenonDiagnostics' in legacyCard).toBe(false)
+  expect('shadowComparison' in legacyCard).toBe(false)
 })
