@@ -2,7 +2,8 @@ import { Effect, Option, Result } from 'effect'
 
 import type { EntryWindowContext, EntryWindowReadiness } from '../cycle/runner/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
-import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
+import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../jev/observation-query'
+import { isJevProtocolV57 } from '../jev/protocol-features'
 import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
@@ -88,6 +89,18 @@ export const nextEntryWindowReadiness = (
             message: query.failure.message,
             availableAt,
           })
+      }
+    }
+    if (intradayPolicy === undefined && isJevProtocolV57(protocol) && Option.isSome(consumed)) {
+      const end = jevSignalWindowEndMs(now, protocol)
+      if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
+        const { readXenonWindow } = yield* CandidateObservationStore
+        const fills =
+          readXenonWindow === undefined
+            ? null
+            : yield* readXenonWindow({ cycleId, rangeEndAt: utcInstantFromEpochMillis(end) })
+        if (fills !== null && fills.length > 0 && fills.length < protocol.maximumPositions)
+          return Option.none<EntryWindowReadiness>()
       }
     }
     return Option.map(

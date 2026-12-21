@@ -10,6 +10,7 @@ import {
 } from '../schemas'
 import { ShortEntrySourceSchema, type ShortEntryProposal } from './short-entry'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { XenonEntrySourceSchema } from './strategy-exit-plan'
 import { quantityScale } from '../quantity'
 
 export const ShortStrategyExitPlanSchema = Schema.Struct({
@@ -17,7 +18,7 @@ export const ShortStrategyExitPlanSchema = Schema.Struct({
   positionSide: Schema.Literal('SHORT'),
   rule: Schema.Literal('source-anchored-complete-plan'),
   proposalId: Sha256Schema,
-  source: ShortEntrySourceSchema,
+  source: Schema.Union([ShortEntrySourceSchema, XenonEntrySourceSchema]),
   symbol: SymbolSchema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,

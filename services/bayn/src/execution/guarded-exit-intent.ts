@@ -34,6 +34,8 @@ export const jevExitReasonToUrgency = (reason: JevExitReason): ExitUrgency => {
     case JevExitReason.ProtectionReleased:
     case JevExitReason.OppositeBandExit:
     case JevExitReason.RegimeFlipExit:
+    case JevExitReason.XenonRebalance:
+    case JevExitReason.XenonPhaseClose:
       return 'URGENT_CLOSE'
   }
 }

@@ -1,6 +1,11 @@
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
-import { hasEquityShortProtocol, usesTimedAlphaFilter, hasCompositeEntryProtocol } from './protocol-features'
+import {
+  hasEquityShortProtocol,
+  usesTimedAlphaFilter,
+  hasCompositeEntryProtocol,
+  isJevProtocolV57,
+} from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import { jevMarketForSymbol } from './markets'
@@ -849,6 +854,10 @@ const batchFromObservation = (
           )
         : undefined
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
+    const deterministic =
+      planVersion === JevBatchPlanVersion.V8 &&
+      observation.portfolio.purpose === JevPurpose.Entry &&
+      isJevProtocolV57(protocol)
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -872,6 +881,7 @@ const batchFromObservation = (
         continue
       }
       if (
+        !deterministic &&
         planVersion === JevBatchPlanVersion.V8 &&
         observation.portfolio.purpose === JevPurpose.Entry &&
         hasCompositeEntryProtocol(protocol) &&
@@ -889,12 +899,14 @@ const batchFromObservation = (
         })
         continue
       }
-      const prepared = yield* requestFromSnapshot(
-        snapshot,
-        symbol,
-        observation,
-        planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
-      )
+      const prepared = deterministic
+        ? undefined
+        : yield* requestFromSnapshot(
+            snapshot,
+            symbol,
+            observation,
+            planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
+          )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
         if (hasPostStopCooldownProtocol(protocol)) {
           const cooldownSides = symbolPostStopCooldownSides(
@@ -925,6 +937,8 @@ const batchFromObservation = (
           }
         }
         const quote = snapshot.latestQuotes[symbol]
+        if (quote === undefined && deterministic)
+          return yield* unavailable('Xenon requires a current quote for each available candidate')
         if (quote !== undefined) {
           const entryExclusion =
             usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
@@ -947,6 +961,15 @@ const batchFromObservation = (
             continue
           }
         }
+      }
+      if (prepared === undefined) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.DeterministicSignal,
+          message: 'Xenon computes this signal directly from the recorded observation without provider inference',
+        })
+        continue
       }
       const request = yield* prepareJevEvaluationRequest(
         {

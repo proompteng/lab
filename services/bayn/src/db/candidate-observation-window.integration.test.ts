@@ -5,7 +5,7 @@ import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
 
 import observationWindowIndex from '../../migrations/0163_jev_observation_window_index'
 import entryWindowIndex from '../../migrations/0180_jev_entry_window_index'
-import { retainedJevProtocolV46Document } from '../jev/protocol'
+import { candidateJevProtocolV57Identity, retainedJevProtocolV46Document } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -48,6 +48,70 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
     )
   }, 30_000)
   afterAll(() => runtime.dispose())
+
+  test('Xenon permits a disjoint successor only after a bound fill and stops at an unfilled observation', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* makeCandidateObservationStore
+        const cycleId = '1'.repeat(64)
+        const sibling = '2'.repeat(64)
+        const authority = 'a'.repeat(64)
+        const intent = 'b'.repeat(64)
+        const rangeEndAt = '2026-09-04T13:32:00.000Z'
+        const read = () => store.readXenonWindow!({ cycleId, rangeEndAt })
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (const table of [
+              'autonomous_cycles',
+              'intraday_candidate_observations',
+              'autonomous_cycle_shadow_decisions',
+              'intents',
+              'fills',
+            ]) {
+              yield* sql`CREATE TEMP TABLE ${sql(table)} ON COMMIT DROP AS SELECT * FROM public.${sql(table)} WITH NO DATA`
+            }
+            for (const id of [cycleId, sibling])
+              yield* sql`INSERT INTO autonomous_cycles (
+          cycle_id, schema_version, identity_schema_version, strategy_name, strategy_protocol_hash, qualification_run_id,
+          account_id, execution_policy_hash, execution_calendar_schema_version, execution_calendar_source,
+          execution_calendar_hash, execution_session_date, state, decision_hash
+        ) VALUES (${id}, 'schema', 'identity', 'jev', ${candidateJevProtocolV57Identity.protocolHash},
+           'qualification', 'account', 'policy', 'calendar', 'source', 'hash', '2026-09-04', 'ACTIVE', 'decision')`
+            const payload = {
+              schemaVersion: 'bayn.jev-observation.v1',
+              portfolio: { purpose: 'ENTRY' },
+              authorityGenerationHash: authority,
+              manifest: { rangeStartAt: '2026-09-04T13:30:00.000Z', rangeEndAt },
+            }
+            yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${sibling}, 'first', ${sql.json(payload)})`
+            const document = {
+              mode: 'PAPER',
+              orderedIntentIds: [intent],
+              strategyDecision: { selectedSymbols: ['AAPL'], evidence: { batchPlan: { observationHash: 'first' } } },
+            }
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${sibling},'decision',${sql.json(document)})`
+            yield* sql`INSERT INTO intents(intent_id,cycle_id,account_id,symbol,side,authority_generation_hash,protection)
+          VALUES (${intent}, ${sibling},'account','AAPL','BUY',${authority},'{"_tag":"Bracket"}'::jsonb)`
+            expect(yield* read()).toBeNull()
+            yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${intent},'account','AAPL','BUY',1000000000)`
+            expect(yield* read()).toEqual([
+              { cycleId: sibling, authorityGenerationHash: authority, symbol: 'AAPL', protectionIntentIds: [intent] },
+            ])
+            yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id=${sibling}`
+            expect(yield* read()).toBeNull()
+            yield* sql`UPDATE autonomous_cycles SET state='ACTIVE' WHERE cycle_id=${sibling}`
+            yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${cycleId},'second',${sql.json(payload)})`
+            expect(yield* read()).toBeNull()
+          }),
+        )
+      }),
+    )
+  })
 
   test('indexes the exact maximum window without rewriting retained payloads or mixing scopes', async () => {
     await runtime.runPromise(

@@ -34,7 +34,9 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV53,
   isJevProtocolV54OrNewer,
+  isJevProtocolV55,
   isJevProtocolV55OrNewer,
+  isJevProtocolV56,
   isJevProtocolV56OrNewer,
 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
@@ -173,23 +175,24 @@ export const v56ExecutionRiskParityPolicy = Object.freeze({
   riskBudgetBps: 251,
   maximumWeightBps: 15_000,
 })
+export const v57SafetyTakeProfitBps = 1_500 as const
 export const v56HftOfiGatePolicy = neutralFallbackHftOfiGatePolicy
 export const v56AdaptiveStopCollarPolicy = defaultAdaptiveStopCollarPolicy
 
 export const hftOfiGatePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV56OrNewer(protocol) ? v56HftOfiGatePolicy : undefined
+  isJevProtocolV56(protocol) ? v56HftOfiGatePolicy : undefined
 
 export const adaptiveStopCollarPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV56OrNewer(protocol) ? v56AdaptiveStopCollarPolicy : undefined
+  isJevProtocolV56(protocol) ? v56AdaptiveStopCollarPolicy : undefined
 
 export const probabilityCalibrationPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV55OrNewer(protocol) ? calOnlyV53OosFoldPolicy : undefined
+  isJevProtocolV55(protocol) || isJevProtocolV56(protocol) ? calOnlyV53OosFoldPolicy : undefined
 
 export const flowExhaustionGatePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV55OrNewer(protocol) ? defaultFlowExhaustionGatePolicy : undefined
+  isJevProtocolV55(protocol) || isJevProtocolV56(protocol) ? defaultFlowExhaustionGatePolicy : undefined
 
 export const intradayRegimePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV55OrNewer(protocol) ? v52BreadthRegimeUnchokedPolicy : undefined
+  isJevProtocolV55(protocol) || isJevProtocolV56(protocol) ? v52BreadthRegimeUnchokedPolicy : undefined
 
 export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
   isJevProtocolV56OrNewer(protocol)

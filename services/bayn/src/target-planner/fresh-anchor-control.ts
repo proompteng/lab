@@ -412,6 +412,7 @@ export const evaluateReplayFreshAnchor = (input: {
 }
 
 export type JevEntryDefiningBarSource =
+  | { readonly setup: 'XENON_V2D' }
   | { readonly setup: 'SUPPORT_RECOVERY'; readonly supportBarId: string }
   | { readonly setup: 'BASE_BREAKOUT'; readonly firstBarId: string }
   | { readonly setup: 'RESISTANCE_REJECTION'; readonly resistanceBarId: string }
@@ -479,6 +480,8 @@ export const extractJevEntryDefiningBar = (
   let barKey: FreshAnchorDefiningBarKey
   let barId: string
   switch (source.setup) {
+    case 'XENON_V2D':
+      return Result.fail('Xenon entries have no chart anchor')
     case 'SUPPORT_RECOVERY':
       barKey = 'SUPPORT_RECOVERY.supportBarId'
       barId = source.supportBarId

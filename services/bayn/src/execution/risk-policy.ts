@@ -194,6 +194,14 @@ export const strategyExecutionRiskPolicy = (
   riskPolicyHash?: string,
 ) => {
   const schemaVersion = strategy.definition.parameters.schemaVersion
+  if (schemaVersion === 'bayn.jev.protocol.v57' && brokerEnvironment !== BrokerEnvironment.Sandbox)
+    return Result.fail(
+      operationalError({
+        component: 'strategy',
+        operation: 'risk-policy',
+        message: 'Xenon v2d requires the sandbox broker environment',
+      }),
+    )
   return resolveExecutionRiskPolicy(
     accountId,
     strategyTradingProtocol(strategy).universe,
@@ -205,6 +213,6 @@ export const strategyExecutionRiskPolicy = (
       schemaVersion === 'bayn.jev.protocol.v54' ||
       schemaVersion === 'bayn.jev.protocol.v55' ||
       schemaVersion === 'bayn.jev.protocol.v56',
-    schemaVersion === 'bayn.jev.protocol.v56',
+    schemaVersion === 'bayn.jev.protocol.v56' || schemaVersion === 'bayn.jev.protocol.v57',
   )
 }

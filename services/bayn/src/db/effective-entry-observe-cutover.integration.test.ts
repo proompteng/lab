@@ -22,12 +22,14 @@ import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
 import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
 import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
   candidateJevProtocolV54Document,
   candidateJevProtocolV55Document,
   candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -657,6 +659,12 @@ const protocolCutovers = [
     successor: candidateJevProtocolV56Document,
     cutover: v56ProtocolCutover,
   },
+  {
+    migrationId: 258,
+    predecessor: candidateJevProtocolV56Document,
+    successor: candidateJevProtocolV57Document,
+    cutover: v57ProtocolCutover,
+  },
 ] as const
 
 const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: (typeof protocolCutovers)[number]) => {
@@ -790,6 +798,17 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
+      if (successor.schemaVersion === 'bayn.jev.protocol.v57') {
+        const [guard] = yield* sql<{ readonly request: string; readonly ratchet: string }>`
+          SELECT pg_get_constraintdef(oid) AS request,
+            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet
+          FROM pg_constraint WHERE conrelid='jev_evaluation_requests'::regclass
+            AND conname='jev_evaluation_requests_check'`
+        expect(guard?.request).toContain(
+          `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
+        )
+        expect(guard?.ratchet).not.toContain(successor.schemaVersion)
+      }
       const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(successor))
       const registrationJson = JSON.stringify({
         obligations: {
