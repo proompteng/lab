@@ -7,6 +7,7 @@ import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
+import { makeSessionMarketCalendarRead } from './calendar-cache'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
 import {
   OrderClass,
@@ -835,11 +836,14 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
 export const makeProjectedBrokerRead = (
   fresh: BrokerReadShape,
 ): Effect.Effect<BrokerReadShape, never, BrokerObservations> =>
-  Effect.map(BrokerObservations, (observations) => {
+  Effect.gen(function* () {
+    const observations = yield* BrokerObservations
+    const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
     const cached = observations.readState
-    const invalidate = observations.invalidate.pipe(Effect.orDie)
+    const invalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
     return {
       ...fresh,
+      marketCalendar: calendarCache.read,
       projection: {
         healthSnapshot: cached,
         fresh,

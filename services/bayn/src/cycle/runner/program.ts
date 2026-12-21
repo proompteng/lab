@@ -70,44 +70,49 @@ export const discoverAutonomousCyclePass = <R>(
       ),
     )
     const store = yield* CycleStore
-    const existing = yield* store
-      .readAuthoritySlot({
-        qualificationRunId: context.cycleBindingId,
-        accountId: context.accountId,
-        executionSessionDate: sessionDate,
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          runnerError({
-            operation: 'read-authority-slot',
-            failure: 'store',
-            message: 'durable intraday cycle authority-slot read failed',
-            cause,
-          }),
-        ),
-      )
     const broker = yield* BrokerRead
-    const calendar = yield* broker.marketCalendar(query).pipe(
-      Effect.timeoutOrElse({
-        duration: 5_000,
-        orElse: () =>
-          Effect.fail(
-            new BrokerReadError({
+    const { existing, calendar } = yield* Effect.all(
+      {
+        existing: store
+          .readAuthoritySlot({
+            qualificationRunId: context.cycleBindingId,
+            accountId: context.accountId,
+            executionSessionDate: sessionDate,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              runnerError({
+                operation: 'read-authority-slot',
+                failure: 'store',
+                message: 'durable intraday cycle authority-slot read failed',
+                cause,
+              }),
+            ),
+          ),
+        calendar: broker.marketCalendar(query).pipe(
+          Effect.timeoutOrElse({
+            duration: 5_000,
+            orElse: () =>
+              Effect.fail(
+                new BrokerReadError({
+                  operation: 'market-calendar',
+                  kind: BrokerReadErrorKind.Timeout,
+                  retryable: true,
+                  message: 'Equity calendar discovery exceeded its five-second read budget',
+                }),
+              ),
+          }),
+          Effect.mapError((cause) =>
+            runnerError({
               operation: 'market-calendar',
-              kind: BrokerReadErrorKind.Timeout,
-              retryable: true,
-              message: 'Equity calendar discovery exceeded its five-second read budget',
+              failure: 'calendar-read',
+              message: 'authoritative equity calendar read failed',
+              cause,
             }),
           ),
-      }),
-      Effect.mapError((cause) =>
-        runnerError({
-          operation: 'market-calendar',
-          failure: 'calendar-read',
-          message: 'authoritative equity calendar read failed',
-          cause,
-        }),
-      ),
+        ),
+      },
+      { concurrency: 2 },
     )
     const hours = calendar.value
     const hoursReadHash = calendar.evidence.contentHash
