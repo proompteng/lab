@@ -1,11 +1,16 @@
 import { expect, test } from 'bun:test'
 import type { ClickhouseClient } from '@effect/sql-clickhouse'
-import { Effect, Result } from 'effect'
+import { Effect, Layer, Result } from 'effect'
 
-import { decodeMarketCalendar, decodeMarketCalendarQuery, type BrokerReadShape } from '../../broker/alpaca/model'
+import {
+  BrokerRead,
+  decodeMarketCalendar,
+  decodeMarketCalendarQuery,
+  type BrokerReadShape,
+} from '../../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
 import { v52EquityMarketProfile } from '../../jev/markets'
-import { makeXenonHistorySource } from './xenon-history'
+import { loadXenonHistory, makeXenonHistorySource, XenonHistorySource } from './xenon-history'
 
 const dates = [
   '2026-11-24',
@@ -106,4 +111,122 @@ test('Xenon refuses a short calendar, missing or repeated symbol-days and out-of
   f.rows.push(removed)
   expect(await Effect.runPromise(f.source.load('2026-12-10', calendar()))).toHaveLength(10)
   expect(f.reads()).toBe(4)
+})
+
+test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, and fail-closed recovery', async () => {
+  const f = fixture()
+  expect(f.source.cachedSessionDate?.()).toBeUndefined()
+
+  let calendarCalls = 0
+  const trackedCalendar: BrokerReadShape['marketCalendar'] = (query) => {
+    calendarCalls++
+    return calendar()(query)
+  }
+
+  const [prewarmed, concurrentLoad] = await Effect.runPromise(
+    Effect.all(
+      [f.source.prewarm!('2026-12-10', trackedCalendar), f.source.load('2026-12-10', trackedCalendar)] as const,
+      {
+        concurrency: 2,
+      },
+    ),
+  )
+  expect(f.reads()).toBe(1)
+  expect(calendarCalls).toBe(1)
+  expect(f.source.cachedSessionDate?.()).toBe('2026-12-10')
+  expect(prewarmed.status).toBe('warmed')
+  expect(prewarmed.sessionDate).toBe('2026-12-10')
+  expect(prewarmed.firstPriorSessionDate).toBe(dates[1]!)
+  expect(prewarmed.lastPriorSessionDate).toBe(dates[10]!)
+  expect(prewarmed.sessionCount).toBe(10)
+  expect(prewarmed.symbolCount).toBe(17)
+  expect(prewarmed.calendarMs).toBeGreaterThanOrEqual(0)
+  expect(prewarmed.queryMs).toBeGreaterThanOrEqual(0)
+  expect(prewarmed.decodeMs).toBeGreaterThanOrEqual(0)
+  expect(prewarmed.totalMs).toBeGreaterThanOrEqual(0)
+  expect(concurrentLoad).toHaveLength(10)
+
+  const repeat = await Effect.runPromise(f.source.prewarm!('2026-12-10', trackedCalendar))
+  expect(repeat).toEqual({
+    sessionDate: '2026-12-10',
+    status: 'already-warm',
+    firstPriorSessionDate: dates[1]!,
+    lastPriorSessionDate: dates[10]!,
+    sessionCount: 10,
+    symbolCount: 17,
+    calendarMs: 0,
+    queryMs: 0,
+    decodeMs: 0,
+    totalMs: 0,
+  })
+  expect(f.reads()).toBe(1)
+  expect(calendarCalls).toBe(1)
+
+  const hit = await Effect.runPromise(f.source.load('2026-12-10', trackedCalendar))
+  expect(hit).toBe(concurrentLoad)
+  expect(f.reads()).toBe(1)
+  expect(calendarCalls).toBe(1)
+
+  // Fail-closed prewarm on next session date does not poison cache or prevent on-demand fallback.
+  const failed = await Effect.runPromise(Effect.flip(f.source.prewarm!('2026-12-11', calendar(dates.slice(-9)))))
+  expect(failed.operation).toBe('xenon-history')
+  expect(f.source.cachedSessionDate?.()).toBe('2026-12-10')
+  expect(f.reads()).toBe(1)
+
+  const rolled = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(rolled).toHaveLength(10)
+  expect(f.source.cachedSessionDate?.()).toBe('2026-12-11')
+  expect(f.reads()).toBe(2)
+
+  // forceRefresh re-queries and replaces cache only on complete success (fail-closed retention on error).
+  const refreshed = await Effect.runPromise(f.source.prewarm!('2026-12-11', trackedCalendar, { forceRefresh: true }))
+  expect(refreshed.status).toBe('warmed')
+  expect(f.reads()).toBe(3)
+  const afterRefresh = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(afterRefresh).not.toBe(rolled)
+  expect(afterRefresh).toHaveLength(10)
+
+  const removed = f.rows.pop()
+  if (removed === undefined) throw new Error('No test rows')
+  const failedRefresh = await Effect.runPromise(
+    Effect.flip(f.source.prewarm!('2026-12-11', trackedCalendar, { forceRefresh: true })),
+  )
+  expect(failedRefresh.operation).toBe('xenon-history')
+  expect(f.reads()).toBe(4)
+  // Previously warmed snapshot remains intact when a forced refresh fails.
+  const retained = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(retained).toBe(afterRefresh)
+  f.rows.push(removed)
+})
+
+test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avoid evicting the forward cache', async () => {
+  const f = fixture()
+  let cachedSlotCalls = 0
+  let freshCalls = 0
+  const freshCalendar: BrokerReadShape['marketCalendar'] = (query) => {
+    freshCalls++
+    return calendar()(query)
+  }
+  const brokerRead = {
+    marketCalendar: (query: Parameters<BrokerReadShape['marketCalendar']>[0]) => {
+      cachedSlotCalls++
+      return calendar()(query)
+    },
+    projection: {
+      fresh: {
+        marketCalendar: freshCalendar,
+      },
+    },
+  } as unknown as BrokerReadShape
+
+  const history = await Effect.runPromise(
+    loadXenonHistory('2026-12-10').pipe(
+      Effect.provide(
+        Layer.mergeAll(Layer.succeed(XenonHistorySource, f.source), Layer.succeed(BrokerRead, brokerRead)),
+      ),
+    ),
+  )
+  expect(history).toHaveLength(10)
+  expect(freshCalls).toBe(1)
+  expect(cachedSlotCalls).toBe(0)
 })
