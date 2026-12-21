@@ -11,13 +11,14 @@ import {
   failCycleStore,
   liftCycleDecision,
   runCycleStore,
+  type DecisionEvidenceMismatch,
   type CycleMutationReceipt,
   type CycleDecisionBindingEvidence,
   type CycleStoreInternalError,
   type CycleStoreShape,
 } from './model'
 import type { CycleMutationPrimitives } from './mutations'
-import type { CycleQueries } from './queries'
+import { getCombinedDecisionPersister, type CycleQueries } from './queries'
 import { decodeDecisionInput, decodeDecisionInputDigestRows } from './rows'
 
 export interface CycleBindingPrograms {
@@ -38,7 +39,7 @@ export const makeCycleBindingPrograms = (
         reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
           ? 'simulated_snapshot_references'
           : 'streaming_snapshot_references'
-      yield* sql`
+      const inserted = yield* sql<{ snapshot_id: string }>`
         INSERT INTO ${sql(table)} (
           snapshot_id, schema_version, content_hash, observed_at, manifest
         ) VALUES (
@@ -46,7 +47,9 @@ export const makeCycleBindingPrograms = (
           ${manifest.observedAt}::timestamptz, ${sql.json(manifest)}
         )
         ON CONFLICT (snapshot_id) DO NOTHING
+        RETURNING snapshot_id
       `
+      if (inserted.length === 1 && inserted[0]?.snapshot_id === manifest.snapshotId) return
       const [match] = yield* sql<{ matches: boolean }>`
         SELECT EXISTS (
           SELECT 1
@@ -79,35 +82,84 @@ export const makeCycleBindingPrograms = (
       },
     )
 
-  const requireDecisionEvidence = (document: CycleDecisionDocument): Effect.Effect<void, CycleStoreInternalError> =>
-    queries.decisionEvidenceMismatch(document).pipe(
-      Effect.flatMap((mismatch) =>
-        mismatch === null
-          ? Effect.void
-          : Effect.logWarning('Bayn decision evidence rejected').pipe(
-              Effect.annotateLogs({
-                schemaVersion: 'bayn.decision-evidence-rejection.v1',
-                mismatch,
-                cycleId: document.bindings.cycleId,
-                snapshotId: document.bindings.snapshotId,
-                reconciliationId: document.bindings.reconciliationId,
-                plannedIntentCount: document.targetPlan.intentTargets.length,
-                riskEvaluationCount: document.deltaRisk.length,
-                riskContextBound:
-                  document.mode === legacyExecutionAuthorityToken && document.bindings.riskContext !== undefined,
-                firstRiskStatePresent:
-                  document.mode === legacyExecutionAuthorityToken && document.deltaRisk[0]?.facts?.state !== undefined,
-              }),
-              Effect.andThen(
-                failCycleStore(
-                  'bind-decision',
-                  'invariant',
-                  `decision does not match its durable market-data and exact reconciliation evidence [${mismatch}]`,
-                ),
-              ),
-            ),
+  const rejectDecisionEvidence = (
+    document: CycleDecisionDocument,
+    mismatch: DecisionEvidenceMismatch,
+  ): Effect.Effect<never, CycleStoreInternalError> =>
+    Effect.logWarning('Bayn decision evidence rejected').pipe(
+      Effect.annotateLogs({
+        schemaVersion: 'bayn.decision-evidence-rejection.v1',
+        mismatch,
+        cycleId: document.bindings.cycleId,
+        snapshotId: document.bindings.snapshotId,
+        reconciliationId: document.bindings.reconciliationId,
+        plannedIntentCount: document.targetPlan.intentTargets.length,
+        riskEvaluationCount: document.deltaRisk.length,
+        riskContextBound:
+          document.mode === legacyExecutionAuthorityToken && document.bindings.riskContext !== undefined,
+        firstRiskStatePresent:
+          document.mode === legacyExecutionAuthorityToken && document.deltaRisk[0]?.facts?.state !== undefined,
+      }),
+      Effect.andThen(
+        failCycleStore(
+          'bind-decision',
+          'invariant',
+          `decision does not match its durable market-data and exact reconciliation evidence [${mismatch}]`,
+        ),
       ),
     )
+
+  const requireDecisionEvidence = (document: CycleDecisionDocument): Effect.Effect<void, CycleStoreInternalError> =>
+    queries
+      .decisionEvidenceMismatch(document)
+      .pipe(
+        Effect.flatMap((mismatch) => (mismatch === null ? Effect.void : rejectDecisionEvidence(document, mismatch))),
+      )
+
+  const completeDecisionBinding = (
+    observedAt: string,
+    decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
+    inserted: {
+      readonly decisionHash: string
+      readonly tupleVersion: string
+      readonly digest: string | null
+      readonly bytes: number
+    },
+  ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
+    Effect.gen(function* () {
+      yield* sql<Record<string, unknown>>`
+        UPDATE autonomous_cycles
+        SET
+          snapshot_id = ${decision.document.bindings.snapshotId},
+          decision_hash = ${decision.document.contentHash},
+          state_version = ${decision.cycle.stateVersion + 1},
+          updated_at = ${observedAt}
+        WHERE cycle_id = ${decision.cycle.identity.cycleId}
+          AND state = ${CycleState.Active}
+          AND state_version = ${decision.cycle.stateVersion}
+          AND decision_hash IS NULL
+          AND (
+            snapshot_id = ${decision.document.bindings.snapshotId}
+            OR (
+              schema_version IN ('bayn.autonomous-cycle.v3', 'bayn.autonomous-cycle.v4')
+              AND snapshot_id IS NULL
+            )
+          )
+        RETURNING cycle_id
+      `.pipe(Effect.flatMap((rows) => mutations.requireApplied('bind-decision', rows)))
+      const cycle = yield* mutations.readLocked('bind-decision', decision.cycle.identity.cycleId)
+      // This is the encoded input digest (or null when fast-path insert skipped PG sha256)
+      // and inserted tuple version, not a claim that the transaction committed or a trigger
+      // preserved the row. Every read must still match the live tuple/digest and refresh its
+      // database guards; an aborted insert's xmin is never visible to subsequent reads.
+      yield* queries.retainDecisionInput(decision.document, inserted.digest, {
+        cycleId: decision.cycle.identity.cycleId,
+        decisionHash: inserted.decisionHash,
+        tupleVersion: inserted.tupleVersion,
+        bytes: inserted.bytes,
+      })
+      return { cycle, changed: true }
+    })
 
   const persistDecisionBinding = (
     observedAt: string,
@@ -142,38 +194,37 @@ export const makeCycleBindingPrograms = (
           (SELECT encode(sha256(utf8_bytes), 'hex') FROM decision_encoded) AS document_digest,
           (SELECT octet_length(utf8_bytes)::integer FROM decision_encoded) AS document_bytes
       `.pipe(Effect.flatMap(decodeDecisionInputDigestRows))
-      yield* sql<Record<string, unknown>>`
-        UPDATE autonomous_cycles
-        SET
-          snapshot_id = ${decision.document.bindings.snapshotId},
-          decision_hash = ${decision.document.contentHash},
-          state_version = ${decision.cycle.stateVersion + 1},
-          updated_at = ${observedAt}
-        WHERE cycle_id = ${decision.cycle.identity.cycleId}
-          AND state = ${CycleState.Active}
-          AND state_version = ${decision.cycle.stateVersion}
-          AND decision_hash IS NULL
-          AND (
-            snapshot_id = ${decision.document.bindings.snapshotId}
-            OR (
-              schema_version IN ('bayn.autonomous-cycle.v3', 'bayn.autonomous-cycle.v4')
-              AND snapshot_id IS NULL
-            )
-          )
-        RETURNING cycle_id
-      `.pipe(Effect.flatMap((rows) => mutations.requireApplied('bind-decision', rows)))
-      const cycle = yield* mutations.readLocked('bind-decision', decision.cycle.identity.cycleId)
-      // This is the encoded input digest and inserted tuple version, not a claim
-      // that the transaction committed or a trigger preserved the row. Every read
-      // must still match the live tuple/digest and refresh its database guards; an
-      // aborted insert's xmin is never visible to subsequent reads.
-      yield* queries.retainDecisionInput(decision.document, input.document_digest, {
-        cycleId: decision.cycle.identity.cycleId,
+      return yield* completeDecisionBinding(observedAt, decision, {
         decisionHash: input.decision_hash,
         tupleVersion: input.tuple_version,
+        digest: input.document_digest,
         bytes: input.document_bytes,
       })
-      return { cycle, changed: true }
+    })
+
+  const persistDecisionBindingWithEvidence = (
+    observedAt: string,
+    decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
+    combinedPersister: NonNullable<ReturnType<typeof getCombinedDecisionPersister>>,
+  ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
+    Effect.gen(function* () {
+      const inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document)
+      if (inserted.mismatch !== null) {
+        return yield* rejectDecisionEvidence(decision.document, inserted.mismatch)
+      }
+      if (inserted.decisionHash === null || inserted.tupleVersion === null || inserted.documentBytes === null) {
+        return yield* failCycleStore(
+          'bind-decision',
+          'invariant',
+          'combined decision evidence insert did not return the inserted tuple identity',
+        )
+      }
+      return yield* completeDecisionBinding(observedAt, decision, {
+        decisionHash: inserted.decisionHash,
+        tupleVersion: inserted.tupleVersion,
+        digest: null,
+        bytes: inserted.documentBytes,
+      })
     })
 
   const interpretDecisionBinding = (
@@ -189,11 +240,16 @@ export const makeCycleBindingPrograms = (
             Effect.andThen(requireDecisionEvidence(document)),
             Effect.as({ cycle, changed: false }),
           ),
-        Persist: (persist) =>
-          persistDecisionEvidence(evidence).pipe(
-            Effect.andThen(requireDecisionEvidence(document)),
-            Effect.andThen(persistDecisionBinding(observedAt, persist)),
-          ),
+        Persist: (persist) => {
+          const combinedPersister = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)
+          return persistDecisionEvidence(evidence).pipe(
+            Effect.andThen(
+              combinedPersister !== undefined
+                ? persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister)
+                : requireDecisionEvidence(document).pipe(Effect.andThen(persistDecisionBinding(observedAt, persist))),
+            ),
+          )
+        },
         Block: ({ cycle, reason }) => mutations.blockCycle('bind-decision', cycle, reason, observedAt),
       }),
     )
