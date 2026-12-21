@@ -1,12 +1,15 @@
 import { Result, Schema } from 'effect'
 
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { canonicalHashV1Result } from '../hash'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { quantityFromNumber, quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import {
   type XenonPlannedEnterOrder,
   planXenonProtectiveBracket,
@@ -20,20 +23,140 @@ import type { JevProtocolMaterial } from './protocol'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
+import {
+  defaultShortLiquidityGatePolicyV2,
+  evaluateShortLiquidityGateV2,
+  type ShortLiquidityGateDecision,
+  type ShortLiquidityGatePolicyV2,
+} from './short-liquidity-gate'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
+import {
+  defaultTradeAnchoredEntryPolicyV2,
+  evaluateTradeAnchoredEntryPrice,
+  TradeAnchoredEntrySide,
+  type TradeAnchoredEntryDecision,
+  type TradeAnchoredEntryPolicyV2,
+} from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trading-signals'
 import { protectiveStopLimitSlippageBps, v58SafetyTakeProfitBps } from './v47-equity-policy'
+import { originatingXenonDecisionMinute } from './xenon-signals'
 
-type XenonFundingObservation = {
+export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
+
+export const XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS = 25 as const
+export const XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS = 10 as const
+
+export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
+  ...defaultTradeAnchoredEntryPolicyV2,
+  maximumEntryLimitOffsetBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+})
+
+export interface XenonGraceAntiChaseDecision {
+  readonly admitted: boolean
+  readonly isGraceContinuation: boolean
+  readonly adverseDriftBpsMicros: string | null
+  readonly maxDriftBps: number
+  readonly rejectionReason:
+    | 'INVALID_GRACE_MINUTE_WINDOW'
+    | 'MISSING_ORIGINATING_BAR_CLOSE'
+    | 'INVALID_REFERENCE_PRICE'
+    | 'GRACE_ANTI_CHASE_DRIFT_EXCEEDS_CAP'
+    | null
+}
+
+export interface XenonFundingOptions {
+  readonly executionParityMode?: XenonExecutionParityMode
+  readonly minute?: number
+  readonly originatingMinute?: number
+  readonly originatingBarCloseMicros?: bigint
+  readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
+  readonly tradeAnchoredEntryPolicy?: TradeAnchoredEntryPolicyV2
+  readonly graceAntiChaseMaxDriftBps?: number
+}
+
+export type XenonFundingObservation = {
   readonly protocol: JevProtocolMaterial
   readonly snapshot: StrategyMarketSnapshot
   readonly portfolio?: JevPortfolio
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
 }
 
-type FundedXenonEntry = {
+export type FundedXenonEntry = {
   readonly symbol: string
   readonly weight: number
   readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
+  readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision
+  readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision
+}
+
+export const evaluateXenonGraceAntiChaseGuard = (input: {
+  readonly side: XenonPlannedEnterOrder['side']
+  readonly minute: number
+  readonly originatingMinute: number
+  readonly originatingBarCloseMicros: bigint | null | undefined
+  readonly referencePriceMicros: bigint
+  readonly maxDriftBps?: number
+  readonly maxGraceMinutes?: number
+}): XenonGraceAntiChaseDecision => {
+  const maxDriftBps = input.maxDriftBps ?? XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS
+  const maxGraceMinutes = input.maxGraceMinutes ?? 2
+  if (
+    !Number.isInteger(input.minute) ||
+    !Number.isInteger(input.originatingMinute) ||
+    input.minute < input.originatingMinute ||
+    !Number.isInteger(maxGraceMinutes) ||
+    maxGraceMinutes < 0 ||
+    input.minute - input.originatingMinute > maxGraceMinutes ||
+    !Number.isInteger(maxDriftBps) ||
+    maxDriftBps < 0
+  ) {
+    return {
+      admitted: false,
+      isGraceContinuation: false,
+      adverseDriftBpsMicros: null,
+      maxDriftBps,
+      rejectionReason: 'INVALID_GRACE_MINUTE_WINDOW',
+    }
+  }
+  if (input.minute === input.originatingMinute) {
+    return {
+      admitted: true,
+      isGraceContinuation: false,
+      adverseDriftBpsMicros: '0',
+      maxDriftBps,
+      rejectionReason: null,
+    }
+  }
+  const orig = input.originatingBarCloseMicros
+  if (orig === undefined || orig === null || orig <= 0n) {
+    return {
+      admitted: false,
+      isGraceContinuation: true,
+      adverseDriftBpsMicros: null,
+      maxDriftBps,
+      rejectionReason: 'MISSING_ORIGINATING_BAR_CLOSE',
+    }
+  }
+  const ref = input.referencePriceMicros
+  if (ref <= 0n) {
+    return {
+      admitted: false,
+      isGraceContinuation: true,
+      adverseDriftBpsMicros: null,
+      maxDriftBps,
+      rejectionReason: 'INVALID_REFERENCE_PRICE',
+    }
+  }
+  const adverse = input.side === 'LONG' ? (ref > orig ? ref - orig : 0n) : orig > ref ? orig - ref : 0n
+  const adverseDriftBpsMicros = ((adverse * 10_000n * 1_000_000n) / orig).toString()
+  const admitted = adverse * 10_000n <= orig * BigInt(maxDriftBps)
+  return {
+    admitted,
+    isGraceContinuation: true,
+    adverseDriftBpsMicros,
+    maxDriftBps,
+    rejectionReason: admitted ? null : 'GRACE_ANTI_CHASE_DRIFT_EXCEEDS_CAP',
+  }
 }
 
 /** Bayn's PAPER bracket requires a take-profit leg even for time-based Xenon exits. */
@@ -45,8 +168,10 @@ export const fundXenonEntry = (
     entryPriceMicros: bigint,
     stopLimitPriceMicros: bigint,
   ) => bigint,
+  options?: XenonFundingOptions,
 ): Result.Result<FundedXenonEntry | null, JevContractError> =>
   Result.gen(function* () {
+    const executionParityMode = options?.executionParityMode ?? 'v58_legacy'
     const { symbol, side, bracketMicros, maxHoldMinutes } = order
     const { protocol, snapshot, portfolio } = observation
     const { observedAt, rangeStartAt, rangeEndAt, snapshotId } = snapshot.manifest
@@ -67,49 +192,269 @@ export const fundXenonEntry = (
       (bar) => bar.symbol === symbol && bar.final && Date.parse(bar.eventAt) === Date.parse(rangeEndAt) - 60_000,
     )
     if (lastBar === undefined) return null
-    const bracket = planXenonProtectiveBracket({
-      symbol,
-      side,
-      refPriceMicros: usdToMicros(lastBar.close),
-      stopBps: bracketMicros.stopDistanceBps,
-      stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
-      entryLimitSlippageBps: protocol.maximumEntryLimitSlippageBps,
-      safetyTakeProfitBps: v58SafetyTakeProfitBps,
-    })
-    if (
-      bracket === null ||
-      bracket.safetyTakeProfitPriceMicros === null ||
-      bracket.stopPriceMicros !== bracketMicros.stopPriceMicros ||
-      bracket.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros
-    )
-      return null
-    const {
-      entryLimitPriceMicros: entry,
-      stopPriceMicros,
-      stopLimitPriceMicros,
-      safetyTakeProfitPriceMicros: target,
-    } = bracket
-    const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
+
     const account = portfolio.brokerState.account
     const equity = BigInt(account.equityMicros)
     const short = side === 'SHORT'
-    const requestedShares = usdToMicros(order.notionalUsd) / entry
-    const shares = requestedShares < availableShares ? requestedShares : availableShares
-    if (shares <= 0n || equity <= 0n) return null
-    const quantityAtoms = shares * quantityScale
-    if (short) {
+
+    let entry: bigint
+    let stopPriceMicros: bigint
+    let stopLimitPriceMicros: bigint
+    let target: bigint
+    let shares: bigint
+    let quantityAtoms: bigint
+    let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
+    let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
+
+    if (executionParityMode === 'v58_legacy') {
+      const bracket = planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: usdToMicros(lastBar.close),
+        stopBps: bracketMicros.stopDistanceBps,
+        stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
+        entryLimitSlippageBps: protocol.maximumEntryLimitSlippageBps,
+        safetyTakeProfitBps: v58SafetyTakeProfitBps,
+      })
       if (
-        equityClockSession(observedAt) !== 'regular' ||
-        !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
+        bracket === null ||
+        bracket.safetyTakeProfitPriceMicros === null ||
+        bracket.stopPriceMicros !== bracketMicros.stopPriceMicros ||
+        bracket.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros
       )
         return null
-      const depth = evaluateShortDisplayedBidDepthGate({
-        side: AlphaGateSide.Short,
-        plannedTargetQuantityAtoms: quantityAtoms,
-        displayedBidQuantityAtoms: yield* quantityFromNumber(quote.bidSize),
+      entry = bracket.entryLimitPriceMicros
+      stopPriceMicros = bracket.stopPriceMicros
+      stopLimitPriceMicros = bracket.stopLimitPriceMicros
+      target = bracket.safetyTakeProfitPriceMicros
+      const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
+      const requestedShares = usdToMicros(order.notionalUsd) / entry
+      shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (shares <= 0n || equity <= 0n) return null
+      quantityAtoms = shares * quantityScale
+      if (short) {
+        if (
+          equityClockSession(observedAt) !== 'regular' ||
+          !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
+        )
+          return null
+        const depth = evaluateShortDisplayedBidDepthGate({
+          side: AlphaGateSide.Short,
+          plannedTargetQuantityAtoms: quantityAtoms,
+          displayedBidQuantityAtoms: yield* quantityFromNumber(quote.bidSize),
+        })
+        if (!depth.admitted) return null
+      }
+    } else {
+      if (!Number.isFinite(lastBar.close) || lastBar.close <= 0) return null
+      const derivedMinute = (Date.parse(rangeEndAt) - Date.parse(rangeStartAt)) / 60_000 - 1
+      const effectiveMinute = options?.minute ?? derivedMinute
+      const effectiveOriginatingMinute =
+        options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2)
+      if (
+        !Number.isInteger(effectiveMinute) ||
+        effectiveOriginatingMinute === null ||
+        !Number.isInteger(effectiveOriginatingMinute) ||
+        effectiveMinute < effectiveOriginatingMinute
+      )
+        return null
+
+      let originatingBarCloseMicros: bigint
+      if (options?.originatingBarCloseMicros !== undefined) {
+        if (options.originatingBarCloseMicros <= 0n) return null
+        originatingBarCloseMicros = options.originatingBarCloseMicros
+      } else if (effectiveMinute === effectiveOriginatingMinute) {
+        originatingBarCloseMicros = usdToMicros(lastBar.close)
+      } else {
+        const originatingBar = snapshot.bars.findLast(
+          (bar) =>
+            bar.symbol === symbol &&
+            bar.final &&
+            Date.parse(bar.eventAt) === Date.parse(rangeStartAt) + effectiveOriginatingMinute * 60_000,
+        )
+        if (originatingBar === undefined || !Number.isFinite(originatingBar.close) || originatingBar.close <= 0)
+          return null
+        originatingBarCloseMicros = usdToMicros(originatingBar.close)
+      }
+
+      const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
+      const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
+
+      const bracket = planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: originatingBarCloseMicros,
+        stopBps: bracketMicros.stopDistanceBps,
+        stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
+        entryLimitSlippageBps: tradeAnchoredPolicy.maximumEntryLimitOffsetBps,
+        safetyTakeProfitBps: v58SafetyTakeProfitBps,
       })
-      if (!depth.admitted) return null
+      if (
+        bracket === null ||
+        bracket.safetyTakeProfitPriceMicros === null ||
+        bracket.stopPriceMicros !== bracketMicros.stopPriceMicros ||
+        bracket.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros
+      )
+        return null
+      stopPriceMicros = bracket.stopPriceMicros
+      stopLimitPriceMicros = bracket.stopLimitPriceMicros
+      target = bracket.safetyTakeProfitPriceMicros
+
+      const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+      const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+      const lastBarCloseMicros = usdToMicros(lastBar.close)
+      const prior1mVolumeShares =
+        Number.isFinite(lastBar.volume) && lastBar.volume > 0 ? BigInt(Math.floor(lastBar.volume)) : 0n
+      let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
+      for (const trade of snapshot.trades) {
+        if (trade.symbol !== symbol) continue
+        if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+          latestTrade = trade
+      }
+      const tradeMicros =
+        latestTrade !== undefined ? yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST') : undefined
+      const quoteAgeNanos = intradayAgeNanos(observedAt, quote.eventAt)
+      const quoteFresh =
+        quoteAgeNanos >= 0n &&
+        quoteAgeNanos <= millisecondsAsNanos(tradeAnchoredPolicy.maximumQuoteAgeMs) &&
+        (quote.ingestedAt === undefined ||
+          (compareIntradayInstants(quote.ingestedAt, observedAt) <= 0 &&
+            compareIntradayInstants(quote.ingestedAt, quote.eventAt) >= 0))
+      const tightFreshQuoteConfirmed =
+        quoteFresh &&
+        bid > 0n &&
+        ask >= bid &&
+        quote.bidSize > 0 &&
+        quote.askSize > 0 &&
+        (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
+
+      let antiChaseReferenceMicros: bigint
+      if (latestTrade !== undefined && tradeMicros !== undefined) {
+        const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
+        const decision = yield* Result.try({
+          try: () =>
+            evaluateTradeAnchoredEntryPrice({
+              policy: tradeAnchoredPolicy,
+              observation: {
+                symbol,
+                side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
+                feed: snapshot.manifest.feed,
+                observedAt,
+                quote: {
+                  bidPriceMicros: bid.toString(),
+                  askPriceMicros: ask.toString(),
+                  eventAt: quote.eventAt,
+                  ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+                },
+                freshTrade: {
+                  priceMicros: tradeMicros.toString(),
+                  eventAt: latestTrade.eventAt,
+                  ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                },
+                completedBarClosePriceMicros: lastBarCloseMicros.toString(),
+                prior1mVolumeShares: prior1mVolumeShares.toString(),
+                ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
+                stopPriceMicros: stopPriceMicros.toString(),
+                takeProfitPriceMicros: target.toString(),
+              },
+            }),
+          catch: (cause) =>
+            new JevContractError({ message: `Trade-anchored entry evaluation failed for ${symbol}`, cause }),
+        })
+        if (!decision.admitted || decision.entryLimitPriceMicros === null || decision.anchorPriceMicros === null)
+          return null
+        if (!decision.recoveredFromWideIexSpread && (quote.bidSize <= 0 || quote.askSize <= 0)) return null
+        entry = BigInt(decision.entryLimitPriceMicros)
+        antiChaseReferenceMicros = BigInt(decision.anchorPriceMicros)
+        tradeAnchoredEntryDecision = decision
+      } else {
+        if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
+        const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
+        if (short) {
+          entry = quantizeInstrumentPriceMicros(symbol, (bid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
+          if (
+            entry <= 0n ||
+            entry >= stopPriceMicros ||
+            entry <= target ||
+            (stopPriceMicros - entry) * 10_000n < BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps) * entry
+          )
+            return null
+          antiChaseReferenceMicros = bid
+        } else {
+          entry = quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
+          if (
+            entry <= stopPriceMicros ||
+            entry >= target ||
+            (entry - stopPriceMicros) * 10_000n < BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps) * entry
+          )
+            return null
+          antiChaseReferenceMicros = ask
+        }
+      }
+
+      const validBracketOrdering = short
+        ? target > 0n && target < entry && entry < stopPriceMicros && stopPriceMicros <= stopLimitPriceMicros
+        : stopLimitPriceMicros > 0n &&
+          stopLimitPriceMicros <= stopPriceMicros &&
+          stopPriceMicros < entry &&
+          entry < target
+      if (!validBracketOrdering) return null
+
+      const antiChase = evaluateXenonGraceAntiChaseGuard({
+        side,
+        minute: effectiveMinute,
+        originatingMinute: effectiveOriginatingMinute,
+        originatingBarCloseMicros,
+        referencePriceMicros: antiChaseReferenceMicros,
+        ...(options?.graceAntiChaseMaxDriftBps === undefined ? {} : { maxDriftBps: options.graceAntiChaseMaxDriftBps }),
+      })
+      if (!antiChase.admitted) return null
+
+      const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
+      const requestedShares = usdToMicros(order.notionalUsd) / entry
+      shares = requestedShares < availableShares ? requestedShares : availableShares
+      if (shares <= 0n || equity <= 0n) return null
+      quantityAtoms = shares * quantityScale
+      if (short) {
+        if (
+          equityClockSession(observedAt) !== 'regular' ||
+          !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
+        )
+          return null
+        const displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
+        const plannedNotionalMicros = shares * entry
+        shortLiquidityGateDecision = yield* Result.try({
+          try: () =>
+            evaluateShortLiquidityGateV2(
+              {
+                symbol,
+                side: 'SHORT',
+                plannedQuantityAtoms: quantityAtoms,
+                plannedNotionalMicros,
+                prior1mVolumeShares,
+                displayedBidQuantityAtoms,
+                observedAt,
+                ...(latestTrade !== undefined && tradeMicros !== undefined
+                  ? {
+                      freshTrade: {
+                        priceMicros: tradeMicros.toString(),
+                        eventAt: latestTrade.eventAt,
+                        ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                      },
+                    }
+                  : {}),
+                completedBarClosePriceMicros: lastBarCloseMicros,
+                tightFreshQuoteConfirmed,
+              },
+              shortLiquidityGatePolicy,
+            ),
+          catch: (cause) =>
+            new JevContractError({ message: `Short liquidity gate evaluation failed for ${symbol}`, cause }),
+        })
+        if (!shortLiquidityGateDecision.admitted) return null
+      }
     }
+
     const notionalMicros = shares * entry
     const weight = Number((notionalMicros * 1_000_000_000n + equity - 1n) / equity) / 1_000_000_000
     const fees = yield* calculateSessionFees(
@@ -159,7 +504,13 @@ export const fundXenonEntry = (
         estimatedStopPnlMicros: (proceeds - stopCost).toString(),
         estimatedTargetPnlMicros: (proceeds - profitCost).toString(),
       })
-      return { symbol, weight: -weight, exitPlan }
+      return {
+        symbol,
+        weight: -weight,
+        exitPlan,
+        ...(shortLiquidityGateDecision === undefined ? {} : { shortLiquidityGateDecision }),
+        ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
+      }
     }
     const stop = yield* jevExitLimitValue({ ...economics, limitPriceMicros: stopLimitPriceMicros })
     const profit = yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
@@ -176,7 +527,12 @@ export const fundXenonEntry = (
       estimatedStopNetMicros: stop.conservativeNetMicros.toString(),
       estimatedTargetNetMicros: profit.conservativeNetMicros.toString(),
     })
-    return { symbol, weight, exitPlan }
+    return {
+      symbol,
+      weight,
+      exitPlan,
+      ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
+    }
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Could not fund Xenon protective bracket', cause })),
   )

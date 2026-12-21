@@ -3,7 +3,13 @@ import { Result } from 'effect'
 
 import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { v52CandidateSymbols } from './v47-equity-policy'
-import { xenonEntryOrders, xenonOrders } from './xenon-signals'
+import {
+  isXenonDecisionOrGraceMinute,
+  originatingXenonDecisionMinute,
+  xenonEntryOrders,
+  xenonEntryOrdersWithFeatures,
+  xenonOrders,
+} from './xenon-signals'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const open = '2026-09-04T13:30:00.000Z'
@@ -178,5 +184,225 @@ describe('v58 Xenon completed-minute signals', () => {
       h.map((day, i) => (i === 9 ? { ...day, sessionDate: '2026-09-08' as const } : day)),
     ])
       expect(Result.isFailure(xenonOrders({ ...observation, xenonHistory }))).toBe(true)
+  })
+
+  test('identifies decision and bounded 2m grace minutes cleanly', () => {
+    for (const m of [1, 29, 180]) {
+      expect(isXenonDecisionOrGraceMinute(m)).toBe(true)
+      expect(originatingXenonDecisionMinute(m)).toBe(m)
+      expect(isXenonDecisionOrGraceMinute(m, 2)).toBe(true)
+      expect(originatingXenonDecisionMinute(m, 2)).toBe(m)
+    }
+    for (const [m, orig] of [
+      [2, 1],
+      [3, 1],
+      [30, 29],
+      [31, 29],
+      [181, 180],
+      [182, 180],
+    ] as const) {
+      expect(isXenonDecisionOrGraceMinute(m, 0)).toBe(false)
+      expect(originatingXenonDecisionMinute(m, 0)).toBeNull()
+      expect(isXenonDecisionOrGraceMinute(m, 2)).toBe(true)
+      expect(originatingXenonDecisionMinute(m, 2)).toBe(orig)
+    }
+    for (const m of [-1, 0, 4, 28, 32, 179, 183, 1.5, Number.NaN]) {
+      expect(isXenonDecisionOrGraceMinute(m, 2)).toBe(false)
+      expect(originatingXenonDecisionMinute(m, 2)).toBeNull()
+    }
+  })
+
+  test('extracts exact raw XenonCandidateFeatureContext across all 4 sleeves without altering orders', () => {
+    // 1. F1 trending basket at m=1
+    const f1Obs = fixture(1, true)
+    const f1Entries = Result.getOrThrow(xenonEntryOrders(f1Obs))
+    const f1Ctx = Result.getOrThrow(xenonEntryOrdersWithFeatures(f1Obs))
+    expect(f1Ctx.map((c) => c.order)).toEqual([...f1Entries])
+    expect(f1Ctx[0]).toMatchObject({
+      signalLookbackStartMinute: 0,
+      signalMinute: 1,
+      originatingMinute: 1,
+      atr10Bps: 200,
+      volScale: 1,
+      stopBps: 150,
+      mktEr: null,
+      rqBps: null,
+      originatingBarCloseMicros: 101_000_000n,
+    })
+    expect(f1Ctx[0]!.mac).toBeGreaterThan(12)
+    expect(f1Ctx[0]!.rawSignalValue).toBe(f1Ctx[0]!.mac!)
+    expect(f1Ctx[0]!.tobUsd).toBe(45_000)
+    expect(f1Ctx[0]!.dvol10Usd).toBeCloseTo(955_000, 3)
+
+    // 2. F3_W1A non-trending basket at m=1
+    const w1aObs = fixture(1, false)
+    const w1aEntries = Result.getOrThrow(xenonEntryOrders(w1aObs))
+    const w1aCtx = Result.getOrThrow(xenonEntryOrdersWithFeatures(w1aObs))
+    expect(w1aCtx.map((c) => c.order)).toEqual([...w1aEntries])
+    expect(w1aCtx[0]!.mac).toBe(0)
+    expect(w1aCtx[0]!.bar0Sc).not.toBeNull()
+    expect(w1aCtx[0]!.rawSignalValue).toBe(w1aCtx[0]!.bar0Sc!)
+    expect(w1aCtx[0]!.stopBps).toBe(300)
+    expect(w1aCtx[0]!.mktEr).toBeNull()
+    expect(w1aCtx[0]!.rqBps).toBeNull()
+
+    // 3. F3_W1B_ETF at m=29
+    const w1bBase = fixture(29, false)
+    const w1bObs = {
+      ...w1bBase,
+      portfolio: {
+        brokerState: {
+          ...w1bBase.portfolio.brokerState,
+          positions: w1aEntries.map((order) => held(order.symbol, order.side === 'SHORT')),
+        },
+      },
+    }
+    const w1bEntries = Result.getOrThrow(xenonEntryOrders(w1bObs))
+    const w1bCtx = Result.getOrThrow(xenonEntryOrdersWithFeatures(w1bObs))
+    expect(w1bCtx.map((c) => c.order)).toEqual([...w1bEntries])
+    expect(w1bCtx).toHaveLength(1)
+    expect(w1bCtx[0]!.order.tag).toBe('F3_W1B_ETF')
+    expect(w1bCtx[0]!.mktEr).not.toBeNull()
+    expect(w1bCtx[0]!.rawSignalValue).toBe(w1bCtx[0]!.mktEr!)
+    expect(w1bCtx[0]!.signalLookbackStartMinute).toBe(0)
+    expect(w1bCtx[0]!.originatingMinute).toBe(29)
+    expect(w1bCtx[0]!.stopBps).toBe(150)
+
+    // 4. P2_MID basket at m=180
+    const p2Obs = fixture(180, true)
+    const p2Entries = Result.getOrThrow(xenonEntryOrders(p2Obs))
+    const p2Ctx = Result.getOrThrow(xenonEntryOrdersWithFeatures(p2Obs))
+    expect(p2Ctx.map((c) => c.order)).toEqual([...p2Entries])
+    expect(p2Ctx[0]!.signalLookbackStartMinute).toBe(150)
+    expect(p2Ctx[0]!.originatingMinute).toBe(180)
+    expect(p2Ctx[0]!.rqBps).toBeCloseTo(100, 6)
+    expect(p2Ctx[0]!.rawSignalValue).toBeCloseTo(100, 6)
+    expect(p2Ctx[0]!.bar0Sc).toBeNull()
+    expect(p2Ctx[0]!.mktEr).toBeNull()
+    expect(p2Ctx[0]!.stopBps).toBe(150)
+  })
+
+  test('bounded 2m grace continuation anchors strictly to originating decision bars', () => {
+    // m=1..3 anchored to m=1 (extreme m=2/3 prices ignored)
+    const origM1 = fixture(1, true)
+    const origM1Entries = Result.getOrThrow(xenonEntryOrders(origM1))
+    const firstLeg = origM1Entries[0]!
+    for (const graceM of [2, 3] as const) {
+      const base = fixture(graceM, true)
+      const mutatedBars = [
+        ...base.snapshot.bars,
+        ...v52CandidateSymbols.map((symbol) => ({
+          symbol,
+          final: true,
+          eventAt: at(graceM),
+          open: 100,
+          close: graceM === 2 ? 500 : 10,
+          volume: 99_999,
+        })),
+      ]
+      const graceObs = {
+        ...base,
+        snapshot: { ...base.snapshot, bars: mutatedBars },
+        xenonFilledSymbols: [firstLeg.symbol],
+        portfolio: {
+          brokerState: {
+            ...base.portfolio.brokerState,
+            positions: [held(firstLeg.symbol, firstLeg.side === 'SHORT')],
+          },
+        },
+      }
+      // Default v58 graceMinutes=0 stays empty
+      expect(Result.getOrThrow(xenonEntryOrders(graceObs))).toEqual([])
+      const continued = Result.getOrThrow(xenonEntryOrdersWithFeatures(graceObs, { graceMinutes: 2 }))
+      expect(continued.map((c) => c.order)).toEqual(origM1Entries.slice(1))
+      expect(continued.every((c) => c.signalMinute === graceM && c.originatingMinute === 1)).toBe(true)
+      expect(continued.every((c) => c.originatingBarCloseMicros === 101_000_000n)).toBe(true)
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(fixture(4, true), { graceMinutes: 2 }))).toEqual([])
+
+    // m=29..31 anchored to m=29 with reconciled W1B ETF continuation
+    const w1aEntries = Result.getOrThrow(xenonEntryOrders(fixture(1, false)))
+    const w1aPositions = w1aEntries.map((order) => held(order.symbol, order.side === 'SHORT'))
+    const w1bAt30 = {
+      ...fixture(30, false),
+      snapshot: {
+        ...fixture(30, false).snapshot,
+        bars: [
+          ...fixture(30, false).snapshot.bars,
+          ...v52CandidateSymbols.map((symbol) => ({
+            symbol,
+            final: true,
+            eventAt: at(30),
+            open: 100,
+            close: 50,
+            volume: 99_999,
+          })),
+        ],
+      },
+      portfolio: { brokerState: { ...fixture(30, false).portfolio.brokerState, positions: w1aPositions } },
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(w1bAt30))).toEqual([])
+    const w1bContinued = Result.getOrThrow(xenonEntryOrdersWithFeatures(w1bAt30, { graceMinutes: 2 }))
+    expect(w1bContinued.map((c) => [c.order.tag, c.order.symbol, c.order.side])).toEqual([
+      ['F3_W1B_ETF', 'QQQ', 'SHORT'],
+    ])
+    expect(w1bContinued[0]!.signalMinute).toBe(30)
+    expect(w1bContinued[0]!.originatingMinute).toBe(29)
+    expect(w1bContinued[0]!.originatingBarCloseMicros).toBe(101_000_000n)
+
+    // Once QQQ is marked filled in xenonFilledSymbols, do NOT open a second ETF (IWM)
+    const w1bFilled = {
+      ...w1bAt30,
+      xenonFilledSymbols: ['QQQ'],
+      portfolio: {
+        brokerState: {
+          ...w1bAt30.portfolio.brokerState,
+          positions: [...w1aPositions, held('QQQ', true)],
+        },
+      },
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(w1bFilled, { graceMinutes: 2 }))).toEqual([])
+    // Unattributed ETF position without xenonFilledSymbols fails closed
+    expect(Result.getOrThrow(xenonEntryOrders({ ...w1bFilled, xenonFilledSymbols: [] }, { graceMinutes: 2 }))).toEqual(
+      [],
+    )
+    // Wrong side on filled ETF fails closed
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrders(
+          {
+            ...w1bFilled,
+            portfolio: {
+              brokerState: {
+                ...w1bFilled.portfolio.brokerState,
+                positions: [...w1aPositions, held('QQQ', false)],
+              },
+            },
+          },
+          { graceMinutes: 2 },
+        ),
+      ),
+    ).toEqual([])
+    expect(Result.getOrThrow(xenonEntryOrders(fixture(32, false), { graceMinutes: 2 }))).toEqual([])
+
+    // m=180..182 anchored to m=180
+    const origP2 = fixture(180, true)
+    const origP2Entries = Result.getOrThrow(xenonEntryOrders(origP2))
+    const p2First = origP2Entries[0]!
+    const p2Grace = {
+      ...fixture(182, true),
+      xenonFilledSymbols: [p2First.symbol],
+      portfolio: {
+        brokerState: {
+          ...fixture(182, true).portfolio.brokerState,
+          positions: [held(p2First.symbol, p2First.side === 'SHORT')],
+        },
+      },
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(p2Grace))).toEqual([])
+    const p2Continued = Result.getOrThrow(xenonEntryOrdersWithFeatures(p2Grace, { graceMinutes: 2 }))
+    expect(p2Continued.map((c) => c.order)).toEqual(origP2Entries.slice(1))
+    expect(p2Continued.every((c) => c.signalMinute === 182 && c.originatingMinute === 180)).toBe(true)
+    expect(Result.getOrThrow(xenonEntryOrders(fixture(183, true), { graceMinutes: 2 }))).toEqual([])
   })
 })
