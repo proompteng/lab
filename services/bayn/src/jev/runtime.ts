@@ -425,9 +425,11 @@ export const loadNativeEntryObservation = <E, R>(
         if (validateXenonFills(fills)) xenonFilledSymbols = fills!.map(({ symbol }) => symbol).sort()
       }
     }
-    const effectiveLoadSnapshot = preloadedSnapshot === undefined ? loadSnapshot : Effect.succeed(preloadedSnapshot)
+    // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
+    // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
-    const snapshot = yield* effectiveLoadSnapshot
+    const snapshot =
+      preloadedSnapshot === undefined || loadEligibility !== undefined ? yield* loadSnapshot : preloadedSnapshot
     if (snapshot.manifest.rangeEndAt !== rangeEndAt)
       return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
     const staleSymbols = jevStalePricingSymbols(snapshot)

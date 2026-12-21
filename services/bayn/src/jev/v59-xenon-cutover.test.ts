@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'bun:test'
-import { Clock, Effect, Layer, Result, Schema } from 'effect'
+import { Clock, Effect, Layer, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { equityShortIsEligible } from '../execution/equity-short'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
+import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { IsoDateSchema } from '../schemas'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { activeStrategyName, makeJevStrategyRuntime } from '../strategy'
@@ -40,7 +42,7 @@ import {
   v59EquityPolicyHash,
 } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { compileJevEntry } from './runtime'
+import { compileJevEntry, loadNativeEntryObservation } from './runtime'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -633,5 +635,144 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     )
     expect(continued.selectedSymbols).toHaveLength(1)
     expect(continued.selectedSymbols[0]).not.toBe('AAPL')
+  })
+
+  test('F3_W1A fixed-point funding drops unpaired short when replacement long also fails funding', async () => {
+    const base = makeV59Fixture({ minute: 1, trending: false, shortAllowed: true, barVolume: 5_000 })
+    const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
+    const longs = legs.filter((l) => l.order.side === 'LONG').map((l) => l.order.symbol)
+    const shorts = legs.filter((l) => l.order.side === 'SHORT').map((l) => l.order.symbol)
+    expect(longs).toHaveLength(2)
+    expect(shorts).toHaveLength(2)
+    const [l1, l2] = longs as [string, string]
+    const [, s2] = shorts as [string, string]
+
+    // Stop out both longs in the session so L1 fails funding and replacement L2 also fails funding, while
+    // Jev admits L1, L2, and S1 and vetoes S2.
+    const accountId = base.portfolio.brokerState.account.accountId
+    const portfolioWithLongCooldowns = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: base.portfolio.brokerState,
+        sessionStoppedSides: [l1, l2]
+          .sort()
+          .map((symbol) => ({ symbol, side: 'LONG' as const, stoppedAt: base.observedAt })),
+      }),
+    )
+    const f3Obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: base.draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio: portfolioWithLongCooldowns,
+        protocol: base.protocol,
+        snapshot: base.snapshot,
+        xenonHistory: base.observation.payload.xenonHistory!,
+        equityShortEligibility: base.observation.payload.equityShortEligibility!,
+      }),
+    )
+    expect(accountId.length).toBeGreaterThan(0)
+    const f3Owned = Result.getOrThrow(ownJevObservation(f3Obs.payload))
+    const f3Fixture = { ...base, observation: f3Obs, owned: f3Owned, portfolio: portfolioWithLongCooldowns }
+    const f3Run = await runV59BatchWithStubClient(f3Fixture, (sym, req) =>
+      Effect.succeed(makeV59Response(req, sym === s2 ? { exhaustionChase: 0.85 } : undefined)),
+    )
+    const decided = Result.getOrThrow(
+      decideJevEntry({
+        observation: f3Fixture.observation.payload,
+        batchPlan: f3Run.plan,
+        batchResult: f3Run.batchResult,
+        decidedAt: f3Run.decidedAt,
+      }),
+    )
+    expect(decided.selectedSymbols).toEqual([])
+    expect(decided.entryPlanRejections[l1]).toBe('NO_FUNDED_CANDIDATES')
+    expect(decided.entryPlanRejections[l2]).toBe('NO_FUNDED_CANDIDATES')
+  })
+
+  test('loadNativeEntryObservation reloads final v59 snapshot after loadEligibility completes', async () => {
+    const f = makeV59Fixture({ minute: 2, shortAllowed: true, barVolume: 5_000 })
+    const startMs = Date.parse(f.observedAt)
+    const afterEligibilityAt = new Date(startMs + 500).toISOString()
+    const { protocol, query } = nativeJevMarketInputs(
+      JevPurpose.Entry,
+      afterEligibilityAt,
+      candidateJevProtocolV59Document,
+    )
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const rawAfter = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 1_000),
+    )
+    const openMs = Date.parse(
+      regularEquitySessions(
+        f.snapshot.manifest.calendar as Exclude<typeof f.snapshot.manifest.calendar, { readonly kind: 'continuous' }>,
+      ).find((entry) => entry.date === f.snapshot.manifest.sessionDate)!.openAt,
+    )
+    const afterSnapshot = streamingFixtureFromRaw(
+      {
+        ...rawAfter,
+        bars: rawAfter.bars.map((bar) => ({
+          ...bar,
+          close: Date.parse(bar.eventAt) === openMs + 150 * 60_000 ? 100 : 100.2,
+          volume: 5_000,
+        })),
+      },
+      query,
+    ).snapshot
+    const events: string[] = []
+    const loaded = await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId: f.draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          protocol: f.protocol,
+          portfolio: f.portfolio,
+          xenonHistory: f.observation.payload.xenonHistory!,
+        },
+        f.snapshot.manifest.rangeEndAt,
+        Effect.sync(() => {
+          const isPost = events.includes('eligibility')
+          events.push(isPost ? `snapshot:${afterEligibilityAt}` : `snapshot:${f.observedAt}`)
+          return isPost ? afterSnapshot : f.snapshot
+        }),
+        Effect.sync(() => {
+          events.push('eligibility')
+          return Object.fromEntries(
+            Object.entries(f.observation.payload.equityShortEligibility!).map(([sym, entry]) => [
+              sym,
+              {
+                ...entry,
+                accountObservedAt: afterEligibilityAt,
+                configurationObservedAt: afterEligibilityAt,
+                assetObservedAt: afterEligibilityAt,
+              },
+            ]),
+          )
+        }),
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+      ),
+    )
+    expect(events.at(-2)).toBe('eligibility')
+    expect(events.at(-1)).toBe(`snapshot:${afterEligibilityAt}`)
+    expect(loaded.observation.payload.observedAt).toBe(afterEligibilityAt)
+    const aaplElig = loaded.observation.payload.equityShortEligibility?.['AAPL']
+    expect(
+      equityShortIsEligible(
+        aaplElig,
+        f.portfolio.brokerState.account.accountId,
+        'AAPL',
+        loaded.observation.payload.observedAt,
+      ),
+    ).toBe(true)
   })
 })

@@ -1030,68 +1030,59 @@ export const selectJevEntryCandidates = (
             : {}),
         })
 
-      // Pass 1: evaluate funding and cluster caps across every un-filled/un-held leg in the Jev-admitted basket.
+      // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
+      // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
+      // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
       const postFundingDecisions: Record<string, V59XenonFilterDecision> = { ...decisionsBySymbol }
-      const initialFundedBySymbol = new Map<
-        string,
-        { readonly notionalUsd: number; readonly funded: FundedXenonEntry }
-      >()
-      let anyFundingRejected = false
-      for (const order of basket.admittedOrders) {
-        if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
-        const ctx = contextBySymbol.get(order.symbol)
-        const cluster = portfolioRiskClusterForSymbol(order.symbol)
-        const clusterBlocked =
-          cluster !== undefined &&
-          (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >=
-            portfolioRiskPolicy.maxSameDirectionPerCluster
-        const funded = ctx === undefined || clusterBlocked ? null : yield* fundV59Order(order, ctx)
-        if (funded === null) {
-          anyFundingRejected = true
-          entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
-          const prev = postFundingDecisions[order.symbol]
-          if (prev !== undefined) {
-            postFundingDecisions[order.symbol] = {
-              ...prev,
-              admitted: false,
-              rejectionReason: 'THESIS_UNSUPPORTED',
-              tier: null,
+      const fundedBySymbol = new Map<string, { readonly notionalUsd: number; readonly funded: FundedXenonEntry }>()
+      let finalBasket = basket
+      for (let iteration = 0; iteration <= plan.fullOriginatingOrders.length; iteration++) {
+        let changed = false
+        for (const order of finalBasket.admittedOrders) {
+          if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
+          const prior = fundedBySymbol.get(order.symbol)
+          if (prior !== undefined && prior.notionalUsd === order.notionalUsd) continue
+          const ctx = contextBySymbol.get(order.symbol)
+          const cluster = portfolioRiskClusterForSymbol(order.symbol)
+          const clusterBlocked =
+            cluster !== undefined &&
+            (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >=
+              portfolioRiskPolicy.maxSameDirectionPerCluster
+          const funded = ctx === undefined || clusterBlocked ? null : yield* fundV59Order(order, ctx)
+          if (funded === null) {
+            changed = true
+            fundedBySymbol.delete(order.symbol)
+            entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
+            const prev = postFundingDecisions[order.symbol]
+            if (prev !== undefined) {
+              postFundingDecisions[order.symbol] = {
+                ...prev,
+                admitted: false,
+                rejectionReason: 'THESIS_UNSUPPORTED',
+                tier: null,
+              }
             }
+          } else {
+            fundedBySymbol.set(order.symbol, { notionalUsd: order.notionalUsd, funded })
           }
-          continue
         }
-        initialFundedBySymbol.set(order.symbol, { notionalUsd: order.notionalUsd, funded })
+        if (!changed) break
+        finalBasket = applyV59BasketHedgePolicy({
+          orders: plan.fullOriginatingOrders,
+          decisionsBySymbol: postFundingDecisions,
+          mode: 'STRICT_HEDGE_PRESERVING',
+          equityUsd: Number(equityMicros) / 1_000_000,
+        })
       }
-
-      // Pass 2: reapply STRICT_HEDGE_PRESERVING if any leg failed funding or cluster eligibility so an unhedged
-      // directional basket can never be admitted after its hedge becomes unavailable.
-      const finalBasket = anyFundingRejected
-        ? applyV59BasketHedgePolicy({
-            orders: plan.fullOriginatingOrders,
-            decisionsBySymbol: postFundingDecisions,
-            mode: 'STRICT_HEDGE_PRESERVING',
-            equityUsd: Number(equityMicros) / 1_000_000,
-          })
-        : basket
       for (const symbol of Object.keys(finalBasket.droppedReasons)) {
         entryPlanRejections[symbol] ??= 'NO_FUNDED_CANDIDATES'
       }
 
       for (const order of finalBasket.admittedOrders) {
         if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
-        const prior = initialFundedBySymbol.get(order.symbol)
-        let funded: FundedXenonEntry | null
-        if (prior !== undefined && prior.notionalUsd === order.notionalUsd) {
-          funded = prior.funded
-        } else {
-          const ctx = contextBySymbol.get(order.symbol)
-          funded = ctx === undefined ? null : yield* fundV59Order(order, ctx)
-        }
-        if (funded === null) {
-          entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
-          if (order.tag === 'F1_MEGA_HEDGE') return { entryPlanRejections, selected: [] }
-          continue
-        }
+        const verified = fundedBySymbol.get(order.symbol)
+        if (verified === undefined || verified.notionalUsd !== order.notionalUsd) continue
+        const { funded } = verified
         return {
           entryPlanRejections,
           selected: [{ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan }],
