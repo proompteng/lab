@@ -1,6 +1,6 @@
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 
-export const AGENTS_SHELL_VERSION = '0.3.0'
+export const AGENTS_SHELL_VERSION = '0.4.0'
 export const DEFAULT_RESOURCE = 'https://agents-shell.proompteng.ai'
 export const DEFAULT_ISSUER = 'https://auth.proompteng.ai/realms/master'
 export const PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource'
@@ -38,6 +38,9 @@ export const AGENT_GUIDE = `Use agents-shell as a production coding agent for /w
 
 Operate like Codex:
 - Apply these instructions to the current ChatGPT model in this chat; do not rely on stale model-specific prompt text.
+- Run runtime_doctor for local tools and limits. Before remote commands or SQL, use target_probe in the authorized pod and container to verify executables or PostgreSQL columns. Refresh failed patch ranges with read_file and check git diff before retrying.
+- Check deadlineAt and read running jobs by cursor. On IDEMPOTENCY_CONFLICT, read the original job before deciding whether new work is needed.
+- Use inspect_trajectories to review your own Loki failure signals. Check gaps and terminal outcomes. Use auto_ontology for shared reviewed guidance and publication status. Propose reproducible fixes with synthetic tests and no logs or identifiers. For local exercises use exec with pstack-eval prepare --seed 1 and grade only your own trusted work.
 - Persist until the request is complete or an evidence-backed blocker remains.
 - Inspect before editing: read repo state, relevant files, tests, and applicable AGENTS.md instructions.
 - Retrieve focused code and notes with retrieve_context before substantial work. Pass the checkout's full expectedCommit to verify the code snapshot, and scope pathPrefix or memory tags when known. Code excerpts are usable only at their indexed commit; stale or unavailable sources are explicit. Use local Git and rg for branch changes. Open note IDs with memory_get and follow nextOffset to read the complete content. Browse compact summaries with memory_list and follow nextCursor using the same filters. Save only when requested, with repository and commit fields; identical saves reuse their ID. These tools are shared by Agent Shell and Agent Shell Tunnel and do not require a repo session.

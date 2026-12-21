@@ -11,6 +11,7 @@ import {
   oauthProtectedResourceMetadata,
   withNormalizedMcpAcceptHeader,
 } from './auth'
+import { createOpenResearchVerifier } from './openresearch'
 import { PROTECTED_RESOURCE_PATH } from './constants'
 import { defaultAgentsShellConfigFromEnv, type AgentsShellConfig } from './config'
 import { AgentsShellRunner } from './runner'
@@ -28,9 +29,12 @@ const jsonResponse = (payload: unknown, init: ResponseInit = {}) =>
 type HttpRequestPhase = 'routing' | 'authorization' | 'connect' | 'transport' | 'close'
 type HttpRequestEvent = { event: 'started' | 'phase' | 'aborted' | 'failed' } | { event: 'completed'; status: number }
 
+const researchPath = '/mcp/openresearch'
+const isObservedPath = (path: string) => path === '/mcp' || path === researchPath || path === PROTECTED_RESOURCE_PATH
+
 const observeAgentsShellRequest = (request: Request, startedAt: number, requestId: string) => {
   const { pathname } = new URL(request.url)
-  const observed = pathname === '/mcp' || pathname === PROTECTED_RESOURCE_PATH
+  const observed = isObservedPath(pathname)
   const method = ['GET', 'POST', 'DELETE', 'HEAD', 'OPTIONS', 'PUT', 'PATCH'].includes(request.method)
     ? request.method
     : 'OTHER'
@@ -66,7 +70,11 @@ const observeAgentsShellRequest = (request: Request, startedAt: number, requestI
   }
 }
 
-export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runner = new AgentsShellRunner(config)) => {
+export const createAgentsShellRequestHandler = (
+  config: AgentsShellConfig,
+  runner = new AgentsShellRunner(config),
+  verifyOpenResearch?: ReturnType<typeof createOpenResearchVerifier>,
+) => {
   const verifier = new AuthVerifier(config)
 
   const handleMcp = async (
@@ -77,7 +85,14 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
     observation.phase('authorization')
     const token = bearerTokenFromRequest(request)
     let auth = anonymousAuthContext()
-    if (token) {
+    if (new URL(request.url).pathname === researchPath) {
+      if (!verifyOpenResearch || !token) return jsonResponse({ error: 'unauthorized' }, { status: 401 })
+      try {
+        auth = await verifyOpenResearch(token)
+      } catch {
+        return jsonResponse({ error: 'identity_denied' }, { status: 403 })
+      }
+    } else if (token) {
       try {
         auth = await verifier.verify(token)
       } catch (error) {
@@ -136,7 +151,10 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
         })
       } else if (pathname === PROTECTED_RESOURCE_PATH && request.method === 'GET') {
         response = jsonResponse(oauthProtectedResourceMetadata(config))
-      } else if (pathname === '/mcp' && ['DELETE', 'GET', 'POST'].includes(request.method)) {
+      } else if (
+        (pathname === '/mcp' || (verifyOpenResearch && pathname === researchPath)) &&
+        ['DELETE', 'GET', 'POST'].includes(request.method)
+      ) {
         response = await handleMcp(request, requestId, observation)
       } else if (pathname === '/mcp') {
         response = new Response('Method Not Allowed', { status: 405 })
@@ -144,7 +162,7 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
         response = new Response('Not Found', { status: 404 })
       }
 
-      if (pathname === '/mcp' || pathname === PROTECTED_RESOURCE_PATH) {
+      if (isObservedPath(pathname)) {
         const headers = new Headers(response.headers)
         headers.set('x-agents-shell-request-id', requestId)
         response = new Response(response.body, {
@@ -166,7 +184,11 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
 
 export const startAgentsShellServer = (config = defaultAgentsShellConfigFromEnv()) => {
   const runner = new AgentsShellRunner(config)
-  const handleRequest = createAgentsShellRequestHandler(config, runner)
+  const handleRequest = createAgentsShellRequestHandler(
+    config,
+    runner,
+    process.env.AGENTS_SHELL_OPENRESEARCH_ENABLED === 'true' ? createOpenResearchVerifier() : undefined,
+  )
 
   const server = Bun.serve({
     port: config.port,

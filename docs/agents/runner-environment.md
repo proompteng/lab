@@ -10,6 +10,12 @@ the existing patch helper and standard `/usr/bin/env` interpreter path. The imag
 for uv-managed Linux CPython and puts the Nix GCC runtime and zlib on `LD_LIBRARY_PATH` for
 manylinux wheels. Installing a wheel does not require locating libraries under `/nix/store`.
 
+Agent Shell and Codex AgentRuns use [Poteto's official pstack](https://github.com/cursor/plugins/tree/main/pstack).
+Both builds verify the archive against [source.json](../../services/agents/scripts/pstack/source.json) and run
+[the Codex adapter](../../services/agents/scripts/pstack/build.py). It keeps the playbooks and agent briefs,
+maps skill calls to `$skill`, and defaults workers to the current Codex model. Cursor-only integrations
+require an available equivalent. Agent Shell links the skills into `$HOME/.agents/skills` on startup.
+
 The runner shares the pinned `pstack` bundle from agents-shell at `/opt/agents-shell/pstack`. Before starting Codex
 app-server it links the bundled skills into the pod's writable `$CODEX_HOME/skills` (normally `~/.codex/skills`),
 preserving any existing entries. The runner uses the bundle when present. `AGENTS_RUNNER_PSTACK_ENABLED=true`

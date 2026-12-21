@@ -49,6 +49,7 @@ import type { ReconciliationPassResult } from '../reconciler'
 import { BrokerMode, evaluate, type Policy, type State } from '../risk'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { currentUtcInstant } from '../time'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { quantityScale } from '../quantity'
 import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
@@ -96,7 +97,7 @@ const canReconcileExit = (
 }
 
 type ProtectionAdvance =
-  | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
+  | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget; readonly liquidationRequired?: true }
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
 
@@ -116,6 +117,8 @@ export const advancePositionProtection = (request: {
   readonly capability: ExecutionCapability
   readonly closeDue: boolean
   readonly closeExpiresAt: string
+  readonly minimumProtectionQuantityAtoms?: bigint
+  readonly fractionalProtectionSupported?: boolean
   readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
@@ -171,7 +174,19 @@ export const advancePositionProtection = (request: {
       const rootOrder = state.orders.find((order) => order.clientOrderId === record.intent.clientOrderId)
       if (record.intent.state === IntentState.Acknowledged && rootOrder !== undefined && terminal(rootOrder.status))
         return execute(record.intent.intentId, 'RECOVER_SUBMIT')
+      const hasObservedOrder =
+        rootOrder !== undefined || state.orders.some((order) => order.intentId === record.intent.intentId)
+      if (
+        record.intent.state === IntentState.Acknowledged &&
+        !isBracketProtection(record.intent.protection) &&
+        !hasObservedOrder
+      ) {
+        return submit !== undefined && mutationRecoveryIsDue(submit, observedAt)
+          ? execute(record.intent.intentId, 'RECOVER_SUBMIT')
+          : wait('PROTECTION_AWAITING_RECONCILIATION')
+      }
       if (record.intent.state === IntentState.Approved && !isBracketProtection(record.intent.protection)) {
+        if (request.closeDue || (record.decision !== undefined && observedAt >= record.decision.expiresAt)) continue
         if (capability._tag === 'RecoveryOnly') return wait('PROTECTION_RECOVERY_ONLY')
         return execute(record.intent.intentId, 'SUBMIT', request.closeExpiresAt)
       }
@@ -188,7 +203,9 @@ export const advancePositionProtection = (request: {
     // Midday Reversion and Noise Area sleeves exit early through each leg's native orders.
     const brokerManagedExits = isBrokerManagedAlphaTarget(target)
     let pendingWait: Effect.Success<ReturnType<typeof evaluateJevPositionManagement>> | undefined
-    let liquidationReady: { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget } | undefined
+    let liquidationReady:
+      | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget; readonly liquidationRequired?: true }
+      | undefined
 
     for (const [symbol, plan] of planEntries) {
       const short = isShortExitPlan(plan)
@@ -540,6 +557,20 @@ export const advancePositionProtection = (request: {
         protection,
         exitDue: request.closeDue,
         ...(management._tag === 'Exit' ? { exitTarget: management.target } : {}),
+        ...(instrumentMarket(symbol) === MarketKind.Equity
+          ? {
+              ...(request.minimumProtectionQuantityAtoms !== undefined
+                ? { minimumProtectionQuantityAtoms: request.minimumProtectionQuantityAtoms }
+                : short
+                  ? { minimumProtectionQuantityAtoms: quantityScale }
+                  : {}),
+              ...(request.fractionalProtectionSupported !== undefined
+                ? { fractionalProtectionSupported: request.fractionalProtectionSupported }
+                : short
+                  ? { fractionalProtectionSupported: false }
+                  : {}),
+            }
+          : {}),
         fillAnchored,
         observedAt,
       })
@@ -669,7 +700,8 @@ export const advancePositionProtection = (request: {
           )
           if (portfolio.exitRequestedAt !== null) return wait('PROTECTION_EXIT_COMMITTED')
         }
-        const facts = document.deltaRisk[0]?.facts
+        const targetIndex = document.targetPlan?.intentTargets.findIndex((item) => item.symbol === symbol) ?? -1
+        const facts = (targetIndex >= 0 ? document.deltaRisk[targetIndex] : document.deltaRisk[0])?.facts
         if (facts === undefined)
           return yield* mutationRunnerError({
             message: 'Protection is missing its entry-bound risk and session facts',
@@ -792,7 +824,14 @@ export const advancePositionProtection = (request: {
         return execute(intent.intentId, 'SUBMIT', request.closeExpiresAt)
       }
       if (action._tag === 'Liquidate') {
-        liquidationReady = { _tag: 'Ready', ...(management._tag === 'Exit' ? { exitTarget: management.target } : {}) }
+        liquidationReady = {
+          _tag: 'Ready',
+          ...(management._tag === 'Exit'
+            ? { exitTarget: management.target }
+            : request.closeDue
+              ? {}
+              : { liquidationRequired: true as const }),
+        }
         continue
       }
       if (action._tag === 'Wait' && management._tag === 'Wait') {

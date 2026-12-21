@@ -16,6 +16,7 @@ import { CONNECTOR_LINK_SCOPES } from './constants'
 import type { AgentsShellConfig } from './config'
 import { AgentsShellRuntimeError, errorMessage } from './errors'
 import { effectSchemaToJsonSchema } from './json-schema'
+import { encodeOutputCursor } from './jobs'
 import { errorResult } from './results'
 import type { AgentsShellRunner } from './runner'
 
@@ -123,6 +124,17 @@ const mapToolError = (config: AgentsShellConfig, error: unknown): CallToolResult
         message: error.message,
         ...(error.code === 'KUBECTL_REQUIRES_ADMIN'
           ? { layer: 'tool-policy', requiredTool: 'kubectl_admin', executionStarted: false }
+          : {}),
+        ...(error.existingJobId
+          ? {
+              jobId: error.existingJobId,
+              cursor: encodeOutputCursor({
+                jobId: error.existingJobId,
+                stdoutOffset: 0,
+                stderrOffset: 0,
+                outputEncoding: 'utf8',
+              }),
+            }
           : {}),
         ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
       },
