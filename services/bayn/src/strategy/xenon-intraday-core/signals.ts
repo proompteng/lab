@@ -1,0 +1,1130 @@
+import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
+import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
+import type { XenonIntradayCorePolicy } from './policy'
+
+export type XenonCluster = PortfolioRiskCluster | 'OTHER'
+export type XenonOrderSide = 'LONG' | 'SHORT'
+
+export interface XenonSymbolMeta {
+  readonly symbol: string
+  readonly cluster: XenonCluster
+  readonly baseHalfSpreadBps: number
+  readonly tobUsd: number
+  /** Must match candidateSymbols; excludes non-candidate benchmark symbols such as SPY. */
+  readonly candidateSymbol?: boolean
+}
+
+export interface XenonOpenPosition {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly shares: number
+  readonly markPrice: number
+}
+
+export interface XenonProtectiveBracketMicros {
+  readonly entryLimitPriceMicros: bigint
+  readonly stopPriceMicros: bigint
+  readonly stopLimitPriceMicros: bigint
+  readonly safetyTakeProfitPriceMicros: bigint | null
+  readonly stopDistanceBps: number
+}
+
+export interface XenonPlannedEnterOrder {
+  readonly action: 'ENTER'
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly notionalUsd: number
+  readonly stopPrice: number
+  readonly maxHoldMinutes: number
+  readonly tag: string
+  readonly bracketMicros: XenonProtectiveBracketMicros
+}
+
+export interface XenonPlannedExitOrder {
+  readonly action: 'EXIT'
+  readonly symbol: string
+  readonly tag: string
+}
+
+export type XenonPlannedOrder = XenonPlannedEnterOrder | XenonPlannedExitOrder
+
+export interface XenonPrevDaySummary {
+  readonly close: readonly (number | null)[] | null
+  readonly rangeBps: readonly (number | null)[] | null
+}
+
+export interface XenonSessionStartInput {
+  readonly date: string
+  readonly equityUsd: number
+  readonly totalMinutes: number
+  readonly flattenBeforeCloseMinutes: number
+  readonly symbols: readonly XenonSymbolMeta[]
+  readonly hasPrevDay: boolean
+  readonly prevDay: XenonPrevDaySummary | null
+}
+
+export interface XenonSessionEndInput {
+  readonly closes: readonly (number | null)[]
+  readonly rangeBps: readonly (number | null)[]
+  readonly volumes: readonly (number | null)[]
+}
+
+export interface XenonBarInput {
+  readonly totalMinutes: number
+  readonly positions: readonly XenonOpenPosition[]
+  readonly o0?: readonly (number | null)[]
+  readonly c0?: readonly (number | null)[]
+  readonly cm?: readonly (number | null)[]
+  readonly vm?: readonly (number | null)[]
+  readonly c150?: readonly (number | null)[]
+  readonly closes0to29?: readonly (readonly (number | null)[])[]
+  readonly val0?: readonly boolean[]
+  readonly valM?: readonly boolean[]
+  readonly val150?: readonly boolean[]
+}
+
+export interface XenonHistorySnapshot {
+  readonly histCloses: readonly (readonly number[])[]
+  readonly histRanges: readonly (readonly number[])[]
+  readonly histDvols: readonly (readonly number[])[]
+  readonly lastSymbols: readonly string[] | null
+}
+
+export interface XenonSessionStateSnapshot {
+  readonly bar0Sc: readonly number[] | null
+  readonly f1Fired: boolean
+  readonly w1aScores: Readonly<Record<string, number>>
+  readonly w1bDone: boolean
+  readonly p2Done: boolean
+}
+
+const BPS_BIG = 10_000n
+
+const toNum = (v: number | null | undefined): number =>
+  v !== null && v !== undefined && Number.isFinite(v) ? v : Number.NaN
+
+/**
+ * CPython-compatible exact IEEE-754 binary64 round-half-to-even for integer `decimals` in
+ * `[-300, 300]`, ensuring bit-exact numeric parity with frozen `strategy.py`.
+ */
+const roundF64Buf = new Float64Array(1)
+const roundU64View = new BigUint64Array(roundF64Buf.buffer)
+const MAX_ROUND_DECIMALS = 300
+
+export const roundHalfToEven = (value: number, decimals: number): number => {
+  if (!Number.isInteger(decimals) || Math.abs(decimals) > MAX_ROUND_DECIMALS) {
+    throw new RangeError(`roundHalfToEven decimals must be an integer in [-300, 300]; received ${String(decimals)}`)
+  }
+  if (!Number.isFinite(value) || value === 0) return value === 0 ? 0 : value
+  const sign = value < 0 ? -1 : 1
+  roundF64Buf[0] = Math.abs(value)
+  const bits = roundU64View[0] ?? 0n
+  const expBits = Number((bits >> 52n) & 0x7ffn)
+  const fracBits = bits & ((1n << 52n) - 1n)
+  const sig = expBits === 0 ? fracBits : (1n << 52n) | fracBits
+  const exp2 = expBits === 0 ? 1 - 1023 - 52 : expBits - 1023 - 52
+
+  let num = sig
+  let den = 1n
+  if (decimals >= 0) {
+    num *= 10n ** BigInt(decimals)
+  } else {
+    den *= 10n ** BigInt(-decimals)
+  }
+  if (exp2 >= 0) {
+    num <<= BigInt(exp2)
+  } else {
+    den <<= BigInt(-exp2)
+  }
+
+  let quotient = num / den
+  if (den > 1n) {
+    const rem = num % den
+    const twiceRem = rem * 2n
+    if (twiceRem > den || (twiceRem === den && (quotient & 1n) === 1n)) {
+      quotient += 1n
+    }
+  }
+  if (quotient === 0n) return 0
+
+  const expSuffix = decimals >= 0 ? `e-${decimals}` : `e+${-decimals}`
+  const rounded = Number(`${sign < 0 ? '-' : ''}${quotient.toString()}${expSuffix}`)
+  return rounded === 0 ? 0 : rounded
+}
+
+const medianFinite = (values: readonly number[]): number => {
+  const finite: number[] = []
+  for (const v of values) {
+    if (Number.isFinite(v)) finite.push(v)
+  }
+  if (finite.length === 0) return Number.NaN
+  finite.sort((a, b) => a - b)
+  const mid = Math.floor(finite.length / 2)
+  const hi = finite[mid]
+  if (hi === undefined) return Number.NaN
+  if (finite.length % 2 === 1) return hi
+  const lo = finite[mid - 1]
+  return lo === undefined ? hi : 0.5 * (lo + hi)
+}
+
+const meanFinite = (values: readonly number[]): number => {
+  let sum = 0
+  let count = 0
+  for (const v of values) {
+    if (Number.isFinite(v)) {
+      sum += v
+      count += 1
+    }
+  }
+  return count > 0 ? sum / count : Number.NaN
+}
+
+const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
+
+/**
+ * Cross-sectional rank normalization onto `[-1, 1]` matching `np.linspace(-1.0, 1.0, len(idx))`.
+ * Uses deterministic ascending symbol-index tie-breaking (`np.argsort(..., kind='stable')`
+ * equivalent) rather than NumPy's platform-dependent default unstable `quicksort` (did not alter
+ * the replayed 182-session authentic order streams despite bar-0 ties on 2026-08-26 and 2026-10-20).
+ */
+const rankNorm = (vals: readonly number[], ok: readonly boolean[]): number[] => {
+  const n = vals.length
+  const out = Array.from({ length: n }, (): number => Number.NaN)
+  const idx: number[] = []
+  for (let i = 0; i < n; i++) {
+    const v = vals[i]
+    if (ok[i] === true && v !== undefined && Number.isFinite(v)) idx.push(i)
+  }
+  if (idx.length < 2) return out
+  idx.sort((a, b) => {
+    const va = vals[a] ?? 0
+    const vb = vals[b] ?? 0
+    return va !== vb ? va - vb : a - b
+  })
+  const step = 2.0 / (idx.length - 1)
+  for (let r = 0; r < idx.length; r++) {
+    const pos = idx[r]
+    if (pos !== undefined) out[pos] = r === idx.length - 1 ? 1.0 : -1.0 + step * r
+  }
+  return out
+}
+
+export const usdToMicros = (priceUsd: number): bigint => BigInt(Math.max(1, Math.round(priceUsd * 1_000_000)))
+
+/**
+ * Computes ordered, Alpaca-tick-quantized bigint micros protective brackets for Bayn execution:
+ * - Enforces `>= 15bp` stop floor and `+20bp` protective stop-limit collar.
+ * - Quantizes entry limit caps INWARD (`DOWN` for LONG, `UP` for SHORT) so post-quantization
+ *   entry offsets never exceed `entryLimitSlippageBps`.
+ * - Defaults `safetyTakeProfitPriceMicros` to `null` (matching frozen Python `target_price=None`).
+ */
+export const planXenonProtectiveBracket = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly refPriceMicros: bigint
+  readonly stopBps: number
+  readonly stopLimitSlippageBps: number
+  readonly entryLimitSlippageBps: number
+  readonly safetyTakeProfitBps?: number | null
+}): XenonProtectiveBracketMicros | null => {
+  const { symbol, side, refPriceMicros, stopBps, stopLimitSlippageBps, entryLimitSlippageBps } = input
+  const safetyTpBps = input.safetyTakeProfitBps ?? null
+  if (refPriceMicros <= 0n || stopBps < 15 || stopLimitSlippageBps < 0 || entryLimitSlippageBps < 0) return null
+  const sb = BigInt(stopBps)
+  const sl = BigInt(stopLimitSlippageBps)
+  const el = BigInt(entryLimitSlippageBps)
+
+  if (side === 'LONG') {
+    const entryCapRaw = (refPriceMicros * (BPS_BIG + el)) / BPS_BIG
+    const entryLimitPriceMicros = quantizeInstrumentPriceMicros(symbol, entryCapRaw, 'DOWN')
+    const stopPriceMicros = quantizeInstrumentPriceMicros(symbol, (refPriceMicros * (BPS_BIG - sb)) / BPS_BIG, 'DOWN')
+    const stopLimitPriceMicros = quantizeInstrumentPriceMicros(
+      symbol,
+      (stopPriceMicros * (BPS_BIG - sl)) / BPS_BIG,
+      'DOWN',
+    )
+    const safetyTakeProfitPriceMicros =
+      safetyTpBps === null
+        ? null
+        : quantizeInstrumentPriceMicros(
+            symbol,
+            (entryLimitPriceMicros * (BPS_BIG + BigInt(safetyTpBps)) + BPS_BIG - 1n) / BPS_BIG,
+            'UP',
+          )
+    if (
+      stopLimitPriceMicros <= 0n ||
+      stopLimitPriceMicros > stopPriceMicros ||
+      stopPriceMicros >= entryLimitPriceMicros
+    ) {
+      return null
+    }
+    if (safetyTakeProfitPriceMicros !== null && entryLimitPriceMicros >= safetyTakeProfitPriceMicros) return null
+    return {
+      entryLimitPriceMicros,
+      stopPriceMicros,
+      stopLimitPriceMicros,
+      safetyTakeProfitPriceMicros,
+      stopDistanceBps: stopBps,
+    }
+  }
+
+  const entryCapRaw = (refPriceMicros * (BPS_BIG - el) + BPS_BIG - 1n) / BPS_BIG
+  const entryLimitPriceMicros = quantizeInstrumentPriceMicros(symbol, entryCapRaw, 'UP')
+  const stopPriceMicros = quantizeInstrumentPriceMicros(
+    symbol,
+    (refPriceMicros * (BPS_BIG + sb) + BPS_BIG - 1n) / BPS_BIG,
+    'UP',
+  )
+  const stopLimitPriceMicros = quantizeInstrumentPriceMicros(
+    symbol,
+    (stopPriceMicros * (BPS_BIG + sl) + BPS_BIG - 1n) / BPS_BIG,
+    'UP',
+  )
+  const safetyTakeProfitPriceMicros =
+    safetyTpBps === null
+      ? null
+      : quantizeInstrumentPriceMicros(
+          symbol,
+          (entryLimitPriceMicros * (BPS_BIG - BigInt(safetyTpBps))) / BPS_BIG,
+          'DOWN',
+        )
+  if (
+    entryLimitPriceMicros <= 0n ||
+    entryLimitPriceMicros >= stopPriceMicros ||
+    stopPriceMicros > stopLimitPriceMicros
+  ) {
+    return null
+  }
+  if (
+    safetyTakeProfitPriceMicros !== null &&
+    (safetyTakeProfitPriceMicros <= 0n || safetyTakeProfitPriceMicros >= entryLimitPriceMicros)
+  ) {
+    return null
+  }
+  return {
+    entryLimitPriceMicros,
+    stopPriceMicros,
+    stopLimitPriceMicros,
+    safetyTakeProfitPriceMicros,
+    stopDistanceBps: stopBps,
+  }
+}
+
+const arraysEqual = (a: readonly string[] | null, b: readonly string[]): boolean => {
+  if (a === null || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/**
+ * Pure, deterministic, zero-I/O, zero-hardcoded-ticker TypeScript port of frozen
+ * `XenonLiveTOBGrandSlamV2` (run `380d8c16` for `v2d_2phase`; run `2a6ca1bd` for `v2c_prenoon`).
+ */
+export class XenonIntradayCorePlanner {
+  readonly policy: XenonIntradayCorePolicy
+  private readonly candidateSymbolSet: ReadonlySet<string>
+  private histCloses: number[][] = []
+  private histRanges: number[][] = []
+  private histDvols: number[][] = []
+  private lastSymbols: string[] | null = null
+  private symbols: readonly XenonSymbolMeta[] = []
+  private inputSymbolCount = 0
+  private activeIndices: number[] = []
+  private prevDay: XenonPrevDaySummary | null = null
+  private equityUsd = 92_905.77
+  private flattenMin = 385
+
+  private bar0Sc: number[] | null = null
+  private f1Fired = false
+  private w1aScores = new Map<string, number>()
+  private w1bDone = false
+  private p2Done = false
+
+  constructor(policy: XenonIntradayCorePolicy) {
+    this.policy = policy
+    this.candidateSymbolSet = new Set(policy.candidateSymbols)
+  }
+
+  exportHistory(): XenonHistorySnapshot {
+    return {
+      histCloses: this.histCloses.map((row) => [...row]),
+      histRanges: this.histRanges.map((row) => [...row]),
+      histDvols: this.histDvols.map((row) => [...row]),
+      lastSymbols: this.lastSymbols === null ? null : [...this.lastSymbols],
+    }
+  }
+
+  importHistory(snapshot: XenonHistorySnapshot): void {
+    this.histCloses = snapshot.histCloses.map((row) => [...row])
+    this.histRanges = snapshot.histRanges.map((row) => [...row])
+    this.histDvols = snapshot.histDvols.map((row) => [...row])
+    this.lastSymbols = snapshot.lastSymbols === null ? null : [...snapshot.lastSymbols]
+  }
+
+  exportSessionState(): XenonSessionStateSnapshot {
+    const scores: Record<string, number> = {}
+    for (const [k, v] of this.w1aScores.entries()) scores[k] = v
+    return {
+      bar0Sc: this.bar0Sc === null ? null : [...this.bar0Sc],
+      f1Fired: this.f1Fired,
+      w1aScores: scores,
+      w1bDone: this.w1bDone,
+      p2Done: this.p2Done,
+    }
+  }
+
+  importSessionState(snapshot: XenonSessionStateSnapshot): void {
+    this.bar0Sc = snapshot.bar0Sc === null ? null : [...snapshot.bar0Sc]
+    this.f1Fired = snapshot.f1Fired
+    this.w1aScores = new Map<string, number>(Object.entries(snapshot.w1aScores))
+    this.w1bDone = snapshot.w1bDone
+    this.p2Done = snapshot.p2Done
+  }
+
+  private projectNum(arr: readonly (number | null)[] | undefined): number[] {
+    if (arr === undefined || arr.length !== this.inputSymbolCount) return []
+    return this.activeIndices.map((idx) => toNum(arr[idx]))
+  }
+
+  private projectBool(arr: readonly boolean[] | undefined): boolean[] {
+    if (arr === undefined || arr.length !== this.inputSymbolCount) return []
+    return this.activeIndices.map((idx) => arr[idx] === true)
+  }
+
+  private projectMatrix(
+    arr: readonly (readonly (number | null)[])[] | undefined,
+  ): readonly (readonly (number | null)[])[] {
+    if (arr === undefined || arr.length !== this.inputSymbolCount) return []
+    return this.activeIndices.map((idx) => arr[idx] ?? [])
+  }
+
+  onSessionStart(input: XenonSessionStartInput): void {
+    this.inputSymbolCount = input.symbols.length
+    const activeIndices: number[] = []
+    const filteredSymbols: XenonSymbolMeta[] = []
+    for (let i = 0; i < input.symbols.length; i++) {
+      const meta = input.symbols[i]
+      if (meta !== undefined && meta.candidateSymbol !== false && this.candidateSymbolSet.has(meta.symbol)) {
+        activeIndices.push(i)
+        filteredSymbols.push(meta)
+      }
+    }
+    this.activeIndices = activeIndices
+    const names = filteredSymbols.map((s) => s.symbol)
+
+    if (input.hasPrevDay && input.prevDay !== null) {
+      const prevClose = input.prevDay.close
+      const prevRange = input.prevDay.rangeBps
+      this.prevDay = {
+        close:
+          prevClose !== null && prevClose.length === this.inputSymbolCount
+            ? activeIndices.map((idx) => prevClose[idx] ?? null)
+            : null,
+        rangeBps:
+          prevRange !== null && prevRange.length === this.inputSymbolCount
+            ? activeIndices.map((idx) => prevRange[idx] ?? null)
+            : null,
+      }
+    } else {
+      this.prevDay = null
+    }
+
+    if (!input.hasPrevDay || !arraysEqual(this.lastSymbols, names)) {
+      this.histCloses = []
+      this.histRanges = []
+      this.histDvols = []
+    }
+    this.lastSymbols = names
+    this.symbols = filteredSymbols
+    this.equityUsd = input.equityUsd
+    this.flattenMin = Math.max(
+      1,
+      input.totalMinutes - Math.max(input.flattenBeforeCloseMinutes, this.policy.hardFlatBeforeCloseMinutes),
+    )
+    this.bar0Sc = null
+    this.f1Fired = false
+    this.w1aScores = new Map<string, number>()
+    this.w1bDone = false
+    this.p2Done = false
+  }
+
+  onSessionEnd(summary: XenonSessionEndInput): void {
+    const closes = this.projectNum(summary.closes)
+    const ranges = this.projectNum(summary.rangeBps)
+    const volumes = this.projectNum(summary.volumes)
+    this.histCloses.push(closes)
+    if (this.histCloses.length > this.policy.lookbackSessions) this.histCloses.shift()
+    this.histRanges.push(ranges)
+    if (this.histRanges.length > this.policy.lookbackSessions) this.histRanges.shift()
+    if (volumes.length === closes.length) {
+      const dv = closes.map((c, i) => {
+        const v = volumes[i]
+        return v !== undefined ? v * c : Number.NaN
+      })
+      this.histDvols.push(dv)
+      if (this.histDvols.length > this.policy.lookbackSessions) this.histDvols.shift()
+    }
+  }
+
+  private atr10Bps(nSym: number): number[] {
+    if (this.histRanges.length > 0) {
+      const tail = this.histRanges.slice(-this.policy.atrLookbackSessions)
+      const firstLen = tail[0]?.length ?? 0
+      if (firstLen === nSym) {
+        const out = Array.from({ length: nSym }, (): number => 240.0)
+        for (let si = 0; si < nSym; si++) {
+          const col: number[] = []
+          for (const row of tail) {
+            const v = row[si]
+            if (v !== undefined && Number.isFinite(v)) col.push(v)
+          }
+          const med = medianFinite(col)
+          out[si] = Number.isFinite(med) && med > 20.0 ? med : 240.0
+        }
+        return out
+      }
+    }
+    if (this.prevDay !== null && this.prevDay.rangeBps !== null && this.prevDay.rangeBps.length === nSym) {
+      return this.prevDay.rangeBps.map((raw) => {
+        const r = toNum(raw)
+        return Number.isFinite(r) && r > 20.0 ? r : 240.0
+      })
+    }
+    return Array.from({ length: nSym }, (): number => 240.0)
+  }
+
+  private dvol10(nSym: number): number[] {
+    if (this.histDvols.length > 0) {
+      const tail = this.histDvols.slice(-this.policy.dvolLookbackSessions)
+      const firstLen = tail[0]?.length ?? 0
+      if (firstLen === nSym) {
+        const out = Array.from({ length: nSym }, (): number => 0.0)
+        for (let si = 0; si < nSym; si++) {
+          const col: number[] = []
+          for (const row of tail) {
+            const v = row[si]
+            if (v !== undefined && Number.isFinite(v)) col.push(v)
+          }
+          const med = medianFinite(col)
+          out[si] = Number.isFinite(med) && med > 0.0 ? med : 0.0
+        }
+        return out
+      }
+    }
+    return Array.from({ length: nSym }, (): number => 0.0)
+  }
+
+  private volScale(atr: readonly number[]): number {
+    const mktVol = medianFinite(atr)
+    if (Number.isFinite(mktVol) && mktVol > 40.0) {
+      return clip(this.policy.volTargetBps / mktVol, this.policy.volScaleMin, this.policy.volScaleMax)
+    }
+    return 1.0
+  }
+
+  private ens235CumMedBps(): number | null {
+    const vals: number[] = []
+    const len = this.histCloses.length
+    for (const k of [2, 3, 5] as const) {
+      if (len >= k + 1) {
+        const cNow = this.histCloses[len - 1]
+        const cOld = this.histCloses[len - (k + 1)]
+        if (cNow !== undefined && cOld !== undefined && cNow.length === cOld.length) {
+          const rets: number[] = []
+          for (let i = 0; i < cNow.length; i++) {
+            const cn = cNow[i]
+            const co = cOld[i]
+            if (cn !== undefined && co !== undefined && Number.isFinite(cn) && Number.isFinite(co) && co > 0.0) {
+              rets.push((cn / co - 1.0) * 1e4)
+            }
+          }
+          if (rets.length >= 6) {
+            const med = medianFinite(rets)
+            if (Number.isFinite(med)) vals.push(med)
+          }
+        }
+      }
+    }
+    return vals.length > 0 ? meanFinite(vals) : null
+  }
+
+  private makeEnterOrder(
+    sym: string,
+    sideNum: 1 | -1,
+    notionalUsd: number,
+    refPx: number,
+    holdMinutes: number,
+    tag: string,
+    stopBps: number,
+  ): XenonPlannedEnterOrder | null {
+    if (!Number.isFinite(refPx) || refPx <= 0.0) return null
+    const stopPct = stopBps / 10_000
+    const stopPrice = roundHalfToEven(refPx * (1.0 - sideNum * stopPct), 4)
+    const riskCap = ((this.policy.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
+    const capped = Math.min(notionalUsd, riskCap)
+    if (capped < this.policy.minOrderNotionalUsd) return null
+    const side: XenonOrderSide = sideNum > 0 ? 'LONG' : 'SHORT'
+    const bracketMicros = planXenonProtectiveBracket({
+      symbol: sym,
+      side,
+      refPriceMicros: usdToMicros(refPx),
+      stopBps,
+      stopLimitSlippageBps: this.policy.protectiveStopLimitSlippageBps,
+      entryLimitSlippageBps: this.policy.maximumEntryLimitSlippageBps,
+    })
+    if (bracketMicros === null) return null
+    return {
+      action: 'ENTER',
+      symbol: sym,
+      side,
+      notionalUsd: roundHalfToEven(capped, 2),
+      stopPrice,
+      maxHoldMinutes: holdMinutes,
+      tag,
+      bracketMicros,
+    }
+  }
+
+  private rankEtfs(
+    cm: readonly number[],
+    vm: readonly number[],
+    valM: readonly boolean[],
+    dvol: readonly number[],
+  ): { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] {
+    const cands: { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] = []
+    for (let si = 0; si < this.symbols.length; si++) {
+      const meta = this.symbols[si]
+      if (meta === undefined || meta.cluster !== 'BROAD_INDEX' || meta.candidateSymbol === false) continue
+      if (valM[si] !== true) continue
+      const px = cm[si]
+      if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
+      const vol = vm[si]
+      const barDv = vol !== undefined && Number.isFinite(vol) ? px * Math.max(vol, 0.0) : 0.0
+      const dv = dvol[si] ?? 0.0
+      const histDv = dv > 0.0 ? dv : barDv
+      cands.push({ si, sym: meta.symbol, histDv, px })
+    }
+    cands.sort((a, b) => {
+      if (b.histDv !== a.histDv) return b.histDv - a.histDv
+      return b.sym > a.sym ? 1 : b.sym < a.sym ? -1 : 0
+    })
+    return cands
+  }
+
+  private rankSemis(
+    cm: readonly number[],
+    valM: readonly boolean[],
+    atr: readonly number[],
+  ): { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] {
+    const cands: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
+    for (let si = 0; si < this.symbols.length; si++) {
+      const meta = this.symbols[si]
+      if (meta === undefined || meta.cluster !== 'SEMICONDUCTORS' || meta.candidateSymbol === false) continue
+      if (valM[si] !== true) continue
+      const px = cm[si]
+      if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
+      if (meta.baseHalfSpreadBps <= this.policy.maxSemiHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
+        const atrSi = atr[si] ?? 240.0
+        const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
+        cands.push({ si, sym: meta.symbol, score, px })
+      }
+    }
+    cands.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
+    return cands
+  }
+
+  onBar(m: number, input: XenonBarInput): XenonPlannedOrder[] {
+    const nSym = this.symbols.length
+    const orders: XenonPlannedOrder[] = []
+    const positions = input.positions.filter((pos) => this.candidateSymbolSet.has(pos.symbol))
+
+    if (
+      this.policy.enableP2Mid &&
+      m === Math.min(this.policy.p2MidExitMinute, this.flattenMin - 5) &&
+      positions.length > 0 &&
+      this.p2Done
+    ) {
+      return positions.map((pos) => ({ action: 'EXIT' as const, symbol: pos.symbol, tag: 'P2_EXIT' }))
+    }
+
+    if (m === 0) {
+      const o0 = this.projectNum(input.o0)
+      const c0 = this.projectNum(input.c0)
+      const val0 = this.projectBool(input.val0)
+      if (o0.length !== nSym || c0.length !== nSym || val0.length !== nSym) return orders
+      const ok0 = Array.from({ length: nSym }, (): boolean => false)
+      for (let i = 0; i < nSym; i++) {
+        const oi = o0[i]
+        const ci = c0[i]
+        ok0[i] =
+          val0[i] === true &&
+          oi !== undefined &&
+          ci !== undefined &&
+          Number.isFinite(oi) &&
+          Number.isFinite(ci) &&
+          oi > 0.0
+      }
+
+      const pr = Array.from({ length: nSym }, (): number => 200.0)
+      if (this.prevDay !== null && this.prevDay.rangeBps !== null && this.prevDay.rangeBps.length === nSym) {
+        for (let i = 0; i < nSym; i++) {
+          const r = toNum(this.prevDay.rangeBps[i])
+          pr[i] = Number.isFinite(r) && r > 0.0 ? clip(r, 60.0, 600.0) : 200.0
+        }
+      } else if (this.histRanges.length > 0) {
+        const tail = this.histRanges.slice(-this.policy.atrLookbackSessions)
+        if ((tail[0]?.length ?? 0) === nSym) {
+          for (let i = 0; i < nSym; i++) {
+            const col: number[] = []
+            for (const row of tail) {
+              const v = row[i]
+              if (v !== undefined && Number.isFinite(v)) col.push(v)
+            }
+            const mn = meanFinite(col)
+            pr[i] = Number.isFinite(mn) && mn > 0.0 ? clip(mn, 60.0, 600.0) : 200.0
+          }
+        }
+      }
+
+      const b0 = Array.from({ length: nSym }, (): number => Number.NaN)
+      for (let i = 0; i < nSym; i++) {
+        if (ok0[i] === true) {
+          const oi = o0[i] ?? 0
+          const ci = c0[i] ?? 0
+          b0[i] = (ci / Math.max(oi, 1e-6) - 1.0) * 1e4
+        }
+      }
+
+      const c0Pc = [...b0]
+      if (this.prevDay !== null && this.prevDay.close !== null && this.prevDay.close.length === nSym) {
+        for (let i = 0; i < nSym; i++) {
+          const pc = toNum(this.prevDay.close[i])
+          const ci = c0[i] ?? 0
+          if (ok0[i] === true && Number.isFinite(pc) && pc > 0.0) {
+            c0Pc[i] = (ci / Math.max(pc, 1e-6) - 1.0) * 1e4
+          }
+        }
+      }
+
+      const ratio1 = c0Pc.map((v, i) => v / (pr[i] ?? 200.0))
+      const ratio2 = b0.map((v, i) => v / (pr[i] ?? 200.0))
+      const rn1 = rankNorm(ratio1, ok0)
+      const rn2 = rankNorm(ratio2, ok0)
+      this.bar0Sc = rn1.map((v, i) => 0.5 * v + 0.5 * (rn2[i] ?? Number.NaN))
+      return orders
+    }
+
+    if (m === 1 && positions.length === 0 && m < Math.min(150, this.flattenMin - 10)) {
+      const o0 = this.projectNum(input.o0)
+      const cm = this.projectNum(input.cm)
+      const vm = this.projectNum(input.vm)
+      const val0 = this.projectBool(input.val0)
+      const valM = this.projectBool(input.valM)
+      if (o0.length !== nSym || cm.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
+
+      const okOpen = Array.from({ length: nSym }, (): boolean => false)
+      let okCount = 0
+      const obBps = Array.from({ length: nSym }, (): number => Number.NaN)
+      for (let i = 0; i < nSym; i++) {
+        const oi = o0[i]
+        const ci = cm[i]
+        const valid =
+          val0[i] === true &&
+          valM[i] === true &&
+          oi !== undefined &&
+          ci !== undefined &&
+          Number.isFinite(oi) &&
+          Number.isFinite(ci) &&
+          oi > 0.0 &&
+          ci > 0.0
+        okOpen[i] = valid
+        if (valid) {
+          okCount += 1
+          obBps[i] = (ci / oi - 1.0) * 1e4
+        }
+      }
+      if (okCount < 6) return orders
+
+      const mktOb = meanFinite(obBps)
+      const mac = this.ens235CumMedBps()
+      const atr = this.atr10Bps(nSym)
+      const dv = this.dvol10(nSym)
+      const vsc = this.volScale(atr)
+
+      if (
+        mac !== null &&
+        Math.abs(mac) >= this.policy.macroMinBps &&
+        mac * mktOb > 0.0 &&
+        Math.abs(mktOb) >= this.policy.openMinBps
+      ) {
+        this.f1Fired = true
+        const dm: 1 | -1 = mac > 0.0 ? 1 : -1
+        let counter = 0.0
+        const megas: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
+        for (let si = 0; si < nSym; si++) {
+          const meta = this.symbols[si]
+          if (meta === undefined || meta.cluster !== 'MEGACAP_TECH' || meta.candidateSymbol === false) continue
+          if (okOpen[si] !== true) continue
+          if (meta.baseHalfSpreadBps <= this.policy.maxMegaHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
+            const ob = obBps[si] ?? 0.0
+            const px = cm[si] ?? 0.0
+            megas.push({ si, sym: meta.symbol, score: -dm * ob, px })
+          }
+        }
+        if (megas.length > 0) {
+          megas.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
+          const topMega = megas[0]
+          if (topMega !== undefined) {
+            const o = this.makeEnterOrder(
+              topMega.sym,
+              dm === 1 ? -1 : 1,
+              this.policy.f1EquityCapUsd * vsc,
+              topMega.px,
+              this.policy.preNoonHoldMinutes,
+              'F1_MEGA_HEDGE',
+              this.policy.f1StopBps,
+            )
+            if (o !== null) {
+              orders.push(o)
+              counter = o.notionalUsd
+            }
+          }
+        }
+
+        const semis = this.rankSemis(cm, valM, atr)
+        const etfs = this.rankEtfs(cm, vm, valM, dv)
+        const chosen: { readonly sym: string; readonly px: number; readonly isEtf: boolean }[] = semis
+          .slice(0, 2)
+          .map((x) => ({ sym: x.sym, px: x.px, isEtf: false }))
+        const topEtf = etfs[0]
+        if (topEtf !== undefined) chosen.push({ sym: topEtf.sym, px: topEtf.px, isEtf: true })
+
+        const budget = 0.96 * this.equityUsd + counter
+        let used = 0.0
+        for (const leg of chosen) {
+          const capS = (leg.isEtf ? this.policy.etfCapUsd : this.policy.f1EquityCapUsd) * vsc
+          const nU = Math.min(capS, budget - used, 1.75 * this.equityUsd - counter - used)
+          const o = this.makeEnterOrder(
+            leg.sym,
+            dm,
+            nU,
+            leg.px,
+            this.policy.preNoonHoldMinutes,
+            leg.isEtf ? 'F1_DIR_ETF' : 'F1_DIR_SEMI',
+            leg.isEtf ? this.policy.etfStopBps : this.policy.f1StopBps,
+          )
+          if (o !== null) {
+            orders.push(o)
+            used += o.notionalUsd
+          }
+        }
+        return orders
+      }
+
+      if (this.bar0Sc !== null) {
+        const sc = this.bar0Sc
+        const nonEtfAtrs: number[] = []
+        for (let si = 0; si < nSym; si++) {
+          const meta = this.symbols[si]
+          const atrSi = atr[si]
+          if (
+            meta !== undefined &&
+            meta.cluster !== 'BROAD_INDEX' &&
+            meta.candidateSymbol !== false &&
+            atrSi !== undefined
+          ) {
+            nonEtfAtrs.push(atrSi)
+          }
+        }
+        const atrCap = nonEtfAtrs.length > 0 ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs) : 500.0
+        const elig: number[] = []
+        for (let si = 0; si < nSym; si++) {
+          const meta = this.symbols[si]
+          const scSi = sc[si]
+          const atrSi = atr[si]
+          if (
+            meta !== undefined &&
+            meta.cluster !== 'BROAD_INDEX' &&
+            meta.candidateSymbol !== false &&
+            okOpen[si] === true &&
+            scSi !== undefined &&
+            Number.isFinite(scSi) &&
+            atrSi !== undefined &&
+            meta.baseHalfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
+            meta.tobUsd >= this.policy.minTobUsd &&
+            atrSi <= atrCap
+          ) {
+            elig.push(si)
+          }
+        }
+        if (elig.length >= 4) {
+          elig.sort((a, b) => {
+            const sa = sc[a] ?? 0
+            const sb = sc[b] ?? 0
+            return sb !== sa ? sb - sa : a - b
+          })
+          const longs: number[] = []
+          const shorts: number[] = []
+          const clL = new Map<string, number>()
+          const clS = new Map<string, number>()
+          for (const si of elig) {
+            const cl = this.symbols[si]?.cluster ?? 'OTHER'
+            const cnt = clL.get(cl) ?? 0
+            if (cnt < 2) {
+              longs.push(si)
+              clL.set(cl, cnt + 1)
+            }
+            if (longs.length === 2) break
+          }
+          const lset = new Set(longs)
+          for (let idx = elig.length - 1; idx >= 0; idx--) {
+            const si = elig[idx]
+            if (si === undefined || lset.has(si)) continue
+            const cl = this.symbols[si]?.cluster ?? 'OTHER'
+            const cnt = clS.get(cl) ?? 0
+            if (cnt < 2) {
+              shorts.push(si)
+              clS.set(cl, cnt + 1)
+            }
+            if (shorts.length === 2) break
+          }
+          if (longs.length === 2 && shorts.length === 2) {
+            const groups: readonly (readonly [1 | -1, readonly number[], string])[] = [
+              [1, longs, 'F3_W1A_L'],
+              [-1, shorts, 'F3_W1A_S'],
+            ]
+            for (const [sd, arr, tag] of groups) {
+              for (const si of arr) {
+                const sym = this.symbols[si]?.symbol
+                const px = cm[si]
+                const scSi = sc[si]
+                if (sym === undefined || px === undefined || scSi === undefined) continue
+                this.w1aScores.set(sym, scSi)
+                const o = this.makeEnterOrder(
+                  sym,
+                  sd,
+                  this.policy.f3EquityCapUsd,
+                  px,
+                  this.policy.preNoonHoldMinutes,
+                  tag,
+                  this.policy.f3StopBps,
+                )
+                if (o !== null) orders.push(o)
+              }
+            }
+          }
+        }
+      }
+      return orders
+    }
+
+    if (m === 29 && !this.f1Fired && !this.w1bDone && this.flattenMin - m >= 45) {
+      this.w1bDone = true
+      const o0 = this.projectNum(input.o0)
+      const cs = this.projectMatrix(input.closes0to29)
+      const vm = this.projectNum(input.vm)
+      const val0 = this.projectBool(input.val0)
+      const valM = this.projectBool(input.valM)
+      if (o0.length !== nSym || cs.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
+
+      const ers: number[] = []
+      const cm29 = Array.from({ length: nSym }, (): number => Number.NaN)
+      for (let i = 0; i < nSym; i++) {
+        const rowRaw = cs[i]
+        const oi = o0[i]
+        if (rowRaw === undefined || rowRaw.length < 30) continue
+        const row = rowRaw.slice(0, 30).map(toNum)
+        const lastC = row[29]
+        if (lastC !== undefined) cm29[i] = lastC
+        if (
+          val0[i] === true &&
+          valM[i] === true &&
+          oi !== undefined &&
+          Number.isFinite(oi) &&
+          oi > 0.0 &&
+          row.every((v) => Number.isFinite(v))
+        ) {
+          const cFirst = row[0] ?? 0
+          const cLast = row[29] ?? 0
+          let path = Math.abs(cFirst - oi) + 1e-6
+          for (let t = 1; t < 30; t++) {
+            path += Math.abs((row[t] ?? 0) - (row[t - 1] ?? 0))
+          }
+          ers.push((cLast - oi) / path)
+        }
+      }
+      if (ers.length > 0) {
+        const mktEr = meanFinite(ers)
+        if (Number.isFinite(mktEr) && Math.abs(mktEr) > 1e-6) {
+          const dAm: 1 | -1 = mktEr > 0.0 ? -1 : 1
+          const activeBySym = new Map<string, XenonOpenPosition>()
+          for (const pos of positions) activeBySym.set(pos.symbol, pos)
+          const domOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === dAm).map((p) => p.symbol)
+          let oppOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === -dAm).map((p) => p.symbol)
+          if (oppOpen.length >= 2) {
+            oppOpen.sort((a, b) => {
+              const sa = -dAm * (this.w1aScores.get(a) ?? 0.0)
+              const sb = -dAm * (this.w1aScores.get(b) ?? 0.0)
+              return sb - sa
+            })
+            const dropSym = oppOpen[oppOpen.length - 1]
+            if (dropSym !== undefined) {
+              orders.push({ action: 'EXIT', symbol: dropSym, tag: 'F3_W1B_DROP' })
+              oppOpen = oppOpen.slice(0, -1)
+            }
+          }
+          let domV = 0.0
+          for (const s of domOpen) {
+            const p = activeBySym.get(s)
+            if (p !== undefined) domV += Math.abs(p.shares * p.markPrice)
+          }
+          let oppV = 0.0
+          for (const s of oppOpen) {
+            const p = activeBySym.get(s)
+            if (p !== undefined) oppV += Math.abs(p.shares * p.markPrice)
+          }
+          const remG = Math.max(0.0, 1.75 * this.equityUsd - (domV + oppV))
+          const remN = Math.max(0.0, 0.95 * this.equityUsd - (domV - oppV))
+          const dv = this.dvol10(nSym)
+          const etfs = this.rankEtfs(cm29, vm, valM, dv).filter((e) => !activeBySym.has(e.sym))
+          const topEtf = etfs[0]
+          if (topEtf !== undefined) {
+            const qNot = Math.min(this.policy.etfCapUsd, remG, remN)
+            const o = this.makeEnterOrder(
+              topEtf.sym,
+              dAm,
+              qNot,
+              topEtf.px,
+              Math.min(90, this.policy.preNoonHoldMinutes - 28),
+              'F3_W1B_ETF',
+              this.policy.etfStopBps,
+            )
+            if (o !== null) orders.push(o)
+          }
+        }
+      }
+      return orders
+    }
+
+    if (
+      this.policy.enableP2Mid &&
+      m === this.policy.p2MidEntryMinute &&
+      !this.p2Done &&
+      m < this.flattenMin - 30 &&
+      positions.length === 0
+    ) {
+      this.p2Done = true
+      const cm = this.projectNum(input.cm)
+      const vm = this.projectNum(input.vm)
+      const c150 = this.projectNum(input.c150)
+      const valM = this.projectBool(input.valM)
+      const val150 = this.projectBool(input.val150)
+      if (cm.length !== nSym || c150.length !== nSym || valM.length !== nSym || val150.length !== nSym) return orders
+
+      const atr = this.atr10Bps(nSym)
+      const dv = this.dvol10(nSym)
+      const vsc = this.volScale(atr)
+      const etfs = this.rankEtfs(cm, vm, valM, dv)
+
+      let rqBps = 0.0
+      const topEtf = etfs[0]
+      if (topEtf !== undefined) {
+        const qi = topEtf.si
+        const c150Q = c150[qi]
+        const cmQ = cm[qi]
+        if (
+          val150[qi] === true &&
+          c150Q !== undefined &&
+          cmQ !== undefined &&
+          Number.isFinite(c150Q) &&
+          c150Q > 0.0 &&
+          Number.isFinite(cmQ)
+        ) {
+          rqBps = (cmQ / c150Q - 1.0) * 1e4
+        } else {
+          const rets: number[] = []
+          for (let i = 0; i < nSym; i++) {
+            const a = c150[i]
+            const b = cm[i]
+            if (
+              val150[i] === true &&
+              valM[i] === true &&
+              a !== undefined &&
+              b !== undefined &&
+              Number.isFinite(a) &&
+              Number.isFinite(b) &&
+              a > 0.0
+            ) {
+              rets.push((b / a - 1.0) * 1e4)
+            }
+          }
+          const med = medianFinite(rets)
+          rqBps = Number.isFinite(med) ? med : 0.0
+        }
+      } else {
+        const rets: number[] = []
+        for (let i = 0; i < nSym; i++) {
+          const a = c150[i]
+          const b = cm[i]
+          if (
+            val150[i] === true &&
+            valM[i] === true &&
+            a !== undefined &&
+            b !== undefined &&
+            Number.isFinite(a) &&
+            Number.isFinite(b) &&
+            a > 0.0
+          ) {
+            rets.push((b / a - 1.0) * 1e4)
+          }
+        }
+        const med = medianFinite(rets)
+        rqBps = Number.isFinite(med) ? med : 0.0
+      }
+
+      if (Math.abs(rqBps) >= this.policy.p2MidMinReturnBps) {
+        const side: 1 | -1 = rqBps > 0.0 ? 1 : -1
+        const semis = this.rankSemis(cm, valM, atr)
+        const budget = 0.96 * this.equityUsd
+        let used = 0.0
+        for (const s of semis.slice(0, 2)) {
+          const nU = Math.min(this.policy.p2EquityCapUsd * vsc, budget - used)
+          const o = this.makeEnterOrder(
+            s.sym,
+            side,
+            nU,
+            s.px,
+            this.policy.p2MidHoldMinutes,
+            'P2_MID_SEMI',
+            this.policy.p2StopBps,
+          )
+          if (o !== null) {
+            orders.push(o)
+            used += o.notionalUsd
+          }
+        }
+        if (topEtf !== undefined) {
+          const nU = Math.min(this.policy.etfCapUsd * vsc, budget - used)
+          const o = this.makeEnterOrder(
+            topEtf.sym,
+            side,
+            nU,
+            topEtf.px,
+            this.policy.p2MidHoldMinutes,
+            'P2_MID_ETF',
+            this.policy.etfStopBps,
+          )
+          if (o !== null) {
+            orders.push(o)
+            used += o.notionalUsd
+          }
+        }
+      }
+      return orders
+    }
+
+    return orders
+  }
+}
