@@ -56,12 +56,19 @@ export interface LiveSessionSummaryForComparison {
     readonly roundTrip: { readonly samples: number; readonly meanBps: number | null; readonly medianBps: number | null }
     readonly entries: number
     readonly fills: number
+    readonly nonFlatEodPositions?: number
   }
   readonly evidence: {
     readonly openingEquityMicros: string | null
     readonly reconciliationExact: boolean | null
     readonly pendingFees: number
+    readonly eodEvidence: boolean
+    readonly unresolvedOrders: number
+    readonly unresolvedFills: number
+    readonly unverifiedDecisions: number
+    readonly missingFillEvents: number
   }
+  readonly entries?: readonly { readonly side: 'BUY' | 'SELL' }[]
   readonly byTag?: readonly {
     readonly tag: string
     readonly fills: number
@@ -70,7 +77,11 @@ export interface LiveSessionSummaryForComparison {
   readonly skipAttribution?: {
     readonly totalSkipped: number
     readonly byReason: Readonly<Record<string, number>>
-    readonly legs: readonly { readonly side: 'BUY' | 'SELL'; readonly reason: string }[]
+    readonly legs: readonly {
+      readonly side: 'BUY' | 'SELL'
+      readonly reason: string
+      readonly stage?: 'PRE_SUBMIT' | 'POST_SUBMIT'
+    }[]
   }
   readonly executionLatency?: {
     readonly submitToAckMs: { readonly samples: number; readonly p95Ms: number | null }
@@ -168,6 +179,16 @@ export const compareLiveVsShadowChallengers = (
         protocolSchemaVersion: receipt.protocolSchemaVersion,
       })
     }
+    const existingReceipt = byDate.get(receipt.sessionDate)
+    if (existingReceipt !== undefined) {
+      if (existingReceipt.contentHash !== receipt.contentHash) {
+        return Result.fail({
+          _tag: 'ShadowComparisonError',
+          message: `Conflicting shadow receipts for ${receipt.challengerId} on ${receipt.sessionDate}`,
+        })
+      }
+      continue
+    }
     byDate.set(receipt.sessionDate, receipt)
   }
 
@@ -227,8 +248,14 @@ export const compareLiveVsShadowChallengers = (
     const liveEquity = live.evidence.openingEquityMicros !== null ? BigInt(live.evidence.openingEquityMicros) : 0n
     const liveSettled =
       live.metrics.netRealizedMicros !== null &&
+      live.evidence.eodEvidence &&
       live.evidence.reconciliationExact === true &&
       live.evidence.pendingFees === 0 &&
+      live.evidence.unresolvedOrders === 0 &&
+      live.evidence.unresolvedFills === 0 &&
+      live.evidence.unverifiedDecisions === 0 &&
+      live.evidence.missingFillEvents === 0 &&
+      (live.metrics.nonFlatEodPositions ?? 0) === 0 &&
       liveEquity > 0n
     const liveNet = liveSettled ? BigInt(live.metrics.netRealizedMicros ?? '0') : null
 
@@ -359,7 +386,13 @@ export const buildSelfLearningFeedbackReceipt = (input: {
     }
     if (session.skipAttribution !== undefined) {
       shortBidDepthSkips += session.skipAttribution.byReason['SHORT_BID_DEPTH'] ?? 0
-      totalShortSkipsAndEntries += session.skipAttribution.legs.filter((leg) => leg.side === 'SELL').length
+      if (session.entries !== undefined) {
+        totalShortSkipsAndEntries +=
+          session.entries.filter((entry) => entry.side === 'SELL').length +
+          session.skipAttribution.legs.filter((leg) => leg.side === 'SELL' && leg.stage === 'PRE_SUBMIT').length
+      } else {
+        totalShortSkipsAndEntries += session.skipAttribution.legs.filter((leg) => leg.side === 'SELL').length
+      }
     }
     if (session.executionLatency !== undefined) {
       const submitAck = session.executionLatency.submitToAckMs

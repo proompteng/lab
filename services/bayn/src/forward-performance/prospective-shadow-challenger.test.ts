@@ -30,8 +30,14 @@ const makeLiveSession = (
     openingEquityMicros: '100000000000',
     reconciliationExact: true,
     pendingFees: 0,
+    eodEvidence: true,
+    unresolvedOrders: 0,
+    unresolvedFills: 0,
+    unverifiedDecisions: 0,
+    missingFillEvents: 0,
     ...overrides.evidence,
   },
+  ...(overrides.entries === undefined ? {} : { entries: overrides.entries }),
   ...(overrides.byTag === undefined ? {} : { byTag: overrides.byTag }),
   ...(overrides.skipAttribution === undefined ? {} : { skipAttribution: overrides.skipAttribution }),
   ...(overrides.executionLatency === undefined ? {} : { executionLatency: overrides.executionLatency }),
@@ -72,7 +78,29 @@ describe('prospective-shadow-challenger', () => {
       makeLiveSession('2026-12-21', '100000000'),
       makeLiveSession('2026-12-22', '50000000'),
       makeLiveSession('2026-12-23', null, {
-        evidence: { openingEquityMicros: '100000000000', reconciliationExact: false, pendingFees: 1 },
+        evidence: {
+          openingEquityMicros: '100000000000',
+          reconciliationExact: false,
+          pendingFees: 1,
+          eodEvidence: false,
+          unresolvedOrders: 0,
+          unresolvedFills: 0,
+          unverifiedDecisions: 0,
+          missingFillEvents: 0,
+        },
+      }),
+      makeLiveSession('2026-12-24', '90000000', {
+        metrics: {
+          netRealizedMicros: '90000000',
+          entryFillRate: 1,
+          collarMissRate: 0,
+          entryVsSignal: { samples: 1, meanBps: 1, medianBps: 1 },
+          entryVsReference: { samples: 1, meanBps: 1, medianBps: 1 },
+          roundTrip: { samples: 1, meanBps: 2, medianBps: 2 },
+          entries: 1,
+          fills: 1,
+          nonFlatEodPositions: 1,
+        },
       }),
     ]
     const challengers = [
@@ -85,12 +113,12 @@ describe('prospective-shadow-challenger', () => {
     expect(result.schemaVersion).toBe('bayn.prospective-shadow-comparison.v1')
     expect(result.mode).toBe('shadow')
     expect(result.grantsLiveCapitalAuthority).toBe(false)
-    expect(result.totalLiveSessions).toBe(3)
+    expect(result.totalLiveSessions).toBe(4)
     expect(result.challengers).toHaveLength(2)
 
     const v57 = result.challengers.find((c) => c.challengerId === 'jev-v57-shadow')!
     expect(v57.matchedSessions).toBe(2)
-    expect(v57.incompleteSessions).toBe(1)
+    expect(v57.incompleteSessions).toBe(2)
     expect(v57.cumulativeLiveNetMicros).toBe('150000000')
     expect(v57.cumulativeChallengerNetMicros).toBe('400000000')
     expect(v57.cumulativeExcessNetMicros).toBe('250000000')
@@ -138,5 +166,37 @@ describe('prospective-shadow-challenger', () => {
     expect(codes).toContain('IMPLEMENTATION_SHORTFALL_DRIFT')
     expect(codes).toContain('LATENCY_BUDGET_BREACH')
     expect(codes).toContain('TAG_NEGATIVE_EXPECTANCY_WATCH')
+  })
+
+  test('rejects conflicting duplicate challenger receipts and includes admitted shorts in starvation denominator', () => {
+    const live = [makeLiveSession('2026-12-21', '100000000')]
+    const a = makeChallenger('jev-v57-shadow', '2026-12-21', '100000000')
+    const b = makeChallenger('jev-v57-shadow', '2026-12-21', '200000000')
+    // Exact duplicate deduplicates cleanly; conflicting hash fails closed.
+    expect(Result.isSuccess(compareLiveVsShadowChallengers(live, [a, a]))).toBe(true)
+    expect(Result.isFailure(compareLiveVsShadowChallengers(live, [a, b]))).toBe(true)
+
+    const healthyShorts = [
+      makeLiveSession('2026-12-21', '10000000', {
+        entries: [
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+          { side: 'SELL' },
+        ],
+        skipAttribution: {
+          totalSkipped: 1,
+          byReason: { SHORT_BID_DEPTH: 1 },
+          legs: [{ side: 'SELL', reason: 'SHORT_BID_DEPTH', stage: 'PRE_SUBMIT' }],
+        },
+      }),
+    ]
+    const feedback = Result.getOrThrow(buildSelfLearningFeedbackReceipt({ liveSessions: healthyShorts }))
+    expect(feedback.signals.some((s) => s.code === 'SHORT_BID_DEPTH_STARVATION')).toBe(false)
   })
 })

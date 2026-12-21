@@ -103,6 +103,8 @@ export interface XenonTheoreticalLeg {
   readonly exitReason: 'STOP' | 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
   readonly shares: string
   readonly entryPriceMicros: string
+  readonly signalPriceMicros: string | null
+  readonly entryVsSignalBps: number | null
   readonly exitPriceMicros: string
   readonly grossPnlMicros: string
   readonly feesMicros: string
@@ -205,6 +207,7 @@ interface ActiveSimPosition {
   readonly entryPriceSource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK'
   readonly shares: bigint
   readonly entryPriceMicros: bigint
+  readonly signalPriceMicros: bigint | null
   readonly stopPriceMicros: bigint
   readonly exitDeadlineMinute: number
 }
@@ -228,6 +231,14 @@ const closeSimPosition = (
   const exitFeeMicros = computeSideFeeMicros(exitNotionalMicros, feeBpsPerSide)
   const feesMicros = entryFeeMicros + exitFeeMicros
   const netPnlMicros = grossPnlMicros - feesMicros
+  const entryVsSignalBps =
+    position.signalPriceMicros !== null && position.signalPriceMicros > 0n
+      ? Number(
+          (((isLong ? 1 : -1) * Number(position.entryPriceMicros - position.signalPriceMicros)) /
+            Number(position.signalPriceMicros)) *
+            10_000,
+        )
+      : null
   return {
     symbol: position.order.symbol,
     side: position.order.side,
@@ -238,6 +249,8 @@ const closeSimPosition = (
     exitReason,
     shares: position.shares.toString(),
     entryPriceMicros: position.entryPriceMicros.toString(),
+    signalPriceMicros: position.signalPriceMicros?.toString() ?? null,
+    entryVsSignalBps: entryVsSignalBps === null ? null : Number(entryVsSignalBps.toFixed(6)),
     exitPriceMicros: exitPriceMicros.toString(),
     grossPnlMicros: grossPnlMicros.toString(),
     feesMicros: feesMicros.toString(),
@@ -336,6 +349,7 @@ export const simulateXenonParityShadow = (
       if (m < pos.entryMinute) continue
       const bar = barAt(symbol, m)
       if (bar === null) {
+        coverageGaps.push(`MISSING_ACTIVE_BAR:${symbol}:m${m}`)
         if (m >= flattenMinute) {
           const fallbackClose = lastKnownClose.get(symbol)
           if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
@@ -450,12 +464,14 @@ export const simulateXenonParityShadow = (
       const entryPriceMicros = applyAdverseSlippage(rawEntry, isLong, input.slippageBps)
       const requestedShares = toMicros(order.notionalUsd) / entryPriceMicros
       if (requestedShares <= 0n) continue
+      const signalPriceMicros = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
       openPositions.set(order.symbol, {
         order,
         entryMinute: entrySource === 'NEXT_OPEN' ? m + 1 : m,
         entryPriceSource: entrySource,
         shares: requestedShares,
         entryPriceMicros,
+        signalPriceMicros,
         stopPriceMicros: order.bracketMicros.stopPriceMicros,
         exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
       })
@@ -642,9 +658,20 @@ export const simulateXenonParityShadow = (
   return Result.succeed({ ...material, contentHash: hashed.success })
 }
 
+const medianOrNull = (values: readonly number[]): number | null => {
+  if (values.length === 0) return null
+  const sorted = values.toSorted((a, b) => a - b)
+  const lower = sorted[Math.floor((sorted.length - 1) / 2)]
+  const upper = sorted[Math.floor(sorted.length / 2)]
+  return lower === undefined || upper === undefined ? null : Number(((lower + upper) / 2).toFixed(6))
+}
+
 export const xenonParityToShadowChallengerReceipt = (
   receipt: XenonParityShadowReceipt,
 ): Result.Result<XenonShadowChallengerReceipt, { readonly _tag: 'XenonParityError'; readonly message: string }> => {
+  const signalSlippages = receipt.theoreticalLegs.flatMap((leg) =>
+    leg.entryVsSignalBps === null ? [] : [leg.entryVsSignalBps],
+  )
   const material = {
     schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
     mode: 'shadow' as const,
@@ -661,8 +688,8 @@ export const xenonParityToShadowChallengerReceipt = (
     netPnlMicros: receipt.theoreticalNetPnlMicros,
     tradedNotionalMicros: receipt.theoreticalNotionalMicros,
     entryFillRate: receipt.theoreticalLegCount > 0 ? 1 : null,
-    entryVsSignalMedianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps : null,
-    entryVsReferenceMedianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps : null,
+    entryVsSignalMedianBps: medianOrNull(signalSlippages),
+    entryVsReferenceMedianBps: null,
     roundTrip: {
       samples: receipt.theoreticalLegCount,
       meanBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps * 2 : null,

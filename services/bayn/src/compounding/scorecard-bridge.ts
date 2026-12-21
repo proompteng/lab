@@ -37,6 +37,8 @@ export interface BuildShadowSessionInput {
   readonly carryReturnMicros?: string
   readonly returnBoundMicros?: string
   readonly marketAvailable?: boolean
+  /** Additional portfolio-level costs NOT already deducted in sleeve net returns (defaults to '0'). */
+  readonly additionalPortfolioCostMicros?: string
 }
 
 const clamp = (value: bigint, bound: bigint): bigint => (value < -bound ? -bound : value > bound ? bound : value)
@@ -99,7 +101,12 @@ export const buildShadowSessionFromScorecard = (
     },
   ]
 
-  let totalRealizedCost = BigInt(live.directFeesMicros) + BigInt(live.unallocatedPostedFeesMicros)
+  // Sleeve returns are already derived from net P&L (fees included). Do not double-charge trading fees here.
+  const additionalCost =
+    input.additionalPortfolioCostMicros !== undefined ? BigInt(input.additionalPortfolioCostMicros) : 0n
+  if (additionalCost < 0n) {
+    return Result.fail(new ScorecardBridgeError({ message: 'additionalPortfolioCostMicros must be non-negative' }))
+  }
   for (const challenger of input.challengers) {
     if (seenSleeves.has(challenger.sleeveId)) {
       return Result.fail(
@@ -121,7 +128,6 @@ export const buildShadowSessionFromScorecard = (
     }
     const excessReturn = floorDiv((challengerNet - liveNet) * COMPOUNDING_SCALE, openingEquity)
     const decayDiff = returnBound === null ? excessReturn : clamp(excessReturn, returnBound)
-    totalRealizedCost += BigInt(challenger.feesMicros)
     observations.push({
       sleeveId: challenger.sleeveId,
       manifestGen: challenger.manifestGen,
@@ -136,6 +142,6 @@ export const buildShadowSessionFromScorecard = (
     observations,
     marketAvailable: input.marketAvailable ?? true,
     carryReturnMicros: input.carryReturnMicros ?? '0',
-    realizedCostMicros: totalRealizedCost.toString(),
+    realizedCostMicros: additionalCost.toString(),
   })
 }

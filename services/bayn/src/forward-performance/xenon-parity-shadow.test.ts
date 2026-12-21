@@ -178,5 +178,41 @@ describe('xenon-parity-shadow', () => {
     expect(challenger.grantsLiveCapitalAuthority).toBe(false)
     expect(challenger.challengerId).toBe('xenon-v2d-theoretical-parity')
     expect(challenger.netPnlMicros).toBe(first.theoreticalNetPnlMicros)
+    expect(challenger.entryVsReferenceMedianBps).toBeNull()
+    expect(challenger.entryVsSignalMedianBps).not.toBeNull()
+  })
+
+  test('marks missing active-position bar before flatten window as INCOMPLETE', () => {
+    const history = makeFlatHistory()
+    const bars = makeSyntheticBars(390)
+    const baseline = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    const leg = baseline.theoreticalLegs[0]!
+    const gappedBars: Record<string, (XenonMinuteBar | null)[]> = {
+      ...bars,
+      [leg.symbol]: bars[leg.symbol]!.map((b, m) => (m === leg.entryMinute + 5 ? null : b)),
+    }
+    const gapped = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: gappedBars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(gapped.status).toBe('INCOMPLETE')
+    expect(gapped.coverageGaps.some((g) => g.startsWith(`MISSING_ACTIVE_BAR:${leg.symbol}:m`))).toBe(true)
   })
 })

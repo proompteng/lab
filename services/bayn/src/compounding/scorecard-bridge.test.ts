@@ -69,7 +69,7 @@ describe('compounding scorecard-bridge', () => {
       }),
     )
     expect(session.sessionDate).toBe('2026-12-21')
-    expect(session.realizedCostMicros).toBe('3500000')
+    expect(session.realizedCostMicros).toBe('0')
     expect(session.observations).toEqual([
       {
         sleeveId: 'xenon-v2d-live',

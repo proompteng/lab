@@ -391,7 +391,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         .toSorted((a, b) => compareIntradayInstants(a, b))
       const earliestProtectionAckAt = protectiveAckTimes[0] ?? null
       const submitStartedAt = firstOrder?.submitStartedAt ?? null
-      const brokerAckAt = firstOrder === undefined ? null : (firstOrder.brokerAckAt ?? firstOrder.openedAt)
+      const explicitBrokerAckAt = firstOrder?.brokerAckAt ?? null
+      const ackOrOpenAt = firstOrder === undefined ? null : (explicitBrokerAckAt ?? firstOrder.openedAt)
       const hasExplicitTiming =
         entry.xenonTag !== undefined ||
         entry.barCloseAt !== undefined ||
@@ -401,8 +402,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const latenciesMs: EntryLatenciesMs = {
         barCloseToDecisionMs: latencyMs(entry.barCloseAt, entry.decidedAt),
         decisionToSubmitMs: latencyMs(entry.decidedAt, submitStartedAt),
-        submitToAckMs: latencyMs(submitStartedAt, brokerAckAt),
-        ackToFirstFillMs: latencyMs(brokerAckAt, firstFill?.at ?? null),
+        submitToAckMs: latencyMs(submitStartedAt, explicitBrokerAckAt),
+        ackToFirstFillMs: latencyMs(ackOrOpenAt, firstFill?.at ?? null),
         fillToProtectionAckMs: latencyMs(firstFill?.at ?? null, earliestProtectionAckAt),
         barCloseToFirstFillMs: latencyMs(entry.barCloseAt, firstFill?.at ?? null),
       }

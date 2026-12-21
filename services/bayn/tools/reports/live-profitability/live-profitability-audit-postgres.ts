@@ -136,11 +136,6 @@ const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string,
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
         AND c.strategy_protocol_hash=${jevPrograms.JEV_V58.strategyProtocol}
-        AND (
-          (d.document #> '{strategyDecision,entryPlanRejections}' IS NOT NULL
-            AND d.document #> '{strategyDecision,entryPlanRejections}' <> '{}'::jsonb)
-          OR d.document -> 'targetPlan' ->> 'status' = 'BLOCKED'
-        )
     ),
     no_trade_protocols AS (
       SELECT DISTINCT ON (c.strategy_protocol_hash)
@@ -947,11 +942,11 @@ const readSession = (
       LEFT JOIN latest parent ON parent.broker_order_id=o.parent_broker_order_id
       LEFT JOIN intents m ON m.account_id=o.account_id AND m.intent_id=coalesce(o.intent_id,parent.intent_id)
       LEFT JOIN LATERAL (
-        SELECT min(occurred_at) FILTER (WHERE event_type='SUBMIT_STARTED') AS started_at,
-          min(occurred_at) FILTER (WHERE event_type='SUBMIT_ACCEPTED') AS accepted_at
+        SELECT min(occurred_at) FILTER (WHERE event_type='SUBMIT_STARTED' AND occurred_at<=f.occurred_at) AS started_at,
+          min(occurred_at) FILTER (WHERE event_type='SUBMIT_ACCEPTED' AND occurred_at<${endAt}) AS accepted_at
         FROM mutation_events
         WHERE intent_id=m.intent_id AND event_type IN ('SUBMIT_STARTED','SUBMIT_ACCEPTED')
-          AND occurred_at<=f.occurred_at AND o.parent_broker_order_id IS NULL
+          AND occurred_at<${endAt} AND o.parent_broker_order_id IS NULL
       ) submission ON true
       WHERE o.occurred_at>=${startAt} OR o.status IN ('NEW','PENDING','PARTIALLY_FILLED')
         OR o.broker_order_id=ANY(${fills.map(({ orderId }) => orderId)}::text[])
