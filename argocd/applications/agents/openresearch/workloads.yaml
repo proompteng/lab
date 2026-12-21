@@ -59,7 +59,7 @@ spec:
               bridge=(/usr/local/bin/agents-shell-mcp-bridge http://agents-shell.agents.svc.cluster.local/mcp /var/run/secrets/agents-shell/token)
               agy mcp add agents-shell "${bridge[@]}"
               codex mcp add agents-shell -- "${bridge[@]}"
-              exec "$@"
+              exec tini -- "$@"
             - --
           args: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
           workingDir: /workspace
