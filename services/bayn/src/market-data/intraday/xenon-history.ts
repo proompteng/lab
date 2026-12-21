@@ -1,5 +1,5 @@
 import { ClickhouseClient } from '@effect/sql-clickhouse'
-import { Context, Effect, Layer, Option, Schema, Semaphore } from 'effect'
+import { Clock, Context, Effect, Layer, Option, Schema, Semaphore } from 'effect'
 
 import { BrokerRead, type BrokerReadShape } from '../../broker/alpaca/model'
 import { OperationalError, operationalError, retryableOperationalError } from '../../errors'
@@ -8,6 +8,7 @@ import { v52EquityMarketProfile as market } from '../../jev/markets'
 import { XenonHistorySchema, type XenonHistory } from '../../jev/xenon-history'
 import { marketHoursAreCanonical, regularEquitySessions } from '../../market-hours'
 import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, strictParseOptions } from '../../schemas'
+import { withObservedStage } from '../../telemetry'
 import { utcInstantFromEpochMillis } from '../../time'
 import { pureEtfFullSessionMinimumBars } from './trailing-baseline'
 
@@ -23,6 +24,32 @@ const rowSchema = Schema.Struct({
 const unavailable = (message: string, cause?: unknown) =>
   retryableOperationalError({ component: 'market-data', operation: 'xenon-history', message, cause })
 
+export interface XenonHistoryPrewarmOutcome {
+  readonly sessionDate: string
+  readonly status: 'already-warm' | 'warmed'
+  readonly firstPriorSessionDate: string
+  readonly lastPriorSessionDate: string
+  readonly sessionCount: number
+  readonly symbolCount: number
+  readonly calendarMs: number
+  readonly queryMs: number
+  readonly decodeMs: number
+  readonly totalMs: number
+}
+
+const alreadyWarmOutcome = (sessionDate: string, history: XenonHistory): XenonHistoryPrewarmOutcome => ({
+  sessionDate,
+  status: 'already-warm',
+  firstPriorSessionDate: history[0]?.sessionDate ?? '',
+  lastPriorSessionDate: history.at(-1)?.sessionDate ?? '',
+  sessionCount: history.length,
+  symbolCount: market.candidateSymbols.length,
+  calendarMs: 0,
+  queryMs: 0,
+  decodeMs: 0,
+  totalMs: 0,
+})
+
 export class XenonHistorySource extends Context.Service<
   XenonHistorySource,
   {
@@ -30,85 +57,147 @@ export class XenonHistorySource extends Context.Service<
       sessionDate: string,
       marketCalendar: BrokerReadShape['marketCalendar'],
     ) => Effect.Effect<XenonHistory, OperationalError>
+    readonly cachedSessionDate?: () => string | undefined
+    readonly prewarm?: (
+      sessionDate: string,
+      marketCalendar: BrokerReadShape['marketCalendar'],
+    ) => Effect.Effect<XenonHistoryPrewarmOutcome, OperationalError>
   }
 >()('@proompteng/bayn/market-data/XenonHistorySource') {}
 
 export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): XenonHistorySource['Service'] => {
   const lock = Semaphore.makeUnsafe(1)
-  let cached: { sessionDate: string; history: XenonHistory } | undefined
-  return {
-    load: (sessionDate, marketCalendar) =>
-      lock.withPermits(1)(
-        Effect.gen(function* () {
-          if (cached?.sessionDate === sessionDate) return cached.history
-          const date = yield* Schema.decodeUnknownEffect(IsoDateSchema)(sessionDate)
-          const query = {
-            start: utcInstantFromEpochMillis(Date.parse(date) - 30 * 86_400_000).slice(0, 10),
-            end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
-          }
-          const { value } = yield* marketCalendar(query)
-          const sessions = regularEquitySessions(value).slice(-lookback)
-          if (
-            !marketHoursAreCanonical(value) ||
-            value.requestedRange.start !== query.start ||
-            value.requestedRange.end !== query.end ||
-            sessions.length !== lookback ||
-            sessions.some((s) => s.date < query.start || s.date >= date)
-          )
-            return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
+  let cached: { readonly sessionDate: string; readonly history: XenonHistory } | undefined
 
-          const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
-          const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
-          const windows = sql`arrayZip(${sql.param('Array(UInt32)', opens)}, ${sql.param('Array(UInt32)', closes)})`
-          const raw = yield* sql`
-            WITH minutes AS (
-              SELECT symbol, coalesce(event_ts_exact, event_ts) AS ts,
-                argMax(tuple(open, high, low, close, volume),
-                  tuple(coalesce(ingest_ts_exact, ingest_ts), source_partition, source_offset)) AS bar
-              FROM signal.intraday_bars_1m_v2
-              WHERE provider = 'alpaca' AND feed = ${sql.param('String', market.feed)}
-                AND source_topic = ${sql.param('String', market.sourceTopics.bars)}
-                AND universe_id = ${sql.param('String', market.universeId)} AND is_final = 1
-                AND has(${sql.param('Array(String)', [...market.candidateSymbols])}, symbol)
-                AND event_ts >= toDateTime(${sql.param('UInt32', Math.min(...opens))})
-                AND event_ts < toDateTime(${sql.param('UInt32', Math.max(...closes))})
-                AND arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.2, ${windows})
-              GROUP BY symbol, ts
-            )
-            SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,
-              toFloat64(argMax(bar.4, ts)) AS close,
-              10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
-              toFloat64(sum(bar.5)) AS volume
-            FROM minutes GROUP BY symbol, session_date
-            HAVING has(${windows}, tuple(toUnixTimestamp(min(ts)), toUnixTimestamp(max(ts)) + 60))
-              AND count() * 390 * 60 >= ${sql.param('UInt32', pureEtfFullSessionMinimumBars)} *
-                (toUnixTimestamp(max(ts)) + 60 - toUnixTimestamp(min(ts)))
-          `
-          const rows = yield* Schema.decodeUnknownEffect(Schema.Array(rowSchema), strictParseOptions)(raw)
-          const daily = new Map(rows.map((r) => [`${r.session_date}/${r.symbol}`, r]))
-          if (daily.size !== rows.length || rows.length !== lookback * market.candidateSymbols.length)
-            return yield* unavailable('Incomplete or duplicated Xenon symbol-day history')
-          const days = []
-          for (const session of sessions) {
-            const symbols: Record<string, { close: number; rangeBps: number; volume: number }> = {}
-            for (const symbol of market.candidateSymbols) {
-              const row = daily.get(`${session.date}/${symbol}`)
-              if (row === undefined) return yield* unavailable(`Missing Xenon history for ${symbol} on ${session.date}`)
-              symbols[symbol] = { close: row.close, rangeBps: row.range_bps, volume: row.volume }
+  const loadWithMetrics = (
+    sessionDate: string,
+    marketCalendar: BrokerReadShape['marketCalendar'],
+  ): Effect.Effect<
+    { readonly history: XenonHistory; readonly outcome: XenonHistoryPrewarmOutcome },
+    OperationalError
+  > =>
+    Effect.suspend(() => {
+      // Lock-free fast path: cached history is deeply frozen and immutable per sessionDate.
+      if (cached?.sessionDate === sessionDate) {
+        return Effect.succeed({
+          history: cached.history,
+          outcome: alreadyWarmOutcome(sessionDate, cached.history),
+        })
+      }
+      return lock.withPermits(1)(
+        Effect.gen(function* () {
+          if (cached?.sessionDate === sessionDate) {
+            return {
+              history: cached.history,
+              outcome: alreadyWarmOutcome(sessionDate, cached.history),
             }
-            days.push({ sessionDate: session.date, symbols })
           }
-          const history = freezeEvidence(
-            yield* Schema.decodeUnknownEffect(XenonHistorySchema, strictParseOptions)(days),
+          return yield* Effect.gen(function* () {
+            const startedAt = yield* Clock.currentTimeMillis
+            const date = yield* Schema.decodeUnknownEffect(IsoDateSchema)(sessionDate)
+            const query = {
+              start: utcInstantFromEpochMillis(Date.parse(date) - 30 * 86_400_000).slice(0, 10),
+              end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
+            }
+            const { value } = yield* marketCalendar(query)
+            const sessions = regularEquitySessions(value).slice(-lookback)
+            if (
+              !marketHoursAreCanonical(value) ||
+              value.requestedRange.start !== query.start ||
+              value.requestedRange.end !== query.end ||
+              sessions.length !== lookback ||
+              sessions.some((s) => s.date < query.start || s.date >= date)
+            )
+              return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
+            const calendarDoneAt = yield* Clock.currentTimeMillis
+
+            const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
+            const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
+            const windows = sql`arrayZip(${sql.param('Array(UInt32)', opens)}, ${sql.param('Array(UInt32)', closes)})`
+            const raw = yield* sql`
+              WITH minutes AS (
+                SELECT symbol, coalesce(event_ts_exact, event_ts) AS ts,
+                  argMax(tuple(open, high, low, close, volume),
+                    tuple(coalesce(ingest_ts_exact, ingest_ts), source_partition, source_offset)) AS bar
+                FROM signal.intraday_bars_1m_v2
+                WHERE provider = 'alpaca' AND feed = ${sql.param('String', market.feed)}
+                  AND source_topic = ${sql.param('String', market.sourceTopics.bars)}
+                  AND universe_id = ${sql.param('String', market.universeId)} AND is_final = 1
+                  AND has(${sql.param('Array(String)', [...market.candidateSymbols])}, symbol)
+                  AND event_ts >= toDateTime(${sql.param('UInt32', Math.min(...opens))})
+                  AND event_ts < toDateTime(${sql.param('UInt32', Math.max(...closes))})
+                  AND arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.2, ${windows})
+                GROUP BY symbol, ts
+              )
+              SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,
+                toFloat64(argMax(bar.4, ts)) AS close,
+                10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
+                toFloat64(sum(bar.5)) AS volume
+              FROM minutes GROUP BY symbol, session_date
+              HAVING has(${windows}, tuple(toUnixTimestamp(min(ts)), toUnixTimestamp(max(ts)) + 60))
+                AND count() * 390 * 60 >= ${sql.param('UInt32', pureEtfFullSessionMinimumBars)} *
+                  (toUnixTimestamp(max(ts)) + 60 - toUnixTimestamp(min(ts)))
+            `
+            const queryDoneAt = yield* Clock.currentTimeMillis
+            const rows = yield* Schema.decodeUnknownEffect(Schema.Array(rowSchema), strictParseOptions)(raw)
+            const daily = new Map(rows.map((r) => [`${r.session_date}/${r.symbol}`, r]))
+            if (daily.size !== rows.length || rows.length !== lookback * market.candidateSymbols.length)
+              return yield* unavailable('Incomplete or duplicated Xenon symbol-day history')
+            const days = []
+            for (const session of sessions) {
+              const symbols: Record<string, { close: number; rangeBps: number; volume: number }> = {}
+              for (const symbol of market.candidateSymbols) {
+                const row = daily.get(`${session.date}/${symbol}`)
+                if (row === undefined)
+                  return yield* unavailable(`Missing Xenon history for ${symbol} on ${session.date}`)
+                symbols[symbol] = { close: row.close, rangeBps: row.range_bps, volume: row.volume }
+              }
+              days.push({ sessionDate: session.date, symbols })
+            }
+            const history = freezeEvidence(
+              yield* Schema.decodeUnknownEffect(XenonHistorySchema, strictParseOptions)(days),
+            )
+            const decodeDoneAt = yield* Clock.currentTimeMillis
+            cached = { sessionDate, history }
+            const outcome: XenonHistoryPrewarmOutcome = {
+              sessionDate,
+              status: 'warmed',
+              firstPriorSessionDate: history[0]?.sessionDate ?? '',
+              lastPriorSessionDate: history.at(-1)?.sessionDate ?? '',
+              sessionCount: history.length,
+              symbolCount: market.candidateSymbols.length,
+              calendarMs: Math.max(0, calendarDoneAt - startedAt),
+              queryMs: Math.max(0, queryDoneAt - calendarDoneAt),
+              decodeMs: Math.max(0, decodeDoneAt - queryDoneAt),
+              totalMs: Math.max(0, decodeDoneAt - startedAt),
+            }
+            yield* Effect.logInfo('Xenon history loaded').pipe(
+              Effect.annotateLogs({
+                service: 'bayn',
+                ...outcome,
+              }),
+            )
+            return { history, outcome }
+          }).pipe(
+            withObservedStage('bayn.market-data.xenon-history', {
+              dependency: 'clickhouse',
+              operation: 'xenon-history',
+            }),
           )
-          cached = { sessionDate, history }
-          return history
         }).pipe(
           Effect.mapError((cause) =>
             cause instanceof OperationalError ? cause : unavailable('Cannot load prior Xenon sessions', cause),
           ),
         ),
-      ),
+      )
+    })
+
+  return {
+    load: (sessionDate, marketCalendar) =>
+      loadWithMetrics(sessionDate, marketCalendar).pipe(Effect.map(({ history }) => history)),
+    cachedSessionDate: () => cached?.sessionDate,
+    prewarm: (sessionDate, marketCalendar) =>
+      loadWithMetrics(sessionDate, marketCalendar).pipe(Effect.map(({ outcome }) => outcome)),
   }
 }
 
@@ -126,5 +215,8 @@ export const loadXenonHistory = (sessionDate: string) =>
         operation: 'xenon-history',
         message: 'Xenon history source is unavailable',
       })
-    return yield* source.value.load(sessionDate, (yield* BrokerRead).marketCalendar)
+    const brokerRead = yield* BrokerRead
+    // Bypass makeSessionMarketCalendarRead's single-slot forward session cache so lookback queries never evict it.
+    const marketCalendar = brokerRead.projection?.fresh.marketCalendar ?? brokerRead.marketCalendar
+    return yield* source.value.load(sessionDate, marketCalendar)
   })
