@@ -475,8 +475,8 @@ test('the scheduled daily refresh retains CT50 by session without changing the P
         Effect.provideService(
           ConfigProvider.ConfigProvider,
           ConfigProvider.fromUnknown({
-            BAYN_MACRO_CORE_ALPACA_KEY_ID: 'fixture',
-            BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 'fixture',
+            BAYN_ALPACA_KEY_ID: 'fixture',
+            BAYN_ALPACA_SECRET_KEY: 'fixture',
           }),
         ),
         Effect.provideService(
@@ -507,15 +507,8 @@ test('the scheduled daily refresh retains CT50 by session without changing the P
     set: (key: string, value: unknown) => state.set(key, JSON.parse(JSON.stringify(value))),
     run: async <T>(_name: string, action: () => Promise<T>) => action(),
   } as unknown as ObjectContext
-  const noOrders = async (): Promise<never> => {
-    throw new Error('Unexpected order path')
-  }
-  const ops = { plan: noOrders, verifyWindow: noOrders, submitOrder: noOrders, observeExecution: noOrders }
   const handlers = makeBaynDailySleevesHandlers({
     sourceRevision: 'a'.repeat(40),
-    canary: ops,
-    v3: ops,
-    runCore: noOrders,
     runScorecard: async (receipts) => {
       expect(receipts.sessionDate).toBe(date)
       return { ok: true, ranAt: dueAt, ...(await score(true)) }

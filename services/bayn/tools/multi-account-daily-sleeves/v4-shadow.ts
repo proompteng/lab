@@ -321,6 +321,7 @@ export const v4ShadowVariants: readonly V4ShadowVariantConfig[] = Object.freeze(
 ])
 
 const controlPrograms = [
+  jevPrograms.JEV_V55,
   jevPrograms.JEV_V54,
   jevPrograms.JEV_V53,
   jevPrograms.JEV_V52,

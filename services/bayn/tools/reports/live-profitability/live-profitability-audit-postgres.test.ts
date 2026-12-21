@@ -13,6 +13,7 @@ import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
   candidateJevProtocolV54Document,
+  candidateJevProtocolV55Document,
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
@@ -105,6 +106,7 @@ test.each([
   [candidateJevProtocolV52Document, 'JEV_V52'],
   [candidateJevProtocolV53Document, 'JEV_V53'],
   [candidateJevProtocolV54Document, 'JEV_V54'],
+  [candidateJevProtocolV55Document, 'JEV_V55'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
   for (const side of sides) {
@@ -602,4 +604,50 @@ test('reconciliationCut exempts only post-reconciliation precision-equivalent or
   expect(cutQuery).toContain("right(prior_o.broker_updated_at, 4)<>'000Z'")
   expect(cutQuery).toContain('prior_o.broker_updated_at::timestamptz=late_o.broker_updated_at::timestamptz')
   expect(cutQuery).toContain('prior_o.status=late_o.status')
+})
+
+test('readMarket normalizes bar event_at to UTC milliseconds without truncating Z timestamps', async () => {
+  const date = '2026-12-10'
+  const queries: string[] = []
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const statement = parts.join('?').trimStart()
+        queries.push(statement)
+        if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (statement.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T05:00:00.000Z`), endAt: new Date('2026-12-11T05:00:00.000Z') },
+          ])
+        if (statement.startsWith('WITH cycles')) return Effect.succeed([])
+        if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (statement.includes('FROM autonomous_cycles c JOIN intraday_candidate_observations'))
+          return Effect.succeed([{ key: 'obs-1' }])
+        if (statement.includes('FROM intraday_candidate_observations') && statement.includes('AS count'))
+          return Effect.succeed([{ count: 1 }])
+        if (statement.includes("'{rows,bars}'"))
+          return Effect.succeed([
+            { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'iex', closeMicros: '500000000' },
+            { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'sip', closeMicros: '500050000' },
+          ])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const evidence = Result.getOrThrow(
+    decodeAuditInput(
+      await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)),
+    ),
+  )
+  const barQuery = queries.find((statement) => statement.includes("'{rows,bars}'"))
+  expect(barQuery).toBeDefined()
+  expect(barQuery).toContain(
+    `to_char((raw->>'event_at')::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at`,
+  )
+  expect(barQuery).not.toContain("substring(raw->>'event_at',1,23)||'Z'")
+  expect(evidence.sessions[0]?.market.bars).toEqual([
+    { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'iex', closeMicros: '500000000' },
+    { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'sip', closeMicros: '500050000' },
+  ])
 })

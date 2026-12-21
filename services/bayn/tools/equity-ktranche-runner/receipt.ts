@@ -4,7 +4,6 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { Sha256Schema, strictParseOptions } from '@/src/schemas'
 import { EquityKTrancheProfile, type EquityKTranchePolicy } from '@/src/strategy/equity-ktranche/policy'
 import type { EquityKTrancheAudit } from '@/src/strategy/equity-ktranche/portfolio'
-import { Mode } from '@/tools/macro-canary-runner/contract'
 
 export class EquityKTrancheShadowError extends Data.TaggedError('EquityKTrancheShadowError')<{
   readonly stage: string
@@ -40,14 +39,13 @@ const AuditSchema = Schema.Struct({
   sectorBetaResidual: Schema.Finite,
   maxSectorNet: Schema.Finite,
   spyBetaResidual: Schema.Finite,
-  macroBetaResidual: Schema.Finite,
   activeNames: Schema.Finite,
   trancheCount: Schema.Finite,
 })
 
 export const EquityKTrancheShadowReceiptSchema = Schema.Struct({
   schemaVersion: Schema.Literal(equityKTrancheShadowReceiptSchemaVersion),
-  mode: Schema.Literal(Mode.Shadow),
+  mode: Schema.Literal('shadow'),
   authority: Schema.Literal('OBSERVE'),
   zeroCrypto: Schema.Literal(true),
   sealedHoldoutLooks: Schema.Literal(0),
@@ -83,7 +81,7 @@ export type EquityKTrancheShadowTargetLeg = Readonly<{
 
 export type EquityKTrancheShadowReceipt = Readonly<{
   readonly schemaVersion: typeof equityKTrancheShadowReceiptSchemaVersion
-  readonly mode: Mode.Shadow
+  readonly mode: 'shadow'
   readonly authority: 'OBSERVE'
   readonly zeroCrypto: true
   readonly sealedHoldoutLooks: 0

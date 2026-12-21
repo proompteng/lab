@@ -7,8 +7,6 @@ resources:
 - serviceaccount.yaml
 - clickhouse-secret.yaml
 - alpaca-sealedsecret.yaml
-- alpaca-macro-core-sealedsecret.yaml
-- alpaca-macro-canary-sealedsecret.yaml
 - objectbucketclaim.yaml
 - research-storage.yaml
 - research-objectbucket.yaml
@@ -39,7 +37,6 @@ resources:
 - research-worker.yaml
 - daily-sleeves-worker.yaml
 - daily-sleeves-networkpolicy.yaml
-- retained-daily-sleeve-receipts.yaml
 - opencode-retained-state.yaml
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
@@ -58,10 +55,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:5dca9244317944efe719d6e817d39eb0f1625e29021525d81792898979be7d80
+  digest: sha256:8b827e71e1637bae6fc511e97630b359f739880f87fede552e6f5b79cbabe1d7
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:6d85ac266627dec27ffbbf43b8ab79ce31048a33915a76f39ed51bd71d620122
+  digest: sha256:0d340341a4a72ca3909cacba5b427ce66b1ee93600189ec54a3bae25be244db4
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:c2ba328b2ae3c75664b628c5a0b3739acbe2cd18c3b16e32328b434d78d6ef8a
+  digest: sha256:682e3eff731a75b5f37acaf278bb91c67d3b8b86436abf48aa0a9d8f63c2e18e

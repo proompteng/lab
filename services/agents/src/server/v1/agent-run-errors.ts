@@ -63,6 +63,10 @@ export class AgentRunConflictError extends Data.TaggedError('AgentRunConflictErr
   readonly details?: Record<string, unknown>
 }> {}
 
+export class AgentRunUnauthorizedError extends Data.TaggedError('AgentRunUnauthorizedError')<{
+  readonly message: string
+}> {}
+
 export class AgentRunForbiddenError extends Data.TaggedError('AgentRunForbiddenError')<{
   readonly message: string
 }> {}
@@ -75,6 +79,7 @@ export type AgentRunSubmitError =
   | AgentRunPolicyDeniedError
   | AgentRunAdmissionRejectedError
   | AgentRunConflictError
+  | AgentRunUnauthorizedError
   | AgentRunForbiddenError
 
 export type AgentRunSubmitSuccess = {
@@ -89,6 +94,7 @@ export const describeAgentRunSubmitError = (error: unknown) => {
   if (error instanceof AgentRunNotFoundError) {
     return `${error.resource} ${error.name} not found in namespace ${error.namespace}`
   }
+  if (error instanceof AgentRunUnauthorizedError) return error.message
   if (error instanceof AgentRunForbiddenError) return error.message
   if (error instanceof AgentRunConflictError) return error.message
   if (error instanceof AgentRunAdmissionRejectedError) return error.message
@@ -111,6 +117,7 @@ export const describeAgentRunSubmitError = (error: unknown) => {
 export const agentRunSubmitStatus = (error: unknown) => {
   if (error instanceof AgentRunInvalidPayloadError) return 400
   if (error instanceof AgentRunNotFoundError) return 404
+  if (error instanceof AgentRunUnauthorizedError) return 401
   if (error instanceof AgentRunPolicyDeniedError || error instanceof AgentRunForbiddenError) return 403
   if (error instanceof AgentRunConflictError) return 409
   if (error instanceof AgentRunAdmissionRejectedError) return error.status

@@ -1,5 +1,5 @@
 import { isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
-import { equityRiskParityMode } from './jev/v47-equity-policy'
+import { executionRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
   entryAblationStrategyIdentity,
@@ -1485,6 +1485,7 @@ const reconstructProposedPositionSequence = (
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v55' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
@@ -1605,7 +1606,7 @@ const jevEntryEvidenceIssues = (
       precision: observation.protocol.executionModel.precision,
       ...(useRiskParity
         ? {
-            sizingMode: equityRiskParityMode(observation.protocol),
+            sizingMode: executionRiskParityMode(observation.protocol),
             ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
@@ -1643,7 +1644,7 @@ const jevEntryEvidenceIssues = (
               : {}),
             ...(useRiskParity
               ? {
-                  sizingMode: equityRiskParityMode(observation.protocol),
+                  sizingMode: executionRiskParityMode(observation.protocol),
                   ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
                 }
               : {}),

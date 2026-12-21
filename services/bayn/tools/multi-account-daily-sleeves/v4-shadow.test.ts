@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
-import { Result } from 'effect'
+import { DateTime, Result } from 'effect'
 
 import { sha256 } from '@/src/hash'
 import { buildTrailingBaseline, pureEtfCheckpointMinutes } from '@/src/market-data/intraday/trailing-baseline'
@@ -8,7 +8,11 @@ import type { IsoDate } from '@/src/schemas'
 import type { IntradayBar } from '@/src/strategy/deterministic-intraday-core/model'
 import { makeIntradayAlphaTrailingBaselineQuery } from '@/src/strategy/intraday-alpha/policy'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { closeTime, minuteMs } from './intraday-shadow/data'
@@ -497,13 +501,13 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       auditSession,
       { netRealizedMicros: '25000000', alerts: [] },
       {
-        strategyProtocol: jevPrograms.JEV_V54.strategyProtocol,
+        strategyProtocol: jevPrograms.JEV_V55.strategyProtocol,
         nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
       },
       receipt,
     )
     expect(day1).not.toBeNull()
-    expect(day1!.controlCohort).toBe('JEV_V54')
+    expect(day1!.controlCohort).toBe('JEV_V55')
     expect(BigInt(day1!.sipDeltaVsControlMicros)).toBe(BigInt(receipt!.primary.sip.netPnlMicros) - 25_000_000n)
 
     const day1V52 = measureV4Shadow(

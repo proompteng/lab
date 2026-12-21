@@ -76,6 +76,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [253, 'v52_protocol_cutover'],
     [254, 'v53_protocol_cutover'],
     [255, 'v54_protocol_cutover'],
+    [256, 'v55_protocol_cutover'],
   ])
 })
 

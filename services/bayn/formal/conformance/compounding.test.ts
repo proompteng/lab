@@ -16,8 +16,6 @@ import {
 import { allocateMetaPortfolio, updateSleeveScoreLogGradientMicros } from '../../src/compounding/meta-allocator'
 import { planNoiseAreaEntries, planNoiseAreaProtection } from '../../src/strategy/etf-noise-area/exit-plan'
 import { defaultEtfNoiseAreaPolicy } from '../../src/strategy/etf-noise-area/policy'
-import { rebalanceDue } from '../../src/strategy/macro-etf-core/planner'
-import { parameters as macroEtfCoreParameters } from '../../src/strategy/macro-etf-core/policy'
 import { formalModelExecutable, runFormalModel } from '../../src/system-assessment/formal-model.test-support'
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe
@@ -148,7 +146,7 @@ formal('compounding kernel and active production strategies conform to Lean', ()
     expect(leaned).toEqual(allRequests.map((row) => row.expected))
   })
 
-  test('etf-noise-area collar/budget, macro-etf-core deadband, and protection-close-basis conform to Bayn.ActiveStrategies', () => {
+  test('etf-noise-area collar/budget and protection-close-basis conform to Bayn.ActiveStrategies', () => {
     const policy = defaultEtfNoiseAreaPolicy
     const plans = Result.getOrThrow(
       planNoiseAreaEntries({
@@ -175,16 +173,6 @@ formal('compounding kernel and active production strategies conform to Lean', ()
     const minCollarBps = BigInt(policy.minimumStopLimitCollarBps)
     const maxCollarBps = BigInt(policy.maximumStopLimitCollarBps)
     const atrMultipleBps = BigInt(policy.stopLimitAtrMultiple * 10_000)
-
-    const macroRows = [
-      { weight: 0.4, priorMicros: 28_000_000_000n },
-      { weight: 0.6, priorMicros: 72_000_000_000n },
-    ]
-    const equity = 100_000_000_000n
-    const weightScale = 1_000_000_000_000n
-    const buyDrift = BigInt(Math.floor(0.4 * Number(weightScale))) * equity - 28_000_000_000n * weightScale
-    const sellDrift = 72_000_000_000n * weightScale - BigInt(Math.floor(0.6 * Number(weightScale))) * equity
-    const productionRebalanceDue = rebalanceDue(macroRows, equity)
 
     const closeCases = [
       { inventory: 5_000_000_000n, side: OrderSide.Sell, quantity: 5_000_000_000n },
@@ -325,16 +313,6 @@ formal('compounding kernel and active production strategies conform to Lean', ()
         atrMultipleBps: '2500',
         bpsScale: '10000',
       },
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'macroRebalanceDue',
-        buyDrift: buyDrift.toString(),
-        sellDrift: sellDrift.toString(),
-        equity: equity.toString(),
-        weightScale: weightScale.toString(),
-        deadbandBps: String(macroEtfCoreParameters.deadbandBps),
-        bpsScale: '10000',
-      },
       ...closeCases.map(({ inventory, side, quantity }) => ({
         operation: 'activeStrategyInvariants',
         kind: 'signedCloseReducesExposure',
@@ -385,7 +363,6 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       { stopLimitPriceMicros: oracleProtection.stopLimitPriceMicros.toString() },
       { stopLimitPriceMicros: shortCrossingProtection.stopLimitPriceMicros.toString() },
       { stopLimitPriceMicros: longCrossingProtection.stopLimitPriceMicros.toString() },
-      { due: productionRebalanceDue },
       ...closeExpected,
     ])
     // Verify BOTH ceiling cap AND 1-tick inward-rounding floor bound on quantized executable limit prices
