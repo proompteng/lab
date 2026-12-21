@@ -37,6 +37,10 @@ export interface EntryInferenceEvaluationOptions {
 const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) =>
   Math.min(Date.parse(requestExpiresAt), admissionDeadlineAt ?? Date.parse(requestExpiresAt))
 
+const decodeRejectedResponseUsage = Schema.decodeUnknownResult(
+  Schema.Struct({ model: JevResponseSchema.fields.model, usage: JevResponseSchema.fields.usage }),
+)
+
 const parallel = <A, B, E, R>(values: readonly A[], run: (value: A) => Effect.Effect<B, E, R>) =>
   Effect.gen(function* () {
     // Settle the bounded provider calls before propagating an error, retaining every paid response.
@@ -135,12 +139,7 @@ const visual = (
                 usage:
                   failure.requestHash === request.requestHash && failure.rejectedResponse !== undefined
                     ? (() => {
-                        const decoded = Schema.decodeUnknownResult(
-                          Schema.Struct({
-                            model: JevResponseSchema.fields.model,
-                            usage: JevResponseSchema.fields.usage,
-                          }),
-                        )(Redacted.value(failure.rejectedResponse))
+                        const decoded = decodeRejectedResponseUsage(Redacted.value(failure.rejectedResponse))
                         return Result.isSuccess(decoded) ? decoded.success.usage : null
                       })()
                     : null,
@@ -233,18 +232,20 @@ export const evaluateClaimedEntryInferences = (
         terminalCommitted: false,
       })),
     )
+    const workByRequestId = new Map(work.map((entry) => [entry.claim.requestId, entry]))
     const commit = (transitions: readonly EntryStageTransition[]) =>
       Effect.gen(function* () {
         if (transitions.length === 0) return
         const admissions = yield* journal.recordTransitions(transitions)
+        const admissionsByRequestId = new Map(admissions.map((entry) => [entry.requestId, entry]))
         for (const transition of transitions) {
           const requestId =
             transition.terminal === null ? transition.successor.handoff.requestId : transition.terminal.requestId
           if (transition.terminal !== null) {
-            const owner = work.find((entry) => entry.claim.requestId === requestId)
+            const owner = workByRequestId.get(requestId)
             if (owner !== undefined) owner.terminalCommitted = true
           }
-          if (admissions.find((entry) => entry.requestId === requestId)?.dispatchAllowed !== true)
+          if (admissionsByRequestId.get(requestId)?.dispatchAllowed !== true)
             return yield* new EntryInferenceError({
               category: 'EXISTING_HANDOFF',
               message: 'An existing stage admission cannot be dispatched again',
@@ -255,7 +256,7 @@ export const evaluateClaimedEntryInferences = (
         for (const transition of transitions) {
           if (transition.successor.kind !== 'HANDOFF') continue
           const committed = transition.successor.handoff
-          const owner = work.find((entry) => entry.claim.requestId === committed.requestId)
+          const owner = workByRequestId.get(committed.requestId)
           if (owner !== undefined)
             yield* logCommittedEntryHandoff(owner.request.cycleId, committed, owner.sourceFeasibility)
         }
@@ -450,9 +451,7 @@ const rejectedJevUsage = (error: JevError, expectedRequestHash: string) => {
     return null
   const raw = Redacted.value(error.rejectedResponse)
   const hash = canonicalHashV1Result(raw)
-  const metering = Schema.decodeUnknownResult(
-    Schema.Struct({ model: JevResponseSchema.fields.model, usage: JevResponseSchema.fields.usage }),
-  )(raw)
+  const metering = decodeRejectedResponseUsage(raw)
   return Result.isSuccess(hash) && hash.success === error.responseHash && Result.isSuccess(metering)
     ? metering.success.usage
     : null
