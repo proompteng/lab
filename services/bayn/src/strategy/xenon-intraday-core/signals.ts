@@ -1,6 +1,6 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
-import type { XenonIntradayCorePolicy } from './policy'
+import { isRollingXenonMinute, rollingXenonSchedule, type XenonIntradayCorePolicy } from './policy'
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -70,6 +70,7 @@ export interface XenonSessionEndInput {
 }
 
 export interface XenonBarInput {
+  readonly rollingEntry?: boolean
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
   readonly o0?: readonly (number | null)[]
@@ -1010,9 +1011,9 @@ export class XenonIntradayCorePlanner {
 
     if (
       this.policy.enableP2Mid &&
-      m === this.policy.p2MidEntryMinute &&
+      (m === this.policy.p2MidEntryMinute || (input.rollingEntry === true && isRollingXenonMinute(m))) &&
       !this.p2Done &&
-      m < this.flattenMin - 30 &&
+      m < this.flattenMin - rollingXenonSchedule.minimumMinutesBeforeFlatten &&
       positions.length === 0
     ) {
       this.p2Done = true

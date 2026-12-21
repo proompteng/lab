@@ -362,7 +362,7 @@ export const loadNativeEntryObservation = <E, R>(
       const openMs = Date.parse(session.openAt)
       const minute = (Date.parse(rangeEndAt) - openMs) / 60_000 - 1
       if (!Number.isInteger(minute) || minute < 0) return undefined
-      const originatingMinute = originatingXenonDecisionMinute(minute, 2)
+      const originatingMinute = originatingXenonDecisionMinute(minute, 2, input.protocol)
       if (originatingMinute === null) return undefined
       return {
         minute,
