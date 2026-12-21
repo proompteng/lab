@@ -3,6 +3,7 @@ import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
 import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
 import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
@@ -268,6 +269,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '258_v57_protocol_cutover': v57ProtocolCutover,
   '259_v58_protocol_cutover': v58ProtocolCutover,
   '260_v59_protocol_cutover': v59ProtocolCutover,
+  '261_v59_session_schedule': v59SessionSchedule,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

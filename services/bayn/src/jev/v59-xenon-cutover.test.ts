@@ -234,7 +234,7 @@ const makeV59Fixture = (options?: {
         : raw.trades,
       bars: raw.bars.map((bar) => ({
         ...bar,
-        close: Date.parse(bar.eventAt) === openMs + 150 * 60_000 ? 100 : 100.2,
+        close: Date.parse(bar.eventAt) === openMs + (minute - 30) * 60_000 ? 100 : 100.2,
         ...(options?.barVolume === undefined ? {} : { volume: options.barVolume }),
       })),
     },
@@ -441,12 +441,12 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV58Document))).toBe(true)
 
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
-    expect(v59EquityPolicyHash).toBe('642be0d56a5c8a2080d7dc3482a95297c0c725b92270c21075a59bfcf67a9790')
+    expect(v59EquityPolicyHash).toBe('68d44dd4c3f38217fc4bd53dc9fef30493e2230242a890ce3018a070f955f33d')
     expect(candidateJevProtocolV59Identity.parameterHash).toBe(
-      '0ba84b7a8ff12d9e41aa1e68f47599555a9ea8f769cb212a4b3574ed03ad23c8',
+      '785c791dd6c346e02976760e076b7e7e6d2e2d46a8a96f78d674e79cc9174ee1',
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56',
+      'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c',
     )
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV59Document))).toBe(true)
     expect(candidateJevProtocolV59Document.maximumEntryQuoteDriftBps).toBe(10)
@@ -508,6 +508,23 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       expect(reproducedPlan.batchId).toBe(prepared.plan.batchId)
     }
   })
+
+  test('a fresh afternoon signal survives durable replay and compiles to a funded entry', async () => {
+    const fixture = makeV59Fixture({ minute: 300, shortAllowed: false, previousBucket: true })
+    const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+    const evidence = JSON.parse(
+      JSON.stringify({
+        observation: fixture.observation.payload,
+        batchPlan: batch.plan,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      }),
+    )
+    const target = Result.getOrThrow(decideJevEntry(evidence))
+    expect(target.selectedSymbols).toHaveLength(1)
+    const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
+    expect(BigInt(compiled.maximumBuyQuantityAtoms[target.selectedSymbols[0]!]!)).toBeGreaterThan(0n)
+  }, 15000)
 
   test('admits strong v59 candidates with BUNDLE_L1_L2T10_L3_G2 and enforces 25bp grace anti-chase', async () => {
     // F1 opening basket with shortable hedge (AAPL) and liquid 1m bar admitted and compiled under ShortLiquidityGatePolicyV2

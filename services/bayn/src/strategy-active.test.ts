@@ -97,8 +97,8 @@ describe('active strategy composition', () => {
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
     expect(v58SafetyTakeProfitBps).toBe(1500)
     expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v56PortfolioRiskPolicy)
+    expect(protocol.entryMaxMinutesFromOpen).toBeUndefined()
     expect(protocol).toMatchObject({
-      entryMaxMinutesFromOpen: 186,
       maximumHoldingMinutes: 149,
       flattenBeforeCloseMinutes: 5,
       maximumEntryQuoteDriftBps: 10,
@@ -138,8 +138,8 @@ describe('active strategy composition', () => {
     const session = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
     const open = Date.parse(session.openAt)
     const cutoff = jevEquityEntryCutoffMs(protocol, session)
-    expect(cutoff).toBe(open + 186 * 60_000)
-    for (const minute of [2, 30, 181]) {
+    expect(cutoff).toBe(Date.parse(session.closeAt) - 5 * 60_000)
+    for (const minute of [2, 30, 46, 181, 301, 346]) {
       const observedAtMs = open + minute * 60_000 + 1000
       expect(observedAtMs).toBeGreaterThanOrEqual(jevFirstSignalDueMs(open, protocol))
       expect(observedAtMs).toBeLessThan(cutoff)

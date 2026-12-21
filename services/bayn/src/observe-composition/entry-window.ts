@@ -108,7 +108,9 @@ export const nextEntryWindowReadiness = (
           if (session !== undefined) {
             const openMs = Date.parse(session.openAt)
             const minute = (end - openMs) / 60_000 - 1
-            const originatingMinute = Number.isInteger(minute) ? originatingXenonDecisionMinute(minute, 2) : null
+            const originatingMinute = Number.isInteger(minute)
+              ? originatingXenonDecisionMinute(minute, 2, protocol)
+              : null
             if (originatingMinute !== null) {
               const startAt = utcInstantFromEpochMillis(openMs + (originatingMinute + 1) * 60_000)
               windowInput = {

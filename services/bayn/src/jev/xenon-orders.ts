@@ -253,7 +253,7 @@ export const fundXenonEntry = (
       const derivedMinute = (Date.parse(rangeEndAt) - Date.parse(rangeStartAt)) / 60_000 - 1
       const effectiveMinute = options?.minute ?? derivedMinute
       const effectiveOriginatingMinute =
-        options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2)
+        options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2, protocol)
       if (
         !Number.isInteger(effectiveMinute) ||
         effectiveOriginatingMinute === null ||
