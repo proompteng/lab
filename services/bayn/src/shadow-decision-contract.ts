@@ -50,7 +50,7 @@ import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
 import { defaultMinimumShortBidDepthCoverageBps } from './jev/alpha-gates'
 import { JevEntryExclusion } from './jev/batch'
-import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
+import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights, verifiedJevEntryTargetHash } from './jev/decision'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
@@ -93,7 +93,8 @@ import {
   makeExecutionIntentFromDecodedPlan,
 } from './execution/intents/domain'
 import { ExecutionSessionBindingSchema } from './execution-session'
-import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonWithHashV1Result, sha256 } from './hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from './hash'
+import { isFrozenEvidence } from './immutable-evidence'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
 import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
@@ -1672,30 +1673,54 @@ const jevEntryEvidenceIssues = (
     }
     // The target schema has already verified the complete observation. Its selected symbols use
     // the final quote in canonical source order, so pricing needs no second full-history replay.
-    const originalQuotes = decodeIntradayQuoteRows(observation.rows.quotes).pipe(
-      Result.flatMap((rows) => Result.all(rows.map(normalizeQuote))),
-      Result.map((quotes) => quotes.toSorted(compareRecords)),
-    )
-    for (const symbol of target.selectedSymbols) {
-      const originalAsk = Result.gen(function* () {
-        const quote = (yield* originalQuotes).findLast((candidate) => candidate.symbol === symbol)
-        if (quote === undefined)
-          return yield* Result.fail(
-            new JevContractError({ message: 'Selected entry lacks its original verified quote' }),
+    if (target.selectedSymbols.length > 0) {
+      const selectedSymbolSet = new Set(target.selectedSymbols)
+      const hasVerifiedTarget = verifiedJevEntryTargetHash(target) !== undefined
+      const candidateQuoteRows = hasVerifiedTarget
+        ? observation.rows.quotes.filter(
+            (row) =>
+              typeof row === 'object' &&
+              row !== null &&
+              'symbol' in row &&
+              typeof (row as { symbol?: unknown }).symbol === 'string' &&
+              selectedSymbolSet.has((row as { symbol: string }).symbol),
           )
-        return yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
-      })
-      const pricedAsk = plannerInput.referencePrices.askPriceMicros[symbol]
-      if (
-        Result.isFailure(originalAsk) ||
-        pricedAsk === undefined ||
-        (instrumentMarket(symbol) === MarketKind.Crypto &&
-          BigInt(pricedAsk) > jevMaximumEntryAskMicros(observation.protocol, symbol, originalAsk.success))
+        : observation.rows.quotes
+      const latestQuotesBySymbol = decodeIntradayQuoteRows(candidateQuoteRows).pipe(
+        Result.flatMap((rows) => Result.all(rows.map(normalizeQuote))),
+        Result.map((quotes) => {
+          const latest = new Map<string, (typeof quotes)[number]>()
+          for (const quote of quotes) {
+            if (!selectedSymbolSet.has(quote.symbol)) continue
+            const previous = latest.get(quote.symbol)
+            if (previous === undefined || compareRecords(previous, quote) <= 0) {
+              latest.set(quote.symbol, quote)
+            }
+          }
+          return latest
+        }),
       )
-        issues.push({
-          path: ['plannerInput', 'referencePrices'],
-          issue: 'entry pricing exceeds the inference-bound cost ceiling',
+      for (const symbol of target.selectedSymbols) {
+        const originalAsk = Result.gen(function* () {
+          const quote = (yield* latestQuotesBySymbol).get(symbol)
+          if (quote === undefined)
+            return yield* Result.fail(
+              new JevContractError({ message: 'Selected entry lacks its original verified quote' }),
+            )
+          return yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         })
+        const pricedAsk = plannerInput.referencePrices.askPriceMicros[symbol]
+        if (
+          Result.isFailure(originalAsk) ||
+          pricedAsk === undefined ||
+          (instrumentMarket(symbol) === MarketKind.Crypto &&
+            BigInt(pricedAsk) > jevMaximumEntryAskMicros(observation.protocol, symbol, originalAsk.success))
+        )
+          issues.push({
+            path: ['plannerInput', 'referencePrices'],
+            issue: 'entry pricing exceeds the inference-bound cost ceiling',
+          })
+      }
     }
   }
   if (
@@ -1936,7 +1961,9 @@ const executionMaterialIssues = (
   }
   const strategyDecision = document.strategyDecision
   if (strategyDecision !== undefined) {
-    const strategyDecisionHash = canonicalHashV1Result(strategyDecision)
+    const knownStrategyHash = verifiedJevEntryTargetHash(strategyDecision)
+    const strategyDecisionHash =
+      knownStrategyHash !== undefined ? Result.succeed(knownStrategyHash) : canonicalHashV1Result(strategyDecision)
     if (
       Result.isFailure(strategyDecisionHash) ||
       strategyDecisionHash.success !== document.bindings.strategyDecisionHash
@@ -2711,13 +2738,36 @@ export const decisionSourceRows = (document: CycleDecisionDocument | RecordedExe
 const verifiedCycleDocuments = new WeakMap<object, CycleDecisionDocument>()
 export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(owned: A): A => {
   const freeze = (value: unknown): void => {
-    if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return
-    for (const child of Object.values(value)) freeze(child)
+    if (typeof value !== 'object' || value === null || isFrozenEvidence(value) || Object.isFrozen(value)) return
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) freeze(value[index])
+    } else {
+      const record = value as Record<string, unknown>
+      const keys = Object.keys(record)
+      for (let index = 0; index < keys.length; index++) freeze(record[keys[index]!])
+    }
     Object.freeze(value)
   }
   freeze(owned)
   verifiedCycleDocuments.set(owned, owned)
   return owned
+}
+
+const detachCanonicalValue = (value: unknown): unknown => {
+  if (typeof value === 'number') return Object.is(value, -0) ? 0 : value
+  if (typeof value !== 'object' || value === null) return value
+  if (isFrozenEvidence(value)) return value
+  if (Array.isArray(value)) {
+    return value.map(detachCanonicalValue)
+  }
+  const copy: Record<string, unknown> = {}
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!
+    copy[key] = detachCanonicalValue(record[key])
+  }
+  return copy
 }
 
 export const decodeCycleDecisionDocument = (input: unknown) => {
@@ -2770,6 +2820,21 @@ const decodeDocumentFailure = (
 
 const decodeDocumentResult = Schema.decodeUnknownResult(ObserveShadowDecisionDocumentSchema, strictParseOptions)
 const decodeExecutionDocumentResult = Schema.decodeUnknownResult(ExecutionDecisionDocumentSchema, strictParseOptions)
+const ExecutionDecisionMaterialValidatedSchema = ExecutionDecisionMaterialSchema.check(
+  Schema.makeFilter((document) => executionMaterialIssues(document)),
+)
+const decodeExecutionDecisionMaterialValidated = Schema.decodeUnknownResult(
+  ExecutionDecisionMaterialValidatedSchema,
+  strictParseOptions,
+)
+const ExecutionDecisionMaterialWithVerifiedTargetSchema = Schema.Struct({
+  ...ExecutionDecisionMaterialSchema.fields,
+  strategyDecision: Schema.optionalKey(Schema.Unknown),
+})
+const decodeExecutionDecisionMaterialWithVerifiedTarget = Schema.decodeUnknownResult(
+  ExecutionDecisionMaterialWithVerifiedTargetSchema,
+  strictParseOptions,
+)
 
 export const makeObserveShadowDecisionDocument = (
   material: unknown,
@@ -2810,29 +2875,51 @@ export const makeExecutionDecisionDocument = (
     return Result.fail(makeDocumentFailure('contract', 'execution decision material must be an object'))
   }
   return Result.flatMap(
-    Result.mapError(canonicalJsonWithHashV1Result(material), (cause) =>
+    Result.mapError(canonicalHashV1Result(material), (cause) =>
       makeDocumentFailure('canonicalization', 'execution decision material is not canonicalizable', cause),
     ),
-    ({ body, hash }) =>
-      Result.map(
-        Result.mapError(
-          Schema.decodeUnknownResult(
-            ExecutionDecisionMaterialSchema.check(Schema.makeFilter((document) => executionMaterialIssues(document))),
-            strictParseOptions,
-          )(JSON.parse(body)),
-          (cause) => makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
+    (hash) => {
+      const detached = detachCanonicalValue(material) as Record<string, unknown>
+      const detachedTarget = detached['strategyDecision']
+      if (detachedTarget !== undefined && verifiedJevEntryTargetHash(detachedTarget) !== undefined) {
+        return Result.flatMap(
+          Result.mapError(decodeExecutionDecisionMaterialWithVerifiedTarget(detached), (cause) =>
+            makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
+          ),
+          (decoded) => {
+            const issues = executionMaterialIssues(decoded as ExecutionDecisionValidationMaterial)
+            if (issues.length > 0) {
+              return Result.fail(
+                makeDocumentFailure('contract', 'execution decision material failed its durable contract', issues),
+              )
+            }
+            return Result.succeed(
+              retainVerifiedCycleDocument({ ...(decoded as ExecutionDecisionDocument), contentHash: hash }),
+            )
+          },
+        )
+      }
+      return Result.map(
+        Result.mapError(decodeExecutionDecisionMaterialValidated(detached), (cause) =>
+          makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
         ),
         (decoded) => retainVerifiedCycleDocument({ ...decoded, contentHash: hash }),
-      ),
+      )
+    },
   )
 }
 
 export const decodeExecutionDecisionDocument = (
   input: unknown,
-): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
-  Result.mapError(decodeExecutionDocumentResult(input), (cause) =>
+): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> => {
+  if (typeof input === 'object' && input !== null) {
+    const verified = verifiedCycleDocuments.get(input)
+    if (verified !== undefined && verified.mode === legacyExecutionAuthorityToken) return Result.succeed(verified)
+  }
+  return Result.mapError(decodeExecutionDocumentResult(input), (cause) =>
     decodeDocumentFailure('contract', 'execution decision document failed its durable contract', cause),
   )
+}
 
 /** Offline cross-build verifier: reproduce every native execution check against one preregistered Jev protocol. */
 export const decodeRegisteredJevExecutionDecisionDocument = (
