@@ -259,10 +259,18 @@ export const MultiSleevePaperRiskPolicySchema = Schema.Struct({
   maxDailyTradedNotionalMicros: Schema.Null,
 })
 
+/** Certified Wave 5 leveraged paper policy (`V7_2.5X_CAPPED`, Sandbox only). */
+export const V7LeveragedPaperRiskPolicySchema = Schema.Struct({
+  ...ExecutionRiskPolicySchema.fields,
+  schemaVersion: Schema.Literal('bayn.execution-risk-policy.v7'),
+  maxDailyTradedNotionalMicros: Schema.Null,
+})
+
 export const PolicySchema = Schema.Union([
   ExecutionRiskPolicySchema,
   UncappedTurnoverRiskPolicySchema,
   MultiSleevePaperRiskPolicySchema,
+  V7LeveragedPaperRiskPolicySchema,
 ])
 export type Policy = typeof PolicySchema.Type
 

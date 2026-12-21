@@ -16,7 +16,7 @@ import { instrumentMarket, MarketKind } from '../instruments'
 import { quantityScale } from '../quantity'
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 import { calculateSessionFees, receivedCryptoFee } from '../strategy/execution-model/fees'
-import { numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
+import { MAX_LEVERAGED_TARGET_WEIGHT, numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './/chart-assessments'
@@ -84,7 +84,10 @@ const ProposalMaterial = Schema.Struct({
   funding: Schema.Struct({
     maximumQuantityAtoms: Price,
     receivedQuantityAtoms: Price,
-    maximumTargetWeight: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1)),
+    maximumTargetWeight: Schema.Finite.check(
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(MAX_LEVERAGED_TARGET_WEIGHT),
+    ),
     acquisitionCostMicros: Price,
     estimatedStopNetMicros: Price,
     estimatedTargetNetMicros: Price,
@@ -663,6 +666,7 @@ const prepareOptInStopFunding = (
           targetWeights: { [symbol]: maximumTargetWeight },
           capitalMicros,
           precision: protocol.executionModel.precision,
+          ...(maximumTargetWeight > 1 ? { maximumWeight: maximumTargetWeight } : {}),
         })
         quantityAtoms = BigInt(allocated[symbol] ?? '0')
         if (quantityAtoms <= 0n) {

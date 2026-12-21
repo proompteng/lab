@@ -29,7 +29,7 @@ import { strategyProtocolCutoverRestrictionReason } from '../execution/mandate'
 import { CapitalActivationReconciliationNotExact, OperationalError } from '../errors'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeBuildContractRiskPolicy, makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
 import {
   configuredCapitalActivation,
@@ -263,14 +263,7 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
 })
 
 test('held OBSERVE records a rejected build contract while strict capital validation rejects it', async () => {
-  const placeholder = Result.getOrThrow(
-    makeExecutionRiskPolicy(
-      'build-contract',
-      fixtureRuntime.definition.parameters.universe,
-      BrokerEnvironment.Sandbox,
-      true,
-    ),
-  )
+  const placeholder = Result.getOrThrow(makeBuildContractRiskPolicy(fixtureRuntime.definition.parameters.universe))
   const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(placeholder)))))
   const configured = Result.getOrThrow(configuredCapitalActivation(current))
   if (configured === null) throw new Error('fixture lacks a configured mandate')

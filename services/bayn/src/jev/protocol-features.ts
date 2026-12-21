@@ -8,7 +8,10 @@ export const isJevProtocolV52 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV53 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v53'
 export const isJevProtocolV54 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v54'
 export const isJevProtocolV55 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v55'
-export const isJevProtocolV55OrNewer = (protocol: Version) => isJevProtocolV55(protocol)
+export const isJevProtocolV56 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v56'
+export const isJevProtocolV56OrNewer = (protocol: Version) => isJevProtocolV56(protocol)
+export const isJevProtocolV55OrNewer = (protocol: Version) =>
+  isJevProtocolV55(protocol) || isJevProtocolV56OrNewer(protocol)
 export const isJevProtocolV54OrNewer = (protocol: Version) =>
   isJevProtocolV54(protocol) || isJevProtocolV55OrNewer(protocol)
 export const isJevProtocolV53OrNewer = (protocol: Version) =>

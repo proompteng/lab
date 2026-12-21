@@ -50,6 +50,8 @@ import {
   candidateJevProtocolV54Identity,
   candidateJevProtocolV55Document,
   candidateJevProtocolV55Identity,
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV56Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -116,6 +118,20 @@ import {
   v55MaximumPositions,
   v55MaximumSymbolWeight,
   v55UnchokedExitPolicy,
+  v56AdaptiveStopCollarPolicy,
+  v56DecisionDelaySeconds,
+  v56EquityPolicyHash,
+  v56ExecutionRiskParityPolicy,
+  v56HftOfiGatePolicy,
+  v56HorizonMinutes,
+  v56MaximumGrossWeight,
+  v56MaximumHoldingMinutes,
+  v56MaximumPositions,
+  v56MaximumSymbolWeight,
+  v56PortfolioRiskPolicy,
+  v56RiskParityPolicy,
+  adaptiveStopCollarPolicyForProtocol,
+  hftOfiGatePolicyForProtocol,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
   MacroContextSchema,
@@ -2522,4 +2538,28 @@ test('v54 W4 protocol preserves locked v53 identity, applies W4 + wideStop90 + D
   expect(probabilityCalibrationPolicyForProtocol(decodedV55)).toBeDefined()
   expect(flowExhaustionGatePolicyForProtocol(decodedV55)).toBeDefined()
   expect(intradayRegimePolicyForProtocol(decodedV55)).toBeDefined()
+
+  // v56 Wave 5 V7_2.5X_CAPPED identity and wired policy bindings.
+  const decodedV56 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV56Document))
+  expect(candidateJevProtocolV56Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v56',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    parameterHash: '51e253c666b26eecde0b00a22cead3005d7e71a8cfc5a8b323078173c9bfb424',
+    equityPolicyHash: v56EquityPolicyHash,
+    protocolHash: '4673cc8a352140e11a0ddc38494accb6ba1caafe9458d56c9741b43356c6a116',
+  })
+  expect(decodedV56.decisionDelaySeconds).toBe(v56DecisionDelaySeconds)
+  expect(decodedV56.horizonMinutes).toBe(v56HorizonMinutes)
+  expect(decodedV56.maximumHoldingMinutes).toBe(v56MaximumHoldingMinutes)
+  expect(decodedV56.maximumPositions).toBe(v56MaximumPositions)
+  expect(decodedV56.maximumGrossWeight).toBe(v56MaximumGrossWeight)
+  expect(decodedV56.maximumSymbolWeight).toBe(v56MaximumSymbolWeight)
+  expect(bePolicyForProtocol(decodedV56)).toEqual(v55UnchokedExitPolicy)
+  expect(equityRiskParityMode(decodedV56)).toEqual({ mode: 'risk-parity', policy: v56RiskParityPolicy })
+  expect(executionRiskParityMode(decodedV56)).toEqual({ mode: 'risk-parity', policy: v56ExecutionRiskParityPolicy })
+  expect(portfolioRiskPolicyForProtocol(decodedV56)).toEqual(v56PortfolioRiskPolicy)
+  expect(hftOfiGatePolicyForProtocol(decodedV56)).toEqual(v56HftOfiGatePolicy)
+  expect(adaptiveStopCollarPolicyForProtocol(decodedV56)).toEqual(v56AdaptiveStopCollarPolicy)
+  expect(hftOfiGatePolicyForProtocol(decodedV55)).toBeUndefined()
+  expect(adaptiveStopCollarPolicyForProtocol(decodedV55)).toBeUndefined()
 })

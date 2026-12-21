@@ -8,6 +8,7 @@ import {
   hasCompositeEntryProtocol,
   isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
+  isJevProtocolV56OrNewer,
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
@@ -799,6 +800,9 @@ export const compileJevEntry = (
       plans: decision.exitPolicy.plans,
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
       ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
+      ...(isJevProtocolV56OrNewer(protocol)
+        ? { collateralCapitalMicros: decision.evidence.observation.portfolio.brokerState.account.buyingPowerMicros }
+        : {}),
       ...(useRiskParity
         ? {
             sizingMode: effectiveSizingMode,

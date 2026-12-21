@@ -1,4 +1,9 @@
-import { hasRiskSymmetryProtocol, isJevProtocolV55OrNewer, usesTimedAlphaFilter } from './protocol-features'
+import {
+  hasRiskSymmetryProtocol,
+  isJevProtocolV55OrNewer,
+  isJevProtocolV56OrNewer,
+  usesTimedAlphaFilter,
+} from './protocol-features'
 import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
@@ -138,6 +143,7 @@ export const nativeJevMarketInputs = (
       ? {}
       : { candidateEvidencePolicy: protocol.candidateEvidencePolicy }),
     observedAt: observedAt ?? base.observedAt,
+    minimumWatermarkLagMs: protocol.decisionDelaySeconds * 1000,
     rangeStartAt:
       isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(selectedCalendar)
         ? (regularEquitySessions(selectedCalendar).find((entry) => entry.date === selectedDate)?.openAt ??
@@ -244,7 +250,7 @@ export const nativeJevFixture = (
         query,
         returns,
         undefined,
-        shortFavored ? { AAPL: 250 } : {},
+        shortFavored ? { AAPL: isJevProtocolV56OrNewer(protocol) ? 500 : 250 } : {},
       )
       const alignedRaw = isJevProtocolV55OrNewer(protocol)
         ? {

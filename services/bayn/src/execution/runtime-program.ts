@@ -453,7 +453,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.FatalContract,
             recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-            message: 'v55 disables BE20/BE30 breakeven stop replacement',
+            message: `${protocol.schemaVersion} disables BE20/BE30 breakeven stop replacement`,
             retryable: false,
             sentToBroker: false,
             brokerOrderId: input.parent.brokerOrderId,

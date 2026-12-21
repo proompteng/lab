@@ -2,6 +2,7 @@ import {
   isJevProtocolV48,
   isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
+  isJevProtocolV56OrNewer,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
 } from './protocol-features'
@@ -18,8 +19,10 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { MAX_LEVERAGED_TARGET_WEIGHT, priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
 import {
@@ -59,6 +62,13 @@ import type { FlowExhaustionBar } from './flow-exhaustion-gate'
 import { resolveFlowExhaustionBenchmarkSymbol } from './flow-exhaustion-gate'
 import { computeSnapshotBreadth, evaluateV55EntryGates, snapshotBarsToFlowBars } from './v55-gates'
 import {
+  HftOfiGateDecisionSchema,
+  type HftOfiGateDecision,
+  type HftOfiQuoteBucket,
+  type HftOfiTradeBucket,
+} from './hft-ofi-gate'
+import {
+  adaptiveStopCollarPolicyForProtocol,
   equityMacroContext,
   flowExhaustionGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
@@ -268,15 +278,64 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
 
+interface AdaptiveCollarContext {
+  readonly policy: AdaptiveStopCollarPolicy
+  readonly priorBarRangeBps: number
+  readonly displayedSpreadBps: number
+}
+
+const adaptiveCollarContextForSymbol = (
+  snapshot: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation']['snapshot'],
+  symbol: string,
+  policy: AdaptiveStopCollarPolicy,
+): AdaptiveCollarContext => {
+  const expectedBarMs = Date.parse(snapshot.manifest.rangeEndAt) - 60_000
+  const rangeEndMs = Date.parse(snapshot.manifest.rangeEndAt)
+  let priorBar = snapshot.bars.find((bar) => bar.symbol === symbol && Date.parse(bar.eventAt) === expectedBarMs)
+  if (priorBar === undefined) {
+    for (const bar of snapshot.bars) {
+      if (bar.symbol !== symbol) continue
+      const barMs = Date.parse(bar.eventAt)
+      if (barMs >= rangeEndMs) continue
+      if (priorBar === undefined || barMs > Date.parse(priorBar.eventAt)) priorBar = bar
+    }
+  }
+  let priorBarRangeBps = 0
+  if (priorBar !== undefined) {
+    const high = priceNumberToMicros(priorBar.high, `bar high for ${symbol}`, 'UP')
+    const low = priceNumberToMicros(priorBar.low, `bar low for ${symbol}`, 'DOWN')
+    const close = priceNumberToMicros(priorBar.close, `bar close for ${symbol}`, 'NEAREST')
+    if (Result.isSuccess(high) && Result.isSuccess(low) && Result.isSuccess(close)) {
+      if (high.success > low.success && close.success > 0n) {
+        const raw = ((high.success - low.success) * 10_000n) / close.success
+        priorBarRangeBps = raw > 10_000n ? 10_000 : Number(raw)
+      }
+    }
+  }
+  let displayedSpreadBps = 0
+  const quote = snapshot.latestQuotes[symbol]
+  if (quote !== undefined) {
+    const bid = priceNumberToMicros(quote.bidPrice, `bid for ${symbol}`, 'DOWN')
+    const ask = priceNumberToMicros(quote.askPrice, `ask for ${symbol}`, 'UP')
+    if (Result.isSuccess(bid) && Result.isSuccess(ask) && ask.success > bid.success && bid.success + ask.success > 0n) {
+      const raw = ((ask.success - bid.success) * 20_000n) / (bid.success + ask.success)
+      displayedSpreadBps = raw > 10_000n ? 10_000 : Number(raw)
+    }
+  }
+  return { policy, priorBarRangeBps, displayedSpreadBps }
+}
+
 const exitPlanForProtocol = (
   protocol: JevProtocolMaterial,
   proposal: NativeEntryProposal,
   calibratedQuantityAtoms?: bigint,
+  adaptiveCollar?: AdaptiveCollarContext,
 ): Result.Result<JevFundedExitPlan | ShortFundedExitPlan, JevContractError> =>
   Result.gen(function* () {
     const basePlan = nativeEntryProposalExitPlan(proposal)
     const multiplierBps = BigInt(targetExtensionMultiplierBpsForProtocol(protocol))
-    if (multiplierBps === 10_000n && calibratedQuantityAtoms === undefined) return basePlan
+    if (multiplierBps === 10_000n && calibratedQuantityAtoms === undefined && adaptiveCollar === undefined)
+      return basePlan
     if (isShortEntryProposal(proposal)) {
       const shortPlan = basePlan as ShortFundedExitPlan
       const entryRef = BigInt(proposal.minimumEntryPriceMicros)
@@ -285,6 +344,26 @@ const exitPlanForProtocol = (
       const quantized = rawExtended > 0n ? quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'UP') : 0n
       const extendedTarget = quantized > 0n && quantized < origTarget ? quantized : origTarget
       const quantityAtoms = calibratedQuantityAtoms ?? BigInt(proposal.funding.maximumQuantityAtoms)
+      const adaptiveDecision =
+        adaptiveCollar === undefined
+          ? undefined
+          : yield* deriveAdaptiveStopLimitCollar(
+              {
+                symbol: proposal.symbol,
+                positionSide: 'SHORT',
+                stopPriceMicros: proposal.stopPriceMicros,
+                priorBarRangeBps: adaptiveCollar.priorBarRangeBps,
+                displayedSpreadBps: adaptiveCollar.displayedSpreadBps,
+              },
+              adaptiveCollar.policy,
+            ).pipe(
+              Result.mapError(
+                (cause) => new JevContractError({ message: 'Adaptive short stop collar derivation failed', cause }),
+              ),
+            )
+      const effectiveStopLimitMicros =
+        adaptiveDecision === undefined ? BigInt(proposal.stopLimitPriceMicros) : adaptiveDecision.stopLimitPriceMicros
+      const stopLimitChanged = effectiveStopLimitMicros !== BigInt(proposal.stopLimitPriceMicros)
       let saleNetProceedsMicros = BigInt(proposal.funding.saleNetProceedsMicros)
       let collateralMicros = BigInt(proposal.funding.collateralMicros)
       let estimatedStopPnlMicros = BigInt(shortPlan.estimatedStopPnlMicros)
@@ -304,14 +383,26 @@ const exitPlanForProtocol = (
           symbol: proposal.symbol,
           feeAt: proposal.sourceEndAt,
           quantityAtoms,
-          priceMicros: BigInt(proposal.stopLimitPriceMicros),
+          priceMicros: effectiveStopLimitMicros,
         })
         estimatedStopPnlMicros = saleNetProceedsMicros - stopCoverCost
         if (saleNetProceedsMicros <= 0n || estimatedStopPnlMicros >= 0n) {
           return yield* unavailable('Calibrated short exit plan failed fee-inclusive funding checks')
         }
+      } else if (stopLimitChanged) {
+        const stopCoverCost = yield* shortCoverCostMicros({
+          protocol,
+          symbol: proposal.symbol,
+          feeAt: proposal.sourceEndAt,
+          quantityAtoms,
+          priceMicros: effectiveStopLimitMicros,
+        })
+        estimatedStopPnlMicros = saleNetProceedsMicros - stopCoverCost
+        if (estimatedStopPnlMicros >= 0n) {
+          return yield* unavailable('Adaptive short stop collar failed fee-inclusive funding check')
+        }
       }
-      if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined) return shortPlan
+      if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined && !stopLimitChanged) return shortPlan
       const coverCost = yield* shortCoverCostMicros({
         protocol,
         symbol: proposal.symbol,
@@ -321,7 +412,7 @@ const exitPlanForProtocol = (
       })
       const extendedTargetPnl = saleNetProceedsMicros - coverCost
       if (extendedTargetPnl <= 0n) {
-        if (calibratedQuantityAtoms !== undefined) {
+        if (calibratedQuantityAtoms !== undefined || stopLimitChanged) {
           const origCoverCost = yield* shortCoverCostMicros({
             protocol,
             symbol: proposal.symbol,
@@ -335,6 +426,10 @@ const exitPlanForProtocol = (
           }
           return {
             ...shortPlan,
+            levels: {
+              ...shortPlan.levels,
+              stopLimitPriceMicros: effectiveStopLimitMicros.toString(),
+            },
             maximumQuantityAtoms: quantityAtoms.toString(),
             saleNetProceedsMicros: saleNetProceedsMicros.toString(),
             collateralMicros: collateralMicros.toString(),
@@ -348,6 +443,7 @@ const exitPlanForProtocol = (
         ...shortPlan,
         levels: {
           ...shortPlan.levels,
+          stopLimitPriceMicros: effectiveStopLimitMicros.toString(),
           profitLimitPriceMicros: extendedTarget.toString(),
         },
         maximumQuantityAtoms: quantityAtoms.toString(),
@@ -364,6 +460,26 @@ const exitPlanForProtocol = (
     const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'DOWN')
     const extendedTarget = quantized > origTarget ? quantized : origTarget
     const quantityAtoms = calibratedQuantityAtoms ?? BigInt(proposal.funding.receivedQuantityAtoms)
+    const adaptiveDecision =
+      adaptiveCollar === undefined
+        ? undefined
+        : yield* deriveAdaptiveStopLimitCollar(
+            {
+              symbol: proposal.symbol,
+              positionSide: 'LONG',
+              stopPriceMicros: proposal.stopPriceMicros,
+              priorBarRangeBps: adaptiveCollar.priorBarRangeBps,
+              displayedSpreadBps: adaptiveCollar.displayedSpreadBps,
+            },
+            adaptiveCollar.policy,
+          ).pipe(
+            Result.mapError(
+              (cause) => new JevContractError({ message: 'Adaptive long stop collar derivation failed', cause }),
+            ),
+          )
+    const effectiveStopLimitMicros =
+      adaptiveDecision === undefined ? BigInt(proposal.stopLimitPriceMicros) : adaptiveDecision.stopLimitPriceMicros
+    const stopLimitChanged = effectiveStopLimitMicros !== BigInt(proposal.stopLimitPriceMicros)
     let acquisitionCostMicros = BigInt(proposal.funding.acquisitionCostMicros)
     let estimatedStopNetMicros = BigInt(longPlan.estimatedStopNetMicros)
     if (calibratedQuantityAtoms !== undefined) {
@@ -381,14 +497,26 @@ const exitPlanForProtocol = (
         feeAt: proposal.sourceEndAt,
         symbol: proposal.symbol,
         quantityAtoms,
-        limitPriceMicros: BigInt(proposal.stopLimitPriceMicros),
+        limitPriceMicros: effectiveStopLimitMicros,
       })
       estimatedStopNetMicros = stopValue.conservativeNetMicros
       if (acquisitionCostMicros <= 0n || estimatedStopNetMicros >= acquisitionCostMicros) {
         return yield* unavailable('Calibrated long exit plan failed fee-inclusive funding checks')
       }
+    } else if (stopLimitChanged) {
+      const stopValue = yield* jevExitLimitValue({
+        protocol,
+        feeAt: proposal.sourceEndAt,
+        symbol: proposal.symbol,
+        quantityAtoms,
+        limitPriceMicros: effectiveStopLimitMicros,
+      })
+      estimatedStopNetMicros = stopValue.conservativeNetMicros
+      if (estimatedStopNetMicros <= 0n || estimatedStopNetMicros >= acquisitionCostMicros) {
+        return yield* unavailable('Adaptive long stop collar failed fee-inclusive funding check')
+      }
     }
-    if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined) return longPlan
+    if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined && !stopLimitChanged) return longPlan
     const targetValue = yield* jevExitLimitValue({
       protocol,
       feeAt: proposal.sourceEndAt,
@@ -397,7 +525,7 @@ const exitPlanForProtocol = (
       limitPriceMicros: extendedTarget,
     })
     if (targetValue.conservativeNetMicros <= acquisitionCostMicros) {
-      if (calibratedQuantityAtoms !== undefined) {
+      if (calibratedQuantityAtoms !== undefined || stopLimitChanged) {
         const origTargetValue = yield* jevExitLimitValue({
           protocol,
           feeAt: proposal.sourceEndAt,
@@ -410,6 +538,10 @@ const exitPlanForProtocol = (
         }
         return {
           ...longPlan,
+          levels: {
+            ...longPlan.levels,
+            stopLimitPriceMicros: effectiveStopLimitMicros.toString(),
+          },
           maximumQuantityAtoms: quantityAtoms.toString(),
           acquisitionCostMicros: acquisitionCostMicros.toString(),
           estimatedStopNetMicros: estimatedStopNetMicros.toString(),
@@ -422,6 +554,7 @@ const exitPlanForProtocol = (
       ...longPlan,
       levels: {
         ...longPlan.levels,
+        stopLimitPriceMicros: effectiveStopLimitMicros.toString(),
         profitLimitPriceMicros: extendedTarget.toString(),
       },
       maximumQuantityAtoms: quantityAtoms.toString(),
@@ -441,6 +574,15 @@ export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
     readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
+    readonly hftOfiBuckets?: Readonly<
+      Record<
+        string,
+        {
+          readonly quoteBuckets: readonly HftOfiQuoteBucket[]
+          readonly tradeBuckets: readonly HftOfiTradeBucket[]
+        }
+      >
+    >
   },
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
   requests: readonly {
@@ -450,6 +592,9 @@ export const selectJevEntryCandidates = (
 ) =>
   Result.gen(function* () {
     const v55Active = isJevProtocolV55OrNewer(observation.protocol)
+    const v56Active = isJevProtocolV56OrNewer(observation.protocol)
+    const adaptiveCollarPolicy = v56Active ? adaptiveStopCollarPolicyForProtocol(observation.protocol) : undefined
+    const hftOfiDecisionsByHash = new Map<string, HftOfiGateDecision>()
     const v55Macro = v55Active
       ? yield* equityMacroContext(
           yield* Result.all(
@@ -559,7 +704,11 @@ export const selectJevEntryCandidates = (
             structuralSupport,
             breadthSnapshot: v55BreadthSnapshot,
             flowBarsBySymbol: flowBarsCache,
+            ...(observation.hftOfiBuckets === undefined ? {} : { hftOfiBucketsBySymbol: observation.hftOfiBuckets }),
           })
+          if (verdict.hftOfiDecision !== undefined) {
+            hftOfiDecisionsByHash.set(verdict.hftOfiDecision.decisionHash, verdict.hftOfiDecision)
+          }
           if (!verdict.admitted) continue
           calibrationMultiplierBps = verdict.calibrationMultiplierBps
         }
@@ -795,7 +944,8 @@ export const selectJevEntryCandidates = (
       let allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
       if (maxSymbolWeightShares < allowedShares) allowedShares = maxSymbolWeightShares
       if (direction === 'SHORT') {
-        const maxShortCollateralShares = (equityMicros * 2n) / (entryPriceMicros * 3n)
+        const collateralBaseMicros = v56Active ? buyingPowerMicros : equityMicros
+        const maxShortCollateralShares = (collateralBaseMicros * 2n) / (entryPriceMicros * 3n)
         if (maxShortCollateralShares < allowedShares) allowedShares = maxShortCollateralShares
       }
       if (allowedShares < 1n) return null
@@ -845,7 +995,11 @@ export const selectJevEntryCandidates = (
           v55Active && calibrationMultiplierBps !== undefined
             ? calibratedSizeForCandidate(direction, proposal, calibrationMultiplierBps)
             : null
-        return exitPlanForProtocol(observation.protocol, proposal, calibrated?.quantityAtoms).pipe(
+        const adaptiveCollar =
+          adaptiveCollarPolicy === undefined
+            ? undefined
+            : adaptiveCollarContextForSymbol(observation.snapshot, symbol, adaptiveCollarPolicy)
+        return exitPlanForProtocol(observation.protocol, proposal, calibrated?.quantityAtoms, adaptiveCollar).pipe(
           Result.map((exitPlan) => {
             const rawWeight = proposal.funding.maximumTargetWeight
             const cappedWeight =
@@ -863,9 +1017,18 @@ export const selectJevEntryCandidates = (
         )
       }),
     )
+    const hftOfiGateDecisions = v56Active
+      ? [...hftOfiDecisionsByHash.values()].sort(
+          (left, right) =>
+            left.symbol.localeCompare(right.symbol) ||
+            left.side.localeCompare(right.side) ||
+            left.decisionHash.localeCompare(right.decisionHash),
+        )
+      : undefined
     return {
       entryPlanRejections,
       selected,
+      ...(hftOfiGateDecisions === undefined ? {} : { hftOfiGateDecisions }),
     }
   })
 
@@ -889,11 +1052,12 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
       readonly weight: number
       readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
     }[]
+    readonly hftOfiGateDecisions?: readonly HftOfiGateDecision[]
   },
 ) =>
   Result.gen(function* () {
     const { evidence, observation, calendar } = source
-    const { entryPlanRejections, selected } = selection
+    const { entryPlanRejections, selected, hftOfiGateDecisions } = selection
     const selectedSymbols = selected.map(({ symbol }) => symbol)
     return {
       entryPlanRejections,
@@ -913,6 +1077,7 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
           selected.find((entry) => entry.symbol === symbol)?.weight ?? 0,
         ]),
       ),
+      ...(hftOfiGateDecisions === undefined ? {} : { hftOfiGateDecisions }),
       evidence,
     }
   })
@@ -951,7 +1116,13 @@ export const ChartEntryTargetFields = {
   decidedAt: UtcInstantSchema,
   calendarHash: Sha256Schema,
   selectedSymbols: Schema.Array(SymbolSchema).check(Schema.isMaxLength(1), Schema.isUnique()),
-  targetWeights: Schema.Record(SymbolSchema, Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 }))),
+  targetWeights: Schema.Record(
+    SymbolSchema,
+    Schema.Finite.check(
+      Schema.isBetween({ minimum: -MAX_LEVERAGED_TARGET_WEIGHT, maximum: MAX_LEVERAGED_TARGET_WEIGHT }),
+    ),
+  ),
+  hftOfiGateDecisions: Schema.optionalKey(Schema.Array(HftOfiGateDecisionSchema)),
   evidence: JevDecisionEvidenceSchema,
 }
 
