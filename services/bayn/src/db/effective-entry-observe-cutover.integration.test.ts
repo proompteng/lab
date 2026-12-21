@@ -22,12 +22,14 @@ import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
 import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
 import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
   candidateJevProtocolV54Document,
   candidateJevProtocolV55Document,
   candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -656,6 +658,12 @@ const protocolCutovers = [
     predecessor: candidateJevProtocolV55Document,
     successor: candidateJevProtocolV56Document,
     cutover: v56ProtocolCutover,
+  },
+  {
+    migrationId: 258,
+    predecessor: candidateJevProtocolV56Document,
+    successor: candidateJevProtocolV57Document,
+    cutover: v57ProtocolCutover,
   },
 ] as const
 
