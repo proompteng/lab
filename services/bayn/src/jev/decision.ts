@@ -3,6 +3,8 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
+  isJevProtocolV57,
+  isJevProtocolV58,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
 } from './protocol-features'
@@ -47,7 +49,11 @@ import {
   signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
-import { JevCandidatePlanStatus } from './batch'
+import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
+import type { EquityShortEligibility } from '../execution/equity-short'
+import type { XenonHistory } from './xenon-history'
+import { xenonEntryOrders } from './xenon-signals'
+import { fundXenonEntry } from './xenon-orders'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
@@ -68,12 +74,22 @@ import {
   type HftOfiTradeBucket,
 } from './hft-ofi-gate'
 import {
+  ShortLiquidityGateDecisionSchema,
+  evaluateShortLiquidityGateV2,
+  isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForMegaCapLiquidity,
+  type ShortLiquidityGateDecision,
+} from './short-liquidity-gate'
+import { compareIntradayInstants } from '../market-data/intraday/time'
+import { quantityFromNumber } from '../quantity'
+import {
   adaptiveStopCollarPolicyForProtocol,
   equityMacroContext,
   flowExhaustionGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
+  shortLiquidityGatePolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
@@ -574,6 +590,9 @@ export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
     readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
+    readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+    readonly xenonHistory?: XenonHistory
+    readonly xenonFilledSymbols?: readonly string[]
     readonly hftOfiBuckets?: Readonly<
       Record<
         string,
@@ -587,14 +606,44 @@ export const selectJevEntryCandidates = (
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
   requests: readonly {
     readonly symbol: string
-    readonly status: JevCandidatePlanStatus.Requested
+    readonly status: JevCandidatePlanStatus
+    readonly reason?: string
   }[],
 ) =>
   Result.gen(function* () {
-    const v55Active = isJevProtocolV55OrNewer(observation.protocol)
+    const xenon = isJevProtocolV58(observation.protocol)
+    if (xenon && inferences.length !== 0) return yield* unavailable('Xenon must not consume provider inferences')
+    const v55Active = !xenon && isJevProtocolV55OrNewer(observation.protocol)
     const v56Active = isJevProtocolV56OrNewer(observation.protocol)
+    const v57Active = isJevProtocolV57(observation.protocol)
+    const shortLiquidityGatePolicy = v57Active ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
     const adaptiveCollarPolicy = v56Active ? adaptiveStopCollarPolicyForProtocol(observation.protocol) : undefined
     const hftOfiDecisionsByHash = new Map<string, HftOfiGateDecision>()
+    const shortLiquidityDecisionsByHash = new Map<string, ShortLiquidityGateDecision>()
+    const prior1mBarForSymbol = (sym: string) => {
+      const rangeEndMs = Date.parse(observation.snapshot.manifest.rangeEndAt)
+      const expectedBarMs = rangeEndMs - 60_000
+      let priorBar = observation.snapshot.bars.find(
+        (bar) => bar.symbol === sym && Date.parse(bar.eventAt) === expectedBarMs,
+      )
+      if (priorBar === undefined) {
+        for (const bar of observation.snapshot.bars) {
+          if (bar.symbol !== sym) continue
+          const barMs = Date.parse(bar.eventAt)
+          if (barMs >= rangeEndMs) continue
+          if (priorBar === undefined || barMs > Date.parse(priorBar.eventAt)) priorBar = bar
+        }
+      }
+      return priorBar
+    }
+    const latestTradeForSymbol = (sym: string) => {
+      let latest: (typeof observation.snapshot.trades)[number] | undefined
+      for (const trade of observation.snapshot.trades) {
+        if (trade.symbol !== sym) continue
+        if (latest === undefined || compareIntradayInstants(latest.eventAt, trade.eventAt) <= 0) latest = trade
+      }
+      return latest
+    }
     const v55Macro = v55Active
       ? yield* equityMacroContext(
           yield* Result.all(
@@ -850,11 +899,11 @@ export const selectJevEntryCandidates = (
           ? maxPortfolioGrossMicros - heldGrossMicros
           : 0n
         : 0n
-    const headroomForCandidate = (
+    const availableSharesFor = (
       direction: 'LONG' | 'SHORT',
-      proposal: (typeof eligible)[number]['proposal'],
-    ): number => {
-      if (!v52Concurrent || equityMicros <= 0n) return 1
+      entryPriceMicros: bigint,
+      stopPriceMicros: bigint,
+    ): bigint => {
       const netHeadroomMicros =
         direction === 'LONG'
           ? maxPortfolioNetMicros > heldNetMicros
@@ -868,20 +917,53 @@ export const selectJevEntryCandidates = (
       const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
       const exposureHeadroomMicros =
         grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
-      if (exposureHeadroomMicros <= 0n) return 0
+      if (exposureHeadroomMicros <= 0n) return 0n
+      const perShareRiskMicros =
+        direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
+      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
+      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+      return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+    }
+    if (xenon) {
+      if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const orders = yield* xenonEntryOrders(observation)
+      for (const order of orders) {
+        const { symbol, side } = order
+        if (
+          heldSymbols.has(symbol) ||
+          !requests.some(
+            (candidate) =>
+              candidate.symbol === symbol &&
+              candidate.status === JevCandidatePlanStatus.Excluded &&
+              candidate.reason === JevEntryExclusion.DeterministicSignal,
+          )
+        )
+          continue
+        const cluster = portfolioRiskClusterForSymbol(symbol)
+        if (
+          cluster !== undefined &&
+          (heldClusterDirectionCounts.get(`${cluster}:${side}`) ?? 0) >= portfolioRiskPolicy.maxSameDirectionPerCluster
+        )
+          continue
+        const funded = yield* fundXenonEntry(observation, order, availableSharesFor)
+        if (funded !== null) return { entryPlanRejections, selected: [funded] }
+        entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+      }
+      return { entryPlanRejections, selected: [] }
+    }
+    const headroomForCandidate = (
+      direction: 'LONG' | 'SHORT',
+      proposal: (typeof eligible)[number]['proposal'],
+    ): number => {
+      if (!v52Concurrent || equityMicros <= 0n) return 1
       const levels = nativeEntryProposalExitPlan(proposal).levels
       const entryPriceMicros =
         'minimumEntryPriceMicros' in levels
           ? BigInt(levels.minimumEntryPriceMicros)
           : BigInt(levels.maximumEntryPriceMicros)
       const stopPriceMicros = BigInt(levels.stopPriceMicros)
-      const perShareRiskMicros = isShortEntryProposal(proposal)
-        ? stopPriceMicros - entryPriceMicros
-        : entryPriceMicros - stopPriceMicros
-      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0
-      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
-      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
-      const allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+      const allowedShares = availableSharesFor(direction, entryPriceMicros, stopPriceMicros)
       if (allowedShares < 1n) return 0
       const targetNotionalMicros = allowedShares * entryPriceMicros
       // Ceiling in billionths preserves exact whole-share affordability (including 1-share edge cases)
@@ -947,6 +1029,23 @@ export const selectJevEntryCandidates = (
         const collateralBaseMicros = v56Active ? buyingPowerMicros : equityMicros
         const maxShortCollateralShares = (collateralBaseMicros * 2n) / (entryPriceMicros * 3n)
         if (maxShortCollateralShares < allowedShares) allowedShares = maxShortCollateralShares
+        if (
+          shortLiquidityGatePolicy !== undefined &&
+          isMegaCapShortLiquidityTierSymbol(proposal.symbol, shortLiquidityGatePolicy)
+        ) {
+          const priorBar = prior1mBarForSymbol(proposal.symbol)
+          const prior1mVol =
+            priorBar !== undefined && Number.isFinite(priorBar.volume) && priorBar.volume > 0
+              ? BigInt(Math.floor(priorBar.volume))
+              : 0n
+          const maxLiquidityShares = maxShortSharesForMegaCapLiquidity({
+            symbol: proposal.symbol,
+            entryPriceMicros,
+            prior1mVolumeShares: prior1mVol,
+            policy: shortLiquidityGatePolicy,
+          })
+          if (maxLiquidityShares < allowedShares) allowedShares = maxLiquidityShares
+        }
       }
       if (allowedShares < 1n) return null
       const targetNotionalMicros = allowedShares * entryPriceMicros
@@ -971,10 +1070,76 @@ export const selectJevEntryCandidates = (
             if (existingCount >= portfolioRiskPolicy.maxSameDirectionPerCluster) return false
           }
           if (v55Active) {
-            return (
-              candidate.calibrationMultiplierBps !== undefined &&
-              calibratedSizeForCandidate(direction, candidate.proposal, candidate.calibrationMultiplierBps) !== null
-            )
+            if (candidate.calibrationMultiplierBps === undefined) return false
+            const sized = calibratedSizeForCandidate(direction, candidate.proposal, candidate.calibrationMultiplierBps)
+            if (sized === null) return false
+            if (v57Active && direction === 'SHORT' && shortLiquidityGatePolicy !== undefined) {
+              const quote = observation.snapshot.latestQuotes[candidate.symbol]
+              if (quote === undefined) return false
+              const priorBar = prior1mBarForSymbol(candidate.symbol)
+              const prior1mVol =
+                priorBar !== undefined && Number.isFinite(priorBar.volume) && priorBar.volume > 0
+                  ? BigInt(Math.floor(priorBar.volume))
+                  : null
+              const barCloseMicros =
+                priorBar !== undefined && Number.isFinite(priorBar.close) && priorBar.close > 0
+                  ? priceNumberToMicros(priorBar.close, `bar close for ${candidate.symbol}`, 'NEAREST')
+                  : null
+              const bidQty = quantityFromNumber(quote.bidSize)
+              const displayedBidQuantityAtoms = Result.isSuccess(bidQty) ? bidQty.success : null
+              const bidMicrosRes = priceNumberToMicros(quote.bidPrice, `bid for ${candidate.symbol}`, 'DOWN')
+              const askMicrosRes = priceNumberToMicros(quote.askPrice, `ask for ${candidate.symbol}`, 'UP')
+              const tightFreshQuoteConfirmed =
+                Result.isSuccess(bidMicrosRes) &&
+                Result.isSuccess(askMicrosRes) &&
+                bidMicrosRes.success > 0n &&
+                askMicrosRes.success >= bidMicrosRes.success &&
+                quote.bidSize > 0 &&
+                quote.askSize > 0 &&
+                (askMicrosRes.success - bidMicrosRes.success) * 20_000n <=
+                  BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) *
+                    (askMicrosRes.success + bidMicrosRes.success)
+              const latestTrade = latestTradeForSymbol(candidate.symbol)
+              const latestTradeMicrosRes =
+                latestTrade !== undefined
+                  ? priceNumberToMicros(latestTrade.price, `trade for ${candidate.symbol}`, 'NEAREST')
+                  : undefined
+              const levels = nativeEntryProposalExitPlan(candidate.proposal).levels
+              const entryPriceMicros =
+                'minimumEntryPriceMicros' in levels
+                  ? BigInt(levels.minimumEntryPriceMicros)
+                  : BigInt(levels.maximumEntryPriceMicros)
+              const gateDecision = evaluateShortLiquidityGateV2(
+                {
+                  symbol: candidate.symbol,
+                  side: 'SHORT',
+                  plannedQuantityAtoms: sized.quantityAtoms,
+                  plannedNotionalMicros: sized.allowedShares * entryPriceMicros,
+                  prior1mVolumeShares: prior1mVol,
+                  displayedBidQuantityAtoms,
+                  observedAt: observation.snapshot.manifest.observedAt,
+                  ...(latestTrade !== undefined &&
+                  latestTradeMicrosRes !== undefined &&
+                  Result.isSuccess(latestTradeMicrosRes)
+                    ? {
+                        freshTrade: {
+                          priceMicros: latestTradeMicrosRes.success.toString(),
+                          eventAt: latestTrade.eventAt,
+                          ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                        },
+                      }
+                    : {}),
+                  ...(barCloseMicros !== null && Result.isSuccess(barCloseMicros)
+                    ? { completedBarClosePriceMicros: barCloseMicros.success }
+                    : {}),
+                  tightFreshQuoteConfirmed,
+                },
+                shortLiquidityGatePolicy,
+              )
+              shortLiquidityDecisionsByHash.set(gateDecision.decisionHash, gateDecision)
+              return gateDecision.admitted
+            }
+            return true
           }
           return headroomForCandidate(direction, candidate.proposal) > 0
         })
@@ -1025,10 +1190,19 @@ export const selectJevEntryCandidates = (
             left.decisionHash.localeCompare(right.decisionHash),
         )
       : undefined
+    const shortLiquidityGateDecisions = v57Active
+      ? [...shortLiquidityDecisionsByHash.values()].sort(
+          (left, right) =>
+            left.symbol.localeCompare(right.symbol) ||
+            left.side.localeCompare(right.side) ||
+            left.decisionHash.localeCompare(right.decisionHash),
+        )
+      : undefined
     return {
       entryPlanRejections,
       selected,
       ...(hftOfiGateDecisions === undefined ? {} : { hftOfiGateDecisions }),
+      ...(shortLiquidityGateDecisions === undefined ? {} : { shortLiquidityGateDecisions }),
     }
   })
 
@@ -1053,11 +1227,12 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
       readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
     }[]
     readonly hftOfiGateDecisions?: readonly HftOfiGateDecision[]
+    readonly shortLiquidityGateDecisions?: readonly ShortLiquidityGateDecision[]
   },
 ) =>
   Result.gen(function* () {
     const { evidence, observation, calendar } = source
-    const { entryPlanRejections, selected, hftOfiGateDecisions } = selection
+    const { entryPlanRejections, selected, hftOfiGateDecisions, shortLiquidityGateDecisions } = selection
     const selectedSymbols = selected.map(({ symbol }) => symbol)
     return {
       entryPlanRejections,
@@ -1078,6 +1253,7 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
         ]),
       ),
       ...(hftOfiGateDecisions === undefined ? {} : { hftOfiGateDecisions }),
+      ...(shortLiquidityGateDecisions === undefined ? {} : { shortLiquidityGateDecisions }),
       evidence,
     }
   })
@@ -1090,7 +1266,11 @@ export const decideJevEntry = (input: unknown) =>
     const selection = yield* selectJevEntryCandidates(
       source.observation,
       source.inferences,
-      source.evidence.batchPlan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested),
+      source.evidence.batchPlan.candidates.filter(
+        (candidate) =>
+          candidate.status === JevCandidatePlanStatus.Requested ||
+          candidate.reason === JevEntryExclusion.DeterministicSignal,
+      ),
     )
     const target = freezeEvidence({
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
@@ -1123,6 +1303,7 @@ export const ChartEntryTargetFields = {
     ),
   ),
   hftOfiGateDecisions: Schema.optionalKey(Schema.Array(HftOfiGateDecisionSchema)),
+  shortLiquidityGateDecisions: Schema.optionalKey(Schema.Array(ShortLiquidityGateDecisionSchema)),
   evidence: JevDecisionEvidenceSchema,
 }
 

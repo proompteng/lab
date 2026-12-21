@@ -1,3 +1,5 @@
+import { BrokerEnvironment } from '../broker/identity'
+import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -18,6 +20,7 @@ import { prepareObserveStartup } from './startup'
 const prepare = (strategy: StrategyRuntime) =>
   prepareObserveStartup({
     accountId: 'test-account',
+    brokerEnvironment: BrokerEnvironment.Sandbox,
     authorityGenerationHash: 'b'.repeat(64),
     reconciliationIntervalMs: 30_000,
     reconciliationPassTimeoutMs: 30_000,
@@ -26,7 +29,7 @@ const prepare = (strategy: StrategyRuntime) =>
 
 test('autonomous startup admits the exact source-selected JEV active identity', () => {
   const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v56')
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v58')
   expect(activePolicy.model).toBe('jev-1.16.0')
   const provenance = Result.getOrThrow(
     makeRuntimeProvenanceResult({
@@ -40,9 +43,16 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
     }),
   )
   const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
+  expect(Result.isFailure(strategyExecutionRiskPolicy('test-account', activeRuntime, BrokerEnvironment.Live))).toBe(
+    true,
+  )
+  expect(
+    Result.getOrThrow(strategyExecutionRiskPolicy('test-account', activeRuntime, BrokerEnvironment.Sandbox))
+      .schemaVersion,
+  ).toBe('bayn.execution-risk-policy.v7')
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('4673cc8a352140e11a0ddc38494accb6ba1caafe9458d56c9741b43356c6a116')
+  expect(result.strategyProtocolHash).toBe('f1ec5f74f0bb27bf231862177dd52d8977f8be0666668cbb739bb296cd929d40')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

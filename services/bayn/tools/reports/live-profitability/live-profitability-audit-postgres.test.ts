@@ -15,6 +15,8 @@ import {
   candidateJevProtocolV54Document,
   candidateJevProtocolV55Document,
   candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
@@ -109,6 +111,8 @@ test.each([
   [candidateJevProtocolV54Document, 'JEV_V54'],
   [candidateJevProtocolV55Document, 'JEV_V55'],
   [candidateJevProtocolV56Document, 'JEV_V56'],
+  [candidateJevProtocolV57Document, 'JEV_V57'],
+  [candidateJevProtocolV58Document, 'JEV_V58'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
   for (const side of sides) {

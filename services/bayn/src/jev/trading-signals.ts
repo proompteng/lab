@@ -1,6 +1,11 @@
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
-import { hasEquityShortProtocol, usesTimedAlphaFilter, hasCompositeEntryProtocol } from './protocol-features'
+import {
+  hasEquityShortProtocol,
+  isJevProtocolV58,
+  usesTimedAlphaFilter,
+  hasCompositeEntryProtocol,
+} from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import { jevMarketForSymbol } from './markets'
@@ -13,7 +18,11 @@ import { utcInstantFromEpochMillis } from '../time'
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
-import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import {
+  trailing5sTradeBucketsForSnapshot,
+  type StrategyMarketSnapshot,
+  type VerifiedStrategyMarketSnapshot,
+} from '../market-data/streaming/snapshot'
 
 import {
   IntradayBenchmarkEvidencePolicy,
@@ -56,7 +65,12 @@ import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-c
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
-import { evaluateTradeAnchoredQuoteAnchor, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
+import {
+  evaluateTradeAnchoredQuoteAnchor,
+  isTradeAnchoredEntryPolicyV2,
+  type AnyTradeAnchoredEntryPolicy,
+  type Trailing5sTradeBucket,
+} from './trade-anchored-entry'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
@@ -239,15 +253,60 @@ export const jevEntryQuoteExclusion = (
     return null
   })
 
+const prior1mBarVolumeWholeShares = (volume: number | undefined): string =>
+  volume !== undefined && Number.isFinite(volume) && volume > 0 ? BigInt(Math.floor(volume)).toString() : '0'
+
+export const trailing5sTradeBucketForSymbol = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+): Result.Result<Trailing5sTradeBucket | undefined, JevContractError> => {
+  const preCompacted = trailing5sTradeBucketsForSnapshot(snapshot)?.[symbol]
+  if (preCompacted !== undefined) return Result.succeed(preCompacted)
+  const observedMs = Date.parse(snapshot.manifest.observedAt)
+  if (!Number.isFinite(observedMs)) return Result.succeed(undefined)
+  const bucketEndMs = Math.floor(observedMs / 5_000) * 5_000
+  const bucketStartMs = bucketEndMs - 5_000
+  const tradesInBucket = snapshot.trades
+    .filter((trade) => {
+      if (trade.symbol !== symbol) return false
+      const ms = Date.parse(trade.eventAt)
+      return Number.isFinite(ms) && ms >= bucketStartMs && ms < bucketEndMs
+    })
+    .sort((left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt))
+  if (tradesInBucket.length === 0) return Result.succeed(undefined)
+  return Result.gen(function* () {
+    let high = 0n
+    let low = 0n
+    let close = 0n
+    for (const trade of tradesInBucket) {
+      const price = yield* priceNumberToMicros(trade.price, `5s trade for ${symbol}`, 'NEAREST')
+      if (price <= 0n) return undefined
+      if (high === 0n || price > high) high = price
+      if (low === 0n || price < low) low = price
+      close = price
+    }
+    return {
+      highPriceMicros: high.toString(),
+      lowPriceMicros: low.toString(),
+      closePriceMicros: close.toString(),
+      tradeCount: tradesInBucket.length,
+    }
+  }).pipe(
+    Result.mapError(
+      (cause) => new JevContractError({ message: `5s trade bucket conversion failed for ${symbol}`, cause }),
+    ),
+  )
+}
+
 /**
  * Free-plan IEX trade-anchored quote screening used on v46/v47 equity protocols.
- * Recovers wide IEX spreads up to `policy.maximumDisplayedIexSpreadBps` (50 bps) when a fresh executed
- * trade sits inside `[bid, ask]` and agrees with the completed 1m bar close within `maximumTradeToBarCloseDriftBps`.
+ * Recovers wide IEX spreads up to `policy.maximumDisplayedIexSpreadBps` when a fresh executed
+ * trade agrees with the completed 1m bar close within `maximumTradeToBarCloseDriftBps`.
  */
 export const jevTradeAnchoredQuoteExclusion = (input: {
   readonly snapshot: StrategyMarketSnapshot
   readonly symbol: string
-  readonly policy?: TradeAnchoredEntryPolicy
+  readonly policy?: AnyTradeAnchoredEntryPolicy
 }) =>
   Result.gen(function* () {
     const { snapshot, symbol, policy } = input
@@ -267,6 +326,8 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
     const trade = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
     const barClose = yield* priceNumberToMicros(latestBar.close, 'bar close', 'NEAREST')
+    const useV2 = policy !== undefined && isTradeAnchoredEntryPolicyV2(policy)
+    const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol) : undefined
     const decision = yield* Result.try({
       try: () =>
         evaluateTradeAnchoredQuoteAnchor({
@@ -286,6 +347,8 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
               ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
             },
             completedBarClosePriceMicros: barClose.toString(),
+            ...(useV2 ? { prior1mVolumeShares: prior1mBarVolumeWholeShares(latestBar.volume) } : {}),
+            ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
           },
           ...(policy === undefined ? {} : { policy }),
         }),
@@ -650,6 +713,16 @@ export const jevTradingSignalRequestMaterial = (
         : undefined
     const latestQuote = snapshot.latestQuotes[symbol]
     const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
+    const usesVolume = isTradeAnchoredEntryPolicyV2(tradeAnchoredEntryPolicyForProtocol(native.protocol))
+    const latestBarForVolume = usesVolume
+      ? indexedBarsBySymbol(snapshot, index)
+          .get(symbol)
+          ?.byEventMs.get(index.rangeEndMs - 60_000)
+      : undefined
+    const trailing5sTradeBucket =
+      usesVolume && latestQuote !== undefined && latestTrade !== undefined
+        ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
+        : undefined
     const tradeAnchoredContext =
       usesTimedAlphaFilter(native.protocol) &&
       instrumentMarket(symbol) === MarketKind.Equity &&
@@ -670,6 +743,10 @@ export const jevTradingSignalRequestMaterial = (
               eventAt: latestTrade.eventAt,
               ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
             },
+            ...(latestBarForVolume !== undefined
+              ? { prior1mVolumeShares: prior1mBarVolumeWholeShares(latestBarForVolume.volume) }
+              : {}),
+            ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
           }
         : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
@@ -849,6 +926,10 @@ const batchFromObservation = (
           )
         : undefined
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
+    const deterministic =
+      planVersion === JevBatchPlanVersion.V8 &&
+      observation.portfolio.purpose === JevPurpose.Entry &&
+      isJevProtocolV58(protocol)
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -872,6 +953,7 @@ const batchFromObservation = (
         continue
       }
       if (
+        !deterministic &&
         planVersion === JevBatchPlanVersion.V8 &&
         observation.portfolio.purpose === JevPurpose.Entry &&
         hasCompositeEntryProtocol(protocol) &&
@@ -889,12 +971,14 @@ const batchFromObservation = (
         })
         continue
       }
-      const prepared = yield* requestFromSnapshot(
-        snapshot,
-        symbol,
-        observation,
-        planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
-      )
+      const prepared = deterministic
+        ? undefined
+        : yield* requestFromSnapshot(
+            snapshot,
+            symbol,
+            observation,
+            planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
+          )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
         if (hasPostStopCooldownProtocol(protocol)) {
           const cooldownSides = symbolPostStopCooldownSides(
@@ -925,6 +1009,8 @@ const batchFromObservation = (
           }
         }
         const quote = snapshot.latestQuotes[symbol]
+        if (quote === undefined && deterministic)
+          return yield* unavailable('Xenon requires a current quote for each available candidate')
         if (quote !== undefined) {
           const entryExclusion =
             usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
@@ -947,6 +1033,15 @@ const batchFromObservation = (
             continue
           }
         }
+      }
+      if (prepared === undefined) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.DeterministicSignal,
+          message: 'Xenon computes this signal directly from the recorded observation without provider inference',
+        })
+        continue
       }
       const request = yield* prepareJevEvaluationRequest(
         {

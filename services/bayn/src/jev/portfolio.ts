@@ -1,6 +1,7 @@
 import { Be30CommandSchema } from '../execution/be30'
 import { recordedBe30Orders } from '../execution/be30-order-evidence'
 import { JevPositionExitPolicySchema } from './exit-policy'
+import { XenonHistorySchema } from './xenon-history'
 import { Context, Effect, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
@@ -21,6 +22,7 @@ import {
 } from '../execution/contracts'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
+import { defaultXenonIntradayCorePolicy as xenon } from '../strategy/xenon-intraday-core/policy'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { SessionStoppedSidesSchema } from './session-stop-cooldown'
@@ -69,6 +71,7 @@ const Base = Schema.Union([
     brokerState: ReconciledStateSchema,
     entryDecisionHash: Sha256Schema,
     exitPolicy: JevPositionExitPolicySchema,
+    xenonHistory: Schema.optionalKey(XenonHistorySchema),
     be30Command: Schema.optionalKey(Be30CommandSchema),
     protectionIntentIds: Schema.Array(Sha256Schema).check(Schema.isUnique()),
     exitRequestedAt: Schema.NullOr(UtcInstantSchema),
@@ -123,6 +126,21 @@ const verifiedStopSuccessor = (context: Extract<typeof Base.Type, { purpose: Jev
   )
     return undefined
   return successor
+}
+
+const validPlanHold = (plan: FundedEntryExitPlan, limit: number) => {
+  const { source, maximumHoldingMinutes } = plan.levels
+  if (isIntradayAlphaExitPlan(plan)) return maximumHoldingMinutes <= limit
+  if ('setup' in source && source.setup === 'XENON_V2D') {
+    const hold =
+      source.tag === 'F3_W1B_ETF'
+        ? 90
+        : source.tag.startsWith('P2_')
+          ? xenon.p2MidHoldMinutes
+          : xenon.preNoonHoldMinutes
+    return limit === xenon.maximumHoldingMinutes && maximumHoldingMinutes === hold
+  }
+  return maximumHoldingMinutes === limit
 }
 
 export const JevPortfolioSchema = Base.check(
@@ -272,9 +290,7 @@ export const JevPortfolioSchema = Base.check(
       const heldPosition = ownedHeld.find((pos) => pos.symbol === symbol)
       if (
         plan.levels.symbol !== symbol ||
-        (isIntradayAlphaExitPlan(plan)
-          ? plan.levels.maximumHoldingMinutes > context.exitPolicy.maximumHoldingMinutes
-          : plan.levels.maximumHoldingMinutes !== context.exitPolicy.maximumHoldingMinutes) ||
+        !validPlanHold(plan, context.exitPolicy.maximumHoldingMinutes) ||
         (heldPosition !== undefined && isShortExitPlan(plan) !== BigInt(heldPosition.quantityAtoms) < 0n) ||
         symbolFills.some(
           (fill) =>

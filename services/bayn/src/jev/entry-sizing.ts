@@ -14,6 +14,13 @@ import {
   type EntrySizingMode,
   type RiskParitySizingDecision,
 } from './risk-parity-sizing'
+import {
+  isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForAdvCap,
+  maxShortSharesForPrior1mVolumeCap,
+  shortLiquidityGateForSizingMode,
+  type ShortLiquidityGatePolicyV2,
+} from './short-liquidity-gate'
 
 export interface RiskParitySizingWiringOptions {
   /** Explicit opt-in sizing mode. Defaults to v45 equal-notional sizing when unset or `'equal-notional'`. */
@@ -227,11 +234,16 @@ export const evaluateFundedSellSizing = (
     readonly minimumBidDepthCoverageBps?: number
     /** Optional buying-power base for 150% Reg-T short collateral (defaults to capitalMicros for pre-v56). */
     readonly collateralCapitalMicros?: string
+    /** Optional v57 short liquidity gate policy (defaults to WeakMap binding on `sizingMode`). */
+    readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
+    /** Optional prior 1m bar volume (whole shares) per symbol for direct callers enforcing 25% participation cap. */
+    readonly prior1mVolumeShares?: Readonly<Record<string, bigint>>
     readonly maximumWeight?: number
   },
 ): Result.Result<FundedSizingEvaluation, JevContractError> =>
   Result.gen(function* () {
     if (input.sizingMode?.mode !== 'risk-parity') {
+      const shortLiquidityGate = input.shortLiquidityGatePolicy ?? shortLiquidityGateForSizingMode(input.sizingMode)
       const allocated = yield* maximumAllocatedBuyQuantities({
         ...input,
         askPriceMicros: input.bidPriceMicros,
@@ -243,8 +255,25 @@ export const evaluateFundedSellSizing = (
       for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
         const quantity = BigInt(allocated[symbol] ?? '0')
         const maximum = isShortFundedExitPlan(plan) ? BigInt(plan.maximumQuantityAtoms) : 0n
-        const untruncated = quantity < maximum ? quantity : maximum
+        let untruncated = quantity < maximum ? quantity : maximum
         if (input.ignoreDisplayedBidSize === true) {
+          quantities[symbol] = untruncated.toString()
+          continue
+        }
+        if (shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)) {
+          const entryPrice = BigInt(input.bidPriceMicros[symbol] ?? '0')
+          const advMaxShares = maxShortSharesForAdvCap(symbol, entryPrice, shortLiquidityGate)
+          if (advMaxShares === null || advMaxShares <= 0n) {
+            quantities[symbol] = '0'
+            continue
+          }
+          const advMaxAtoms = advMaxShares * quantityScale
+          if (advMaxAtoms < untruncated) untruncated = advMaxAtoms
+          const prior1mVol = input.prior1mVolumeShares?.[symbol]
+          if (prior1mVol !== undefined) {
+            const volMaxAtoms = maxShortSharesForPrior1mVolumeCap(prior1mVol, shortLiquidityGate) * quantityScale
+            if (volMaxAtoms < untruncated) untruncated = volMaxAtoms
+          }
           quantities[symbol] = untruncated.toString()
           continue
         }
@@ -276,6 +305,7 @@ export const evaluateFundedSellSizing = (
     }
 
     const policy = input.sizingMode.policy ?? defaultRiskParitySizingPolicy
+    const shortLiquidityGate = input.shortLiquidityGatePolicy ?? shortLiquidityGateForSizingMode(input.sizingMode)
     const quantities: Record<string, string> = {}
     const riskParityDecisions: Record<string, RiskParitySizingDecision> = {}
 
@@ -329,6 +359,25 @@ export const evaluateFundedSellSizing = (
       if (collateralCeilingAtoms < untruncated) untruncated = collateralCeilingAtoms
 
       if (input.ignoreDisplayedBidSize === true) {
+        riskParityDecisions[symbol] = untruncatedDecision
+        quantities[symbol] = untruncated.toString()
+        continue
+      }
+
+      if (shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)) {
+        const advMaxShares = maxShortSharesForAdvCap(symbol, BigInt(effectiveEntryPriceMicros), shortLiquidityGate)
+        if (advMaxShares === null || advMaxShares <= 0n) {
+          riskParityDecisions[symbol] = untruncatedDecision
+          quantities[symbol] = '0'
+          continue
+        }
+        const advMaxAtoms = advMaxShares * quantityScale
+        if (advMaxAtoms < untruncated) untruncated = advMaxAtoms
+        const prior1mVol = input.prior1mVolumeShares?.[symbol]
+        if (prior1mVol !== undefined) {
+          const volMaxAtoms = maxShortSharesForPrior1mVolumeCap(prior1mVol, shortLiquidityGate) * quantityScale
+          if (volMaxAtoms < untruncated) untruncated = volMaxAtoms
+        }
         riskParityDecisions[symbol] = untruncatedDecision
         quantities[symbol] = untruncated.toString()
         continue
