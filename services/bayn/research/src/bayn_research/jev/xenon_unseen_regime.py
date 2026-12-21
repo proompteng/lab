@@ -1308,7 +1308,9 @@ def _v57_book_at_minute(trades: Sequence[V57ActiveTradeRef], m: int) -> MinuteBo
     long_n = 0.0
     syms: set[str] = set()
     for t in trades:
-        if t.entry_minute <= m < t.exit_minute:
+        # Keep position reserved through exit_minute (release_minute = exit_minute + 1),
+        # matching iex_starvation_recovery.py / compound_stack_w2.py.
+        if t.entry_minute <= m <= t.exit_minute:
             gross += t.notional_usd
             net += t.direction * t.notional_usd
             bp += _trade_bp_used(t.notional_usd, t.direction)
@@ -1372,7 +1374,7 @@ def simulate_xenon_sessions(
     max_net_usd = equity_usd * max_net_weight
     max_pos_usd = equity_usd * max_position_weight
     max_open_risk_usd = equity_usd * (max_open_risk_bps / BPS_SCALE)
-    hard_halt_usd = equity_usd * (hard_halt_drawdown_bps / BPS_SCALE)
+    hard_halt_frac = hard_halt_drawdown_bps / BPS_SCALE
 
     prev_day: XenonPrevDaySummary | None = None
     out_dates: list[str] = []
@@ -1459,6 +1461,7 @@ def simulate_xenon_sessions(
         sess_slip = 0.0
         sess_fees = 0.0
         sess_net = 0.0
+        sess_peak_equity = equity_usd
         sess_halted = False
         v57_today = priority_v57_trades_by_date.get(d, ()) if priority_v57_trades_by_date is not None else ()
 
@@ -1480,7 +1483,7 @@ def simulate_xenon_sessions(
             _rec: bool = is_recorded,
             _open_pos: dict[str, _OpenXenonPos] = open_pos,
         ) -> None:
-            nonlocal sess_gross, sess_slip, sess_fees, sess_net
+            nonlocal sess_gross, sess_slip, sess_fees, sess_net, sess_peak_equity, sess_halted
             pos = _open_pos.pop(sym)
             entry_notional = pos.shares * pos.entry_price_usd
             exit_notional = pos.shares * exit_px
@@ -1492,6 +1495,15 @@ def simulate_xenon_sessions(
             sess_slip += slip_usd
             sess_fees += fees_usd
             sess_net += net_pnl
+            cur_eq = equity_usd + sess_net
+            if cur_eq > sess_peak_equity:
+                sess_peak_equity = cur_eq
+            if (
+                enforce_v7_limits
+                and sess_peak_equity > 0.0
+                and (sess_peak_equity - cur_eq) / sess_peak_equity >= hard_halt_frac
+            ):
+                sess_halted = True
             if _rec:
                 all_trades.append(
                     XenonExecutedTrade(
@@ -1553,8 +1565,6 @@ def simulate_xenon_sessions(
             if pending_enters:
                 to_exec = pending_enters
                 pending_enters = []
-                if enforce_v7_limits and sess_net <= -hard_halt_usd:
-                    sess_halted = True
                 for sig_m, ref_close, prior_vol, order in to_exec:
                     if order.symbol in open_pos:
                         continue
@@ -1654,36 +1664,37 @@ def simulate_xenon_sessions(
                     )
 
             # 4) Record joint intraday book peak at minute m (after fills, before intrabar stops).
-            x_gross = sum(p.notional_usd for p in open_pos.values())
-            x_net = sum(p.direction * p.notional_usd for p in open_pos.values())
-            x_bp = sum(p.bp_used_usd for p in open_pos.values())
-            x_risk = sum(p.risk_usd for p in open_pos.values())
-            x_short = sum(p.notional_usd for p in open_pos.values() if p.direction < 0)
-            x_long = sum(p.notional_usd for p in open_pos.values() if p.direction > 0)
-            x_pos_cnt = len(open_pos)
-            if priority_v57_trades_by_date is not None:
-                v57_b = _v57_book_at_minute(v57_today, m)
-                x_gross += v57_b.gross_usd
-                x_net += v57_b.net_usd
-                x_bp += v57_b.bp_used_usd
-                x_risk += v57_b.open_risk_usd
-                x_short += v57_b.short_notional_usd
-                x_long += v57_b.long_notional_usd
-                x_pos_cnt += v57_b.positions
-            if x_gross > sess_peak_gross:
-                sess_peak_gross = x_gross
-            if x_bp > sess_peak_bp:
-                sess_peak_bp = x_bp
-            if x_risk > sess_peak_risk:
-                sess_peak_risk = x_risk
-            if x_short > sess_peak_short:
-                sess_peak_short = x_short
-            if x_long > sess_peak_long:
-                sess_peak_long = x_long
-            if abs(x_net) > sess_peak_net_abs:
-                sess_peak_net_abs = abs(x_net)
-            if x_pos_cnt > sess_peak_pos:
-                sess_peak_pos = x_pos_cnt
+            if open_pos or priority_v57_trades_by_date is not None:
+                x_gross = sum(p.notional_usd for p in open_pos.values())
+                x_net = sum(p.direction * p.notional_usd for p in open_pos.values())
+                x_bp = sum(p.bp_used_usd for p in open_pos.values())
+                x_risk = sum(p.risk_usd for p in open_pos.values())
+                x_short = sum(p.notional_usd for p in open_pos.values() if p.direction < 0)
+                x_long = sum(p.notional_usd for p in open_pos.values() if p.direction > 0)
+                x_pos_cnt = len(open_pos)
+                if priority_v57_trades_by_date is not None:
+                    v57_b = _v57_book_at_minute(v57_today, m)
+                    x_gross += v57_b.gross_usd
+                    x_net += v57_b.net_usd
+                    x_bp += v57_b.bp_used_usd
+                    x_risk += v57_b.open_risk_usd
+                    x_short += v57_b.short_notional_usd
+                    x_long += v57_b.long_notional_usd
+                    x_pos_cnt += v57_b.positions
+                if x_gross > sess_peak_gross:
+                    sess_peak_gross = x_gross
+                if x_bp > sess_peak_bp:
+                    sess_peak_bp = x_bp
+                if x_risk > sess_peak_risk:
+                    sess_peak_risk = x_risk
+                if x_short > sess_peak_short:
+                    sess_peak_short = x_short
+                if x_long > sess_peak_long:
+                    sess_peak_long = x_long
+                if abs(x_net) > sess_peak_net_abs:
+                    sess_peak_net_abs = abs(x_net)
+                if x_pos_cnt > sess_peak_pos:
+                    sess_peak_pos = x_pos_cnt
 
             # 5) Check conservative protective stops on bar m (gap-through fills at open).
             for sym in list(open_pos):
@@ -1889,25 +1900,42 @@ def _sleeve_attribution(trades: Sequence[XenonExecutedTrade]) -> dict[str, Any]:
     return out
 
 
-def _loso_breakdown(
-    res: XenonReplayResult,
+def _loso_replay_breakdown(
+    sessions: Sequence[XenonSessionData],
+    policy: XenonPolicy,
+    *,
+    equity_usd: float,
+    slippage_bps_per_side: float = 2.0,
+    enforce_entry_collar: bool = True,
+    vol_cap_frac: float = 0.15,
     symbols: Sequence[str] = XENON_CANDIDATE_SYMBOLS,
 ) -> dict[str, Any]:
-    n = len(res.dates)
-    total_pnl = sum(res.daily_pnl[d] for d in res.dates)
-    by_sym: dict[str, float] = defaultdict(float)
-    cnt_by_sym: Counter[str] = Counter()
-    for t in res.trades:
-        by_sym[t.symbol] += t.net_pnl_usd
-        cnt_by_sym[t.symbol] += 1
-    loso_daily: dict[str, float] = {sym: round((total_pnl - by_sym[sym]) / n, 2) if n > 0 else 0.0 for sym in symbols}
+    """True leave-one-symbol-out replay: excludes each symbol from ``candidate_symbols``."""
+    loso_daily: dict[str, float] = {}
+    incomplete_symbols: list[str] = []
+    for excl_sym in symbols:
+        sub_candidates = tuple(s for s in policy.candidate_symbols if s != excl_sym)
+        sub_policy = replace(policy, candidate_symbols=sub_candidates)
+        sub_res = simulate_xenon_sessions(
+            sessions,
+            sub_policy,
+            equity_usd=equity_usd,
+            slippage_bps_per_side=slippage_bps_per_side,
+            enforce_entry_collar=enforce_entry_collar,
+            vol_cap_frac=vol_cap_frac,
+        )
+        n = len(sub_res.dates)
+        loso_daily[excl_sym] = round(sum(sub_res.daily_pnl.values()) / n, 2) if n > 0 else 0.0
+        if not sub_res.complete:
+            incomplete_symbols.append(excl_sym)
     worst_sym = min(loso_daily, key=lambda s: loso_daily[s]) if loso_daily else ""
     return {
+        "method": "excluded_symbol_replay",
         "symbolsTested": len(symbols),
+        "allComplete": len(incomplete_symbols) == 0,
+        "incompleteSymbols": incomplete_symbols,
         "minDailyUsd": loso_daily[worst_sym] if worst_sym else 0.0,
         "worstDropSymbol": worst_sym,
-        "worstDropSymbolTrades": cnt_by_sym[worst_sym],
-        "worstDropSymbolPnlUsd": round(by_sym[worst_sym], 2),
         "bySymbolLosoDailyUsd": loso_daily,
     }
 
@@ -2155,7 +2183,14 @@ def run_study1_pre2026(
             qd = [d for d in r2.dates if d.startswith(qy) and m_lo <= int(d[5:7]) <= m_hi]
             by_quarter[q] = _summarize_daily_series(qd, [r2.daily_pnl[d] for d in qd], equity_usd)
 
-        loso = _loso_breakdown(r2)
+        loso = _loso_replay_breakdown(
+            sessions,
+            policy,
+            equity_usd=equity_usd,
+            slippage_bps_per_side=2.0,
+            enforce_entry_collar=True,
+            vol_cap_frac=0.15,
+        )
         cvar_2 = _block_bootstrap_10d_cvar99(arm_daily_2bp[arm_name], equity_usd)
         cvar_10 = _block_bootstrap_10d_cvar99([r10.daily_pnl[d] for d in r10.dates], equity_usd)
 
@@ -2214,14 +2249,25 @@ def run_study1_pre2026(
 
     # 11-gate evaluation per arm (strictly zero 2026 snooping).
     h0_loso_min = arm_results["H0_FROZEN_V2D"]["loso"]["minDailyUsd"]
+    h0_loso_by_sym = arm_results["H0_FROZEN_V2D"]["loso"]["bySymbolLosoDailyUsd"]
     gates_by_arm: dict[str, dict[str, bool]] = {}
     for arm_name, data in arm_results.items():
         cs = data["costStress"]
         cost_daily = {k: cs[k]["dailyUsd"] for k in ("2bp", "3bp", "5bp", "10bp")}
         complete_all = all(cs[k]["complete"] for k in ("2bp", "3bp", "5bp", "10bp"))
         yr_daily = {y: data["byYear"][y]["dailyUsd"] for y in years}
-        loso_min = data["loso"]["minDailyUsd"]
-        loso_beats = (loso_min > h0_loso_min) if arm_name != "H0_FROZEN_V2D" else (loso_min > 0.0)
+        loso_data = data["loso"]
+        loso_min = loso_data["minDailyUsd"]
+        loso_complete = bool(loso_data["allComplete"])
+        loso_by_sym = loso_data["bySymbolLosoDailyUsd"]
+        if arm_name == "H0_FROZEN_V2D":
+            loso_beats = loso_complete and loso_min > 0.0
+        else:
+            loso_beats = (
+                loso_complete
+                and loso_min > h0_loso_min
+                and all(loso_by_sym.get(s, -1e9) > h0_loso_by_sym.get(s, 1e9) for s in h0_loso_by_sym)
+            )
         gates_by_arm[arm_name] = _evaluate_11_gates(
             equity_usd=equity_usd,
             cost_daily_usd=cost_daily,
@@ -2317,8 +2363,23 @@ def _compute_window_synergy(
     shared_res: XenonReplayResult,
     equity_usd: float,
     gap_p999_bps: float,
+    *,
+    v57_complete: bool = True,
 ) -> dict[str, Any]:
     """Compute exact orthogonality, fixed splits, shared V7 budget, and tail risk on a date window."""
+    if not v57_complete:
+        raise ValueError("Study 2 v57 replay is incomplete; refusing to publish synergy metrics")
+    if not xenon_res.complete:
+        raise ValueError(
+            f"Study 2 Xenon standalone replay is incomplete ({len(xenon_res.incomplete_exits)} unclosed exits); "
+            "refusing to publish synergy metrics"
+        )
+    if not shared_res.complete:
+        raise ValueError(
+            f"Study 2 shared-V7 Xenon replay is incomplete ({len(shared_res.incomplete_exits)} unclosed exits); "
+            "refusing to publish synergy metrics"
+        )
+
     v57_vals = [v57_daily[d] for d in dates]
     xen_vals = [xenon_res.daily_pnl[d] for d in dates]
     sh_xen_vals = [shared_res.daily_pnl[d] for d in dates]
@@ -2342,17 +2403,16 @@ def _compute_window_synergy(
         vp = MinuteBookState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, frozenset())
         for m in range(390):
             b = _v57_book_at_minute(v57_refs.get(d, ()), m)
-            if b.gross_usd > vp.gross_usd or b.bp_used_usd > vp.bp_used_usd:
-                vp = MinuteBookState(
-                    gross_usd=max(vp.gross_usd, b.gross_usd),
-                    net_usd=max(vp.net_usd, abs(b.net_usd)),
-                    bp_used_usd=max(vp.bp_used_usd, b.bp_used_usd),
-                    open_risk_usd=max(vp.open_risk_usd, b.open_risk_usd),
-                    short_notional_usd=max(vp.short_notional_usd, b.short_notional_usd),
-                    long_notional_usd=max(vp.long_notional_usd, b.long_notional_usd),
-                    positions=max(vp.positions, b.positions),
-                    symbols=frozenset(),
-                )
+            vp = MinuteBookState(
+                gross_usd=max(vp.gross_usd, b.gross_usd),
+                net_usd=max(vp.net_usd, abs(b.net_usd)),
+                bp_used_usd=max(vp.bp_used_usd, b.bp_used_usd),
+                open_risk_usd=max(vp.open_risk_usd, b.open_risk_usd),
+                short_notional_usd=max(vp.short_notional_usd, b.short_notional_usd),
+                long_notional_usd=max(vp.long_notional_usd, b.long_notional_usd),
+                positions=max(vp.positions, b.positions),
+                symbols=frozenset(),
+            )
         uncon_peak_gross = max(uncon_peak_gross, vp.gross_usd + (xp.gross_usd if xp else 0.0))
         uncon_peak_bp = max(uncon_peak_bp, vp.bp_used_usd + (xp.bp_used_usd if xp else 0.0))
         uncon_peak_risk = max(uncon_peak_risk, vp.open_risk_usd + (xp.open_risk_usd if xp else 0.0))
@@ -2370,6 +2430,7 @@ def _compute_window_synergy(
     sh_cvar = _block_bootstrap_10d_cvar99(comb_shared, equity_usd)
 
     return {
+        "allReplaysComplete": True,
         "sessions": len(dates),
         "dateRange": [dates[0], dates[-1]] if dates else [],
         "dailyCorrelationPearson": _pearson_corr(xen_vals, v57_vals),
@@ -2627,6 +2688,9 @@ def run_study2_synergy(
         session_close_minutes_by_date=close_mins_oos,
     )
 
+    if not raw_v7_34.replay.complete or not raw_v7_23.replay.complete:
+        raise ValueError("Study 2 raw V7 parity replay is incomplete; refusing to publish synergy metrics")
+
     # Prepare full 83-session IEX history so Xenon v2d warms up strictly causally before 2026-11-02.
     all_iex_dates = sorted({d for (_s, d) in rth_bars})
     close_mins_all = resolve_session_close_minutes(all_iex_dates)
@@ -2704,7 +2768,14 @@ def run_study2_synergy(
         )
 
         w34 = _compute_window_synergy(
-            oos_dates, v57_34.replay.daily_pnl, v57_34.replay.trades, xen_34, sh_34, equity_usd, gap_dist_iex["p999Bps"]
+            oos_dates,
+            v57_34.replay.daily_pnl,
+            v57_34.replay.trades,
+            xen_34,
+            sh_34,
+            equity_usd,
+            gap_dist_iex["p999Bps"],
+            v57_complete=bool(v57_34.replay.complete),
         )
         w23 = _compute_window_synergy(
             overlap_q_dates,
@@ -2714,6 +2785,7 @@ def run_study2_synergy(
             sh_23,
             equity_usd,
             gap_dist_iex["p999Bps"],
+            v57_complete=bool(v57_23.replay.complete),
         )
         cost_stress_34d[k] = {
             "v57OnlyDailyUsd": w34["v57Only"]["dailyUsd"],

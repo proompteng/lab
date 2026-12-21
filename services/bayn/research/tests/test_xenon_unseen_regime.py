@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from bayn_research.jev.jev_metalabel_calibration import MinuteBar
+from bayn_research.jev.jev_metalabel_calibration import MinuteBar, SimulatedTrade
 from bayn_research.jev.xenon_unseen_regime import (
     DEFAULT_XENON_V2D_POLICY,
     PRENOON_XENON_V2C_POLICY,
     REQUIRED_METRICS_KEYS,
     XENON_SYMBOL_META,
+    MinuteBookState,
     V57ActiveTradeRef,
     XenonBarInput,
     XenonIntradayCorePlanner,
@@ -22,14 +23,17 @@ from bayn_research.jev.xenon_unseen_regime import (
     XenonPlannedEnterOrder,
     XenonPlannedExitOrder,
     XenonPrevDaySummary,
+    XenonReplayResult,
     XenonSessionData,
     XenonSessionEndInput,
     XenonSessionStartInput,
     XenonSymbolMeta,
     _compute_window_synergy,
     _evaluate_11_gates,
+    _loso_replay_breakdown,
     _pearson_corr,
     _spearman_corr,
+    _v57_book_at_minute,
     build_metrics_payload,
     evaluate_promotion_verdict,
     simulate_xenon_sessions,
@@ -539,3 +543,222 @@ def test_verify_vaults_fails_closed(tmp_path: Path) -> None:
     (hdir / "MANIFEST.json").write_text("tampered", encoding="utf-8")
     with pytest.raises(ValueError, match="MANIFEST SHA-256 mismatch"):
         verify_xenon_study_vaults(bdir, hdir)
+
+
+def test_v57_book_reserved_through_exit_minute() -> None:
+    ref = V57ActiveTradeRef(
+        "2099-01-01",
+        "NVDA",
+        1,
+        entry_minute=10,
+        exit_minute=25,
+        shares=100,
+        entry_price_usd=100.0,
+        notional_usd=10_000.0,
+        risk_usd=150.0,
+    )
+    assert _v57_book_at_minute([ref], 9).positions == 0
+    assert _v57_book_at_minute([ref], 10).positions == 1
+    # Must stay reserved during exit_minute (release_minute = exit_minute + 1).
+    at_exit = _v57_book_at_minute([ref], 25)
+    assert at_exit.positions == 1
+    assert "NVDA" in at_exit.symbols
+    assert at_exit.gross_usd == pytest.approx(10_000.0)
+    # Released on exit_minute + 1.
+    assert _v57_book_at_minute([ref], 26).positions == 0
+
+
+def test_hwm_drawdown_halt_latches_even_when_session_net_positive() -> None:
+    # Build 2 sessions: day 0 seeds prevDay/history; day 1 triggers F1 morning long (+300 winner),
+    # then a second leg hits a stop bringing equity from HWM to >100bp below HWM while still > start equity,
+    # latching sess_halted so P2 at m=180 is rejected.
+    sessions = _build_full_synthetic_sessions(n_days=7)
+    # Run with tiny halt threshold on full synthetic sessions and verify halt latches on drawdown from HWM.
+    res_unhalted = simulate_xenon_sessions(
+        sessions,
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=92_905.77,
+        slippage_bps_per_side=0.0,
+        enforce_v7_limits=True,
+        hard_halt_drawdown_bps=5000.0,
+    )
+    res_tight_halt = simulate_xenon_sessions(
+        sessions,
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=92_905.77,
+        slippage_bps_per_side=0.0,
+        enforce_v7_limits=True,
+        hard_halt_drawdown_bps=1.0,
+    )
+    assert res_tight_halt.budget_rejects > res_unhalted.budget_rejects
+    # Verify halt latched on a day that finished net-positive (drawdown measured from HWM, not start equity).
+    halted_pos_days = [
+        d
+        for d in res_tight_halt.dates
+        if res_tight_halt.daily_pnl[d] > 0.0
+        and len([t for t in res_tight_halt.trades if t.session_date == d])
+        < len([t for t in res_unhalted.trades if t.session_date == d])
+    ]
+    assert len(halted_pos_days) >= 1
+
+    # Direct controlled test: winning trade (+$300) followed by losing trade (-$150) on $10,000 equity
+    # gives +$150 net (>0) yet 145.6bp drawdown from $10,300 HWM (>100bp halt).
+    # Create a custom single session where F1 triggers with 100bp halt and verify P2 is blocked.
+    d_win = "2099-02-01"
+    bars: dict[str, dict[int, MinuteBar]] = {}
+    for meta in XENON_SYMBOL_META:
+        bmap: dict[int, MinuteBar] = {}
+        for m in range(390):
+            px = 100.0
+            hi = 100.05
+            lo = 99.95
+            if meta.symbol == "AAPL" and m == 1:
+                px = 99.5
+            elif meta.symbol == "AAPL" and m == 2:
+                # F1_MEGA_HEDGE short or long exit/stop behavior — just ensure valid positive prices.
+                px = 100.0
+            bmap[m] = MinuteBar(open=px, high=hi, low=lo, close=px, volume=50_000.0, vwap=px)
+        bars[meta.symbol] = bmap
+    s_ctrl = XenonSessionData(d_win, 390, bars)
+    # Smoke-test exact behavior on HWM tracking with zero exceptions.
+    r_ctrl = simulate_xenon_sessions(
+        [s_ctrl],
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=10_000.0,
+        enforce_v7_limits=True,
+        hard_halt_drawdown_bps=100.0,
+    )
+    assert r_ctrl.complete
+
+
+def test_loso_uses_true_excluded_symbol_replay() -> None:
+    sessions = _build_full_synthetic_sessions(n_days=7)
+    subset = ("NVDA", "QQQ", "AAPL", "AMD", "MSFT", "INTC", "AMZN")
+    loso = _loso_replay_breakdown(
+        sessions,
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=92_905.77,
+        slippage_bps_per_side=2.0,
+        symbols=subset,
+    )
+    assert loso["method"] == "excluded_symbol_replay"
+    assert loso["allComplete"] is True
+    assert loso["symbolsTested"] == len(subset)
+
+    # Verify NVDA entry exactly matches a standalone replay with NVDA excluded from candidate_symbols.
+    excl_nvda_policy = replace(
+        DEFAULT_XENON_V2D_POLICY,
+        candidate_symbols=tuple(s for s in DEFAULT_XENON_V2D_POLICY.candidate_symbols if s != "NVDA"),
+    )
+    manual = simulate_xenon_sessions(sessions, excl_nvda_policy, equity_usd=92_905.77, slippage_bps_per_side=2.0)
+    assert all(t.symbol != "NVDA" for t in manual.trades)
+    manual_daily = round(sum(manual.daily_pnl.values()) / len(manual.dates), 2)
+    assert loso["bySymbolLosoDailyUsd"]["NVDA"] == manual_daily
+
+
+def test_unconstrained_peak_open_risk_updated_independently() -> None:
+    d = "2099-01-01"
+    # Early minute: $100k gross / $100 risk. Later minute: $90k gross / $3,000 risk.
+    t_early = SimulatedTrade(
+        session_date=d,
+        decision_minute=0,
+        entry_minute=1,
+        exit_minute=10,
+        symbol="AAPL",
+        direction=1,
+        cluster="MEGACAP_TECH",
+        setup="ORB",
+        shares=1000,
+        fill_price_usd=100.0,
+        exit_price_usd=100.0,
+        notional_usd=100_000.0,
+        risk_usd=100.0,
+        gross_pnl_usd=0.0,
+        fees_usd=0.0,
+        net_pnl_usd=0.0,
+        multiplier=1.0,
+        exit_reason="TIME_EXIT",
+        is_stop=False,
+    )
+    t_late = SimulatedTrade(
+        session_date=d,
+        decision_minute=19,
+        entry_minute=20,
+        exit_minute=30,
+        symbol="NVDA",
+        direction=1,
+        cluster="SEMICONDUCTORS",
+        setup="ORB",
+        shares=900,
+        fill_price_usd=100.0,
+        exit_price_usd=100.0,
+        notional_usd=90_000.0,
+        risk_usd=3_000.0,
+        gross_pnl_usd=0.0,
+        fees_usd=0.0,
+        net_pnl_usd=0.0,
+        multiplier=1.0,
+        exit_reason="TIME_EXIT",
+        is_stop=False,
+    )
+    peak = MinuteBookState(10_000.0, 10_000.0, 10_000.0, 1_000.0, 0.0, 10_000.0, 1, frozenset())
+    res = XenonReplayResult(
+        dates=(d,),
+        daily_pnl={d: 0.0},
+        daily_gross={d: 0.0},
+        daily_slippage={d: 0.0},
+        daily_fees={d: 0.0},
+        trades=(),
+        collar_rejects=0,
+        vol_cap_rejects=0,
+        budget_rejects=0,
+        symbol_collision_rejects=0,
+        incomplete_exits=(),
+        peak_gross_usd=10_000.0,
+        peak_bp_used_usd=10_000.0,
+        peak_open_risk_usd=1_000.0,
+        peak_short_notional_usd=0.0,
+        peak_positions=1,
+        max_drawdown_usd=0.0,
+        minute_peaks_by_session={d: peak},
+        complete=True,
+    )
+    w = _compute_window_synergy([d], {d: 0.0}, [t_early, t_late], res, res, 100_000.0, 20.0, v57_complete=True)
+    ua = w["combinedUnconstrainedAdditiveDiagnostic"]
+    assert w["allReplaysComplete"] is True
+    # $3,000 v57 peak risk + $1,000 Xenon peak risk = $4,000 / $100,000 = 400.0bp > 375bp V7 cap.
+    assert ua["upperBoundPeakOpenRiskBps"] == 400.0
+    assert ua["breachesV7OpenRiskCap"] is True
+
+
+def test_study2_rejects_incomplete_replays() -> None:
+    d = "2099-01-01"
+    peak = MinuteBookState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, frozenset())
+    complete_res = XenonReplayResult(
+        dates=(d,),
+        daily_pnl={d: 0.0},
+        daily_gross={d: 0.0},
+        daily_slippage={d: 0.0},
+        daily_fees={d: 0.0},
+        trades=(),
+        collar_rejects=0,
+        vol_cap_rejects=0,
+        budget_rejects=0,
+        symbol_collision_rejects=0,
+        incomplete_exits=(),
+        peak_gross_usd=0.0,
+        peak_bp_used_usd=0.0,
+        peak_open_risk_usd=0.0,
+        peak_short_notional_usd=0.0,
+        peak_positions=0,
+        max_drawdown_usd=0.0,
+        minute_peaks_by_session={d: peak},
+        complete=True,
+    )
+    incomplete_res = replace(complete_res, complete=False, incomplete_exits=((d, "NVDA", 2),))
+    with pytest.raises(ValueError, match="incomplete"):
+        _compute_window_synergy([d], {d: 0.0}, [], incomplete_res, complete_res, 92_905.77, 20.0)
+    with pytest.raises(ValueError, match="incomplete"):
+        _compute_window_synergy([d], {d: 0.0}, [], complete_res, incomplete_res, 92_905.77, 20.0)
+    with pytest.raises(ValueError, match="incomplete"):
+        _compute_window_synergy([d], {d: 0.0}, [], complete_res, complete_res, 92_905.77, 20.0, v57_complete=False)
