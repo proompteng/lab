@@ -95,7 +95,7 @@ const render = (commit: string, lock: ReturnType<typeof lockDevelopment>, result
           '',
           `Holdout verdict: **${result.passes ? 'PASS (research only)' : 'NO PROMOTION'}**. Unlocked arms are descriptive, not replacements.`,
           '',
-          '| RT bp | Arm | CAGR % | ΔCAGR pp | Sharpe | ΔSharpe | DSR | MaxDD % | Daily turnover % | ρ B0 / F4 / O1 | Paired p | Path complete |',
+          '| RT bp | Arm | CAGR % | ΔCAGR pp | Sharpe | ΔSharpe | DSR | MaxDD % | Daily turnover % | ρ B0 / SPY | Paired p | Path complete |',
           '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |',
           ...result.scores.flatMap(({ bp, arms }) =>
             arms.map(
@@ -156,9 +156,9 @@ const program = Effect.gen(function* () {
       const daily = await loadDailyControlSessions(archive.open)
       const controls = prepareControls(daily, intraday)
       const result = scoreHoldout(sample, lock, (bp) => {
-        const { B0, F4, O1 } = controls.at(bp)
+        const { B0, SPY } = controls.at(bp)
         return B0.map(({ date, net }, i) => {
-          const returns = { B0: net, F4: F4[i].net, O1: O1[i].net }
+          const returns = { B0: net, SPY: SPY[i].net }
           if (Object.values(returns).some((value) => !Number.isFinite(value)))
             throw new Error(`Non-finite control return on ${date}`)
           return { date, returns }

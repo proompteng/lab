@@ -18,44 +18,25 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
-## Daily paper sleeves and scorecard
+## Intraday shadow worker and scorecard
 
 `bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
-`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
-`daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
-execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
-and self-schedules weekdays at 20:20
-`America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
+`bayn-research` image alias selected by the Bayn Kargo Stage. Bayn is strictly a pure intraday high-frequency quant
+system; standalone macro strategies, macro ETF sleeves (`F4`, `O1`, `Macro V3`), and macro broker credentials have been
+removed. The worker hosts:
 
-The former CronJobs' two receipt claims remain in the Bayn application for historical evidence. Both claims retain
-`Prune=false,Delete=false` and their original storage specs. The Restate worker reads and writes its own durable state.
-
-Each daily run executes four durable steps in order:
-1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
-   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
-   retries).
-2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
-   budget and empty-book bootstrap.
-3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
-   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
-4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
-   the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
-   Restate-persisted sleeve receipts.
-
-The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
-account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
-available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
-Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
+- `BaynDailySleeves/daily` — self-scheduled weekdays at 20:20 `America/New_York` (after the SIP embargo) to run the
+  intraday scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
+  the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`).
+- `BaynIntradayShadow` — pure market-data intraday shadow evaluation (`iex`).
+- `BaynV4Shadow` — pure intraday Jev shadow evaluation.
 
 `bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
 handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
 
-The recurring handler arms the following weekday before current-session work. Same-session retries preserve the
-dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
-produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
-
-Read an intraday result with `POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
+The recurring handler arms the following weekday before current-session work. Read an intraday result with
+`POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
 `latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
 `sip` compares each fill to the last consolidated quote strictly before it, at most two seconds old. Positive
 slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
@@ -69,8 +50,7 @@ Later fees still require reconciliation.
 
 Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
 An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
-the revision matches. The handler requests recovery of both opening schedules and arms the intraday shadows.
-Read each object's status to verify its next run.
+the revision matches. The handler arms the intraday shadows; read each object's status to verify its next run.
 
 ### Intraday shadow results
 
@@ -100,23 +80,6 @@ round-trip stress cases. Open positions leave net unset.
 Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
 same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
 quotes remain visible. This comparison never changes forward tickets.
-
-Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
-positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
-close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
-observations. There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
-requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
-and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
-with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
-
-Daily status resolves each dispatch owner's receipt by exact session and plan hash and exposes
-`latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
-`POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
-(use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
-dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
-`submitted` until verified. A legacy receipt provides one post-open observation because it lacks a verified close.
-See the [November 30 investigation](../../../docs/bayn/incidents/2026-11-30-performance-and-execution.md) for the
-expired-order regression and release acceptance boundary.
 
 ## Streaming broker delivery
 

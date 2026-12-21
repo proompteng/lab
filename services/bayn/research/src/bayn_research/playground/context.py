@@ -15,7 +15,6 @@ PROMOTION_GATES = {
     "sharpe_5bp_min": 1.10,
     "sharpe_10bp_min": 1.00,
     "abs_rho_b0_lt": 0.20,
-    "abs_rho_macro_v3_lt": 0.20,
 }
 FALSIFIED_FAMILIES = [f"ALPHA-{i}" for i in range(6, 17)]
 BASELINE_REFERENCE = "ALPHA-9 registered 5 bp baseline (historical replay, not live trading readback)"
@@ -91,7 +90,7 @@ def markdown(brief: dict) -> str:
             "",
             "## Sleeve #3 gates",
             f"- SR@5bp >= {gates['sharpe_5bp_min']:.2f}; SR@10bp >= {gates['sharpe_10bp_min']:.2f}",
-            f"- |rho_B0| < {gates['abs_rho_b0_lt']:.2f}; |rho_MacroV3| < {gates['abs_rho_macro_v3_lt']:.2f}",
+            f"- |rho_B0| < {gates['abs_rho_b0_lt']:.2f}",
             "",
             "## Falsified families",
             *failed,

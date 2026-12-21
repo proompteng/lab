@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { ConfigProvider, Context, Effect, Exit, Layer } from 'effect'
+import { ConfigProvider, Context, DateTime, Effect, Exit, Layer } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import {
@@ -12,10 +12,15 @@ import { replayIntradayCore } from '@/src/strategy/deterministic-intraday-core/r
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 
 import {
   ShadowMarketError,
+  paperSessionSipBars,
   shadowBars,
   shadowCalendar,
   shadowCloses,
@@ -26,20 +31,17 @@ import {
   v53ShadowOneMinBars,
   type ShadowSession,
 } from './market'
+import { TestClock } from 'effect/testing'
 
-const coreKey = 'SENTINEL_CORE_KEY_ID_9f82c'
-const coreSecret = 'SENTINEL_CORE_SECRET_7b31a'
-const v47Key = 'SENTINEL_V47_KEY_SHOULD_NOT_BE_USED'
-const v47Secret = 'SENTINEL_V47_SECRET_SHOULD_NOT_BE_USED'
+const coreKey = 'SENTINEL_MARKET_DATA_KEY_ID_9f82c'
+const coreSecret = 'SENTINEL_MARKET_DATA_SECRET_7b31a'
 
 const expectedOneSymbols = [...new Set([...openingStocks, ...intradayLimits.benchmarks])]
 const expectedFiveSymbols = [...new Set(catchupGroups.flatMap((group) => [...group.leaders, ...group.followers]))]
 
 const defaultEnv: Readonly<Record<string, string>> = {
-  BAYN_MACRO_CORE_ALPACA_KEY_ID: coreKey,
-  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
-  BAYN_ALPACA_KEY_ID: v47Key,
-  BAYN_ALPACA_SECRET_KEY: v47Secret,
+  BAYN_ALPACA_KEY_ID: coreKey,
+  BAYN_ALPACA_SECRET_KEY: coreSecret,
   BAYN_ALPACA_BASE_URL: 'https://api.alpaca.markets',
 }
 
@@ -789,29 +791,24 @@ test('shadowBars rejects invalid sessions, invalid indices, future/incomplete/of
 })
 
 test('enforces credential, endpoint, method, redirect isolation and leaks no secrets or response bodies in errors', async () => {
-  // Missing BAYN_MACRO_CORE_ALPACA_* must NOT fall back to active PAPER v47 BAYN_ALPACA_* credentials
-  const noFallback = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {
-    BAYN_ALPACA_KEY_ID: v47Key,
-    BAYN_ALPACA_SECRET_KEY: v47Secret,
-    BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
-    BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
-  })
-  expect(noFallback.error.stage).toBe('config')
-  expect(noFallback.requests).toHaveLength(0)
+  // Missing BAYN_ALPACA_* credentials fail closed before HTTP
+  const missingCreds = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {})
+  expect(missingCreds.error.stage).toBe('config')
+  expect(missingCreds.requests).toHaveLength(0)
 
-  // Blank core credentials fail before HTTP
+  // Blank credentials fail before HTTP
   const blankCreds = await expectFailure(
     shadowBars(regularDay, 3, 4),
     () => Response.json({ bars: {}, next_page_token: null }),
     {
-      BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
-      BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
+      BAYN_ALPACA_KEY_ID: '   ',
+      BAYN_ALPACA_SECRET_KEY: coreSecret,
     },
   )
   expect(blankCreds.error.stage).toBe('config')
   expect(blankCreds.requests).toHaveLength(0)
 
-  // Verify fixed GET-only origins, redirect='error', header redaction, and CORE credential usage
+  // Verify fixed GET-only origins, redirect='error', header redaction, and credential usage
   const ok = await runWithMock(shadowCalendar('2026-03-09', '2026-03-09'), () =>
     Response.json([{ date: '2026-03-09', open: '09:30', close: '16:00' }]),
   )
@@ -997,4 +994,75 @@ test('v4ShadowDailyOhlc, v4ShadowOneMinBars, v4ShadowNoiseHistory, and v4ShadowS
   const rejectedAsset = await expectFailure(v4ShadowShortableAssets(['XOM']))
   expect(rejectedAsset.error.stage).toBe('assets')
   expect(rejectedAsset.requests).toHaveLength(0)
+})
+
+test('paperSessionSipBars enforces the 16-minute SIP embargo, skips HTTP without credentials, and fetches raw SIP 1m bars', async () => {
+  const calendar = { openAt: '2026-12-18T14:30:00.000Z', closeAt: '2026-12-18T21:00:00.000Z' }
+  const session = {
+    date: '2026-12-18',
+    calendar,
+    market: {
+      bars: [
+        { symbol: 'QQQ', feed: 'iex' as const },
+        { symbol: 'AAPL', feed: 'iex' as const },
+        { symbol: 'QQQ', feed: 'iex' as const },
+        { symbol: 'BTC/USD', feed: 'iex' as const },
+      ],
+    },
+  }
+  const runAt = async (nowIso: string, handler: MockHandler, env: Readonly<Record<string, string>> = defaultEnv) =>
+    runWithMock(
+      TestClock.setTime(Date.parse(nowIso)).pipe(
+        Effect.andThen(paperSessionSipBars(session)),
+        // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+        Effect.provide(TestClock.layer()),
+      ),
+      handler,
+      env,
+    )
+
+  const embargoed = await runAt('2026-12-18T21:15:59.000Z', () => {
+    throw new Error('must not request embargoed SIP bars')
+  })
+  expect(Exit.isSuccess(embargoed.exit)).toBe(true)
+  if (Exit.isSuccess(embargoed.exit)) expect(embargoed.exit.value).toEqual([])
+  expect(embargoed.requests).toHaveLength(0)
+
+  const unconfigured = await runAt(
+    '2026-12-18T21:20:00.000Z',
+    () => {
+      throw new Error('must not contact network without credentials')
+    },
+    {},
+  )
+  expect(Exit.isFailure(unconfigured.exit)).toBe(true)
+  expect(unconfigured.requests).toHaveLength(0)
+
+  const fetched = await runAt('2026-12-18T21:20:00.000Z', (url) => {
+    expect(url.origin).toBe('https://data.alpaca.markets')
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('symbols')).toBe('AAPL,QQQ')
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('feed')).toBe('sip')
+    expect(url.searchParams.get('adjustment')).toBe('raw')
+    expect(url.searchParams.get('start')).toBe('2026-12-18T14:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-18T20:59:00.000Z')
+    return Response.json({
+      bars: {
+        AAPL: [{ t: '2026-12-18T14:30:00Z', o: 330, h: 333, l: 330, c: 331.25, vw: 331.5, v: 50000 }],
+        QQQ: [{ t: '2026-12-18T14:30:00Z', o: 660, h: 662, l: 659, c: 661.5, vw: 660.75, v: 80000 }],
+      },
+      next_page_token: null,
+      feed: 'sip',
+      adjustment: 'raw',
+      timeframe: '1Min',
+    })
+  })
+  expect(Exit.isSuccess(fetched.exit)).toBe(true)
+  if (Exit.isSuccess(fetched.exit)) {
+    expect(fetched.exit.value).toEqual([
+      { symbol: 'AAPL', at: '2026-12-18T14:30:00.000Z', feed: 'sip', closeMicros: '331250000' },
+      { symbol: 'QQQ', at: '2026-12-18T14:30:00.000Z', feed: 'sip', closeMicros: '661500000' },
+    ])
+  }
 })

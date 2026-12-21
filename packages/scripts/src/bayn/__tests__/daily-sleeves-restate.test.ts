@@ -55,6 +55,9 @@ test('daily sleeves and scorecard run on Restate with legacy CronJobs and receip
     'daily-scorecard-cronjob.yaml',
     'daily-jobs-networkpolicy.yaml',
     'macro-daily-sleeves-receipts.yaml',
+    'alpaca-macro-core-sealedsecret.yaml',
+    'alpaca-macro-canary-sealedsecret.yaml',
+    'retained-daily-sleeve-receipts.yaml',
   ]) {
     expect(kustomization.resources).not.toContain(removed)
     expect(existsSync(resolve(baynDir, removed))).toBe(false)
@@ -79,17 +82,15 @@ test('daily sleeves and scorecard run on Restate with legacy CronJobs and receip
   expect(container.command).toEqual(['node', 'dist/restate-daily-sleeves-server.js'])
   expect(container.envFrom ?? []).toEqual([])
 
-  expect(JSON.stringify(worker)).not.toContain('bayn-alpaca-auth')
+  expect(JSON.stringify(worker)).not.toContain('BAYN_MACRO_')
+  expect(JSON.stringify(worker)).not.toContain('bayn-alpaca-macro')
+  expect(JSON.stringify(worker)).not.toContain('BAYN_ALPACA_ACCOUNT_ID')
   expect(JSON.stringify(worker)).not.toContain('bayn-db-app')
   expect(JSON.stringify(worker)).not.toMatch(/\blive\b/)
 
   expect(secretRefs(container)).toEqual({
-    BAYN_MACRO_CORE_ALPACA_ACCOUNT_ID: { name: 'bayn-alpaca-macro-core-auth', key: 'account-id' },
-    BAYN_MACRO_CORE_ALPACA_KEY_ID: { name: 'bayn-alpaca-macro-core-auth', key: 'key-id' },
-    BAYN_MACRO_CORE_ALPACA_SECRET_KEY: { name: 'bayn-alpaca-macro-core-auth', key: 'secret-key' },
-    BAYN_MACRO_CANARY_ALPACA_ACCOUNT_ID: { name: 'bayn-alpaca-macro-canary-auth', key: 'account-id' },
-    BAYN_MACRO_CANARY_ALPACA_KEY_ID: { name: 'bayn-alpaca-macro-canary-auth', key: 'key-id' },
-    BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: { name: 'bayn-alpaca-macro-canary-auth', key: 'secret-key' },
+    BAYN_ALPACA_KEY_ID: { name: 'bayn-alpaca-auth', key: 'key-id' },
+    BAYN_ALPACA_SECRET_KEY: { name: 'bayn-alpaca-auth', key: 'secret-key' },
     BAYN_SCORECARD_POSTGRES_USERNAME: { name: 'bayn-audit-ro-db', key: 'username' },
     BAYN_SCORECARD_POSTGRES_PASSWORD: { name: 'bayn-audit-ro-db', key: 'password' },
   })

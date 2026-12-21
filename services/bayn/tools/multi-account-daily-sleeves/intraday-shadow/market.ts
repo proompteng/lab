@@ -28,10 +28,15 @@ import {
 } from '@/src/strategy/deterministic-intraday-core/model'
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
 import { v4AllowedSymbols } from './quotes'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 
 const paperOrigin = 'https://paper-api.alpaca.markets'
 const dataOrigin = 'https://data.alpaca.markets'
@@ -181,11 +186,11 @@ const validateShadowSession = (day: ShadowSession): Effect.Effect<void, ShadowMa
 }
 
 const loadCredentials = Effect.gen(function* () {
-  const key = yield* Config.Redacted('BAYN_MACRO_CORE_ALPACA_KEY_ID').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_MACRO_CORE_ALPACA_KEY_ID')),
+  const key = yield* Config.Redacted('BAYN_ALPACA_KEY_ID').pipe(
+    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_KEY_ID')),
   )
-  const secret = yield* Config.Redacted('BAYN_MACRO_CORE_ALPACA_SECRET_KEY').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_MACRO_CORE_ALPACA_SECRET_KEY')),
+  const secret = yield* Config.Redacted('BAYN_ALPACA_SECRET_KEY').pipe(
+    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_SECRET_KEY')),
   )
   if (Redacted.value(key).trim().length === 0 || Redacted.value(secret).trim().length === 0) {
     return yield* failure('config', 'Alpaca shadow credentials must not be empty')
@@ -237,6 +242,7 @@ const buildBarsUrl = (params: {
   readonly end: string
   readonly adjustment: BarsAdjustment
   readonly pageToken: string | null
+  readonly feed?: 'iex' | 'sip'
 }): URL => {
   const url = new URL('/v2/stocks/bars', dataOrigin)
   url.search = new URLSearchParams({
@@ -246,7 +252,7 @@ const buildBarsUrl = (params: {
     end: params.end,
     adjustment: params.adjustment,
     asof: '-',
-    feed: 'iex',
+    feed: params.feed ?? 'iex',
     sort: 'asc',
     limit: String(barsPageLimit),
     ...(params.pageToken === null ? {} : { page_token: params.pageToken }),
@@ -270,20 +276,22 @@ const fetchPagedBars = <Bar>(
     readonly timeframe: '1Day' | '1Min' | '5Min'
     readonly start: string
     readonly end: string
+    readonly feed?: 'iex' | 'sip'
   },
   schema: Schema.ConstraintDecoder<BarsPageOf<Bar>, never>,
   onBar: (symbol: string, bar: Bar) => Effect.Effect<void, ShadowMarketError>,
   adjustment: BarsAdjustment = 'split',
 ) =>
   Effect.gen(function* () {
+    const expectedFeed = query.feed ?? 'iex'
     const allowedSymbols = new Set(query.symbols)
     const seenTokens = new Set<string>()
     let pageToken: string | null = null
     do {
       const url = buildBarsUrl({ ...query, pageToken, adjustment })
       const page = yield* getJson(stage, credentials, url, schema)
-      if (page.feed !== undefined && page.feed !== 'iex') {
-        return yield* failure(stage, 'Alpaca bars response feed must be iex')
+      if (page.feed !== undefined && page.feed !== expectedFeed) {
+        return yield* failure(stage, `Alpaca bars response feed must be ${expectedFeed}`)
       }
       if (page.adjustment !== undefined && page.adjustment !== adjustment) {
         return yield* failure(stage, `Alpaca bars response adjustment must be ${adjustment}`)
@@ -871,4 +879,94 @@ export const v4ShadowShortableAssets = Effect.fn('intraday-shadow.v4ShortableAss
     { concurrency: 4 },
   )
   return Object.freeze(Object.fromEntries(entries))
+})
+
+const equityTickerPattern = /^[A-Z][A-Z0-9.-]{0,14}$/
+const sipEmbargoMs = 16 * minuteMs
+
+export interface PaperSessionSipBar {
+  readonly symbol: string
+  readonly at: string
+  readonly feed: 'sip'
+  readonly closeMicros: string
+}
+
+/**
+ * Fetches post-embargo raw Consolidated SIP 1-minute bars matching the IEX symbols present in a
+ * completed session audit, enabling honest same-minute IEX-vs-SIP close drift reporting.
+ */
+export const paperSessionSipBars = Effect.fn('daily-sleeves.paperSessionSipBars')(function* (session: {
+  readonly date: string
+  readonly calendar: { readonly openAt: string; readonly closeAt: string } | null
+  readonly market: { readonly bars: readonly { readonly symbol: string; readonly feed: 'iex' | 'sip' }[] }
+}): Effect.fn.Return<readonly PaperSessionSipBar[], ShadowMarketError, HttpClient.HttpClient> {
+  if (session.calendar === null) return []
+  const openMs = parseUtcEpochMs(session.calendar.openAt)
+  const closeMs = parseUtcEpochMs(session.calendar.closeAt)
+  if (
+    !isIsoDate(session.date) ||
+    openMs === null ||
+    closeMs === null ||
+    openMs % minuteMs !== 0 ||
+    closeMs % minuteMs !== 0 ||
+    closeMs <= openMs
+  ) {
+    return yield* failure('bars', 'Invalid session calendar bounds for SIP bar drift comparison')
+  }
+  const now = yield* Clock.currentTimeMillis
+  if (closeMs + sipEmbargoMs > now) return []
+  const symbols = [
+    ...new Set(
+      session.market.bars
+        .filter((bar) => bar.feed === 'iex' && !bar.symbol.includes('/') && equityTickerPattern.test(bar.symbol))
+        .map((bar) => bar.symbol),
+    ),
+  ].sort()
+  if (symbols.length === 0) return []
+  const credentials = yield* loadCredentials
+  const lastTimeBySymbol = new Map<string, number>()
+  const bars: PaperSessionSipBar[] = []
+  yield* fetchPagedBars(
+    'bars',
+    credentials,
+    {
+      symbols,
+      timeframe: '1Min',
+      start: utcInstantFromEpochMillis(openMs),
+      end: utcInstantFromEpochMillis(closeMs - minuteMs),
+      feed: 'sip',
+    },
+    IntradayBarsPageSchema,
+    (symbol, bar) => {
+      if (
+        !wholeMinuteUtcPattern.test(bar.t) ||
+        bar.l > Math.min(bar.o, bar.c, bar.vw) ||
+        bar.h < Math.max(bar.o, bar.c, bar.vw)
+      ) {
+        return Effect.fail(failure('bars', 'Malformed SIP 1Min bar'))
+      }
+      const timestampMs = parseUtcEpochMs(bar.t)
+      if (timestampMs === null || timestampMs < openMs || timestampMs >= closeMs || timestampMs % minuteMs !== 0) {
+        return Effect.fail(failure('bars', 'SIP 1Min bar is outside the regular session bounds'))
+      }
+      const previousMs = lastTimeBySymbol.get(symbol)
+      if (previousMs !== undefined && timestampMs <= previousMs) {
+        return Effect.fail(failure('bars', 'SIP 1Min bars must be strictly ascending without duplicates'))
+      }
+      lastTimeBySymbol.set(symbol, timestampMs)
+      const closeMicros = priceNumberToMicros(bar.c, 'SIP bar close', 'NEAREST')
+      if (Result.isFailure(closeMicros)) {
+        return Effect.fail(failure('bars', 'SIP 1Min bar close cannot be encoded as micros'))
+      }
+      bars.push({
+        symbol,
+        at: utcInstantFromEpochMillis(timestampMs),
+        feed: 'sip',
+        closeMicros: closeMicros.success.toString(),
+      })
+      return Effect.void
+    },
+    'raw',
+  )
+  return bars
 })

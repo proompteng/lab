@@ -703,7 +703,7 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
   recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
   tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
-  `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
+  `protection-close-basis` signed exposure reduction without sign flip.
 - **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
   `conformance/compounding.test.ts`):
   Proves global capital conservation (`meta_allocation_conserves_capital`), portfolio-wide aggregate experiment budgeting

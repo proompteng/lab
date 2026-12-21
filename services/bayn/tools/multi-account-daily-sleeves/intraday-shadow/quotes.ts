@@ -41,8 +41,8 @@ const alpacaQuotesEndpoint = 'https://data.alpaca.markets/v2/stocks/quotes' as c
 type Feed = 'iex' | 'sip'
 const alpacaAsof = '-' as const
 const alpacaSort = 'asc' as const
-const alpacaKeyIdConfig = Config.Redacted('BAYN_MACRO_CORE_ALPACA_KEY_ID')
-const alpacaSecretKeyConfig = Config.Redacted('BAYN_MACRO_CORE_ALPACA_SECRET_KEY')
+const alpacaKeyIdConfig = Config.Redacted('BAYN_ALPACA_KEY_ID')
+const alpacaSecretKeyConfig = Config.Redacted('BAYN_ALPACA_SECRET_KEY')
 
 const allowedUniverseSymbols: ReadonlySet<string> = new Set(v48EquityMarketProfile.universe)
 export const v4AllowedSymbols: ReadonlySet<string> = new Set([
@@ -219,15 +219,15 @@ const buildQuotesUrl = (feed: Feed, symbolsCsv: string, start: string, end: stri
 
 const readCredentials = Effect.gen(function* () {
   const key = yield* alpacaKeyIdConfig.pipe(
-    Effect.mapError(() => fail('config', 'Alpaca macro core market-data credentials are missing or invalid')),
+    Effect.mapError(() => fail('config', 'Alpaca market-data credentials are missing or invalid')),
   )
   const secret = yield* alpacaSecretKeyConfig.pipe(
-    Effect.mapError(() => fail('config', 'Alpaca macro core market-data credentials are missing or invalid')),
+    Effect.mapError(() => fail('config', 'Alpaca market-data credentials are missing or invalid')),
   )
   const keyValue = Redacted.value(key)
   const secretValue = Redacted.value(secret)
   if (keyValue.trim().length === 0 || secretValue.trim().length === 0) {
-    return yield* fail('config', 'Alpaca macro core market-data credentials must not be empty')
+    return yield* fail('config', 'Alpaca market-data credentials must not be empty')
   }
   return { keyValue, secretValue }
 })

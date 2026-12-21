@@ -1,4 +1,5 @@
-import { Effect } from 'effect'
+import { Clock, Effect } from 'effect'
+import type { HttpClient } from 'effect/http'
 import { measureV53Ct50Shadow } from '@/src/forward-performance/v53-ct50-shadow'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import {
@@ -6,6 +7,7 @@ import {
   paperTouch,
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { tryReadSipShadowParityReport } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 import { measureReentries } from './reentry'
 import { measurePressure } from './pressure'
 import { measureV51Shadow } from './v51-shadow'
@@ -13,18 +15,120 @@ import { measureV52Shadow } from './v52-shadow'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
-import { v53ShadowOneMinBars } from './intraday-shadow/market'
+import { paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
 import { paperFillQuotes } from './intraday-shadow/quotes'
 
 export interface DailyReceipts {
   readonly sessionDate: string
-  readonly core?: unknown
-  readonly canary?: unknown
-  readonly v3?: unknown
   readonly v4Shadow?: V4ShadowSessionReceipt | null
+  readonly sip?: unknown
 }
 
-const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
+type SipBarsEnrichmentResult =
+  | { readonly session: AuditSession; readonly status: 'skipped' | 'unconfigured' | 'ok' }
+  | { readonly session: AuditSession; readonly status: 'unavailable'; readonly reason: string }
+
+const enrichSessionSipBars = (
+  session: AuditSession,
+): Effect.Effect<SipBarsEnrichmentResult, never, HttpClient.HttpClient> => {
+  if (session.calendar === null) {
+    return Effect.succeed({ session, status: 'skipped' })
+  }
+  const retainedSipKeys = new Set(
+    session.market.bars.filter((bar) => bar.feed === 'sip').map((bar) => `${bar.symbol}|${Date.parse(bar.at)}`),
+  )
+  const missingIexBars = session.market.bars.filter(
+    (bar) => bar.feed === 'iex' && !retainedSipKeys.has(`${bar.symbol}|${Date.parse(bar.at)}`),
+  )
+  if (missingIexBars.length === 0) {
+    return Effect.succeed({ session, status: 'skipped' })
+  }
+  return paperSessionSipBars({ ...session, market: { bars: missingIexBars } }).pipe(
+    Effect.timeout('30 seconds'),
+    Effect.matchEffect({
+      onFailure: (error): Effect.Effect<SipBarsEnrichmentResult> => {
+        if (error._tag === 'IntradayShadowMarketError' && error.stage === 'config') {
+          return Effect.succeed({ session, status: 'unconfigured' })
+        }
+        const reason = error._tag === 'TimeoutError' ? 'timeout' : error.message
+        return Effect.logWarning('SIP 1m bar drift enrichment failed', {
+          sessionDate: session.date,
+          reason,
+        }).pipe(Effect.as({ session, status: 'unavailable', reason }))
+      },
+      onSuccess: (sipBars): Effect.Effect<SipBarsEnrichmentResult> => {
+        if (sipBars.length === 0) return Effect.succeed({ session, status: 'ok' })
+        const seen = new Set(session.market.bars.map((bar) => `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`))
+        const additions = sipBars.filter((bar) => {
+          const key = `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        if (additions.length === 0) return Effect.succeed({ session, status: 'ok' })
+        return Effect.succeed({
+          status: 'ok',
+          session: {
+            ...session,
+            market: {
+              ...session.market,
+              bars: [...session.market.bars, ...additions],
+            },
+          },
+        })
+      },
+    }),
+  )
+}
+
+type ResolvedSipShadow =
+  | { readonly status: 'provided'; readonly receipt: unknown }
+  | { readonly status: 'ok'; readonly receipt: unknown }
+  | { readonly status: 'pending'; readonly receipt: null }
+  | { readonly status: 'unconfigured'; readonly receipt: null }
+  | { readonly status: 'unavailable'; readonly receipt: null; readonly reason: string }
+
+const resolveSipShadowReceipt = (
+  receipts: DailyReceipts,
+  session: AuditSession,
+): Effect.Effect<ResolvedSipShadow, never, HttpClient.HttpClient> => {
+  if (receipts.sip !== undefined) {
+    return Effect.succeed({ status: 'provided', receipt: receipts.sip })
+  }
+  if (session.calendar === null) {
+    return Effect.succeed({ status: 'unconfigured', receipt: null })
+  }
+  const calendar = session.calendar
+  return Clock.currentTimeMillis.pipe(
+    Effect.flatMap((now): Effect.Effect<ResolvedSipShadow, never, HttpClient.HttpClient> => {
+      if (Date.parse(calendar.closeAt) > now) {
+        return Effect.succeed({ status: 'pending', receipt: null })
+      }
+      return tryReadSipShadowParityReport({
+        date: session.date,
+        openAt: calendar.openAt,
+        closeAt: calendar.closeAt,
+      }).pipe(
+        Effect.tap((outcome) =>
+          outcome.status === 'unavailable'
+            ? Effect.logWarning('SIP shadow parity archive read failed', {
+                sessionDate: session.date,
+                reason: outcome.reason,
+              })
+            : Effect.void,
+        ),
+        Effect.map(
+          (outcome): ResolvedSipShadow =>
+            outcome.status === 'ok'
+              ? { status: 'ok', receipt: outcome.report }
+              : outcome.status === 'unavailable'
+                ? { status: 'unavailable', receipt: null, reason: outcome.reason }
+                : { status: 'unconfigured', receipt: null },
+        ),
+      )
+    }),
+  )
+}
 
 export const compareFills = (session: AuditSession) =>
   paperFillQuotes(session.fills).pipe(
@@ -59,16 +163,16 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     session.date !== daily.date
   )
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
+  const enriched = yield* enrichSessionSipBars(session)
+  const sipShadow = yield* resolveSipShadowReceipt(receipts, session)
   const episodes: ClosedEpisode[] = []
-  const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
+  const audit = analyzeProfitability({ ...input, sessions: [enriched.session] }, (episode) => episodes.push(episode))
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
         intraday: [audit],
         executionQuality,
-        macroCore: atMostOne(receipts.core),
-        macroCanary: atMostOne(receipts.canary),
-        macroV3: atMostOne(receipts.v3),
+        ...(sipShadow.receipt === null || sipShadow.receipt === undefined ? {} : { sip: [sipShadow.receipt] }),
       },
       daily,
     ),
@@ -117,6 +221,12 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     })),
     sip,
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
+    ...(enriched.status === 'unavailable'
+      ? { sipBars: { status: 'unavailable' as const, reason: enriched.reason } }
+      : {}),
+    ...(sipShadow.status === 'unavailable'
+      ? { sipShadow: { status: 'unavailable' as const, reason: sipShadow.reason } }
+      : {}),
   }
   const pressureDay =
     overnightCash !== null && session.calendar !== null && clocks?.nextOpen != null
