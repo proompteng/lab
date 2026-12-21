@@ -29,7 +29,7 @@ import { decideJevEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
-import { makeJevObservation, ownJevObservation } from './observation'
+import { makeJevObservation, makeOwnedJevObservation, ownJevObservation } from './observation'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
 import {
   candidateJevProtocolV58Document,
@@ -135,6 +135,7 @@ const makeV59Response = (
 }
 
 const makeV59Fixture = (options?: {
+  readonly previousBucket?: boolean
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly bidSize?: number
@@ -218,6 +219,19 @@ const makeV59Fixture = (options?: {
   const { snapshot, query: signalQuery } = streamingFixtureFromRaw(
     {
       ...raw,
+      trades: options?.previousBucket
+        ? [
+            ...raw.trades.map((trade) => ({
+              ...trade,
+              eventAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+              ingestedAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+            })),
+            ...raw.trades.map((trade) => ({
+              ...trade,
+              sourceOffset: String(Number(trade.sourceOffset) + raw.trades.length),
+            })),
+          ]
+        : raw.trades,
       bars: raw.bars.map((bar) => ({
         ...bar,
         close: Date.parse(bar.eventAt) === openMs + 150 * 60_000 ? 100 : 100.2,
@@ -400,6 +414,21 @@ const runV59BatchWithStubClient = async (
 }
 
 describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', () => {
+  test('replays the completed trade range after latest-trade compaction and JSON storage', () => {
+    const fixture = makeV59Fixture({ previousBucket: true })
+    const live = Result.getOrThrow(
+      makeOwnedJevObservation({ ...fixture.observation.payload, snapshot: fixture.snapshot }),
+    )
+    const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
+    const { plan } = Result.getOrThrow(prepareJevTradingSignalBatch(live, expiresAt, JevBatchPlanVersion.V8))
+    const payload = JSON.parse(JSON.stringify(live.payload))
+    const stored = JSON.parse(JSON.stringify(plan))
+    expect(payload.trailing5sTradeBuckets).toBeDefined()
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatch(payload, stored)).batchId).toBe(plan.batchId)
+    delete payload.trailing5sTradeBuckets
+    expect(Result.isFailure(reproduceJevTradingSignalBatch(payload, stored))).toBe(true)
+  })
+
   test('preserves v58 hashes byte-for-byte and binds v59 identity to System One + BUNDLE_L1_L2T10_L3_G2', () => {
     expect(jevBehaviorHash).toBe('76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67')
     expect(v58EquityPolicyHash).toBe('206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c')

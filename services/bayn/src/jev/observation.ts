@@ -4,6 +4,7 @@ import {
   hasCompositeEntryProtocol,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
+  isJevProtocolV57OrNewer,
 } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
@@ -25,6 +26,8 @@ import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import {
   hftOfiBucketsForSnapshot,
+  replayWithTrailing5sTradeBuckets,
+  trailing5sTradeBucketsForSnapshot,
   isOwnedMarketSnapshot,
   type StrategyMarketSnapshot,
   type VerifiedStrategyMarketSnapshot,
@@ -74,6 +77,19 @@ const verifyObservation = <
     )
     const requestedCandidates =
       observation.portfolio.purpose === 'ENTRY' ? (snapshot.manifest.candidateSymbols ?? []) : candidates
+    if (observation.trailing5sTradeBuckets !== undefined) {
+      if (!isJevProtocolV57OrNewer(observation.protocol) || observation.portfolio.purpose !== JevPurpose.Entry)
+        return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unexpected trailing trade buckets'))
+      for (const [symbol, bucket] of Object.entries(observation.trailing5sTradeBuckets)) {
+        if (
+          !requestedCandidates.includes(symbol) ||
+          bucket.tradeCount < 1 ||
+          BigInt(bucket.lowPriceMicros) > BigInt(bucket.closePriceMicros) ||
+          BigInt(bucket.closePriceMicros) > BigInt(bucket.highPriceMicros)
+        )
+          return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid trailing trade bucket'))
+      }
+    }
     const hasReference =
       snapshot.manifest.benchmarkEvidencePolicy !== undefined ||
       snapshot.manifest.symbols.some((symbol) => !requestedCandidates.includes(symbol))
@@ -287,7 +303,14 @@ const reproduceObservation = <
 ) =>
   reproduceStrategySnapshot(observation.manifest, observation.rows).pipe(
     Result.mapError((cause) => invalidObservation(JevObservationCheck.Snapshot, cause)),
-    Result.flatMap((snapshot) => verifyObservation(observation, snapshot)),
+    Result.flatMap((snapshot) =>
+      verifyObservation(
+        observation,
+        observation.trailing5sTradeBuckets === undefined
+          ? snapshot
+          : replayWithTrailing5sTradeBuckets(snapshot, observation.trailing5sTradeBuckets),
+      ),
+    ),
   )
 
 type VerifiedJevObservation = typeof JevObservationSchema.Type & {
@@ -391,6 +414,11 @@ const jevObservationPayload = (input: {
           ? hftOfiBucketsForSnapshot(input.snapshot)
           : undefined
     const candidateSymbols = input.snapshot.manifest.candidateSymbols
+    // Latest-trade rows alone cannot reconstruct the completed range used for entry pricing.
+    const trailing5sTradeBuckets =
+      isJevProtocolV57OrNewer(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
+        ? trailing5sTradeBucketsForSnapshot(input.snapshot)
+        : undefined
     let hftOfiBuckets: typeof rawHftOfiBuckets
     if (rawHftOfiBuckets !== undefined && candidateSymbols !== undefined) {
       const filtered: Record<
@@ -423,6 +451,7 @@ const jevObservationPayload = (input: {
       ...(input.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: input.xenonFilledSymbols }),
       ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
       ...(hftOfiBuckets === undefined ? {} : { hftOfiBuckets }),
+      ...(trailing5sTradeBuckets === undefined ? {} : { trailing5sTradeBuckets }),
       manifest: input.snapshot.manifest,
       rows,
     }
