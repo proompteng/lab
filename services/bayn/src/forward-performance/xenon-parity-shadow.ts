@@ -1,0 +1,677 @@
+import { Result } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
+import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
+import { v52CandidateSymbols } from '../jev/v47-equity-policy'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import {
+  XenonIntradayCorePlanner,
+  type XenonHistorySnapshot,
+  type XenonOpenPosition,
+  type XenonPlannedEnterOrder,
+  type XenonSymbolMeta,
+} from '../strategy/xenon-intraday-core/signals'
+
+const BPS_SCALE = 10_000n
+const PRICE_MICROS_SCALE = 1_000_000n
+
+/** Frozen ranking metadata matching `services/bayn/src/jev/xenon-signals.ts` (read-only mirror). */
+const defaultFrozenRankingInputs: Readonly<
+  Record<(typeof v52CandidateSymbols)[number], readonly [baseHalfSpreadBps: number, tobUsd: number]>
+> = {
+  AAPL: [0.85, 45_000],
+  AMD: [1.5, 25_000],
+  AMZN: [1.25, 30_000],
+  AVGO: [1.25, 28_000],
+  COHR: [2.5, 15_000],
+  GOOGL: [1.25, 30_000],
+  INTC: [1.25, 35_000],
+  IWM: [0.4, 180_000],
+  META: [2, 35_000],
+  MRVL: [2.5, 15_000],
+  MSFT: [1.35, 35_000],
+  MU: [2, 20_000],
+  NFLX: [1.25, 30_000],
+  NVDA: [0.85, 45_000],
+  QQQ: [0.4, 180_000],
+  SMH: [1.25, 35_000],
+  TSLA: [1.5, 28_000],
+}
+
+export const defaultXenonParitySymbols: readonly XenonSymbolMeta[] = v52CandidateSymbols.map((symbol) => {
+  const [baseHalfSpreadBps, tobUsd] = defaultFrozenRankingInputs[symbol]
+  return {
+    symbol,
+    baseHalfSpreadBps,
+    tobUsd,
+    cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER',
+  }
+})
+
+export interface XenonMinuteBar {
+  readonly open: number
+  readonly high: number
+  readonly low: number
+  readonly close: number
+  readonly volume: number
+}
+
+export interface XenonLiveLegObservation {
+  readonly entryId: string
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly tag: string | null
+  readonly filledShares: number
+  readonly entryVwapMicros: string | null
+  readonly exitVwapMicros: string | null
+  readonly netPnlMicros: string | null
+  readonly feesMicros: string
+  readonly signalMicros: string | null
+}
+
+export interface XenonLiveSkipObservation {
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly tag: string | null
+  readonly reason: string
+}
+
+export interface XenonParityInput {
+  readonly sessionDate: string
+  readonly totalMinutes: 210 | 390
+  readonly openingEquityMicros: string
+  readonly symbols?: readonly XenonSymbolMeta[]
+  readonly priorHistory: XenonHistorySnapshot
+  readonly prevDayClose?: readonly (number | null)[] | null
+  readonly prevDayRangeBps?: readonly (number | null)[] | null
+  readonly minuteBarsBySymbol: Readonly<Record<string, readonly (XenonMinuteBar | null)[]>>
+  /** Adverse slippage applied per side in basis points (e.g. 0 = frictionless, 2 = friction-parity). */
+  readonly slippageBps: number
+  /** Optional fee rate applied per side in basis points (defaults to 0 for commission-free equities). */
+  readonly feeBpsPerSide?: number
+  readonly liveLegs: readonly XenonLiveLegObservation[]
+  readonly liveSkips?: readonly XenonLiveSkipObservation[]
+}
+
+export interface XenonTheoreticalLeg {
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly tag: string
+  readonly entryMinute: number
+  readonly entryPriceSource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK'
+  readonly exitMinute: number
+  readonly exitReason: 'STOP' | 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
+  readonly shares: string
+  readonly entryPriceMicros: string
+  readonly exitPriceMicros: string
+  readonly grossPnlMicros: string
+  readonly feesMicros: string
+  readonly netPnlMicros: string
+  readonly notionalMicros: string
+}
+
+export interface XenonParityLegComparison {
+  readonly key: string
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly tag: string
+  readonly matchStatus: 'MATCHED' | 'MISSED' | 'EXTRA_LIVE'
+  readonly skipReason: string | null
+  readonly theoreticalNetPnlMicros: string | null
+  readonly liveNetPnlMicros: string | null
+  readonly entrySlippageShortfallMicros: string | null
+  readonly exitParityShortfallMicros: string | null
+}
+
+export interface XenonParityShadowReceipt {
+  readonly schemaVersion: 'bayn.xenon-parity-shadow.v1'
+  readonly mode: 'shadow'
+  readonly grantsLiveCapitalAuthority: false
+  readonly sessionDate: string
+  readonly variant: 'v2d_2phase'
+  readonly slippageBps: number
+  readonly feeBpsPerSide: number
+  readonly status: 'MEASURED' | 'NO_FILLS' | 'INCOMPLETE'
+  readonly theoreticalLegCount: number
+  readonly liveLegCount: number
+  readonly matchedLegCount: number
+  readonly missedLegCount: number
+  readonly extraLiveLegCount: number
+  readonly coverageGaps: readonly string[]
+  readonly theoreticalGrossPnlMicros: string
+  readonly theoreticalFeesMicros: string
+  readonly theoreticalNetPnlMicros: string
+  readonly theoreticalNotionalMicros: string
+  readonly liveNetPnlMicros: string | null
+  readonly totalShortfallMicros: string | null
+  readonly entrySlippageShortfallMicros: string
+  readonly exitParityShortfallMicros: string
+  readonly missedLegOpportunityMicros: string
+  readonly extraLiveLegPnlMicros: string
+  readonly missedByReason: Readonly<Record<string, string>>
+  readonly missedByTag: Readonly<Record<string, string>>
+  readonly theoreticalLegs: readonly XenonTheoreticalLeg[]
+  readonly comparisons: readonly XenonParityLegComparison[]
+  readonly contentHash: string
+}
+
+export interface XenonShadowChallengerReceipt {
+  readonly schemaVersion: 'bayn.shadow-challenger-session.v1'
+  readonly mode: 'shadow'
+  readonly grantsLiveCapitalAuthority: false
+  readonly challengerId: 'xenon-v2d-theoretical-parity'
+  readonly strategyName: 'xenon-intraday-core'
+  readonly protocolSchemaVersion: 'bayn.jev.protocol.v58'
+  readonly sessionDate: string
+  readonly status: 'MEASURED' | 'NO_FILLS' | 'INCOMPLETE'
+  readonly entries: number
+  readonly fills: number
+  readonly grossPnlMicros: string | null
+  readonly feesMicros: string
+  readonly netPnlMicros: string | null
+  readonly tradedNotionalMicros: string
+  readonly entryFillRate: number | null
+  readonly entryVsSignalMedianBps: number | null
+  readonly entryVsReferenceMedianBps: number | null
+  readonly roundTrip: {
+    readonly samples: number
+    readonly meanBps: number | null
+    readonly medianBps: number | null
+  }
+  readonly contentHash: string
+}
+
+const toMicros = (price: number): bigint => BigInt(Math.max(1, Math.round(price * 1_000_000)))
+
+const applyAdverseSlippage = (priceMicros: bigint, buy: boolean, slippageBps: number): bigint => {
+  if (slippageBps <= 0) return priceMicros
+  const slip = BigInt(Math.round(slippageBps * 100))
+  const scale = BPS_SCALE * 100n
+  return buy ? (priceMicros * (scale + slip) + scale - 1n) / scale : (priceMicros * (scale - slip)) / scale
+}
+
+const computeSideFeeMicros = (notionalMicros: bigint, feeBpsPerSide: number): bigint => {
+  if (feeBpsPerSide <= 0 || notionalMicros <= 0n) return 0n
+  const feeScaled = BigInt(Math.round(feeBpsPerSide * 100))
+  const scale = BPS_SCALE * 100n
+  return (notionalMicros * feeScaled + scale - 1n) / scale
+}
+
+const legKey = (symbol: string, side: 'LONG' | 'SHORT', tag: string) => `${symbol}|${side}|${tag}`
+
+interface ActiveSimPosition {
+  readonly order: XenonPlannedEnterOrder
+  readonly entryMinute: number
+  readonly entryPriceSource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK'
+  readonly shares: bigint
+  readonly entryPriceMicros: bigint
+  readonly stopPriceMicros: bigint
+  readonly exitDeadlineMinute: number
+}
+
+const closeSimPosition = (
+  position: ActiveSimPosition,
+  exitMinute: number,
+  rawExitPriceMicros: bigint,
+  exitReason: XenonTheoreticalLeg['exitReason'],
+  slippageBps: number,
+  feeBpsPerSide: number,
+): XenonTheoreticalLeg => {
+  const isLong = position.order.side === 'LONG'
+  const exitPriceMicros = applyAdverseSlippage(rawExitPriceMicros, !isLong, slippageBps)
+  const entryNotionalMicros = position.shares * position.entryPriceMicros
+  const exitNotionalMicros = position.shares * exitPriceMicros
+  const grossPnlMicros = isLong
+    ? (exitPriceMicros - position.entryPriceMicros) * position.shares
+    : (position.entryPriceMicros - exitPriceMicros) * position.shares
+  const entryFeeMicros = computeSideFeeMicros(entryNotionalMicros, feeBpsPerSide)
+  const exitFeeMicros = computeSideFeeMicros(exitNotionalMicros, feeBpsPerSide)
+  const feesMicros = entryFeeMicros + exitFeeMicros
+  const netPnlMicros = grossPnlMicros - feesMicros
+  return {
+    symbol: position.order.symbol,
+    side: position.order.side,
+    tag: position.order.tag,
+    entryMinute: position.entryMinute,
+    entryPriceSource: position.entryPriceSource,
+    exitMinute,
+    exitReason,
+    shares: position.shares.toString(),
+    entryPriceMicros: position.entryPriceMicros.toString(),
+    exitPriceMicros: exitPriceMicros.toString(),
+    grossPnlMicros: grossPnlMicros.toString(),
+    feesMicros: feesMicros.toString(),
+    netPnlMicros: netPnlMicros.toString(),
+    notionalMicros: (entryNotionalMicros + exitNotionalMicros).toString(),
+  }
+}
+
+const toOpenPositions = (
+  positions: ReadonlyMap<string, ActiveSimPosition>,
+  bars: Readonly<Record<string, readonly (XenonMinuteBar | null)[]>>,
+  minute: number,
+): XenonOpenPosition[] => {
+  const result: XenonOpenPosition[] = []
+  for (const pos of positions.values()) {
+    const bar = bars[pos.order.symbol]?.[minute]
+    const markPrice =
+      bar !== undefined && bar !== null ? bar.close : Number(pos.entryPriceMicros) / Number(PRICE_MICROS_SCALE)
+    result.push({
+      symbol: pos.order.symbol,
+      side: pos.order.side,
+      shares: Number(pos.shares),
+      markPrice,
+    })
+  }
+  return result
+}
+
+const finitePositive = (value: number | undefined | null): value is number =>
+  value !== undefined && value !== null && Number.isFinite(value) && value > 0
+
+export const simulateXenonParityShadow = (
+  input: XenonParityInput,
+): Result.Result<XenonParityShadowReceipt, { readonly _tag: 'XenonParityError'; readonly message: string }> => {
+  const openingEquity = BigInt(input.openingEquityMicros)
+  if (openingEquity <= 0n) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'openingEquityMicros must be strictly positive' })
+  }
+  if (!Number.isFinite(input.slippageBps) || input.slippageBps < 0) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'slippageBps must be finite and non-negative' })
+  }
+  const feeBpsPerSide = input.feeBpsPerSide ?? 0
+  if (!Number.isFinite(feeBpsPerSide) || feeBpsPerSide < 0) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'feeBpsPerSide must be finite and non-negative' })
+  }
+
+  const symbols = input.symbols ?? defaultXenonParitySymbols
+  const policy = defaultXenonIntradayCorePolicy
+  const equityUsd = Number(openingEquity) / Number(PRICE_MICROS_SCALE)
+  const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
+  const planner = new XenonIntradayCorePlanner(policy)
+  planner.importHistory(input.priorHistory)
+  planner.onSessionStart({
+    date: input.sessionDate,
+    equityUsd,
+    totalMinutes: input.totalMinutes,
+    flattenBeforeCloseMinutes: policy.hardFlatBeforeCloseMinutes,
+    symbols,
+    hasPrevDay: true,
+    prevDay: {
+      close: input.prevDayClose ?? input.priorHistory.histCloses.at(-1) ?? null,
+      rangeBps: input.prevDayRangeBps ?? input.priorHistory.histRanges.at(-1) ?? null,
+    },
+  })
+
+  const openPositions = new Map<string, ActiveSimPosition>()
+  const theoreticalLegs: XenonTheoreticalLeg[] = []
+  const coverageGaps: string[] = []
+  const lastKnownClose = new Map<string, number>()
+  const closes0to29: (number | null)[][] = symbols.map(() => Array.from({ length: 30 }, () => null))
+
+  const barAt = (symbol: string, minute: number): XenonMinuteBar | null => {
+    const row = input.minuteBarsBySymbol[symbol]
+    const bar = row !== undefined ? row[minute] : undefined
+    return bar !== undefined && bar !== null ? bar : null
+  }
+
+  for (let m = 0; m < input.totalMinutes; m += 1) {
+    for (let i = 0; i < symbols.length; i += 1) {
+      const sym = symbols[i]
+      if (sym === undefined) continue
+      const bar = barAt(sym.symbol, m)
+      if (bar !== null && finitePositive(bar.close)) {
+        lastKnownClose.set(sym.symbol, bar.close)
+      }
+      if (m < 30) {
+        const series = closes0to29[i]
+        if (series !== undefined) {
+          series[m] = lastKnownClose.get(sym.symbol) ?? null
+        }
+      }
+    }
+
+    // 1. Check stop, max-hold, and EOD flatten exits on active positions causally at minute m.
+    for (const [symbol, pos] of openPositions.entries()) {
+      if (m < pos.entryMinute) continue
+      const bar = barAt(symbol, m)
+      if (bar === null) {
+        if (m >= flattenMinute) {
+          const fallbackClose = lastKnownClose.get(symbol)
+          if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
+            coverageGaps.push(`MISSING_FLATTEN_BAR:${symbol}:m${m}`)
+            theoreticalLegs.push(
+              closeSimPosition(pos, m, toMicros(fallbackClose), 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
+            )
+            openPositions.delete(symbol)
+          }
+        }
+        continue
+      }
+      const isLong = pos.order.side === 'LONG'
+      const stopMicros = pos.stopPriceMicros
+      const barLowMicros = toMicros(bar.low)
+      const barHighMicros = toMicros(bar.high)
+      const stopHit = isLong ? barLowMicros <= stopMicros : barHighMicros >= stopMicros
+      if (stopHit) {
+        const barOpenMicros = toMicros(bar.open)
+        const fillBase = isLong
+          ? barOpenMicros < stopMicros
+            ? barOpenMicros
+            : stopMicros
+          : barOpenMicros > stopMicros
+            ? barOpenMicros
+            : stopMicros
+        theoreticalLegs.push(closeSimPosition(pos, m, fillBase, 'STOP', input.slippageBps, feeBpsPerSide))
+        openPositions.delete(symbol)
+        continue
+      }
+      if (m >= flattenMinute) {
+        theoreticalLegs.push(
+          closeSimPosition(pos, m, toMicros(bar.close), 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
+        )
+        openPositions.delete(symbol)
+        continue
+      }
+      if (m >= pos.exitDeadlineMinute) {
+        theoreticalLegs.push(
+          closeSimPosition(pos, m, toMicros(bar.close), 'MAX_HOLD', input.slippageBps, feeBpsPerSide),
+        )
+        openPositions.delete(symbol)
+      }
+    }
+
+    // 2. Run planner at decision minutes (0, 1, 29, 180, and p2ExitMinute matching signals.ts).
+    const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
+    const isDecisionMinute =
+      m === 0 || m === 1 || m === 29 || m === policy.p2MidEntryMinute || m === p2ExitMinute || m === flattenMinute
+    if (!isDecisionMinute) continue
+
+    const o0 = symbols.map((meta) => barAt(meta.symbol, 0)?.open ?? null)
+    const c0 = symbols.map((meta) => barAt(meta.symbol, 0)?.close ?? null)
+    const val0 = symbols.map((meta) => barAt(meta.symbol, 0) !== null)
+    const cm = symbols.map((meta) => barAt(meta.symbol, m)?.close ?? null)
+    const vm = symbols.map((meta) => barAt(meta.symbol, m)?.volume ?? 0)
+    const valM = symbols.map((meta) => barAt(meta.symbol, m) !== null)
+    const c150 =
+      m === policy.p2MidEntryMinute ? symbols.map((meta) => barAt(meta.symbol, 150)?.close ?? null) : undefined
+    const val150 = m === policy.p2MidEntryMinute ? symbols.map((meta) => barAt(meta.symbol, 150) !== null) : undefined
+
+    const orders = planner.onBar(m, {
+      totalMinutes: input.totalMinutes,
+      positions: toOpenPositions(openPositions, input.minuteBarsBySymbol, m),
+      o0,
+      c0,
+      val0,
+      cm,
+      vm,
+      valM,
+      ...(m === 29 ? { closes0to29 } : {}),
+      ...(c150 === undefined ? {} : { c150 }),
+      ...(val150 === undefined ? {} : { val150 }),
+    })
+
+    for (const order of orders) {
+      if (order.action === 'EXIT') {
+        const active = openPositions.get(order.symbol)
+        if (active === undefined) continue
+        const nextBar = barAt(order.symbol, m + 1)
+        const currBar = barAt(order.symbol, m)
+        const rawExit = nextBar !== null ? toMicros(nextBar.open) : currBar !== null ? toMicros(currBar.close) : null
+        if (rawExit === null) {
+          coverageGaps.push(`MISSING_EXIT_BAR:${order.symbol}:m${m}`)
+          continue
+        }
+        const reason = order.tag === 'F3_W1B_DROP' ? 'F3_W1B_DROP' : order.tag === 'P2_EXIT' ? 'P2_EXIT' : 'EOD_FLATTEN'
+        theoreticalLegs.push(closeSimPosition(active, m + 1, rawExit, reason, input.slippageBps, feeBpsPerSide))
+        openPositions.delete(order.symbol)
+        continue
+      }
+
+      if (openPositions.has(order.symbol)) continue
+      const nextBar = m + 1 < input.totalMinutes ? barAt(order.symbol, m + 1) : null
+      const currBar = barAt(order.symbol, m)
+      const entrySource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK' =
+        nextBar !== null && finitePositive(nextBar.open) ? 'NEXT_OPEN' : 'SIGNAL_CLOSE_FALLBACK'
+      const rawEntry =
+        entrySource === 'NEXT_OPEN' && nextBar !== null
+          ? toMicros(nextBar.open)
+          : currBar !== null && finitePositive(currBar.close)
+            ? toMicros(currBar.close)
+            : null
+      if (rawEntry === null) {
+        coverageGaps.push(`MISSING_ENTRY_BAR:${order.symbol}:m${m}`)
+        continue
+      }
+      if (entrySource === 'SIGNAL_CLOSE_FALLBACK') {
+        coverageGaps.push(`ENTRY_CLOSE_FALLBACK:${order.symbol}:m${m}`)
+      }
+      const isLong = order.side === 'LONG'
+      const entryPriceMicros = applyAdverseSlippage(rawEntry, isLong, input.slippageBps)
+      const requestedShares = toMicros(order.notionalUsd) / entryPriceMicros
+      if (requestedShares <= 0n) continue
+      openPositions.set(order.symbol, {
+        order,
+        entryMinute: entrySource === 'NEXT_OPEN' ? m + 1 : m,
+        entryPriceSource: entrySource,
+        shares: requestedShares,
+        entryPriceMicros,
+        stopPriceMicros: order.bracketMicros.stopPriceMicros,
+        exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
+      })
+    }
+  }
+
+  // Close any remaining open positions at final available bar.
+  for (const [symbol, pos] of openPositions.entries()) {
+    const fallbackClose = lastKnownClose.get(symbol)
+    if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
+      coverageGaps.push(`FORCE_CLOSE_EOD:${symbol}`)
+      theoreticalLegs.push(
+        closeSimPosition(
+          pos,
+          input.totalMinutes - 1,
+          toMicros(fallbackClose),
+          'EOD_FLATTEN',
+          input.slippageBps,
+          feeBpsPerSide,
+        ),
+      )
+    } else {
+      coverageGaps.push(`UNCLOSED_POSITION:${symbol}`)
+    }
+  }
+
+  // Pair theoretical vs live legs by (symbol, side, tag) deterministically.
+  const liveByKey = new Map<string, XenonLiveLegObservation[]>()
+  for (const leg of input.liveLegs) {
+    const key = legKey(leg.symbol, leg.side, leg.tag ?? 'UNTAGGED')
+    const list = liveByKey.get(key)
+    if (list === undefined) liveByKey.set(key, [leg])
+    else list.push(leg)
+  }
+  const skipReasonByKey = new Map<string, string>()
+  const skipReasonBySymbolSide = new Map<string, string>()
+  for (const skip of input.liveSkips ?? []) {
+    if (skip.tag !== null) {
+      skipReasonByKey.set(legKey(skip.symbol, skip.side, skip.tag), skip.reason)
+    }
+    skipReasonBySymbolSide.set(`${skip.symbol}|${skip.side}`, skip.reason)
+  }
+
+  const comparisons: XenonParityLegComparison[] = []
+  let matchedLegCount = 0
+  let missedLegCount = 0
+  let entrySlippageShortfallMicros = 0n
+  let exitParityShortfallMicros = 0n
+  let missedLegOpportunityMicros = 0n
+  const missedByReasonBig = new Map<string, bigint>()
+  const missedByTagBig = new Map<string, bigint>()
+
+  for (const theo of theoreticalLegs) {
+    const key = legKey(theo.symbol, theo.side, theo.tag)
+    const bucket = liveByKey.get(key)
+    const live = bucket?.shift()
+    const theoNet = BigInt(theo.netPnlMicros)
+    if (live !== undefined) {
+      matchedLegCount += 1
+      const sign = theo.side === 'LONG' ? 1n : -1n
+      const shares = BigInt(Math.max(0, Math.round(live.filledShares)))
+      let entryShortfall: bigint | null = null
+      if (live.entryVwapMicros !== null && shares > 0n) {
+        entryShortfall = sign * (BigInt(live.entryVwapMicros) - BigInt(theo.entryPriceMicros)) * shares
+        entrySlippageShortfallMicros += entryShortfall
+      }
+      let exitShortfall: bigint | null = null
+      if (live.exitVwapMicros !== null && shares > 0n) {
+        exitShortfall = sign * (BigInt(theo.exitPriceMicros) - BigInt(live.exitVwapMicros)) * shares
+        exitParityShortfallMicros += exitShortfall
+      }
+      comparisons.push({
+        key,
+        symbol: theo.symbol,
+        side: theo.side,
+        tag: theo.tag,
+        matchStatus: 'MATCHED',
+        skipReason: null,
+        theoreticalNetPnlMicros: theo.netPnlMicros,
+        liveNetPnlMicros: live.netPnlMicros,
+        entrySlippageShortfallMicros: entryShortfall?.toString() ?? null,
+        exitParityShortfallMicros: exitShortfall?.toString() ?? null,
+      })
+    } else {
+      missedLegCount += 1
+      missedLegOpportunityMicros += theoNet
+      const reason =
+        skipReasonByKey.get(key) ?? skipReasonBySymbolSide.get(`${theo.symbol}|${theo.side}`) ?? 'UNATTRIBUTED_SKIP'
+      missedByReasonBig.set(reason, (missedByReasonBig.get(reason) ?? 0n) + theoNet)
+      missedByTagBig.set(theo.tag, (missedByTagBig.get(theo.tag) ?? 0n) + theoNet)
+      comparisons.push({
+        key,
+        symbol: theo.symbol,
+        side: theo.side,
+        tag: theo.tag,
+        matchStatus: 'MISSED',
+        skipReason: reason,
+        theoreticalNetPnlMicros: theo.netPnlMicros,
+        liveNetPnlMicros: null,
+        entrySlippageShortfallMicros: null,
+        exitParityShortfallMicros: null,
+      })
+    }
+  }
+
+  let extraLiveLegCount = 0
+  let extraLiveLegPnlMicros = 0n
+  for (const [key, remaining] of [...liveByKey.entries()].toSorted(([a], [b]) => a.localeCompare(b))) {
+    for (const live of remaining) {
+      extraLiveLegCount += 1
+      if (live.netPnlMicros !== null) {
+        extraLiveLegPnlMicros += BigInt(live.netPnlMicros)
+      }
+      comparisons.push({
+        key,
+        symbol: live.symbol,
+        side: live.side,
+        tag: live.tag ?? 'UNTAGGED',
+        matchStatus: 'EXTRA_LIVE',
+        skipReason: null,
+        theoreticalNetPnlMicros: null,
+        liveNetPnlMicros: live.netPnlMicros,
+        entrySlippageShortfallMicros: null,
+        exitParityShortfallMicros: null,
+      })
+    }
+  }
+
+  const theoreticalGross = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
+  const theoreticalFees = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.feesMicros), 0n)
+  const theoreticalNet = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.netPnlMicros), 0n)
+  const theoreticalNotional = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
+  const liveNetComplete = input.liveLegs.every((leg) => leg.netPnlMicros !== null)
+  const liveNet = liveNetComplete
+    ? input.liveLegs.reduce((sum, leg) => sum + BigInt(leg.netPnlMicros ?? '0'), 0n)
+    : null
+  const totalShortfall = liveNet === null ? null : theoreticalNet - liveNet
+
+  const status: XenonParityShadowReceipt['status'] =
+    coverageGaps.length > 0 || liveNet === null
+      ? 'INCOMPLETE'
+      : theoreticalLegs.length === 0 && input.liveLegs.length === 0
+        ? 'NO_FILLS'
+        : 'MEASURED'
+
+  const material = {
+    schemaVersion: 'bayn.xenon-parity-shadow.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    sessionDate: input.sessionDate,
+    variant: 'v2d_2phase' as const,
+    slippageBps: input.slippageBps,
+    feeBpsPerSide,
+    status,
+    theoreticalLegCount: theoreticalLegs.length,
+    liveLegCount: input.liveLegs.length,
+    matchedLegCount,
+    missedLegCount,
+    extraLiveLegCount,
+    coverageGaps: [...new Set(coverageGaps)].sort(),
+    theoreticalGrossPnlMicros: theoreticalGross.toString(),
+    theoreticalFeesMicros: theoreticalFees.toString(),
+    theoreticalNetPnlMicros: theoreticalNet.toString(),
+    theoreticalNotionalMicros: theoreticalNotional.toString(),
+    liveNetPnlMicros: liveNet?.toString() ?? null,
+    totalShortfallMicros: totalShortfall?.toString() ?? null,
+    entrySlippageShortfallMicros: entrySlippageShortfallMicros.toString(),
+    exitParityShortfallMicros: exitParityShortfallMicros.toString(),
+    missedLegOpportunityMicros: missedLegOpportunityMicros.toString(),
+    extraLiveLegPnlMicros: extraLiveLegPnlMicros.toString(),
+    missedByReason: Object.fromEntries(
+      [...missedByReasonBig.entries()].toSorted(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.toString()]),
+    ),
+    missedByTag: Object.fromEntries(
+      [...missedByTagBig.entries()].toSorted(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.toString()]),
+    ),
+    theoreticalLegs,
+    comparisons,
+  }
+  const hashed = canonicalHashV1Result(material)
+  if (Result.isFailure(hashed)) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash Xenon parity shadow receipt' })
+  }
+  return Result.succeed({ ...material, contentHash: hashed.success })
+}
+
+export const xenonParityToShadowChallengerReceipt = (
+  receipt: XenonParityShadowReceipt,
+): Result.Result<XenonShadowChallengerReceipt, { readonly _tag: 'XenonParityError'; readonly message: string }> => {
+  const material = {
+    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    challengerId: 'xenon-v2d-theoretical-parity' as const,
+    strategyName: 'xenon-intraday-core' as const,
+    protocolSchemaVersion: 'bayn.jev.protocol.v58' as const,
+    sessionDate: receipt.sessionDate,
+    status: receipt.status,
+    entries: receipt.theoreticalLegCount,
+    fills: receipt.theoreticalLegCount * 2,
+    grossPnlMicros: receipt.theoreticalGrossPnlMicros,
+    feesMicros: receipt.theoreticalFeesMicros,
+    netPnlMicros: receipt.theoreticalNetPnlMicros,
+    tradedNotionalMicros: receipt.theoreticalNotionalMicros,
+    entryFillRate: receipt.theoreticalLegCount > 0 ? 1 : null,
+    entryVsSignalMedianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps : null,
+    entryVsReferenceMedianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps : null,
+    roundTrip: {
+      samples: receipt.theoreticalLegCount,
+      meanBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps * 2 : null,
+      medianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps * 2 : null,
+    },
+  }
+  const hashed = canonicalHashV1Result(material)
+  if (Result.isFailure(hashed)) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash shadow challenger receipt' })
+  }
+  return Result.succeed({ ...material, contentHash: hashed.success })
+}

@@ -20,6 +20,7 @@ import {
   selectJevProgram,
   type JevProgram,
 } from '@/tools/reports/scorecard/jev-cohort'
+import { compareLiveVsShadowChallengers } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   AuditAlert,
   AuditReceipt,
@@ -29,6 +30,7 @@ import {
   type ExecutionQualityOrderChurnRow,
   QualificationFile,
   SessionCalendar,
+  ShadowChallengerSessionReceipt,
   SipReceipt,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -57,6 +59,7 @@ const Input = Schema.Struct({
   intraday: Schema.Array(AuditReceipt),
   equityKTranche: Schema.optionalKey(Schema.Array(EquityKTrancheShadowReceiptSchema)),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
+  shadowChallengers: Schema.optionalKey(Schema.Array(ShadowChallengerSessionReceipt)),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
   qualification: Schema.optionalKey(QualificationFile),
 })
@@ -519,6 +522,147 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
   }
 }
 
+const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
+  const byTagMap = new Map<
+    string,
+    {
+      tag: string
+      sessions: number
+      entries: number
+      fills: number
+      netRealizedMicros: bigint | null
+      tradedNotionalMicros: bigint
+      directFeesMicros: bigint
+      collarMissWeighted: number
+      entryVsSignalMedians: number[]
+      roundTripMedians: number[]
+    }
+  >()
+  const skipByReason = new Map<string, number>()
+  const skipByTagAndReason = new Map<
+    string,
+    { tag: string | null; reason: string; count: number; plannedNotionalMicros: bigint }
+  >()
+  let totalSkipped = 0
+  const latencyStages = {
+    barCloseToDecisionMs: [] as number[],
+    decisionToSubmitMs: [] as number[],
+    submitToAckMs: [] as number[],
+    ackToFirstFillMs: [] as number[],
+    fillToProtectionAckMs: [] as number[],
+    barCloseToFirstFillMs: [] as number[],
+  }
+  const hasAny = audits.some(
+    (audit) =>
+      (audit.byTag !== undefined && audit.byTag.length > 0) ||
+      audit.skipAttribution !== undefined ||
+      audit.executionLatency !== undefined,
+  )
+  for (const audit of audits) {
+    for (const row of audit.byTag ?? []) {
+      const existing = byTagMap.get(row.tag) ?? {
+        tag: row.tag,
+        sessions: 0,
+        entries: 0,
+        fills: 0,
+        netRealizedMicros: 0n,
+        tradedNotionalMicros: 0n,
+        directFeesMicros: 0n,
+        collarMissWeighted: 0,
+        entryVsSignalMedians: [],
+        roundTripMedians: [],
+      }
+      existing.sessions += 1
+      existing.entries += row.entries
+      existing.fills += row.fills
+      existing.netRealizedMicros =
+        existing.netRealizedMicros === null || row.netRealizedMicros === null
+          ? null
+          : existing.netRealizedMicros + BigInt(row.netRealizedMicros)
+      existing.tradedNotionalMicros += BigInt(row.tradedNotionalMicros)
+      existing.directFeesMicros += BigInt(row.directFeesMicros)
+      if (row.collarMissRate !== null) existing.collarMissWeighted += row.collarMissRate * row.entries
+      if (row.entryVsSignal.medianBps !== null) existing.entryVsSignalMedians.push(row.entryVsSignal.medianBps)
+      if (row.roundTrip.medianBps !== null) existing.roundTripMedians.push(row.roundTrip.medianBps)
+      byTagMap.set(row.tag, existing)
+    }
+    if (audit.skipAttribution !== undefined) {
+      totalSkipped += audit.skipAttribution.totalSkipped
+      for (const [reason, count] of Object.entries(audit.skipAttribution.byReason)) {
+        skipByReason.set(reason, (skipByReason.get(reason) ?? 0) + count)
+      }
+      for (const row of audit.skipAttribution.byTagAndReason) {
+        const key = `${row.tag ?? ''}\0${row.reason}`
+        const existing = skipByTagAndReason.get(key)
+        const notional = BigInt(row.plannedNotionalMicros)
+        if (existing === undefined) {
+          skipByTagAndReason.set(key, {
+            tag: row.tag,
+            reason: row.reason,
+            count: row.count,
+            plannedNotionalMicros: notional,
+          })
+        } else {
+          existing.count += row.count
+          existing.plannedNotionalMicros += notional
+        }
+      }
+    }
+    if (audit.executionLatency !== undefined) {
+      for (const key of Object.keys(latencyStages) as (keyof typeof latencyStages)[]) {
+        const stage = audit.executionLatency[key]
+        if (stage.samples > 0 && stage.p95Ms !== null) {
+          latencyStages[key].push(stage.p95Ms)
+        }
+      }
+    }
+  }
+  const summarizeStage = (values: readonly number[]) => {
+    if (values.length === 0) return { sessions: 0, maxP95Ms: null, meanP95Ms: null }
+    return {
+      sessions: values.length,
+      maxP95Ms: Number(Math.max(...values).toFixed(3)),
+      meanP95Ms: Number((values.reduce((s, v) => s + v, 0) / values.length).toFixed(3)),
+    }
+  }
+  const avg = (values: readonly number[]) =>
+    values.length === 0 ? null : Number((values.reduce((s, v) => s + v, 0) / values.length).toFixed(6))
+  return {
+    hasAny,
+    summary: {
+      byTag: [...byTagMap.values()]
+        .toSorted((a, b) => a.tag.localeCompare(b.tag))
+        .map((row) => ({
+          tag: row.tag,
+          sessions: row.sessions,
+          entries: row.entries,
+          fills: row.fills,
+          netRealizedMicros: str(row.netRealizedMicros),
+          tradedNotionalMicros: row.tradedNotionalMicros.toString(),
+          directFeesMicros: row.directFeesMicros.toString(),
+          collarMissRate: row.entries > 0 ? Number((row.collarMissWeighted / row.entries).toFixed(6)) : null,
+          avgEntryVsSignalMedianBps: avg(row.entryVsSignalMedians),
+          avgRoundTripMedianBps: avg(row.roundTripMedians),
+        })),
+      skips: {
+        totalSkipped,
+        byReason: Object.fromEntries([...skipByReason.entries()].toSorted(([a], [b]) => a.localeCompare(b))),
+        byTagAndReason: [...skipByTagAndReason.values()]
+          .toSorted((a, b) => (a.tag ?? '').localeCompare(b.tag ?? '') || a.reason.localeCompare(b.reason))
+          .map((row) => ({ ...row, plannedNotionalMicros: row.plannedNotionalMicros.toString() })),
+      },
+      latency: {
+        barCloseToDecisionMs: summarizeStage(latencyStages.barCloseToDecisionMs),
+        decisionToSubmitMs: summarizeStage(latencyStages.decisionToSubmitMs),
+        submitToAckMs: summarizeStage(latencyStages.submitToAckMs),
+        ackToFirstFillMs: summarizeStage(latencyStages.ackToFirstFillMs),
+        fillToProtectionAckMs: summarizeStage(latencyStages.fillToProtectionAckMs),
+        barCloseToFirstFillMs: summarizeStage(latencyStages.barCloseToFirstFillMs),
+      },
+    },
+  }
+}
+
 const str = (value: bigint | null) => (value === null ? null : value.toString())
 const total = (values: readonly (bigint | null)[]) =>
   values.length === 0 || values.some((value) => value === null)
@@ -703,6 +847,15 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     )
     const last = analyzed.at(-1)
     const latest = last === undefined ? undefined : economicsByDate.get(last.date)
+    const auditValues = [...audits.values()]
+    const xenonDiag = summarizeXenonDiagnostics(auditValues)
+    const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || xenonDiag.hasAny
+    const shadowComparison =
+      receipts.shadowChallengers !== undefined && receipts.shadowChallengers.length > 0
+        ? yield* compareLiveVsShadowChallengers(auditValues, receipts.shadowChallengers).pipe(
+            Result.mapError((cause) => scorecardError(cause.message, cause)),
+          )
+        : undefined
     return {
       schemaVersion: 'bayn.multi-horizon-scorecard.v1',
       QUALIFICATION_GATE: critical.length > 0 ? Gate.Fail : missing.length > 0 ? Gate.Incomplete : Gate.Pass,
@@ -725,6 +878,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         ktranches,
       ),
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
+      ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
+      ...(shadowComparison === undefined ? {} : { shadowComparison }),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
@@ -776,6 +931,41 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
       : [
           `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, avg fee ${bp(executionQuality.summary.avgFillFeeBps)} bp, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
         ]
+  const xenonDiagLines =
+    'xenonDiagnostics' in scorecard && scorecard.xenonDiagnostics !== undefined
+      ? [
+          ...(scorecard.xenonDiagnostics.byTag.length === 0
+            ? []
+            : [
+                `- Xenon v2d per-tag attribution: ${scorecard.xenonDiagnostics.byTag
+                  .map(
+                    (row) =>
+                      `${row.tag} (n=${row.entries}/${row.fills} fills, net ${dollars(row.netRealizedMicros)}, entry slip ${bp(row.avgEntryVsSignalMedianBps)} bp, RT ${bp(row.avgRoundTripMedianBps)} bp)`,
+                  )
+                  .join('; ')}.`,
+              ]),
+          ...(scorecard.xenonDiagnostics.skips.totalSkipped === 0
+            ? []
+            : [
+                `- Xenon v2d skip attribution (${scorecard.xenonDiagnostics.skips.totalSkipped} legs): ${Object.entries(
+                  scorecard.xenonDiagnostics.skips.byReason,
+                )
+                  .map(([reason, n]) => `${reason}=${n}`)
+                  .join(', ')}.`,
+              ]),
+        ]
+      : []
+  const shadowLines =
+    'shadowComparison' in scorecard && scorecard.shadowComparison !== undefined
+      ? [
+          `- Shadow challenger comparison (${scorecard.shadowComparison.challengers.length} challengers, ${scorecard.shadowComparison.totalLiveSessions} live sessions): ${scorecard.shadowComparison.challengers
+            .map(
+              (c) =>
+                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d)`,
+            )
+            .join('; ')}.`,
+        ]
+      : []
   return [
     '# Bayn multi-horizon daily paper qualification',
     '',
@@ -790,6 +980,8 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...equityKTrancheLine,
     ...eqLine,
+    ...xenonDiagLines,
+    ...shadowLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
     '',
     '| Execution session | Intraday net | Cumulative | Rolling 20 | Intraday peak | SIP shadow |',

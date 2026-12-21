@@ -6,6 +6,8 @@ const money = (micros: string | null) => (micros === null ? '—' : (Number(micr
 const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
 
+const ms = (value: number | null) => (value === null ? '—' : value.toFixed(1))
+
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
     '# Bayn live profitability audit',
@@ -81,6 +83,38 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 .join('; ')
             : 'unavailable (no same-symbol, same-minute pairs)'
         }.`,
+        ...(session.byTag !== undefined && session.byTag.length > 0
+          ? [
+              '',
+              '### Xenon v2d Per-Tag Attribution',
+              '',
+              '| Tag | Gross $ | Net $ | Fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
+              '| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |',
+              ...session.byTag.map(
+                (row) =>
+                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
+              ),
+            ]
+          : []),
+        ...(session.skipAttribution !== undefined
+          ? [
+              `- Skip/rejection attribution (${session.skipAttribution.totalSkipped} legs): ${
+                session.skipAttribution.byTagAndReason.length === 0
+                  ? 'none'
+                  : session.skipAttribution.byTagAndReason
+                      .map(
+                        (row) =>
+                          `${row.tag ?? 'UNTAGGED'}/${row.reason}: ${row.count} ($${money(row.plannedNotionalMicros)})`,
+                      )
+                      .join('; ')
+              }.`,
+            ]
+          : []),
+        ...(session.executionLatency !== undefined
+          ? [
+              `- Execution latency (median / p95 ms): barClose→decision ${ms(session.executionLatency.barCloseToDecisionMs.medianMs)}/${ms(session.executionLatency.barCloseToDecisionMs.p95Ms)} (n=${session.executionLatency.barCloseToDecisionMs.samples}), decision→submit ${ms(session.executionLatency.decisionToSubmitMs.medianMs)}/${ms(session.executionLatency.decisionToSubmitMs.p95Ms)} (n=${session.executionLatency.decisionToSubmitMs.samples}), submit→ack ${ms(session.executionLatency.submitToAckMs.medianMs)}/${ms(session.executionLatency.submitToAckMs.p95Ms)} (n=${session.executionLatency.submitToAckMs.samples}), ack→fill ${ms(session.executionLatency.ackToFirstFillMs.medianMs)}/${ms(session.executionLatency.ackToFirstFillMs.p95Ms)} (n=${session.executionLatency.ackToFirstFillMs.samples}), fill→protectionAck ${ms(session.executionLatency.fillToProtectionAckMs.medianMs)}/${ms(session.executionLatency.fillToProtectionAckMs.p95Ms)} (n=${session.executionLatency.fillToProtectionAckMs.samples}), barClose→fill ${ms(session.executionLatency.barCloseToFirstFillMs.medianMs)}/${ms(session.executionLatency.barCloseToFirstFillMs.p95Ms)} (n=${session.executionLatency.barCloseToFirstFillMs.samples}).`,
+            ]
+          : []),
       ]
     }),
     ...(sessions.length === 0 ? ['', 'No sessions in the selected evidence.'] : []),

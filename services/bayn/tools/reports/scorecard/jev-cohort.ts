@@ -3,8 +3,39 @@ import { Result } from 'effect'
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { jevBehaviorHash, jevDocumentsByVersion } from '@/src/jev/protocol'
+import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
 import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+
+const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
+const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
+const xenonP2MidHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+
+export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: string): boolean => {
+  if (holdMinutes === null) return false
+  if (xenonTag !== undefined) {
+    switch (xenonTag) {
+      case 'P2_MID_SEMI':
+      case 'P2_MID_ETF':
+        return holdMinutes === xenonP2MidHoldMinutes
+      case 'F3_W1B_ETF':
+        return holdMinutes === xenonF3W1bHoldMinutes
+      case 'F1_MEGA_HEDGE':
+      case 'F1_DIR_ETF':
+      case 'F1_DIR_SEMI':
+      case 'F3_W1A_L':
+      case 'F3_W1A_S':
+        return holdMinutes === xenonPreNoonHoldMinutes
+      default:
+        return false
+    }
+  }
+  return (
+    holdMinutes === xenonPreNoonHoldMinutes ||
+    holdMinutes === xenonF3W1bHoldMinutes ||
+    holdMinutes === xenonP2MidHoldMinutes
+  )
+}
 
 const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58>(version: V) => {
   const protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const]
@@ -72,7 +103,9 @@ export const inJevScope = (
       (entry) =>
         entry.sleeve === cohort &&
         candidate(entry.symbol) &&
-        entry.holdMinutes === protocol.maximumHoldingMinutes &&
+        (cohort === 'JEV_V58'
+          ? validXenonV58HoldMinutes(entry.holdMinutes, entry.xenonTag)
+          : entry.holdMinutes === protocol.maximumHoldingMinutes) &&
         BigInt(entry.filledQuantityAtoms) <= BigInt(entry.quantityAtoms),
     ) &&
     bySleeve.every(({ sleeve, fills, entries }) => sleeve === cohort || (fills === 0 && entries === 0)) &&
