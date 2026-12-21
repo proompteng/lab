@@ -2,7 +2,11 @@ import { describe, expect, test } from 'bun:test'
 import { Cause, Clock, Effect, Exit, Fiber, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
-import { makePassMarketCalendarRead } from './calendar-cache'
+import {
+  defaultSessionMarketCalendarMaxAgeMs,
+  makePassMarketCalendarRead,
+  makeSessionMarketCalendarRead,
+} from './calendar-cache'
 import { BrokerReadError, BrokerReadErrorKind } from './failures'
 import { decodeMarketCalendarQuery, type MarketCalendarQuery } from './model'
 import { normalizeMarketCalendarResult } from './normalizers'
@@ -259,4 +263,103 @@ describe('pass-owned market calendar reads', () => {
       }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
     },
   )
+})
+
+describe('session-bounded market calendar reads', () => {
+  test('reuses within maxAgeMs, refreshes at TTL and session boundary, and isolates mutations', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      let calls = 0
+      const cache = yield* makeSessionMarketCalendarRead(
+        (range) => Effect.sync(() => calls++).pipe(Effect.andThen(response(range))),
+        5_000,
+      )
+      const first = yield* cache.read(query)
+      const expected = structuredClone(first)
+      Reflect.set(first.value.requestedRange, 'start', 'mutated')
+      yield* TestClock.adjust(4_999)
+      expect(yield* cache.read(query)).toEqual(expected)
+      expect(calls).toBe(1)
+      yield* TestClock.adjust(1)
+      const refreshed = yield* cache.read(query)
+      expect(refreshed.evidence.observedAt).toBe(new Date(now + 5_000).toISOString())
+      expect(calls).toBe(2)
+
+      // Session close at 21:00Z arrives before default 15m TTL
+      const defaultCache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.sync(() => calls++).pipe(Effect.andThen(response(range))),
+      )
+      expect(defaultSessionMarketCalendarMaxAgeMs).toBe(15 * 60_000)
+      const closeAt = Date.parse('2026-11-06T21:00:00.000Z')
+      yield* TestClock.setTime(closeAt - 60_000)
+      yield* defaultCache.read(query)
+      expect(calls).toBe(3)
+      yield* TestClock.adjust(59_999)
+      yield* defaultCache.read(query)
+      expect(calls).toBe(3)
+      yield* TestClock.adjust(1)
+      yield* defaultCache.read(query)
+      expect(calls).toBe(4)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test('invalidate clears cached data and fences out in-flight refreshes', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      let calls = 0
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.gen(function* () {
+          calls++
+          if (calls === 2) yield* Effect.sleep(1_000)
+          return yield* response(range)
+        }),
+      )
+      yield* cache.read(query)
+      expect(calls).toBe(1)
+      yield* cache.invalidate
+      const pending = yield* cache.read(query).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.yieldNow
+      yield* cache.invalidate
+      yield* TestClock.adjust(1_000)
+      yield* Fiber.join(pending)
+      expect(calls).toBe(2)
+      // The in-flight fetch started before invalidate must not repopulate the cache.
+      yield* cache.read(query)
+      expect(calls).toBe(3)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test('does not retain when maxAgeMs is non-positive or non-finite, and refreshes on rollback/failure', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      let calls = 0
+      const uncached = yield* makeSessionMarketCalendarRead(
+        (range) => Effect.sync(() => calls++).pipe(Effect.andThen(response(range))),
+        0,
+      )
+      yield* uncached.read(query)
+      yield* uncached.read(query)
+      expect(calls).toBe(2)
+
+      let failNext = false
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.gen(function* () {
+          calls++
+          if (failNext) return yield* unavailable
+          return yield* response(range)
+        }),
+      )
+      yield* cache.read(query)
+      expect(calls).toBe(3)
+      yield* TestClock.setTime(now - 1)
+      failNext = true
+      const failed = yield* Effect.result(cache.read(query))
+      expect(Result.isFailure(failed)).toBe(true)
+      expect(calls).toBe(4)
+      failNext = false
+      yield* TestClock.setTime(now)
+      yield* cache.read(query)
+      expect(calls).toBe(5)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
 })
