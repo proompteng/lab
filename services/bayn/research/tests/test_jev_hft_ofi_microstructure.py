@@ -184,6 +184,13 @@ def test_missing_stale_and_invalid_series_policies() -> None:
     bad_pol = evaluate_hft_ofi_gate("INTC", 1, BASE_MS + 5_000, [], [], HftOfiGatePolicy(bucket_duration_ms=0))
     assert not bad_pol.admitted and bad_pol.rejection_reasons == (INVALID_POLICY,)
 
+    # Individually negative quote sizes must fail closed even when sum > 0 (parity with TS UnsignedMicrosSchema).
+    neg_sz = evaluate_hft_ofi_gate(
+        "INTC", 1, BASE_MS + 5_000, [_q("INTC", 0, 25_000_000, 25_010_000, 200, -100, 0)], [], neutral
+    )
+    assert not neg_sz.admitted and not neg_sz.neutral_passthrough
+    assert neg_sz.rejection_reasons == (INVALID_QUOTE_SERIES,)
+
 
 def test_dst_session_open_and_fee_participation_helper() -> None:
     # EST (winter) -> 09:30 ET = 14:30 UTC; EDT (summer) -> 09:30 ET = 13:30 UTC

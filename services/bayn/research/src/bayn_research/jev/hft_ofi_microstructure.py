@@ -312,6 +312,8 @@ def evaluate_hft_ofi_gate(
         if (
             qb.last_bid_micros <= 0
             or qb.last_ask_micros < qb.last_bid_micros
+            or qb.last_bid_size < 0
+            or qb.last_ask_size < 0
             or (qb.last_bid_size + qb.last_ask_size) <= 0
         ):
             return HftOfiGateDecision(
