@@ -13,6 +13,7 @@ const verifiedFrozenCanonical = new WeakSet<object>()
 
 const hasEnumerableOwnProperty = (value: object, key: PropertyKey): boolean =>
   Object.prototype.propertyIsEnumerable.call(value, key)
+const INITIAL_CHUNK_SIZE = 1_024
 const CANONICAL_CHUNK_SIZE = 65_536
 const LARGE_BYTES_DIRECT_THRESHOLD = 32_768
 const FROZEN_ARRAY_CACHE_MIN_LENGTH = 16
@@ -88,7 +89,8 @@ const makeUtf8StreamingWriter = (
   readonly writer: CanonicalWriter
   readonly flush: () => void
 } => {
-  let buf = Buffer.allocUnsafe(CANONICAL_CHUNK_SIZE)
+  let capacity = INITIAL_CHUNK_SIZE
+  let buf = Buffer.allocUnsafe(capacity)
   let offset = 0
 
   const flush = (): void => {
@@ -96,6 +98,14 @@ const makeUtf8StreamingWriter = (
       const slice = buf.subarray(0, offset)
       offset = 0
       onChunk(slice)
+    }
+  }
+
+  const growOrFlush = (needed: number): void => {
+    flush()
+    if (capacity < CANONICAL_CHUNK_SIZE) {
+      capacity = Math.min(CANONICAL_CHUNK_SIZE, Math.max(capacity * 4, needed))
+      buf = Buffer.allocUnsafe(capacity)
     }
   }
 
@@ -108,14 +118,14 @@ const makeUtf8StreamingWriter = (
       return
     }
     if (offset + len > buf.length) {
-      flush()
+      growOrFlush(len)
     }
     buf.set(bytes, offset)
     offset += len
   }
 
   const writeByte = (byte: number): void => {
-    if (offset >= buf.length) flush()
+    if (offset >= buf.length) growOrFlush(1)
     buf[offset++] = byte
   }
 
@@ -123,7 +133,7 @@ const makeUtf8StreamingWriter = (
     const len = text.length
     if (len === 0) return
     if (offset + len > buf.length) {
-      flush()
+      growOrFlush(len)
       if (len > buf.length) {
         onChunk(Buffer.from(text, 'ascii'))
         return
@@ -137,8 +147,8 @@ const makeUtf8StreamingWriter = (
   const writeQuotedString = (value: string, path: CanonicalJsonPath): void => {
     const len = value.length
     const needed = len + 2
-    if (needed <= buf.length) {
-      if (offset + needed > buf.length) flush()
+    if (needed <= CANONICAL_CHUNK_SIZE) {
+      if (offset + needed > buf.length) growOrFlush(needed)
       const start = offset
       buf[offset++] = BYTE_QUOTE
       for (let i = 0; i < len; i++) {
@@ -169,34 +179,38 @@ const makeUtf8BufferBuilder = (): {
   readonly finish: () => Buffer
 } => {
   const chunks: Buffer[] = []
-  let buf = Buffer.allocUnsafe(CANONICAL_CHUNK_SIZE)
+  let capacity = INITIAL_CHUNK_SIZE
+  let buf = Buffer.allocUnsafe(capacity)
   let offset = 0
 
-  const flushChunk = (): void => {
+  const flushChunk = (needed = 0): void => {
     if (offset > 0) {
       chunks.push(buf.subarray(0, offset))
-      buf = Buffer.allocUnsafe(CANONICAL_CHUNK_SIZE)
       offset = 0
     }
+    if (capacity < CANONICAL_CHUNK_SIZE) {
+      capacity = Math.min(CANONICAL_CHUNK_SIZE, Math.max(capacity * 4, needed))
+    }
+    buf = Buffer.allocUnsafe(capacity)
   }
 
   const writeBytes = (bytes: Uint8Array): void => {
     const len = bytes.byteLength
     if (len === 0) return
     if (len >= LARGE_BYTES_DIRECT_THRESHOLD) {
-      flushChunk()
+      flushChunk(len)
       chunks.push(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
       return
     }
     if (offset + len > buf.length) {
-      flushChunk()
+      flushChunk(len)
     }
     buf.set(bytes, offset)
     offset += len
   }
 
   const writeByte = (byte: number): void => {
-    if (offset >= buf.length) flushChunk()
+    if (offset >= buf.length) flushChunk(1)
     buf[offset++] = byte
   }
 
@@ -204,7 +218,7 @@ const makeUtf8BufferBuilder = (): {
     const len = text.length
     if (len === 0) return
     if (offset + len > buf.length) {
-      flushChunk()
+      flushChunk(len)
       if (len > buf.length) {
         chunks.push(Buffer.from(text, 'ascii'))
         return
@@ -218,8 +232,8 @@ const makeUtf8BufferBuilder = (): {
   const writeQuotedString = (value: string, path: CanonicalJsonPath): void => {
     const len = value.length
     const needed = len + 2
-    if (needed <= buf.length) {
-      if (offset + needed > buf.length) flushChunk()
+    if (needed <= CANONICAL_CHUNK_SIZE) {
+      if (offset + needed > buf.length) flushChunk(needed)
       const start = offset
       buf[offset++] = BYTE_QUOTE
       for (let i = 0; i < len; i++) {
