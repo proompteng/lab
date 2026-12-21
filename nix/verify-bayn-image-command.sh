@@ -81,7 +81,7 @@ if [[ "${role}" = trading ]]; then
     fi
   done
   for command in restate-research-server restate-daily-sleeves-server research-command control-study-command system-assessment-command \
-    jev-study-export-command equity-edge-screen run-macro-etf-core-rebalance run-macro-canary-etf-rebalance run-macro-v3-rebalance run-equity-ktranche-shadow bayn-daily-scorecard; do
+    jev-study-export-command equity-edge-screen run-equity-ktranche-shadow bayn-daily-scorecard; do
     if [[ -e "${rootfs}/app/services/bayn/dist/${command}.js" ]]; then
       echo "Trading image contains research bundle ${command}." >&2
       exit 1
@@ -110,7 +110,7 @@ else
   for command in restate-research-server restate-daily-sleeves-server system-assessment-command forward-performance-command forward-performance-verification-worker research-command \
     webull-research-command jev-evaluation-command backtest-command frozen-control-command control-study-command \
     native-arrival-export-command jev-study-export-command equity-edge-screen \
-    run-macro-etf-core-rebalance run-macro-canary-etf-rebalance run-macro-v3-rebalance run-equity-ktranche-shadow bayn-daily-scorecard; do
+    run-equity-ktranche-shadow bayn-daily-scorecard; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
   done
   for receipt in jev-compiler-dependencies frozen-control-compiler; do

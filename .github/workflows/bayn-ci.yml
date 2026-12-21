@@ -69,7 +69,6 @@ jobs:
             - '!services/bayn/tools/control/frozen-control-*.ts'
             - '!services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
             - '!services/bayn/tools/jev/*jev-instruction*.ts'
-            - '!services/bayn/tools/macro-*-runner/**'
             - '!services/bayn/tools/multi-account-daily-sleeves/**'
             # Bayn imports this retained acceptance protocol as source.
             - '!docs/bayn/jev-migration-acceptance-v2.json'

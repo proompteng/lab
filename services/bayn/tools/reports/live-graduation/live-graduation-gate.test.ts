@@ -11,12 +11,10 @@ import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { EquityCutFeed, SipDelayClass, sipTopics } from '@/src/market-data/sip/provenance'
 import { sipUniverse } from '@/src/market-data/sip/universe'
-import { IsoDateSchema, type IsoDate } from '@/src/schemas'
+import { IsoDateSchema } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { macroCanaryEtfs } from '@/src/strategy/macro-canary-etf/policy'
-import type { MacroCanaryEtfTarget } from '@/src/strategy/macro-canary-etf/signals'
-import { Profile } from '@/src/strategy/macro-etf-core/policy'
 import { accountTradingDate } from '@/src/time'
+import { compareShadowSnapshot, decodeShadowSnapshot } from '@/tools/market-data/sip-vs-iex-shadow-core'
 import { runLiveGraduation } from '@/tools/reports/live-graduation/evaluate-live-graduation'
 import {
   evaluateLiveGraduation,
@@ -27,41 +25,19 @@ import {
   Sleeve,
   Verdict,
 } from '@/tools/reports/live-graduation/live-graduation-gate-core'
-import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
-import { TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
-import {
-  CanaryProfile,
-  decodeManifest,
-  makePortfolioReceipt,
-  SleeveMode,
-  Strategy,
-} from '@/tools/multi-account-daily-sleeves/contract'
-import { AuditAlert, CoreReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
-import { compareShadowSnapshot, decodeShadowSnapshot } from '@/tools/market-data/sip-vs-iex-shadow-core'
-import {
-  Disposition,
-  HoldReason,
-  RotationPhase,
-  type CanaryPlanReceipt,
-  type CorePlanReceipt,
-} from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
+import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { AuditAlert } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const now = '2026-11-28T05:00:00.000Z'
 const blackFriday = '2026-11-27'
 const sha = 'b'.repeat(64)
-const paperAccounts = {
-  B0: '11111111-1234-4234-8123-000000000001',
-  F4: '22222222-1234-4234-8123-000000000002',
-  O1: '33333333-1234-4234-8123-000000000003',
-}
+const paperAccounts = { B0: '11111111-1234-4234-8123-000000000001' }
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const plus = (at: string, minutes: number) => new Date(Date.parse(at) + minutes * 60_000).toISOString()
 const openingEquityMicros = '10000000000'
 const dateOnly = Schema.decodeUnknownSync(IsoDateSchema)
-const sipFeed = CoreReceipt.fields.signalBars.fields.feed.literal
 
 const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_000, postedFeeDebit = 10_000) => {
   const { date, regularOpenAt: openAt, regularCloseAt: closeAt } = session
@@ -173,158 +149,6 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
   return report
 }
 
-const manifest = (mode = SleeveMode.PaperSubmit) =>
-  Result.getOrThrow(
-    decodeManifest(
-      JSON.stringify({
-        schemaVersion: 'bayn.multi-account-daily-sleeves-config.v1',
-        intradayAccountId: paperAccounts.B0,
-        sleeves: [
-          {
-            sleeveId: 'core',
-            accountId: paperAccounts.F4,
-            strategy: Strategy.MacroEtfCore,
-            profile: RunnerProfile.F4,
-            credentialsEnvPrefix: 'CORE',
-            capitalBudgetUsd: 10_000,
-            mode,
-          },
-          {
-            sleeveId: 'canary',
-            accountId: paperAccounts.O1,
-            strategy: Strategy.MacroCanaryEtf,
-            profile: CanaryProfile.O1,
-            credentialsEnvPrefix: 'CANARY',
-            capitalBudgetUsd: 10_000,
-            mode,
-          },
-        ],
-      }),
-      true,
-    ),
-  )
-const weights = Object.fromEntries(
-  macroCanaryEtfs.map((symbol) => [symbol, symbol === 'SHY' ? 1 : 0]),
-) as CanaryPlanReceipt['effectiveTargetWeights']
-
-const planReceipt = (
-  previous: Session & { date: IsoDate },
-  current: Session & { date: IsoDate },
-  mode?: SleeveMode,
-) => {
-  const configured = manifest(mode)
-  const { date: signalSession, regularCloseAt: signalCloseAt } = previous
-  const { date: executionSession, regularOpenAt: executionOpenAt } = current
-  const sessions = { signalSession, executionSession }
-  const timestamp = plus(executionOpenAt, -15)
-  const core = {
-    ...sessions,
-    schemaVersion: 'bayn.macro-etf-core-next-open-sleeve-receipt.v1',
-    broker: 'alpaca-paper',
-    profile: RunnerProfile.F4,
-    configuredExclusions: [],
-    configuredBudgetCents: 1_000_000,
-    signalCloseAt,
-    executionOpenAt,
-    tif: TimeInForce.Open,
-    barSha256: sha,
-    snapshotSha256: sha,
-    signalBars: {
-      feed: sipFeed,
-      timeframe: '1Day',
-      adjustment: 'all',
-      sessions: 254,
-      snapshotSha256: sha,
-      missingCandidates: [],
-    },
-    rawSizingBars: { feed: sipFeed, timeframe: '1Day', adjustment: 'raw', rows: [] },
-    allocation: {
-      components: [{ profile: Profile.F4, policyHash: sha, signal: null }],
-      excludedSymbols: [],
-      targets: null,
-    },
-    plan: {
-      blocked: null,
-      rebalanceDue: false,
-      budgetCents: 1_000_000,
-      cashCents: 1_000_000,
-      buyingPowerCents: 1_000_000,
-      equityCents: 1_000_000,
-      managedGrossCents: 0,
-      overnightCapCents: 15_000_000,
-      intradayCapCents: 18_000_000,
-      maximumProjectedGrossCents: 0,
-      remainingIntradayGrossCents: 18_000_000,
-      buyLimitNotionalCents: 0,
-      orders: [],
-      reviewDue: false,
-      collarBps: 15,
-      deadbandBps: 1_000,
-      reservedGrossCents: 0,
-    },
-  } as const satisfies Omit<CorePlanReceipt, 'mode' | 'timestamp' | 'planSha256'>
-  const outcomes = configured.sleeves.map(
-    ({ accountId, sleeveId, capitalBudgetCents, activeSymbols, mode, profile }) => {
-      const canary = {
-        ...sessions,
-        schemaVersion: 'bayn.macro-canary-next-open-sleeve-receipt.v1',
-        broker: 'alpaca-paper',
-        mode,
-        marketSha256: sha,
-        snapshotSha256: sha,
-        sleeveSha256: hash({ accountId, sleeveId, capitalBudgetCents, activeSymbols }),
-        observedAt: timestamp,
-        target: {
-          signalSession,
-          nextOpenSession: executionSession,
-          review: false,
-          policyHash: sha,
-          targetWeights: weights,
-          attribution: {
-            canary: { reviewedAt: signalSession, offCount: 0, defensiveBudget: 0, scores: {}, weights },
-            trend: { zScores: {}, weights },
-            macro: {
-              regime: 'Goldilocks',
-              credit: 0,
-              inflation: 0,
-              dollar: 0,
-              strongDollar: false,
-              unsmoothedWeights: weights,
-              weights,
-            },
-            blendWeights: { canary: 1, trend: 0, macro: 0 },
-            ensembleWeights: weights,
-            idleShyWeight: 1,
-            unsweptCashWeight: 0,
-          },
-        },
-        resumedRotation: null,
-        effectiveTargetWeights: weights,
-        rawSizingBars: [],
-        budgetCents: 1_000_000,
-        spendableCents: 1_000_000,
-        remainingOneWayTurnoverBps: null,
-        phase: RotationPhase.Hold,
-        holdReason: HoldReason.OutsideReview,
-        orders: [],
-      } as const satisfies Omit<CanaryPlanReceipt, 'planSha256' | 'target'> & { target: MacroCanaryEtfTarget }
-      const receipt =
-        profile === RunnerProfile.F4
-          ? { ...core, mode, timestamp, planSha256: hash(core) }
-          : { ...canary, planSha256: hash(canary) }
-      return {
-        sleeveId,
-        accountId,
-        verifiedAccountId: accountId,
-        disposition: mode === SleeveMode.Shadow ? Disposition.Shadow : Disposition.NoOrders,
-        error: null,
-        plan: { ...sessions, receipt, targetExposure: null },
-      }
-    },
-  )
-  return Result.getOrThrow(makePortfolioReceipt(configured, outcomes))
-}
-
 const parity = ({ date, regularOpenAt: openAt, regularCloseAt: closeAt }: Session) => {
   const identity = (symbol: string) => ({
     provider: 'alpaca',
@@ -366,12 +190,12 @@ const parity = ({ date, regularOpenAt: openAt, regularCloseAt: closeAt }: Sessio
   return Result.getOrThrow(compareShadowSnapshot(fixture))
 }
 
-const settled = (sleeve: Sleeve, session: Session, netRealizedMicros: string) => ({
-  sleeve,
+const settled = (session: Session, netRealizedMicros: string) => ({
+  sleeve: Sleeve.B0,
   date: session.date,
   observedAt: session.regularCloseAt,
   broker: 'alpaca-paper',
-  accountId: paperAccounts[sleeve],
+  accountId: paperAccounts.B0,
   sourceSha256: sha,
   settled: true,
   reconciliationMismatches: 0,
@@ -383,7 +207,7 @@ const settled = (sleeve: Sleeve, session: Session, netRealizedMicros: string) =>
   netRealizedMicros,
 })
 
-const fixture = (asOf = now, b0Count = 20, macroCount = 10, mode?: SleeveMode) => {
+const fixture = (asOf = now, b0Count = 20) => {
   const end = dateOnly(accountTradingDate(asOf))
   const response = Array.from({ length: 36 }, (_, i) =>
     dateOnly(plus(`${end}T00:00:00.000Z`, (i - 35) * 1440).slice(0, 10)),
@@ -407,37 +231,24 @@ const fixture = (asOf = now, b0Count = 20, macroCount = 10, mode?: SleeveMode) =
     .filter(({ regularCloseAt }) => regularCloseAt <= asOf)
     .map((row) => ({ ...row, date: dateOnly(row.date) }))
   const b0 = complete.slice(-b0Count)
-  const macro = complete.slice(-macroCount)
   const auditRows = b0.map((session) => audit(session, 1, false))
-  const plans = macro.map((session, i) => planReceipt(complete[complete.length - macroCount + i - 1], session, mode))
   const limit = { fraction: 0.02, researchSha256: sha }
   return {
     b0,
-    macro,
     auditRows,
-    plans,
     sip: complete.slice(-5).map(parity),
-    settlement: [
-      ...b0.map((session, i) => ({
-        ...settled(Sleeve.B0, session, auditRows[i].metrics.netRealizedMicros ?? '0'),
-        auditSessionSha256: hash(auditRows[i]),
-        feed: EquityCutFeed.Sip,
-      })),
-      ...macro.flatMap((session, i) =>
-        [Sleeve.F4, Sleeve.O1].map((sleeve) => ({
-          ...settled(sleeve, session, '0'),
-          portfolioSha256: plans[i].portfolioSha256,
-        })),
-      ),
-    ],
+    settlement: b0.map((session, i) => ({
+      ...settled(session, auditRows[i].metrics.netRealizedMicros ?? '0'),
+      auditSessionSha256: hash(auditRows[i]),
+      feed: EquityCutFeed.Sip,
+    })),
     policy: {
-      schemaVersion: 'bayn.live-graduation-policy.v1',
+      schemaVersion: 'bayn.live-graduation-policy.v2',
       registeredAt: query.start + 'T00:00:00.000Z',
       calendar: { query, response, normalizedResponseHash },
       firstB0Session: b0[0].date,
-      firstMacroSession: macro[0].date,
       paperAccounts,
-      drawdown95: { B0: limit, F4: limit, O1: limit, portfolio: limit },
+      drawdown95: { B0: limit, portfolio: limit },
     },
   }
 }
@@ -446,14 +257,14 @@ const original = fixture()
 type Fixture = Omit<typeof original, 'policy'> & {
   policy: typeof original.policy & { minimumSessions?: Partial<Record<Sleeve, number>>; minimumMode?: MinimumMode }
 }
-const files = ({ auditRows, plans, settlement, policy, sip }: Fixture) => ({
+const files = ({ auditRows, settlement, policy, sip }: Fixture) => ({
   audits: auditRows.map((session) =>
     encode({ schemaVersion: 'bayn.live-profitability-audit.v4', sessions: [session] }),
   ),
-  sleeveReceipts: [
-    ...plans.map(encode),
-    encode({ schemaVersion: 'bayn.live-graduation-settlement.v1', sessions: settlement }),
-  ],
+  settlementReceipts:
+    settlement.length === 0
+      ? []
+      : [encode({ schemaVersion: 'bayn.live-graduation-settlement.v1', sessions: settlement })],
   sipEvidence: sip.map(encode),
   policy: encode(policy),
 })
@@ -462,7 +273,7 @@ const replaceAudit = (data: Fixture, replacement: Fixture['auditRows'][number]):
   ...data,
   auditRows: data.auditRows.map((row) => (row.date === replacement.date ? replacement : row)),
   settlement: data.settlement.map((row) =>
-    row.sleeve === Sleeve.B0 && row.date === replacement.date
+    row.date === replacement.date
       ? {
           ...row,
           auditSessionSha256: hash(replacement),
@@ -472,20 +283,18 @@ const replaceAudit = (data: Fixture, replacement: Fixture['auditRows'][number]):
   ),
 })
 
-test('graduates all three isolated Paper sleeves with 20/10/10 complete sessions, SIP, and verified economics', () => {
+test('graduates intraday B0 with 20 complete sessions, SIP, and verified economics', () => {
   const verdict = evaluate()
   expect(verdict).toMatchObject({
-    schemaVersion: 'bayn.live-graduation-verdict.v1',
+    schemaVersion: 'bayn.live-graduation-verdict.v2',
     verdict: Verdict.Ready,
     sip: SipVerdict.Verified,
     latestCompletedSession: blackFriday,
     minimumMode: MinimumMode.Strict,
-    portfolio: { verdict: Verdict.Ready, netRealizedMicros: '9250000', maxRealizedDrawdown: 0 },
+    portfolio: { verdict: Verdict.Ready, netRealizedMicros: '18500000', maxRealizedDrawdown: 0 },
   })
   expect(verdict.sleeves.map((sleeve) => [sleeve.sleeve, sleeve.cleanCompletedSessions, sleeve.verdict])).toEqual([
     [Sleeve.B0, 20, Verdict.Ready],
-    [Sleeve.F4, 10, Verdict.Ready],
-    [Sleeve.O1, 10, Verdict.Ready],
   ])
   expect(verdict.sleeves[0].slippage).toEqual({ samples: 20, meanBps: 1, medianBps: 1, limitBps: 2.5 })
   expect(renderGraduationMarkdown(verdict)).toContain('grants no authority')
@@ -506,36 +315,32 @@ test.each([
   else expect(report.sleeves[0].blockers).toContainEqual({ code: FindingCode.Slippage })
 })
 
-test('the 13:00 ET Black Friday non-flat and regular-close incident blocks even with stale or missing evidence', () => {
+test('the 13:00 ET Black Friday non-flat and regular-close incident blocks even with stale evidence', () => {
   const session = original.b0.at(-1)!
   const incident = audit(session, 1, true)
-  const report = evaluate(replaceAudit({ ...original, plans: [] }, incident), '2026-12-05T00:00:00.000Z')
+  const report = evaluate(replaceAudit(original, incident), '2026-12-05T00:00:00.000Z')
   expect(incident.calendar?.closeAt).toBe('2026-11-27T18:00:00.000Z')
   expect(report.verdict).toBe(Verdict.Blocked)
   expect(report.sleeves[0].blockers).toContainEqual({ code: AuditAlert.Stranded, date: blackFriday })
   expect(report.sleeves[0].blockers).toContainEqual({ code: AuditAlert.RegularClose, date: blackFriday })
 })
 
-test('fails closed on an interior missing receipt, a pre-close cut, and a calendar that no longer covers today', () => {
-  const date = original.macro[1].date
-  const missing = evaluate({ ...original, plans: original.plans.filter((_, i) => i !== 1) })
-  expect(missing.verdict).toBe(Verdict.Insufficient)
-  expect(missing.sleeves[1].gaps).toContainEqual({ code: FindingCode.MissingPlan, date })
+test('fails closed on a pre-close cut, missing settlement, and a calendar that no longer covers today', () => {
+  const preCloseAt = '2026-11-27T17:59:59.999Z'
+  const preCloseAudit = replaceAudit(original, { ...original.auditRows.at(-1)!, asOf: preCloseAt })
   const stale = evaluate({
-    ...original,
-    settlement: original.settlement.map((row) =>
-      row.date === blackFriday && row.sleeve === Sleeve.F4 ? { ...row, observedAt: '2026-11-27T17:59:59.999Z' } : row,
+    ...preCloseAudit,
+    settlement: preCloseAudit.settlement.map((row) =>
+      row.date === blackFriday ? { ...row, observedAt: preCloseAt } : row,
     ),
   })
   expect(stale.verdict).toBe(Verdict.Insufficient)
-  expect(stale.sleeves[1].gaps).toContainEqual(expect.objectContaining({ code: FindingCode.Stale, date: blackFriday }))
+  expect(stale.sleeves[0].gaps).toContainEqual(expect.objectContaining({ code: FindingCode.Stale, date: blackFriday }))
   expect(evaluate(original, '2026-11-30T23:00:00.000Z').verdict).toBe(Verdict.Insufficient)
-  expect(
-    evaluate({ ...original, settlement: original.settlement.filter(({ sleeve }) => sleeve === Sleeve.B0) }).verdict,
-  ).toBe(Verdict.Insufficient)
+  expect(evaluate({ ...original, settlement: [] }).verdict).toBe(Verdict.Insufficient)
 })
 
-test('rejects known settlement mismatches and unmatched fees independently of SIP and other receipts', () => {
+test('rejects known settlement mismatches and unmatched fees independently of SIP', () => {
   const data = {
     ...original,
     settlement: original.settlement.map((row) =>
@@ -544,25 +349,8 @@ test('rejects known settlement mismatches and unmatched fees independently of SI
   }
   const report = evaluate(data)
   expect(report.verdict).toBe(Verdict.Blocked)
-  for (const sleeve of report.sleeves) {
-    expect(sleeve.blockers).toContainEqual({ code: AuditAlert.Reconciliation, date: blackFriday })
-    expect(sleeve.blockers).toContainEqual({ code: FindingCode.Fees, date: blackFriday })
-  }
-})
-
-test('blocks an individual and overlapping portfolio drawdown even though B0 is profitable', () => {
-  const report = evaluate({
-    ...original,
-    settlement: original.settlement.map((row) =>
-      row.sleeve === Sleeve.O1 && row.date === blackFriday ? { ...row, netRealizedMicros: '-700000000' } : row,
-    ),
-  })
-  expect(report.verdict).toBe(Verdict.Blocked)
-  expect(report.sleeves[2]).toMatchObject({
-    maxRealizedDrawdown: 0.07,
-    blockers: [{ code: FindingCode.Drawdown }],
-  })
-  expect(report.portfolio.blockers).toContainEqual({ code: FindingCode.Drawdown })
+  expect(report.sleeves[0].blockers).toContainEqual({ code: AuditAlert.Reconciliation, date: blackFriday })
+  expect(report.sleeves[0].blockers).toContainEqual({ code: FindingCode.Fees, date: blackFriday })
 })
 
 test('counts a reconciled losing B0 day but requires positive cumulative net realized P&L', () => {
@@ -583,17 +371,13 @@ test('accepts a finalized fee credit without treating it as an unmatched excepti
   })
 })
 
-test('does not mistake shadow plans, missing SIP reports, or an IEX Paper feed for live readiness', () => {
-  expect(evaluate(fixture(now, 20, 10, SleeveMode.Shadow)).sleeves[1].blockers).toContainEqual({
-    code: FindingCode.Plan,
-    date: blackFriday,
-  })
+test('blocks missing SIP reports or an IEX Paper feed', () => {
   expect(evaluate({ ...original, sip: [] })).toMatchObject({ verdict: Verdict.Blocked, sip: SipVerdict.IexOnly })
   expect(evaluate({ ...original, sip: original.sip.slice(0, -1) }).verdict).toBe(Verdict.Insufficient)
   const data = {
     ...original,
     settlement: original.settlement.map((row) =>
-      row.sleeve === Sleeve.B0 && row.date === blackFriday ? { ...row, feed: EquityCutFeed.Iex } : row,
+      row.date === blackFriday ? { ...row, feed: EquityCutFeed.Iex } : row,
     ),
   }
   expect(evaluate(data)).toMatchObject({ verdict: Verdict.Blocked, sip: SipVerdict.IexOnly })
@@ -609,15 +393,16 @@ test('checks actual SIP observations rather than trusting a passing flag', () =>
   expect(report.verdict).toBe(Verdict.Blocked)
   expect(report.sip).toBe(SipVerdict.NotVerified)
   expect(report.portfolio.blockers).toContainEqual({ code: FindingCode.Sip, date: blackFriday })
-  expect(
-    evaluate({ ...original, settlement: original.settlement.filter(({ sleeve }) => sleeve !== Sleeve.B0) }),
-  ).toMatchObject({ verdict: Verdict.Insufficient, sip: SipVerdict.NotVerified })
+  expect(evaluate({ ...original, settlement: [] })).toMatchObject({
+    verdict: Verdict.Insufficient,
+    sip: SipVerdict.NotVerified,
+  })
 })
 
 test('requires an explicit custom override to lower the default minimums', () => {
-  const short = fixture(now, 19, 9)
+  const short = fixture(now, 19)
   expect(evaluate(short).verdict).toBe(Verdict.Insufficient)
-  const minimumSessions = { B0: 19, F4: 9, O1: 9 }
+  const minimumSessions = { B0: 19 }
   const policy = { ...short.policy, minimumSessions }
   expect(Result.isFailure(evaluateLiveGraduation(files({ ...short, policy }), now))).toBe(true)
   expect(evaluate({ ...short, policy: { ...policy, minimumMode: MinimumMode.CustomOverride } })).toMatchObject({
@@ -636,7 +421,7 @@ test('hashes all original file bytes by role without depending on file order or 
       {
         ...input,
         audits: input.audits.toReversed(),
-        sleeveReceipts: input.sleeveReceipts.toReversed(),
+        settlementReceipts: input.settlementReceipts.toReversed(),
         sipEvidence: input.sipEvidence.toReversed(),
       },
       now,
@@ -652,24 +437,16 @@ test('hashes all original file bytes by role without depending on file order or 
   expect(Result.isFailure(evaluateLiveGraduation({ ...input, audits: [...amended, amended[0]] }, now))).toBe(true)
 })
 
-test('rejects tampered plan hashes and unbound settlement receipts', () => {
-  const data = {
-    ...original,
-    plans: original.plans.map((row, i) => (i === 0 ? { ...row, portfolioSha256: sha } : row)),
-  }
-  expect(Result.isFailure(evaluateLiveGraduation(files(data), now))).toBe(true)
+test('rejects unbound settlement receipts and dropped calendar sessions', () => {
   const unbound = {
     ...original,
     settlement: original.settlement.map((row) =>
-      'auditSessionSha256' in row && row.date === blackFriday ? { ...row, auditSessionSha256: sha } : row,
+      row.date === blackFriday ? { ...row, auditSessionSha256: sha } : row,
     ),
   }
   expect(evaluate(unbound).sleeves[0].blockers).toContainEqual(
     expect.objectContaining({ code: FindingCode.Binding, date: blackFriday }),
   )
-})
-
-test('rejects a calendar with a dropped session against the registered provider digest', () => {
   const policy = {
     ...original.policy,
     calendar: {
@@ -697,7 +474,7 @@ test('CLI writes JSON and Markdown, returns nonzero on incomplete input and reda
       return paths.flatMap((path) => [`--${flag}`, path])
     }
     const auditFlags = await set('audit', input.audits)
-    const receiptFlags = await set('sleeve-receipts', input.sleeveReceipts)
+    const receiptFlags = await set('settlement-receipts', input.settlementReceipts)
     const sipFlags = await set('sip-evidence', input.sipEvidence)
     const base = [...auditFlags, ...sipFlags, ...(await set('policy', [input.policy]))]
     const run = (args: string[]) => {
@@ -710,7 +487,7 @@ test('CLI writes JSON and Markdown, returns nonzero on incomplete input and reda
     const ready = run([...base, ...receiptFlags])
     expect(ready).toMatchObject({ code: 0, err: '' })
     expect(JSON.parse(ready.out)).toMatchObject({
-      schemaVersion: 'bayn.live-graduation-verdict.v1',
+      schemaVersion: 'bayn.live-graduation-verdict.v2',
       verdict: Verdict.Ready,
     })
     const incomplete = run(base)

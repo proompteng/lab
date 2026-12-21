@@ -7,8 +7,6 @@ resources:
   - serviceaccount.yaml
   - clickhouse-secret.yaml
   - alpaca-sealedsecret.yaml
-  - alpaca-macro-core-sealedsecret.yaml
-  - alpaca-macro-canary-sealedsecret.yaml
   - objectbucketclaim.yaml
   - research-storage.yaml
   - research-objectbucket.yaml
@@ -39,7 +37,6 @@ resources:
   - research-worker.yaml
   - daily-sleeves-worker.yaml
   - daily-sleeves-networkpolicy.yaml
-  - retained-daily-sleeve-receipts.yaml
   - opencode-retained-state.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml

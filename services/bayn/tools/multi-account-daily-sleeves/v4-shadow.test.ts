@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
-import { Result } from 'effect'
+import { DateTime, Result } from 'effect'
 
 import { sha256 } from '@/src/hash'
 import { buildTrailingBaseline, pureEtfCheckpointMinutes } from '@/src/market-data/intraday/trailing-baseline'
@@ -8,7 +8,11 @@ import type { IsoDate } from '@/src/schemas'
 import type { IntradayBar } from '@/src/strategy/deterministic-intraday-core/model'
 import { makeIntradayAlphaTrailingBaselineQuery } from '@/src/strategy/intraday-alpha/policy'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { closeTime, minuteMs } from './intraday-shadow/data'
