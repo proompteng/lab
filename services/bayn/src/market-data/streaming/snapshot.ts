@@ -100,9 +100,18 @@ export type StrategyMarketSnapshot = StreamingMarketSnapshot | SimulatedMarketSn
 export type VerifiedStrategyMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 
 const ownedSnapshots = new WeakSet<StrategyMarketSnapshot>()
+const streamingSnapshotHftOfiBuckets = new WeakMap<
+  StrategyMarketSnapshot,
+  Readonly<Record<string, HftOfiSymbolBuckets>>
+>()
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   ownedSnapshots.has(snapshot)
+
+/** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
+export const hftOfiBucketsForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, HftOfiSymbolBuckets>> | undefined => streamingSnapshotHftOfiBuckets.get(snapshot)
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
 const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
@@ -244,7 +253,33 @@ export const constructStreamingSnapshot = (
       schemaVersion: 'bayn.streaming-market-snapshot.v1',
       streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: sourceBootstrap },
     })
-    return yield* ownSnapshot({ ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const })
+    const owned = yield* ownSnapshot({ ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const })
+    if (
+      request.purpose === undefined &&
+      request.candidateSymbols !== undefined &&
+      request.candidateSymbols.length > 0
+    ) {
+      const observedAtMs = Date.parse(request.observedAt)
+      const bucketsBySymbol: Record<string, HftOfiSymbolBuckets> = {}
+      let hasAnyBucket = false
+      for (const symbol of [...new Set(request.candidateSymbols)].sort()) {
+        const buckets = readStreamingHftOfiBuckets(state, symbol, request.observedAt, {
+          observedAtMs,
+          bucketDurationMs: 5_000,
+        })
+        if (buckets.quoteBuckets.length > 0 || buckets.tradeBuckets.length > 0) {
+          bucketsBySymbol[symbol] = Object.freeze({
+            quoteBuckets: Object.freeze(buckets.quoteBuckets),
+            tradeBuckets: Object.freeze(buckets.tradeBuckets),
+          })
+          hasAnyBucket = true
+        }
+      }
+      if (hasAnyBucket) {
+        streamingSnapshotHftOfiBuckets.set(owned, Object.freeze(bucketsBySymbol))
+      }
+    }
+    return owned
   })
 
 type SnapshotProvenance =

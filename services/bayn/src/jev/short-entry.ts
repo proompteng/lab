@@ -8,7 +8,12 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
+import {
+  hasShortBidDepthGateProtocol,
+  hasCompositeEntryProtocol,
+  isJevProtocolV56OrNewer,
+  usesTimedAlphaFilter,
+} from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -26,7 +31,11 @@ import {
   SignedMicrosSchema,
 } from '../schemas'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
-import { priceNumberToMicros, desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
+import {
+  desiredQuantityAtoms,
+  MAX_LEVERAGED_TARGET_WEIGHT,
+  priceNumberToMicros,
+} from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import type { NativeChartEvidence } from './chart-evidence'
@@ -93,7 +102,10 @@ const ShortProposalMaterial = Schema.Struct({
   profitLimitPriceMicros: PositiveMicrosSchema,
   funding: Schema.Struct({
     maximumQuantityAtoms: PositiveMicrosSchema,
-    maximumTargetWeight: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1)),
+    maximumTargetWeight: Schema.Finite.check(
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(MAX_LEVERAGED_TARGET_WEIGHT),
+    ),
     saleNetProceedsMicros: PositiveMicrosSchema,
     collateralMicros: PositiveMicrosSchema,
     estimatedStopPnlMicros: SignedMicrosSchema,
@@ -154,6 +166,7 @@ export const jevShortEntryEconomics = (input: {
   readonly bidMicros: bigint
   readonly capitalMicros: string
   readonly displayedBidQuantityAtoms?: bigint
+  readonly collateralCapitalMicros?: string
 }) =>
   Result.gen(function* () {
     if (instrumentMarket(input.symbol) !== MarketKind.Equity || input.bidMicros <= 0n)
@@ -181,10 +194,21 @@ export const jevShortEntryEconomics = (input: {
     const weight = Math.min(input.protocol.maximumGrossWeight, input.protocol.maximumSymbolWeight)
     // Sale proceeds never increase the allocation budget. Reserve 150% initial collateral from existing capital.
     const sharesByGross =
-      (yield* desiredQuantityAtoms(BigInt(input.capitalMicros), weight, minimumEntryPrice, {
-        precision: { ...input.protocol.executionModel.precision, quantityIncrementAtoms: quantityScale.toString() },
-      })) / quantityScale
-    const sharesByCollateral = (BigInt(input.capitalMicros) * 2n) / (minimumEntryPrice * 3n)
+      (yield* desiredQuantityAtoms(
+        BigInt(input.capitalMicros),
+        weight,
+        minimumEntryPrice,
+        {
+          precision: { ...input.protocol.executionModel.precision, quantityIncrementAtoms: quantityScale.toString() },
+        },
+        weight > 1 ? { maximumWeight: weight } : undefined,
+      )) / quantityScale
+    const sharesByCollateral =
+      input.collateralCapitalMicros !== undefined
+        ? (BigInt(input.collateralCapitalMicros) * 2n) / (minimumEntryPrice * 3n)
+        : isJevProtocolV56OrNewer(input.protocol)
+          ? (BigInt(input.capitalMicros) * 8n) / (minimumEntryPrice * 3n)
+          : (BigInt(input.capitalMicros) * 2n) / (minimumEntryPrice * 3n)
     const shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
     if (shares <= 0n) return null
     const quantityAtoms = shares * quantityScale
@@ -573,7 +597,9 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
         return null
       }
 
-      const sharesByCollateral = (BigInt(capitalMicros) * 2n) / (minimumEntryPrice * 3n)
+      const sharesByCollateral = isJevProtocolV56OrNewer(protocol)
+        ? (BigInt(capitalMicros) * 8n) / (minimumEntryPrice * 3n)
+        : (BigInt(capitalMicros) * 2n) / (minimumEntryPrice * 3n)
       const protocolWeightCap = Math.min(protocol.maximumGrossWeight, protocol.maximumSymbolWeight)
       let shares: bigint
       let maximumTargetWeight: number
@@ -606,9 +632,15 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
         maximumTargetWeight = Number(clampedWeightUnits) / Number(WEIGHT_SCALE)
       } else {
         const sharesByGross =
-          (yield* desiredQuantityAtoms(BigInt(capitalMicros), protocolWeightCap, minimumEntryPrice, {
-            precision: { ...protocol.executionModel.precision, quantityIncrementAtoms: quantityScale.toString() },
-          })) / quantityScale
+          (yield* desiredQuantityAtoms(
+            BigInt(capitalMicros),
+            protocolWeightCap,
+            minimumEntryPrice,
+            {
+              precision: { ...protocol.executionModel.precision, quantityIncrementAtoms: quantityScale.toString() },
+            },
+            protocolWeightCap > 1 ? { maximumWeight: protocolWeightCap } : undefined,
+          )) / quantityScale
         shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
         if (shares <= 0n) return null
         maximumTargetWeight = protocolWeightCap
