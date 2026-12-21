@@ -1,5 +1,6 @@
 import { Effect, Schema } from 'effect'
 
+import { entryAssetCooldownFor } from '../broker/alpaca/http'
 import {
   BrokerRead,
   AccountStatus as BrokerAccountStatus,
@@ -56,23 +57,45 @@ export const equityShortIsEligible = (
   )
 }
 
+export const equityShortAssetReadConcurrency = 32
+
 /** Fresh broker reads; never reuse a historical asset observation as a locate or future borrow guarantee. */
 export const readEquityShortEligibility = (symbols: readonly string[]) =>
   Effect.gen(function* () {
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
-    // An asset cooldown should stop entry eligibility before it spends the shared account quota.
-    const assets = yield* Effect.forEach(
+    const readAssets = Effect.forEach(
       symbols,
       (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
       {
-        concurrency: 8,
+        concurrency: equityShortAssetReadConcurrency,
       },
     )
-    const common = yield* Effect.all(
-      { account: fresh.account, configuration: fresh.accountConfiguration },
-      { concurrency: 2 },
-    )
+    const cooldown = entryAssetCooldownFor(read)
+    const { assets, account, configuration } =
+      symbols.length > 0 && cooldown !== undefined
+        ? yield* cooldown.pipe(
+            Effect.andThen(
+              Effect.all(
+                {
+                  assets: readAssets,
+                  account: fresh.account,
+                  configuration: fresh.accountConfiguration,
+                },
+                { concurrency: 'unbounded' },
+              ),
+            ),
+          )
+        : yield* Effect.gen(function* () {
+            // An asset cooldown should stop entry eligibility before it spends the shared account quota.
+            const assets = yield* readAssets
+            const common = yield* Effect.all(
+              { account: fresh.account, configuration: fresh.accountConfiguration },
+              { concurrency: 2 },
+            )
+            return { assets, account: common.account, configuration: common.configuration }
+          })
+    const common = { account, configuration }
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
       yield* Effect.forEach(assets, (asset) =>

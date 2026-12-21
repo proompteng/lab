@@ -12,12 +12,17 @@ import { observedBrokerSnapshotFixture } from './observed-snapshot.fixture'
 import { filledOrderResponse } from './order-response.fixture'
 import { makeBrokerObservationCapture } from './snapshot-cache'
 import { makeBrokerObservationBudget } from './poll-budget'
-import { make as makeBrokerRead } from './http'
+import {
+  alpacaProxyAgentOptions,
+  alpacaProxyKeepAliveMaxTimeoutMs,
+  alpacaProxyKeepAliveTimeoutMs,
+  make as makeBrokerRead,
+} from './http'
 import { layer as rawBrokerSessionLayer } from './session'
 import { currentUtcInstant } from '../../time'
 import { AlpacaBrokerResourcesLive } from './composition'
 import { BrokerReadError, BrokerReadErrorKind } from './failures'
-import { AccountStatus, BrokerRead } from './model'
+import { AccountStatus, BrokerRead, type BrokerReadShape } from './model'
 import {
   BrokerSession,
   BrokerSessionAcquisitionError,
@@ -322,6 +327,86 @@ describe('Alpaca broker session acquisition retry', () => {
         expect(requests).toBe(initialRequests)
         expect((yield* read.account).evidence.observedAt).toBe(observation.snapshot.account.evidence.observedAt)
       }).pipe(Effect.provide(resources), Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+    )
+  })
+
+  test('proxy agent keep-alive exceeds the 60s bar cadence and projected read caches marketCalendar until invalidated', async () => {
+    const agentOptions = alpacaProxyAgentOptions(new URL('http://bayn-egress-proxy:3128'))
+    expect(agentOptions.keepAliveTimeout).toBe(alpacaProxyKeepAliveTimeoutMs)
+    expect(agentOptions.keepAliveMaxTimeout).toBe(alpacaProxyKeepAliveMaxTimeoutMs)
+    expect(alpacaProxyKeepAliveTimeoutMs).toBeGreaterThan(60_000)
+
+    const { makeProjectedBrokerRead } = await import('./snapshot-cache')
+    const { normalizeMarketCalendarResult } = await import('./normalizers')
+    const { decodeMarketCalendarQuery } = await import('./model')
+    const calendarQuery = { start: '2026-11-06', end: '2026-12-06' }
+    const rawCal = [
+      { date: '2026-11-06', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+    ] as const
+    let calendarCalls = 0
+    let invalidations = 0
+    const unused = Effect.die('unexpected read')
+    const fresh: BrokerReadShape = {
+      account: unused,
+      accountConfiguration: unused,
+      assetBySymbol: () => unused,
+      positions: unused,
+      orders: () => unused,
+      orderById: () => unused,
+      orderByClientId: () => unused,
+      feeActivities: () => unused,
+      fillActivities: () => unused,
+      marketCalendar: (range) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((at) => {
+            calendarCalls += 1
+            return {
+              value: Result.getOrThrow(
+                normalizeMarketCalendarResult(rawCal, Result.getOrThrow(decodeMarketCalendarQuery(range))),
+              ),
+              evidence: {
+                requestId: `cal-${calendarCalls}`,
+                status: 200,
+                contentHash: 'a'.repeat(64),
+                observedAt: new Date(at).toISOString(),
+              },
+            }
+          }),
+        ),
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-11-06T15:00:00.000Z'))
+        const projected = yield* makeProjectedBrokerRead(fresh)
+        expect((yield* projected.marketCalendar(calendarQuery)).evidence.requestId).toBe('cal-1')
+        yield* TestClock.adjust(60_000)
+        expect((yield* projected.marketCalendar(calendarQuery)).evidence.requestId).toBe('cal-1')
+        expect(calendarCalls).toBe(1)
+        // Raw fresh remains uncached
+        expect(
+          (yield* (projected.projection?.fresh ?? projected).marketCalendar(calendarQuery)).evidence.requestId,
+        ).toBe('cal-2')
+        expect(calendarCalls).toBe(2)
+        // projection.invalidate clears the calendar cache
+        yield* projected.projection!.invalidate
+        expect(invalidations).toBe(1)
+        expect((yield* projected.marketCalendar(calendarQuery)).evidence.requestId).toBe('cal-3')
+        // projection.withMutation clears the calendar cache before and after
+        yield* projected.projection!.withMutation(Effect.void)
+        expect(invalidations).toBe(3)
+        expect((yield* projected.marketCalendar(calendarQuery)).evidence.requestId).toBe('cal-4')
+      }).pipe(
+        Effect.provideService(BrokerObservations, {
+          read: unused,
+          readForReconciliation: unused,
+          readState: unused,
+          readForSubmit: () => unused,
+          invalidate: Effect.sync(() => {
+            invalidations += 1
+          }),
+        }),
+        Effect.provide(TestClock.layer()),
+      ),
     )
   })
 

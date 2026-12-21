@@ -328,6 +328,12 @@ export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClie
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
 
+const entryAssetCooldowns = new WeakMap<BrokerReadShape, Effect.Effect<void, BrokerReadError>>()
+
+/** Returns the local entry-asset cooldown check for an Alpaca adapter without altering BrokerRead keys. */
+export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
+  entryAssetCooldowns.get(read.projection?.fresh ?? read)
+
 const decodeInput = <A>(
   operation: BrokerReadOperation,
   decoder: Decoder<A>,
@@ -353,10 +359,18 @@ const normalizeRead = <A>(
     ),
   )
 
+/** Exceeds the 60s bar cadence so CONNECT/TLS tunnels stay warm across consecutive minute cycles. */
+export const alpacaProxyKeepAliveTimeoutMs = 65_000
+export const alpacaProxyKeepAliveMaxTimeoutMs = 120_000
+
+export const alpacaProxyAgentOptions = (url: URL): Undici.ProxyAgent.Options => ({
+  uri: url.toString(),
+  keepAliveTimeout: alpacaProxyKeepAliveTimeoutMs,
+  keepAliveMaxTimeout: alpacaProxyKeepAliveMaxTimeoutMs,
+})
+
 const defaultProxyDispatcherDependencies: ProxyDispatcherDependencies = {
-  // Normal quota-paced polls are about fifteen seconds apart; the four-second default reconnects every poll.
-  create: (url) =>
-    new Undici.ProxyAgent({ uri: url.toString(), keepAliveTimeout: 30_000, keepAliveMaxTimeout: 30_000 }),
+  create: (url) => new Undici.ProxyAgent(alpacaProxyAgentOptions(url)),
   destroy: (dispatcher) => dispatcher.destroy(),
 }
 
@@ -418,6 +432,26 @@ export const make = (connection: BrokerConnection) =>
     const baseClient = yield* HttpClient.HttpClient
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
     const assetReadNotBefore = yield* Ref.make(0)
+    const checkEntryAssetCooldown: Effect.Effect<void, BrokerReadError> = Effect.gen(function* () {
+      const notBefore = yield* Ref.get(assetReadNotBefore)
+      const now = yield* Clock.currentTimeMillis
+      if (now < notBefore) {
+        yield* recordAlpacaReadOutcome({
+          operation: 'asset-by-symbol',
+          retryPolicy: 'entry-asset',
+          window: classifyQuarterHourWindow(now),
+          outcome: AlpacaReadOutcome.Failed,
+          failureKind: AlpacaReadFailureKind.RateLimited,
+        })
+        return yield* new BrokerReadError({
+          operation: 'asset-by-symbol',
+          kind: BrokerReadErrorKind.RateLimited,
+          message: 'Alpaca asset lookup deferred until the broker quota resets',
+          retryable: true,
+          retryNotBefore: utcInstantFromEpochMillis(notBefore),
+        })
+      }
+    })
 
     const readResponse = <A, E extends Schema.SchemaError | BrokerReadContractFailure>(
       operation: BrokerReadOperation,
@@ -1122,7 +1156,7 @@ export const make = (connection: BrokerConnection) =>
       return statement
     })
 
-    return {
+    const read = {
       account,
       accountConfiguration,
       assetBySymbol,
@@ -1135,4 +1169,6 @@ export const make = (connection: BrokerConnection) =>
       marketCalendar,
       nonTradeActivityStatement,
     } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
+    entryAssetCooldowns.set(read, checkEntryAssetCooldown)
+    return read
   })
