@@ -14,6 +14,7 @@ import { sha256 } from '../hash'
 import { currentEquityUniverse } from '../strategy/intraday-market'
 import { IntradayAlphaSetup, IntradayAlphaSide } from './intraday-alpha-filter'
 import {
+  allocateConcurrentPortfolioRisk,
   allocatePortfolioRisk,
   defaultPortfolioRiskPolicy,
   evaluateIntradayDrawdownThrottle,
@@ -24,6 +25,7 @@ import {
   type PortfolioRiskPolicy,
 } from './portfolio-risk-allocator'
 import { RiskParitySide } from './risk-parity-sizing'
+import { v53PortfolioRiskPolicy } from './v47-equity-policy'
 
 const EQUITY = 100_000_000_000n
 const PRICE = 100_000_000n
@@ -314,6 +316,184 @@ describe('portfolio admissions', () => {
       admitted: false,
       reason: 'EXISTING_LIMIT_BREACH',
     })
+  })
+})
+
+describe('concurrent pre-fill reservations', () => {
+  const batch = (candidates: readonly PortfolioRiskCandidate[]) => ({
+    book: flat(),
+    reservations: [],
+    candidates,
+    drawdown: water(),
+    policy: defaultPortfolioRiskPolicy,
+  })
+  const reserve = (input: Parameters<typeof allocateConcurrentPortfolioRisk>[0]) =>
+    Result.getOrThrow(allocateConcurrentPortfolioRisk(input))
+
+  it('bounds either one-sided fill subset, even if the opposite order never executes', () => {
+    for (const side of [Long, Short]) {
+      const inverse = side === Long ? Short : Long
+      const input = batch([
+        candidate('NVDA', side, PRICE, 150_000n),
+        candidate('AAPL', inverse, PRICE, 150_000n),
+        candidate('SPY', side, PRICE, 150_000n),
+      ])
+      const result = reserve(input)
+      expect(result.decisions.map((d) => d.admitted && d.shares)).toEqual(['200', '200', '100'])
+      expect(result.reservations.map((p) => p.stopRiskMicros)).toEqual(['30000000', '30000000', '15000000'])
+      expect(input.book).toEqual(flat())
+      expect(input.reservations).toEqual([])
+      const first = reserve({ ...input, candidates: input.candidates.slice(0, 2) })
+      const next = reserve({ ...input, candidates: input.candidates.slice(2), reservations: first.reservations })
+      expect(next.reservations).toEqual(result.reservations)
+      expect(first.reservations).toHaveLength(2)
+      expect(Object.isFrozen(next.reservations)).toBe(true)
+      expect(Object.isFrozen(next.reservations[0])).toBe(true)
+    }
+  })
+
+  it('respects free cash even when leveraged v53 buying power could fund more shorts', () => {
+    const input = batch([candidate('NVDA', Short), candidate('AAPL'), candidate('SPY')])
+    const snapshot = { ...input, policy: v53PortfolioRiskPolicy, book: flat(EQUITY, 2n * EQUITY) }
+    const outcomes = (result: ReturnType<typeof reserve>) =>
+      result.decisions.map((d) => (d.admitted ? d.shares : d.reason))
+    expect(outcomes(reserve(snapshot))).toEqual(['666', '1', 'NO_WHOLE_SHARE_CAPACITY'])
+
+    // A settled $10k short adds $10k to cash but locks $15k, leaving $95k before the next order.
+    const held = admit(snapshot.book, candidate('MSFT', Short, PRICE, 1_000_000n, 100n), v53PortfolioRiskPolicy)
+    expect(outcomes(reserve({ ...snapshot, book: held.nextBook }))).toEqual([
+      '633',
+      'NO_WHOLE_SHARE_CAPACITY',
+      'NO_WHOLE_SHARE_CAPACITY',
+    ])
+  })
+
+  it('reserves 150% up front per short, including the odd micro, with no sale proceeds to spend', () => {
+    const odd = PRICE + 1n
+    const input = batch([candidate('NVDA', Short, odd, 1_000_000n, 1n), candidate('SPY', Short, odd)])
+    const shares = (power: bigint) =>
+      reserve({ ...input, book: flat(EQUITY, power) }).decisions.map((d) => (d.admitted ? d.shares : d.reason))
+    expect(shares(150_000_001n)).toEqual(['NO_WHOLE_SHARE_CAPACITY', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(150_000_002n)).toEqual(['1', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(300_000_003n)).toEqual(['1', 'NO_WHOLE_SHARE_CAPACITY'])
+    expect(shares(300_000_004n)).toEqual(['1', '1'])
+    const short = { ...candidate('NVDA', Short), effectiveEntryPriceMicros: '99000000' }
+    const plan = reserve({ ...batch([short, candidate('SPY')]), book: flat(EQUITY, 150_000_000n) })
+    expect(plan.reservations).toMatchObject([{ notionalMicros: '100000000', stopRiskMicros: '2000000' }])
+    expect(plan.decisions[1]).toEqual({ admitted: false, reason: 'NO_WHOLE_SHARE_CAPACITY' })
+  })
+
+  it('counts settled and pending risk, slots, symbols and cluster direction without charging rejected rows', () => {
+    const held = admit(flat(), candidate('NVDA'))
+    const input = {
+      ...batch([
+        candidate('NVDA', Short),
+        candidate('MSFT', Short),
+        candidate('MSFT'),
+        candidate('AAPL', Short),
+        candidate('SPY'),
+        candidate('AMD', Short),
+      ]),
+      book: held.nextBook,
+      policy: { ...defaultPortfolioRiskPolicy, maxAggregateOpenRiskBps: 25 },
+    }
+    const result = reserve(input)
+    expect(result.decisions.map((d) => (d.admitted ? d.shares : d.reason))).toEqual([
+      'SYMBOL_ALREADY_OPEN',
+      '120',
+      'SYMBOL_ALREADY_OPEN',
+      'CLUSTER_LIMIT',
+      '10',
+      'SLOT_LIMIT',
+    ])
+    expect(result.reservations.map((p) => p.symbol)).toEqual(['MSFT', 'SPY'])
+    const short = result.reservations[0]!
+    const next = { ...input, candidates: [candidate('SPY')] }
+    const residual = (stopRiskMicros: string) =>
+      reserve({ ...next, reservations: [{ ...short, stopRiskMicros }] }).decisions[0]
+    expect(residual('129000000')).toMatchObject({ admitted: true, shares: '1' })
+    expect(residual('129000001')).toEqual({ admitted: false, reason: 'NO_WHOLE_SHARE_CAPACITY' })
+    expect(residual('130000001')).toEqual({ admitted: false, reason: 'EXISTING_LIMIT_BREACH' })
+    for (const reservations of [
+      [held.position],
+      [short, short],
+      [{ ...short, stopRiskMicros: '0' }],
+      [{ ...short, stopRiskMicros: '-1' }],
+    ])
+      expect(Result.isFailure(allocateConcurrentPortfolioRisk({ ...next, reservations }))).toBe(true)
+  })
+
+  it('never nets away an existing breach and never allocates while halted, under-collateralized or unprotected', () => {
+    const { position } = admit(flat(), candidate('NVDA', Short))
+    const input = batch([candidate('SPY')])
+    const short = { ...position, notionalMicros: '31000000000' }
+    const policy = { ...defaultPortfolioRiskPolicy, maxPerPositionWeightBps: 4_000 }
+    expect(reserve({ ...input, reservations: [short], policy }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    const zero = { ...position, stopRiskMicros: '0' }
+    expect(
+      Result.isFailure(allocateConcurrentPortfolioRisk({ ...input, book: { ...flat(), positions: [zero] } })),
+    ).toBe(true)
+    expect(reserve({ ...input, drawdown: { ...water(), halted: true } }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'SESSION_HALTED',
+    })
+    expect(reserve({ ...input, book: flat(EQUITY, 1n), reservations: [position] }).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'COLLATERAL_DEFICIT',
+    })
+    expect(reserve(batch([candidate('NVDA', Long, PRICE, 149_999n)])).decisions[0]).toEqual({
+      admitted: false,
+      reason: 'INVALID_STOP',
+    })
+  })
+
+  it('property: every fill subset respects gross, signed net, stop risk and initial collateral', () => {
+    const order = fc.record({
+      symbol: fc.constantFrom<Symbol>('NVDA', 'AMD', 'MSFT', 'NFLX', 'AAPL', 'QQQ', 'SPY'),
+      side: fc.constantFrom(Long, Short),
+      price: fc.bigInt({ min: PRICE, max: 5n * PRICE }),
+      stop: fc.bigInt({ min: 750_000n, max: 5_000_000n }),
+    })
+    fc.assert(
+      fc.property(
+        fc.array(order, { minLength: 1, maxLength: 10 }),
+        fc.bigInt({ min: PRICE, max: EQUITY }),
+        fc.constantFrom(Long, Short),
+        (orders, buyingPower, side) => {
+          const held = admit(flat(), candidate('INTC', side, PRICE, 1_000_000n, 10n))
+          const book = { ...held.nextBook, buyingPowerMicros: buyingPower.toString() }
+          const input = batch(orders.map((o) => candidate(o.symbol, o.side, o.price, o.stop)))
+          const policy = { ...input.policy, maxConcurrentPositions: 4, maxSameDirectionPerCluster: 2 } as const
+          const { reservations } = reserve({ ...input, book, policy })
+          expect(reservations.length).toBeLessThanOrEqual(3)
+          expect(new Set(reservations.map(({ symbol }) => symbol)).size).toBe(reservations.length)
+          for (let mask = 0; mask < 1 << reservations.length; mask++) {
+            let gross = 10n * PRICE
+            let net = side === Short ? -gross : gross
+            let risk = 10_000_000n
+            let funding = 0n
+            for (const [index, p] of reservations.entries()) {
+              if (!(mask & (1 << index))) continue
+              const amount = BigInt(p.notionalMicros)
+              gross += amount
+              net += p.side === Short ? -amount : amount
+              expect(BigInt(p.stopRiskMicros)).toBeGreaterThan(0n)
+              risk += BigInt(p.stopRiskMicros)
+              funding += p.side === Short ? (3n * amount + 1n) / 2n : amount
+            }
+            expect(gross).toBeLessThanOrEqual(60_000_000_000n)
+            expect(net < 0n ? -net : net).toBeLessThanOrEqual(30_000_000_000n)
+            expect(risk).toBeLessThanOrEqual(360_000_000n)
+            expect(funding).toBeLessThanOrEqual(buyingPower)
+            expect(funding).toBeLessThanOrEqual(EQUITY - (side === Long ? 10n : 5n) * PRICE)
+          }
+        },
+      ),
+      { seed: 53_150, numRuns: 300 },
+    )
   })
 })
 

@@ -38,6 +38,7 @@ import {
 } from '../execution/mandate'
 import { legacyCycleClosureSchemaVersion } from '../execution/legacy-wire'
 import { IntentState, OrderStatus, ReconciliationStatus } from '../execution/contracts'
+import { quantityScale } from '../quantity'
 import { type ReconciliationPassResult } from '../reconciler'
 import { type Policy } from '../risk'
 import type { CycleDecisionDocument, ExecutionDecisionDocument } from '../shadow-decision-contract'
@@ -503,6 +504,7 @@ export const ensureExecutionCycleClosure = <R>({
   refreshReconciliation,
   existing,
   exitTarget,
+  forceLiquidate,
 }: {
   readonly input: ObserveAutonomousCycleInput
   readonly preparation: ObserveStartupPreparation
@@ -514,6 +516,7 @@ export const ensureExecutionCycleClosure = <R>({
   readonly refreshReconciliation: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>
   readonly existing: ExecutionCycleClosure | undefined
   readonly exitTarget?: JevExitTarget
+  readonly forceLiquidate?: boolean
 }): Effect.Effect<
   ExecutionCycleClosureResult,
   CycleRunnerError,
@@ -532,6 +535,7 @@ export const ensureExecutionCycleClosure = <R>({
     if (
       observedAt < closeWindow.startAt &&
       exitTarget === undefined &&
+      forceLiquidate !== true &&
       existing?.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5'
     )
       return { _tag: 'Wait', observedAt, waitReason: 'AWAITING_CLOSE_WINDOW' } as const
@@ -1098,6 +1102,8 @@ const executeBoundExecutionCycle = (
             capability,
             closeDue: false,
             closeExpiresAt: closeWindow.expiresAt,
+            minimumProtectionQuantityAtoms: quantityScale,
+            fractionalProtectionSupported: false,
           })
           if (protection._tag === 'PostMutationReconciliation') return protection
           if (protection._tag === 'Step') {
@@ -1106,7 +1112,7 @@ const executeBoundExecutionCycle = (
             closeOnly = true
             break
           }
-          if (protection.exitTarget === undefined)
+          if (protection.exitTarget === undefined && protection.liquidationRequired !== true)
             return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'JEV_POSITION_HELD' }
           const closure = yield* ensureExecutionCycleClosure({
             input,
@@ -1118,7 +1124,8 @@ const executeBoundExecutionCycle = (
             reconcile,
             refreshReconciliation: reconciliation.refresh,
             existing: committedClosure,
-            exitTarget: protection.exitTarget,
+            ...(protection.exitTarget === undefined ? {} : { exitTarget: protection.exitTarget }),
+            ...(protection.liquidationRequired === true ? { forceLiquidate: true } : {}),
           })
           if (closure._tag === 'LegSettled') return { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' }
           if (closure._tag !== 'Close') return closure

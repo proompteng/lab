@@ -5,6 +5,7 @@ import { sha256 } from '../../hash'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
+import { selectStreamingInputs } from './inputs'
 import type { KafkaProjectionCut } from './kafka'
 import { incorporateMarketRecord } from './projection'
 import { compactStreamingProjection } from './query-cut'
@@ -156,6 +157,45 @@ test('legacy quote-only EntryPricing snapshot reproduces identically with empty 
       reproduceStreamingSnapshot(legacy.manifest, Result.getOrThrow(persistIntradayRecordRows(legacy))),
     ),
   ).toEqual(legacy)
+})
+
+test('each boundary rechecks the calendar before source bounds and input selection', () => {
+  const { cut, query } = streamingFixture()
+  const request = structuredClone(query)
+  const selected = Result.getOrThrow(selectStreamingInputs(cut.projection, request))
+  const projection = Result.getOrThrow(compactStreamingProjection(cut, request))
+  const invalidCut = {
+    ...cut,
+    projection: { ...projection, features: new Map() },
+    positions: [...cut.positions].reverse(),
+  }
+  expect(constructStreamingSnapshot(invalidCut, request)).toMatchObject({ failure: { reason: 'watermark' } })
+  expect(compactStreamingProjection(invalidCut, request)).toMatchObject({ failure: { reason: 'watermark' } })
+
+  Object.assign(request.calendar.providerSessions[0]!, { regularCloseAt: request.rangeEndAt })
+  expect(selected.request.calendar).toEqual(query.calendar)
+  const invalidCalendar = {
+    failure: { reason: 'request', message: 'intraday calendar observation hash does not match its normalized content' },
+  }
+  expect(constructStreamingSnapshot({ ...cut, projection }, request)).toMatchObject(invalidCalendar)
+  expect(compactStreamingProjection(invalidCut, request)).toMatchObject(invalidCalendar)
+  expect(selectStreamingInputs(projection, request)).toMatchObject(invalidCalendar)
+})
+
+test('both the original and copied query must satisfy policy before selecting inputs', () => {
+  const { cut, query } = streamingFixture()
+  const invalidPolicy = Object.defineProperty({ ...query }, 'allowSparseExcursionBars', { value: true })
+  const forbidden = {
+    failure: { reason: 'request', message: 'sparse excursion bars require a protection excursion query' },
+  }
+  expect(compactStreamingProjection(cut, invalidPolicy)).toMatchObject(forbidden)
+  expect(constructStreamingSnapshot(cut, invalidPolicy)).toMatchObject(forbidden)
+  const request = Object.defineProperty({ ...query }, 'maximumQuoteAgeMs', { enumerable: false })
+  const missingLimit = {
+    failure: { reason: 'request', message: 'maximum quote age must be between one second and five minutes' },
+  }
+  expect(compactStreamingProjection(cut, request)).toMatchObject(missingLimit)
+  expect(constructStreamingSnapshot(cut, request)).toMatchObject(missingLimit)
 })
 
 test('compaction retains candidate exclusions and rejected, incomplete or unobserved cut failures', () => {

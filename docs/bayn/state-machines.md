@@ -249,6 +249,7 @@ stateDiagram-v2
     Absent --> Complete: OBSERVE [flat]
     Absent --> BlockUnbound: OBSERVE [exceedsPlan]
     Absent --> LiquidateResidual: OBSERVE [exitRequested]
+    Absent --> LiquidateResidual: OBSERVE [nonViableProtection]
     Absent --> WaitApplication: OBSERVE [applicationOnly]
     Absent --> ArmOco: OBSERVE [nativePairAvailable]
     Absent --> ArmStop: OBSERVE

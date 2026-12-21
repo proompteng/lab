@@ -363,6 +363,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir "uv==${UV_VERS
 
 WORKDIR /app/services/agents
 RUN install -o root -g root -m 0755 ./scripts/apply_patch.py /usr/local/bin/apply_patch \
+  && install -o root -g root -m 0755 ./scripts/practice.py /usr/local/bin/pstack-eval \
   && chmod +x ./scripts/agents-shell-entrypoint.sh \
   && chmod +x ./scripts/install-agents-shell-pstack.sh \
   && mkdir -p /workspace /workspace/.agents-shell \

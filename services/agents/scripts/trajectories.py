@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import re
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -27,19 +28,25 @@ FIXES = {
     "denied": "Check scopes and target identity. Do not retry with broader permissions.",
     "unknown_session": "Verify the session still exists after workspace replacement before resuming work.",
     "patch_context": "Read the target range at the current session HEAD, then rebuild only the mismatched hunk.",
-    "unknown_column": "Read the live table schema before generating SQL. Check the selected database and schema.",
+    "unknown_column": "Use target_probe with postgres to verify the database, schema, table and columns before writing SQL.",
     "connection_refused": "Check the destination port, endpoint and listener before retrying.",
     "patch_failed": "Refresh the target file and compare patch context against the session HEAD.",
-    "missing_executable": "Verify the executable and PATH inside the shell image.",
+    "missing_executable": "Check runtime_doctor locally or target_probe in the actual pod and container.",
     "error": "Inspect this tool call in private Grafana for input validation or service errors.",
     "failed": "Review the exit status and stderr in Grafana. Some commands use nonzero exits for expected results.",
 }
 
 
-def query(start, end):
+def query(start, end, subject=None):
+    selector = QUERY
+    if subject is not None:
+        if not re.fullmatch("[a-f0-9]{64}", subject):
+            raise ValueError("Invalid subject hash")
+        selector += f' |= `"subjectHash":"{subject}"`'
+
     params = urlencode(
         {
-            "query": QUERY,
+            "query": selector,
             "start": start,
             "end": end,
             "limit": PAGE,
@@ -50,7 +57,7 @@ def query(start, end):
         [
             "kubectl",
             "--context",
-            "galactic-lan",
+            "in-cluster" if subject else "galactic-lan",
             "-n",
             "observability",
             "--request-timeout=40s",
@@ -80,10 +87,10 @@ def query(start, end):
     )
 
 
-def frames(start, end):
+def frames(start, end, subject=None):
     # Re-read the last timestamp. Loki can split a timestamp across streams.
     for _ in range(100):
-        page = query(start, end)
+        page = query(start, end, subject)
         if len(page) < PAGE:
             yield from (json.loads(line) for _, line in page)
             return
@@ -97,6 +104,16 @@ def frames(start, end):
                 yield json.loads(line)
         start = boundary
     raise RuntimeError("Query exceeded 100 pages. Shorten the window.")
+
+
+def own_frames(rows, subject):
+    # A matching substring in a payload is never proof of ownership.
+    for row in rows:
+        if (
+            row.get("subjectHash") == subject
+            and row.get("tool") != "inspect_trajectories"
+        ):
+            yield row
 
 
 def events(rows, gaps):
@@ -167,7 +184,12 @@ def collect(rows, gaps):
             continue
         # Keep only the receipt fields. Never retain arguments, output or user labels.
         call = calls.setdefault(
-            (owner, cid), {"tool": frame["tool"], "at": frame["ts"]}
+            (owner, cid),
+            {
+                "tool": frame["tool"],
+                "at": frame["ts"],
+                "version": frame.get("catalogVersion", "unknown"),
+            },
         )
         call["at"] = min(call["at"], frame["ts"])
         call["gap"] = call.get("gap", False) or bool(frame.get("captureIncomplete"))
@@ -275,6 +297,7 @@ def summarize(rows, trace=None, listing=False):
         )
         item = {
             "trace": key,
+            "catalog_version": c["version"],
             "job_key": job_key,
             "finished_at": c.get("finished_at"),
             "start_seen": bool(c.get("started")),
@@ -357,6 +380,8 @@ def summarize(rows, trace=None, listing=False):
     return {
         "gaps": gaps,
         "calls": len(calls),
+        "tool_calls": Counter(c["tool"] for c in calls.values()),
+        "catalog_versions": Counter(c["version"] for c in calls.values()),
         "traces": Counter(items[0]["kind"] for items in timelines.values()),
         "replies": Counter(c.get("reply", "missing") for c in calls.values()),
         "jobs": Counter(c["job_status"] for c in calls.values() if "job_status" in c),
@@ -380,19 +405,29 @@ def main():
     mode.add_argument(
         "--list", action="store_true", help="list all traces in this window"
     )
+    parser.add_argument("--subject-hash", help=argparse.SUPPRESS)
+    parser.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
     if not 1 <= args.hours <= 24:
         parser.error("use 1 to 24 hours")
     context = subprocess.check_output(
         ["kubectl", "config", "current-context"], text=True
     ).strip()
-    if context != "galactic-lan":
-        parser.error("expected galactic-lan, no query sent")
+    expected = "in-cluster" if args.subject_hash is not None else "galactic-lan"
+    if context != expected:
+        parser.error(f"expected {expected}, no query sent")
     start = args.end - 3600 * args.hours
     try:
-        result = summarize(
-            frames(start * 10**9, args.end * 10**9), args.trace, args.list
-        )
+        rows = frames(start * 10**9, args.end * 10**9, args.subject_hash)
+        if args.subject_hash is not None:
+            rows = own_frames(rows, args.subject_hash)
+        result = summarize(rows, args.trace, args.list)
+        if args.subject_hash is not None:
+            field = "timeline" if args.trace else "traces" if args.list else "fixes"
+            entries = result[field]
+            stop = args.offset + 25
+            result[field] = entries[args.offset : stop]
+            result["nextOffset"] = stop if stop < len(entries) else None
     except (
         KeyError,
         ValueError,

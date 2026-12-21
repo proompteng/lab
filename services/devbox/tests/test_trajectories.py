@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workstation"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "agents/scripts"))
 import trajectories as audit
 
 
@@ -38,6 +38,23 @@ def split(row):
 
 
 class Trajectories(unittest.TestCase):
+    def test_caller_filter_precedes_fragment_join_and_ignores_self(self):
+        first = event(1, "tool_call_started", {"arguments": {"sessionId": "private"}})
+        other = event(
+            2,
+            "tool_call_finished",
+            {"outcome": "failed", "result": {"stdout": "first"}},
+            owner="second",
+        )
+        own = event(3, "tool_call_finished", {"outcome": "succeeded"})
+        probe = event(4, "tool_call_started", {}, tool="inspect_trajectories")
+        rows = [first, *split(other), own, probe]
+        report = audit.summarize(audit.own_frames(rows, "first"))
+        self.assertEqual(report["calls"], 1)
+        self.assertEqual(report["replies"], {"succeeded": 1})
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(audit.summarize(audit.own_frames(rows, "third"))["calls"], 0)
+
     def test_delayed_failure_and_read_in_same_session(self):
         start = event(
             1,
@@ -85,6 +102,8 @@ class Trajectories(unittest.TestCase):
         rows = [done, last, start, first, last, read, reply, done]
         report = audit.summarize(rows)
         self.assertEqual(report["calls"], 2)
+        self.assertEqual(report["tool_calls"], {"exec": 1, "read": 1})
+        self.assertEqual(report["catalog_versions"], {"unknown": 2})
         self.assertEqual(report["traces"], {"session": 1})
         self.assertEqual(report["jobs"], {"timed_out": 1})
         self.assertEqual(
