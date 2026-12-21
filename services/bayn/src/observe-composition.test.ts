@@ -204,7 +204,6 @@ import {
 import { recoveryFirstCycleNextDelayMs } from './observe-composition/recovery-driver'
 import {
   type MutationAutonomousCycleInput,
-  type ObserveAutonomousCycleInput,
   type RecoveryFirstCycleDriver,
   type RecoveryFirstRuntime,
 } from './observe-composition/model'
@@ -360,7 +359,10 @@ const ownRecoveryFirstCycleInTestProcess: RecoveryFirstCycleDriverOwner = (drive
 }
 
 const makeObserveAutonomousCycleStartup =
-  (input: ObserveAutonomousCycleInput, owner: RecoveryFirstCycleDriverOwner = ownRecoveryFirstCycleInTestProcess) =>
+  (
+    input: Parameters<typeof makeObserveAutonomousCycleStartupProduction>[0],
+    owner: RecoveryFirstCycleDriverOwner = ownRecoveryFirstCycleInTestProcess,
+  ) =>
   (startup: Parameters<ReturnType<typeof makeObserveAutonomousCycleStartupProduction>>[0]) =>
     makeObserveAutonomousCycleStartupProduction(input)(startup).pipe(
       Effect.map((driver) => driver.pipe(Effect.flatMap(owner))),
@@ -6157,6 +6159,7 @@ describe('OBSERVE runtime composition', () => {
     const startup = makeObserveAutonomousCycleStartup(
       {
         accountId,
+        brokerEnvironment: BrokerEnvironment.Sandbox,
         authorityGenerationHash: generationHash,
         reconciliationIntervalMs: 30_000,
         reconciliationPassTimeoutMs: 30_000,
@@ -6275,6 +6278,7 @@ describe('OBSERVE runtime composition', () => {
           }
           const startup = makeObserveAutonomousCycleStartup({
             accountId,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
             authorityGenerationHash: generationHash,
             reconciliationIntervalMs: 100,
             reconciliationPassTimeoutMs: 50,
