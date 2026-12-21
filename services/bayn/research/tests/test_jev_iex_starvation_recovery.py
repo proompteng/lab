@@ -17,6 +17,7 @@ from bayn_research.jev.iex_starvation_recovery import (
     _replay_short_liquidity_gated_portfolio,
     audit_live_fill_slippage_and_bid_depth,
     audit_morning_rth_starvation_matrix,
+    audit_sip_3yr_breadth_and_roi,
     build_v57_typescript_policy_blueprint,
     evaluate_short_liquidity_gate_v2,
     evaluate_trade_anchored_entry_v2,
@@ -908,3 +909,164 @@ def test_format_proof_rejects_incomplete_replays() -> None:
     s3["v7Recovery"]["losoAllComplete"] = False
     _, m3 = format_proof_and_metrics(s3)
     assert m3["verdict"] == "NO_PROMOTION"
+
+    # Empty LOSO mappings (0 candidate trades) -> NO_PROMOTION with None/n/a instead of ValueError
+    s4 = _base_study()
+    s4["v7Recovery"]["loso23d"] = {}
+    s4["v7Recovery"]["losoDelta23d"] = {}
+    s4["v7Recovery"]["loso34d"] = {}
+    p4, m4 = format_proof_and_metrics(s4)
+    assert m4["verdict"] == "NO_PROMOTION"
+    assert m4["minLosoUsd"] is None
+    assert "LOSO 23d min=n/a (min delta=n/a) | LOSO 34d min=n/a" in p4
+    assert "LOSO min delta=n/a" in m4["keyFindings"][2]
+
+
+def test_sip_orb_requires_flatten_exit_and_normalizes_residual_roi(tmp_path: Path) -> None:
+    sip_dir = tmp_path / "sip-multiyear"
+    sip_dir.mkdir(parents=True)
+    # Regular session 2026-11-16 (EST, 09:30 ET = 14:30 UTC, close 16:00 ET -> cm=390, flatten bar = 385)
+    (sip_dir / "calendar_2024_2026.json").write_text(
+        json.dumps([{"date": "2026-11-16", "open": "09:30", "close": "16:00"}]),
+        encoding="utf-8",
+    )
+    # Truncated TSLA session: bars 0..31 only, breakout above ORB high at bar 30, entry at bar 31, no cm-5 bar.
+    lines: list[str] = []
+    for m in range(30):
+        hh = 14 + (30 + m) // 60
+        mm = (30 + m) % 60
+        lines.append(f"TSLA\t2026-11-16T{hh:02d}:{mm:02d}:00Z\t100.0\t100.2\t99.8\t100.0\t1000\n")
+    # Bar 30 breaks high (100.5 > 100.2); bar 31 enters at 100.5 and closes +98bp higher at 101.49.
+    lines.append("TSLA\t2026-11-16T15:00:00Z\t100.0\t100.6\t100.0\t100.5\t1000\n")
+    lines.append("TSLA\t2026-11-16T15:01:00Z\t100.5\t101.5\t100.5\t101.49\t1000\n")
+    with gzip.open(sip_dir / "alpaca_sip_1m_rth_bayn21_20240102_20261125.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.writelines(lines)
+
+    sm_half = {
+        "symbols": {
+            "TSLA": {"passRateV47_50bpPct": 25.0, "passRateV52_250bpPct": 40.0, "passRateV57_TradeTapePct": 50.0}
+        }
+    }
+    vr = {
+        "v7Ladder23d": {
+            "LIVE_V56_90PCT_IEX_BID_GATE": {"dailyUsd": 0.0},
+            "V57_NBBO_TRADE_TAPE": {"dailyUsd": 100.0},
+        }
+    }
+    res_half = audit_sip_3yr_breadth_and_roi(tmp_path, sm_half, vr)
+    tsla_orb = res_half["symbols"]["TSLA"]
+    assert tsla_orb["orb30Trades"] == 0
+    assert tsla_orb["orb30IncompleteSessions"] == 1
+    assert "TSLA" not in res_half["sipPositiveMegaCaps"]
+    # 50% observed eligibility at $100/d -> 50% missing implies $100/d incremental (NOT $50/d)
+    assert res_half["roiComparison"]["sipUpperBoundIncrementalDailyUsd"] == 100.0
+
+    # Zero observed eligibility -> None (no division by zero or formatter crash)
+    sm_zero = {
+        "symbols": {
+            "TSLA": {
+                "medianSpreadBpsHft23d": None,
+                "passRateV47_50bpPct": 0.0,
+                "passRateV52_250bpPct": 0.0,
+                "passRateV57_TradeTapePct": 0.0,
+                "failurePct": {"spreadGt250bp": 100.0, "noFreshTrade10s": 100.0},
+                "medianAnchorErrorBps": {"tradeAgeLe5s": None, "spreadGt250bp": None},
+                "iexDisplayedBidDepth": {"passRate15kPct": None},
+            }
+        }
+    }
+    res_zero = audit_sip_3yr_breadth_and_roi(tmp_path, sm_zero, vr)
+    assert res_zero["roiComparison"]["sipUpperBoundIncrementalDailyUsd"] is None
+
+    study = {
+        "vaultDigests": {
+            "compoundManifestSha256": "a" * 64,
+            "wave6LedgerSha256": "b" * 64,
+            "hftManifestSha256": "c" * 64,
+        },
+        "liveFillAudit": {
+            "totalEquityFills": 0,
+            "matchedFillsCount": 0,
+            "bySpreadBucket": {},
+            "sellLimitByIexBidCoverage": {},
+        },
+        "starvationMatrix": sm_zero,
+        "v7Recovery": {
+            "parityRawV7_34d": {"dailyUsd": 0.0, "trades": 0, "sharpe": 0.0, "maxDrawdownUsd": 0.0},
+            "parityRawV7_23d": {"dailyUsd": 0.0, "trades": 0, "sharpe": 0.0, "maxDrawdownUsd": 0.0},
+            "v6Comparison23d": {
+                "live90PctIexBidGate": {"dailyUsd": 0.0},
+                "v57TradeTape": {"dailyUsd": 0.0},
+                "deltaUsd": 0.0,
+            },
+            "shortBidDepthKillAudit23d": {
+                "totalShorts": 0,
+                "killedBy90PctGate": 0,
+                "killedSharePct": 0.0,
+                "killedShortsPnlUsd": 0.0,
+                "killedShortsDailyUsd": 0.0,
+            },
+            "v7Ladder34d": {
+                k: {
+                    "complete": True,
+                    "dailyUsd": 0.0,
+                    "trades": 0,
+                    "sharpe": 0.0,
+                    "maxDrawdownUsd": 0.0,
+                    "winRate": 0.0,
+                }
+                for k in (
+                    "LIVE_V56_90PCT_IEX_BID_GATE",
+                    "IEX_BID_GATE_50PCT",
+                    "IEX_BID_GATE_25PCT",
+                    "IEX_BID_GATE_10PCT",
+                    "V57_NBBO_TRADE_TAPE",
+                )
+            },
+            "v7Ladder23d": {
+                k: {
+                    "complete": True,
+                    "dailyUsd": 0.0,
+                    "trades": 0,
+                    "sharpe": 0.0,
+                    "maxDrawdownUsd": 0.0,
+                    "winRate": 0.0,
+                }
+                for k in (
+                    "LIVE_V56_90PCT_IEX_BID_GATE",
+                    "IEX_BID_GATE_50PCT",
+                    "IEX_BID_GATE_25PCT",
+                    "IEX_BID_GATE_10PCT",
+                    "V57_NBBO_TRADE_TAPE",
+                )
+            },
+            "costStress23d": {},
+            "costStress34d": {},
+            "regimeSplits": {},
+            "loso23d": {},
+            "loso34d": {},
+            "losoDelta23d": {},
+            "losoAllComplete": True,
+            "allReplaysComplete": True,
+            "antiOverfit": {
+                "bootstrap23d": {"pPositive": 0.0, "ci95LowUsd": 0.0, "ci95HighUsd": 0.0},
+                "bootstrap34d": {"pPositive": 0.0, "ci95LowUsd": 0.0, "ci95HighUsd": 0.0},
+                "permP23d": 1.0,
+                "permP34d": 1.0,
+                "cscvPbo": {
+                    "twoArm23dMean": None,
+                    "twoArm23dSortino": None,
+                    "twoArm23dSharpe": None,
+                    "fiveArm23dMean": None,
+                },
+            },
+            "tailRisk34d": {"allGatesPass": False},
+            "tailRisk23d": {"allGatesPass": False},
+            "peakConcurrentSlots34d": 0,
+        },
+        "sip3yrBreadthAndRoi": res_zero,
+    }
+    p_zero, m_zero = format_proof_and_metrics(study)
+    assert m_zero["verdict"] == "NO_PROMOTION"
+    assert "n/a (0% observed eligibility)" in p_zero
+    assert "n/a (0% observed eligibility)" in m_zero["keyFindings"][4]

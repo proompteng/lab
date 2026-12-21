@@ -2694,6 +2694,7 @@ def audit_sip_3yr_breadth_and_roi(
 
     sym_daily_dv: dict[str, list[float]] = defaultdict(list)
     orb_eod: dict[str, list[tuple[float, float, float, float, float]]] = defaultdict(list)
+    orb_incomplete: Counter[str] = Counter()
     cur_key: tuple[str, str] | None = None
     cur_bars: list[tuple[int, float, float, float, float, float]] = []
 
@@ -2748,8 +2749,12 @@ def audit_sip_3yr_breadth_and_roi(
                 xpx = max(b[1], spx)
                 break
         if xpx is None:
-            lk = max((k for k in by_m if entry_m <= k <= cm - 5), default=entry_m)
-            xpx = by_m[lk][4]
+            # Require the observed flatten-time bar (cm - 5); never close at an earlier truncated bar.
+            flatten_bar = by_m.get(cm - 5)
+            if flatten_bar is None:
+                orb_incomplete[sym] += 1
+                return
+            xpx = flatten_bar[4]
         gbps = side * (xpx - epx) / epx * 1e4
         orb_eod[sym].append((gbps, gbps - 4.0, gbps - 6.0, gbps - 10.0, stop_bps))
 
@@ -2783,6 +2788,7 @@ def audit_sip_3yr_breadth_and_roi(
             "days": len(dvs),
             "meanAdvUsdM": round(float(np.mean(dvs)) / 1e6, 1) if dvs else 0.0,
             "orb30Trades": len(tr),
+            "orb30IncompleteSessions": orb_incomplete[sym],
             "orb30GrossBps": round(float(np.mean([x[0] for x in tr])), 2) if tr else 0.0,
             "orb30Net2Bps": round(float(np.mean([x[1] for x in tr])), 2) if tr else 0.0,
             "orb30Net3Bps": round(float(np.mean([x[2] for x in tr])), 2) if tr else 0.0,
@@ -2794,7 +2800,10 @@ def audit_sip_3yr_breadth_and_roi(
     # Quantify remaining starvation delta between software v57 (IEX trade tape) and 100% SIP availability
     sm_syms = starvation_matrix["symbols"]
     sip_positive_megacaps = [
-        sym for sym in MEGA_CAP_ADV_TIER_SYMBOLS if per_symbol.get(sym, {}).get("orb30Net2Bps", -999.0) > 0.0
+        sym
+        for sym in MEGA_CAP_ADV_TIER_SYMBOLS
+        if per_symbol.get(sym, {}).get("orb30Trades", 0) > 0
+        and per_symbol.get(sym, {}).get("orb30Net2Bps", -999.0) > 0.0
     ]
     residual_miss_pct = {
         sym: round(100.0 - sm_syms[sym]["passRateV57_TradeTapePct"], 2)
@@ -2814,10 +2823,13 @@ def audit_sip_3yr_breadth_and_roi(
     v57_23d_daily = float(v7_recovery["v7Ladder23d"]["V57_NBBO_TRADE_TAPE"]["dailyUsd"])
     base_23d_daily = float(v7_recovery["v7Ladder23d"]["LIVE_V56_90PCT_IEX_BID_GATE"]["dailyUsd"])
     delta_sw_v57_daily = v57_23d_daily - base_23d_daily
-    # Conservative residual SIP upside estimate from remaining missed minutes on 23d V57 replay
-    # (upper-bound theoretical if missed minutes converted at identical edge density).
-    residual_frac = max(0.0, 1.0 - mean_v57_eligible_pct / 100.0)
-    sip_theoretical_upper_bound_daily = round(v57_23d_daily * residual_frac, 2)
+    # Normalize observed earnings by the observed eligible fraction before scaling to the missing fraction
+    # (identical-edge-density theoretical upper bound; None when observed eligibility is 0%).
+    eligible_frac = mean_v57_eligible_pct / 100.0
+    residual_frac = max(0.0, 1.0 - eligible_frac)
+    sip_theoretical_upper_bound_daily: float | None = (
+        round(v57_23d_daily * residual_frac / eligible_frac, 2) if eligible_frac > 0.0 else None
+    )
 
     return {
         "symbols": per_symbol,
@@ -2919,9 +2931,12 @@ def format_proof_and_metrics(
     c34 = vr["v7Ladder34d"]["V57_NBBO_TRADE_TAPE"]
     delta_23 = round(c23["dailyUsd"] - b23["dailyUsd"], 2)
     delta_34 = round(c34["dailyUsd"] - b34["dailyUsd"], 2)
-    min_loso_23 = min(vr["loso23d"].values())
-    min_loso_delta_23 = min(vr["losoDelta23d"].values())
-    min_loso_34 = min(vr["loso34d"].values())
+    loso23_vals = list(vr["loso23d"].values())
+    loso_delta23_vals = list(vr["losoDelta23d"].values())
+    loso34_vals = list(vr["loso34d"].values())
+    min_loso_23: float | None = min(loso23_vals) if loso23_vals else None
+    min_loso_delta_23: float | None = min(loso_delta23_vals) if loso_delta23_vals else None
+    min_loso_34: float | None = min(loso34_vals) if loso34_vals else None
 
     tail34_gates = _tail_gate_summary(vr["tailRisk34d"])
     tail23_gates = _tail_gate_summary(vr["tailRisk23d"])
@@ -2951,6 +2966,7 @@ def format_proof_and_metrics(
         and tail34_ok
         and tail23_ok
         and (pbo_mean_23 is None or pbo_mean_23 < 0.25)
+        and min_loso_delta_23 is not None
         and min_loso_delta_23 > 0
         else "NO_PROMOTION"
     )
@@ -3081,6 +3097,11 @@ def format_proof_and_metrics(
         if eg_audit
         else "   v57 entry gate (23d): n/a"
     )
+    min_loso_23_str = f"${min_loso_23:+.2f}/d" if min_loso_23 is not None else "n/a"
+    min_loso_delta_23_str = f"${min_loso_delta_23:+.2f}/d" if min_loso_delta_23 is not None else "n/a"
+    min_loso_34_str = f"${min_loso_34:+.2f}/d" if min_loso_34 is not None else "n/a"
+    sip_ub = roi["sipUpperBoundIncrementalDailyUsd"]
+    sip_ub_str = f"+${sip_ub:.2f}/d" if sip_ub is not None else "n/a (0% observed eligibility)"
     lines.extend(
         [
             "",
@@ -3091,8 +3112,7 @@ def format_proof_and_metrics(
             f"   34d delta: ${delta_34:+.2f}/d | boot P(>0)={b34_ao['pPositive']:.4f} | perm p={ao['permP34d']:.5f}",
             f"   CSCV PBO (S=8): 2-arm 23d Mean={pbo_mean_23}, Sortino={pbo['twoArm23dSortino']}, "
             f"Sharpe={pbo['twoArm23dSharpe']} | 5-arm 23d Mean={pbo['fiveArm23dMean']}",
-            f"   LOSO 23d min=${min_loso_23:+.2f}/d (min delta=${min_loso_delta_23:+.2f}/d) "
-            f"| LOSO 34d min=${min_loso_34:+.2f}/d",
+            f"   LOSO 23d min={min_loso_23_str} (min delta={min_loso_delta_23_str}) | LOSO 34d min={min_loso_34_str}",
             f"   Tail/FINRA gates: 34d={tail34_ok} | 23d={tail23_ok} | replaysComplete={replays_complete} | "
             f"peakSlots={vr['peakConcurrentSlots34d']}",
             eg_line,
@@ -3113,7 +3133,7 @@ def format_proof_and_metrics(
             f"   SIP-positive ORB30 mega-caps (2024-2026 @2bp/side): {', '.join(sip['sipPositiveMegaCaps'])}",
             f"   Software v57 ($0/mo): +${roi['softwareV57DailyRecovery23dUsd']:.2f}/d rescued on live IEX",
             f"   /v2/sip ($99/mo = ${roi['torghutWsSipDailyCostUsd']:.2f}/d): theoretical residual upper-bound "
-            f"+${roi['sipUpperBoundIncrementalDailyUsd']:.2f}/d + consolidated OFI quote quality",
+            f"{sip_ub_str} + consolidated OFI quote quality",
             "",
             "   Top 1m SIP ORB30-EOD (2024-2026) symbols:",
         ]
@@ -3204,7 +3224,7 @@ def format_proof_and_metrics(
             f"v57 TradeAnchoredEntryPolicyV2 + ShortLiquidityGatePolicyV2 rescues +${delta_23:.2f}/d (23d: "
             f"${b23['dailyUsd']:+.2f} -> ${c23['dailyUsd']:+.2f}/d, boot P>0={b23_ao['pPositive']:.4f}, "
             f"perm p={ao['permP23d']:.4f}, 2-arm CSCV Mean PBO={pbo_mean_23}, "
-            f"LOSO min delta=${min_loso_delta_23:+.2f}/d) and +${delta_34:.2f}/d (34d: "
+            f"LOSO min delta={min_loso_delta_23_str}) and +${delta_34:.2f}/d (34d: "
             f"${b34['dailyUsd']:+.2f} -> ${c34['dailyUsd']:+.2f}/d), passing all tail-risk/FINRA margin gates "
             f"(34d={tail34_ok}, 23d={tail23_ok})."
         ),
@@ -3220,7 +3240,7 @@ def format_proof_and_metrics(
         ),
         (
             f"Software v57 ($0/mo) rescues +${delta_23:.2f}/d immediately; activating /v2/sip ($99/mo = "
-            f"${SIP_DAILY_COST_USD:.2f}/d) carries +${roi['sipUpperBoundIncrementalDailyUsd']:.2f}/d theoretical "
+            f"${SIP_DAILY_COST_USD:.2f}/d) carries {sip_ub_str} theoretical "
             "residual upper-bound on 1m eligibility plus full consolidated NBBO quotes for the 10s CKS OFI gate."
         ),
     ]
