@@ -1293,6 +1293,7 @@ class V57ActiveTradeRef:
     entry_price_usd: float
     notional_usd: float
     risk_usd: float
+    net_pnl_usd: float = 0.0
 
 
 def _trade_bp_used(notional_usd: float, direction: int) -> float:
@@ -1461,9 +1462,13 @@ def simulate_xenon_sessions(
         sess_slip = 0.0
         sess_fees = 0.0
         sess_net = 0.0
+        sess_v57_net = 0.0
         sess_peak_equity = equity_usd
         sess_halted = False
         v57_today = priority_v57_trades_by_date.get(d, ()) if priority_v57_trades_by_date is not None else ()
+        v57_releases_by_min: dict[int, float] = defaultdict(float)
+        for _t in v57_today:
+            v57_releases_by_min[_t.exit_minute + 1] += _t.net_pnl_usd
 
         sess_peak_gross = 0.0
         sess_peak_bp = 0.0
@@ -1473,17 +1478,29 @@ def simulate_xenon_sessions(
         sess_peak_net_abs = 0.0
         sess_peak_pos = 0
 
+        def _update_hwm_and_halt(cur_eq: float) -> None:
+            nonlocal sess_peak_equity, sess_halted
+            if cur_eq > sess_peak_equity:
+                sess_peak_equity = cur_eq
+            if (
+                enforce_v7_limits
+                and sess_peak_equity > 0.0
+                and (sess_peak_equity - cur_eq) / sess_peak_equity >= hard_halt_frac
+            ):
+                sess_halted = True
+
         def _close_pos(
             sym: str,
             exit_m: int,
             exit_px: float,
             reason: str,
             is_stop: bool,
+            v57_net_now: float,
             _d: str = d,
             _rec: bool = is_recorded,
             _open_pos: dict[str, _OpenXenonPos] = open_pos,
         ) -> None:
-            nonlocal sess_gross, sess_slip, sess_fees, sess_net, sess_peak_equity, sess_halted
+            nonlocal sess_gross, sess_slip, sess_fees, sess_net
             pos = _open_pos.pop(sym)
             entry_notional = pos.shares * pos.entry_price_usd
             exit_notional = pos.shares * exit_px
@@ -1495,15 +1512,7 @@ def simulate_xenon_sessions(
             sess_slip += slip_usd
             sess_fees += fees_usd
             sess_net += net_pnl
-            cur_eq = equity_usd + sess_net
-            if cur_eq > sess_peak_equity:
-                sess_peak_equity = cur_eq
-            if (
-                enforce_v7_limits
-                and sess_peak_equity > 0.0
-                and (sess_peak_equity - cur_eq) / sess_peak_equity >= hard_halt_frac
-            ):
-                sess_halted = True
+            _update_hwm_and_halt(equity_usd + sess_net + v57_net_now)
             if _rec:
                 all_trades.append(
                     XenonExecutedTrade(
@@ -1541,6 +1550,12 @@ def simulate_xenon_sessions(
             decision_minutes.add(p2_exit_min)
 
         for m in range(total_min):
+            # 0) Apply priority v57 settlements at their causal release boundary (exit_minute + 1).
+            rel_pnl = v57_releases_by_min.get(m)
+            if rel_pnl:
+                sess_v57_net += rel_pnl
+                _update_hwm_and_halt(equity_usd + sess_net + sess_v57_net)
+
             # 1) Execute pending exits from prior decision minute at bar open m.
             if pending_exits:
                 for sym in list(pending_exits):
@@ -1550,7 +1565,7 @@ def simulate_xenon_sessions(
                     bar = sess.bars_by_sym.get(sym, {}).get(m)
                     if bar is not None and bar.open > 0.0:
                         reason = pending_exits.pop(sym)
-                        _close_pos(sym, m, bar.open, reason, False)
+                        _close_pos(sym, m, bar.open, reason, False, sess_v57_net)
 
             # 2) Execute hard flatten / max-hold exits at bar open m.
             for sym in list(open_pos):
@@ -1559,7 +1574,7 @@ def simulate_xenon_sessions(
                     bar = sess.bars_by_sym.get(sym, {}).get(m)
                     if bar is not None and bar.open > 0.0:
                         reason = "HARD_FLATTEN" if m >= flatten_min else "TIME_EXIT"
-                        _close_pos(sym, m, bar.open, reason, False)
+                        _close_pos(sym, m, bar.open, reason, False, sess_v57_net)
 
             # 3) Execute pending entries from prior decision minute at bar open m.
             if pending_enters:
@@ -1704,9 +1719,9 @@ def simulate_xenon_sessions(
                     continue
                 pos.last_mark_usd = bar.close
                 if pos.direction == 1 and bar.low <= pos.stop_price_usd:
-                    _close_pos(sym, m, min(bar.open, pos.stop_price_usd), "STOP", True)
+                    _close_pos(sym, m, min(bar.open, pos.stop_price_usd), "STOP", True, sess_v57_net)
                 elif pos.direction == -1 and bar.high >= pos.stop_price_usd:
-                    _close_pos(sym, m, max(bar.open, pos.stop_price_usd), "STOP", True)
+                    _close_pos(sym, m, max(bar.open, pos.stop_price_usd), "STOP", True, sess_v57_net)
 
             # 6) Emit planner signals at completed decision minutes (executed at m+1 open).
             if m in decision_minutes:
@@ -2350,6 +2365,7 @@ def _build_v57_active_refs(trades: Sequence[SimulatedTrade]) -> dict[str, list[V
                 entry_price_usd=t.fill_price_usd,
                 notional_usd=t.notional_usd,
                 risk_usd=t.risk_usd,
+                net_pnl_usd=t.net_pnl_usd,
             )
         )
     return dict(by_date)

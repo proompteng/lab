@@ -762,3 +762,54 @@ def test_study2_rejects_incomplete_replays() -> None:
         _compute_window_synergy([d], {d: 0.0}, [], complete_res, incomplete_res, 92_905.77, 20.0)
     with pytest.raises(ValueError, match="incomplete"):
         _compute_window_synergy([d], {d: 0.0}, [], complete_res, complete_res, 92_905.77, 20.0, v57_complete=False)
+
+
+def test_shared_halt_includes_v57_settlements_at_release_boundary() -> None:
+    sessions = _build_full_synthetic_sessions(n_days=7)
+    probe = simulate_xenon_sessions(sessions, DEFAULT_XENON_V2D_POLICY, equity_usd=92_905.77, enforce_v7_limits=True)
+    target_d = next(t.session_date for t in probe.trades if t.entry_minute >= 11)
+    # Priority v57 trade exits at m=10 (released at m=11) with -$5,000 loss (>400bp on $92,905.77).
+    v57_loss = {
+        target_d: [
+            V57ActiveTradeRef(
+                session_date=target_d,
+                symbol="TSLA",
+                direction=1,
+                entry_minute=1,
+                exit_minute=10,
+                shares=100,
+                entry_price_usd=100.0,
+                notional_usd=10_000.0,
+                risk_usd=500.0,
+                net_pnl_usd=-5_000.0,
+            )
+        ]
+    }
+    res_no_loss = simulate_xenon_sessions(
+        sessions,
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=92_905.77,
+        enforce_v7_limits=True,
+        hard_halt_drawdown_bps=400.0,
+        priority_v57_trades_by_date={
+            target_d: [replace(v57_loss[target_d][0], net_pnl_usd=0.0)],
+        },
+    )
+    res_with_loss = simulate_xenon_sessions(
+        sessions,
+        DEFAULT_XENON_V2D_POLICY,
+        equity_usd=92_905.77,
+        enforce_v7_limits=True,
+        hard_halt_drawdown_bps=400.0,
+        priority_v57_trades_by_date=v57_loss,
+    )
+    # Any Xenon entry after release_minute=11 (e.g. m=30 or m=181) must be halted by v57 loss.
+    post_release_trades_no_loss = [t for t in res_no_loss.trades if t.session_date == target_d and t.entry_minute >= 11]
+    post_release_trades_loss = [t for t in res_with_loss.trades if t.session_date == target_d and t.entry_minute >= 11]
+    assert len(post_release_trades_no_loss) >= 1
+    assert post_release_trades_loss == []
+    assert res_with_loss.budget_rejects > res_no_loss.budget_rejects
+    # Xenon's own daily_pnl must not double-count v57's -$5,000 loss.
+    assert res_with_loss.daily_pnl[target_d] == pytest.approx(
+        sum(t.net_pnl_usd for t in res_with_loss.trades if t.session_date == target_d)
+    )
