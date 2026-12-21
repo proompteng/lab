@@ -3,10 +3,12 @@ import {
   Cause,
   Clock,
   Config,
+  type Duration,
   Effect,
   FileSystem,
   Layer,
   Logger,
+  Option,
   Redacted,
   Schema,
   SchemaIssue,
@@ -36,6 +38,7 @@ import {
   maxBars,
   maxQuotes,
   renderShadowReport,
+  type ShadowParityReport,
 } from '@/tools/market-data/sip-vs-iex-shadow-core'
 
 const usage =
@@ -121,7 +124,7 @@ const readSession = (date: IsoDate) =>
 // Use HTTP GET and fixed parameterized SELECTs. The SQL client's interruption path sends KILL QUERY;
 // this verifier never sends command-mode SQL, including on cancellation.
 const identityColumns = `provider, feed, delay_class, source_topic, universe_id, universe_symbol_hash, symbol, schema_version`
-const utcColumn = (column: string) => `concat(replaceOne(toString(${column}), ' ', 'T'), 'Z')`
+const utcColumn = (column: string) => `concat(replaceOne(toString(${column}, 'UTC'), ' ', 'T'), 'Z')`
 const interval = (column: string, precision: 3 | 9) => `
   ${column} >= parseDateTime64BestEffort({open:String}, ${precision}, 'UTC')
   AND ${column} < parseDateTime64BestEffort({close:String}, ${precision}, 'UTC')`
@@ -147,7 +150,7 @@ const queries = {
     FORMAT JSONEachRow`,
 } as const
 
-const readArchive = (session: typeof ShadowSessionSchema.Type) =>
+const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration.Input = '20 minutes') =>
   Effect.gen(function* () {
     const endpoint = yield* Config.Redacted('BAYN_CLICKHOUSE_URL')
     const username = yield* Config.Redacted('BAYN_CLICKHOUSE_USERNAME')
@@ -207,14 +210,80 @@ const readArchive = (session: typeof ShadowSessionSchema.Type) =>
         )
       }).pipe(
         Effect.scoped,
-        Effect.timeout('20 minutes'),
-        Effect.catchTag('TimeoutError', () => failure(`ClickHouse ${kind} read exceeded 20 minutes`)),
+        Effect.timeout(timeout),
+        Effect.catchTag('TimeoutError', () => failure(`ClickHouse ${kind} read exceeded timeout`)),
       )
     }
     yield* query('bars')
     yield* query('quotes')
     return yield* Effect.fromResult(comparison.finish())
   })
+
+const redactHttpHeaders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+    Effect.provideService(Headers.CurrentRedactedNames, [
+      'authorization',
+      'cookie',
+      'set-cookie',
+      'apca-api-key-id',
+      'apca-api-secret-key',
+      'x-clickhouse-user',
+      'x-clickhouse-key',
+    ]),
+  )
+
+const hasClickhouseConfig = Effect.gen(function* () {
+  const endpoint = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_URL'))
+  const username = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_USERNAME'))
+  const password = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_PASSWORD'))
+  return (
+    Option.isSome(endpoint) &&
+    Option.isSome(username) &&
+    Option.isSome(password) &&
+    Redacted.value(endpoint.value).trim() !== '' &&
+    Redacted.value(username.value).trim() !== '' &&
+    Redacted.value(password.value).trim() !== ''
+  )
+})
+
+export const readSipShadowParityReport = (
+  session: typeof ShadowSessionSchema.Type,
+  options?: { readonly timeout?: Duration.Input },
+) =>
+  Effect.gen(function* () {
+    const validated = yield* decodeSession(session).pipe(
+      Effect.mapError((error) => schemaFailure('Invalid SIP shadow session', error)),
+    )
+    return yield* readArchive(validated, options?.timeout ?? '20 minutes')
+  }).pipe(redactHttpHeaders)
+
+export type OptionalSipShadowParityResult =
+  | { readonly status: 'unconfigured' }
+  | { readonly status: 'ok'; readonly report: ShadowParityReport }
+  | { readonly status: 'unavailable'; readonly reason: string }
+
+export const tryReadSipShadowParityReport = (
+  session: typeof ShadowSessionSchema.Type,
+  options?: { readonly timeout?: Duration.Input },
+): Effect.Effect<OptionalSipShadowParityResult, never, HttpClient.HttpClient> =>
+  hasClickhouseConfig.pipe(
+    Effect.flatMap((configured) =>
+      configured
+        ? readSipShadowParityReport(session, { timeout: options?.timeout ?? '45 seconds' }).pipe(
+            Effect.map((report): OptionalSipShadowParityResult => ({ status: 'ok', report })),
+          )
+        : Effect.succeed<OptionalSipShadowParityResult>({ status: 'unconfigured' }),
+    ),
+    Effect.catch(
+      (error): Effect.Effect<OptionalSipShadowParityResult> =>
+        Effect.succeed({
+          status: 'unavailable',
+          reason:
+            error._tag === 'ShadowParityError' ? error.message : `SIP shadow parity reader failed (${error._tag})`,
+        }),
+    ),
+  )
 
 const maxFixtureBytes = 64 * 1024 * 1024
 const parseFixture = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown), { reportInput: false })
@@ -265,18 +334,7 @@ export const runShadowVerifier = (argv: readonly string[]) =>
         : yield* readFixture(args.fixture, args.session)
     yield* print(renderShadowReport(report, args.format ?? ReportFormat.Markdown))
     if (!report.gate.pass) return yield* failure('SIP shadow promotion gate failed; see scorecard on stdout')
-  }).pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-    Effect.provideService(Headers.CurrentRedactedNames, [
-      'authorization',
-      'cookie',
-      'set-cookie',
-      'apca-api-key-id',
-      'apca-api-secret-key',
-      'x-clickhouse-user',
-      'x-clickhouse-key',
-    ]),
-  )
+  }).pipe(redactHttpHeaders)
 
 if (import.meta.main)
   NodeRuntime.runMain(

@@ -1,12 +1,17 @@
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { ConfigProvider, Console, Effect, Result, Schema } from 'effect'
+import { TestClock } from 'effect/testing'
+import { FetchHttpClient, HttpClientResponse } from 'effect/http'
+import { sipTopics } from '@/src/market-data/sip/provenance'
+import { sipUniverse } from '@/src/market-data/sip/universe'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { HttpClient } from 'effect/http'
 import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
+import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
@@ -1034,4 +1039,321 @@ test('an unavailable consolidated feed leaves the exact PAPER audit intact and f
     netRealizedMicros: original.metrics.netRealizedMicros,
     sip: { status: 'unavailable', reason: 'config' },
   })
+})
+
+test('marketDrift matches identical minutes across ISO fractional formats and reports conflicts honestly', () => {
+  const [result] = analyzeProfitability(
+    wrap({
+      ...session,
+      market: {
+        quotes: [],
+        bars: [
+          { symbol: 'QQQ', at: '2026-11-27T14:30:00Z', feed: 'iex', closeMicros: '500050000' },
+          { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'sip', closeMicros: '500000000' },
+          { symbol: 'QQQ', at: '2026-11-27T14:31:00.000Z', feed: 'iex', closeMicros: '500000000' },
+          { symbol: 'QQQ', at: '2026-11-27T14:31:00.000Z', feed: 'sip', closeMicros: '500050000' },
+          { symbol: 'QQQ', at: '2026-11-27T14:31:00Z', feed: 'sip', closeMicros: '500060000' },
+          { symbol: 'SMH', at: '2026-11-27T14:30:00.000Z', feed: 'iex', closeMicros: '250000000' },
+        ],
+      },
+    }),
+  ).sessions
+  expect(result?.marketDrift).toEqual([
+    {
+      symbol: 'QQQ',
+      samples: 1,
+      meanBps: 1,
+      medianBps: 1,
+      absolute: { samples: 1, meanBps: 1, medianBps: 1 },
+      unmatchedMinutes: 0,
+      conflictingMinutes: 1,
+    },
+    {
+      symbol: 'SMH',
+      samples: 0,
+      meanBps: null,
+      medianBps: null,
+      absolute: { samples: 0, meanBps: null, medianBps: null },
+      unmatchedMinutes: 1,
+      conflictingMinutes: 0,
+    },
+  ])
+})
+
+test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires SIP shadow parity receipts', async () => {
+  const withIexBars: Session = {
+    ...healthy,
+    fills: [],
+    market: {
+      quotes: [],
+      bars: [
+        { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'iex', closeMicros: '500050000' },
+        { symbol: 'QQQ', at: '2026-11-27T14:31:00.000Z', feed: 'iex', closeMicros: '500100000' },
+      ],
+    },
+  }
+  const makePassingSipReceipt = () => {
+    const emptyStats = { count: 1, median: 1, p75: 1, p95: 1 }
+    const feed = {
+      expectedBars: 210,
+      barCount: 210,
+      barCoverage: 1,
+      quoteCount: 1,
+      spreadBps: emptyStats,
+      crossedQuotes: 0,
+      lockedQuotes: 0,
+      oneSidedQuotes: 0,
+      staleQuotes: 0,
+      staleQuoteRate: 0,
+      barIngestLatencyMs: emptyStats,
+      quoteIngestLatencyMs: emptyStats,
+    }
+    const checks = [
+      'sip-universe',
+      ...['QQQ', 'SMH', 'XLK', ...sipUniverse.benchmarks].map((symbol) => `sip-bar-coverage:${symbol}`),
+      'sip-crossed-quotes',
+      'sip-quote-ingest-latency',
+      ...['QQQ', 'SMH', 'XLK'].map((symbol) => `sip-median-spread:${symbol}`),
+    ].map((id) => ({ id, pass: true, criterion: id, actual: 1 }))
+    return {
+      schemaVersion: 'bayn.sip-shadow-parity-report.v1' as const,
+      session: { date: session.date, openAt: session.calendar.openAt, closeAt: session.calendar.closeAt },
+      expectedMinutes: 210,
+      universe: {
+        id: sipUniverse.id,
+        expectedHash: sipUniverse.symbolHash,
+        observedHash: sipUniverse.symbolHash,
+        observedCount: sipUniverse.all73.length,
+        missing: [],
+        unexpected: [],
+        mismatchedSipRows: 0,
+      },
+      gate: { pass: true, checks },
+      pooled: {
+        iex: { ...feed, expectedBars: 73 * 210 },
+        sip: { ...feed, expectedBars: 73 * 210 },
+        barCloseDivergenceBps: emptyStats,
+      },
+      commonSymbolSpreads: {
+        symbols: ['QQQ'],
+        iex: emptyStats,
+        sip: emptyStats,
+        medianSpreadCompressionBps: 2,
+      },
+      bySymbol: ['QQQ', 'SMH', 'XLK', ...sipUniverse.benchmarks].map((symbol) => ({
+        symbol,
+        iex: feed,
+        sip: feed,
+        barCloseDivergenceBps: emptyStats,
+        medianSpreadCompressionBps: 2,
+      })),
+    }
+  }
+  const data = {
+    input: wrap(withIexBars),
+    clocks: undefined,
+    overnightCash: null,
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: [],
+      windowFilledIntents: { overall: 0, byStrategySymbol: [] },
+    },
+    daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
+  }
+  const makeHttp = (chResponse: (url: URL) => Response) =>
+    HttpClient.make((request, url) => {
+      if (url.hostname === 'data.alpaca.markets' && url.pathname === '/v2/stocks/bars') {
+        expect(url.searchParams.get('feed')).toBe('sip')
+        expect(url.searchParams.get('adjustment')).toBe('raw')
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              bars: {
+                QQQ: [
+                  { t: '2026-11-27T14:30:00Z', o: 500, h: 501, l: 499, c: 500, vw: 500, v: 10000 },
+                  { t: '2026-11-27T14:31:00Z', o: 500, h: 501, l: 499, c: 500.05, vw: 500, v: 10000 },
+                ],
+              },
+              next_page_token: null,
+              feed: 'sip',
+              adjustment: 'raw',
+              timeframe: '1Min',
+            }),
+          ),
+        )
+      }
+      if (url.hostname === 'data.alpaca.markets' && url.pathname === '/v2/stocks/quotes') {
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ quotes: {}, next_page_token: null })))
+      }
+      return Effect.succeed(HttpClientResponse.fromWeb(request, chResponse(url)))
+    })
+
+  // 1) Explicit receipts.sip PASS + Alpaca SIP 1m drift enrichment
+  const explicit = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date, sip: makePassingSipReceipt() }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp(() => new Response('', { status: 500 })),
+      ),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(explicit.scorecard.sessions[0]?.iexSipDrift).toEqual([
+    {
+      symbol: 'QQQ',
+      samples: 2,
+      meanBps: 0.99995,
+      medianBps: 0.99995,
+      absolute: { samples: 2, meanBps: 0.99995, medianBps: 0.99995 },
+      unmatchedMinutes: 0,
+      conflictingMinutes: 0,
+    },
+  ])
+  expect(explicit.scorecard.sessions[0]?.sip).toMatchObject({
+    gate: Gate.Pass,
+    blockingChecks: [],
+    observedSymbols: 73,
+    pooledBarCoverage: 1,
+    medianSpreadCompressionBps: 2,
+  })
+
+  // 2) Automatic ClickHouse read returning 0 SIP rows produces honest FAIL (not INCOMPLETE)
+  const fromEmptyCh = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
+          BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
+          BAYN_CLICKHOUSE_USERNAME: 'reader',
+          BAYN_CLICKHOUSE_PASSWORD: 'secret',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp((url) => {
+          expect(url.searchParams.get('param_sipTopic')).toBeOneOf([sipTopics.bars, sipTopics.quotes])
+          return new Response('')
+        }),
+      ),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(fromEmptyCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Fail)
+  expect(fromEmptyCh.scorecard.sessions[0]?.sip.blockingChecks).toContain('sip-universe')
+
+  // 3) Configured ClickHouse outage preserves structured unavailable reason on intraday.sipShadow
+  const fromFailedCh = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
+          BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
+          BAYN_CLICKHOUSE_USERNAME: 'reader',
+          BAYN_CLICKHOUSE_PASSWORD: 'secret',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp(() => new Response('secret-password-marker', { status: 500 })),
+      ),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(fromFailedCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Incomplete)
+  expect(fromFailedCh.intraday).toMatchObject({
+    sipShadow: { status: 'unavailable', reason: expect.stringContaining('HTTP 500') },
+  })
+  expect(JSON.stringify(fromFailedCh.intraday)).not.toContain('secret-password-marker')
+
+  // 4) Partial retained SIP bars still enrich missing minutes, and Alpaca bar failures surface on intraday.sipBars
+  const partialSip: Session = {
+    ...withIexBars,
+    market: {
+      quotes: [],
+      bars: [
+        ...withIexBars.market.bars,
+        { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'sip', closeMicros: '500000000' },
+      ],
+    },
+  }
+  const enrichedPartial = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(
+        scorePaperDay(
+          { sessionDate: healthy.date, sip: makePassingSipReceipt() },
+          { ...data, input: wrap(partialSip) },
+        ),
+      ),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp(() => new Response('', { status: 500 })),
+      ),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(enrichedPartial.scorecard.sessions[0]?.iexSipDrift).toEqual([
+    {
+      symbol: 'QQQ',
+      samples: 2,
+      meanBps: 0.99995,
+      medianBps: 0.99995,
+      absolute: { samples: 2, meanBps: 0.99995, medianBps: 0.99995 },
+      unmatchedMinutes: 0,
+      conflictingMinutes: 0,
+    },
+  ])
+
+  const failedBars = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date, sip: makePassingSipReceipt() }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response('secret-bar-body', { status: 403 }))),
+        ),
+      ),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(failedBars.intraday).toMatchObject({
+    sipBars: { status: 'unavailable', reason: expect.stringContaining('HTTP 403') },
+  })
+  expect(JSON.stringify(failedBars.intraday)).not.toContain('secret-bar-body')
 })
