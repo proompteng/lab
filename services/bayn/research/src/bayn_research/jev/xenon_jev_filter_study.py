@@ -2202,14 +2202,14 @@ def run_full_study(
             primary_joins, lambda j: j.proposal.p_min2 >= 0.70, dates_34d, use_bundle=False
         ),
         "cal_only_ev_gt_0": _split_metrics(
-            primary_joins, lambda j: (j.cal_ev_r is not None and j.cal_ev_r > 0.0), dates_34d, use_bundle=False
+            primary_joins, lambda j: j.cal_ev_r is not None and j.cal_ev_r > 0.0, dates_34d, use_bundle=False
         ),
         "cal_only_ev_ge_median": _split_metrics(
-            primary_joins, lambda j: (j.cal_ev_r is not None and j.cal_ev_r >= ev_median), dates_34d, use_bundle=False
+            primary_joins, lambda j: j.cal_ev_r is not None and j.cal_ev_r >= ev_median, dates_34d, use_bundle=False
         ),
         "target_obstructed_le_030": _split_metrics(
             [j for j in primary_joins if j.target_obstructed is not None],
-            lambda j: (j.target_obstructed is not None and j.target_obstructed <= 0.30),
+            lambda j: j.target_obstructed is not None and j.target_obstructed <= 0.30,
             dates_34d,
             use_bundle=False,
         ),
