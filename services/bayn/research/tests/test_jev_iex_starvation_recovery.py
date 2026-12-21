@@ -552,3 +552,359 @@ def test_gated_replay_parity_and_exact_planned_shares() -> None:
     )
     assert seen_shares == [25]
     assert gated.replay.trade_count == ref.replay.trade_count
+
+
+def test_tight_quote_native_passthrough_and_zero_size_rejection() -> None:
+    # Tight <= 5bp quote with positive displayed size passes natively even with no fresh trade print.
+    dec = evaluate_trade_anchored_entry_v2(
+        _obs(
+            symbol="NVDA",
+            quote_bid_micros=399_980_000,
+            quote_ask_micros=400_020_000,
+            quote_bid_size=100,
+            quote_ask_size=100,
+            trade_price_micros=None,
+            trade_event_at_ms=None,
+            trade_5s_high_micros=None,
+            trade_5s_low_micros=None,
+            trade_5s_count=0,
+            stop_price_micros=398 * USD,
+            take_profit_price_micros=404 * USD,
+        )
+    )
+    assert dec.admitted is True
+    assert dec.recovered_from_wide_or_missing_iex_quote is False
+    assert dec.clamped_to_displayed_quote is True
+    assert dec.entry_limit_price_micros == 400_020_000
+
+    # Tight quote with zero displayed size fails closed natively (matching runtime.ts:667).
+    dec_zero = evaluate_trade_anchored_entry_v2(
+        _obs(
+            symbol="NVDA",
+            quote_bid_micros=399_980_000,
+            quote_ask_micros=400_020_000,
+            quote_bid_size=0,
+            quote_ask_size=100,
+            trade_price_micros=None,
+            trade_event_at_ms=None,
+            trade_5s_high_micros=None,
+            trade_5s_low_micros=None,
+            trade_5s_count=0,
+        )
+    )
+    assert dec_zero.admitted is False
+    assert dec_zero.rejection_reason == "ZERO_DISPLAYED_QUOTE_SIZE"
+
+
+def test_multi_bucket_partial_sell_limit_fills_use_per_fill_vwap(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    hft = tmp_path / "hft"
+    (bundle / "live-pg").mkdir(parents=True)
+    hft.mkdir(parents=True)
+
+    # Single SELL LIMIT order for 100 shares filled in two separate 5s buckets 10s apart.
+    with gzip.open(bundle / "live-pg/orders_live.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "broker_order_id\tintent_id\tsymbol\tside\torder_type\ttime_in_force\tquantity_atoms\tfilled_quantity_atoms\tlimit_price_micros\tstop_price_micros\tstatus\tbroker_updated_at\n"
+        )
+        fh.write(
+            "o_part\ti1\tTSLA\tSELL\tLIMIT\tDAY\t100000000000\t100000000000\t399000000\t\tFILLED\t2026-11-16T14:35:15Z\n"
+        )
+
+    # Fill 1: 40sh @ $400.00 in 14:35:00 bucket (5s VWAP $400.00 -> 0.0bp)
+    # Fill 2: 60sh @ $401.00 in 14:35:10 bucket (5s VWAP $401.00 -> 0.0bp)
+    # Naive order-avg ($400.60) vs first-fill VWAP ($400.00) would wrongly give -15.0bp!
+    with gzip.open(bundle / "live-pg/fills_live.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "fill_id\tbroker_order_id\tintent_id\tsymbol\tside\tquantity_atoms\tprice_atoms\tfee_micros\tsource_timestamp\n"
+        )
+        fh.write("f1\to_part\ti1\tTSLA\tSELL\t40000000000\t400000000000\t0\t2026-11-16T14:35:01.000Z\n")
+        fh.write("f2\to_part\ti1\tTSLA\tSELL\t60000000000\t401000000000\t0\t2026-11-16T14:35:11.000Z\n")
+
+    (bundle / "live-pg/slippage_daily.tsv").write_text(
+        "session_date\tsymbol\tside\tstrategy_name\tstrategy_parameter_schema_version\tfill_count\ttotal_notional_micros\ttotal_fill_fee_micros\tlimit_benchmark_fill_count\tlimit_price_improvement_bps\treference_benchmark_fill_count\treference_slippage_bps\tlimit_price_improvement_micros\tlimit_benchmark_notional_micros\treference_slippage_micros\treference_benchmark_notional_micros\n",
+        encoding="utf-8",
+    )
+    with gzip.open(hft / "hft_5s_quotes_ofi_20261111_20261218.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "symbol\tbucket_5s_utc\tquote_count\tfirst_bid\tfirst_ask\tlast_bid\tlast_ask\tlast_bid_sz\tlast_ask_sz\tavg_bid_sz\tavg_ask_sz\tmin_spread_bps\tmed_spread_bps\tp95_spread_bps\tcks_ofi_5s\n"
+        )
+        fh.write("TSLA\t2026-11-16T14:35:00Z\t5\t390\t410\t390\t410\t50\t50\t50\t50\t500\t500\t500\t0\n")
+        fh.write("TSLA\t2026-11-16T14:35:10Z\t5\t391\t411\t391\t411\t50\t50\t50\t50\t500\t500\t500\t0\n")
+    with gzip.open(hft / "hft_5s_trades_20261111_20261218.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "symbol\tbucket_5s_utc\ttrade_count\topen_px\thigh_px\tlow_px\tclose_px\tvolume\tvwap\tmax_trade_sz\tuptick_vol\tdowntick_vol\n"
+        )
+        fh.write("TSLA\t2026-11-16T14:35:00Z\t3\t400.0\t400.0\t400.0\t400.0\t120\t400.00\t50\t60\t60\n")
+        fh.write("TSLA\t2026-11-16T14:35:10Z\t3\t401.0\t401.0\t401.0\t401.0\t120\t401.00\t50\t60\t60\n")
+
+    fa = audit_live_fill_slippage_and_bid_depth(bundle, hft)
+    cov = fa["sellLimitByIexBidCoverage"]["0.25-0.90"]
+    assert cov["n"] == 1
+    assert cov["vs5sVwap"]["n"] == 1
+    assert cov["vs5sVwap"]["meanBps"] == 0.0
+
+
+def test_entry_gate_fn_filters_both_long_and_short_proposals() -> None:
+    d = "2026-11-16"
+    bars = {
+        ("NVDA", d): {
+            m: MinuteBar(open=100.0, high=100.5, low=99.5, close=100.0, volume=100.0, vwap=100.0) for m in range(5, 390)
+        }
+    }
+    p_long = JevProposalRecord(
+        proposal_id="p_long",
+        session_date=d,
+        decision_minute=10.1,
+        entry_minute=11,
+        symbol="NVDA",
+        cluster="SEMICONDUCTORS",
+        direction=1,
+        setup="SUPPORT_RECLAIM",
+        model_version="jev-1.13.0",
+        entry_proxy_usd=100.0,
+        stop_price_usd=99.5,
+        target_price_usd=101.0,
+        stop_bps=50.0,
+        target_bps=100.0,
+        raw_rr=2.0,
+        spread_bps=2.0,
+        setup_noul=0.85,
+        stop_noul=0.85,
+        target_obstructed_noul=0.1,
+        p_min2=0.85,
+        prior_bar_volume=100.0,
+        dir_gap_bps=0.0,
+        qqq_align_bps=0.0,
+        pm_align_bps=0.0,
+        pm_range_bps=0.0,
+        pm_volume=0.0,
+        pm_break=0.0,
+        joint_confirm_sum=1.7,
+        stop_above_half=True,
+        modeled_rr=2.0,
+        composite_rank=0.85,
+        passes_v53_structural=True,
+    )
+    p_short = JevProposalRecord(
+        proposal_id="p_short",
+        session_date=d,
+        decision_minute=10.1,
+        entry_minute=11,
+        symbol="NVDA",
+        cluster="SEMICONDUCTORS",
+        direction=-1,
+        setup="RESISTANCE_REJECTION",
+        model_version="jev-1.13.0",
+        entry_proxy_usd=100.0,
+        stop_price_usd=100.5,
+        target_price_usd=99.0,
+        stop_bps=50.0,
+        target_bps=100.0,
+        raw_rr=2.0,
+        spread_bps=2.0,
+        setup_noul=0.85,
+        stop_noul=0.85,
+        target_obstructed_noul=0.1,
+        p_min2=0.85,
+        prior_bar_volume=100.0,
+        dir_gap_bps=0.0,
+        qqq_align_bps=0.0,
+        pm_align_bps=0.0,
+        pm_range_bps=0.0,
+        pm_volume=0.0,
+        pm_break=0.0,
+        joint_confirm_sum=1.7,
+        stop_above_half=True,
+        modeled_rr=2.0,
+        composite_rank=0.85,
+        passes_v53_structural=True,
+    )
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=92_905.77,
+        max_concurrent_positions=4,
+        max_gross_weight=2.5,
+        max_net_weight=1.6667,
+        max_position_weight=1.5,
+        max_open_risk_bps=375.0,
+        max_same_dir_per_cluster=2,
+        risk_budget_bps=166.67,
+        hard_halt_drawdown_bps=400.0,
+        slippage_bps_per_side=2.0,
+        max_participation_rate=0.25,
+        enable_flow_exhaustion_gate=False,
+        enable_breadth_gate=False,
+        buying_power_multiplier=4.0,
+    )
+    seen_ids: list[str] = []
+
+    def _deny_all(_d: str, p: JevProposalRecord) -> bool:
+        seen_ids.append(p.proposal_id)
+        return False
+
+    res = _replay_short_liquidity_gated_portfolio(
+        {d: [p_long, p_short]}, [d], bars, lambda _d, _p: 1.0, cfg, entry_gate_fn=_deny_all
+    )
+    assert set(seen_ids) == {"p_long", "p_short"}
+    assert res.replay.trade_count == 0
+    assert res.replay.skip_counts["TRADE_ANCHORED_ENTRY_V2"] == 2
+
+
+def test_format_proof_rejects_incomplete_replays() -> None:
+    def _base_study() -> dict:
+        return {
+            "vaultDigests": {
+                "compoundManifestSha256": "a" * 64,
+                "wave6LedgerSha256": "b" * 64,
+                "hftManifestSha256": "c" * 64,
+            },
+            "liveFillAudit": {
+                "totalEquityFills": 10,
+                "matchedFillsCount": 10,
+                "bySpreadBucket": {
+                    "<=5bp": {
+                        "n": 10,
+                        "medianSpreadBps": 2.0,
+                        "vs5sVwap": {"n": 10, "meanBps": 0.5, "medianBps": 0.4, "p90Bps": 1.0},
+                        "vsIexTouch": {"n": 10, "meanBps": -0.5, "medianBps": 0.0, "p90Bps": 1.0},
+                    }
+                },
+                "sellLimitByIexBidCoverage": {},
+            },
+            "starvationMatrix": {
+                "symbols": {
+                    "TSLA": {
+                        "medianSpreadBpsHft23d": 80.0,
+                        "passRateV47_50bpPct": 25.0,
+                        "passRateV52_250bpPct": 75.0,
+                        "passRateV57_TradeTapePct": 98.0,
+                        "failurePct": {"spreadGt250bp": 10.0, "noFreshTrade10s": 12.0},
+                        "medianAnchorErrorBps": {"tradeAgeLe5s": 2.5, "spreadGt250bp": 4.0},
+                        "iexDisplayedBidDepth": {"passRate15kPct": 100.0},
+                    }
+                }
+            },
+            "v7Recovery": {
+                "parityRawV7_34d": {"dailyUsd": 477.34, "trades": 66, "sharpe": 7.14, "maxDrawdownUsd": 584.25},
+                "parityRawV7_23d": {"dailyUsd": 568.50, "trades": 56, "sharpe": 7.43, "maxDrawdownUsd": 466.72},
+                "v6Comparison23d": {
+                    "live90PctIexBidGate": {"dailyUsd": 141.08},
+                    "v57TradeTape": {"dailyUsd": 350.00},
+                    "deltaUsd": 208.92,
+                },
+                "shortBidDepthKillAudit23d": {
+                    "totalShorts": 40,
+                    "killedBy90PctGate": 29,
+                    "killedSharePct": 72.5,
+                    "killedShortsPnlUsd": 11145.69,
+                    "killedShortsDailyUsd": 484.60,
+                },
+                "v7Ladder34d": {
+                    k: {
+                        "complete": True,
+                        "dailyUsd": d,
+                        "trades": 50,
+                        "sharpe": 6.0,
+                        "maxDrawdownUsd": 500.0,
+                        "winRate": 0.55,
+                    }
+                    for k, d in (
+                        ("LIVE_V56_90PCT_IEX_BID_GATE", 165.81),
+                        ("IEX_BID_GATE_50PCT", 280.0),
+                        ("IEX_BID_GATE_25PCT", 400.0),
+                        ("IEX_BID_GATE_10PCT", 460.0),
+                        ("V57_NBBO_TRADE_TAPE", 477.34),
+                    )
+                },
+                "v7Ladder23d": {
+                    k: {
+                        "complete": True,
+                        "dailyUsd": d,
+                        "trades": 40,
+                        "sharpe": 6.0,
+                        "maxDrawdownUsd": 466.72,
+                        "winRate": 0.60,
+                    }
+                    for k, d in (
+                        ("LIVE_V56_90PCT_IEX_BID_GATE", 107.97),
+                        ("IEX_BID_GATE_50PCT", 250.0),
+                        ("IEX_BID_GATE_25PCT", 420.0),
+                        ("IEX_BID_GATE_10PCT", 520.0),
+                        ("V57_NBBO_TRADE_TAPE", 568.50),
+                    )
+                },
+                "costStress23d": {
+                    "2bp": {
+                        "baseline90PctUsd": 107.97,
+                        "v57Usd": 568.50,
+                        "deltaUsd": 460.53,
+                        "baselineComplete": True,
+                        "v57Complete": True,
+                    }
+                },
+                "costStress34d": {
+                    "2bp": {
+                        "baseline90PctUsd": 165.81,
+                        "v57Usd": 477.34,
+                        "deltaUsd": 311.53,
+                        "baselineComplete": True,
+                        "v57Complete": True,
+                    }
+                },
+                "regimeSplits": {},
+                "loso23d": {"NVDA": 241.0},
+                "loso34d": {"NVDA": 149.14},
+                "losoDelta23d": {"NVDA": 120.0},
+                "losoAllComplete": True,
+                "allReplaysComplete": True,
+                "antiOverfit": {
+                    "bootstrap23d": {"pPositive": 0.97, "ci95LowUsd": 10.0, "ci95HighUsd": 900.0},
+                    "bootstrap34d": {"pPositive": 0.96, "ci95LowUsd": 5.0, "ci95HighUsd": 650.0},
+                    "permP23d": 0.01,
+                    "permP34d": 0.02,
+                    "cscvPbo": {
+                        "twoArm23dMean": 0.0,
+                        "twoArm23dSortino": 0.0,
+                        "twoArm23dSharpe": 0.0,
+                        "fiveArm23dMean": 0.0,
+                    },
+                },
+                "tailRisk34d": {"allGatesPass": True},
+                "tailRisk23d": {"allGatesPass": True},
+                "peakConcurrentSlots34d": 3,
+            },
+            "sip3yrBreadthAndRoi": {
+                "symbols": {},
+                "sipPositiveMegaCaps": ["NVDA"],
+                "meanMegaCapEligibilityPct": {
+                    "v47_50bp": 60.0,
+                    "v52_250bp": 83.0,
+                    "v57_tradeTape": 98.0,
+                    "consolidatedSip": 100.0,
+                },
+                "roiComparison": {
+                    "softwareV57DailyRecovery23dUsd": 460.53,
+                    "torghutWsSipDailyCostUsd": 4.71,
+                    "sipUpperBoundIncrementalDailyUsd": 9.26,
+                },
+            },
+        }
+
+    # Candidate ladder arm incomplete -> NO_PROMOTION
+    s1 = _base_study()
+    s1["v7Recovery"]["v7Ladder23d"]["V57_NBBO_TRADE_TAPE"]["complete"] = False
+    p1, m1 = format_proof_and_metrics(s1)
+    assert m1["verdict"] == "NO_PROMOTION"
+    assert "replaysComplete=False" in p1
+
+    # Cost stress incomplete -> NO_PROMOTION
+    s2 = _base_study()
+    s2["v7Recovery"]["costStress34d"]["2bp"]["v57Complete"] = False
+    _, m2 = format_proof_and_metrics(s2)
+    assert m2["verdict"] == "NO_PROMOTION"
+
+    # LOSO incomplete -> NO_PROMOTION
+    s3 = _base_study()
+    s3["v7Recovery"]["losoAllComplete"] = False
+    _, m3 = format_proof_and_metrics(s3)
+    assert m3["verdict"] == "NO_PROMOTION"

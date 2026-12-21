@@ -290,6 +290,39 @@ class TradeAnchoredEntryPolicyV2:
 
 
 @dataclass(frozen=True)
+class TradeAnchoredQuoteAnchorV2Observation:
+    symbol: str
+    feed: str
+    observed_at_ms: int
+    quote_bid_micros: int | None
+    quote_ask_micros: int | None
+    quote_event_at_ms: int | None
+    trade_price_micros: int | None
+    trade_event_at_ms: int | None
+    trade_5s_high_micros: int | None
+    trade_5s_low_micros: int | None
+    trade_5s_count: int
+    completed_bar_close_micros: int
+    prior_1m_volume_shares: int
+    quote_bid_size: int | None = None
+    quote_ask_size: int | None = None
+
+
+@dataclass(frozen=True)
+class TradeAnchoredQuoteAnchorV2Decision:
+    admitted: bool
+    rejection_reason: str | None
+    anchor_price_micros: int | None
+    displayed_iex_spread_bps_micros: int | None
+    trade_to_close_drift_bps_micros: int | None
+    trade_5s_range_bps_micros: int | None
+    has_valid_fresh_quote: bool
+    wide_iex: bool
+    native_tight_quote_passthrough: bool
+    recovered_from_wide_or_missing_iex_quote: bool
+
+
+@dataclass(frozen=True)
 class TradeAnchoredEntryV2Observation:
     symbol: str
     side: EntrySide
@@ -298,15 +331,17 @@ class TradeAnchoredEntryV2Observation:
     quote_bid_micros: int | None
     quote_ask_micros: int | None
     quote_event_at_ms: int | None
-    trade_price_micros: int
-    trade_event_at_ms: int
-    trade_5s_high_micros: int
-    trade_5s_low_micros: int
+    trade_price_micros: int | None
+    trade_event_at_ms: int | None
+    trade_5s_high_micros: int | None
+    trade_5s_low_micros: int | None
     trade_5s_count: int
     completed_bar_close_micros: int
     prior_1m_volume_shares: int
     stop_price_micros: int
     take_profit_price_micros: int
+    quote_bid_size: int | None = None
+    quote_ask_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -324,6 +359,178 @@ class TradeAnchoredEntryV2Decision:
 
 
 DEFAULT_TRADE_ANCHORED_POLICY_V2 = TradeAnchoredEntryPolicyV2()
+
+
+def evaluate_trade_anchored_quote_anchor_v2(
+    obs: TradeAnchoredQuoteAnchorV2Observation,
+    policy: TradeAnchoredEntryPolicyV2 = DEFAULT_TRADE_ANCHORED_POLICY_V2,
+) -> TradeAnchoredQuoteAnchorV2Decision:
+    """Shared quote/tape screening mirroring ``trading-signals.ts:256-258`` and ``runtime.ts:664-667``.
+
+    Tight fresh quotes within ``baseline_flat_spread_cap_bps`` (<= 5bp) with positive displayed size
+    (when provided) pass natively without requiring a fresh trade print, drift, or 5s trade range.
+    Wide, stale, or missing quotes must pass the full mega-cap active-tape guards.
+    """
+
+    def _reject_anchor(
+        reason: str,
+        *,
+        spread_bps: int | None = None,
+        drift_bps: int | None = None,
+        range_bps: int | None = None,
+        has_q: bool = False,
+        wide: bool = True,
+    ) -> TradeAnchoredQuoteAnchorV2Decision:
+        return TradeAnchoredQuoteAnchorV2Decision(
+            admitted=False,
+            rejection_reason=reason,
+            anchor_price_micros=None,
+            displayed_iex_spread_bps_micros=spread_bps,
+            trade_to_close_drift_bps_micros=drift_bps,
+            trade_5s_range_bps_micros=range_bps,
+            has_valid_fresh_quote=has_q,
+            wide_iex=wide,
+            native_tight_quote_passthrough=False,
+            recovered_from_wide_or_missing_iex_quote=False,
+        )
+
+    if obs.feed != policy.feed:
+        return _reject_anchor("FEED_MISMATCH")
+
+    # Validate quote if present; missing/wide quote may only be bypassed on active mega-cap tape.
+    has_valid_fresh_quote = False
+    spread_bps_micros: int | None = None
+    wide_iex = True
+    bid = obs.quote_bid_micros
+    ask = obs.quote_ask_micros
+    if bid is not None and ask is not None and obs.quote_event_at_ms is not None:
+        if bid <= 0 or ask <= 0 or bid > ask:
+            return _reject_anchor("CROSSED_OR_INVALID_QUOTE")
+        q_age = obs.observed_at_ms - obs.quote_event_at_ms
+        if q_age < 0:
+            return _reject_anchor("FUTURE_QUOTE")
+        if q_age <= policy.maximum_quote_age_ms:
+            has_valid_fresh_quote = True
+            spread = ask - bid
+            twice_mid = ask + bid
+            spread_bps_micros = _bps_micros_floor(2 * spread, twice_mid)
+            wide_iex = spread * 2 * BPS_SCALE > policy.baseline_flat_spread_cap_bps * twice_mid
+
+    # Mirror live runtime.ts:664-667 / trading-signals.ts:256-258 tight-quote native passthrough.
+    has_positive_displayed_size = (obs.quote_bid_size is None or obs.quote_bid_size > 0) and (
+        obs.quote_ask_size is None or obs.quote_ask_size > 0
+    )
+    if has_valid_fresh_quote and not wide_iex:
+        if not has_positive_displayed_size:
+            return _reject_anchor(
+                "ZERO_DISPLAYED_QUOTE_SIZE",
+                spread_bps=spread_bps_micros,
+                has_q=True,
+                wide=False,
+            )
+        return TradeAnchoredQuoteAnchorV2Decision(
+            admitted=True,
+            rejection_reason=None,
+            anchor_price_micros=None,
+            displayed_iex_spread_bps_micros=spread_bps_micros,
+            trade_to_close_drift_bps_micros=None,
+            trade_5s_range_bps_micros=None,
+            has_valid_fresh_quote=True,
+            wide_iex=False,
+            native_tight_quote_passthrough=True,
+            recovered_from_wide_or_missing_iex_quote=False,
+        )
+
+    is_excluded_sparse = obs.symbol in policy.excluded_sparse_symbols
+    is_mega_cap = obs.symbol in policy.mega_cap_adv_tier_symbols and not is_excluded_sparse
+    exceeds_default_cap = (
+        not has_valid_fresh_quote
+        or bid is None
+        or ask is None
+        or (ask - bid) * 2 * BPS_SCALE > policy.default_max_displayed_iex_spread_bps * (ask + bid)
+    )
+
+    if exceeds_default_cap:
+        if is_excluded_sparse:
+            return _reject_anchor("EXCLUDED_SPARSE_SYMBOL", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+        if not (is_mega_cap and policy.allow_spread_bypass_on_active_tape):
+            reason = "STALE_OR_MISSING_QUOTE" if not has_valid_fresh_quote else "DISPLAYED_IEX_SPREAD_EXCEEDS_CEILING"
+            return _reject_anchor(reason, spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+
+    if obs.trade_price_micros is None or obs.trade_price_micros <= 0:
+        return _reject_anchor("INVALID_TRADE_PRICE", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+    if obs.trade_event_at_ms is None:
+        return _reject_anchor("STALE_TRADE", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+    t_age = obs.observed_at_ms - obs.trade_event_at_ms
+    if t_age < 0:
+        return _reject_anchor("FUTURE_TRADE", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+    if t_age > policy.maximum_trade_age_ms:
+        return _reject_anchor("STALE_TRADE", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+
+    if obs.completed_bar_close_micros <= 0:
+        return _reject_anchor("INVALID_BAR_CLOSE_PRICE", spread_bps=spread_bps_micros, has_q=has_valid_fresh_quote)
+    drift_diff = abs(obs.trade_price_micros - obs.completed_bar_close_micros)
+    drift_bps_micros = _bps_micros_floor(drift_diff, obs.completed_bar_close_micros)
+    if drift_diff * BPS_SCALE > policy.maximum_trade_to_bar_close_drift_bps * obs.completed_bar_close_micros:
+        return _reject_anchor(
+            "TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP",
+            spread_bps=spread_bps_micros,
+            drift_bps=drift_bps_micros,
+            has_q=has_valid_fresh_quote,
+        )
+
+    if (
+        obs.trade_5s_high_micros is None
+        or obs.trade_5s_low_micros is None
+        or obs.trade_5s_high_micros < obs.trade_5s_low_micros
+        or obs.trade_5s_low_micros <= 0
+    ):
+        return _reject_anchor(
+            "INVALID_TRADE_RANGE",
+            spread_bps=spread_bps_micros,
+            drift_bps=drift_bps_micros,
+            has_q=has_valid_fresh_quote,
+        )
+    t_range = obs.trade_5s_high_micros - obs.trade_5s_low_micros
+    range_bps_micros = _bps_micros_floor(t_range, obs.trade_price_micros)
+    if exceeds_default_cap:
+        if obs.trade_5s_count < policy.minimum_5s_trade_count_for_bypass:
+            return _reject_anchor(
+                "INSUFFICIENT_TRADE_TAPE_COUNT",
+                spread_bps=spread_bps_micros,
+                drift_bps=drift_bps_micros,
+                range_bps=range_bps_micros,
+                has_q=has_valid_fresh_quote,
+            )
+        if obs.prior_1m_volume_shares < policy.minimum_prior_1m_volume_shares_for_bypass:
+            return _reject_anchor(
+                "LOW_PRIOR_BAR_VOLUME",
+                spread_bps=spread_bps_micros,
+                drift_bps=drift_bps_micros,
+                range_bps=range_bps_micros,
+                has_q=has_valid_fresh_quote,
+            )
+    if t_range * BPS_SCALE > policy.maximum_5s_trade_range_bps * obs.trade_price_micros:
+        return _reject_anchor(
+            "TRADE_TAPE_RANGE_EXCEEDS_CAP",
+            spread_bps=spread_bps_micros,
+            drift_bps=drift_bps_micros,
+            range_bps=range_bps_micros,
+            has_q=has_valid_fresh_quote,
+        )
+
+    return TradeAnchoredQuoteAnchorV2Decision(
+        admitted=True,
+        rejection_reason=None,
+        anchor_price_micros=obs.trade_price_micros,
+        displayed_iex_spread_bps_micros=spread_bps_micros,
+        trade_to_close_drift_bps_micros=drift_bps_micros,
+        trade_5s_range_bps_micros=range_bps_micros,
+        has_valid_fresh_quote=has_valid_fresh_quote,
+        wide_iex=True,
+        native_tight_quote_passthrough=False,
+        recovered_from_wide_or_missing_iex_quote=True,
+    )
 
 
 def evaluate_trade_anchored_entry_v2(
@@ -356,87 +563,37 @@ def evaluate_trade_anchored_entry_v2(
             clamped_to_displayed_quote=clamped,
         )
 
-    if obs.feed != policy.feed:
-        return _reject("FEED_MISMATCH")
-
-    # Validate quote if present; missing/wide quote may only be bypassed on active mega-cap tape.
-    has_valid_fresh_quote = False
-    spread_bps_micros: int | None = None
-    wide_iex = True
-    bid = obs.quote_bid_micros
-    ask = obs.quote_ask_micros
-    if bid is not None and ask is not None and obs.quote_event_at_ms is not None:
-        if bid <= 0 or ask <= 0 or bid > ask:
-            return _reject("CROSSED_OR_INVALID_QUOTE")
-        q_age = obs.observed_at_ms - obs.quote_event_at_ms
-        if q_age < 0:
-            return _reject("FUTURE_QUOTE")
-        if q_age <= policy.maximum_quote_age_ms:
-            has_valid_fresh_quote = True
-            spread = ask - bid
-            twice_mid = ask + bid
-            spread_bps_micros = _bps_micros_floor(2 * spread, twice_mid)
-            wide_iex = spread * 2 * BPS_SCALE > policy.baseline_flat_spread_cap_bps * twice_mid
-
-    is_excluded_sparse = obs.symbol in policy.excluded_sparse_symbols
-    is_mega_cap = obs.symbol in policy.mega_cap_adv_tier_symbols and not is_excluded_sparse
-    exceeds_default_cap = (
-        not has_valid_fresh_quote
-        or bid is None
-        or ask is None
-        or (ask - bid) * 2 * BPS_SCALE > policy.default_max_displayed_iex_spread_bps * (ask + bid)
+    anchor_dec = evaluate_trade_anchored_quote_anchor_v2(
+        TradeAnchoredQuoteAnchorV2Observation(
+            symbol=obs.symbol,
+            feed=obs.feed,
+            observed_at_ms=obs.observed_at_ms,
+            quote_bid_micros=obs.quote_bid_micros,
+            quote_ask_micros=obs.quote_ask_micros,
+            quote_event_at_ms=obs.quote_event_at_ms,
+            trade_price_micros=obs.trade_price_micros,
+            trade_event_at_ms=obs.trade_event_at_ms,
+            trade_5s_high_micros=obs.trade_5s_high_micros,
+            trade_5s_low_micros=obs.trade_5s_low_micros,
+            trade_5s_count=obs.trade_5s_count,
+            completed_bar_close_micros=obs.completed_bar_close_micros,
+            prior_1m_volume_shares=obs.prior_1m_volume_shares,
+            quote_bid_size=obs.quote_bid_size,
+            quote_ask_size=obs.quote_ask_size,
+        ),
+        policy=policy,
     )
-
-    if exceeds_default_cap:
-        if is_excluded_sparse:
-            return _reject("EXCLUDED_SPARSE_SYMBOL", spread_bps=spread_bps_micros)
-        if not (is_mega_cap and policy.allow_spread_bypass_on_active_tape):
-            reason = "STALE_OR_MISSING_QUOTE" if not has_valid_fresh_quote else "DISPLAYED_IEX_SPREAD_EXCEEDS_CEILING"
-            return _reject(reason, spread_bps=spread_bps_micros)
-
-    if obs.trade_price_micros <= 0:
-        return _reject("INVALID_TRADE_PRICE", spread_bps=spread_bps_micros)
-    t_age = obs.observed_at_ms - obs.trade_event_at_ms
-    if t_age < 0:
-        return _reject("FUTURE_TRADE", spread_bps=spread_bps_micros)
-    if t_age > policy.maximum_trade_age_ms:
-        return _reject("STALE_TRADE", spread_bps=spread_bps_micros)
-
-    if obs.completed_bar_close_micros <= 0:
-        return _reject("INVALID_BAR_CLOSE_PRICE", spread_bps=spread_bps_micros)
-    drift_diff = abs(obs.trade_price_micros - obs.completed_bar_close_micros)
-    drift_bps_micros = _bps_micros_floor(drift_diff, obs.completed_bar_close_micros)
-    if drift_diff * BPS_SCALE > policy.maximum_trade_to_bar_close_drift_bps * obs.completed_bar_close_micros:
-        return _reject("TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP", spread_bps=spread_bps_micros, drift_bps=drift_bps_micros)
-
-    if obs.trade_5s_high_micros < obs.trade_5s_low_micros or obs.trade_5s_low_micros <= 0:
-        return _reject("INVALID_TRADE_RANGE", spread_bps=spread_bps_micros, drift_bps=drift_bps_micros)
-    t_range = obs.trade_5s_high_micros - obs.trade_5s_low_micros
-    range_bps_micros = _bps_micros_floor(t_range, obs.trade_price_micros)
-    if exceeds_default_cap:
-        if obs.trade_5s_count < policy.minimum_5s_trade_count_for_bypass:
-            return _reject(
-                "INSUFFICIENT_TRADE_TAPE_COUNT",
-                spread_bps=spread_bps_micros,
-                drift_bps=drift_bps_micros,
-                range_bps=range_bps_micros,
-            )
-        if obs.prior_1m_volume_shares < policy.minimum_prior_1m_volume_shares_for_bypass:
-            return _reject(
-                "LOW_PRIOR_BAR_VOLUME",
-                spread_bps=spread_bps_micros,
-                drift_bps=drift_bps_micros,
-                range_bps=range_bps_micros,
-            )
-    if t_range * BPS_SCALE > policy.maximum_5s_trade_range_bps * obs.trade_price_micros:
+    if not anchor_dec.admitted:
         return _reject(
-            "TRADE_TAPE_RANGE_EXCEEDS_CAP",
-            spread_bps=spread_bps_micros,
-            drift_bps=drift_bps_micros,
-            range_bps=range_bps_micros,
+            anchor_dec.rejection_reason or "QUOTE_ANCHOR_REJECTED",
+            spread_bps=anchor_dec.displayed_iex_spread_bps_micros,
+            drift_bps=anchor_dec.trade_to_close_drift_bps_micros,
+            range_bps=anchor_dec.trade_5s_range_bps_micros,
         )
 
-    anchor = obs.trade_price_micros
+    spread_bps_micros = anchor_dec.displayed_iex_spread_bps_micros
+    drift_bps_micros = anchor_dec.trade_to_close_drift_bps_micros
+    range_bps_micros = anchor_dec.trade_5s_range_bps_micros
     stop = obs.stop_price_micros
     target = obs.take_profit_price_micros
     valid_bracket = stop > 0 and target > 0 and (stop < target if obs.side == "LONG" else stop > target)
@@ -448,21 +605,25 @@ def evaluate_trade_anchored_entry_v2(
             range_bps=range_bps_micros,
         )
 
-    # Compute marketable limit anchored strictly to freshTrade +/- offsetBps (clamped only on tight fresh quote).
-    offset = policy.maximum_entry_limit_offset_bps
-    clamped = False
-    if obs.side == "LONG":
-        raw_lim = (anchor * (BPS_SCALE + offset)) // BPS_SCALE
-        entry_limit = _quantize_penny_micros(raw_lim, "UP")
-        if has_valid_fresh_quote and not wide_iex and ask is not None and ask >= anchor and entry_limit > ask:
-            entry_limit = _quantize_penny_micros(ask, "DOWN")
-            clamped = True
+    if anchor_dec.native_tight_quote_passthrough:
+        bid = obs.quote_bid_micros
+        ask = obs.quote_ask_micros
+        assert bid is not None and ask is not None
+        anchor = ask if obs.side == "LONG" else bid
+        entry_limit = _quantize_penny_micros(ask, "DOWN") if obs.side == "LONG" else _quantize_penny_micros(bid, "UP")
+        clamped = True
     else:
-        raw_lim = (anchor * (BPS_SCALE - offset)) // BPS_SCALE
-        entry_limit = _quantize_penny_micros(raw_lim, "DOWN")
-        if has_valid_fresh_quote and not wide_iex and bid is not None and bid <= anchor and entry_limit < bid:
-            entry_limit = _quantize_penny_micros(bid, "UP")
-            clamped = True
+        assert anchor_dec.anchor_price_micros is not None
+        anchor = anchor_dec.anchor_price_micros
+        # Compute marketable limit anchored strictly to freshTrade +/- offsetBps.
+        offset = policy.maximum_entry_limit_offset_bps
+        clamped = False
+        if obs.side == "LONG":
+            raw_lim = (anchor * (BPS_SCALE + offset)) // BPS_SCALE
+            entry_limit = _quantize_penny_micros(raw_lim, "UP")
+        else:
+            raw_lim = (anchor * (BPS_SCALE - offset)) // BPS_SCALE
+            entry_limit = _quantize_penny_micros(raw_lim, "DOWN")
 
     if entry_limit <= 0:
         return _reject(
@@ -528,7 +689,7 @@ def evaluate_trade_anchored_entry_v2(
         displayed_iex_spread_bps_micros=spread_bps_micros,
         trade_to_close_drift_bps_micros=drift_bps_micros,
         trade_5s_range_bps_micros=range_bps_micros,
-        recovered_from_wide_or_missing_iex_quote=wide_iex,
+        recovered_from_wide_or_missing_iex_quote=anchor_dec.recovered_from_wide_or_missing_iex_quote,
         clamped_to_displayed_quote=clamped,
     )
 
@@ -772,7 +933,7 @@ def audit_live_fill_slippage_and_bid_depth(bundle_dir: Path, hft_dir: Path) -> d
                 }
 
     fills: list[dict[str, Any]] = []
-    fill_agg: dict[str, list[Any]] = {}
+    fills_by_oid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     with gzip.open(bundle_dir / "live-pg/fills_live.tsv.gz", "rt", encoding="utf-8") as fh:
         hdr = fh.readline().rstrip("\n").split("\t")
         idx = {k: i for i, k in enumerate(hdr)}
@@ -786,25 +947,17 @@ def audit_live_fill_slippage_and_bid_depth(bundle_dir: Path, hft_dir: Path) -> d
             qty = int(c[idx["quantity_atoms"]]) / 1e9
             px = int(c[idx["price_atoms"]]) / 1e9
             ms = _parse_iso_utc_ms(ts)
-            fills.append(
-                {
-                    "oid": oid,
-                    "symbol": sym,
-                    "side": c[idx["side"]],
-                    "qty": qty,
-                    "price": px,
-                    "date": ts[:10],
-                    "ms": ms,
-                }
-            )
-            rec = fill_agg.get(oid)
-            if rec is None:
-                fill_agg[oid] = [qty * px, qty, ms]
-            else:
-                rec[0] += qty * px
-                rec[1] += qty
-                if ms < rec[2]:
-                    rec[2] = ms
+            fill_rec = {
+                "oid": oid,
+                "symbol": sym,
+                "side": c[idx["side"]],
+                "qty": qty,
+                "price": px,
+                "date": ts[:10],
+                "ms": ms,
+            }
+            fills.append(fill_rec)
+            fills_by_oid[oid].append(fill_rec)
 
     need: dict[tuple[str, str], list[int]] = defaultdict(list)
     for f in fills:
@@ -812,8 +965,9 @@ def audit_live_fill_slippage_and_bid_depth(bundle_dir: Path, hft_dir: Path) -> d
             need[(f["symbol"], f["date"])].append(f["ms"])
     for o in orders.values():
         if o["date"] >= "2026-11-16" and o["side"] == "SELL" and o["otype"] == "LIMIT":
-            ms = fill_agg[o["oid"]][2] if o["oid"] in fill_agg else o["ms"]
-            need[(o["symbol"], o["date"])].append(ms)
+            ofills = fills_by_oid.get(o["oid"], [])
+            first_ms = min(f["ms"] for f in ofills) if ofills else o["ms"]
+            need[(o["symbol"], o["date"])].append(first_ms)
 
     q5: dict[tuple[str, str], dict[int, tuple[float, float, float]]] = defaultdict(dict)
     with gzip.open(hft_dir / "hft_5s_quotes_ofi_20261111_20261218.tsv.gz", "rt", encoding="utf-8") as fh:
@@ -914,24 +1068,39 @@ def audit_live_fill_slippage_and_bid_depth(bundle_dir: Path, hft_dir: Path) -> d
             },
         }
 
-    # SELL LIMIT execution by IEX bid-depth coverage (IEX_bid_sz / order_qty)
+    # SELL LIMIT execution by IEX bid-depth coverage (IEX_bid_sz / order_qty).
+    # Each partial fill is matched to its own contemporaneous 5s trade VWAP and share-weighted to the order.
     cov_groups: dict[str, list[tuple[bool, float, float | None]]] = defaultdict(list)
     for o in orders.values():
         if o["date"] < "2026-11-16" or o["side"] != "SELL" or o["otype"] != "LIMIT" or o["qty"] <= 0.0:
             continue
-        ms = fill_agg[o["oid"]][2] if o["oid"] in fill_agg else o["ms"]
-        bms = (ms // 5_000) * 5_000
+        ofills = fills_by_oid.get(o["oid"], [])
+        first_ms = min(f["ms"] for f in ofills) if ofills else o["ms"]
+        bms = (first_ms // 5_000) * 5_000
         key = (o["symbol"], o["date"])
         q = q5[key].get(bms) or q5[key].get(bms - 5_000)
-        t = t5[key].get(bms) or t5[key].get(bms - 5_000)
-        if not q or not t or t[1] <= 0.0:
+        if not q:
             continue
+        w_num = 0.0
+        w_den = 0.0
+        for f in ofills:
+            if f["qty"] <= 0.0:
+                continue
+            fbms = (f["ms"] // 5_000) * 5_000
+            fkey = (f["symbol"], f["date"])
+            tf = t5[fkey].get(fbms) or t5[fkey].get(fbms - 5_000)
+            if tf is not None and tf[1] > 0.0:
+                w_num += f["qty"] * ((tf[1] - f["price"]) / tf[1] * 1e4)
+                w_den += f["qty"]
+        if w_den == 0.0:
+            t0 = t5[key].get(bms) or t5[key].get(bms - 5_000)
+            if not t0 or t0[1] <= 0.0:
+                continue
+            slip = None
+        else:
+            slip = w_num / w_den
         cov = q[2] / o["qty"]
         bkt = "cov<0.25" if cov < 0.25 else ("0.25-0.90" if cov < 0.90 else "cov>=0.90")
-        slip = None
-        if o["oid"] in fill_agg and fill_agg[o["oid"]][1] > 0.0:
-            fpx = fill_agg[o["oid"]][0] / fill_agg[o["oid"]][1]
-            slip = (t[1] - fpx) / t[1] * 1e4
         cov_groups[bkt].append((o["fqty"] > 0.0, min(1.0, o["fqty"] / o["qty"]), slip))
 
     sell_limit_by_iex_bid_cov: dict[str, Any] = {}
@@ -1138,7 +1307,14 @@ def audit_morning_rth_starvation_matrix(bundle_dir: Path, hft_dir: Path) -> dict
         err_sp250: list[float] = []
         err_barc: list[float] = []
         for bms, (bar_cl, nxt_op, vol) in items:
-            q = q5.get((sym, bms - 5_000)) or q5.get((sym, bms - 10_000))
+            q_bms: int | None = None
+            q = None
+            for qlag in (5_000, 10_000):
+                qc = q5.get((sym, bms - qlag))
+                if qc is not None:
+                    q = qc
+                    q_bms = bms - qlag
+                    break
             t_found = None
             t_age_s = None
             for lag in (5_000, 10_000, 15_000, 20_000, 25_000, 30_000):
@@ -1169,19 +1345,41 @@ def audit_morning_rth_starvation_matrix(bundle_dir: Path, hft_dir: Path) -> dict
                 if sp > 250.0:
                     c_sp250 += 1
 
+            # Evaluate v57 directly through the shared exact-integer anchor evaluator so
+            # starvation matrix eligibility and evaluate_trade_anchored_entry_v2 cannot diverge.
+            v57_dec = evaluate_trade_anchored_quote_anchor_v2(
+                TradeAnchoredQuoteAnchorV2Observation(
+                    symbol=sym,
+                    feed="iex",
+                    observed_at_ms=bms,
+                    quote_bid_micros=round(q[0] * MICROS_SCALE) if q is not None else None,
+                    quote_ask_micros=round(q[1] * MICROS_SCALE) if q is not None else None,
+                    quote_event_at_ms=(q_bms + 5_000) if q_bms is not None else None,
+                    trade_price_micros=round(t_found[0] * MICROS_SCALE) if t_found is not None else None,
+                    trade_event_at_ms=(bms - t_age_s * 1_000) if t_found is not None and t_age_s is not None else None,
+                    trade_5s_high_micros=round(t_found[2] * MICROS_SCALE) if t_found is not None else None,
+                    trade_5s_low_micros=round(t_found[3] * MICROS_SCALE) if t_found is not None else None,
+                    trade_5s_count=t_found[4] if t_found is not None else 0,
+                    completed_bar_close_micros=round(bar_cl * MICROS_SCALE),
+                    prior_1m_volume_shares=max(0, int(vol)),
+                    quote_bid_size=int(q[2]) if q is not None else None,
+                    quote_ask_size=int(q[3]) if q is not None else None,
+                )
+            )
+            if v57_dec.admitted:
+                c_v57 += 1
+
             if sp is not None and sp <= 5.0:
                 c_flat += 1
                 c_v47 += 1
                 c_v52 += 1
-                c_v57 += 1
                 continue
 
             if t_found is None or (t_age_s is not None and t_age_s > 10):
                 c_not10 += 1
             if t_found is not None:
-                tc, _tv, thi, tlo, tcnt = t_found
+                tc, _tv, _thi, _tlo, _tcnt = t_found
                 drift = abs(tc - bar_cl) / bar_cl * 1e4
-                t_range = (thi - tlo) / tc * 1e4 if tc > 0 else 9_999.0
                 if drift > 10.0:
                     c_dr10 += 1
                 if drift > 25.0:
@@ -1203,20 +1401,6 @@ def audit_morning_rth_starvation_matrix(bundle_dir: Path, hft_dir: Path) -> dict
                         c_v47 += 1
                     if sp <= 250.0 and t_age_s is not None and t_age_s <= 10 and drift <= 25.0:
                         c_v52 += 1
-                # v57: mega-cap bypasses spread ceiling on fresh <=30s active tape; excluded sparse stays <=250bp
-                if sym in EXCLUDED_SPARSE_IEX_SYMBOLS:
-                    if sp is not None and sp <= 250.0 and t_age_s is not None and t_age_s <= 10 and drift <= 25.0:
-                        c_v57 += 1
-                elif (
-                    sym in MEGA_CAP_ADV_TIER_SYMBOLS
-                    and t_age_s is not None
-                    and t_age_s <= 30
-                    and drift <= 25.0
-                    and t_range <= 35.0
-                    and tcnt >= 1
-                    and vol >= 100
-                ):
-                    c_v57 += 1
 
         busd = np.asarray(bid_usd_by_sym.get(sym, []), dtype=float)
         bsh = np.asarray(bid_sh_by_sym.get(sym, []), dtype=float)
@@ -1268,6 +1452,7 @@ def _replay_short_liquidity_gated_portfolio(
     *,
     flow_exhaustion_admitted: Mapping[tuple[str, str], bool] | None = None,
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
+    entry_gate_fn: Callable[[str, JevProposalRecord], bool] | None = None,
     short_liquidity_gate_fn: Callable[[str, JevProposalRecord, int, float], bool] | None = None,
     exclude_symbol: str | None = None,
     only_direction: int | None = None,
@@ -1275,11 +1460,13 @@ def _replay_short_liquidity_gated_portfolio(
     outcome_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]]
     | None = None,
 ) -> CompoundReplayResult:
-    """Exact mirror of ``compound_stack_w2.replay_compound_portfolio`` adding a sizing-boundary short gate.
+    """Exact mirror of ``compound_stack_w2.replay_compound_portfolio`` adding v57 entry & short gates.
 
-    When ``short_liquidity_gate_fn`` is provided, it is invoked for short proposals immediately after
-    computing the replay's exact ``planned_shares`` (using current equity, live headroom, and the 25%
-    prior-bar-volume participation cap), eliminating any approximation drift.
+    When ``entry_gate_fn`` is provided, it is invoked for both LONG and SHORT proposals prior to
+    sizing/enqueueing. When ``short_liquidity_gate_fn`` is provided, it is invoked for short
+    proposals immediately after computing the replay's exact ``planned_shares`` (using current
+    equity, live headroom, and the 25% prior-bar-volume participation cap), eliminating any
+    approximation drift.
     """
     daily_pnl: dict[str, float] = {}
     all_trades: list[SimulatedTrade] = []
@@ -1594,6 +1781,9 @@ def _replay_short_liquidity_gated_portfolio(
                 if not math.isfinite(mult) or mult <= 0.0:
                     skip_counts["META_VETO"] += 1
                     continue
+                if entry_gate_fn is not None and not entry_gate_fn(session_date, p):
+                    skip_counts["TRADE_ANCHORED_ENTRY_V2"] += 1
+                    continue
                 if p.composite_rank is not None:
                     rr_term = min(2.0, p.modeled_rr if p.modeled_rr is not None else p.raw_rr)
                     base_score = p.composite_rank * rr_term
@@ -1795,6 +1985,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             ti = eval_ts_map.get((d, p.proposal_id))
             if ti is not None:
                 needed_eval_ms[(p.symbol, d)].append(ti[0])
+                needed_eval_ms[(p.symbol, d)].append(ti[0] + 5_000)
 
     q_panels, t_panels, q_dates = load_targeted_hft_5s_panels(hft_dir, needed_eval_ms, lookback_window_ms=35_000)
     overlap_q_dates = [d for d in oos_dates if d in q_dates]
@@ -1809,6 +2000,9 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     dec_cache: dict[tuple[str, str], HftOfiGateDecision | None] = {}
     bid_sz_cache: dict[tuple[str, str], int] = {}
     trade_obs_cache: dict[tuple[str, str], tuple[int, int]] = {}
+    quote_bucket_cache: dict[tuple[str, str], Any] = {}
+    trade_bucket_cache: dict[tuple[str, str], Any] = {}
+    post_5s_trades_cache: dict[tuple[str, str], tuple[Any, ...]] = {}
     for d in oos_dates:
         for p in v54_proposals.get(d, ()):
             ti = eval_ts_map.get((d, p.proposal_id))
@@ -1823,13 +2017,22 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             # Strictly completed 5s quote buckets only (bms + 5_000 <= ems), max age 15s past bucket end.
             qcands = [b for bms, b in qp.items() if bms + 5_000 <= ems and ems - (bms + 5_000) <= 15_000]
             if qcands:
-                bid_sz_cache[(d, p.proposal_id)] = int(max(qcands, key=lambda b: b.bucket_start_ms).last_bid_size)
+                qb15 = max(qcands, key=lambda b: b.bucket_start_ms)
+                bid_sz_cache[(d, p.proposal_id)] = int(qb15.last_bid_size)
+                if ems - (qb15.bucket_start_ms + 5_000) <= DEFAULT_TRADE_ANCHORED_POLICY_V2.maximum_quote_age_ms:
+                    quote_bucket_cache[(d, p.proposal_id)] = qb15
             # Strictly completed 5s trade buckets only (bms + 5_000 <= ems), max age 30s past bucket end.
             # Trade age is conservatively bounded from bucket start (ems - bucket_start_ms).
             tcands = [b for bms, b in tp.items() if bms + 5_000 <= ems and ems - (bms + 5_000) <= 30_000]
             if tcands:
                 tb = max(tcands, key=lambda b: b.bucket_start_ms)
                 trade_obs_cache[(d, p.proposal_id)] = (int(tb.close_micros), ems - tb.bucket_start_ms)
+                trade_bucket_cache[(d, p.proposal_id)] = tb
+            # Immediate post-decision 5s trade buckets for contemporaneous limit-marketability verification only.
+            b0 = (ems // 5_000) * 5_000
+            post_5s = tuple(tp[k] for k in (b0, b0 + 5_000) if k in tp)
+            if post_5s:
+                post_5s_trades_cache[(d, p.proposal_id)] = post_5s
 
     def _ofi_mfn(d: str, p: JevProposalRecord) -> float:
         return evaluate_overlay_multiplier(
@@ -1887,11 +2090,64 @@ def audit_v7_portfolio_short_bid_depth_recovery(
 
         return _gate
 
+    def _make_v57_entry_gate_fn():
+        def _entry_gate(d: str, p: JevProposalRecord) -> bool:
+            # Neutral passthrough only on dates outside the HFT 5s quote archive.
+            if d not in q_dates:
+                return True
+            ti = eval_ts_map.get((d, p.proposal_id))
+            completed_m = math.floor(p.decision_minute) - 1
+            bar = rth_bars.get((p.symbol, d), {}).get(completed_m)
+            if ti is None or bar is None or bar.close <= 0.0:
+                return False
+            ems, _ = ti
+            qb = quote_bucket_cache.get((d, p.proposal_id))
+            tb = trade_bucket_cache.get((d, p.proposal_id))
+            obs = TradeAnchoredEntryV2Observation(
+                symbol=p.symbol,
+                side="LONG" if p.direction == 1 else "SHORT",
+                feed="iex",
+                observed_at_ms=ems,
+                quote_bid_micros=int(qb.last_bid_micros) if qb is not None else None,
+                quote_ask_micros=int(qb.last_ask_micros) if qb is not None else None,
+                quote_event_at_ms=(int(qb.bucket_start_ms) + 5_000) if qb is not None else None,
+                trade_price_micros=int(tb.close_micros) if tb is not None else None,
+                trade_event_at_ms=int(tb.bucket_start_ms) if tb is not None else None,
+                trade_5s_high_micros=int(tb.high_micros) if tb is not None else None,
+                trade_5s_low_micros=int(tb.low_micros) if tb is not None else None,
+                trade_5s_count=(1 if tb.volume_shares > 0 else 0) if tb is not None else 0,
+                completed_bar_close_micros=round(bar.close * MICROS_SCALE),
+                prior_1m_volume_shares=max(0, int(p.prior_bar_volume)),
+                stop_price_micros=round(p.stop_price_usd * MICROS_SCALE),
+                take_profit_price_micros=round(p.target_price_usd * MICROS_SCALE),
+                quote_bid_size=int(qb.last_bid_size) if qb is not None else None,
+                quote_ask_size=int(qb.last_ask_size) if qb is not None else None,
+            )
+            dec = evaluate_trade_anchored_entry_v2(obs)
+            if not dec.admitted or dec.entry_limit_price_micros is None:
+                return False
+            if dec.recovered_from_wide_or_missing_iex_quote:
+                post_5s = post_5s_trades_cache.get((d, p.proposal_id))
+                if post_5s:
+                    lim = dec.entry_limit_price_micros
+                    marketable = (
+                        any(int(b.low_micros) <= lim for b in post_5s)
+                        if p.direction == 1
+                        else any(int(b.high_micros) >= lim for b in post_5s)
+                    )
+                    if not marketable:
+                        return False
+            return True
+
+        return _entry_gate
+
     def _summarize_arm(cres: CompoundReplayResult, dates: Sequence[str]) -> dict[str, Any]:
         rep = cres.replay
         dvals = [rep.daily_pnl[d] for d in dates]
         ratios = compute_risk_ratios(dvals, rep.max_drawdown_usd, equity_usd)
         return {
+            "complete": bool(rep.complete),
+            "incompleteExits": len(rep.incomplete_exits),
             "dailyUsd": round(rep.mean_daily_pnl_usd, 2),
             "totalUsd": round(rep.total_pnl_usd, 2),
             "trades": rep.trade_count,
@@ -1910,6 +2166,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         ("V57_NBBO_TRADE_TAPE", 0.0, True),
     )
 
+    e57 = _make_v57_entry_gate_fn()
     v7_ladder_34d: dict[str, Any] = {}
     v7_ladder_23d: dict[str, Any] = {}
     daily_34d: dict[str, list[float]] = {}
@@ -1919,6 +2176,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
 
     for name, cov, is_v57 in ladder_specs:
         gfn = _make_short_gate_fn(cov, enforce_v57_gate=is_v57)
+        efn = e57 if is_v57 else None
         r34 = _replay_short_liquidity_gated_portfolio(
             v54_proposals,
             oos_dates,
@@ -1927,6 +2185,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             v7_cfg,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=efn,
             short_liquidity_gate_fn=gfn,
             session_close_minutes_by_date=close_mins,
         )
@@ -1938,6 +2197,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             v7_cfg,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=efn,
             short_liquidity_gate_fn=gfn,
             session_close_minutes_by_date=close_mins,
         )
@@ -1994,6 +2254,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         base_cf,
         flow_exhaustion_admitted=flow_adm,
         breadth_by_date_minute=breadth_map,
+        entry_gate_fn=e57,
         short_liquidity_gate_fn=g57,
         session_close_minutes_by_date=close_mins,
     )
@@ -2025,6 +2286,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             c_bp,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=e57,
             short_liquidity_gate_fn=g57,
             session_close_minutes_by_date=close_mins,
         )
@@ -2047,6 +2309,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             c_bp,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=e57,
             short_liquidity_gate_fn=g57,
             session_close_minutes_by_date=close_mins,
         )
@@ -2056,11 +2319,15 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             "baseline90PctUsd": round(r23_b.replay.mean_daily_pnl_usd, 2),
             "v57Usd": round(r23_c.replay.mean_daily_pnl_usd, 2),
             "deltaUsd": round(r23_c.replay.mean_daily_pnl_usd - r23_b.replay.mean_daily_pnl_usd, 2),
+            "baselineComplete": bool(r23_b.replay.complete),
+            "v57Complete": bool(r23_c.replay.complete),
         }
         cost_stress_34d[k] = {
             "baseline90PctUsd": round(r34_b.replay.mean_daily_pnl_usd, 2),
             "v57Usd": round(r34_c.replay.mean_daily_pnl_usd, 2),
             "deltaUsd": round(r34_c.replay.mean_daily_pnl_usd - r34_b.replay.mean_daily_pnl_usd, 2),
+            "baselineComplete": bool(r34_b.replay.complete),
+            "v57Complete": bool(r34_c.replay.complete),
         }
 
     # Per-symbol funnel on 34d OOS + executed breakdown
@@ -2154,6 +2421,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             v7_cfg,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=e57,
             short_liquidity_gate_fn=g57,
             only_direction=only_dir,
             session_close_minutes_by_date=close_mins,
@@ -2169,6 +2437,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
     loso_23d: dict[str, float] = {}
     loso_34d: dict[str, float] = {}
     loso_delta_23d: dict[str, float] = {}
+    loso_all_complete = True
     for sym in active_syms:
         r23_b = _replay_short_liquidity_gated_portfolio(
             v54_proposals,
@@ -2190,6 +2459,7 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             v7_cfg,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=e57,
             short_liquidity_gate_fn=g57,
             exclude_symbol=sym,
             session_close_minutes_by_date=close_mins,
@@ -2202,13 +2472,76 @@ def audit_v7_portfolio_short_bid_depth_recovery(
             v7_cfg,
             flow_exhaustion_admitted=flow_adm,
             breadth_by_date_minute=breadth_map,
+            entry_gate_fn=e57,
             short_liquidity_gate_fn=g57,
             exclude_symbol=sym,
             session_close_minutes_by_date=close_mins,
         )
+        loso_all_complete &= bool(r23_b.replay.complete and r23_c.replay.complete and r34_c.replay.complete)
         loso_23d[sym] = round(r23_c.replay.mean_daily_pnl_usd, 2)
         loso_34d[sym] = round(r34_c.replay.mean_daily_pnl_usd, 2)
         loso_delta_23d[sym] = round(r23_c.replay.mean_daily_pnl_usd - r23_b.replay.mean_daily_pnl_usd, 2)
+
+    # Audit executed 23d V57 trades through evaluate_trade_anchored_entry_v2 for tight vs wide breakdown.
+    v57_entry_tight = 0
+    v57_entry_wide = 0
+    v57_entry_wide_marketable = 0
+    for t in cres_23d_map["V57_NBBO_TRADE_TAPE"].replay.trades:
+        p = prop_lookup.get((t.session_date, t.symbol, t.entry_minute, t.direction))
+        if p is None:
+            continue
+        ti = eval_ts_map.get((t.session_date, p.proposal_id))
+        bar = rth_bars.get((t.symbol, t.session_date), {}).get(math.floor(p.decision_minute) - 1)
+        if ti is None or bar is None or bar.close <= 0.0:
+            continue
+        qb = quote_bucket_cache.get((t.session_date, p.proposal_id))
+        tb = trade_bucket_cache.get((t.session_date, p.proposal_id))
+        dec = evaluate_trade_anchored_entry_v2(
+            TradeAnchoredEntryV2Observation(
+                symbol=p.symbol,
+                side="LONG" if p.direction == 1 else "SHORT",
+                feed="iex",
+                observed_at_ms=ti[0],
+                quote_bid_micros=int(qb.last_bid_micros) if qb is not None else None,
+                quote_ask_micros=int(qb.last_ask_micros) if qb is not None else None,
+                quote_event_at_ms=(int(qb.bucket_start_ms) + 5_000) if qb is not None else None,
+                trade_price_micros=int(tb.close_micros) if tb is not None else None,
+                trade_event_at_ms=int(tb.bucket_start_ms) if tb is not None else None,
+                trade_5s_high_micros=int(tb.high_micros) if tb is not None else None,
+                trade_5s_low_micros=int(tb.low_micros) if tb is not None else None,
+                trade_5s_count=(1 if tb.volume_shares > 0 else 0) if tb is not None else 0,
+                completed_bar_close_micros=round(bar.close * MICROS_SCALE),
+                prior_1m_volume_shares=max(0, int(p.prior_bar_volume)),
+                stop_price_micros=round(p.stop_price_usd * MICROS_SCALE),
+                take_profit_price_micros=round(p.target_price_usd * MICROS_SCALE),
+                quote_bid_size=int(qb.last_bid_size) if qb is not None else None,
+                quote_ask_size=int(qb.last_ask_size) if qb is not None else None,
+            )
+        )
+        if dec.recovered_from_wide_or_missing_iex_quote:
+            v57_entry_wide += 1
+            post_5s = post_5s_trades_cache.get((t.session_date, p.proposal_id))
+            if post_5s and dec.entry_limit_price_micros is not None:
+                lim = dec.entry_limit_price_micros
+                ok = (
+                    any(int(b.low_micros) <= lim for b in post_5s)
+                    if p.direction == 1
+                    else any(int(b.high_micros) >= lim for b in post_5s)
+                )
+                if ok:
+                    v57_entry_wide_marketable += 1
+        elif dec.admitted:
+            v57_entry_tight += 1
+
+    all_replays_complete = (
+        bool(v7_ladder_23d["LIVE_V56_90PCT_IEX_BID_GATE"]["complete"])
+        and bool(v7_ladder_23d["V57_NBBO_TRADE_TAPE"]["complete"])
+        and bool(v7_ladder_34d["LIVE_V56_90PCT_IEX_BID_GATE"]["complete"])
+        and bool(v7_ladder_34d["V57_NBBO_TRADE_TAPE"]["complete"])
+        and all(v["baselineComplete"] and v["v57Complete"] for v in cost_stress_23d.values())
+        and all(v["baselineComplete"] and v["v57Complete"] for v in cost_stress_34d.values())
+        and loso_all_complete
+    )
 
     # Anti-overfit battery: bootstrap, sign-flip permutation, CSCV PBO (2-arm & 5-arm)
     boot_23 = run_block_bootstrap(
@@ -2320,6 +2653,15 @@ def audit_v7_portfolio_short_bid_depth_recovery(
         "loso23d": loso_23d,
         "loso34d": loso_34d,
         "losoDelta23d": loso_delta_23d,
+        "losoAllComplete": loso_all_complete,
+        "allReplaysComplete": all_replays_complete,
+        "v57EntryGateAudit23d": {
+            "totalTrades": cres_23d_map["V57_NBBO_TRADE_TAPE"].replay.trade_count,
+            "tightQuoteNativePass": v57_entry_tight,
+            "wideQuoteTradeAnchored": v57_entry_wide,
+            "wideQuoteMarketable5s": v57_entry_wide_marketable,
+            "entryGateSkips": cres_23d_map["V57_NBBO_TRADE_TAPE"].replay.skip_counts.get("TRADE_ANCHORED_ENTRY_V2", 0),
+        },
         "antiOverfit": {
             "bootstrap23d": boot_23,
             "bootstrap34d": boot_34,
@@ -2585,10 +2927,27 @@ def format_proof_and_metrics(
     tail23_gates = _tail_gate_summary(vr["tailRisk23d"])
     tail34_ok = tail34_gates["allGatesPass"]
     tail23_ok = tail23_gates["allGatesPass"]
+    replays_complete = (
+        bool(b23.get("complete", True))
+        and bool(c23.get("complete", True))
+        and bool(b34.get("complete", True))
+        and bool(c34.get("complete", True))
+        and all(
+            bool(v.get("baselineComplete", True)) and bool(v.get("v57Complete", True))
+            for v in vr["costStress23d"].values()
+        )
+        and all(
+            bool(v.get("baselineComplete", True)) and bool(v.get("v57Complete", True))
+            for v in vr["costStress34d"].values()
+        )
+        and bool(vr.get("losoAllComplete", True))
+        and bool(vr.get("allReplaysComplete", True))
+    )
     pbo_mean_23 = vr["antiOverfit"]["cscvPbo"]["twoArm23dMean"]
     verdict = (
         "INCREMENTAL_WIN"
-        if delta_23 > 0
+        if replays_complete
+        and delta_23 > 0
         and tail34_ok
         and tail23_ok
         and (pbo_mean_23 is None or pbo_mean_23 < 0.25)
@@ -2712,6 +3071,16 @@ def format_proof_and_metrics(
 
     b23_ao = ao["bootstrap23d"]
     b34_ao = ao["bootstrap34d"]
+    eg_audit = vr.get("v57EntryGateAudit23d")
+    eg_line = (
+        f"   v57 entry gate (23d): total={eg_audit['totalTrades']} "
+        f"(tightNative={eg_audit['tightQuoteNativePass']}, "
+        f"wideTradeAnchored={eg_audit['wideQuoteTradeAnchored']}, "
+        f"wideMarketable5s={eg_audit['wideQuoteMarketable5s']}, "
+        f"skips={eg_audit['entryGateSkips']})"
+        if eg_audit
+        else "   v57 entry gate (23d): n/a"
+    )
     lines.extend(
         [
             "",
@@ -2724,7 +3093,9 @@ def format_proof_and_metrics(
             f"Sharpe={pbo['twoArm23dSharpe']} | 5-arm 23d Mean={pbo['fiveArm23dMean']}",
             f"   LOSO 23d min=${min_loso_23:+.2f}/d (min delta=${min_loso_delta_23:+.2f}/d) "
             f"| LOSO 34d min=${min_loso_34:+.2f}/d",
-            f"   Tail/FINRA gates: 34d={tail34_ok} | 23d={tail23_ok} | peakSlots={vr['peakConcurrentSlots34d']}",
+            f"   Tail/FINRA gates: 34d={tail34_ok} | 23d={tail23_ok} | replaysComplete={replays_complete} | "
+            f"peakSlots={vr['peakConcurrentSlots34d']}",
+            eg_line,
             "",
             "   Cost stress (23d HFT): "
             + ", ".join(
