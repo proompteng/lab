@@ -34,6 +34,7 @@ const Options = Schema.Struct({
   postgres: Schema.optionalKey(Schema.Boolean),
   session: Schema.optionalKey(IsoDateSchema),
   'equity-ktranche-dir': Schema.optionalKey(path),
+  'shadow-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
   format: Schema.optionalKey(format),
@@ -43,7 +44,7 @@ const Options = Schema.Struct({
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD])',
-  '  [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  [--equity-ktranche-dir <dir>] [--shadow-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
@@ -58,6 +59,7 @@ const parseOptions = (args: readonly string[]) =>
             postgres: { type: 'boolean' },
             session: { type: 'string' },
             'equity-ktranche-dir': { type: 'string' },
+            'shadow-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
             format: { type: 'string' },
@@ -281,6 +283,10 @@ export const runScorecard = (args: readonly string[]) =>
     const { daily, ...evidence } = yield* readEvidence(fs, options)
     const sip =
       options['sip-dir'] === undefined ? undefined : yield* readDirectory(fs, options['sip-dir'], 'SIP shadow')
+    const shadowChallengers =
+      options['shadow-dir'] === undefined
+        ? undefined
+        : yield* readOptionalDirectory(fs, options['shadow-dir'], 'shadow challengers')
     const qualification =
       options['qualification-file'] === undefined
         ? {}
@@ -290,6 +296,7 @@ export const runScorecard = (args: readonly string[]) =>
         {
           ...evidence,
           ...qualification,
+          ...(shadowChallengers === undefined || shadowChallengers.length === 0 ? {} : { shadowChallengers }),
           ...(sip === undefined ? {} : { sip }),
         },
         daily,

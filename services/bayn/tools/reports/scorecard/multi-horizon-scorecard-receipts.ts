@@ -10,7 +10,11 @@ import {
   SymbolSchema,
   UtcSourceTimestampSchema as At,
 } from '@/src/schemas'
-import { AuditEntrySleeve } from '@/tools/reports/live-profitability/evidence'
+import {
+  AuditEntrySleeve,
+  EntrySkipReasonSchema,
+  XenonEntryTagSchema,
+} from '@/tools/reports/live-profitability/evidence'
 
 export const AccountId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/))
 export const Micros = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9]\d{0,39})$/))
@@ -88,6 +92,56 @@ const Position = Schema.Struct({
   lastBrokerQuantity: Schema.NullOr(Decimal),
   eodUnrealizedMicros: money,
 })
+const LatencyMs = Schema.NullOr(Finite.check(Schema.isGreaterThanOrEqualTo(0)))
+const LatencySummary = Schema.Struct({
+  samples: Count,
+  medianMs: LatencyMs,
+  p95Ms: LatencyMs,
+  maxMs: LatencyMs,
+})
+const EntryLatencies = Schema.Struct({
+  barCloseToDecisionMs: LatencyMs,
+  decisionToSubmitMs: LatencyMs,
+  submitToAckMs: LatencyMs,
+  ackToFirstFillMs: LatencyMs,
+  fillToProtectionAckMs: LatencyMs,
+  barCloseToFirstFillMs: LatencyMs,
+})
+const ExecutionLatencySummary = Schema.Struct({
+  barCloseToDecisionMs: LatencySummary,
+  decisionToSubmitMs: LatencySummary,
+  submitToAckMs: LatencySummary,
+  ackToFirstFillMs: LatencySummary,
+  fillToProtectionAckMs: LatencySummary,
+  barCloseToFirstFillMs: LatencySummary,
+})
+const SkipLeg = Schema.Struct({
+  id: Id,
+  sleeve: AuditEntrySleeve,
+  symbol: SymbolSchema,
+  side: Schema.Enum(OrderSide),
+  xenonTag: Schema.NullOr(XenonEntryTagSchema),
+  reason: EntrySkipReasonSchema,
+  stage: Schema.Literals(['PRE_SUBMIT', 'POST_SUBMIT']),
+  plannedNotionalMicros: Schema.NullOr(UnsignedMicros),
+  barCloseAt: Schema.NullOr(At),
+  decidedAt: Schema.NullOr(At),
+  detail: Schema.NullOr(Id),
+})
+const SkipAttribution = Schema.Struct({
+  totalSkipped: Count,
+  byReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  byTagAndReason: Schema.Array(
+    Schema.Struct({
+      tag: Schema.NullOr(XenonEntryTagSchema),
+      reason: EntrySkipReasonSchema,
+      count: Count,
+      plannedNotionalMicros: UnsignedMicros,
+    }),
+  ),
+  legs: Schema.Array(SkipLeg),
+})
+
 const Entry = Schema.Struct({
   id: Id,
   sleeve: AuditEntrySleeve,
@@ -96,7 +150,13 @@ const Entry = Schema.Struct({
   quantityAtoms: UnsignedMicros,
   signalMicros: price,
   referenceMicros: price,
+  planEntryLimitMicros: Schema.optionalKey(price),
   holdMinutes: Schema.NullOr(Count),
+  xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  barCloseAt: Schema.optionalKey(At),
+  decidedAt: Schema.optionalKey(At),
+  skipReason: Schema.optionalKey(EntrySkipReasonSchema),
+  latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
   filledQuantityAtoms: UnsignedMicros,
   fullyFilled: Bool,
@@ -169,6 +229,9 @@ const AuditSession = Schema.Struct({
   }),
   bySleeve: Schema.Array(Schema.Struct({ sleeve, ...metrics })),
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...metrics })),
+  byTag: Schema.optionalKey(Schema.Array(Schema.Struct({ tag: XenonEntryTagSchema, ...metrics }))),
+  skipAttribution: Schema.optionalKey(SkipAttribution),
+  executionLatency: Schema.optionalKey(ExecutionLatencySummary),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,
@@ -349,6 +412,29 @@ export const SipReceipt = Schema.Struct({
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...feedReports, medianSpreadCompressionBps: bps })),
 })
 export type SipReceipt = typeof SipReceipt.Type
+
+export const ShadowChallengerSessionReceipt = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.shadow-challenger-session.v1'),
+  mode: Schema.Literal('shadow'),
+  grantsLiveCapitalAuthority: Schema.Literal(false),
+  challengerId: Id,
+  strategyName: Id,
+  protocolSchemaVersion: NullableId,
+  sessionDate: Date,
+  status: Schema.Literals(['MEASURED', 'NO_FILLS', 'INCOMPLETE']),
+  entries: Count,
+  fills: Count,
+  grossPnlMicros: money,
+  feesMicros: UnsignedMicros,
+  netPnlMicros: money,
+  tradedNotionalMicros: UnsignedMicros,
+  entryFillRate: bps,
+  entryVsSignalMedianBps: bps,
+  entryVsReferenceMedianBps: bps,
+  roundTrip: Distribution,
+  contentHash: Sha256Schema,
+})
+export type ShadowChallengerSessionReceipt = typeof ShadowChallengerSessionReceipt.Type
 
 export const QualificationFile = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-qualification-evidence.v1'),
