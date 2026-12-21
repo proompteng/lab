@@ -10,7 +10,9 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 
 import * as identity from '../../linear-mcp/identity'
 import * as kubernetes from '../kube-types'
+import { invokeAgentRunMcpTool } from '../mcp'
 import { connectProjectedMcpBridge } from '../projected-mcp-bridge'
+import { authorizeWorkloadIsolatedSubmissionRequest } from '../v1/agent-run-submit'
 import { AuthVerifier } from './auth'
 import { defaultAgentsShellConfigFromEnv } from './config'
 import { createAgentsShellRequestHandler } from './http'
@@ -139,4 +141,62 @@ it('delivers the complete Agents Shell tool catalog and a real call with a rotat
     await stop?.()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+it('submits through the signed-in MCP actor using only its rotating Deployment identity', async () => {
+  const { review, reviewToken, get } = fixture()
+  const audience = 'test-submit'
+  const root = await mkdtemp(join(tmpdir(), 'submit-'))
+  const tokenPath = join(root, 'token')
+  vi.stubEnv('AGENTS_SUBMISSION_TOKEN_PATH', tokenPath)
+  vi.stubEnv('AGENTS_SUBMISSION_AUDIENCE', audience)
+  vi.stubEnv('MCP_DEPLOYMENT_BINDINGS', env.MCP_DEPLOYMENT_BINDINGS)
+  onTestFinished(async () => {
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
+  })
+  review.audiences = [audience]
+  const checkResource = vi.fn(async () => true)
+  const authorize = (request: Request) =>
+    authorizeWorkloadIsolatedSubmissionRequest(request, {
+      namespace: 'science',
+      providerName: 'isolated',
+      kube: { get },
+      authenticator: { review: reviewToken, checkResource },
+    })
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const request = new Request(url, init)
+    expect(new URL(request.url).pathname).toBe('/v1/agent-runs')
+    expect(request.redirect).toBe('error')
+    await authorize(request)
+    return Response.json({ ok: true, dryRun: true })
+  })
+  const actor = { sender: 'operator', namespaces: new Set(['science']) }
+  const submit = (namespace: string) =>
+    invokeAgentRunMcpTool(
+      'create_agent_run',
+      {
+        deliveryId: 'one',
+        dryRun: true,
+        payload: { namespace, agentRef: { name: 'sample' }, implementation: { text: 'verify' } },
+      },
+      gatewayUrl.href,
+      actor,
+    )
+  await expect(submit('other')).rejects.toThrow('outside')
+  expect(send).not.toHaveBeenCalled()
+  for (const id of ['first', 'second']) {
+    await writeFile(tokenPath, token(id))
+    await submit('science')
+    expect(reviewToken).toHaveBeenLastCalledWith(token(id), audience)
+  }
+  expect(checkResource).toHaveBeenCalledWith(
+    review,
+    expect.objectContaining({ namespace: 'science', verb: 'create', resource: 'agentruns' }),
+  )
+  checkResource.mockResolvedValueOnce(false)
+  await expect(submit('science')).rejects.toThrow('RBAC denied')
+  review.audiences = [shellAudience]
+  await expect(submit('science')).rejects.toThrow('invalid_token')
+  await expect(authorize(new Request(gatewayUrl))).rejects.toThrow('bearer token required')
 })

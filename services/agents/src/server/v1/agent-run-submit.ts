@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { Context, Effect, Layer } from 'effect'
+import { decodeJwt } from 'jose'
 
 import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
 import { findForbiddenDeploymentAuthorityParameters } from '../../deployment-mcp/scope'
@@ -13,6 +14,7 @@ import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { isManagedExecutionEnabled } from '../durable-agent-run/managed'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
+import { deploymentBindings, verifyDeploymentIdentity } from '../mcp-deployment-identity'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
 import { parseProviderAuthorization, parseProviderWorkloadIsolation } from '../provider-auth/contract'
 import { STEERING_AUDIENCE } from '../../steering/schema'
@@ -847,7 +849,18 @@ export const authorizeWorkloadIsolatedSubmissionRequest = async (
 ) => {
   const token = steeringBearer(request)
   const authenticator = input.authenticator ?? (sharedSubmissionAuthenticator ??= createSteeringAuthenticator())
-  const review = await authenticator.review(token)
+  const audience = process.env.AGENTS_SUBMISSION_AUDIENCE?.trim()
+  const bindings = deploymentBindings(process.env.MCP_DEPLOYMENT_BINDINGS)
+  // The unverified subject selects an audience only. TokenReview authenticates the bound Pod.
+  let projected = false
+  if (audience && bindings.size && token.split('.').length === 3) {
+    try {
+      projected = bindings.has(decodeJwt(token).sub ?? '')
+    } catch {
+      throw new SteeringError(401, 'Invalid submission bearer token')
+    }
+  }
+  const review = await authenticator.review(token, projected ? audience : undefined)
   if (!review.authenticated || !review.username || review.error) {
     throw new SteeringError(401, `Valid Kubernetes bearer token required to submit provider ${input.providerName}`)
   }
@@ -855,7 +868,10 @@ export const authorizeWorkloadIsolatedSubmissionRequest = async (
     throw new SteeringError(403, `Runner tokens cannot submit workload-isolated provider ${input.providerName}`)
   }
   await rejectRunnerOperator(review, input.kube)
-  if (review.username.startsWith('system:')) {
+  if (projected && audience) {
+    const caller = await verifyDeploymentIdentity(bindings, review, audience, input.kube)
+    if (caller.namespace !== input.namespace) throw new SteeringError(403, 'Submission outside deployment namespace')
+  } else if (review.username.startsWith('system:')) {
     throw new SteeringError(
       403,
       `Service accounts cannot submit workload-isolated provider ${input.providerName} via /v1/agent-runs`,

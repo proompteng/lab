@@ -195,6 +195,9 @@ patches:
             containers:
               - name: agents-shell
                 volumeMounts:
+                  - name: agent-run-submit
+                    mountPath: /var/run/secrets/agent-run-submit
+                    readOnly: true
                   - name: omni
                     mountPath: /var/run/secrets/agents-shell-omni
                     readOnly: true
@@ -205,6 +208,14 @@ patches:
                     mountPath: /var/run/secrets/agents-shell-paperless
                     readOnly: true
             volumes:
+              - name: agent-run-submit
+                projected:
+                  defaultMode: 0440
+                  sources:
+                    - serviceAccountToken:
+                        audience: agents.proompteng.ai/agent-run-submit
+                        expirationSeconds: 600
+                        path: token
               - name: omni
                 secret:
                   secretName: agents-shell-omni
