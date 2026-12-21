@@ -11,6 +11,7 @@ try {
     tokenPath,
     timeoutMs: 1_830_000,
   })
+  process.stdin.once('end', () => void stop())
   process.once('SIGTERM', () => void stop())
   process.once('SIGINT', () => void stop())
 } catch {

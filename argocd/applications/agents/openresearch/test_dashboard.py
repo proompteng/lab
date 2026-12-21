@@ -36,7 +36,7 @@ def test_direct_dashboard():
         "bridge=(/usr/local/bin/agents-shell-mcp-bridge http://agents-shell.agents.svc.cluster.local/mcp /var/run/secrets/agents-shell/token)",
         'agy mcp add agents-shell "${bridge[@]}"',
         'codex mcp add agents-shell -- "${bridge[@]}"',
-        'exec "$@"',
+        'exec tini -- "$@"',
     ]
     assert app["command"][3:] == ["--"]
     assert app["readinessProbe"]["httpGet"] == {

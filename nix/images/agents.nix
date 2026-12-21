@@ -724,6 +724,8 @@ let
     mkdir -p "$out/root/.agents/skills"
     ln -s ${openresearch}/share/openresearch/orx "$out/root/.agents/skills/orx"
     ln -s ${openresearch}/bin/orx "$out/usr/local/bin/orx"
+    # The runner needs process trees (ps -axo), which BusyBox ps cannot list.
+    ln -s ${pkgs.procps}/bin/ps "$out/usr/local/bin/ps"
     ln -s ${antigravityCli}/bin/agy "$out/usr/local/bin/agy"
     ln -s ${antigravityCli}/bin/agy "$out/usr/bin/agy"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/local/bin/codex"
