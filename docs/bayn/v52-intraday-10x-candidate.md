@@ -1,7 +1,7 @@
 # Bayn Jev v52 Intraday 10x Candidate
 
 `bayn.jev.protocol.v52` is a separate pure-intraday research-backed execution protocol built on TypeSafe Jev `1.16.0`,
-kept completely isolated from authorized `v50` PAPER execution and the `v51` single-slot shadow candidate. It uses
+distinct from the `v50` PAPER protocol and the `v51` single-slot research candidate. It uses
 **zero symbol blacklists** (`MU` is fully retained alongside all 17 liquid streaming `torghut-core-equity-v3` symbols);
 every filter and structural fix is generalized across the entire universe.
 

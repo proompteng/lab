@@ -5,8 +5,6 @@ import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
-import { learnV51Shadow, v51ShadowPolicy, type V51ShadowDay, type V51ShadowTrack } from './v51-shadow'
-import { learnV52Shadow, v52ShadowPolicy, type V52ShadowDay, type V52ShadowTrack } from './v52-shadow'
 import {
   learnV4Shadow,
   v4ShadowKey,
@@ -111,8 +109,6 @@ export interface ScorecardRecord {
   readonly intraday?: IntradayResult
   readonly reentryDay?: ReentryDay | null
   readonly pressureDay?: PressureResult | null
-  readonly v51ShadowDay?: V51ShadowDay | null
-  readonly v52ShadowDay?: V52ShadowDay | null
   readonly v4ShadowDay?: V4ShadowDay | null
   readonly error?: string
 }
@@ -124,8 +120,6 @@ export interface DailySleevesStatus {
   readonly scorecardRefresh: ScorecardRefresh | null
   readonly reentry: ReentryStatus | null
   readonly pressure: PressureStatus | null
-  readonly v51Shadow: V51ShadowStatus | null
-  readonly v52Shadow: V52ShadowStatus | null
   readonly v4Shadow: V4ShadowStatus | null
 }
 
@@ -354,110 +348,6 @@ const settleReentry = async (
   ctx.set(reentryKey + ':' + intraday.date, status)
 }
 
-type V51ShadowStatus =
-  | NonNullable<ReturnType<typeof learnV51Shadow>>['report']
-  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
-const v51ShadowKey = 'v51Shadow:' + v51ShadowPolicy.hash
-const settleV51Shadow = async (
-  ctx: restate.ObjectContext,
-  record: ScorecardRecord,
-  frozenAt: string,
-  revision: string,
-) => {
-  const intraday = record.intraday
-  if (intraday == null) return
-  try {
-    const day = record.v51ShadowDay
-    const complete =
-      day != null &&
-      day.date === intraday.date &&
-      day.unpricedProtection === 0 &&
-      day.paired.controlMicros === intraday.netRealizedMicros &&
-      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
-      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
-      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
-    const stored = complete ? await ctx.get<V51ShadowTrack>(v51ShadowKey) : null
-    if (
-      stored !== null &&
-      (typeof stored !== 'object' ||
-        !Array.isArray(stored.observations) ||
-        typeof stored.lastFrozenAt !== 'string' ||
-        typeof stored.historyHash !== 'string')
-    ) {
-      throw new Error('corrupted v51Shadow track')
-    }
-    const result = complete ? learnV51Shadow(stored, day, frozenAt, revision) : null
-    if (result !== null) ctx.set(v51ShadowKey, result.track)
-    const status: V51ShadowStatus = result?.report ?? {
-      mode: 'shadow',
-      session: intraday.date,
-      blocked: complete ? 'continuity' : 'evidence',
-    }
-    ctx.set('latestV51Shadow', status)
-    ctx.set(v51ShadowKey + ':' + intraday.date, status)
-  } catch {
-    const status: V51ShadowStatus = {
-      mode: 'shadow',
-      session: intraday.date,
-      blocked: 'evidence',
-    }
-    ctx.set('latestV51Shadow', status)
-    ctx.set(v51ShadowKey + ':' + intraday.date, status)
-  }
-}
-
-type V52ShadowStatus =
-  | NonNullable<ReturnType<typeof learnV52Shadow>>['report']
-  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
-const v52ShadowKey = 'v52Shadow:' + v52ShadowPolicy.hash
-const settleV52Shadow = async (
-  ctx: restate.ObjectContext,
-  record: ScorecardRecord,
-  frozenAt: string,
-  revision: string,
-) => {
-  const intraday = record.intraday
-  if (intraday == null) return
-  try {
-    const day = record.v52ShadowDay
-    const complete =
-      day != null &&
-      day.date === intraday.date &&
-      day.unpricedProtection === 0 &&
-      day.paired.controlMicros === intraday.netRealizedMicros &&
-      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
-      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
-      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
-    const stored = complete ? await ctx.get<V52ShadowTrack>(v52ShadowKey) : null
-    if (
-      stored !== null &&
-      (typeof stored !== 'object' ||
-        !Array.isArray(stored.observations) ||
-        typeof stored.lastFrozenAt !== 'string' ||
-        typeof stored.historyHash !== 'string')
-    ) {
-      throw new Error('corrupted v52Shadow track')
-    }
-    const result = complete ? learnV52Shadow(stored, day, frozenAt, revision) : null
-    if (result !== null) ctx.set(v52ShadowKey, result.track)
-    const status: V52ShadowStatus = result?.report ?? {
-      mode: 'shadow',
-      session: intraday.date,
-      blocked: complete ? 'continuity' : 'evidence',
-    }
-    ctx.set('latestV52Shadow', status)
-    ctx.set(v52ShadowKey + ':' + intraday.date, status)
-  } catch {
-    const status: V52ShadowStatus = {
-      mode: 'shadow',
-      session: intraday.date,
-      blocked: 'evidence',
-    }
-    ctx.set('latestV52Shadow', status)
-    ctx.set(v52ShadowKey + ':' + intraday.date, status)
-  }
-}
-
 type V4ShadowStatus =
   | NonNullable<ReturnType<typeof learnV4Shadow>>['report']
   | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
@@ -570,20 +460,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<ReentryStatus>(reentryKey + ':' + input.session)
     },
   ),
-  v51ShadowResult: restate.handlers.object.shared(
-    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V51ShadowStatus | null> => {
-      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
-        return null
-      return ctx.get<V51ShadowStatus>(v51ShadowKey + ':' + input.session)
-    },
-  ),
-  v52ShadowResult: restate.handlers.object.shared(
-    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V52ShadowStatus | null> => {
-      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
-        return null
-      return ctx.get<V52ShadowStatus>(v52ShadowKey + ':' + input.session)
-    },
-  ),
   v4ShadowResult: restate.handlers.object.shared(
     async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V4ShadowStatus | null> => {
       if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
@@ -638,8 +514,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       storeScorecard(ctx, sessionDate, record)
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
-      await settleV51Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
-      await settleV52Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settleV4Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = finished < retry ? retry : weekend
@@ -674,8 +548,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
-      v51Shadow: await ctx.get<V51ShadowStatus>('latestV51Shadow'),
-      v52Shadow: await ctx.get<V52ShadowStatus>('latestV52Shadow'),
       v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
     }),
   ),
