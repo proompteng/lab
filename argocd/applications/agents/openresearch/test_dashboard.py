@@ -18,6 +18,7 @@ def test_direct_dashboard():
         cache["metadata"].get("annotations", {}).get(wave, 0)
     )
     pod = deployment["spec"]["template"]["spec"]
+    assert pod["securityContext"]["fsGroupChangePolicy"] == "OnRootMismatch"
     assert not pod["automountServiceAccountToken"]
     assert retained["metadata"]["name"] == "research-library"
     assert all(
