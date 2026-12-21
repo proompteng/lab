@@ -16,7 +16,7 @@ const fixture = (shortAllowed: boolean, minute = 1, bidSize = 1_000) => {
 }
 
 for (const short of [false, true]) {
-  test(`Jev v57 restores a deterministic Xenon ${short ? 'short' : 'long'} and compiles its funded bracket`, () => {
+  test(`Jev v58 restores a deterministic Xenon ${short ? 'short' : 'long'} and compiles its funded bracket`, () => {
     const { snapshot, target } = fixture(short)
     expect(target.evidence.batchPlan.candidates.every((candidate) => candidate.status === 'EXCLUDED')).toBe(true)
     expect(target.selectedSymbols).toHaveLength(1)
@@ -66,7 +66,7 @@ for (const short of [false, true]) {
   })
 }
 
-test('Jev v57 reaches the afternoon Xenon basket using completed bars and a 149 minute hold', () => {
+test('Jev v58 reaches the afternoon Xenon basket using completed bars and a 149 minute hold', () => {
   const { snapshot, target } = fixture(false, 180)
   expect(target.selectedSymbols).toHaveLength(1)
   const symbol = target.selectedSymbols[0]!
@@ -77,13 +77,13 @@ test('Jev v57 reaches the afternoon Xenon basket using completed bars and a 149 
   expect(BigInt(compiled.maximumBuyQuantityAtoms[symbol]!)).toBeGreaterThan(0n)
 })
 
-test('Jev v57 cannot open a new cycle from a prior minute of Xenon signals', () => {
+test('Jev v58 cannot open a new cycle from a prior minute of Xenon signals', () => {
   const { target } = fixture(true, 2)
   expect(target.selectedSymbols).toEqual([])
   expect(target.exitPolicy.plans).toEqual({})
 })
 
-test('Jev v57 excludes the short hedge when the broker quote lacks depth', () => {
+test('Jev v58 excludes the short hedge when the broker quote lacks depth', () => {
   const { target } = fixture(true, 1, 1)
   const symbol = target.selectedSymbols[0]!
   expect(target.targetWeights[symbol]).toBeGreaterThan(0)

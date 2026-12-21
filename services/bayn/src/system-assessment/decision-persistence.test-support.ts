@@ -11,7 +11,7 @@ import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from '../market-hours'
 import { makeStrategyProtocolHashResult } from '../contracts'
-import { candidateJevProtocolV57Document, defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV58Document, defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
 import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
 import { isJevProtocolV55OrNewer } from '../jev/protocol-features'
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
@@ -36,7 +36,7 @@ export const makePersistenceDocumentFixture = (
     const v55Returns = isV55
       ? Object.fromEntries(v52CandidateSymbols.map((sym) => [sym, short ? -0.002 : 0.002]))
       : undefined
-    const xenon = protocolDocument === candidateJevProtocolV57Document
+    const xenon = protocolDocument === candidateJevProtocolV58Document
     const shortFixture =
       short && !xenon ? Result.getOrThrow(shortNativeEntryFixture(accountId, protocolDocument)) : undefined
     const native = xenon

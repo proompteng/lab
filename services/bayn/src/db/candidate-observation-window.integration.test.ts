@@ -5,7 +5,7 @@ import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
 
 import observationWindowIndex from '../../migrations/0163_jev_observation_window_index'
 import entryWindowIndex from '../../migrations/0180_jev_entry_window_index'
-import { candidateJevProtocolV57Identity, retainedJevProtocolV46Document } from '../jev/protocol'
+import { candidateJevProtocolV58Identity, retainedJevProtocolV46Document } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -76,7 +76,7 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
           cycle_id, schema_version, identity_schema_version, strategy_name, strategy_protocol_hash, qualification_run_id,
           account_id, execution_policy_hash, execution_calendar_schema_version, execution_calendar_source,
           execution_calendar_hash, execution_session_date, state, decision_hash
-        ) VALUES (${id}, 'schema', 'identity', 'jev', ${candidateJevProtocolV57Identity.protocolHash},
+        ) VALUES (${id}, 'schema', 'identity', 'jev', ${candidateJevProtocolV58Identity.protocolHash},
            'qualification', 'account', 'policy', 'calendar', 'source', 'hash', '2026-09-04', 'ACTIVE', 'decision')`
             const payload = {
               schemaVersion: 'bayn.jev-observation.v1',

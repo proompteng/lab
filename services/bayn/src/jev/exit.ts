@@ -1,4 +1,4 @@
-import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isJevProtocolV57 } from './protocol-features'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isJevProtocolV58 } from './protocol-features'
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonOrders } from './xenon-signals'
@@ -114,7 +114,7 @@ export const xenonExitCheckpoint = (
   const source = plan.levels.source
   if (
     protocol.schemaVersion === undefined ||
-    !isJevProtocolV57({ schemaVersion: protocol.schemaVersion }) ||
+    !isJevProtocolV58({ schemaVersion: protocol.schemaVersion }) ||
     !('setup' in source) ||
     source.setup !== 'XENON_V2D' ||
     isContinuousMarket(calendar)

@@ -1,7 +1,6 @@
 import type { XenonHistory } from './xenon-history'
 import {
-  isJevProtocolV57,
-  isJevProtocolV56,
+  isJevProtocolV58,
   hasCompositeEntryProtocol,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
@@ -101,7 +100,7 @@ const verifyObservation = <
       const manifest = snapshot.manifest
       if (
         observation.xenonFilledSymbols !== undefined &&
-        (!isJevProtocolV57(protocol) ||
+        (!isJevProtocolV58(protocol) ||
           portfolio.purpose !== JevPurpose.Entry ||
           observation.xenonFilledSymbols.some(
             (symbol) =>
@@ -114,7 +113,7 @@ const verifyObservation = <
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon fill'))
       if (observation.xenonHistory !== undefined) {
         if (
-          !isJevProtocolV57(protocol) ||
+          !isJevProtocolV58(protocol) ||
           observation.xenonHistory.some(
             (day) =>
               day.sessionDate >= manifest.sessionDate ||
@@ -122,7 +121,7 @@ const verifyObservation = <
           )
         )
           return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid prior Xenon sessions'))
-      } else if (isJevProtocolV57(protocol) && portfolio.purpose === JevPurpose.Entry) {
+      } else if (isJevProtocolV58(protocol) && portfolio.purpose === JevPurpose.Entry) {
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'Xenon entry requires prior sessions'))
       }
       const observed = Date.parse(observation.observedAt)
@@ -388,7 +387,7 @@ const jevObservationPayload = (input: {
     const rawHftOfiBuckets =
       input.hftOfiBuckets !== undefined
         ? input.hftOfiBuckets
-        : isJevProtocolV56(input.protocol)
+        : isJevProtocolV56OrNewer(input.protocol) && !isJevProtocolV58(input.protocol)
           ? hftOfiBucketsForSnapshot(input.snapshot)
           : undefined
     const candidateSymbols = input.snapshot.manifest.candidateSymbols

@@ -7,20 +7,27 @@ import { jevFirstSignalDueMs, makeJevEntryQuery } from './jev/observation-query'
 import {
   candidateJevProtocolV56Document,
   candidateJevProtocolV57Identity,
+  candidateJevProtocolV58Identity,
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
+  matchesQualifyingJevProtocolIdentity,
 } from './jev/protocol'
+import { shortLiquidityGateForSizingMode } from './jev/short-liquidity-gate'
 import {
   adaptiveStopCollarPolicyForProtocol,
+  executionRiskParityMode,
   flowExhaustionGatePolicyForProtocol,
   hftOfiGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
   probabilityCalibrationPolicyForProtocol,
+  shortLiquidityGatePolicyForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+  v52TradeAnchoredEntryPolicy,
   v56PortfolioRiskPolicy,
-  v57SafetyTakeProfitBps,
+  v58SafetyTakeProfitBps,
 } from './jev/v47-equity-policy'
 import { regularEquitySessions } from './market-hours'
 import { streamingFixtureRequest } from './testing/streaming-market-fixture'
@@ -54,9 +61,9 @@ describe('active strategy composition', () => {
 
     const runtime = makeJevStrategyRuntime(protocol, provenance)
 
-    expect(parameterHash).toBe(candidateJevProtocolV57Identity.parameterHash)
+    expect(parameterHash).toBe(candidateJevProtocolV58Identity.parameterHash)
     expect(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy))).toBe(
-      candidateJevProtocolV57Identity.protocolHash,
+      candidateJevProtocolV58Identity.protocolHash,
     )
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
@@ -67,19 +74,21 @@ describe('active strategy composition', () => {
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v57',
+      parameterSchemaVersion: 'bayn.jev.protocol.v58',
     })
   })
 
   test('binds the two-phase Xenon policy to the paper protocol and retains portfolio limits', () => {
     const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
-    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v57'])
-    expect(candidateJevProtocolV57Identity).toMatchObject({
+    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v58'])
+    expect(candidateJevProtocolV58Identity).toMatchObject({
       equityPolicyHash: '206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c',
-      parameterHash: 'e4f726a0e241f3ea541d31e322f1cb1946c42c45f70a53d2b66ae70c8a5ad6e6',
-      protocolHash: '4aa9e556e01a04a05cb4d7e20b1fa1e59ed360e9430bc1ee47d5d7d1c5629cae',
+      parameterHash: '74284354a2ffdd8275b35be229d029174e0c9734a1b24d07b787b3dc225e389c',
+      protocolHash: 'f1ec5f74f0bb27bf231862177dd52d8977f8be0666668cbb739bb296cd929d40',
     })
-    expect(v57SafetyTakeProfitBps).toBe(1500)
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
+    expect(v58SafetyTakeProfitBps).toBe(1500)
     expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v56PortfolioRiskPolicy)
     expect(protocol).toMatchObject({
       entryMaxMinutesFromOpen: 186,
@@ -90,7 +99,9 @@ describe('active strategy composition', () => {
       warmupMinutesAfterOpen: 0,
     })
     expect(hasShortBidDepthGateProtocol(protocol)).toBe(true)
-    expect(hasShortBidDepthGateProtocol(candidateJevProtocolV56Document)).toBe(true)
+    expect(tradeAnchoredEntryPolicyForProtocol(protocol)).toBe(v52TradeAnchoredEntryPolicy)
+    expect(shortLiquidityGatePolicyForProtocol(protocol)).toBeUndefined()
+    expect(shortLiquidityGateForSizingMode(executionRiskParityMode(protocol))).toBeUndefined()
     expect(intradayRegimePolicyForProtocol(protocol)).toBeUndefined()
     expect(hftOfiGatePolicyForProtocol(protocol)).toBeUndefined()
     expect(adaptiveStopCollarPolicyForProtocol(protocol)).toBeUndefined()

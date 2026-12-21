@@ -6,7 +6,7 @@ import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
 import { makeJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
-import { candidateJevProtocolV57Document } from './protocol'
+import { candidateJevProtocolV58Document } from './protocol'
 
 export const xenonEntryFixture = (shortAllowed: boolean, minute = 1, bidSize = 1_000, account?: string) => {
   const { calendar, sessionDate } = streamingFixtureRequest()
@@ -14,7 +14,7 @@ export const xenonEntryFixture = (shortAllowed: boolean, minute = 1, bidSize = 1
   const observedAt = new Date(Date.parse(open) + (minute + 1) * 60_000 + 1_000).toISOString()
   const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, account))
   const accountId = portfolio.brokerState.account.accountId
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV57Document)
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV58Document)
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
   const raw = makeIntradayMomentumTestSnapshot(

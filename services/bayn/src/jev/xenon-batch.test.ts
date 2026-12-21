@@ -8,13 +8,13 @@ import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
-import { candidateJevProtocolV56Document, candidateJevProtocolV57Document, decodeJevProtocol } from './protocol'
+import { candidateJevProtocolV56Document, candidateJevProtocolV58Document, decodeJevProtocol } from './protocol'
 import { loadNativeEntryObservation } from './runtime'
 import { reproduceJevTradingSignalBatch } from './trading-signals'
 
 const observedAt = '2026-09-04T13:32:01.000Z'
 const prior = nativeJevFixture(JevPurpose.Entry, observedAt, undefined, candidateJevProtocolV56Document)
-const protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV57Document))
+const protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
 const { rangeEndAt } = prior.snapshot.manifest
 const stopId = '1'.repeat(64)
 const symbol = 'AAPL'
@@ -30,7 +30,7 @@ const store = (fills: readonly XenonWindowFill[] | null): CandidateObservationSt
   readXenonWindow: () => Effect.succeed(fills),
 })
 
-test('only a filled v57 window below the position cap permits a successor in the same minute', async () => {
+test('only a filled v58 window below the position cap permits a successor in the same minute', async () => {
   const available = (fills: readonly XenonWindowFill[] | null, version = protocol) =>
     Effect.runPromise(
       nextEntryWindowReadiness(fill.cycleId, version, {
@@ -45,7 +45,7 @@ test('only a filled v57 window below the position cap permits a successor in the
   expect(await available(Array.from({ length: protocol.maximumPositions }, () => fill))).toBeFalse()
 })
 
-test('continuing a v57 window requires matching protected sibling inventory and excludes the held symbol on replay', async () => {
+test('continuing a v58 window requires matching protected sibling inventory and excludes the held symbol on replay', async () => {
   const base = prior.portfolio.brokerState
   const accountId = base.account.accountId
   const quantityAtoms = '1000000000'

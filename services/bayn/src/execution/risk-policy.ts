@@ -194,7 +194,7 @@ export const strategyExecutionRiskPolicy = (
   riskPolicyHash?: string,
 ) => {
   const schemaVersion = strategy.definition.parameters.schemaVersion
-  if (schemaVersion === 'bayn.jev.protocol.v57' && brokerEnvironment !== BrokerEnvironment.Sandbox)
+  if (schemaVersion === 'bayn.jev.protocol.v58' && brokerEnvironment !== BrokerEnvironment.Sandbox)
     return Result.fail(
       operationalError({
         component: 'strategy',
@@ -212,7 +212,10 @@ export const strategyExecutionRiskPolicy = (
       schemaVersion === 'bayn.jev.protocol.v53' ||
       schemaVersion === 'bayn.jev.protocol.v54' ||
       schemaVersion === 'bayn.jev.protocol.v55' ||
-      schemaVersion === 'bayn.jev.protocol.v56',
-    schemaVersion === 'bayn.jev.protocol.v56' || schemaVersion === 'bayn.jev.protocol.v57',
+      schemaVersion === 'bayn.jev.protocol.v56' ||
+      schemaVersion === 'bayn.jev.protocol.v57',
+    schemaVersion === 'bayn.jev.protocol.v56' ||
+      schemaVersion === 'bayn.jev.protocol.v57' ||
+      schemaVersion === 'bayn.jev.protocol.v58',
   )
 }

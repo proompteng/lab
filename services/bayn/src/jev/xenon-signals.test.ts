@@ -53,7 +53,7 @@ const held = (symbol: string, short = false) => ({
   marketPriceMicros: '101000000',
 })
 
-describe('v57 Xenon completed-minute signals', () => {
+describe('v58 Xenon completed-minute signals', () => {
   test('opens the frozen F1 basket from two bars and suppresses W1B after a restart', () => {
     const observation = fixture(1)
     const entries = Result.getOrThrow(xenonEntryOrders(observation))

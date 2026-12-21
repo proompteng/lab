@@ -12,7 +12,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
-import { candidateJevProtocolV57Identity, jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV58Identity, jevBehaviorHash } from '../jev/protocol'
 import {
   alphaObservationVersion,
   decodeIntradayAlphaPolicy,
@@ -242,7 +242,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
                          AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
           WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, cycleId)}))
-            AND c.strategy_protocol_hash = ${candidateJevProtocolV57Identity.protocolHash}
+            AND c.strategy_protocol_hash = ${candidateJevProtocolV58Identity.protocolHash}
             AND o.payload->>'schemaVersion' = 'bayn.jev-observation.v1'
             AND o.payload #>> '{portfolio,purpose}' = 'ENTRY'
             AND o.payload #>> '{manifest,rangeEndAt}' = ${rangeEndAt}

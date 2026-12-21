@@ -12,11 +12,11 @@ import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/str
 import { decideJevExit, JevExitReason, JevExitTargetSchema, jevMaximumHoldSchedule, xenonExitCheckpoint } from './exit'
 import { nativeJevFixture } from './native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './portfolio'
-import { candidateJevProtocolV55Document, candidateJevProtocolV57Document, decodeJevProtocol } from './protocol'
+import { candidateJevProtocolV55Document, candidateJevProtocolV58Document, decodeJevProtocol } from './protocol'
 import { evaluateJevPositionManagement, jevBreadthRegimeQuery, jevPricingQuery } from './runtime'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 
-const v57 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV57Document))
+const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((day) => day.date === sessionDate)!
 const at = (minute: number, seconds = 2) =>
@@ -26,7 +26,7 @@ const history = Array.from({ length: 10 }, (_, index) => ({
     .toISOString()
     .slice(0, 10),
   symbols: Object.fromEntries(
-    v57.candidateSymbols.map((symbol) => [symbol, { close: 100, rangeBps: 200, volume: 50000 }]),
+    v58.candidateSymbols.map((symbol) => [symbol, { close: 100, rangeBps: 200, volume: 50000 }]),
   ),
 }))
 const managed = (minute: number, tag: 'F3_W1A_L' | 'P2_MID_SEMI' | 'F3_W1B_ETF', hold: number, sourceEnd: number) => {
@@ -61,7 +61,7 @@ const managed = (minute: number, tag: 'F3_W1A_L' | 'P2_MID_SEMI' | 'F3_W1B_ETF',
       },
       xenonHistory: history,
       entryFills: original.entryFills.map((fill) => ({ ...fill, occurredAt: at(sourceEnd, 40) })),
-      exitPolicy: { ...original.exitPolicy, maximumHoldingMinutes: v57.maximumHoldingMinutes, plans: { AAPL: plan } },
+      exitPolicy: { ...original.exitPolicy, maximumHoldingMinutes: v58.maximumHoldingMinutes, plans: { AAPL: plan } },
     }),
   )
   if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
@@ -69,14 +69,14 @@ const managed = (minute: number, tag: 'F3_W1A_L' | 'P2_MID_SEMI' | 'F3_W1B_ETF',
 }
 
 test('Xenon holds stay bound to each wave, with native close lead and no v55 breadth overlay', () => {
-  expect(intradayRegimePolicyForProtocol(v57)).toBeUndefined()
+  expect(intradayRegimePolicyForProtocol(v58)).toBeUndefined()
   for (const [tag, hold, start] of [
     ['F3_W1A_L', 119, 2],
     ['F3_W1B_ETF', 90, 30],
     ['P2_MID_SEMI', 149, 181],
   ] as const) {
     const { plan, portfolio } = managed(start + 5, tag, hold, start)
-    expect(jevMaximumHoldSchedule(at(start, 40), plan, v57)).toEqual({
+    expect(jevMaximumHoldSchedule(at(start, 40), plan, v58)).toEqual({
       maximumHoldDueAt: at(start + hold, 40),
       maximumHoldExitAt: at(start + hold, 10),
     })
@@ -92,11 +92,11 @@ test('Xenon holds stay bound to each wave, with native close lead and no v55 bre
       ),
     ).toBe(true)
     if (tag === 'P2_MID_SEMI') {
-      expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(329))).toBeUndefined()
-      expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(330))).toBe(JevExitReason.XenonPhaseClose)
+      expect(xenonExitCheckpoint(v58, plan, calendar, sessionDate, at(329))).toBeUndefined()
+      expect(xenonExitCheckpoint(v58, plan, calendar, sessionDate, at(330))).toBe(JevExitReason.XenonPhaseClose)
     }
     if (tag === 'F3_W1A_L') {
-      expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(29))).toBeUndefined()
+      expect(xenonExitCheckpoint(v58, plan, calendar, sessionDate, at(29))).toBeUndefined()
     }
   }
 })
@@ -110,16 +110,16 @@ test.each([
   async (tag, hold, start, minute, expected) => {
     const { portfolio, observedAt, fixture } = managed(minute, tag, hold, start)
     const pricingQuery = Result.getOrThrow(
-      jevPricingQuery(fixture.draft, v57, calendar, observedAt, ['AAPL'], IntradaySnapshotPurpose.Liquidation),
+      jevPricingQuery(fixture.draft, v58, calendar, observedAt, ['AAPL'], IntradaySnapshotPurpose.Liquidation),
     )
     const pricing = streamingFixtureFromRaw(
-      makeIntradayMomentumTestSnapshot(v57, { ...pricingQuery, archiveWatermarks: [] }),
+      makeIntradayMomentumTestSnapshot(v58, { ...pricingQuery, archiveWatermarks: [] }),
       pricingQuery,
     ).snapshot
     const breadth = () => {
       if (tag !== 'F3_W1A_L') throw new Error('Unexpected breadth request')
-      const q = Result.getOrThrow(jevBreadthRegimeQuery(fixture.draft, v57, calendar, observedAt))
-      const raw = makeIntradayMomentumTestSnapshot(v57, { ...q, archiveWatermarks: [] })
+      const q = Result.getOrThrow(jevBreadthRegimeQuery(fixture.draft, v58, calendar, observedAt))
+      const raw = makeIntradayMomentumTestSnapshot(v58, { ...q, archiveWatermarks: [] })
       const bars = raw.bars.map((bar) => ({
         ...bar,
         close:
@@ -149,7 +149,7 @@ test.each([
           },
           entryDecisionHash: portfolio.entryDecisionHash,
           authorityGenerationHash: '1'.repeat(64),
-          protocol: v57,
+          protocol: v58,
           calendar,
           brokerState: portfolio.brokerState,
           symbol: 'AAPL',

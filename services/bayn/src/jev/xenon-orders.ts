@@ -21,7 +21,7 @@ import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './s
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
-import { protectiveStopLimitSlippageBps, v57SafetyTakeProfitBps } from './v47-equity-policy'
+import { protectiveStopLimitSlippageBps, v58SafetyTakeProfitBps } from './v47-equity-policy'
 
 type XenonFundingObservation = {
   readonly protocol: JevProtocolMaterial
@@ -74,7 +74,7 @@ export const fundXenonEntry = (
       stopBps: bracketMicros.stopDistanceBps,
       stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
       entryLimitSlippageBps: protocol.maximumEntryLimitSlippageBps,
-      safetyTakeProfitBps: v57SafetyTakeProfitBps,
+      safetyTakeProfitBps: v58SafetyTakeProfitBps,
     })
     if (
       bracket === null ||

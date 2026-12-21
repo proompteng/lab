@@ -3,7 +3,7 @@ import { Effect, Option, Result } from 'effect'
 import type { EntryWindowContext, EntryWindowReadiness } from '../cycle/runner/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../jev/observation-query'
-import { isJevProtocolV57 } from '../jev/protocol-features'
+import { isJevProtocolV58 } from '../jev/protocol-features'
 import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
@@ -91,7 +91,7 @@ export const nextEntryWindowReadiness = (
           })
       }
     }
-    if (intradayPolicy === undefined && isJevProtocolV57(protocol) && Option.isSome(consumed)) {
+    if (intradayPolicy === undefined && isJevProtocolV58(protocol) && Option.isSome(consumed)) {
       const end = jevSignalWindowEndMs(now, protocol)
       if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
         const { readXenonWindow } = yield* CandidateObservationStore

@@ -23,6 +23,7 @@ import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
 import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
 import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
+import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
@@ -30,6 +31,7 @@ import {
   candidateJevProtocolV55Document,
   candidateJevProtocolV56Document,
   candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -665,6 +667,12 @@ const protocolCutovers = [
     successor: candidateJevProtocolV57Document,
     cutover: v57ProtocolCutover,
   },
+  {
+    migrationId: 259,
+    predecessor: candidateJevProtocolV57Document,
+    successor: candidateJevProtocolV58Document,
+    cutover: v58ProtocolCutover,
+  },
 ] as const
 
 const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: (typeof protocolCutovers)[number]) => {
@@ -798,7 +806,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
-      if (successor.schemaVersion === 'bayn.jev.protocol.v57') {
+      if (successor.schemaVersion === 'bayn.jev.protocol.v58') {
         const [guard] = yield* sql<{ readonly request: string; readonly ratchet: string }>`
           SELECT pg_get_constraintdef(oid) AS request,
             pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet

@@ -6,7 +6,7 @@ DECLARE
   constraint_row record;
   guard regprocedure;
   v56_equity_policy constant text := '5f9c50e8cb9eb4b57808c6e80d0bc98e5e6795af6e040db4afd2c5c2099aff49';
-  v57_equity_policy constant text := '206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c';
+  v57_equity_policy constant text := 'f2428284d746b4f3459a99cbfc079b0ea387bbe44c4e72c8132af20304acfbf2';
   predecessor constant text := 'bayn.jev.protocol.v56';
   successor constant text := 'bayn.jev.protocol.v57';
 BEGIN
@@ -22,9 +22,7 @@ BEGIN
   SELECT state.generation_hash INTO v56_paper_generation_hash
   FROM authority_state state JOIN authority_generations generation USING (generation_hash)
   WHERE generation.strategy_name='jev'
-    AND generation.strategy_parameter_schema_version=predecessor
-    AND generation.activation_schema_version='bayn.paper-authority-generation.v3'
-    AND generation.broker_provider='alpaca' AND generation.broker_environment='sandbox'
+    AND generation.strategy_parameter_schema_version='bayn.jev.protocol.v56'
     AND generation.strategy_behavior_hash='76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67'
     AND generation.strategy_parameter_hash='51e253c666b26eecde0b00a22cead3005d7e71a8cfc5a8b323078173c9bfb424'
     AND generation.strategy_protocol_hash='4673cc8a352140e11a0ddc38494accb6ba1caafe9458d56c9741b43356c6a116'
@@ -106,12 +104,9 @@ BEGIN
       END IF;
       definition := replace(
         definition,
-        format('%L::text]', predecessor),
-        format('%L::text, %L::text]', predecessor, successor)
+        'ARRAY[''bayn.jev.protocol.v50''::text, ''bayn.jev.protocol.v52''::text, ''bayn.jev.protocol.v53''::text, ''bayn.jev.protocol.v54''::text, ''bayn.jev.protocol.v55''::text, ''bayn.jev.protocol.v56''::text]',
+        'ARRAY[''bayn.jev.protocol.v50''::text, ''bayn.jev.protocol.v52''::text, ''bayn.jev.protocol.v53''::text, ''bayn.jev.protocol.v54''::text, ''bayn.jev.protocol.v55''::text, ''bayn.jev.protocol.v56''::text, ''bayn.jev.protocol.v57''::text]'
       );
-      IF strpos(definition, format('%L::text]', successor))=0 THEN
-        RAISE EXCEPTION 'missing v57 request protocol admission' USING ERRCODE='55000';
-      END IF;
       definition := replace(
         definition,
         format(
@@ -145,11 +140,9 @@ BEGIN
     RAISE EXCEPTION 'missing v57 protocol constraint predecessor' USING ERRCODE='55000';
   END IF;
 
-  ALTER TABLE authority_generations ADD CONSTRAINT authority_generations_v57_sandbox_check CHECK (
-    strategy_parameter_schema_version IS DISTINCT FROM 'bayn.jev.protocol.v57'
-    OR (activation_schema_version='bayn.paper-authority-generation.v3' AND broker_environment='sandbox') IS TRUE
-  );
-
+  -- Intentionally exclude enforce_jev_replaced_stop(): v57 disables BE20/BE30 ratcheting
+  -- (ratchet.kind = 'DISABLED'), so PostgreSQL itself rejects any breakeven stop replacement on v57.
+  -- admit_system_qualification_registration() already admits bayn.execution-risk-policy.v7 from 0257.
   FOREACH guard IN ARRAY ARRAY[
     'enforce_current_entry_protocol()'::regprocedure,
     'enforce_inference_expense_stage()'::regprocedure,

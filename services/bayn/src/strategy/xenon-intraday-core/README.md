@@ -1,8 +1,8 @@
 # `xenon-intraday-core` (`bayn.xenon-intraday-core-policy.v1`)
 
-## Jev v57 PAPER
+## Jev v58 PAPER
 
-Jev v57 runs the frozen Xenon v2d two-phase signal on the existing Alpaca sandbox account.
+Jev v58 runs the frozen Xenon v2d two-phase signal on the existing Alpaca sandbox account.
 The protocol rejects live brokers. The separate v2c morning variant remains available only for research.
 
 The planner uses ten completed regular sessions from the IEX archive and completed bars from the current session.
