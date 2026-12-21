@@ -12,7 +12,7 @@ import pytest
 
 from bayn_research.jev.compound_stack_w2 import CompoundReplayConfig
 from bayn_research.jev.hft_ofi_microstructure import _parse_utc_ms, load_hft_5s_morning_panels
-from bayn_research.jev.jev_metalabel_calibration import MinuteBar, SimulatedTrade
+from bayn_research.jev.jev_metalabel_calibration import MetaLabelDecision, MinuteBar, SimulatedTrade
 from bayn_research.jev.regt_scaling_stress import (
     DEFAULT_ACCOUNT1_EQUITY_USD,
     REQUIRED_METRICS_KEYS,
@@ -26,6 +26,7 @@ from bayn_research.jev.regt_scaling_stress import (
     compute_vol_target_scalar,
     format_proof_and_metrics,
     load_targeted_hft_5s_panels,
+    make_dynamic_multiplier,
     select_certified_v7_envelope,
 )
 
@@ -174,6 +175,26 @@ def test_fractional_kelly_exact_formula_and_monotonicity() -> None:
     assert k_full == pytest.approx(expected_full)
     assert 0.0 < k_eighth < k_quarter < k_full
 
+    # Regression test (Codex P2): vol_kelly must apply Kelly cap AFTER vol scaling so scalar>1 never breaches cap.
+    class _StubModel:
+        def score_multiplier(self, _p: object) -> MetaLabelDecision:
+            return MetaLabelDecision(probability=0.60, effective_rr=1.5, cost_r=0.05, ev_r=0.35, multiplier=1.5)
+
+    class _StubProp:
+        decision_minute = 10.5
+
+    low_vol_bars = {m: _bar(100.0, 100.001) for m in range(15)}
+    dyn = make_dynamic_multiplier(
+        lambda _d, _p: 1.5,
+        {"2026-11-24": _StubModel()},  # type: ignore[dict-item]
+        {("QQQ", "2026-11-24"): low_vol_bars},
+        "vol_kelly",
+        kelly_fraction=0.05,
+        base_risk_bps_for_kelly=166.67,
+    )
+    k_05_bps = compute_fractional_kelly_risk_bps(0.60, 1.5, 0.05, kelly_fraction=0.05)
+    assert dyn("2026-11-24", _StubProp()) == pytest.approx(k_05_bps / 166.67)  # type: ignore[arg-type]
+
 
 def test_intraday_book_peaks_exact_minute_accounting() -> None:
     eq = 100_000.0
@@ -196,13 +217,19 @@ def test_intraday_book_peaks_exact_minute_accounting() -> None:
 
 def test_tail_shock_battery_4slot_finra_margin_and_pdt() -> None:
     eq = DEFAULT_ACCOUNT1_EQUITY_USD
-    # Check exact uniform adverse move to FINRA reg margin call formula.
+    # Check exact uniform adverse move to FINRA reg margin call formula AND post-shock short revaluation.
     m = compute_margin_metrics(eq, 0.0, 200_000.0, 5_000.0, buying_power_multiplier=4.0)
     expected_x = (eq - 0.30 * 200_000.0) / (1.30 * 200_000.0) * 100.0
     assert m["adverseMoveToRegCallPct"] == pytest.approx(round(expected_x, 2), abs=0.01)
     assert m["regMaintExcessPreUsd"] == pytest.approx(round(eq - 60_000.0, 2))
-    assert m["regMaintExcessPostUsd"] == pytest.approx(round(eq - 5_000.0 - 60_000.0, 2))
+    assert m["postShockShortUsd"] == pytest.approx(205_000.0)
+    assert m["regMaintExcessPostUsd"] == pytest.approx(round(eq - 5_000.0 - 0.30 * 205_000.0, 2))
     assert m["consecutive4SlotShocksToPdtFloor"] == math.floor((eq - 25_000.0) / 5_000.0)
+
+    # Regression test (Codex P2): adverse shock on held short book must revalue short liability upward.
+    m_call = compute_margin_metrics(100_000.0, 0.0, 260_000.0, 8_000.0, buying_power_multiplier=4.0)
+    assert m_call["postShockShortUsd"] == pytest.approx(268_000.0)
+    assert m_call["houseMaintExcessPostUsd"] == pytest.approx(-1_800.0)
 
     # Naive 3.0x_raw (666.67bp open risk) MUST fail <5% 4-slot shock and all-short DTBP;
     # decoupled 2.5x_capped (375bp open risk) MUST pass both.
@@ -309,7 +336,14 @@ def _stub_arm(
         "executionStats": {"timedExits": 40, "stopExits": 25, "fixedCollarBreaches": 0, "adaptiveCollarBreaches": 0},
         "regimeSplits": {"chopDailyUsd": 200.0, "bullDailyUsd": 400.0},
         "sideSplits": {"longOnlyDailyUsd": 50.0, "shortOnlyDailyUsd": 350.0},
-        "loso": {"symbolsTested": 14, "minDailyUsd": 150.0, "minDroppedSymbol": "NVDA", "allPositive": True},
+        "loso": {
+            "symbolsTested": 14,
+            "allComplete": True,
+            "incompleteSymbols": [],
+            "minDailyUsd": 150.0,
+            "minDroppedSymbol": "NVDA",
+            "allPositive": True,
+        },
         "tailShocks": {
             "gapShocks3x": {
                 "replay3xStopGap": {"maxDrawdownPct": 0.7},
@@ -424,4 +458,13 @@ def test_certification_gate_selection_and_metrics_schema() -> None:
     wst_gap_fail["V7_2.5X_CAPPED"] = bad_wst
     wst_cert = select_certified_v7_envelope(wst_gap_fail, wst_gap_fail, specs, DEFAULT_ACCOUNT1_EQUITY_USD)
     assert not wst_cert["gatesByArm"]["V7_2.5X_CAPPED"]["tapeP999_3xShockUnder5Pct"]
+
+    # Regression test (Codex P2): incomplete LOSO replay must fail loso14Positive and block promotion.
+    loso_inc_fail = {k: {**v} for k, v in arms.items()}
+    bad_loso = _stub_arm("V7_2.5X_CAPPED", 477.0)
+    bad_loso["loso"]["allComplete"] = False
+    bad_loso["loso"]["incompleteSymbols"] = ["NVDA"]
+    loso_inc_fail["V7_2.5X_CAPPED"] = bad_loso
+    loso_cert = select_certified_v7_envelope(loso_inc_fail, loso_inc_fail, specs, DEFAULT_ACCOUNT1_EQUITY_USD)
+    assert not loso_cert["gatesByArm"]["V7_2.5X_CAPPED"]["loso14Positive"]
     assert CompoundReplayConfig().starting_equity_usd > 0.0

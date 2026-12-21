@@ -356,6 +356,9 @@ def make_dynamic_multiplier(
         if bm <= 0.0:
             return 0.0
         eff = bm
+        if mode in ("vol_target", "vol_kelly"):
+            scalar = compute_vol_target_scalar(_rv(d, p.decision_minute), target_ann_vol=target_ann_vol)
+            eff = min(max_multiplier, eff * scalar)
         if mode in ("frac_kelly", "vol_kelly"):
             model = models_by_date.get(d)
             if model is None:
@@ -370,9 +373,6 @@ def make_dynamic_multiplier(
                 return 0.0
             k_mult = min(max_multiplier, k_risk_bps / max(1e-9, base_risk_bps_for_kelly))
             eff = min(eff, k_mult)
-        if mode in ("vol_target", "vol_kelly"):
-            scalar = compute_vol_target_scalar(_rv(d, p.decision_minute), target_ann_vol=target_ann_vol)
-            eff = min(max_multiplier, eff * scalar)
         return max(0.0, eff)
 
     return _wrapped
@@ -599,11 +599,15 @@ def compute_margin_metrics(
 ) -> dict[str, Any]:
     """Compute FINRA regulatory (25%/30%), house (30%/35%), severe (30%/50%), and PDT margin."""
     post_eq = equity_usd - shock_loss_usd
+    gross_usd = long_usd + short_usd
+    adverse_move = (shock_loss_usd / gross_usd) if gross_usd > 0.0 else 0.0
+    post_long_usd = max(0.0, long_usd * (1.0 - adverse_move))
+    post_short_usd = short_usd * (1.0 + adverse_move)
     bp_cap = equity_usd * buying_power_multiplier
     bp_used = long_usd + DEFAULT_SHORT_COLLATERAL_RATIO * short_usd
 
-    def _excess(eq: float, m_long: float, m_short: float) -> float:
-        return eq - (m_long * long_usd + m_short * short_usd)
+    def _excess(eq: float, l_usd: float, s_usd: float, m_long: float, m_short: float) -> float:
+        return eq - (m_long * l_usd + m_short * s_usd)
 
     def _adverse_move_to_call_pct(m_long: float, m_short: float) -> float | None:
         denom = (1.0 - m_long) * long_usd + (1.0 + m_short) * short_usd
@@ -620,15 +624,17 @@ def compute_margin_metrics(
     return {
         "longUsd": round(long_usd, 2),
         "shortUsd": round(short_usd, 2),
+        "postShockLongUsd": round(post_long_usd, 2),
+        "postShockShortUsd": round(post_short_usd, 2),
         "bpUsedUsd": round(bp_used, 2),
         "bpUtilizationPct": round(bp_used / bp_cap * 100.0, 2) if bp_cap > 0.0 else 0.0,
         "preShockEquityUsd": round(equity_usd, 2),
         "postShockEquityUsd": round(post_eq, 2),
-        "regMaintExcessPreUsd": round(_excess(equity_usd, 0.25, 0.30), 2),
-        "regMaintExcessPostUsd": round(_excess(post_eq, 0.25, 0.30), 2),
-        "houseMaintExcessPreUsd": round(_excess(equity_usd, 0.30, 0.35), 2),
-        "houseMaintExcessPostUsd": round(_excess(post_eq, 0.30, 0.35), 2),
-        "severeShortExcessPostUsd": round(_excess(post_eq, 0.30, 0.50), 2),
+        "regMaintExcessPreUsd": round(_excess(equity_usd, long_usd, short_usd, 0.25, 0.30), 2),
+        "regMaintExcessPostUsd": round(_excess(post_eq, post_long_usd, post_short_usd, 0.25, 0.30), 2),
+        "houseMaintExcessPreUsd": round(_excess(equity_usd, long_usd, short_usd, 0.30, 0.35), 2),
+        "houseMaintExcessPostUsd": round(_excess(post_eq, post_long_usd, post_short_usd, 0.30, 0.35), 2),
+        "severeShortExcessPostUsd": round(_excess(post_eq, post_long_usd, post_short_usd, 0.30, 0.50), 2),
         "adverseMoveToRegCallPct": (round(v, 2) if (v := _adverse_move_to_call_pct(0.25, 0.30)) is not None else None),
         "adverseMoveToHouseCallPct": (
             round(v, 2) if (v := _adverse_move_to_call_pct(0.30, 0.35)) is not None else None
@@ -1000,7 +1006,11 @@ def _evaluate_certification_gates(
             "positiveBothRegimes": (
                 a["regimeSplits"]["chopDailyUsd"] > 0.0 and a["regimeSplits"]["bullDailyUsd"] > 0.0
             ),
-            "loso14Positive": a["loso"]["minDailyUsd"] > 0.0 and a["loso"]["symbolsTested"] >= 14,
+            "loso14Positive": (
+                bool(a["loso"].get("allComplete", True))
+                and a["loso"]["minDailyUsd"] > 0.0
+                and a["loso"]["symbolsTested"] >= 14
+            ),
             "tail4SlotUnder5Pct": bool(sim4["passesUnder5Pct"]),
             "tapeP999_3xShockUnder5Pct": (
                 gs["replay3xStopGap"]["maxDrawdownPct"] < TAIL_EQUITY_DD_LIMIT_PCT
@@ -1323,6 +1333,7 @@ def run_regt_scaling_stress_study(
             ).replay
 
             loso_vals: list[tuple[float, str]] = []
+            incomplete_loso_symbols: list[str] = []
             for sym in active_symbols:
                 rs = replay_compound_portfolio(
                     v54_proposals,
@@ -1335,6 +1346,8 @@ def run_regt_scaling_stress_study(
                     session_close_minutes_by_date=close_mins,
                     exclude_symbol=sym,
                 ).replay
+                if not rs.complete:
+                    incomplete_loso_symbols.append(sym)
                 loso_vals.append((rs.mean_daily_pnl_usd, sym))
             min_loso_val, min_loso_sym = min(loso_vals)
 
@@ -1383,6 +1396,8 @@ def run_regt_scaling_stress_study(
                 },
                 "loso": {
                     "symbolsTested": len(active_symbols),
+                    "allComplete": len(incomplete_loso_symbols) == 0,
+                    "incompleteSymbols": incomplete_loso_symbols,
                     "minDailyUsd": round(min_loso_val, 2),
                     "minDroppedSymbol": min_loso_sym,
                     "allPositive": all(v > 0.0 for v, _ in loso_vals),
