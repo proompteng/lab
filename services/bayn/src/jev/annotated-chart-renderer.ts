@@ -60,6 +60,11 @@ export const ANNOTATED_CHART_PALETTE: readonly PaletteEntry[] = Object.freeze([
 export type AnnotatedChartDirection = 'LONG' | 'SHORT'
 export type AnnotatedChartSetup = 'SUPPORT_RECOVERY' | 'BASE_BREAKOUT' | 'RESISTANCE_REJECTION'
 
+export const XENON_FAVORABLE_EXCURSION_DEFAULT_MULTIPLE = 1 as const
+export const XENON_FAVORABLE_EXCURSION_MAX_MULTIPLE = 2.5 as const
+export const XENON_CHART_MIN_STOP_BPS = 15 as const
+export const XENON_CHART_MAX_STOP_BPS = 1_000 as const
+
 export interface AnnotatedProposalOverlay {
   readonly setup: AnnotatedChartSetup
   readonly direction: AnnotatedChartDirection
@@ -72,11 +77,57 @@ export interface AnnotatedProposalOverlay {
   readonly pivotIndex?: number
 }
 
+export interface AnnotatedXenonCandidateOverlay {
+  readonly mode: 'XENON_CANDIDATE'
+  readonly direction: AnnotatedChartDirection
+  readonly stopPrice: number
+  readonly stopBps: number
+  readonly lookbackStartIndex: number
+  readonly lookbackEndIndex: number
+  readonly favorableExcursionPrice?: number
+}
+
 export interface AnnotatedChartOverlay {
   readonly referencePrice: number
   readonly vwapSeries?: readonly number[]
   readonly proposal?: AnnotatedProposalOverlay
+  readonly xenonCandidate?: AnnotatedXenonCandidateOverlay
 }
+
+export const computeXenonBoundedExcursionPrice = (
+  referencePrice: number,
+  direction: AnnotatedChartDirection,
+  stopBps: number,
+  multiple: number = XENON_FAVORABLE_EXCURSION_DEFAULT_MULTIPLE,
+): number => {
+  const offset = (referencePrice * stopBps * multiple) / 10_000
+  return direction === 'LONG' ? referencePrice + offset : referencePrice - offset
+}
+
+export interface XenonCandidateChartInput {
+  readonly referencePrice: number
+  readonly vwapSeries?: readonly number[]
+  readonly direction: AnnotatedChartDirection
+  readonly stopPrice: number
+  readonly stopBps: number
+  readonly lookbackStartIndex: number
+  readonly lookbackEndIndex: number
+  readonly favorableExcursionPrice?: number
+}
+
+export const buildXenonCandidateChartOverlay = (input: XenonCandidateChartInput): AnnotatedChartOverlay => ({
+  referencePrice: input.referencePrice,
+  ...(input.vwapSeries === undefined ? {} : { vwapSeries: input.vwapSeries }),
+  xenonCandidate: {
+    mode: 'XENON_CANDIDATE',
+    direction: input.direction,
+    stopPrice: input.stopPrice,
+    stopBps: input.stopBps,
+    lookbackStartIndex: input.lookbackStartIndex,
+    lookbackEndIndex: input.lookbackEndIndex,
+    ...(input.favorableExcursionPrice === undefined ? {} : { favorableExcursionPrice: input.favorableExcursionPrice }),
+  },
+})
 
 export interface AnnotatedBarProjection {
   readonly index: number
@@ -281,6 +332,13 @@ export const computeAnnotatedChartProjection = (
     if (price > rawMax) rawMax = price
   }
 
+  const xenonCandidate = overlay?.xenonCandidate
+  const xenonTarget =
+    xenonCandidate !== undefined
+      ? (xenonCandidate.favorableExcursionPrice ??
+        computeXenonBoundedExcursionPrice(overlay!.referencePrice, xenonCandidate.direction, xenonCandidate.stopBps))
+      : undefined
+
   if (overlay !== undefined) {
     includePrice(overlay.referencePrice)
     if (overlay.vwapSeries !== undefined) {
@@ -291,6 +349,10 @@ export const computeAnnotatedChartProjection = (
       includePrice(overlay.proposal.targetPrice)
       includePrice(overlay.proposal.structureLow)
       includePrice(overlay.proposal.structureHigh)
+    }
+    if (xenonCandidate !== undefined) {
+      includePrice(xenonCandidate.stopPrice)
+      includePrice(xenonTarget)
     }
   }
 
@@ -340,8 +402,18 @@ export const computeAnnotatedChartProjection = (
     priceY,
     bars: projectedBars,
     referencePriceY: overlay !== undefined ? priceY(overlay.referencePrice) : null,
-    stopPriceY: overlay?.proposal !== undefined ? priceY(overlay.proposal.stopPrice) : null,
-    targetPriceY: overlay?.proposal !== undefined ? priceY(overlay.proposal.targetPrice) : null,
+    stopPriceY:
+      overlay?.proposal !== undefined
+        ? priceY(overlay.proposal.stopPrice)
+        : xenonCandidate !== undefined
+          ? priceY(xenonCandidate.stopPrice)
+          : null,
+    targetPriceY:
+      overlay?.proposal !== undefined
+        ? priceY(overlay.proposal.targetPrice)
+        : xenonTarget !== undefined
+          ? priceY(xenonTarget)
+          : null,
   }
 }
 
@@ -503,8 +575,9 @@ const renderProjectedPng = (
     canvas.drawHorizontalDashed(PLOT.left, PLOT.right, gy, 1, 2, 4, PaletteIndex.GridLight)
   }
 
-  // 2. Shaded structure span background (behind candles for maximum readability)
+  // 2. Shaded structure / causal lookback span background (behind candles for maximum readability)
   const proposal = overlay?.proposal
+  const xenonCandidate = overlay?.xenonCandidate
   if (proposal !== undefined) {
     const startBar = projection.bars[proposal.structureStartIndex]
     const endBar = projection.bars[proposal.structureEndIndex]
@@ -525,6 +598,16 @@ const renderProjectedPng = (
           canvas.fillRect(spanLeft, Math.max(PLOT.top, lowY - 1), spanRight, lowY, PaletteIndex.StructEdge)
         }
       }
+    }
+  } else if (xenonCandidate !== undefined) {
+    const startBar = projection.bars[xenonCandidate.lookbackStartIndex]
+    const endBar = projection.bars[xenonCandidate.lookbackEndIndex]
+    if (startBar !== undefined && endBar !== undefined) {
+      const spanLeft = Math.max(PLOT.left, Math.min(startBar.x, endBar.x) - bodyWidth - 2)
+      const spanRight = Math.min(PLOT.right, Math.max(startBar.x, endBar.x) + bodyWidth + 2)
+      canvas.fillRect(spanLeft, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructFill)
+      canvas.fillRect(spanLeft, PLOT.top, spanLeft, PLOT.bottom, PaletteIndex.StructEdge)
+      canvas.fillRect(spanRight, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructEdge)
     }
   }
 
@@ -626,6 +709,15 @@ const renderProjectedPng = (
         arrowColor,
       )
     }
+  } else if (xenonCandidate !== undefined && projection.referencePriceY !== null && projection.targetPriceY !== null) {
+    const arrowColor = xenonCandidate.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
+    canvas.drawDirectionalArrow(
+      ARROW_CENTER_X,
+      projection.referencePriceY,
+      projection.targetPriceY,
+      xenonCandidate.direction,
+      arrowColor,
+    )
   }
 
   const compressed = deflateSync(canvas.raw, { level: 6 })
@@ -692,6 +784,11 @@ export const renderAnnotatedChart = (
         }
       }
     }
+    if (overlay.proposal !== undefined && overlay.xenonCandidate !== undefined) {
+      return Result.fail(
+        new JevContractError({ message: 'Annotated chart cannot combine proposal and xenonCandidate overlays' }),
+      )
+    }
     if (overlay.proposal !== undefined) {
       const p = overlay.proposal
       if (
@@ -719,6 +816,58 @@ export const renderAnnotatedChart = (
         )
       }
     }
+    if (overlay.xenonCandidate !== undefined) {
+      const xc = overlay.xenonCandidate
+      if (
+        xc.mode !== 'XENON_CANDIDATE' ||
+        !isPositiveFinite(xc.stopPrice) ||
+        !Number.isFinite(xc.stopBps) ||
+        xc.stopBps < XENON_CHART_MIN_STOP_BPS ||
+        xc.stopBps > XENON_CHART_MAX_STOP_BPS ||
+        !Number.isInteger(xc.lookbackStartIndex) ||
+        !Number.isInteger(xc.lookbackEndIndex) ||
+        xc.lookbackStartIndex < 0 ||
+        xc.lookbackEndIndex < xc.lookbackStartIndex ||
+        xc.lookbackEndIndex >= bars.length
+      ) {
+        return Result.fail(new JevContractError({ message: 'Annotated chart XENON_CANDIDATE overlay is invalid' }))
+      }
+      const favorableExcursionPrice =
+        xc.favorableExcursionPrice ??
+        computeXenonBoundedExcursionPrice(overlay.referencePrice, xc.direction, xc.stopBps)
+      if (!isPositiveFinite(favorableExcursionPrice)) {
+        return Result.fail(
+          new JevContractError({ message: 'XENON_CANDIDATE favorableExcursionPrice must be positive finite' }),
+        )
+      }
+      if (
+        xc.direction === 'LONG' &&
+        !(xc.stopPrice < overlay.referencePrice && overlay.referencePrice < favorableExcursionPrice)
+      ) {
+        return Result.fail(
+          new JevContractError({ message: 'LONG XENON_CANDIDATE chart requires stop < reference < excursion' }),
+        )
+      }
+      if (
+        xc.direction === 'SHORT' &&
+        !(favorableExcursionPrice < overlay.referencePrice && overlay.referencePrice < xc.stopPrice)
+      ) {
+        return Result.fail(
+          new JevContractError({ message: 'SHORT XENON_CANDIDATE chart requires excursion < reference < stop' }),
+        )
+      }
+      const maxExcursionFraction = (xc.stopBps * XENON_FAVORABLE_EXCURSION_MAX_MULTIPLE) / 10_000 + 1e-9
+      const actualExcursionFraction =
+        Math.abs(favorableExcursionPrice - overlay.referencePrice) / overlay.referencePrice
+      if (actualExcursionFraction > maxExcursionFraction) {
+        return Result.fail(
+          new JevContractError({
+            message:
+              'XENON_CANDIDATE favorableExcursionPrice exceeds bounded excursion limit (never pass 15% safety TP ceiling)',
+          }),
+        )
+      }
+    }
   }
 
   const projection = computeAnnotatedChartProjection(bars, overlay)
@@ -736,6 +885,12 @@ export const renderAnnotatedChart = (
     dataBase64: png.toString('base64'),
   })
 }
+
+export const renderXenonCandidateChart = (
+  bars: readonly VisualBar[],
+  input: XenonCandidateChartInput,
+): Result.Result<RenderedAnnotatedChart, JevContractError> =>
+  renderAnnotatedChart(bars, buildXenonCandidateChartOverlay(input))
 
 /**
  * Verifies PNG signature, per-chunk CRC32, IHDR, PLTE, IDAT decompression, and palette pixel counts.

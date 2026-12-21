@@ -8,12 +8,15 @@ import {
   ANNOTATED_CHART_PALETTE,
   ANNOTATED_CHART_WIDTH,
   PaletteIndex,
+  buildXenonCandidateChartOverlay,
   computeAnnotatedChartProjection,
   computeCausalSessionVwap,
   computeCausalSessionVwapFromHistory,
+  computeXenonBoundedExcursionPrice,
   inspectIndexedPng,
   renderAnnotatedChart,
   renderAnnotatedChartPng,
+  renderXenonCandidateChart,
   type AnnotatedChartOverlay,
 } from './annotated-chart-renderer'
 import { renderNativeCandlesPng, type VisualBar } from './chart-evidence'
@@ -256,6 +259,219 @@ test('full-session VWAP history (>60 bars) shifts rendered VWAP series accuratel
   expect(
     Result.isFailure(
       renderAnnotatedChart(visible60, { referencePrice: visible60.at(-1)!.close, vwapSeries: badSeries }),
+    ),
+  ).toBe(true)
+})
+
+test('XENON_CANDIDATE renders deterministic 4-bit indexed LONG and SHORT overlays with all 6 visual channels', () => {
+  const bars = makeIntradayBars(60, 110)
+  const latest = bars.at(-1)!
+
+  const longChart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: latest.close,
+      direction: 'LONG',
+      stopPrice: latest.close * (1 - 150 / 10_000),
+      stopBps: 150,
+      lookbackStartIndex: 42,
+      lookbackEndIndex: 59,
+    }),
+  )
+  const longRepeated = Result.getOrThrow(
+    renderAnnotatedChart(
+      bars,
+      buildXenonCandidateChartOverlay({
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice: latest.close * (1 - 150 / 10_000),
+        stopBps: 150,
+        lookbackStartIndex: 42,
+        lookbackEndIndex: 59,
+      }),
+    ),
+  )
+
+  expect(longChart.pngHash).toBe(longRepeated.pngHash)
+  expect(longChart.png.equals(longRepeated.png)).toBe(true)
+  expect(longChart.width).toBe(640)
+  expect(longChart.height).toBe(384)
+  expect(longChart.bitDepth).toBe(4)
+  expect(longChart.colorType).toBe(3)
+
+  const longDecoded = Result.getOrThrow(inspectIndexedPng(longChart.png))
+  expect(longDecoded.palette).toEqual(ANNOTATED_CHART_PALETTE.map((entry) => entry.rgb))
+  expect(longDecoded.chunkTypes).toEqual(['IHDR', 'PLTE', 'IDAT', 'IEND'])
+  expect(longDecoded.colorCounts[PaletteIndex.RefBlue] ?? 0).toBeGreaterThan(400)
+  expect(longDecoded.colorCounts[PaletteIndex.VwapAmber] ?? 0).toBeGreaterThan(400)
+  expect(longDecoded.colorCounts[PaletteIndex.StopCrimson] ?? 0).toBeGreaterThan(400)
+  expect(longDecoded.colorCounts[PaletteIndex.TargetEmerald] ?? 0).toBeGreaterThan(400)
+  expect(longDecoded.colorCounts[PaletteIndex.StructFill] ?? 0).toBeGreaterThan(500)
+  expect(longDecoded.colorCounts[PaletteIndex.StructEdge] ?? 0).toBeGreaterThan(200)
+  expect(longDecoded.colorCounts[PaletteIndex.LongArrow] ?? 0).toBeGreaterThan(40)
+  expect(longDecoded.colorCounts[PaletteIndex.ShortArrow] ?? 0).toBe(0)
+  expect(longDecoded.colorCounts[PaletteIndex.PivotRing] ?? 0).toBe(0)
+
+  const shortChart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: latest.close,
+      direction: 'SHORT',
+      stopPrice: latest.close * (1 + 150 / 10_000),
+      stopBps: 150,
+      lookbackStartIndex: 42,
+      lookbackEndIndex: 59,
+    }),
+  )
+  const shortDecoded = Result.getOrThrow(inspectIndexedPng(shortChart.png))
+  expect(shortDecoded.colorCounts[PaletteIndex.ShortArrow] ?? 0).toBeGreaterThan(40)
+  expect(shortDecoded.colorCounts[PaletteIndex.LongArrow] ?? 0).toBe(0)
+  expect(shortDecoded.colorCounts[PaletteIndex.PivotRing] ?? 0).toBe(0)
+})
+
+test('XENON_CANDIDATE uses bounded 1.0x stopBps excursion so candles are NOT compressed by 15% safety TP ceiling', () => {
+  const bars = makeIntradayBars(60, 100)
+  const latest = bars.at(-1)!
+  const stopPrice = latest.close * (1 - 150 / 10_000)
+  const expectedExcursion = computeXenonBoundedExcursionPrice(latest.close, 'LONG', 150, 1)
+  expect(expectedExcursion).toBeCloseTo(latest.close * 1.015, 6)
+
+  const xenonChart = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      referencePrice: latest.close,
+      direction: 'LONG',
+      stopPrice,
+      stopBps: 150,
+      lookbackStartIndex: 40,
+      lookbackEndIndex: 59,
+    }),
+  )
+  const candleSpanPx = (projection: typeof xenonChart.projection): number => {
+    const minY = Math.min(...projection.bars.map((b) => b.highY))
+    const maxY = Math.max(...projection.bars.map((b) => b.lowY))
+    return maxY - minY
+  }
+  // Hypothetical chart polluted by the 15% (1,500 bp) safety TP ceiling collapses candle range
+  const compressedProjection = computeAnnotatedChartProjection(bars, {
+    referencePrice: latest.close,
+    proposal: {
+      setup: 'SUPPORT_RECOVERY',
+      direction: 'LONG',
+      stopPrice,
+      targetPrice: latest.close * 1.15,
+      structureStartIndex: 40,
+      structureEndIndex: 59,
+    },
+  })
+  const xenonSpan = candleSpanPx(xenonChart.projection)
+  const compressedSpan = candleSpanPx(compressedProjection)
+  expect(xenonSpan).toBeGreaterThanOrEqual(40)
+  expect(xenonSpan).toBeGreaterThanOrEqual(compressedSpan * 4)
+
+  // Explicit 15% safety TP ceiling fails closed
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice,
+        stopBps: 150,
+        lookbackStartIndex: 40,
+        lookbackEndIndex: 59,
+        favorableExcursionPrice: latest.close * 1.15,
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('XENON_CANDIDATE fails closed on combined overlays, inverted levels, bad indices, and out-of-range stopBps', () => {
+  const bars = makeIntradayBars(30, 100)
+  const latest = bars.at(-1)!
+
+  // Cannot combine proposal and xenonCandidate
+  expect(
+    Result.isFailure(
+      renderAnnotatedChart(bars, {
+        referencePrice: latest.close,
+        proposal: {
+          setup: 'SUPPORT_RECOVERY',
+          direction: 'LONG',
+          stopPrice: latest.close - 1,
+          targetPrice: latest.close + 1,
+          structureStartIndex: 10,
+          structureEndIndex: 20,
+        },
+        xenonCandidate: {
+          mode: 'XENON_CANDIDATE',
+          direction: 'LONG',
+          stopPrice: latest.close * 0.985,
+          stopBps: 150,
+          lookbackStartIndex: 10,
+          lookbackEndIndex: 20,
+        },
+      }),
+    ),
+  ).toBe(true)
+
+  // Inverted LONG / SHORT stop
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice: latest.close * 1.015,
+        stopBps: 150,
+        lookbackStartIndex: 10,
+        lookbackEndIndex: 20,
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'SHORT',
+        stopPrice: latest.close * 0.985,
+        stopBps: 150,
+        lookbackStartIndex: 10,
+        lookbackEndIndex: 20,
+      }),
+    ),
+  ).toBe(true)
+
+  // Bad lookback indices and out-of-range stopBps
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice: latest.close * 0.985,
+        stopBps: 150,
+        lookbackStartIndex: 20,
+        lookbackEndIndex: 10,
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice: latest.close * 0.999,
+        stopBps: 10,
+        lookbackStartIndex: 10,
+        lookbackEndIndex: 20,
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      renderXenonCandidateChart(bars, {
+        referencePrice: latest.close,
+        direction: 'LONG',
+        stopPrice: latest.close * 0.85,
+        stopBps: 1500,
+        lookbackStartIndex: 10,
+        lookbackEndIndex: 20,
+      }),
     ),
   ).toBe(true)
 })
