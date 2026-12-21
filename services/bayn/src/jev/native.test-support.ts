@@ -522,15 +522,9 @@ export const nativeJevBatchResult = (
     }),
   )
 
-export const jevObservationForSnapshot = (
-  snapshot: VerifiedStrategyMarketSnapshot,
-  equityProtocol:
-    | typeof defaultJevProtocolDocument
-    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
-) =>
+export const flatJevPortfolioAt = (observedAt: string, accountId?: string) =>
   Result.gen(function* () {
-    const prior = nativeJevFixture().portfolio.brokerState
-    const observedAt = snapshot.manifest.observedAt
+    const prior = nativeJevFixture(JevPurpose.Entry, undefined, accountId).portfolio.brokerState
     const material = {
       account: { ...prior.account, observedAt },
       positions: [],
@@ -540,7 +534,7 @@ export const jevObservationForSnapshot = (
       accountingHash: prior.accountingHash,
     }
     const hash = yield* reconciledStateHash(material)
-    const portfolio = yield* decodeJevPortfolio({
+    return yield* decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       brokerState: {
         ...material,
@@ -548,6 +542,16 @@ export const jevObservationForSnapshot = (
         reconciliation: { ...prior.reconciliation, reconciledAt: observedAt, expectedHash: hash, observedHash: hash },
       },
     })
+  })
+
+export const jevObservationForSnapshot = (
+  snapshot: VerifiedStrategyMarketSnapshot,
+  equityProtocol:
+    | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
+) =>
+  Result.gen(function* () {
+    const portfolio = yield* flatJevPortfolioAt(snapshot.manifest.observedAt)
     const sourceProtocol =
       snapshot.manifest.universeId === 'torghut-core-equity-v2'
         ? retainedJevProtocolV40Document

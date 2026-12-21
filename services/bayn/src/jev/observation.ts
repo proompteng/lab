@@ -1,4 +1,10 @@
-import { hasCompositeEntryProtocol, isJevProtocolV55OrNewer, isJevProtocolV56OrNewer } from './protocol-features'
+import type { XenonHistory } from './xenon-history'
+import {
+  isJevProtocolV58,
+  hasCompositeEntryProtocol,
+  isJevProtocolV55OrNewer,
+  isJevProtocolV56OrNewer,
+} from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
 import { Result, Schema } from 'effect'
@@ -92,6 +98,32 @@ const verifyObservation = <
     if (observation.schemaVersion === 'bayn.jev-observation.v1') {
       const { protocol, portfolio } = observation
       const manifest = snapshot.manifest
+      if (
+        observation.xenonFilledSymbols !== undefined &&
+        (!isJevProtocolV58(protocol) ||
+          portfolio.purpose !== JevPurpose.Entry ||
+          observation.xenonFilledSymbols.some(
+            (symbol) =>
+              !protocol.candidateSymbols.includes(symbol) ||
+              !portfolio.brokerState.positions.some(
+                (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+              ),
+          ))
+      )
+        return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon fill'))
+      if (observation.xenonHistory !== undefined) {
+        if (
+          !isJevProtocolV58(protocol) ||
+          observation.xenonHistory.some(
+            (day) =>
+              day.sessionDate >= manifest.sessionDate ||
+              protocol.candidateSymbols.some((symbol) => day.symbols[symbol] === undefined),
+          )
+        )
+          return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid prior Xenon sessions'))
+      } else if (isJevProtocolV58(protocol) && portfolio.purpose === JevPurpose.Entry) {
+        return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'Xenon entry requires prior sessions'))
+      }
       const observed = Date.parse(observation.observedAt)
       const end = jevSignalWindowEndMs(observed, protocol)
       const session = isContinuousMarket(manifest.calendar)
@@ -338,6 +370,8 @@ const jevObservationPayload = (input: {
   readonly portfolio: JevPortfolio
   readonly snapshot: VerifiedStrategyMarketSnapshot
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+  readonly xenonHistory?: XenonHistory
+  readonly xenonFilledSymbols?: readonly string[]
   readonly hftOfiBuckets?: Readonly<
     Record<
       string,
@@ -353,7 +387,7 @@ const jevObservationPayload = (input: {
     const rawHftOfiBuckets =
       input.hftOfiBuckets !== undefined
         ? input.hftOfiBuckets
-        : isJevProtocolV56OrNewer(input.protocol)
+        : isJevProtocolV56OrNewer(input.protocol) && !isJevProtocolV58(input.protocol)
           ? hftOfiBucketsForSnapshot(input.snapshot)
           : undefined
     const candidateSymbols = input.snapshot.manifest.candidateSymbols
@@ -386,6 +420,8 @@ const jevObservationPayload = (input: {
       protocol: input.protocol,
       portfolio: input.portfolio,
       ...(input.equityShortEligibility === undefined ? {} : { equityShortEligibility: input.equityShortEligibility }),
+      ...(input.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: input.xenonFilledSymbols }),
+      ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
       ...(hftOfiBuckets === undefined ? {} : { hftOfiBuckets }),
       manifest: input.snapshot.manifest,
       rows,

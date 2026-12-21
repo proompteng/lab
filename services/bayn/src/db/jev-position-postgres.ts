@@ -1,6 +1,7 @@
 import { decodeBe30Command } from '../execution/be30'
 import { canonicalJsonEqualV1 } from '../hash'
 import { JevPositionExitPolicySchema } from '../jev/exit-policy'
+import { XenonHistorySchema } from '../jev/xenon-history'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
@@ -99,6 +100,8 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         AND decision.document #>> '{bindings,accountId}' = cycle.account_id
         AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND decision.document #> '{strategyDecision,exitPolicy}' = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
+        AND decision.document #> '{strategyDecision,evidence,observation,xenonHistory}'
+            IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND NOT EXISTS (
           SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND decision.document -> 'orderedIntentIds' ? intent.intent_id
             AND (intent.account_id <> cycle.account_id OR intent.strategy_name <> 'jev'
@@ -463,6 +466,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
           Schema.Tuple([
             Schema.Struct({
               exitPolicy: JevPositionExitPolicySchema,
+              xenonHistory: Schema.NullOr(XenonHistorySchema),
               protocolVersion: Schema.NullOr(Schema.String),
             }),
           ]),
@@ -470,6 +474,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
         )(
           yield* sql`
           SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy",
+                 document #> '{strategyDecision,evidence,observation,xenonHistory}' AS "xenonHistory",
                  document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolVersion"
           FROM autonomous_cycle_shadow_decisions
           WHERE cycle_id = ${cycleId} AND decision_hash = ${entryDecisionHash}
@@ -494,6 +499,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
               managedSymbol,
             )),
             exitPolicy: entry.exitPolicy,
+            ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
             entryIntentIds: intents.map(({ intent_id }) => intent_id),
             entryFills: rows.map(({ fill }) => fill),
             entryInventoryDebit: yield* readEntryInventoryDebit(

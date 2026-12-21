@@ -5,11 +5,26 @@ import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
 
 const Price = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
 
+export const XenonEntrySourceSchema = Schema.Struct({
+  setup: Schema.Literal('XENON_V2D'),
+  tag: Schema.Literals([
+    'F1_MEGA_HEDGE',
+    'F1_DIR_ETF',
+    'F1_DIR_SEMI',
+    'F3_W1A_L',
+    'F3_W1A_S',
+    'F3_W1B_ETF',
+    'P2_MID_SEMI',
+    'P2_MID_ETF',
+  ]),
+  targetBasis: Schema.Literal('PROTECTIVE_BRACKET'),
+})
+
 export const JevStrategyExitPlanSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-strategy-exit-plan.v4'),
   rule: Schema.Literal('source-anchored-complete-plan'),
   proposalId: Sha256Schema,
-  source: EntryProposalSchema.fields.source,
+  source: Schema.Union([EntryProposalSchema.fields.source, XenonEntrySourceSchema]),
   symbol: SymbolSchema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,

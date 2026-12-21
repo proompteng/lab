@@ -3,7 +3,8 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
-  isJevProtocolV57OrNewer,
+  isJevProtocolV57,
+  isJevProtocolV58,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
 } from './protocol-features'
@@ -48,7 +49,11 @@ import {
   signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
-import { JevCandidatePlanStatus } from './batch'
+import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
+import type { EquityShortEligibility } from '../execution/equity-short'
+import type { XenonHistory } from './xenon-history'
+import { xenonEntryOrders } from './xenon-signals'
+import { fundXenonEntry } from './xenon-orders'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
@@ -585,6 +590,9 @@ export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
     readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
+    readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+    readonly xenonHistory?: XenonHistory
+    readonly xenonFilledSymbols?: readonly string[]
     readonly hftOfiBuckets?: Readonly<
       Record<
         string,
@@ -598,13 +606,16 @@ export const selectJevEntryCandidates = (
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
   requests: readonly {
     readonly symbol: string
-    readonly status: JevCandidatePlanStatus.Requested
+    readonly status: JevCandidatePlanStatus
+    readonly reason?: string
   }[],
 ) =>
   Result.gen(function* () {
-    const v55Active = isJevProtocolV55OrNewer(observation.protocol)
+    const xenon = isJevProtocolV58(observation.protocol)
+    if (xenon && inferences.length !== 0) return yield* unavailable('Xenon must not consume provider inferences')
+    const v55Active = !xenon && isJevProtocolV55OrNewer(observation.protocol)
     const v56Active = isJevProtocolV56OrNewer(observation.protocol)
-    const v57Active = isJevProtocolV57OrNewer(observation.protocol)
+    const v57Active = isJevProtocolV57(observation.protocol)
     const shortLiquidityGatePolicy = v57Active ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
     const adaptiveCollarPolicy = v56Active ? adaptiveStopCollarPolicyForProtocol(observation.protocol) : undefined
     const hftOfiDecisionsByHash = new Map<string, HftOfiGateDecision>()
@@ -888,11 +899,11 @@ export const selectJevEntryCandidates = (
           ? maxPortfolioGrossMicros - heldGrossMicros
           : 0n
         : 0n
-    const headroomForCandidate = (
+    const availableSharesFor = (
       direction: 'LONG' | 'SHORT',
-      proposal: (typeof eligible)[number]['proposal'],
-    ): number => {
-      if (!v52Concurrent || equityMicros <= 0n) return 1
+      entryPriceMicros: bigint,
+      stopPriceMicros: bigint,
+    ): bigint => {
       const netHeadroomMicros =
         direction === 'LONG'
           ? maxPortfolioNetMicros > heldNetMicros
@@ -906,20 +917,53 @@ export const selectJevEntryCandidates = (
       const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
       const exposureHeadroomMicros =
         grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
-      if (exposureHeadroomMicros <= 0n) return 0
+      if (exposureHeadroomMicros <= 0n) return 0n
+      const perShareRiskMicros =
+        direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
+      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
+      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+      return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+    }
+    if (xenon) {
+      if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const orders = yield* xenonEntryOrders(observation)
+      for (const order of orders) {
+        const { symbol, side } = order
+        if (
+          heldSymbols.has(symbol) ||
+          !requests.some(
+            (candidate) =>
+              candidate.symbol === symbol &&
+              candidate.status === JevCandidatePlanStatus.Excluded &&
+              candidate.reason === JevEntryExclusion.DeterministicSignal,
+          )
+        )
+          continue
+        const cluster = portfolioRiskClusterForSymbol(symbol)
+        if (
+          cluster !== undefined &&
+          (heldClusterDirectionCounts.get(`${cluster}:${side}`) ?? 0) >= portfolioRiskPolicy.maxSameDirectionPerCluster
+        )
+          continue
+        const funded = yield* fundXenonEntry(observation, order, availableSharesFor)
+        if (funded !== null) return { entryPlanRejections, selected: [funded] }
+        entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+      }
+      return { entryPlanRejections, selected: [] }
+    }
+    const headroomForCandidate = (
+      direction: 'LONG' | 'SHORT',
+      proposal: (typeof eligible)[number]['proposal'],
+    ): number => {
+      if (!v52Concurrent || equityMicros <= 0n) return 1
       const levels = nativeEntryProposalExitPlan(proposal).levels
       const entryPriceMicros =
         'minimumEntryPriceMicros' in levels
           ? BigInt(levels.minimumEntryPriceMicros)
           : BigInt(levels.maximumEntryPriceMicros)
       const stopPriceMicros = BigInt(levels.stopPriceMicros)
-      const perShareRiskMicros = isShortEntryProposal(proposal)
-        ? stopPriceMicros - entryPriceMicros
-        : entryPriceMicros - stopPriceMicros
-      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0
-      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
-      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
-      const allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+      const allowedShares = availableSharesFor(direction, entryPriceMicros, stopPriceMicros)
       if (allowedShares < 1n) return 0
       const targetNotionalMicros = allowedShares * entryPriceMicros
       // Ceiling in billionths preserves exact whole-share affordability (including 1-share edge cases)
@@ -1222,7 +1266,11 @@ export const decideJevEntry = (input: unknown) =>
     const selection = yield* selectJevEntryCandidates(
       source.observation,
       source.inferences,
-      source.evidence.batchPlan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested),
+      source.evidence.batchPlan.candidates.filter(
+        (candidate) =>
+          candidate.status === JevCandidatePlanStatus.Requested ||
+          candidate.reason === JevEntryExclusion.DeterministicSignal,
+      ),
     )
     const target = freezeEvidence({
       schemaVersion: 'bayn.jev-entry-target.v7' as const,

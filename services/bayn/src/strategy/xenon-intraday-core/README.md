@@ -1,15 +1,22 @@
 # `xenon-intraday-core` (`bayn.xenon-intraday-core-policy.v1`)
 
-> **STATUS: DO NOT ACTIVATE IN PAPER OR LIVE MANDATES.**
-> Independent verification on 61 separate January 2 – March 31, 2026 sessions returned **−$32.50/day** (total **−$1,982.20**, peak-to-trough drawdown **$9,708.13**, 425 trades) for frozen Xenon v2d and **−$69.80/day** (total **−$4,257.68**, drawdown **$9,032.86**, 303 trades) for sealed Prism v4d. Neither candidate qualifies for activation or a 10× claim.
+## Jev v58 PAPER
 
-## Purpose & Architecture Non-Collision
+Jev v58 runs the frozen Xenon v2d two-phase signal on the existing Alpaca sandbox account.
+The protocol rejects live brokers. The separate v2c morning variant remains available only for research.
 
-- Self-contained, opt-in Bayn `StrategyDefinition` implementation of the frozen Bayn Jev Swarm winner **`XenonLiveTOBGrandSlamV2`** (`v2d_2phase` from run `380d8c16-79ca-4479-b38e-08c64b7a915c`, commit `757c344de593e082d974f9416e470e01a9fa825d`, `strategy.py` SHA-256 `3a7b1fef63a2dd7e6999bd499e1f7d15e89a37fdee359760a3583ae096cd3321`; plus pre-noon `v2c_prenoon` toggle from run `2a6ca1bd-0625-4b79-8b7b-d4fadfbcdbbe`).
-- Preserves the frozen strategy unchanged for reproducible research benchmarking and cross-language verification.
-- **Zero collision with `bayn.jev.protocol.v56` (PR #17497) and active production config:** modifies zero existing files (`services/bayn/src/strategy.ts`, `services/bayn/src/jev/protocol.ts`, and `argocd/applications/bayn/` are completely untouched).
+The planner uses ten completed regular sessions from the IEX archive and completed bars from the current session.
+It evaluates the opening signals at 09:32 and 10:00 ET and the afternoon signal at 12:31 ET on full days.
+Each cycle owns one protected position. Subsequent legs require confirmed fills and protection for earlier legs.
+The execution layer enforces the existing V7 account limits, a 5 bp entry collar, short eligibility and bid depth.
+Bayn supplies the broker-required take-profit leg at 15% and retains the planner's protective stop and timed exits.
+These execution rules can change fills and returns relative to the simulation.
 
-## Independent Historical Verification (Failed — Rules Out Activation)
+## Historical results
+
+The operator authorized a PAPER trial despite the negative January–March replay. The 243-session continuous
+simulation averaged $201.72 net per day on fixed capital. The 10× benchmark was $347.15 per day.
+The April–December results below start separately with no January–March state.
 
 All values below are simulated net USD per session on fixed **$92,905.77** capital across all dates (idle days included). Every April–December 2026 session (`182` sessions) is **known research data**; the January–March 2026 (`61` sessions, 797,089 raw minute bars across 17 symbols) separate historical replay is now also known and cannot be reused as unseen evidence for revisions.
 

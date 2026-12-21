@@ -13,7 +13,7 @@ import {
   hasShortBidDepthGateProtocol,
   hasCompositeEntryProtocol,
   isJevProtocolV56OrNewer,
-  isJevProtocolV57OrNewer,
+  isJevProtocolV57,
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -515,7 +515,7 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
   const shortLiquidityGate = shortLiquidityGatePolicyForProtocol(protocol)
   const isMegaCapShortV2 =
     shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)
-  const v57Active = isJevProtocolV57OrNewer(protocol)
+  const v57Active = isJevProtocolV57(protocol)
   const alphaEvaluators = new Map<ShortEntrySetup, ShortAlphaEvaluator>()
   let completedBarClosePriceMicros: string | undefined
   let tradeAnchoredEvaluator: ((stop: bigint, takeProfit: bigint) => TradeAnchoredBracketEvaluation) | undefined
