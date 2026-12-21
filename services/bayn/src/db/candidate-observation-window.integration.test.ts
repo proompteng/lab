@@ -113,6 +113,186 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
     )
   })
 
+  test('Xenon readXenonWindow supports 30m m=29 windows and bounded 2m grace windows by protocol hash', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* makeCandidateObservationStore
+        const cycleId = '1'.repeat(64)
+        const sib1 = '2'.repeat(64)
+        const sib2 = '3'.repeat(64)
+        const sib3 = '4'.repeat(64)
+        const v59Cycle = '5'.repeat(64)
+        const v59Sib1 = '6'.repeat(64)
+        const v59Sib2 = '7'.repeat(64)
+        const authority = 'a'.repeat(64)
+        const v59ProtocolHash = 'c'.repeat(64)
+        const openAt = '2026-09-04T13:30:00.000Z'
+        const m29EndAt = '2026-09-04T14:00:00.000Z'
+        const m31EndAt = '2026-09-04T14:02:00.000Z'
+        const m1EndAt = '2026-09-04T13:32:00.000Z'
+        const m2EndAt = '2026-09-04T13:33:00.000Z'
+        const m3EndAt = '2026-09-04T13:34:00.000Z'
+        const m4EndAt = '2026-09-04T13:35:00.000Z'
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (const table of [
+              'autonomous_cycles',
+              'intraday_candidate_observations',
+              'autonomous_cycle_shadow_decisions',
+              'intents',
+              'fills',
+            ]) {
+              yield* sql`CREATE TEMP TABLE ${sql(table)} ON COMMIT DROP AS SELECT * FROM public.${sql(table)} WITH NO DATA`
+            }
+            const insertCycle = (id: string, protocolHash: string) =>
+              sql`INSERT INTO autonomous_cycles (
+                cycle_id, schema_version, identity_schema_version, strategy_name, strategy_protocol_hash, qualification_run_id,
+                account_id, execution_policy_hash, execution_calendar_schema_version, execution_calendar_source,
+                execution_calendar_hash, execution_session_date, state, decision_hash
+              ) VALUES (${id}, 'schema', 'identity', 'jev', ${protocolHash},
+                 'qualification', 'account', 'policy', 'calendar', 'source', 'hash', '2026-09-04', 'ACTIVE', 'decision')`
+            const insertFilledObs = (
+              id: string,
+              contentHash: string,
+              intentId: string,
+              symbol: string,
+              rangeEndAt: string,
+            ) =>
+              Effect.gen(function* () {
+                const payload = {
+                  schemaVersion: 'bayn.jev-observation.v1',
+                  portfolio: { purpose: 'ENTRY' },
+                  authorityGenerationHash: authority,
+                  manifest: { rangeStartAt: openAt, rangeEndAt },
+                }
+                yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+                  VALUES (${id}, ${contentHash}, ${sql.json(payload)})`
+                const document = {
+                  mode: 'PAPER',
+                  orderedIntentIds: [intentId],
+                  strategyDecision: {
+                    selectedSymbols: [symbol],
+                    evidence: { batchPlan: { observationHash: contentHash } },
+                  },
+                }
+                yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+                  VALUES (${id}, 'decision', ${sql.json(document)})`
+                yield* sql`INSERT INTO intents(intent_id,cycle_id,account_id,symbol,side,authority_generation_hash,protection)
+                  VALUES (${intentId}, ${id}, 'account', ${symbol}, 'BUY', ${authority}, '{"_tag":"Bracket"}'::jsonb)`
+                yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+                  VALUES (${intentId}, 'account', ${symbol}, 'BUY', 1000000000)`
+              })
+
+            // v58 m=29 (30 minutes interval)
+            for (const id of [cycleId, sib1, sib2, sib3]) {
+              yield* insertCycle(id, candidateJevProtocolV58Identity.protocolHash)
+            }
+            const i1 = 'd'.repeat(64)
+            yield* insertFilledObs(sib1, 'obs-m29', i1, 'QQQ', m29EndAt)
+            expect(yield* store.readXenonWindow!({ cycleId, rangeEndAt: m29EndAt })).toEqual([
+              { cycleId: sib1, authorityGenerationHash: authority, symbol: 'QQQ', protectionIntentIds: [i1] },
+            ])
+
+            // v58 exact match still rejects a 5m non-decision window
+            const i5m = 'e'.repeat(64)
+            yield* insertFilledObs(sib2, 'obs-5m', i5m, 'NVDA', m4EndAt)
+            expect(yield* store.readXenonWindow!({ cycleId, rangeEndAt: m4EndAt })).toBeNull()
+
+            // v59 protocol-scoped bounded 2m grace window across m=1..3 (13:32..13:34)
+            for (const id of [v59Cycle, v59Sib1, v59Sib2]) {
+              yield* insertCycle(id, v59ProtocolHash)
+            }
+            const iv1 = '9'.repeat(64)
+            const iv2 = '8'.repeat(64)
+            yield* insertFilledObs(v59Sib1, 'obs-v59-m1', iv1, 'NVDA', m1EndAt)
+            yield* insertFilledObs(v59Sib2, 'obs-v59-m3', iv2, 'INTC', m3EndAt)
+
+            // Default (v58) protocol hash does not see v59 rows
+            expect(
+              yield* store.readXenonWindow!({
+                cycleId: v59Cycle,
+                rangeEndAt: m1EndAt,
+                graceWindowEndAt: m3EndAt,
+              }),
+            ).toBeNull()
+
+            // Explicit v59 protocol hash + graceWindowEndAt aggregates both disjoint legs
+            const readGrace = () =>
+              store.readXenonWindow!({
+                cycleId: v59Cycle,
+                rangeEndAt: m1EndAt,
+                strategyProtocolHash: v59ProtocolHash,
+                graceWindowEndAt: m3EndAt,
+              })
+            expect(yield* readGrace()).toEqual([
+              { cycleId: v59Sib1, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [iv1] },
+              { cycleId: v59Sib2, authorityGenerationHash: authority, symbol: 'INTC', protectionIntentIds: [iv2] },
+            ])
+
+            // rangeEndAtWindow form behaves identically
+            expect(
+              yield* store.readXenonWindow!({
+                cycleId: v59Cycle,
+                rangeEndAt: m1EndAt,
+                strategyProtocolHash: v59ProtocolHash,
+                rangeEndAtWindow: { startAt: m1EndAt, endAt: m3EndAt },
+              }),
+            ).toEqual([
+              { cycleId: v59Sib1, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [iv1] },
+              { cycleId: v59Sib2, authorityGenerationHash: authority, symbol: 'INTC', protectionIntentIds: [iv2] },
+            ])
+
+            // Rejects grace span > 2 minutes (13:32 -> 13:35)
+            expect(
+              yield* store.readXenonWindow!({
+                cycleId: v59Cycle,
+                rangeEndAt: m1EndAt,
+                strategyProtocolHash: v59ProtocolHash,
+                graceWindowEndAt: m4EndAt,
+              }),
+            ).toBeNull()
+
+            // Rejects non-decision originating start window even with <=2m span
+            expect(
+              yield* store.readXenonWindow!({
+                cycleId: v59Cycle,
+                rangeEndAt: m2EndAt,
+                strategyProtocolHash: v59ProtocolHash,
+                graceWindowEndAt: m4EndAt,
+              }),
+            ).toBeNull()
+
+            // m=29..31 grace window (30m originating duration)
+            const iv31 = '0'.repeat(64)
+            yield* insertFilledObs(sib3, 'obs-v58-m31', iv31, 'IWM', m31EndAt)
+            expect(
+              yield* store.readXenonWindow!({
+                cycleId,
+                rangeEndAt: m29EndAt,
+                graceWindowEndAt: m31EndAt,
+              }),
+            ).toEqual([
+              { cycleId: sib1, authorityGenerationHash: authority, symbol: 'QQQ', protectionIntentIds: [i1] },
+              { cycleId: sib3, authorityGenerationHash: authority, symbol: 'IWM', protectionIntentIds: [iv31] },
+            ])
+
+            // Unfilled observation inside the grace window fails closed
+            yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+              VALUES (${v59Cycle}, 'obs-v59-m2-unfilled', ${sql.json({
+                schemaVersion: 'bayn.jev-observation.v1',
+                portfolio: { purpose: 'ENTRY' },
+                authorityGenerationHash: authority,
+                manifest: { rangeStartAt: openAt, rangeEndAt: m2EndAt },
+              })})`
+            expect(yield* readGrace()).toBeNull()
+          }),
+        )
+      }),
+    )
+  })
+
   test('indexes the exact maximum window without rewriting retained payloads or mixing scopes', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
