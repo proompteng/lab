@@ -6,6 +6,7 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { operationalError } from '../errors'
 import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV59Document } from '../jev/protocol'
 import { loadPureEtfPolicy } from '../strategy'
 import { IsoDateSchema } from '../schemas'
 import { CandidateObservationStore } from './candidate-observation'
@@ -37,6 +38,28 @@ const checkpointReadiness = (observedAt: string, consumed?: string, close = '16:
       latestJevWindowEnd: () => Effect.succeed(Option.fromUndefinedOr(consumed)),
     }),
   )
+
+test('distinguishes a closed Jev entry window from a scan with no candidates', async () => {
+  const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)('2026-12-21')
+  const check = (observedAt: string) =>
+    Effect.runPromise(
+      nextEntryWindowReadiness('terminal-cycle', candidateJevProtocolV59Document, {
+        sessionDate,
+        observedAt,
+        calendar: calendar(sessionDate),
+      }).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('closed windows cannot create observations'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+      ),
+    )
+  expect(Option.isNone(await check('2026-12-21T17:35:59.999Z'))).toBe(true)
+  expect(Option.getOrThrow(await check('2026-12-21T17:36:00.000Z'))).toMatchObject({
+    reason: DecisionReadinessReason.EntryWindowClosed,
+    availableAt: '2026-12-21T20:55:00.000Z',
+  })
+})
 
 test.each([
   ['2026-11-30T14:32:03.000Z', undefined, '16:00', '2026-11-30T15:00:02.000Z'],

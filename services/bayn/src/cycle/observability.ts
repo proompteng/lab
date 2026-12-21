@@ -72,6 +72,12 @@ export interface CycleDecisionObservation {
   readonly tradeCount: number
   readonly targetPlanStatus: ObservedTargetPlanStatus
   readonly targetPlanReason: string | null
+  readonly candidateScreen: {
+    readonly screenedCount: number
+    readonly requestedSymbols: readonly string[]
+    readonly excludedSymbols: Readonly<Record<string, string>>
+    readonly receivedSymbols: readonly string[]
+  } | null
   readonly targetCount: number
   readonly orderedIntentCount: number
   readonly dispatchable: boolean
