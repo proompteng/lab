@@ -69,8 +69,11 @@ spec:
     - expression: >-
         !variables.protectedRun ||
         (variables.resource.spec.runtime.type == 'job' &&
+          (!has(variables.resource.spec.workload) ||
+            !has(variables.resource.spec.workload.image) ||
+            variables.resource.spec.workload.image == '') &&
           (request.operation != 'UPDATE' || object.spec == oldObject.spec))
-      message: Protected Ultra runs require the job runtime and an immutable spec.
+      message: Protected Ultra runs require the job runtime, the pinned runner image (no spec.workload.image override), and an immutable spec.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

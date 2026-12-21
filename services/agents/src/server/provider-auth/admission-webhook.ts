@@ -704,7 +704,40 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       oldChain = await resolveAgentProviderChain(deps.kube, namespace, oldAgentName)
     }
   }
-  if (!chain.auth && !oldChain?.auth) return
+  if (!chain.auth && !oldChain?.auth) {
+    const isolation = chain.isolation ?? oldChain?.isolation ?? null
+    if (!isolation) return
+    if (req.operation === 'UPDATE') {
+      const oldObj = asRecord(req.oldObject)
+      if (!oldObj || !isDeepStrictEqual(targetObj.spec ?? null, oldObj.spec ?? null)) {
+        throw new ProviderAuthorizationError(403, 'Workload-isolated AgentRun spec is immutable after admission')
+      }
+    }
+    if (req.operation !== 'DELETE') {
+      const runtimeType = asString(readNested(targetObj, ['spec', 'runtime', 'type']))?.trim()
+      if (runtimeType !== 'job') {
+        throw new ProviderAuthorizationError(
+          403,
+          `Workload-isolated provider "${isolation.providerName}" requires spec.runtime.type=job`,
+        )
+      }
+      const workloadImageOverride = asString(readNested(targetObj, ['spec', 'workload', 'image']))?.trim()
+      if (workloadImageOverride) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Workload-isolated provider "${isolation.providerName}" requires the pinned runner image and rejects spec.workload.image overrides`,
+        )
+      }
+    }
+    if (username === AGENTS_CONTROLLER_SA) return
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        `Service accounts may not manage AgentRuns for workload-isolated provider "${isolation.providerName}"`,
+      )
+    }
+    return
+  }
 
   const auth = (chain.auth ?? oldChain!.auth)!
   const runName = asString(readNested(targetObj, ['metadata', 'name'])) || req.name || ''

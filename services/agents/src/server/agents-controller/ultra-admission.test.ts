@@ -490,6 +490,26 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).some((entry) => !entry.allowed),
     ).toBe(true)
 
+    // Custom workload.image overrides are rejected so Ultra runs stay pinned to the approved runner image.
+    const customImageRun = {
+      metadata: { name: 'arbitrary-custom-image-run' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        workload: { image: 'alpine:3.20' },
+      },
+    }
+    for (const caller of ['oidc:greg', 'admin', 'system:serviceaccount:agents:agents-sa']) {
+      expect(
+        evaluatePolicy('agents-agy-ultra-configuration', {
+          operation: 'CREATE',
+          resource: 'agentruns',
+          username: caller,
+          object: customImageRun,
+        }).some((entry) => !entry.allowed),
+      ).toBe(true)
+    }
+
     // Controller (agents-sa) and cluster admin can create and delete standalone Ultra job runs.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {

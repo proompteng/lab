@@ -3,12 +3,16 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it, vi } from 'vitest'
+import { Effect } from 'effect'
 import { parseAllDocuments } from 'yaml'
 
+import { STEERING_AUDIENCE } from '../../steering/schema'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG, swarmMemberLabel } from '../../swarm/schema'
 import { createWorkflowReconciler } from '../agents-controller/workflow-reconciler'
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { readNested } from '../primitives'
+import { agentRunSubmitStatus } from '../v1/agent-run-errors'
+import { authorizeWorkloadIsolatedSubmissionRequest, submitAgentRunEffect } from '../v1/agent-run-submit'
 import {
   createProviderAdmissionHttpHandler,
   createProviderAdmissionShutdownController,
@@ -1720,8 +1724,15 @@ spec:
     const ofz = createStatefulFakeOfz()
     const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
 
-    // Shared control-plane submission and admin/controller AgentRun CREATE are unblocked under the real mode: none manifest.
-    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'agy-ultra')).resolves.toBeUndefined()
+    // Unauthenticated shared control-plane submission (orchestration-controller / manifest apply) stays denied for
+    // workload-isolated agy-ultra, while direct admin/operator/controller AgentRun CREATE is allowed ONLY with job
+    // runtime and pinned runner image (no spec.workload.image override).
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'agy-ultra')).rejects.toThrow(
+      ProviderAuthorizationError,
+    )
+    await expect(assertControlPlaneResourceMutationAllowed(kube, agyUltraManifestProvider, 'agents')).rejects.toThrow(
+      ProviderAuthorizationError,
+    )
     for (const submitter of [AGENTS_CONTROLLER_SA, 'admin', 'oidc:greg']) {
       const submitRes = await evaluateProviderAdmissionReview(
         review({
@@ -1741,6 +1752,202 @@ spec:
         deps,
       )
       expect(submitRes.response?.allowed).toBe(true)
+
+      // Custom workload.image overrides and workflow runtimes are rejected on admission for ALL callers.
+      const customImageRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-custom-image-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'custom-image-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'custom-image-run', namespace: 'agents', uid: 'run-uid-img-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' }, workload: { image: 'alpine:3.20' } },
+          },
+        }),
+        deps,
+      )
+      expect(customImageRes.response?.allowed).toBe(false)
+
+      const workflowRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-workflow-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'workflow-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'workflow-run', namespace: 'agents', uid: 'run-uid-wf-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'workflow' } },
+          },
+        }),
+        deps,
+      )
+      expect(workflowRes.response?.allowed).toBe(false)
+    }
+
+    // Other service accounts cannot create workload-isolated AgentRuns directly.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-submit-other-sa-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'other-sa-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'system:serviceaccount:agents:codex-auto-ontology-runner' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'other-sa-run', namespace: 'agents', uid: 'run-uid-other-sa' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Shared /v1/agent-runs API requires Kubernetes TokenReview + SubjectAccessReview (create agentruns) + pinned image
+    // for mode: none workload-isolated providers (agy-ultra).
+    const fullKube = {
+      ...kube,
+      apply: vi.fn(),
+      applyManifest: vi.fn(),
+      applyStatus: vi.fn(),
+      createManifest: vi.fn(),
+      delete: vi.fn(),
+      logs: vi.fn(),
+      patch: vi.fn(),
+      listEvents: vi.fn(),
+    } as unknown as KubernetesClient
+    const fakeStore = {
+      ready: Promise.resolve(),
+      close: async () => {},
+      getAgentRunByDeliveryId: async () => null,
+      getAgentRunIdempotencyKey: async () => null,
+      reserveAgentRunIdempotencyKey: async () => ({
+        created: true,
+        record: { agentRunName: null, agentRunUid: null, createdAt: new Date() },
+      }),
+      deleteAgentRunIdempotencyKey: async () => {},
+      assignAgentRunIdempotencyKey: async () => {},
+      createAgentRun: async () => ({ id: 'id-1' }),
+      createAuditEvent: async () => {},
+      listAgentRuns: async () => [],
+    }
+    const fakeAuthenticator = {
+      review: async (token: string) => {
+        if (token === 'operator-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'denied-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:viewer',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'sa-token') {
+          return {
+            authenticated: true,
+            username: 'system:serviceaccount:agents:codex-auto-ontology-runner',
+            groups: ['system:serviceaccounts:agents'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'runner-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: [],
+            extra: {},
+            audiences: [STEERING_AUDIENCE],
+            error: null,
+          }
+        }
+        return { authenticated: false, username: null, groups: [], extra: {}, audiences: [], error: 'invalid token' }
+      },
+      checkResource: async (reviewIdentity: { username: string | null }) => reviewIdentity.username === 'oidc:greg',
+    }
+    const submitDeps = {
+      storeFactory: () => fakeStore as never,
+      kubeClient: fullKube,
+      validatePolicies: async () => {},
+      runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+      authorizeWorkloadIsolatedSubmission: (
+        request: Request,
+        input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+      ) => authorizeWorkloadIsolatedSubmissionRequest(request, { ...input, authenticator: fakeAuthenticator }),
+    }
+    const submitUltra = (opts: { authorization?: string; workloadImage?: string; runtimeType?: 'job' | 'workflow' }) =>
+      Effect.runPromise(
+        submitAgentRunEffect(
+          new Request('http://localhost/v1/agent-runs?dryRun=true', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `ultra-${Math.random()}`,
+              ...(opts.authorization ? { authorization: opts.authorization } : {}),
+            },
+            body: JSON.stringify({
+              namespace: 'agents',
+              agentRef: { name: 'agy-ultra' },
+              runtime: { type: opts.runtimeType ?? 'job', config: { serviceAccountName: 'agy-ultra' } },
+              implementation: { text: 'run task' },
+              ...(opts.runtimeType === 'workflow' ? { workflow: { steps: [{ name: 'step-1' }] } } : {}),
+              ...(opts.workloadImage ? { workload: { image: opts.workloadImage } } : {}),
+            }),
+          }),
+          submitDeps,
+        ).pipe(Effect.result),
+      )
+
+    const unauthSubmit = await submitUltra({})
+    expect(unauthSubmit._tag).toBe('Failure')
+    if (unauthSubmit._tag === 'Failure') expect(agentRunSubmitStatus(unauthSubmit.failure)).toBe(401)
+
+    for (const badToken of ['Bearer denied-token', 'Bearer sa-token', 'Bearer runner-token']) {
+      const deniedSubmit = await submitUltra({ authorization: badToken })
+      expect(deniedSubmit._tag).toBe('Failure')
+      if (deniedSubmit._tag === 'Failure') expect(agentRunSubmitStatus(deniedSubmit.failure)).toBe(403)
+    }
+
+    const badImageSubmit = await submitUltra({ authorization: 'Bearer operator-token', workloadImage: 'alpine:3.20' })
+    expect(badImageSubmit._tag).toBe('Failure')
+    if (badImageSubmit._tag === 'Failure') expect(agentRunSubmitStatus(badImageSubmit.failure)).toBe(403)
+
+    const badRuntimeSubmit = await submitUltra({ authorization: 'Bearer operator-token', runtimeType: 'workflow' })
+    expect(badRuntimeSubmit._tag).toBe('Failure')
+    if (badRuntimeSubmit._tag === 'Failure') expect(agentRunSubmitStatus(badRuntimeSubmit.failure)).toBe(403)
+
+    const allowedSubmit = await submitUltra({ authorization: 'Bearer operator-token' })
+    expect(allowedSubmit._tag).toBe('Success')
+    if (allowedSubmit._tag === 'Success') {
+      expect(allowedSubmit.success.status).toBe(200)
+      expect(allowedSubmit.success.body.resolvedWorkloadImage).toBe(
+        'registry.ide-newton.ts.net/lab/agents-runner:pinned',
+      )
     }
 
     // Arbitrary-named Ultra Pods matched via SA, PVC, or Job->AgentRun ownership chain (no "agy-ultra-" in name).
