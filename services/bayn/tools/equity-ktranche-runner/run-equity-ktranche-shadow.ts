@@ -5,13 +5,9 @@ import { parseArgs } from 'node:util'
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { Clock, Console, Effect, FileSystem, Layer, Logger, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '@/src/hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
 import { strictParseOptions } from '@/src/schemas'
-import {
-  alpha58EquityKTranchePolicy,
-  defaultEquityKTranchePolicy,
-  type EquityKTranchePolicy,
-} from '@/src/strategy/equity-ktranche/policy'
+import { defaultEquityKTranchePolicy, type EquityKTranchePolicy } from '@/src/strategy/equity-ktranche/policy'
 import { type EquityKTrancheMarketContext, makeEquityKTrancheStrategy } from '@/src/strategy/equity-ktranche/portfolio'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import {
@@ -27,9 +23,22 @@ import {
   verifyEquityKTrancheShadowReceipt,
   wholeShareEstimate,
 } from '@/tools/equity-ktranche-runner/receipt'
-import { Mode } from '@/tools/macro-canary-runner/contract'
-import { newPrivateFile, writeRecord } from '@/tools/macro-canary-runner/paper-rebalance'
-import { cents, microsPerCent, overnightCapCents } from '@/tools/macro-canary-runner/planner'
+
+const newPrivateFile = { flag: 'wx', mode: 0o600, noFollow: true } as const
+const encoder = new TextEncoder()
+const microsPerCent = 10_000
+const maxBudgetCents = 15_000_000
+const cents = (value: string): number => {
+  const [whole, fraction = ''] = value.split('.')
+  return Number(whole) * 100 + Number(fraction.slice(0, 2).padEnd(2, '0'))
+}
+const writeRecord = Effect.fn('equity-ktranche.persist')(function* (file: FileSystem.File, value: object) {
+  const text = yield* Effect.fromResult(canonicalJsonV1Result(value)).pipe(
+    Effect.mapError((cause) => failure('receipt', 'Evidence could not be canonically serialized', cause)),
+  )
+  yield* file.writeAll(encoder.encode(`${text}\n`))
+  yield* file.sync
+})
 
 export {
   EquityKTrancheShadowError,
@@ -43,7 +52,6 @@ export {
 
 export enum ShadowProfileFlag {
   Alpha50 = 'ALPHA-50',
-  Alpha58 = 'ALPHA-58',
 }
 
 const defaultBudgetCents = 250_000 // $2,500 (2.5% micro-experiment cap on $100k shadow equity)
@@ -64,7 +72,6 @@ const ShadowInputSchema = Schema.Struct({
   risk: Schema.Struct({
     available: Schema.Array(Schema.Boolean),
     spyBeta: Schema.Array(NullableFinite),
-    macroBeta: Schema.optionalKey(Schema.Array(NullableFinite)),
     returnHistory: Schema.Array(Schema.Array(Schema.Finite)),
     diagonalVol: Schema.Array(NullableFinite),
   }),
@@ -75,7 +82,7 @@ export type EquityKTrancheShadowInput = typeof ShadowInputSchema.Type
 export const usage = [
   'Usage: bun services/bayn/tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts',
   '  --input <context.json> --output <new-receipt.json>',
-  '  [--mode shadow] [--profile ALPHA-58|ALPHA-50] [--capital-budget-usd 2500]',
+  '  [--mode shadow] [--profile ALPHA-50] [--capital-budget-usd 2500]',
   '  [--prior-receipts-dir <immutable-receipts-dir>] [--require-steady-k4]',
   '  Equity K-tranche is OBSERVE/shadow-only and never submits broker orders.',
 ].join('\n')
@@ -87,8 +94,8 @@ export const parseOptions = (args: readonly string[]) =>
         parseArgs({
           args: [...args],
           options: {
-            mode: { type: 'string', default: Mode.Shadow },
-            profile: { type: 'string', default: ShadowProfileFlag.Alpha58 },
+            mode: { type: 'string', default: 'shadow' },
+            profile: { type: 'string', default: ShadowProfileFlag.Alpha50 },
             input: { type: 'string' },
             output: { type: 'string' },
             'capital-budget-usd': { type: 'string' },
@@ -108,7 +115,7 @@ export const parseOptions = (args: readonly string[]) =>
       'prior-receipts-dir': priorReceiptsDir,
       'require-steady-k4': requireSteadyK4,
     } = values
-    if (mode !== Mode.Shadow) {
+    if (mode !== 'shadow') {
       return yield* Result.fail(
         failure('config', 'Equity K-tranche only supports --mode shadow; broker submission is forbidden'),
       )
@@ -128,12 +135,12 @@ export const parseOptions = (args: readonly string[]) =>
     }
 
     const capitalBudgetCents = budget === undefined ? defaultBudgetCents : cents(budget)
-    if (capitalBudgetCents <= 0 || capitalBudgetCents > overnightCapCents) {
+    if (capitalBudgetCents <= 0 || capitalBudgetCents > maxBudgetCents) {
       return yield* Result.fail(failure('config', '--capital-budget-usd must be positive and no more than 150000'))
     }
 
     return {
-      mode: Mode.Shadow,
+      mode: 'shadow' as const,
       profile,
       input,
       output,
@@ -148,10 +155,8 @@ export type ShadowOptions = Result.Result.Success<ReturnType<typeof parseOptions
 const toFiniteOrNaN = (values: readonly (number | null)[]): readonly number[] =>
   values.map((value) => (value === null ? Number.NaN : value))
 
-const resolvePolicy = (profile: ShadowProfileFlag) =>
-  (profile === ShadowProfileFlag.Alpha58 ? alpha58EquityKTranchePolicy() : defaultEquityKTranchePolicy()).pipe(
-    Result.mapError((cause) => failure('policy', cause.message, cause)),
-  )
+const resolvePolicy = (_profile: ShadowProfileFlag) =>
+  defaultEquityKTranchePolicy().pipe(Result.mapError((cause) => failure('policy', cause.message, cause)))
 
 const derivePriorTranchesFromReceipts = (
   priorReceipts: readonly EquityKTrancheShadowReceipt[],
@@ -314,7 +319,6 @@ export const planEquityKTrancheShadow = (
       risk: {
         available: decoded.risk.available,
         spyBeta: toFiniteOrNaN(decoded.risk.spyBeta),
-        ...(decoded.risk.macroBeta === undefined ? {} : { macroBeta: toFiniteOrNaN(decoded.risk.macroBeta) }),
         returnHistory: decoded.risk.returnHistory,
         diagonalVol: toFiniteOrNaN(decoded.risk.diagonalVol),
       },
@@ -420,7 +424,7 @@ export const planEquityKTrancheShadow = (
 
     return Object.freeze({
       ...material,
-      mode: Mode.Shadow,
+      mode: 'shadow' as const,
       timestamp,
       planSha256,
     })

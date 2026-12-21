@@ -20,7 +20,6 @@ enum Format {
 const Path = StrictNonEmptyStringSchema
 const Options = Schema.Struct({
   audit: Path,
-  'sleeve-receipt': Schema.NonEmptyArray(Path),
   scorecard: Schema.optionalKey(Path),
   'account-evidence': Schema.optionalKey(Path),
   format: Schema.Enum(Format),
@@ -34,9 +33,8 @@ const Options = Schema.Struct({
 
 const usage = [
   'Usage: bun services/bayn/tools/reports/weekly-attribution/bayn-weekly-attribution-report.ts',
-  '  --audit <audit.json> --sleeve-receipt <receipt.json> [--sleeve-receipt <receipt.json> ...]',
-  '  [--scorecard <scorecard.json>] [--account-evidence <evidence.json>] [--format markdown|json]',
-  '  [--emit-knowledge-delta <new-path> --source-commit <full-git-sha>]',
+  '  --audit <audit.json> [--scorecard <scorecard.json>] [--account-evidence <evidence.json>]',
+  '  [--format markdown|json] [--emit-knowledge-delta <new-path> --source-commit <full-git-sha>]',
 ].join('\n')
 
 const parseOptions = (args: readonly string[]) =>
@@ -47,7 +45,6 @@ const parseOptions = (args: readonly string[]) =>
           args: [...args],
           options: {
             audit: { type: 'string' },
-            'sleeve-receipt': { type: 'string', multiple: true },
             scorecard: { type: 'string' },
             'account-evidence': { type: 'string' },
             format: { type: 'string', default: Format.Markdown },
@@ -58,9 +55,7 @@ const parseOptions = (args: readonly string[]) =>
         }),
       catch: (cause) => attributionError(usage, cause),
     })
-    const singleFlags = tokens.flatMap((token) =>
-      token.kind === 'option' && token.name !== 'sleeve-receipt' ? [token.name] : [],
-    )
+    const singleFlags = tokens.flatMap((token) => (token.kind === 'option' ? [token.name] : []))
     if (new Set(singleFlags).size !== singleFlags.length)
       return yield* Result.fail(attributionError(usage, { kind: 'DuplicateFlag' }))
     return yield* Schema.decodeUnknownResult(
@@ -81,17 +76,12 @@ export const runWeeklyAttribution = Effect.fn('bayn.weekly-attribution.run')(fun
   const options = yield* Effect.fromResult(parseOptions(args))
   const fs = yield* FileSystem.FileSystem
   const audit = yield* readJson(fs, options.audit, 'intraday audit JSON')
-  const sleeveReceipts = yield* Effect.forEach(options['sleeve-receipt'], (path, i) =>
-    readJson(fs, path, `portfolio receipt JSON #${i + 1}`),
-  )
   const scorecard =
     options.scorecard === undefined ? {} : { scorecard: yield* readJson(fs, options.scorecard, 'daily scorecard JSON') }
   const evidencePath = options['account-evidence']
   const evidence =
     evidencePath === undefined ? {} : { accountEvidence: yield* readJson(fs, evidencePath, 'account evidence JSON') }
-  const report = yield* Effect.fromResult(
-    buildWeeklyAttributionReport({ audit, sleeveReceipts, ...scorecard, ...evidence }),
-  )
+  const report = yield* Effect.fromResult(buildWeeklyAttributionReport({ audit, ...scorecard, ...evidence }))
   const output = options['emit-knowledge-delta']
   const commit = options['source-commit']
   if (output !== undefined && commit !== undefined) {

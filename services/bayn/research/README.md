@@ -30,7 +30,7 @@ cannot clean up, for example after pod eviction. Do not rely on expiry for norma
    figures are historical references, not live trading evidence.
 2. Run `bayn dev-pack` on Galactic with the existing read-only Agents archive identity. The cold build streams the
    pinned Alpha 14 inputs. It stores the daily OHLCV and VWAP for 138 stocks, 30 cross-asset ETFs and 10 crypto pairs,
-   plus aligned 5 bp B0 and Macro V3 daily returns. It also writes the registered 5-minute RTH Parquet file.
+   plus aligned 5 bp B0 daily returns. It also writes the registered 5-minute RTH Parquet file.
    Its exact-62 source has 59 observed development symbols, **not 138**. Missing symbols are not backfilled.
    The command returns the object path, its SHA-256, and actual coverage. It does not open the separate sealed
    replay tape or decode post-cutoff prices from mixed archives.
@@ -322,7 +322,7 @@ uv sync --directory services/bayn/research --extra dev
 uv sync --directory services/bayn/research --extra gpu --extra dev
 ```
 
-Load and verify the dev cube, extract causal alpha features, run Purged + Embargoed CPCV (`k=6`), and check PBO / DSR / multi-cost surface (`2/5/10/15/25 bp` + short borrow) and correlation vs live `B0` / `Macro V3` / `F4` / `O1`:
+Load and verify the dev cube, extract causal alpha features, run Purged + Embargoed CPCV (`k=6`), and check PBO / DSR / multi-cost surface (`2/5/10/15/25 bp` + short borrow) and correlation vs live `B0`:
 
 ```python
 from pathlib import Path
@@ -417,7 +417,7 @@ separate request. Run `bayn formal-eval "$REQUEST" --output "$RESULT"` against i
 Replay historical studies lacking daily turnover at their registered revision. Annual turnover cannot recover
 the timing of trades needed for nonlinear impact.
 
-Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
+Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
 
@@ -448,7 +448,7 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
   pack .work/dev.json.gz .work/dev.npz --source-commit "$(git rev-parse HEAD)"
 ```
 
-The preparer authenticates both archived daily tapes and reconstructs exact-date B0 and Macro V3 returns with the
+The preparer authenticates both archived daily tapes and reconstructs exact-date B0 returns with the
 registered replays. `pack` verifies both calendars before serializing the tensor archive. Upload only the verified
 `dev.npz` and the research source to an authorized Colab L4 or T4, never the original archives. Verify the input
 SHA-256 on receipt. With the project and CUDA PyTorch installed, run:
@@ -586,36 +586,6 @@ Verify each digest before use. Extract the input ZIP outside Git. Run
 On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
 Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
 to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
-
-## Wave 5 W5-5: frozen macro swing growth parity
-
-Sleeve 7B remains **NO_PROMOTION**. It missed equal-weight Calmar at both 1 and 5 bp round trip. This check
-replays only `growth [0.70, 0.65]` and grants no execution authority. The fractional research fills do not
-model the whole-share planner's deadband, limit collars, or settlement constraints.
-
-Verify these private objects by SHA-256 outside the checkout:
-
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7-macro-swing/sleeve7-evidence.tar.gz`
-  `6ea1dc6b4b196e2b00f6ce853fe51391c9b8a9d1722b580c64ed46da3667235a`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/sleeve7b-continuation.tar.gz`
-  `e69de05ff8840ef9bb88e8cc70dd967d19765e95ffe8911165dc457ee10233cd`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/oos_returns.json`
-  `47ac9b0dcfeb36da67dc5bc92268a6922fe3cf114f1b3802bd6f48d245ad1eab`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave5/w5-5-sleeve7b-production/cuda-parity-receipt.json`
-  `82ecfd8847303ae5d1c761a4708ea6cfc2147d6f2bd9b1745f78091e198430c4`
-
-From the repository root, replay the signed CUDA vectors against TypeScript:
-
-```sh
-BAYN_MACRO_SWING_PARITY_RECEIPT=/tmp/w5-5/cuda-parity-receipt.json \
-  bun test services/bayn/src/strategy/macro-swing-growth/parity.test.ts
-```
-
-The receipt includes the normalized inputs and CUDA FP64 outputs. The test checks every weight and daily return
-at 1, 5, 10, 2 and 20 bp with absolute error below `1e-12`. Signals keep their history. Accounts start in cash and
-liquidate separately for 2,264 development and 488 sealed sessions. Without the receipt, CI checks the synthetic
-CUDA fixture only. To verify provenance, check each archive's `SHA256SUMS` and the continuation's signed
-`binding.json` against `verify.npz`. Its `cuda.py` runs that frozen model only. Do not rerun selection.
 
 ## Experiment storage
 

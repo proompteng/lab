@@ -7,7 +7,6 @@ import { Clock, Config, Console, Effect, FileSystem, Result, Schedule, Schema } 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
-import { AccountId } from '@/tools/macro-canary-runner/alpaca'
 import { AuditInput } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import {
@@ -21,6 +20,7 @@ import {
   renderScorecardMarkdown,
   scorecardError,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 enum OutputFormat {
   Markdown = 'markdown',
@@ -33,9 +33,6 @@ const Options = Schema.Struct({
   'intraday-dir': Schema.optionalKey(path),
   postgres: Schema.optionalKey(Schema.Boolean),
   session: Schema.optionalKey(IsoDateSchema),
-  'macro-core-dir': path,
-  'macro-canary-dir': path,
-  'macro-v3-dir': Schema.optionalKey(path),
   'equity-ktranche-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
@@ -45,8 +42,8 @@ const Options = Schema.Struct({
 
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
-  '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD]) --macro-core-dir <dir> --macro-canary-dir <dir>',
-  '  [--macro-v3-dir <dir>] [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD])',
+  '  [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
@@ -60,9 +57,6 @@ const parseOptions = (args: readonly string[]) =>
             'intraday-dir': { type: 'string' },
             postgres: { type: 'boolean' },
             session: { type: 'string' },
-            'macro-core-dir': { type: 'string' },
-            'macro-canary-dir': { type: 'string' },
-            'macro-v3-dir': { type: 'string' },
             'equity-ktranche-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
@@ -251,33 +245,22 @@ export const readPaperDay = (session?: string, includeCuts = false) =>
 
 const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>
   Effect.gen(function* () {
-    const coreDir = options['macro-core-dir']
-    const canaryDir = options['macro-canary-dir']
-    const v3Dir = options['macro-v3-dir']
     const equityKTrancheDir = options['equity-ktranche-dir']
     if (options.source.kind === 'directory') {
-      const macroV3 = v3Dir === undefined ? undefined : yield* readOptionalDirectory(fs, v3Dir, 'macro V3')
       const equityKTranche =
         equityKTrancheDir === undefined
           ? undefined
           : yield* readOptionalDirectory(fs, equityKTrancheDir, 'equity K-tranche')
       return {
         intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
-        macroCore: yield* readDirectory(fs, coreDir, 'macro ETF core'),
-        macroCanary: yield* readDirectory(fs, canaryDir, 'macro canary'),
-        ...(macroV3 === undefined ? {} : { macroV3 }),
         ...(equityKTranche === undefined ? {} : { equityKTranche }),
         daily: undefined,
       }
     }
     const { input, executionQuality, daily } = yield* readPaperDay(options.session)
-    const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
     const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)
     return {
       intraday: [analyzeProfitability(input)],
-      macroCore: yield* readLatest(fs, coreDir),
-      macroCanary: yield* readLatest(fs, canaryDir),
-      ...(macroV3 === undefined ? {} : { macroV3 }),
       ...(equityKTranche === undefined ? {} : { equityKTranche }),
       executionQuality,
       daily,

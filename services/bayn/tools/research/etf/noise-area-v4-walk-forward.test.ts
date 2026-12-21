@@ -48,8 +48,7 @@ const factors = (holdout: readonly SessionReplay[]) => (bp: (typeof costs)[numbe
       date,
       returns: {
         B0: pnl / capital,
-        F4: 0.003 * (i % 5),
-        O1: 0.005 * (i % 13),
+        SPY: 0.003 * (i % 5),
       },
     }
   })

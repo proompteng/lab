@@ -1043,7 +1043,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     'services/bayn/tools/ci/test-postgres.ts',
     'services/bayn/tools/ci/test-ledger.ts',
     'services/bayn/tools/operations/retire-broker-polls.integration.test.ts',
-    'services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts',
+    'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts',
     ...baynPostgresTestHelpers.filter((path) => path.startsWith('services/bayn/tools/')),
   ]) {
     expect(selected([path]), path).toEqual(full)
@@ -1192,7 +1192,7 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/research/experiments/ledger.jsonl',
     'services/bayn/research/experiments/studies/alpha77/evidence-index.json',
     'services/bayn/README.md',
-    'services/bayn/tools/macro-canary-runner/README.md',
+    'services/bayn/tools/multi-account-daily-sleeves/intraday-shadow/README.md',
     'services/bayn/tools/benchmarks/benchmark-forward-performance.md',
     'services/bayn/AGENTS.md',
     'services/bayn/.gitignore',

@@ -28,12 +28,12 @@ const verifySignature: (
 ) => Effect.Effect<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> = shadowQuotes
 void verifySignature
 
-const testKey = 'fixture-macro-core-key-id-9f3a'
-const testSecret = 'fixture-macro-core-secret-key-8c2d'
+const testKey = 'fixture-alpaca-key-id-9f3a'
+const testSecret = 'fixture-alpaca-secret-key-8c2d'
 
 const defaultCredentials = ConfigProvider.fromUnknown({
-  BAYN_MACRO_CORE_ALPACA_KEY_ID: testKey,
-  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: testSecret,
+  BAYN_ALPACA_KEY_ID: testKey,
+  BAYN_ALPACA_SECRET_KEY: testSecret,
 })
 
 const afterMs = Date.UTC(2026, 11, 10, 14, 35, 0, 0)
@@ -1088,22 +1088,16 @@ describe('shadowQuotes IEX reader', () => {
     }
   })
 
-  test('requires BAYN_MACRO_CORE_ALPACA_KEY_ID and BAYN_MACRO_CORE_ALPACA_SECRET_KEY without falling back', async () => {
+  test('requires non-empty BAYN_ALPACA_KEY_ID and BAYN_ALPACA_SECRET_KEY', async () => {
     for (const provider of [
       ConfigProvider.fromUnknown({}),
       ConfigProvider.fromUnknown({
-        BAYN_ALPACA_KEY_ID: 'wrong-key',
-        BAYN_ALPACA_SECRET_KEY: 'wrong-secret',
-        BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
-        BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
+        BAYN_ALPACA_KEY_ID: '   ',
+        BAYN_ALPACA_SECRET_KEY: testSecret,
       }),
       ConfigProvider.fromUnknown({
-        BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
-        BAYN_MACRO_CORE_ALPACA_SECRET_KEY: testSecret,
-      }),
-      ConfigProvider.fromUnknown({
-        BAYN_MACRO_CORE_ALPACA_KEY_ID: testKey,
-        BAYN_MACRO_CORE_ALPACA_SECRET_KEY: '',
+        BAYN_ALPACA_KEY_ID: testKey,
+        BAYN_ALPACA_SECRET_KEY: '',
       }),
     ]) {
       const mock = makeMockHttp([])
@@ -1111,7 +1105,6 @@ describe('shadowQuotes IEX reader', () => {
       const { error, rendered } = expectShadowQuoteError(exit)
       expect(error.reason).toBe('config')
       expect(mock.recorded).toHaveLength(0)
-      expect(rendered).not.toContain('wrong-secret')
       expect(rendered).not.toContain(testSecret)
     }
   })
