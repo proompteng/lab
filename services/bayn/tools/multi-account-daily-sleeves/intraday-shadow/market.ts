@@ -5,8 +5,10 @@ import { redactedHeaders } from '@/src/broker/alpaca/model'
 import { canonicalHashV1Result } from '@/src/hash'
 import { jevExitEconomicsCandidates } from '@/src/jev/exit-economics'
 import { candidateJevProtocolV53Document } from '@/src/jev/protocol'
+import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
 import {
   pureEtfCheckpointMinutes,
+  pureEtfFullSessionMinimumBars,
   type PriorSessionCheckpointSummary,
   type PriorSessionDailySummary,
 } from '@/src/market-data/intraday/trailing-baseline'
@@ -30,6 +32,7 @@ import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeve
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
+import type { XenonHistorySnapshot } from '@/src/strategy/xenon-intraday-core/signals'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import { v4AllowedSymbols } from './quotes'
 
@@ -696,6 +699,186 @@ export const v53ShadowOneMinBars = Effect.fn('intraday-shadow.v53OneMinBars')(fu
         reason === 'TransportError' || status === 408 || status === 429 || (status ?? 0) >= 500,
     }),
   )
+})
+
+const xenonHistoryLookbackSessions = 10
+const transientShadowRetry = {
+  times: 2,
+  schedule: Schedule.exponential('1 second'),
+  while: ({ reason, status }: ShadowMarketError) =>
+    reason === 'TransportError' || status === 408 || status === 429 || (status ?? 0) >= 500,
+}
+
+export const xenonParityOneMinBars = Effect.fn('intraday-shadow.xenonParityOneMinBars')(function* (
+  day: ShadowSession,
+): Effect.fn.Return<Panel, ShadowMarketError, HttpClient.HttpClient> {
+  yield* validateShadowSession(day)
+  const credentials = yield* loadCredentials
+  return yield* readIncrementalPanel(credentials, day, {
+    symbols: [...v52CandidateSymbols],
+    timeframe: '1Min',
+    adjustment: 'raw',
+    stepMinutes: 1,
+    startIndex: 0,
+    endExclusive: day.minutes,
+  }).pipe(Effect.retry(transientShadowRetry))
+})
+
+const xenonHistoryChunkSessions = 5
+
+export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPriorHistory')(function* (
+  sessionDate: string,
+): Effect.fn.Return<XenonHistorySnapshot, ShadowMarketError, HttpClient.HttpClient> {
+  if (!isIsoDate(sessionDate)) {
+    return yield* failure('closes', 'Expected an ISO sessionDate for Xenon parity prior history')
+  }
+  const dayMs = 86_400_000
+  const start = utcInstantFromEpochMillis(Date.parse(sessionDate) - 30 * dayMs).slice(0, 10)
+  const end = utcInstantFromEpochMillis(Date.parse(sessionDate) - dayMs).slice(0, 10)
+  const calendar = yield* shadowCalendar(start, end)
+  const sessions = calendar.slice(-xenonHistoryLookbackSessions)
+  if (
+    sessions.length !== xenonHistoryLookbackSessions ||
+    sessions.some((s) => s.session < start || s.session >= sessionDate)
+  ) {
+    return yield* failure('closes', 'Xenon parity requires 10 prior regular trading sessions')
+  }
+
+  const credentials = yield* loadCredentials
+  const barsByKey = new Map<
+    string,
+    {
+      readonly minute: number
+      readonly o: number
+      readonly h: number
+      readonly l: number
+      readonly c: number
+      readonly v: number
+    }[]
+  >()
+
+  // Aggregate raw regular-session 1m bars per session chunk to match src/market-data/intraday/xenon-history.ts exactly.
+  for (let offset = 0; offset < sessions.length; offset += xenonHistoryChunkSessions) {
+    const chunk = sessions.slice(offset, offset + xenonHistoryChunkSessions)
+    const first = chunk[0]!
+    const last = chunk.at(-1)!
+    const chunkStartMs = first.openMs
+    const chunkEndMs = last.openMs + (last.minutes - 1) * minuteMs
+    const sessionByDate = new Map(chunk.map((session) => [session.session, session]))
+
+    // Allocate pagination accumulators per attempt so transient retries restart cleanly without duplicate timestamps.
+    const chunkBars = yield* Effect.suspend(() => {
+      const lastTimeBySymbol = new Map<string, number>()
+      const attemptBars = new Map<
+        string,
+        {
+          readonly minute: number
+          readonly o: number
+          readonly h: number
+          readonly l: number
+          readonly c: number
+          readonly v: number
+        }[]
+      >()
+      return fetchPagedBars(
+        'closes',
+        credentials,
+        {
+          symbols: [...v52CandidateSymbols],
+          timeframe: '1Min',
+          start: utcInstantFromEpochMillis(chunkStartMs),
+          end: utcInstantFromEpochMillis(chunkEndMs),
+        },
+        IntradayBarsPageSchema,
+        (symbol, bar) => {
+          if (
+            !wholeMinuteUtcPattern.test(bar.t) ||
+            bar.o <= 0 ||
+            bar.c <= 0 ||
+            bar.l > Math.min(bar.o, bar.c, bar.vw) ||
+            bar.h < Math.max(bar.o, bar.c, bar.vw)
+          ) {
+            return Effect.fail(failure('closes', 'Malformed IEX 1Min bar for Xenon parity prior history'))
+          }
+          const timestampMs = parseUtcEpochMs(bar.t)
+          if (timestampMs === null || timestampMs < chunkStartMs || timestampMs > chunkEndMs) {
+            return Effect.fail(failure('closes', 'IEX 1Min bar timestamp is outside the Xenon parity chunk range'))
+          }
+          const previousMs = lastTimeBySymbol.get(symbol)
+          if (previousMs !== undefined && timestampMs <= previousMs) {
+            return Effect.fail(failure('closes', 'IEX 1Min bars must be strictly ascending without duplicates'))
+          }
+          lastTimeBySymbol.set(symbol, timestampMs)
+
+          const date = accountTradingDate(bar.t)
+          const session = sessionByDate.get(date)
+          if (session === undefined) return Effect.void
+          const closeMs = session.openMs + session.minutes * minuteMs
+          if (timestampMs < session.openMs || timestampMs >= closeMs) return Effect.void
+          const offsetMs = timestampMs - session.openMs
+          if (offsetMs % minuteMs !== 0) {
+            return Effect.fail(failure('closes', 'IEX 1Min bar is not aligned to the regular session grid'))
+          }
+          const minute = offsetMs / minuteMs
+          const key = `${date}/${symbol}`
+          const list = attemptBars.get(key)
+          const entry = { minute, o: bar.o, h: bar.h, l: bar.l, c: bar.c, v: bar.v }
+          if (list === undefined) attemptBars.set(key, [entry])
+          else list.push(entry)
+          return Effect.void
+        },
+        'raw',
+      ).pipe(Effect.as(attemptBars))
+    }).pipe(Effect.retry(transientShadowRetry))
+
+    for (const [key, list] of chunkBars) {
+      barsByKey.set(key, list)
+    }
+  }
+
+  const histCloses: number[][] = []
+  const histRanges: number[][] = []
+  const histDvols: number[][] = []
+  for (const session of sessions) {
+    const closes: number[] = []
+    const ranges: number[] = []
+    const dvols: number[] = []
+    for (const symbol of v52CandidateSymbols) {
+      const list = barsByKey.get(`${session.session}/${symbol}`)
+      if (list === undefined || list.length === 0) {
+        return yield* failure('closes', `Missing Xenon parity history for ${symbol} on ${session.session}`)
+      }
+      const firstBar = list[0]!
+      const lastBar = list.at(-1)!
+      if (
+        firstBar.minute !== 0 ||
+        lastBar.minute !== session.minutes - 1 ||
+        list.length * 390 < pureEtfFullSessionMinimumBars * session.minutes
+      ) {
+        return yield* failure('closes', `Incomplete Xenon parity history for ${symbol} on ${session.session}`)
+      }
+      let high = firstBar.h
+      let low = firstBar.l
+      let volume = 0
+      for (const bar of list) {
+        if (bar.h > high) high = bar.h
+        if (bar.l < low) low = bar.l
+        volume += bar.v
+      }
+      closes.push(lastBar.c)
+      ranges.push((10_000 * (high - low)) / firstBar.o)
+      dvols.push(volume * lastBar.c)
+    }
+    histCloses.push(closes)
+    histRanges.push(ranges)
+    histDvols.push(dvols)
+  }
+  return {
+    histCloses,
+    histRanges,
+    histDvols,
+    lastSymbols: [...v52CandidateSymbols],
+  }
 })
 
 const noiseHistoryChunkSessions = 5

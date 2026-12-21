@@ -7,6 +7,7 @@ import {
   Sha256Schema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
+  UnsignedMicrosSchema,
 } from '@/src/schemas'
 import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/receipt'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
@@ -114,7 +115,102 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
     }),
   ),
 })
-const ScorecardReceipt = Schema.Struct({
+const LatencyMs = Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)))
+const XenonDiagnosticsStageSummary = Schema.Struct({
+  sessions: Count,
+  maxP95Ms: LatencyMs,
+  meanP95Ms: LatencyMs,
+})
+const XenonDiagnosticsScorecardSummary = Schema.Struct({
+  byTag: Schema.Array(
+    Schema.Struct({
+      tag: Text,
+      sessions: Count,
+      entries: Count,
+      fills: Count,
+      netRealizedMicros: Money,
+      tradedNotionalMicros: UnsignedMicros,
+      directFeesMicros: UnsignedMicros,
+      collarMissRate: FiniteOrNull,
+      avgEntryVsSignalMedianBps: FiniteOrNull,
+      avgRoundTripMedianBps: FiniteOrNull,
+    }),
+  ),
+  skips: Schema.Struct({
+    totalSkipped: Count,
+    byReason: Schema.Record(Text, Count),
+    byTagAndReason: Schema.Array(
+      Schema.Struct({
+        tag: Schema.NullOr(Text),
+        reason: Text,
+        count: Count,
+        plannedNotionalMicros: UnsignedMicros,
+      }),
+    ),
+  }),
+  latency: Schema.Struct({
+    barCloseToDecisionMs: XenonDiagnosticsStageSummary,
+    decisionToSubmitMs: XenonDiagnosticsStageSummary,
+    submitToAckMs: XenonDiagnosticsStageSummary,
+    ackToFirstFillMs: XenonDiagnosticsStageSummary,
+    fillToProtectionAckMs: XenonDiagnosticsStageSummary,
+    barCloseToFirstFillMs: XenonDiagnosticsStageSummary,
+  }),
+})
+const ShadowChallengerComparisonRowSchema = Schema.Struct({
+  challengerId: Text,
+  strategyName: Text,
+  protocolSchemaVersion: Schema.NullOr(Text),
+  matchedSessions: Count,
+  incompleteSessions: Count,
+  cumulativeLiveNetMicros: Micros,
+  cumulativeChallengerNetMicros: Micros,
+  cumulativeExcessNetMicros: Micros,
+  meanDailyExcessBps: FiniteOrNull,
+  entryFillRateDelta: FiniteOrNull,
+  entryVsSignalSlippageDeltaBps: FiniteOrNull,
+  roundTripSlippageDeltaBps: FiniteOrNull,
+  eProcessWealth: UnsignedMicrosSchema,
+  eProcessInitialWealth: UnsignedMicrosSchema,
+  qualified: Bool,
+  decayed: Bool,
+  firstSelectionStep: Schema.NullOr(Count),
+  status: Schema.Literals(['PROMOTED_SIGNAL', 'DECAYED', 'CONTINUE', 'INSUFFICIENT_DATA']),
+})
+const ShadowComparisonScorecardSummary = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v1'),
+  mode: Schema.Literal('shadow'),
+  grantsLiveCapitalAuthority: Schema.Literal(false),
+  cohortId: Text,
+  totalLiveSessions: Count,
+  challengers: Schema.Array(ShadowChallengerComparisonRowSchema),
+  contentHash: Sha256Schema,
+})
+
+const KnownJevCohort = Schema.Literals(Object.keys(jevPrograms) as (keyof typeof jevPrograms)[])
+const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:59|[6-9]\d|\d{3,})$/))
+const JevCohortSlippage = Schema.Struct({
+  ...Distribution.fields,
+  cohort: Schema.Union([KnownJevCohort, FutureJevCohort]),
+  strategyProtocol: Schema.NullOr(Sha256Schema),
+}).check(
+  Schema.makeFilter(
+    (row) => {
+      const program = jevPrograms[row.cohort as keyof typeof jevPrograms]
+      return program === undefined || row.strategyProtocol === null || row.strategyProtocol === program.strategyProtocol
+    },
+    { expected: 'Jev scorecard cohort must match its pinned strategy protocol hash' },
+  ),
+)
+const B0Slippage = Schema.Struct({
+  ...Distribution.fields,
+  promotionBps: Schema.Literal(2.5),
+  breakevenBps: Schema.Literal(11.2),
+  medianBelowBreakeven: Schema.NullOr(Bool),
+  meanBelowBreakeven: Schema.NullOr(Bool),
+})
+
+export const ScorecardReceipt = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-scorecard.v1'),
   QUALIFICATION_GATE: Schema.Enum(Gate),
   blockingReasons: Schema.Array(Text),
@@ -126,56 +222,15 @@ const ScorecardReceipt = Schema.Struct({
     cumulativeNetMicros: Money,
     rolling20NetMicros: Money,
     cumulativeRiskAdjustedNetMicros: Money,
-    slippage: Schema.Union([
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V49'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V49.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V50'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V50.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V51'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V51.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V52'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V52.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V53'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V53.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V54'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V54.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        cohort: Schema.Literal('JEV_V55'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V55.strategyProtocol)),
-      }),
-      Schema.Struct({
-        ...Distribution.fields,
-        promotionBps: Schema.Literal(2.5),
-        breakevenBps: Schema.Literal(11.2),
-        medianBelowBreakeven: Schema.NullOr(Bool),
-        meanBelowBreakeven: Schema.NullOr(Bool),
-      }),
-    ]),
+    slippage: Schema.Union([JevCohortSlippage, B0Slippage]),
     gapThroughCount: Count,
     noAdmissibleCutCount: Count,
     eodStrandedCount: Count,
   }),
   equityKTranche: Schema.optionalKey(Schema.NullOr(EquityKTrancheScorecardSummary)),
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
+  xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
+  shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
   sessions: Schema.Array(
     Schema.Struct({
       date: Date,
