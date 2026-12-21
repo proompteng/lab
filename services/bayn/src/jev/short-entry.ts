@@ -6,12 +6,14 @@ import {
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
+  shortLiquidityGatePolicyForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import {
   hasShortBidDepthGateProtocol,
   hasCompositeEntryProtocol,
   isJevProtocolV56OrNewer,
+  isJevProtocolV57OrNewer,
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -60,11 +62,20 @@ import {
   type EntrySizingMode,
 } from './risk-parity-sizing'
 import {
+  evaluateShortLiquidityGateV2,
+  isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForAdvCap,
+  maxShortSharesForMegaCapLiquidity,
+} from './short-liquidity-gate'
+import {
   prepareTradeAnchoredBracketEvaluator,
   TradeAnchoredEntrySide,
   type TradeAnchoredBracketEvaluation,
   type TradeAnchoredProposalContext,
 } from './trade-anchored-entry'
+
+const prior1mBarVolumeWholeShares = (volume: number | undefined): bigint =>
+  volume !== undefined && Number.isFinite(volume) && volume > 0 ? BigInt(Math.floor(volume)) : 0n
 
 export enum ShortEntrySetup {
   ResistanceRejection = 'RESISTANCE_REJECTION',
@@ -209,10 +220,18 @@ export const jevShortEntryEconomics = (input: {
         : isJevProtocolV56OrNewer(input.protocol)
           ? (BigInt(input.capitalMicros) * 8n) / (minimumEntryPrice * 3n)
           : (BigInt(input.capitalMicros) * 2n) / (minimumEntryPrice * 3n)
-    const shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
+    let shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
+    const shortLiquidityGate = shortLiquidityGatePolicyForProtocol(input.protocol)
+    const isMegaCapShortV2 =
+      shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(input.symbol, shortLiquidityGate)
+    if (isMegaCapShortV2 && shortLiquidityGate !== undefined) {
+      const advMaxShares = maxShortSharesForAdvCap(input.symbol, minimumEntryPrice, shortLiquidityGate)
+      if (advMaxShares === null || advMaxShares <= 0n) return null
+      if (advMaxShares < shares) shares = advMaxShares
+    }
     if (shares <= 0n) return null
     const quantityAtoms = shares * quantityScale
-    if (hasShortBidDepthGateProtocol(input.protocol)) {
+    if (hasShortBidDepthGateProtocol(input.protocol) && !isMegaCapShortV2) {
       const bidDepthGate = evaluateShortDisplayedBidDepthGate({
         side: AlphaGateSide.Short,
         plannedTargetQuantityAtoms: quantityAtoms,
@@ -493,6 +512,10 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
   const symbol = chart.symbol
   const feeAt = chart.windowEndAt
   const useRiskParity = sizingMode?.mode === 'risk-parity'
+  const shortLiquidityGate = shortLiquidityGatePolicyForProtocol(protocol)
+  const isMegaCapShortV2 =
+    shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)
+  const v57Active = isJevProtocolV57OrNewer(protocol)
   const alphaEvaluators = new Map<ShortEntrySetup, ShortAlphaEvaluator>()
   let completedBarClosePriceMicros: string | undefined
   let tradeAnchoredEvaluator: ((stop: bigint, takeProfit: bigint) => TradeAnchoredBracketEvaluation) | undefined
@@ -528,6 +551,12 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
               (yield* priceNumberToMicros(lastBar.close, 'short bar close', 'DOWN')).toString()
           }
           const barClose = completedBarClosePriceMicros
+          const lastBarForVolume = chart.bars.at(-1)
+          const prior1mVolumeShares =
+            context.prior1mVolumeShares ??
+            (lastBarForVolume === undefined
+              ? undefined
+              : prior1mBarVolumeWholeShares(lastBarForVolume.volume).toString())
           tradeAnchoredEvaluator = yield* Result.try({
             try: () =>
               prepareTradeAnchoredBracketEvaluator({
@@ -540,6 +569,10 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
                   quote: context.quote,
                   freshTrade: context.freshTrade,
                   completedBarClosePriceMicros: barClose,
+                  ...(v57Active && prior1mVolumeShares !== undefined ? { prior1mVolumeShares } : {}),
+                  ...(v57Active && context.trailing5sTradeBucket !== undefined
+                    ? { trailing5sTradeBucket: context.trailing5sTradeBucket }
+                    : {}),
                 },
               }),
             catch: (cause) =>
@@ -646,8 +679,76 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
         maximumTargetWeight = protocolWeightCap
       }
 
+      let prior1mVolumeSharesForGate: bigint | undefined
+      if (isMegaCapShortV2 && shortLiquidityGate !== undefined) {
+        const lastBar = chart.bars.at(-1)
+        if (lastBar === undefined) {
+          return yield* Result.fail(new JevContractError({ message: 'Short source window is empty' }))
+        }
+        if (completedBarClosePriceMicros === undefined) {
+          completedBarClosePriceMicros =
+            input.tradeAnchoredContext?.completedBarClosePriceMicros ??
+            (yield* priceNumberToMicros(lastBar.close, 'short bar close', 'DOWN')).toString()
+        }
+        prior1mVolumeSharesForGate =
+          input.tradeAnchoredContext?.prior1mVolumeShares !== undefined
+            ? BigInt(input.tradeAnchoredContext.prior1mVolumeShares)
+            : prior1mBarVolumeWholeShares(lastBar.volume)
+        const liquidityMaxShares = maxShortSharesForMegaCapLiquidity({
+          symbol,
+          entryPriceMicros: minimumEntryPrice,
+          prior1mVolumeShares: prior1mVolumeSharesForGate,
+          policy: shortLiquidityGate,
+        })
+        if (liquidityMaxShares < shares) {
+          shares = liquidityMaxShares
+          if (shares > 0n && useRiskParity) {
+            const policy = sizingMode.policy ?? defaultRiskParitySizingPolicy
+            const notionalForWeight = shares * minimumEntryPrice
+            const weightCap = Math.min(protocolWeightCap, policy.maximumWeightBps / 10_000)
+            const weightCapUnits = BigInt(Math.floor(weightCap * Number(WEIGHT_SCALE)))
+            const capital = BigInt(capitalMicros)
+            const rawWeightUnits = (notionalForWeight * WEIGHT_SCALE + capital - 1n) / capital
+            const clampedWeightUnits = rawWeightUnits > weightCapUnits ? weightCapUnits : rawWeightUnits
+            if (clampedWeightUnits <= 0n) return null
+            maximumTargetWeight = Number(clampedWeightUnits) / Number(WEIGHT_SCALE)
+          }
+        }
+        if (shares <= 0n) return null
+        const notionalForCap = shares * minimumEntryPrice
+        const tightFreshQuoteConfirmed =
+          input.tradeAnchoredContext === undefined &&
+          bidMicros > 0n &&
+          askMicros > 0n &&
+          bidMicros <= askMicros &&
+          (input.displayedBidQuantityAtoms ?? 0n) > 0n &&
+          (askMicros - bidMicros) * 20_000n <=
+            BigInt(shortLiquidityGate.tightQuoteFallbackMaxSpreadBps) * (askMicros + bidMicros)
+        const gateDecision = evaluateShortLiquidityGateV2(
+          {
+            symbol,
+            side: 'SHORT',
+            plannedQuantityAtoms: shares * quantityScale,
+            plannedNotionalMicros: notionalForCap,
+            prior1mVolumeShares: prior1mVolumeSharesForGate,
+            ...(input.displayedBidQuantityAtoms === undefined
+              ? {}
+              : { displayedBidQuantityAtoms: input.displayedBidQuantityAtoms }),
+            ...(input.tradeAnchoredContext === undefined
+              ? { tightFreshQuoteConfirmed }
+              : {
+                  observedAt: input.tradeAnchoredContext.observedAt,
+                  freshTrade: input.tradeAnchoredContext.freshTrade,
+                  completedBarClosePriceMicros: BigInt(completedBarClosePriceMicros),
+                }),
+          },
+          shortLiquidityGate,
+        )
+        if (!gateDecision.admitted) return null
+      }
+
       const quantityAtoms = shares * quantityScale
-      if (hasShortBidDepthGateProtocol(protocol)) {
+      if (hasShortBidDepthGateProtocol(protocol) && !isMegaCapShortV2) {
         const bidDepthGate = evaluateShortDisplayedBidDepthGate({
           side: AlphaGateSide.Short,
           plannedTargetQuantityAtoms: quantityAtoms,
@@ -695,6 +796,7 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
                   : IntradayAlphaSetup.ResistanceRejection,
               evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? feeAt,
               ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
+              ...(isMegaCapShortV2 ? { skipLegacyShortBidDepthGate: true } : {}),
             },
             equityAlphaFilterPolicyForProtocol(protocol),
           )

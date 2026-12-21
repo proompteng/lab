@@ -2,6 +2,7 @@ import {
   executionRiskParityMode,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
+  shortLiquidityGatePolicyForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import {
@@ -9,8 +10,11 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
+  isJevProtocolV57OrNewer,
   usesTimedAlphaFilter,
 } from './protocol-features'
+import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
+import { quantityFromNumber } from '../quantity'
 import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
@@ -32,6 +36,7 @@ import {
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trading-signals'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -706,6 +711,12 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
+        const v57Active = isJevProtocolV57OrNewer(protocol)
+        const prior1mVolumeShares =
+          v57Active && Number.isFinite(bar.volume) && bar.volume > 0 ? BigInt(Math.floor(bar.volume)).toString() : '0'
+        const trailing5sTradeBucket = v57Active
+          ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol)
+          : undefined
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
@@ -727,6 +738,8 @@ export const compileJevEntry = (
                   ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
                 },
                 completedBarClosePriceMicros: barCloseMicros.toString(),
+                ...(v57Active ? { prior1mVolumeShares } : {}),
+                ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
                 stopPriceMicros: plan.levels.stopPriceMicros,
                 takeProfitPriceMicros: plan.levels.profitLimitPriceMicros,
               },
@@ -839,6 +852,100 @@ export const compileJevEntry = (
     } else {
       maximumBuyQuantityAtoms = { ...(yield* maximumFundedBuyQuantities(buySizingInput)) }
       maximumSellQuantityAtoms = yield* maximumFundedSellQuantities(sellSizingInput)
+    }
+
+    // Fail-closed live execution verification for v57 short liquidity gate without mutating
+    // `sellSizingInput`, so `shadow-decision-contract.ts` reproduces exact `maximumSellQuantityAtoms`.
+    const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(protocol)
+    if (shortLiquidityGatePolicy !== undefined) {
+      const expectedPricingBarMs = Date.parse(pricingSnapshot.manifest.rangeEndAt) - 60_000
+      const expectedDecisionBarMs = Date.parse(decisionSnapshot.manifest.rangeEndAt) - 60_000
+      for (const symbol of symbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined || !isShortExitPlan(plan)) continue
+        const qtyAtoms = BigInt(maximumSellQuantityAtoms[symbol] ?? '0')
+        if (qtyAtoms <= 0n) continue
+        const quote = pricingSnapshot.latestQuotes[symbol]
+        if (quote === undefined) {
+          return yield* Result.fail(
+            new JevContractError({ message: `Jev short target ${symbol} lacks execution quote` }),
+          )
+        }
+        const bar =
+          pricingSnapshot.bars.find(
+            (entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedPricingBarMs,
+          ) ??
+          decisionSnapshot.bars.find(
+            (entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedDecisionBarMs,
+          )
+        const prior1mVolumeShares =
+          bar !== undefined && Number.isFinite(bar.volume) && bar.volume > 0 ? BigInt(Math.floor(bar.volume)) : 0n
+        let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
+        for (const trade of pricingSnapshot.trades) {
+          if (trade.symbol !== symbol) continue
+          if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+            latestTrade = trade
+        }
+        if (latestTrade === undefined) {
+          for (const trade of decisionSnapshot.trades) {
+            if (trade.symbol !== symbol) continue
+            if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+              latestTrade = trade
+          }
+        }
+        const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+        const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+        const tightFreshQuoteConfirmed =
+          bid > 0n &&
+          ask >= bid &&
+          quote.bidSize > 0 &&
+          quote.askSize > 0 &&
+          (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
+        const barCloseMicros =
+          bar !== undefined && Number.isFinite(bar.close) && bar.close > 0
+            ? yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
+            : null
+        const tradeMicros =
+          latestTrade !== undefined
+            ? yield* priceNumberToMicros(latestTrade.price, `trade for ${symbol}`, 'NEAREST')
+            : undefined
+        const bidQty = quantityFromNumber(quote.bidSize)
+        const entryBidMicros = BigInt(quotePrices.bidPriceMicros[symbol] ?? '0')
+        const plannedNotionalMicros = (qtyAtoms * entryBidMicros + 999_999_999n) / 1_000_000_000n
+        const gateDecision = evaluateShortLiquidityGateV2(
+          {
+            symbol,
+            side: 'SHORT',
+            plannedQuantityAtoms: qtyAtoms,
+            plannedNotionalMicros,
+            prior1mVolumeShares,
+            ...(Result.isSuccess(bidQty) ? { displayedBidQuantityAtoms: bidQty.success } : {}),
+            observedAt: pricingSnapshot.manifest.observedAt,
+            ...(latestTrade !== undefined && tradeMicros !== undefined
+              ? {
+                  freshTrade: {
+                    priceMicros: tradeMicros.toString(),
+                    eventAt: latestTrade.eventAt,
+                    ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                  },
+                }
+              : {}),
+            ...(barCloseMicros === null ? {} : { completedBarClosePriceMicros: barCloseMicros }),
+            tightFreshQuoteConfirmed,
+          },
+          shortLiquidityGatePolicy,
+        )
+        if (!gateDecision.admitted) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev short target ${symbol} rejected by short liquidity gate v2: ${gateDecision.rejectionReasons.join(',')}`,
+              readiness: isStaleShortLiquidityRejection(gateDecision.rejectionReasons)
+                ? DecisionReadinessReason.SnapshotStale
+                : DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
+      }
     }
 
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}
