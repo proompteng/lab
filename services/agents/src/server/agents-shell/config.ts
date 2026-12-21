@@ -1,3 +1,4 @@
+import { deploymentBindings, type DeploymentBindings } from '../mcp-deployment-identity'
 import {
   AGENTS_SHELL_VERSION,
   DEFAULT_REPO_BASE_BRANCH,
@@ -21,6 +22,7 @@ export type AgentsShellConfig = {
   allowedEmails: Set<string>
   allowedUsernames: Set<string>
   allowedSubjects: Set<string>
+  deployments: DeploymentBindings
   workspaceRoot: string
   defaultTimeoutSeconds: number
   maxTimeoutSeconds: number
@@ -90,6 +92,7 @@ export const defaultAgentsShellConfigFromEnv = (env: NodeJS.ProcessEnv = process
     allowedEmails: parseList(env.AGENTS_SHELL_ALLOWED_EMAILS),
     allowedUsernames: parseList(env.AGENTS_SHELL_ALLOWED_USERNAMES),
     allowedSubjects: parseList(env.AGENTS_SHELL_ALLOWED_SUBJECTS),
+    deployments: deploymentBindings(env.MCP_DEPLOYMENT_BINDINGS),
     workspaceRoot: env.AGENTS_SHELL_WORKSPACE_ROOT ?? '/workspace',
     defaultTimeoutSeconds: parseBoundedInteger(
       env,

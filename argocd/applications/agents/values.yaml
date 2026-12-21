@@ -207,7 +207,7 @@ agentsShell:
     pullPolicy: IfNotPresent
   env:
     vars:
-      AGENTS_SHELL_OPENRESEARCH_ENABLED: "true"
+      MCP_DEPLOYMENT_BINDINGS: '{"openresearch":{"openresearch-colab":"openresearch"}}'
       AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai
       AGENTS_SHELL_OAUTH_ISSUER: https://auth.proompteng.ai/realms/master
       AGENTS_SHELL_ALLOWED_EMAILS: greg@proompteng.ai,agents-shell-chatgpt@proompteng.ai

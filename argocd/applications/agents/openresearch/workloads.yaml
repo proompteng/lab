@@ -17,6 +17,9 @@ kind: Deployment
 metadata:
   name: openresearch
   namespace: openresearch
+  annotations:
+    # The workspace cache pulls this same image on the GPU node in wave 0.
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   replicas: 1
   strategy:
@@ -41,6 +44,7 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -52,8 +56,9 @@ spec:
             - -ec
             - |
               export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"
-              agy mcp add agents-shell /usr/local/bin/agents-shell-mcp-bridge
-              codex mcp add agents-shell -- /usr/local/bin/agents-shell-mcp-bridge
+              bridge=(/usr/local/bin/agents-shell-mcp-bridge http://agents-shell.agents.svc.cluster.local/mcp /var/run/secrets/agents-shell/token)
+              agy mcp add agents-shell "${bridge[@]}"
+              codex mcp add agents-shell -- "${bridge[@]}"
               exec "$@"
             - --
           args: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
@@ -100,7 +105,7 @@ spec:
             defaultMode: 0440
             sources:
               - serviceAccountToken:
-                  audience: agents.proompteng.ai/agents-shell
+                  audience: https://agents-shell.proompteng.ai
                   expirationSeconds: 3600
                   path: token
         - name: colab
