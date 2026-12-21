@@ -709,7 +709,7 @@ export const replaceOrder = (
       ),
     )
 
-    const priorReadback = yield* readOrderForLineage(
+    const readPriorStop = readOrderForLineage(
       connection,
       client,
       { key, secret },
@@ -720,24 +720,33 @@ export const replaceOrder = (
       timeoutMs,
       'prior-stop',
     )
+    const { priorReadback, parentReadback } =
+      parentBrokerOrderId === undefined
+        ? { priorReadback: yield* readPriorStop, parentReadback: undefined }
+        : yield* Effect.all(
+            {
+              priorReadback: readPriorStop,
+              parentReadback: readOrderForLineage(
+                connection,
+                client,
+                { key, secret },
+                sensitiveValues,
+                prepared,
+                parentBrokerOrderId,
+                true,
+                timeoutMs,
+                'parent-group',
+              ),
+            },
+            { concurrency: 2 },
+          )
 
     let priorStop = priorReadback.order
     let replacementStop = patchResult.replacementOrder
     let takeProfitLeg: Order | undefined
     let parentReadbackEvidence: ReadEvidence | undefined
 
-    if (parentBrokerOrderId !== undefined) {
-      const parentReadback = yield* readOrderForLineage(
-        connection,
-        client,
-        { key, secret },
-        sensitiveValues,
-        prepared,
-        parentBrokerOrderId,
-        true,
-        timeoutMs,
-        'parent-group',
-      )
+    if (parentReadback !== undefined) {
       parentReadbackEvidence = parentReadback.evidence
       const parentOrder = parentReadback.order
       const childLegs = parentOrder.legs ?? []
