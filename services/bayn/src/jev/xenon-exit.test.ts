@@ -95,14 +95,18 @@ test('Xenon holds stay bound to each wave, with native close lead and no v55 bre
       expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(329))).toBeUndefined()
       expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(330))).toBe(JevExitReason.XenonPhaseClose)
     }
+    if (tag === 'F3_W1A_L') {
+      expect(xenonExitCheckpoint(v57, plan, calendar, sessionDate, at(29))).toBeUndefined()
+    }
   }
 })
 
 test.each([
   ['F3_W1A_L', 119, 2, 30, JevExitReason.XenonRebalance],
+  ['F3_W1A_L', 119, 2, 37, JevExitReason.XenonRebalance],
   ['P2_MID_SEMI', 149, 181, 330, JevExitReason.XenonPhaseClose],
 ] as const)(
-  'reproduces %s from reconciled inventory and the completed session bars',
+  'reproduces %s with a %i minute hold from minute %i at minute %i',
   async (tag, hold, start, minute, expected) => {
     const { portfolio, observedAt, fixture } = managed(minute, tag, hold, start)
     const pricingQuery = Result.getOrThrow(
@@ -113,7 +117,7 @@ test.each([
       pricingQuery,
     ).snapshot
     const breadth = () => {
-      if (minute !== 30) throw new Error('Unexpected breadth request')
+      if (tag !== 'F3_W1A_L') throw new Error('Unexpected breadth request')
       const q = Result.getOrThrow(jevBreadthRegimeQuery(fixture.draft, v57, calendar, observedAt))
       const raw = makeIntradayMomentumTestSnapshot(v57, { ...q, archiveWatermarks: [] })
       const bars = raw.bars.map((bar) => ({
@@ -125,7 +129,9 @@ test.each([
               : bar.symbol === 'AAPL'
                 ? 100.2
                 : 100
-            : 100.6,
+            : bar.eventAt >= at(30, 0)
+              ? 99.3
+              : 100.6,
       }))
       return streamingFixtureFromRaw({ ...raw, bars }, q).snapshot
     }
@@ -166,6 +172,12 @@ test.each([
     expect(jevExitReasonToUrgency(expected)).toBe('URGENT_CLOSE')
     expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
     const { evidence } = result.target
+    if (minute === 37) {
+      const lateFills = portfolio.entryFills.map((fill) => ({ ...fill, occurredAt: at(31) }))
+      expect(Result.isFailure(decideJevExit({ ...evidence, portfolio: { ...portfolio, entryFills: lateFills } }))).toBe(
+        true,
+      )
+    }
     expect(
       Result.isFailure(
         decideJevExit({ ...evidence, trigger: { ...evidence.trigger, reason: JevExitReason.RegimeFlipExit } }),

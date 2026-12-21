@@ -101,6 +101,8 @@ export const jevProtectiveStopCrossed = (
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
   new Date(Date.parse(firstFillAt) + maximumHoldingMinutes * 60_000).toISOString()
 
+const xenonRebalanceMinutes = 30
+
 /** The frozen planner observes zero-based, completed bars and acts at the next minute open. */
 export const xenonExitCheckpoint = (
   protocol: { readonly schemaVersion?: string },
@@ -122,7 +124,7 @@ export const xenonExitCheckpoint = (
   if (session === undefined || observedAt >= session.closeAt) return undefined
   const open = Date.parse(session.openAt)
   const minute = Math.floor((Date.parse(observedAt) - open) / 60_000) - 1
-  if (source.tag.startsWith('F3_W1A_') && minute === 29) return JevExitReason.XenonRebalance
+  if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) return JevExitReason.XenonRebalance
   const flatten =
     (Date.parse(session.closeAt) - open) / 60_000 - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
   if (source.tag.startsWith('P2_') && minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5))
@@ -144,7 +146,21 @@ export const jevBasketExitReason = (
     ) {
       if (portfolio.xenonHistory === undefined)
         return yield* invalid('Xenon rebalance requires the original entry history')
-      const orders = yield* xenonOrders({ snapshot, portfolio, xenonHistory: portfolio.xenonHistory })
+      const rangeEndAt = new Date(Date.parse(manifest.rangeStartAt) + xenonRebalanceMinutes * 60_000).toISOString()
+      if (
+        manifest.rangeEndAt < rangeEndAt ||
+        !portfolio.entryFills.some((fill) => fill.symbol === plan.levels.symbol && fill.occurredAt < rangeEndAt)
+      )
+        return undefined
+      // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
+      const orders = yield* xenonOrders({
+        snapshot: {
+          manifest: { ...manifest, rangeEndAt },
+          bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),
+        },
+        portfolio,
+        xenonHistory: portfolio.xenonHistory,
+      })
       return orders.some(
         (order) =>
           order.action === 'EXIT' && order.tag === JevExitReason.XenonRebalance && order.symbol === plan.levels.symbol,
