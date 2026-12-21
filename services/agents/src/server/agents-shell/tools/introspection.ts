@@ -6,7 +6,6 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { Effect, Schema } from 'effect'
-import { z } from 'zod'
 
 import { READ_SCOPES, WRITE_SCOPES, openReadOnlyAnnotations, shellAnnotations } from '../constants'
 import { AgentsShellRuntimeError, agentsShellErrorFromUnknown } from '../errors'
@@ -46,9 +45,9 @@ const trajectoryInput = Schema.Struct({
 const checkCommands = 'for name do if command -v "$name" >/dev/null; then printf "%s\\n" "$name"; fi; done'
 const pstackStatus = async () => {
   const root = '/opt/agents-shell/pstack'
-  const { version } = z
-    .object({ version: z.string().max(40) })
-    .parse(JSON.parse(await readFile(join(root, 'source.json'), 'utf8')))
+  const { version } = Schema.decodeUnknownSync(
+    Schema.Struct({ version: Schema.String.pipe(Schema.check(Schema.isMaxLength(40))) }),
+  )(JSON.parse(await readFile(join(root, 'source.json'), 'utf8')))
   const skills = await readdir(join(root, 'skills'))
   const missing = []
   for (const name of skills) {
@@ -122,8 +121,7 @@ export const createIntrospectionTools = (): EffectTool[] => [
     ...diagnostic,
     name: 'runtime_doctor',
     title: 'Check Agents Shell runtime',
-    description:
-      'Check executable availability in this shell, installed pstack skills and actual execution limits. For other containers use target_probe.',
+    description: 'Check shell executables, pstack links and job limits.',
     inputSchema: localInput,
     handler: ({ executables }: typeof localInput.Type, { config }) =>
       Effect.tryPromise({
@@ -146,8 +144,7 @@ export const createIntrospectionTools = (): EffectTool[] => [
   {
     name: 'target_probe',
     title: 'Inspect target container',
-    description:
-      'Authorized pod exec. Specify executables to list available names using sh or postgres to inspect visible columns with psql and existing connection settings. No rows means no visible columns. Check truncation.',
+    description: 'Authorized pod exec. List available executables with sh or visible PostgreSQL columns with psql.',
     inputSchema: targetInput,
     outputSchema: CommandResultSchema,
     annotations: shellAnnotations,
@@ -172,8 +169,7 @@ export const createIntrospectionTools = (): EffectTool[] => [
     ...diagnostic,
     name: 'inspect_trajectories',
     title: 'Inspect my Agents Shell trajectories',
-    description:
-      'Rank failure signals and recovery checks for this authenticated identity in Loki. Default 1 hour, max 24. Use list or trace (example key or toolCallId). Repeat hours and end with nextOffset. No commands or payloads.',
+    description: 'Inspect own Loki failures. Use list or trace by key or toolCallId. Reuse end for paging.',
     inputSchema: trajectoryInput,
     handler: (args: typeof trajectoryInput.Type, { auth }) =>
       Effect.tryPromise({ try: () => inspect(args, auth.subject), catch: agentsShellErrorFromUnknown }),
@@ -182,8 +178,7 @@ export const createIntrospectionTools = (): EffectTool[] => [
     ...diagnostic,
     name: 'auto_ontology',
     title: 'Check shared Auto Ontology guidance',
-    description:
-      'Read reviewed Agents rules and analysis names, check the gateway and compare the current bundle to the latest successful publication. No raw traces or SQL execution.',
+    description: 'Check reviewed rules, analysis names, gateway and publication status.',
     inputSchema: EmptyInputSchema,
     handler: () =>
       Effect.tryPromise({
