@@ -185,6 +185,77 @@ export const latestJevObservationWindowQuery = (
       `
 }
 
+export interface ReadXenonWindowInput {
+  readonly cycleId: string
+  readonly rangeEndAt: string
+  readonly strategyProtocolHash?: string
+  readonly graceWindowEndAt?: string
+  readonly rangeEndAtWindow?: {
+    readonly startAt: string
+    readonly endAt: string
+  }
+}
+
+export const readXenonWindowQuery = (sql: PgClient.PgClient, input: ReadXenonWindowInput) => {
+  const protocolHash = input.strategyProtocolHash ?? candidateJevProtocolV58Identity.protocolHash
+  const windowStartAt = input.rangeEndAtWindow?.startAt ?? input.rangeEndAt
+  const windowEndAt = input.rangeEndAtWindow?.endAt ?? input.graceWindowEndAt ?? windowStartAt
+  const startMs = Date.parse(windowStartAt)
+  const endMs = Date.parse(windowEndAt)
+  const windowFilter =
+    endMs > startMs
+      ? sql`
+          AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) <= interval '2 minutes'
+          AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) >= interval '0 seconds'
+          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz >= ${windowStartAt}::timestamptz
+          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz <= ${windowEndAt}::timestamptz
+          AND ${windowStartAt}::timestamptz -
+              (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (
+                interval '2 minutes',
+                interval '30 minutes',
+                interval '181 minutes'
+              )
+        `
+      : sql`
+          AND o.payload #>> '{manifest,rangeEndAt}' = ${windowStartAt}
+          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz -
+              (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (
+                interval '2 minutes',
+                interval '30 minutes',
+                interval '181 minutes'
+              )
+        `
+  return sql`
+    SELECT c.cycle_id AS "cycleId", o.payload->>'authorityGenerationHash' AS "authorityGenerationHash",
+      entry.symbol,
+      ARRAY(
+        SELECT i.intent_id FROM intents i
+        WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
+          AND (i.protection->>'_tag' IN ('Bracket','EquityShortBracket')
+               OR i.protection->>'entryDecisionHash' = c.decision_hash)
+      ) AS "protectionIntentIds"
+    FROM intraday_candidate_observations o
+    JOIN autonomous_cycles c ON c.cycle_id = o.cycle_id
+    LEFT JOIN autonomous_cycle_shadow_decisions d
+      ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
+      AND c.state = 'ACTIVE' AND d.document->>'mode' = 'PAPER'
+      AND d.document #>> '{strategyDecision,evidence,batchPlan,observationHash}' = o.content_hash
+    LEFT JOIN intents entry
+      ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
+      AND d.document->'orderedIntentIds' ? entry.intent_id
+      AND entry.symbol = d.document #>> '{strategyDecision,selectedSymbols,0}'
+      AND entry.authority_generation_hash = o.payload->>'authorityGenerationHash'
+      AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
+                   AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
+    WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, input.cycleId)}))
+      AND c.strategy_protocol_hash = ${protocolHash}
+      AND o.payload->>'schemaVersion' = 'bayn.jev-observation.v1'
+      AND o.payload #>> '{portfolio,purpose}' = 'ENTRY'
+      ${windowFilter}
+    ORDER BY c.cycle_id
+  `
+}
+
 export const makeCandidateObservationStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   return {
@@ -206,8 +277,15 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
           }),
         ),
       ),
-    readXenonWindow: ({ cycleId, rangeEndAt }) =>
+    readXenonWindow: (input: ReadXenonWindowInput) =>
       Effect.gen(function* () {
+        const windowStartAt = input.rangeEndAtWindow?.startAt ?? input.rangeEndAt
+        const windowEndAt = input.rangeEndAtWindow?.endAt ?? input.graceWindowEndAt ?? windowStartAt
+        const startMs = Date.parse(windowStartAt)
+        const endMs = Date.parse(windowEndAt)
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs || endMs - startMs > 2 * 60_000) {
+          return null
+        }
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(
             Schema.Struct({
@@ -218,39 +296,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             }),
           ),
           strictParseOptions,
-        )(
-          yield* sql`
-          SELECT c.cycle_id AS "cycleId", o.payload->>'authorityGenerationHash' AS "authorityGenerationHash",
-            entry.symbol,
-            ARRAY(
-              SELECT i.intent_id FROM intents i
-              WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
-                AND (i.protection->>'_tag' IN ('Bracket','EquityShortBracket')
-                     OR i.protection->>'entryDecisionHash' = c.decision_hash)
-            ) AS "protectionIntentIds"
-          FROM intraday_candidate_observations o
-          JOIN autonomous_cycles c ON c.cycle_id = o.cycle_id
-          LEFT JOIN autonomous_cycle_shadow_decisions d
-            ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
-            AND c.state = 'ACTIVE' AND d.document->>'mode' = 'PAPER'
-            AND d.document #>> '{strategyDecision,evidence,batchPlan,observationHash}' = o.content_hash
-          LEFT JOIN intents entry
-            ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
-            AND d.document->'orderedIntentIds' ? entry.intent_id
-            AND entry.symbol = d.document #>> '{strategyDecision,selectedSymbols,0}'
-            AND entry.authority_generation_hash = o.payload->>'authorityGenerationHash'
-            AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
-                         AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
-          WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, cycleId)}))
-            AND c.strategy_protocol_hash = ${candidateJevProtocolV58Identity.protocolHash}
-            AND o.payload->>'schemaVersion' = 'bayn.jev-observation.v1'
-            AND o.payload #>> '{portfolio,purpose}' = 'ENTRY'
-            AND o.payload #>> '{manifest,rangeEndAt}' = ${rangeEndAt}
-            AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz -
-                (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (interval '2 minutes', interval '181 minutes')
-          ORDER BY c.cycle_id
-        `,
-        )
+        )(yield* readXenonWindowQuery(sql, input))
         const fills = rows.flatMap((row) =>
           row.symbol === null || row.protectionIntentIds.length === 0 ? [] : [{ ...row, symbol: row.symbol }],
         )
