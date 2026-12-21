@@ -1,125 +1,48 @@
-# Bayn Wave 3 — Xenon -> Jev System One (`jev-1.16.0`) Final Filter Specification & Empirical Study
+# Bayn Wave 3 — Xenon -> Jev System One (`jev-1.16.0`) Final Filter Specification
 
 - **Protocol Target:** `bayn.jev.protocol.v59` (base: `bayn.jev.protocol.v58`)
 - **Pinned Decision Model:** `jev-1.16.0` (TypeSafe System One Decision Model — NOT an LLM)
 - **Execution Bundle:** `BUNDLE_L1_L2T10_L3_G2` (`evaluateShortLiquidityGateV2` + `TradeAnchoredEntryPolicyV2` 10bp + 2m grace continuation + `readXenonWindow` `interval '30 minutes'` fix)
-- **Verdict:** **`SHADOW_VALIDATION_REQUIRED`** (do NOT bypass Jev; do NOT activate PAPER capital on unvalidated historical proxy receipts)
+- **Cutover Gate Status:** **`SHADOW_VALIDATION_REQUIRED`** (do NOT bypass Jev; do NOT activate PAPER capital on legacy proxy receipts)
 - **Research Module:** [`services/bayn/research/src/bayn_research/jev/xenon_jev_filter_study.py`](../../services/bayn/research/src/bayn_research/jev/xenon_jev_filter_study.py)
 - **Synthetic Tests:** [`services/bayn/research/tests/test_xenon_jev_filter_study.py`](../../services/bayn/research/tests/test_xenon_jev_filter_study.py)
 
 ---
 
-## 1. Executive Summary & Premise Audit
+## 1. Architecture & System One Mandate
 
 Xenon produces only **features and candidates**; Jev (`jev-1.16.0`) is the mandatory final System One filter for candidate selection.
 
-Before running discrimination tests, we audited both immutable NVMe vaults:
+- Jev reads **one** structured `state` (4-bit indexed candlestick PNG + clean named categorical buckets), answers every question **independently and in parallel** in one request (~98ms p50), and returns calibrated probabilities (`noul`, `choice`, `score`). It does not reason in steps or generate prose.
+- Deterministic code (Xenon + execution layer) owns **all** arithmetic, ranking, dates, durations, spreads, ATR/dollar-volume ratios, policy truth table, sizing, and basket-hedge constraints.
+- API failures, schema mismatches, unit-mass deviations, Choice argmax mismatches, and Score expected-value mismatches **always fail closed** — never admit or bypass.
 
-| Vault | `MANIFEST.json` SHA-256 |
+---
+
+## 2. Input Vault References & Empirical Audit Methodology
+
+The offline study module verifies two immutable NVMe input vaults before reading data:
+
+| Input Vault | `MANIFEST.json` SHA-256 |
 | --- | --- |
 | `jev-compound-v1` | `e5fcd1adc2f1e1c9e3fc6b9341780127ec5e5cdd1d9c56968a95cebe01a2cd17` |
 | `jev-hft-pack-v1` | `28e2d5c81a1f7f890e2db52a13e3552bfa4e51d3931f872e2e0a48ffc6b688ee` |
 
-### Critical Empirical Premise Findings
+Audit design (implemented in `xenon_jev_filter_study.py`, run output written strictly outside the checkout):
 
-1. **Receipt Inventory (`live-pg/jev_completed_receipts.tsv.gz`, SHA-256 `bc66aa04...004e`):**
-   - Total exported rows: **7,299** (`disposition_status = 'READY'` only — NOT 49,539).
-   - Breakdown by disposition/status: `READY:RECEIVED = 7,134`, `READY:NOT_DISPATCHED = 132`, `READY:FAILED = 33`.
-   - Breakdown by asset class: `equity = 7,097`, `crypto = 202`.
-   - Breakdown by model: **`jev-1.16.0 = 0`**, `jev-1.14.0 = 5,784` (25 dates `2026-11-09..2026-12-18`), `jev-1.13.0 = 1,350` (`1,151` equity `RECEIVED`, 10 dates `2026-10-26..2026-11-06`), empty model (`NOT_DISPATCHED`/`FAILED`) = `165`.
-   - Reason for zero `jev-1.16.0` rows: `v50`/`jev-1.16.0` cut over after the `2026-12-18` vault freeze.
-2. **Early-Morning Coverage Gap:**
-   - Equity `RECEIVED` receipts by minute-from-open (`09:30 ET = m0`): `m0 = 0`, `m1 = 0`, `m2 = 2`, `m3 = 4`, `m4 = 4`, `m5 = 10`.
-   - Because Xenon `F1`/`F3_W1A` fire at **`m = 1` (`09:31–09:32 ET`)**, **0 of 136** `m = 1` Xenon candidates have a completed causal prior Jev receipt.
-3. **Why `SHADOW_VALIDATION_REQUIRED`:**
-   - Legacy vault receipts are from `jev-1.13.0`/`jev-1.14.0` Box-based structural-recovery prompts (not `jev-1.16.0` single-stage Xenon prompts), cover only **3.83% (9/235)** of 34d Xenon candidates within `<= 5m` same-direction causal lag, and have **0%** coverage at `m = 1`.
-   - Therefore, Wave 4 `bayn.jev.protocol.v59` **must** run in live `OBSERVE_SHADOW` mode for `>= 20` sessions (`>= 120` real `jev-1.16.0` receipts) before PAPER capital activation.
+1. **Receipt Inventory Audit (`audit_raw_receipts_tsv`):** Counts `live-pg/jev_completed_receipts.tsv.gz` rows by `jev_model`, `disposition_status`, `jev_status`, asset class, and opening-minute completion timestamps (`m=0..5`) to verify whether real `jev-1.16.0` receipts exist and whether `m=1` candidates have causal prior coverage.
+2. **Causal Cross-Join:** Matches each Xenon v2d `ENTER` candidate (`m=1`, `m=29`, `m=180`) strictly to completed prior receipts (`jev_completed_at <= decision_bar_close`) across exact-1m, `<=5m` same-direction (primary), `<=5m` any-direction, `<=15m`, `<=30m`, and same-day sensitivity windows, under both `THEORETICAL_V2D` and `BUNDLE_L1_L2T10_L3_G2` execution (settling `F3_W1B_DROP` exits at `m=29` close and removing dropped positions before `m=29` headroom checks).
+3. **Discrimination Evaluation:** Measures win rate, mean bps, net daily USD, Sharpe, and MaxDD (3bp/side + effective-dated SEC/CAT/TAF fees) across `v53_pass`, `setup_confirmed >= 0.70`, `stop_invalidates >= 0.70`, `p_min2 >= 0.70`, expanding-window `cal_only` EV logit, `target_obstructed <= 0.30`, and `intraday_regime`.
+4. **Admission vs. Execution Basket-Hedge Accounting (`_evaluate_basket_policy_panel`):** Reports **both** admission-level unhedged/orphan metrics (what the Jev basket policy emitted) and execution-level filled unhedged/orphan metrics (after real `bundle_filled` execution failures) so execution drop-offs can never masquerade as hedged positions.
+5. **Why `SHADOW_VALIDATION_REQUIRED`:** Legacy vault exports contain pre-`jev-1.16.0` Box-based structural-recovery prompts with minimal causal overlap at Xenon decision minutes (especially `m=1`). Paper capital activation requires a live `OBSERVE_SHADOW` cohort collecting real `jev-1.16.0` single-stage Xenon receipts.
 
 ---
 
-## 2. Empirical Receipt Overlap & Discrimination Audit
+## 3. `bayn.jev.protocol.v59` System One Specification
 
-All returns below are **3 bp/side (6 bp RT) + effective-dated SEC/CAT/TAF fees** on fixed Account #1 equity (`$92,905.77`/session).
+### 3.1 Pure Categorical `XenonJevCandidateState` (Zero Raw Numbers / Hashes / Macro Noise)
 
-### 2.1 Unfiltered Xenon v2d Baselines
-
-| Panel / Execution | `n` | Win Rate | Mean Bps | Daily USD | Total USD | Sharpe | MaxDD USD |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 34d `THEORETICAL_V2D` (`2026-11-02..2026-12-18`) | 235 | 54.04% | +22.83 | +$535.70 | +$18,213.82 | +5.863 | $2,688.12 |
-| 34d `BUNDLE_L1_L2T10_L3_G2` | 169 | 56.21% | +27.00 | +$493.87 | +$16,791.56 | +6.237 | $2,010.88 |
-| 23d HFT-5s `BUNDLE_L1_L2T10_L3_G2` | 102 | 57.84% | +26.59 | +$352.31 | +$8,103.22 | +6.102 | $1,084.36 |
-
-### 2.2 Causal Receipt Overlap (`jev_completed_at <= bar_close`)
-
-| Causal Window | 34d Overlap (`n / 235`) | 34d Breakdown by Minute | 23d HFT-5s Overlap (`n / 164`) |
-| --- | ---: | --- | ---: |
-| Exact minute same-dir (`<= 1m`) | 3 / 235 (1.28%) | `m=180`: 3 | 2 / 164 (1.22%) |
-| **Primary: `<= 5m` same-dir** | **9 / 235 (3.83%)** | **`m=180`: 9** | **8 / 164 (4.88%)** |
-| `<= 5m` any-dir | 15 / 235 (6.38%) | `m=29`: 2, `m=180`: 13 | 10 / 164 (6.10%) |
-| `<= 15m` same-dir | 17 / 235 (7.23%) | `m=180`: 17 | 13 / 164 (7.93%) |
-| `<= 30m` same-dir | 24 / 235 (10.21%) | `m=180`: 24 | 15 / 164 (9.15%) |
-| Same-day prior same-dir (`<= 390m`) | 28 / 235 (11.91%) | `m=180`: 28 | 19 / 164 (11.59%) |
-
-### 2.3 Discrimination on the 9 Real `<= 5m` Same-Dir Matched `jev-1.14.0` Receipts (`P2_MID_SEMI`, `m=180`)
-
-| Filter Criterion | Execution | Admitted `n` / WR / Mean Bps | Rejected `n` / WR / Mean Bps | Daily USD (Adm / Rej) |
-| --- | --- | --- | --- | --- |
-| `v53_pass` | 34d THEO | `6` / 16.67% / **-82.41** | `3` / 66.67% / **+206.91** | -$42.61 / +$50.02 |
-| `v53_pass` | 34d BUNDLE | `4` / 25.00% / **-40.98** | `3` / 66.67% / **+208.33** | -$15.26 / +$50.36 |
-| `v53_pass` | 23d HFT BUNDLE | `3` / 33.33% / **-38.02** | `3` / 66.67% / **+208.33** | -$14.74 / +$74.44 |
-| `setup_confirmed >= 0.70` | 34d THEO | `6` / 16.67% / -82.41 | `3` / 66.67% / +206.91 | -$42.61 / +$50.02 |
-| `stop_invalidates >= 0.70` | 34d THEO | `8` / 37.50% / +28.86 | `1` / 0.00% / -104.62 | +$14.07 / -$6.65 |
-| `p_min2 >= 0.70` | 34d THEO | `6` / 16.67% / -82.41 | `3` / 66.67% / +206.91 | -$42.61 / +$50.02 |
-| `cal_only` EV `> 0` | 34d THEO | `0` / n/a / n/a | `9` / 33.33% / +14.03 | $0.00 / +$7.42 |
-| `cal_only` EV `>= median` | 34d THEO | `5` / 60.00% / +119.35 | `4` / 0.00% / -117.62 | +$48.05 / -$40.63 |
-| `target_obstructed <= 0.30` | 34d THEO (4 non-null) | `0` / n/a / n/a | `4` / 75.00% / +188.63 | $0.00 / +$61.11 |
-| Sensitivity `<= 30m` `v53_pass` | 34d THEO | `17` / 47.06% / -21.07 | `7` / 71.43% / +106.05 | -$34.34 / +$61.85 |
-
-All 9 matched receipts had negative legacy `cal_only` EV (`-0.5182` to `-0.0037`; full-corpus `totalEvaluated = 7,779`: `rawTbs10` `nResolved = 7,562`, AUC = `0.5336`, Brier = `0.2853`, ECE = `0.1656`; `rawWin15` AUC = `0.5211`, Brier = `0.3054`, ECE = `0.2171`; 30-date OOS `cal_only` AUC = `0.5486`, Brier = `0.2489`) because the legacy calibrator was trained on tight-stop structural-recovery proposals, not Xenon's 150bp-stop / 149m-hold momentum legs. `intraday_regime` was `None` on all 9 `m=180` matches.
-
----
-
-## 3. Basket-Hedge Policy Comparison in Code
-
-Because real `m=1` receipts have 0% coverage, we compare the three deterministic policies on (A/B) real matched receipts and (C/D/E) **explicitly labeled counterfactual policy simulations** over all 34d / 23d HFT baskets (`BUNDLE_L1_L2T10_L3_G2`):
-
-### 3.1 Counterfactual Deterministic Causal Candle-Proxy Filter (NOT Real Jev Receipts; ~11.5% Veto Rate on 34d)
-
-| Panel | Policy Mode | Admitted / Planned | Unhedged Rate | Orphan Hedges | Daily USD | Sharpe | MaxDD USD |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 34d BUNDLE | `INDEPENDENT_PER_LEG` | 208 / 235 (88.5%) | 11.76% (4/34) | 0 | +$394.86 | +5.538 | $2,010.88 |
-| 34d BUNDLE | **`STRICT_HEDGE_PRESERVING`** | **190 / 235 (80.9%)** | **0.00% (0/30)** | **0** | **+$409.68** | **+5.756** | **$2,010.88** |
-| 34d BUNDLE | `NET_CAPPED_HEDGE_PRESERVING` | 199 / 235 (84.7%) | 9.09% (3/33) | 0 | +$407.17 | +5.726 | $2,010.88 |
-| 23d HFT BUNDLE | `INDEPENDENT_PER_LEG` | 142 / 164 (86.6%) | 17.39% (4/23) | 0 | +$321.83 | +5.677 | $911.17 |
-| 23d HFT BUNDLE | **`STRICT_HEDGE_PRESERVING`** | **124 / 164 (75.6%)** | **0.00% (0/19)** | **0** | **+$344.64** | **+6.111** | **$1,057.24** |
-| 23d HFT BUNDLE | `NET_CAPPED_HEDGE_PRESERVING` | 133 / 164 (81.1%) | 13.64% (3/22) | 0 | +$340.94 | +6.059 | $953.54 |
-
-### 3.2 Counterfactual Monte Carlo Per-Leg Veto Sweep (200 Trials, `seed=20261221`, 34d BUNDLE)
-
-| Veto Rate | Policy Mode | Mean Unhedged Rate | Mean Orphan Hedges | Mean Daily USD | Mean Sharpe | Mean MaxDD USD |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 15% | `INDEPENDENT_PER_LEG` | 10.50% | 0.04 | +$419.77 | +5.933 | $1,793.54 |
-| 15% | `NET_CAPPED_HEDGE_PRESERVING` | 8.68% | 0.00 | +$388.00 | +5.765 | $1,600.53 |
-| 15% | `STRICT_HEDGE_PRESERVING` | **0.00%** | **0.00** | +$362.08 | +5.386 | $1,731.41 |
-| 30% | `INDEPENDENT_PER_LEG` | 24.56% | 0.36 | +$343.99 | +5.501 | $1,706.37 |
-| 30% | `NET_CAPPED_HEDGE_PRESERVING` | 18.03% | 0.00 | +$307.45 | +5.414 | $1,420.64 |
-| 30% | `STRICT_HEDGE_PRESERVING` | **0.00%** | **0.00** | +$271.32 | +4.880 | $1,619.11 |
-| 50% | `INDEPENDENT_PER_LEG` | 47.76% | 1.15 | +$255.81 | +4.986 | $1,545.97 |
-| 50% | `NET_CAPPED_HEDGE_PRESERVING` | 33.86% | 0.00 | +$218.88 | +4.957 | $1,257.53 |
-| 50% | `STRICT_HEDGE_PRESERVING` | **0.00%** | **0.00** | +$159.81 | +3.857 | $1,531.82 |
-
-**Design recommendation:** Default `bayn.jev.protocol.v59` to **`STRICT_HEDGE_PRESERVING`**:
-- **F1 basket:** If 0 directional legs pass, drop orphan `F1_MEGA_HEDGE` (`VETO_ORPHAN_HEDGE`). If `F1_MEGA_HEDGE` fails Jev, drop the entire F1 basket (`VETO_MISSING_HEDGE`). If `1..3` directional legs pass alongside the hedge, scale hedge notional proportionally (`adm_dir_notional / orig_dir_notional`, floored against `minOrderNotionalUsd`).
-- **F3_W1A basket (`2L+2S`):** Keep `k = min(len(admitted_L), len(admitted_S))` top-quality longs and shorts ranked by `(-compositeQualityMicros, symbol)`. If `k = 0`, drop all (`VETO_UNPAIRED_F3_BASKET`). Guarantees **0.0% unhedged rate** across all 16 admission subsets.
-- **F3_W1B & P2_MID:** Single-sided directional sleeves; emit admitted legs under portfolio net/cluster caps.
-
----
-
-## 4. `bayn.jev.protocol.v59` System One Specification
-
-### 4.1 Pure Categorical `XenonJevCandidateState` (Zero Raw Numbers / Hashes / Macro Noise)
-
-Numeric Xenon features are converted to clean named buckets in code before building the Jev request (`stateSchemaVersion: bayn.xenon-jev-single-stage-state.v1`):
+Numeric Xenon features are bucketed into named categorical words in code before constructing the Jev request (`stateSchemaVersion: bayn.xenon-jev-single-stage-state.v1`):
 
 | State Field | Source Xenon Feature | Named Categorical Values |
 | --- | --- | --- |
@@ -135,21 +58,24 @@ Numeric Xenon features are converted to clean named buckets in code before build
 | `candidate.volatilityRegime` | `atr10_bps`, `vol_scale` | `"CALM" \| "NORMAL" \| "ELEVATED" \| "STRETCHED"` |
 | `candidate.liquidityTier` | `symbol`, `dvol10_usd`, `tob_usd` | `"DEEP_MEGA_CAP" \| "STANDARD_LIQUID" \| "THIN_SPARSE"` |
 | `candidate.spreadCondition` | `spread_bps`, `wide_recovered` | `"TIGHT" \| "NORMAL" \| "WIDE_RECOVERED"` |
-| `candidate.stopWidthBucket` | `stop_bps` (`150` vs `300`) | `"MODERATE" \| "WIDE"` |
+| `candidate.stopWidthBucket` | `stop_bps` | `"MODERATE" \| "WIDE"` |
 
-### 4.2 Annotated 4-bit PNG Chart Overlay (`XENON_CANDIDATE` Mode)
+Forbidden state keys (rejected by `lint_v59_xenon_jev_request` in parity with `v55-single-stage-questions.ts`): `instructions`, `macroLeadLagRegime`, `macro`, `spy_5m`, `smh_nvda_gap`, `tlt_qqq_gap`, `duration_growth_gap`, `breadth`, `fomc`, `fred`, `bls`.
 
-Extend `services/bayn/src/jev/annotated-chart-renderer.ts` (keeping existing 640x384 4-bit indexed 16-color palette):
+### 3.2 Annotated 4-bit PNG Chart Overlay (`XENON_CANDIDATE` Mode)
+
+Extend `services/bayn/src/jev/annotated-chart-renderer.ts` (keeping the existing 640x384 4-bit indexed 16-color palette):
+
 - `blue_dashed_line`: proposed entry reference price (`order.refPrice`).
 - `amber_solid_line`: causal session VWAP curve (`computeCausalSessionVwapFromHistory`).
 - `crimson_dashed_line`: exact protective stop invalidation level (`bracketMicros.stopPriceMicros`).
-- `emerald_dashed_line`: **bounded favorable excursion reference** (e.g., `1.0 * stopBps`, NOT the 1,500 bp safety TP ceiling — putting a 1,500 bp TP on the chart compresses candles into an unreadable flat line).
+- `emerald_dashed_line`: **bounded favorable excursion reference** (e.g., `1.0 * stopBps`, not the wide safety TP ceiling, so candlesticks remain visually readable).
 - `blue_shaded_band`: causal signal lookback candle span.
 - `directional_arrow`: right-margin LONG (up emerald) / SHORT (down crimson) arrow.
 
-### 4.3 Exact 12-Question Bank (`7 noul`, `2 choice`, `3 score`, `0 box` — `0` `jaggedness.json` Violations)
+### 3.3 Exact 12-Question Single-Stage Bank (`7 noul`, `2 choice`, `3 score`, `0 box`)
 
-Validated programmatically across all 8 Xenon tags x both directions (`LONG`/`SHORT`) with **0 violations** against `services/bayn/research/src/bayn_research/jev/jaggedness.json` and `lintV55JevRequest` parity rules:
+Every question is programmatically checked against [`services/bayn/research/src/bayn_research/jev/jaggedness.json`](../../services/bayn/research/src/bayn_research/jev/jaggedness.json) and `lintV55JevRequest` parity rules across all 8 Xenon order tags and both directions (`LONG`/`SHORT`) with **0 violations**:
 
 | # | Question Name | Type | Companion / Role |
 | ---: | --- | --- | --- |
@@ -166,9 +92,9 @@ Validated programmatically across all 8 Xenon tags x both directions (`LONG`/`SH
 | 11 | `xenon_corridor_clarity` | `score` | 5 standalone concrete levels (`0..4`) with examples |
 | 12 | `xenon_tape_quality` | `score` | 5 standalone concrete levels (`0..4`) with examples |
 
-Option-order invariance contract: `reverseV59ChoiceOptions` preserves `canonicalHash`, changes `wireOrderHash`, and passes `evaluateAllChoiceOrderInvariance` iff `maxAbsDrift <= 0.10` on both Choice questions.
+Option-order invariance contract: `reverseV59ChoiceOptions` preserves `canonicalHash`, changes `wireOrderHash`, and passes `evaluateAllChoiceOrderInvariance` iff `maxAbsDrift <= 0.10` across every Choice question.
 
-### 4.4 Fail-Closed Decoder & Exact BigInt Deterministic Truth Table (`SCALE = 1_000_000n`)
+### 3.4 Fail-Closed Decoder & Exact BigInt Deterministic Truth Table (`SCALE = 1_000_000n`)
 
 All thresholds and weights operate in exact integer micros (TypeScript `bigint` parity):
 
@@ -192,22 +118,58 @@ All thresholds and weights operate in exact integer micros (TypeScript `bigint` 
 | `YES` / `UNCERTAIN` | `UNCERTAIN` / `YES` | `NO` | Admit `STANDARD_CONVICTION` iff `composite >= 680_000n`, else `MIDDLE_BAND_UNCERTAIN` |
 | `YES` / `UNCERTAIN` | `UNCERTAIN` / `YES` | `UNCERTAIN` | `REJECT('MIDDLE_BAND_UNCERTAIN')` |
 
-### 4.5 Latency & API Budget Math
+### 3.5 Basket-Hedge Policy (`STRICT_HEDGE_PRESERVING` Default)
+
+| Policy Mode | F1 Basket Behavior | F3_W1A (`2L+2S`) Behavior |
+| --- | --- | --- |
+| `INDEPENDENT_PER_LEG` | Admits each leg independently (can emit orphan hedge or unhedged directionals) | Admits each leg independently (can emit single-sided basket) |
+| **`STRICT_HEDGE_PRESERVING`** | Drops orphan `F1_MEGA_HEDGE` if 0 directionals pass (`VETO_ORPHAN_HEDGE`); drops entire F1 basket if hedge fails Jev (`VETO_MISSING_HEDGE`); scales hedge notional proportionally to passing directionals | Keeps `k = min(len(admitted_L), len(admitted_S))` top-quality longs and shorts ranked by `(-compositeQualityMicros, symbol)`; drops all if `k = 0` |
+| `NET_CAPPED_HEDGE_PRESERVING` | Drops orphan hedge; if hedge fails Jev, allows passing directionals capped at `0.50 * equityUsd` | Same `k = min(L, S)` pairing as `STRICT_HEDGE_PRESERVING` |
+
+*Note:* `STRICT_HEDGE_PRESERVING` guarantees `0.0%` **admission-level** unhedged baskets and `0` admitted orphan hedges. Execution-layer fill asymmetry (e.g., one leg fills while the opposite leg misses its limit collar) must still be monitored via execution-level filled hedge metrics and atomic/paired execution safeguards.
+
+### 3.6 Latency & API Budget Math
 
 - Candidates per Xenon decision window (`m=1`, `m=29`, `m=180`): **`1..4`**
 - Requests per candidate: **1** single-stage parallel System One call
 - Dispatch latency (`p50 ~98ms`/call, parallel `Effect.forEach`): **`~240ms` estimated/window** (hard deadline `1,000ms`)
-- Total API calls per session: **`~7` calls/session** vs legacy `200..400` calls/session (**>30x reduction**)
+- Total API calls per session: **`~7` calls/session** vs legacy `200..400` calls/session
 
-### 4.6 Wave 4 TypeScript Cutover Checklist
+---
+
+## 4. Wave 4 TypeScript Cutover Checklist
 
 1. **New module:** `services/bayn/src/jev/v59-xenon-jev-questions.ts` — port `XenonJevCandidateState`, 12-question builder, `lintV59XenonJevRequest`, `reverseV59ChoiceOptions`, `decodeV59JevResponse`, BigInt truth table, and `applyBasketHedgePolicy`.
 2. **`services/bayn/src/jev/annotated-chart-renderer.ts`** — add `XENON_CANDIDATE` overlay mode with bounded favorable-excursion emerald reference line.
 3. **`services/bayn/src/jev/xenon-signals.ts`** — emit `XenonFeatureInputs` alongside each `XenonPlannedEnterOrder`.
-4. **`services/bayn/src/jev/batch.ts`** — register `JevBatchPlanVersion.V59Xenon` allowing `1..4` candidates per decision window, persisting to existing `jev_batch_plans`, `jev_evaluation_requests`, `jev_evaluation_receipts`, and `jev_evaluation_resolutions` tables (`bayn.jev-evaluation-request.v3` / `bayn.jev-evaluation-receipt.v3`).
+4. **`services/bayn/src/jev/batch.ts`** — register `JevBatchPlanVersion.V59Xenon` allowing `1..4` candidates per decision window, persisting to `jev_batch_plans`, `jev_evaluation_requests`, `jev_evaluation_receipts`, and `jev_evaluation_resolutions` (`bayn.jev-evaluation-request.v3` / `bayn.jev-evaluation-receipt.v3`).
 5. **`services/bayn/src/jev/entry-inference-batch.ts`** — dispatch all `1..4` Xenon candidate calls in parallel within the existing settle-all `Effect.forEach` envelope.
 6. **`services/bayn/src/jev/decision.ts`** — remove the v58 `inferences.length !== 0` guard for v59; evaluate every candidate fail-closed, apply `STRICT_HEDGE_PRESERVING`, then call `fundXenonEntry`.
 7. **`services/bayn/src/jev/xenon-orders.ts` & `runtime.ts`** — wire `BUNDLE_L1_L2T10_L3_G2` execution parity (`evaluateShortLiquidityGateV2`, `TradeAnchoredEntryPolicyV2` 10bp, 2m grace continuation with `<= 25bp` anti-chase guard).
 8. **`services/bayn/src/db/candidate-observation-postgres.ts`** — add `interval '30 minutes'` to `readXenonWindow` SQL so `m = 29` (`10:00 ET`) matches consistently.
 9. **`services/bayn/src/jev/{protocol,protocol-features,v47-equity-policy}.ts`** — register `bayn.jev.protocol.v59` (keeping `v44..v58` byte-for-byte immutable).
 10. **Shadow Gate before PAPER Capital:** Run `OBSERVE_SHADOW` for `>= 20` sessions, `>= 120` real `jev-1.16.0` receipts, `maxChoiceOrderDrift <= 0.10`, positive `admitted - rejected` mean bps, and `0` unhedged baskets.
+
+---
+
+## 5. Reproducible Study Runner & Artifact Storage Boundary
+
+Per repository `AGENTS.md`, retained run output (empirical baseline tables, discrimination reports, and Monte Carlo sweeps) is kept **outside** the checkout and stored in private artifact storage with readback SHA-256 verification (committing only the URI and digest when credentials are available).
+
+Run the deterministic study against the immutable NVMe vaults:
+
+```bash
+cd services/bayn/research
+PYTHONPATH=src python3 -m bayn_research.jev.xenon_jev_filter_study \
+  --proof-out /tmp/xenon-proof.txt \
+  --metrics-out /tmp/xenon-metrics.json
+```
+
+Synthetic unit tests (zero vault reads):
+
+```bash
+cd services/bayn/research
+ruff format --check src/bayn_research/jev/xenon_jev_filter_study.py tests/test_xenon_jev_filter_study.py
+ruff check src/bayn_research/jev/xenon_jev_filter_study.py tests/test_xenon_jev_filter_study.py
+PYTHONPATH=src pytest tests/test_xenon_jev_filter_study.py -v
+```

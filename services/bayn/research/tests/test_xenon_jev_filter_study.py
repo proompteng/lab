@@ -30,12 +30,15 @@ from bayn_research.jev.xenon_jev_filter_study import (
     V59_QUESTION_NAMES,
     V59CandidateDecision,
     V59ContractError,
+    XenonCandidateEvent,
     XenonFeatureInputs,
+    _evaluate_basket_policy_panel,
     apply_basket_hedge_policy,
     build_v59_xenon_jev_request,
     decode_v59_jev_response,
     evaluate_all_choice_order_invariance,
     evaluate_v59_xenon_candidate,
+    generate_xenon_candidate_events,
     lint_v59_xenon_jev_request,
     reverse_v59_choice_options,
     run_full_study,
@@ -618,3 +621,154 @@ def test_end_to_end_synthetic_study_determinism_and_schema() -> None:
     assert m1["jaggednessViolations"] == 0
     assert m1["questionCount"] == 12
     assert m1["primitivesUsed"] == ["choice", "noul", "score"]
+
+
+def test_basket_policy_panel_reports_execution_unhedged_and_orphan_hedges() -> None:
+    # F3_W1A: STRICT_HEDGE_PRESERVING admits 1L+1S (admittedUnhedgedRate=0),
+    # but the short fails execution (bundle_filled=False) -> executed MUST show unhedged=1 (100%).
+    f3_events = [
+        XenonCandidateEvent(
+            date="2026-11-16",
+            decision_minute=1,
+            basket_id="2026-11-16:m1",
+            order=_make_order("NVDA", "F3_W1A_L", "LONG", 21_000.0),
+            is_hft_date=True,
+            theo_filled=True,
+            theo_ret_bps=50.0,
+            theo_pnl_usd=105.0,
+            bundle_filled=True,
+            bundle_ret_bps=50.0,
+            bundle_pnl_usd=105.0,
+            proxy_admitted=True,
+        ),
+        XenonCandidateEvent(
+            date="2026-11-16",
+            decision_minute=1,
+            basket_id="2026-11-16:m1",
+            order=_make_order("META", "F3_W1A_S", "SHORT", 21_000.0),
+            is_hft_date=True,
+            theo_filled=True,
+            theo_ret_bps=-20.0,
+            theo_pnl_usd=-42.0,
+            bundle_filled=False,
+            bundle_ret_bps=0.0,
+            bundle_pnl_usd=0.0,
+            proxy_admitted=True,
+        ),
+    ]
+    r_f3 = _evaluate_basket_policy_panel(
+        f3_events,
+        ["2026-11-16"],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+    )
+    assert r_f3["admittedUnhedgedBaskets"] == 0
+    assert r_f3["admittedUnhedgedRate"] == 0.0
+    assert r_f3["filledUnhedgedBaskets"] == 1
+    assert r_f3["filledUnhedgedRate"] == 1.0
+    assert r_f3["unhedgedBaskets"] == 1
+    assert r_f3["unhedgedRate"] == 1.0
+
+    # F1: STRICT_HEDGE_PRESERVING admits hedge + directional leg (admittedOrphanHedges=0),
+    # but the directional leg fails execution -> executed MUST flag filledOrphanHedges=1.
+    f1_events = [
+        XenonCandidateEvent(
+            date="2026-11-17",
+            decision_minute=1,
+            basket_id="2026-11-17:m1",
+            order=_make_order("AAPL", "F1_MEGA_HEDGE", "SHORT", 30_000.0),
+            is_hft_date=True,
+            theo_filled=True,
+            theo_ret_bps=-10.0,
+            theo_pnl_usd=-30.0,
+            bundle_filled=True,
+            bundle_ret_bps=-10.0,
+            bundle_pnl_usd=-30.0,
+            proxy_admitted=True,
+        ),
+        XenonCandidateEvent(
+            date="2026-11-17",
+            decision_minute=1,
+            basket_id="2026-11-17:m1",
+            order=_make_order("NVDA", "F1_DIR_SEMI", "LONG", 30_000.0),
+            is_hft_date=True,
+            theo_filled=True,
+            theo_ret_bps=40.0,
+            theo_pnl_usd=120.0,
+            bundle_filled=False,
+            bundle_ret_bps=0.0,
+            bundle_pnl_usd=0.0,
+            proxy_admitted=True,
+        ),
+    ]
+    r_f1 = _evaluate_basket_policy_panel(
+        f1_events,
+        ["2026-11-17"],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+    )
+    assert r_f1["admittedOrphanHedges"] == 0
+    assert r_f1["filledOrphanHedges"] == 1
+    assert r_f1["orphanHedgesEmitted"] == 1
+
+
+def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
+    # Build 21 flat warmup sessions (so mac ~= 0 and F1 never fires -> F3_W1A fires on day 21)
+    # plus 1 active session where the F3_W1A_S short leg jumps sharply AFTER m=29.
+    # If F3_W1B_DROP properly settles at m=29 close, the dropped leg PnL matches m=29 close
+    # (near 0) rather than taking the post-m=29 adverse stop-out.
+    sessions: list[SessionData] = []
+    for d_idx in range(22):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-02"
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            base = 100.0 + s_idx * 2.0
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if d_idx < 21:
+                    px = base
+                else:
+                    # Spread bar-0 returns cleanly across symbols so F3_W1A selects 2L+2S
+                    # and market efficiency ratio > 0 so d_am = -1 (drops one F3_W1A_L long).
+                    step = (s_idx - 8) * 0.0005
+                    if m == 0:
+                        px = base * (1.0 + step)
+                    elif m <= 29:
+                        px = base * (1.0 + step + 0.0002 * m)
+                    else:
+                        # Massive move after m=29 so full-hold exit diverges sharply from m=29 close
+                        px = base * (1.0 + step + 0.0002 * 29 - 0.04)
+                sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 20_000.0)
+            bars[sym] = sb
+        sessions.append(
+            SessionData(
+                date=date_str,
+                open_epoch_s=1_760_000_000 + d_idx * 86_400,
+                total_minutes=390,
+                bars=bars,
+                quotes_5s={},
+                trades_5s={},
+                quotes_1s={},
+                trades_1s={},
+            )
+        )
+
+    events, _ = generate_xenon_candidate_events(
+        sessions,
+        start_date="2026-11-02",
+        end_date="2026-11-02",
+        hft_dates=frozenset(),
+    )
+    m1_longs = [e for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"]
+    assert len(m1_longs) == 2
+    # Exactly one F3_W1A_L leg must be dropped at m=29 and settled near flat (~0 bps),
+    # whereas the retained leg suffers the post-m=29 -4% adverse drop (-300bp stop).
+    rets = sorted(e.theo_ret_bps for e in m1_longs)
+    assert rets[0] < -200.0, f"Expected retained leg to hit stop after m=29, got {rets}"
+    assert abs(rets[1]) < 120.0, f"Expected F3_W1B_DROP leg to settle at m=29 close, got {rets}"
+    # Bundle side must also settle the dropped leg at m=29 close.
+    b_rets = sorted(e.bundle_ret_bps for e in m1_longs if e.bundle_filled)
+    assert len(b_rets) == 2
+    assert b_rets[0] < -200.0 and abs(b_rets[1]) < 120.0
