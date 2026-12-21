@@ -460,6 +460,7 @@ describe('cycle observability projection', () => {
           tradeCount: 10,
           targetPlanStatus: 'PLANNED',
           targetPlanReason: null,
+          candidateScreen: null,
           targetCount: 2,
           orderedIntentCount: 2,
           dispatchable: true,

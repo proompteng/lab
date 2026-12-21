@@ -22,6 +22,7 @@ export enum DecisionReadinessReason {
   SnapshotStale = 'SNAPSHOT_STALE',
   ArchiveWatermark = 'ARCHIVE_WATERMARK',
   NoEligibleCandidate = 'NO_ELIGIBLE_CANDIDATE',
+  EntryWindowClosed = 'ENTRY_WINDOW_CLOSED',
   SignalWindowObserved = 'SIGNAL_WINDOW_OBSERVED',
 }
 

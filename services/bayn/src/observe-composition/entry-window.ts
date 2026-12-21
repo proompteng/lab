@@ -67,7 +67,7 @@ export const nextEntryWindowReadiness = (
         const closeCutoffMs = Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
         if (earliest >= morningCutoffMs && closeCutoffMs > now)
           return Option.some<EntryWindowReadiness>({
-            reason: DecisionReadinessReason.NoEligibleCandidate,
+            reason: DecisionReadinessReason.EntryWindowClosed,
             message: 'Jev morning equity entry window has closed',
             availableAt: utcInstantFromEpochMillis(closeCutoffMs),
           })
