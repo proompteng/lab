@@ -12,7 +12,7 @@ import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 
 
 import { NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Data, Duration, Effect, Layer, Queue, Redacted, Result } from 'effect'
+import { Clock, Config, Data, Deferred, Duration, Effect, Exit, Layer, Queue, Redacted, Result } from 'effect'
 
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
@@ -156,19 +156,29 @@ export const makeMarketChangePublisher = (
   Effect.gen(function* () {
     const flushTrigger = yield* Queue.dropping<void>(1)
     let paceUntilMs = 0
-    let deferredMode = false
     let deferredPending: MarketChangedWakeup | undefined
     let generation = 0
+    let cancelSleep: Deferred.Deferred<void> | undefined
+    const interruptSleep = () => {
+      if (cancelSleep !== undefined) Deferred.doneUnsafe(cancelSleep, Exit.void)
+    }
 
     yield* Effect.forever(
       Queue.take(flushTrigger).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            while (deferredPending !== undefined && deferredMode) {
+            while (deferredPending !== undefined) {
               const waitMs = Math.max(0, paceUntilMs - (yield* Clock.currentTimeMillis))
-              if (waitMs > 0) yield* Effect.sleep(Duration.millis(waitMs))
+              if (waitMs > 0) {
+                const signal = yield* Deferred.make<void>()
+                cancelSleep = signal
+                yield* Effect.raceFirst(Effect.sleep(Duration.millis(waitMs)), Deferred.await(signal))
+                if (cancelSleep === signal) cancelSleep = undefined
+                // Re-check loop condition after an early wakeup (e.g., Recovery or updated deadline).
+                continue
+              }
               const pending = deferredPending
-              if (pending === undefined || !deferredMode) return
+              if (pending === undefined) return
               deferredPending = undefined
               const flushGen = generation
               const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, pending, activationToken))
@@ -184,16 +194,11 @@ export const makeMarketChangePublisher = (
               const paceDelayMs = marketHintPacingDelayMs(result.success, nowMs)
               if (paceDelayMs > 0) {
                 paceUntilMs = nowMs + paceDelayMs
-                if (result.success?.wake === 'deferred') {
-                  deferredMode = true
-                  deferredPending ??= pending
-                } else {
-                  deferredMode = false
-                  deferredPending = undefined
-                }
+                // Re-arm deferred hints across the wait boundary; for suppressed responses, only
+                // recheck if a newer hint arrived while this request was in flight.
+                if (result.success?.wake === 'deferred') deferredPending ??= pending
               } else {
                 paceUntilMs = 0
-                deferredMode = false
               }
             }
           }),
@@ -210,7 +215,8 @@ export const makeMarketChangePublisher = (
           Effect.tap(() =>
             Effect.sync(() => {
               paceUntilMs = 0
-              deferredMode = false
+              deferredPending = undefined
+              interruptSleep()
             }),
           ),
           Effect.asVoid,
@@ -219,7 +225,10 @@ export const makeMarketChangePublisher = (
       return Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis
         if (nowMs < paceUntilMs) {
-          if (deferredMode) deferredPending = event
+          // Retain the latest Data hint during both deferred and suppressed pacing so clearing the
+          // controller gate mid-window cannot silently lose it.
+          deferredPending = event
+          Queue.offerUnsafe(flushTrigger, undefined)
           return
         }
         generation += 1
@@ -230,17 +239,13 @@ export const makeMarketChangePublisher = (
         if (paceDelayMs > 0) {
           paceUntilMs = ackNowMs + paceDelayMs
           if (ack?.wake === 'deferred') {
-            deferredMode = true
             deferredPending = event
             Queue.offerUnsafe(flushTrigger, undefined)
-          } else {
-            deferredMode = false
-            deferredPending = undefined
+            interruptSleep()
           }
         } else {
           paceUntilMs = 0
-          deferredMode = false
-          deferredPending = undefined
+          interruptSleep()
         }
       })
     }

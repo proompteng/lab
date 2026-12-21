@@ -249,6 +249,18 @@ test('makeMarketChangePublisher paces deferred and suppressed Data hints outside
           Effect.timeout('200 millis'),
         )
         expect(Date.now() - tDirect).toBeLessThan(150)
+
+        // Hints arriving during cached suppression are retained and flushed once pacing expires
+        // if suppression clears mid-window.
+        const freshPublish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
+        const beforeSuppressed = calls.length
+        yield* freshPublish(makeEvent(7, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        yield* freshPublish(makeEvent(8, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls.length).toBe(beforeSuppressed + 1)
+        mode = 'forwarded'
+        yield* Effect.sleep(`${marketHintSuppressedPaceMs + 150} millis`)
+        expect(calls.length).toBe(beforeSuppressed + 2)
+        expect(calls.at(-1)?.sequence).toBe(8)
       }),
     ),
   )
