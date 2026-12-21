@@ -42,7 +42,7 @@ describe('active strategy composition', () => {
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v54',
+      parameterSchemaVersion: 'bayn.jev.protocol.v55',
     })
   })
 })

@@ -86,7 +86,7 @@ const ShortProposalMaterial = Schema.Struct({
   chartAssessmentsHash: Sha256Schema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,
-  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   minimumEntryPriceMicros: PositiveMicrosSchema,
   stopPriceMicros: PositiveMicrosSchema,
   stopLimitPriceMicros: PositiveMicrosSchema,

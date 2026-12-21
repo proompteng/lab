@@ -136,8 +136,8 @@ patches:
             containers:
               - name: gateway
                 env:
-                  - name: COLAB_OPENRESEARCH_ENABLED
-                    value: "true"
+                  - name: MCP_DEPLOYMENT_BINDINGS
+                    value: '{"openresearch":{"openresearch-colab":"openresearch"}}'
   - target:
       kind: Deployment
       name: agents-memory-mcp-gateway

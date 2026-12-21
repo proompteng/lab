@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto'
 
 import { createRemoteJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type JWTPayload } from 'jose'
 
-import { PROTECTED_RESOURCE_PATH } from './constants'
+import { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
+import { createKubernetesClient } from '../kube-types'
+import { verifyDeploymentIdentity } from '../mcp-deployment-identity'
+import { PROTECTED_RESOURCE_PATH, SCOPES } from './constants'
 import type { AgentsShellConfig } from './config'
 
 export type OAuthChallenge = {
@@ -139,12 +142,33 @@ export class AuthVerifier {
   readonly config: AgentsShellConfig
   private readonly jwks: ReturnType<typeof createRemoteJWKSet>
 
+  private readonly reviewToken
+  private readonly kube
+
   constructor(config: AgentsShellConfig) {
+    if (config.deployments.size) {
+      this.reviewToken = createKubernetesTokenReviewer()
+      this.kube = createKubernetesClient()
+    }
     this.config = config
     this.jwks = createRemoteJWKSet(new URL(config.jwksUrl))
   }
 
   async verify(token: string): Promise<AuthContext> {
+    // Unverified claims only select a verifier. TokenReview supplies the identity.
+    if (this.reviewToken && this.kube && this.config.deployments.has(decodeJwt(token).sub ?? '')) {
+      const { deployments, resource } = this.config
+      const review = await this.reviewToken(token, resource)
+      const { podName, podUid } = await verifyDeploymentIdentity(deployments, review, resource, this.kube)
+      if (!review.username) throw new Error('token is missing subject')
+      return {
+        subject: review.username,
+        username: podName,
+        email: null,
+        scopes: new Set([SCOPES.read, SCOPES.write, SCOPES.admin]),
+        payload: { sub: review.username, aud: resource, podUid },
+      }
+    }
     const result = await jwtVerify(token, this.jwks, {
       issuer: this.config.issuer,
       audience: this.config.resource,

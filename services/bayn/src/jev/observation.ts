@@ -1,4 +1,4 @@
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV55OrNewer } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
 import { Result, Schema } from 'effect'
@@ -129,13 +129,15 @@ const verifyObservation = <
         return yield* Result.fail(invalidObservation(JevObservationCheck.Topics))
       if (
         Date.parse(manifest.rangeEndAt) !== end ||
-        Date.parse(manifest.rangeStartAt) !==
-          jevHistoryStartMs(
-            manifest.calendar,
-            manifest.sessionDate,
-            end,
-            isContinuousMarket(manifest.calendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
-          )
+        (isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(manifest.calendar)
+          ? regularSession === undefined || manifest.rangeStartAt !== regularSession.openAt
+          : Date.parse(manifest.rangeStartAt) !==
+            jevHistoryStartMs(
+              manifest.calendar,
+              manifest.sessionDate,
+              end,
+              isContinuousMarket(manifest.calendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
+            ))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Window))
       if (observed - end - protocol.decisionDelaySeconds * 1000 > protocol.maximumDecisionLagMs)

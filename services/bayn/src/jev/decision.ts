@@ -1,6 +1,7 @@
 import {
   isJevProtocolV48,
   isJevProtocolV52OrNewer,
+  isJevProtocolV55OrNewer,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
 } from './protocol-features'
@@ -40,6 +41,7 @@ import {
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
   reproduceJevTradingSignalBatchEvidence,
+  signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
 import { JevCandidatePlanStatus } from './batch'
@@ -47,9 +49,19 @@ import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
+import { quantityScale } from '../quantity'
+import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
+import { scaleRiskBudgetMicrosByCalibrationMultiplier } from './probability-calibration'
+import type { FlowExhaustionBar } from './flow-exhaustion-gate'
+import { resolveFlowExhaustionBenchmarkSymbol } from './flow-exhaustion-gate'
+import { computeSnapshotBreadth, evaluateV55EntryGates, snapshotBarsToFlowBars } from './v55-gates'
 import {
+  equityMacroContext,
+  flowExhaustionGatePolicyForProtocol,
+  intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
@@ -73,6 +85,7 @@ type SupportedEntryCandidate = {
   readonly compositeRank?: bigint
   readonly modeledGainMicros?: bigint
   readonly modeledLossMicros: bigint
+  readonly calibrationMultiplierBps?: number
 }
 
 const EV_PROBABILITY_SCALE = 10_000n
@@ -96,8 +109,10 @@ const compareSupportedEntryCandidates = (
         const rightMaxGain = right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
         const leftCappedGain = leftGain > leftMaxGain ? leftMaxGain : leftGain
         const rightCappedGain = rightGain > rightMaxGain ? rightMaxGain : rightGain
-        const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
-        const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
+        const leftMult = BigInt(left.calibrationMultiplierBps ?? 10_000)
+        const rightMult = BigInt(right.calibrationMultiplierBps ?? 10_000)
+        const leftScore = leftMult * left.compositeRank * leftCappedGain * right.modeledLossMicros
+        const rightScore = rightMult * right.compositeRank * rightCappedGain * left.modeledLossMicros
         if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
       }
     }
@@ -256,35 +271,89 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
 const exitPlanForProtocol = (
   protocol: JevProtocolMaterial,
   proposal: NativeEntryProposal,
+  calibratedQuantityAtoms?: bigint,
 ): Result.Result<JevFundedExitPlan | ShortFundedExitPlan, JevContractError> =>
   Result.gen(function* () {
     const basePlan = nativeEntryProposalExitPlan(proposal)
     const multiplierBps = BigInt(targetExtensionMultiplierBpsForProtocol(protocol))
-    if (multiplierBps === 10_000n) return basePlan
+    if (multiplierBps === 10_000n && calibratedQuantityAtoms === undefined) return basePlan
     if (isShortEntryProposal(proposal)) {
       const shortPlan = basePlan as ShortFundedExitPlan
       const entryRef = BigInt(proposal.minimumEntryPriceMicros)
       const origTarget = BigInt(proposal.profitLimitPriceMicros)
       const rawExtended = entryRef - ((entryRef - origTarget) * multiplierBps) / 10_000n
-      if (rawExtended <= 0n) return shortPlan
-      const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'UP')
+      const quantized = rawExtended > 0n ? quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'UP') : 0n
       const extendedTarget = quantized > 0n && quantized < origTarget ? quantized : origTarget
-      if (extendedTarget === origTarget) return shortPlan
+      const quantityAtoms = calibratedQuantityAtoms ?? BigInt(proposal.funding.maximumQuantityAtoms)
+      let saleNetProceedsMicros = BigInt(proposal.funding.saleNetProceedsMicros)
+      let collateralMicros = BigInt(proposal.funding.collateralMicros)
+      let estimatedStopPnlMicros = BigInt(shortPlan.estimatedStopPnlMicros)
+      if (calibratedQuantityAtoms !== undefined) {
+        const notional = (quantityAtoms * entryRef + quantityScale - 1n) / quantityScale
+        const sellFees = yield* calculateSessionFees(
+          [{ symbol: proposal.symbol, side: 'sell', quantityAtoms, notionalMicros: notional }],
+          protocol.executionModel,
+          1_000_000n,
+          cryptoMaximumTakerFeeBps,
+          proposal.sourceEndAt,
+        )
+        saleNetProceedsMicros = notional - sellFees.cashMicros
+        collateralMicros = (notional * 3n + 1n) / 2n
+        const stopCoverCost = yield* shortCoverCostMicros({
+          protocol,
+          symbol: proposal.symbol,
+          feeAt: proposal.sourceEndAt,
+          quantityAtoms,
+          priceMicros: BigInt(proposal.stopLimitPriceMicros),
+        })
+        estimatedStopPnlMicros = saleNetProceedsMicros - stopCoverCost
+        if (saleNetProceedsMicros <= 0n || estimatedStopPnlMicros >= 0n) {
+          return yield* unavailable('Calibrated short exit plan failed fee-inclusive funding checks')
+        }
+      }
+      if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined) return shortPlan
       const coverCost = yield* shortCoverCostMicros({
         protocol,
         symbol: proposal.symbol,
         feeAt: proposal.sourceEndAt,
-        quantityAtoms: BigInt(proposal.funding.maximumQuantityAtoms),
+        quantityAtoms,
         priceMicros: extendedTarget,
       })
-      const extendedTargetPnl = BigInt(proposal.funding.saleNetProceedsMicros) - coverCost
-      if (extendedTargetPnl <= 0n) return shortPlan
+      const extendedTargetPnl = saleNetProceedsMicros - coverCost
+      if (extendedTargetPnl <= 0n) {
+        if (calibratedQuantityAtoms !== undefined) {
+          const origCoverCost = yield* shortCoverCostMicros({
+            protocol,
+            symbol: proposal.symbol,
+            feeAt: proposal.sourceEndAt,
+            quantityAtoms,
+            priceMicros: origTarget,
+          })
+          const origTargetPnl = saleNetProceedsMicros - origCoverCost
+          if (origTargetPnl <= 0n) {
+            return yield* unavailable('Calibrated short exit plan failed fee-inclusive target check')
+          }
+          return {
+            ...shortPlan,
+            maximumQuantityAtoms: quantityAtoms.toString(),
+            saleNetProceedsMicros: saleNetProceedsMicros.toString(),
+            collateralMicros: collateralMicros.toString(),
+            estimatedStopPnlMicros: estimatedStopPnlMicros.toString(),
+            estimatedTargetPnlMicros: origTargetPnl.toString(),
+          } satisfies ShortFundedExitPlan
+        }
+        return shortPlan
+      }
       return {
         ...shortPlan,
         levels: {
           ...shortPlan.levels,
           profitLimitPriceMicros: extendedTarget.toString(),
         },
+        maximumQuantityAtoms: quantityAtoms.toString(),
+        saleNetProceedsMicros: saleNetProceedsMicros.toString(),
+        collateralMicros: collateralMicros.toString(),
+        estimatedStopPnlMicros: estimatedStopPnlMicros.toString(),
         estimatedTargetPnlMicros: extendedTargetPnl.toString(),
       } satisfies ShortFundedExitPlan
     }
@@ -294,21 +363,70 @@ const exitPlanForProtocol = (
     const rawExtended = entryRef + ((origTarget - entryRef) * multiplierBps) / 10_000n
     const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'DOWN')
     const extendedTarget = quantized > origTarget ? quantized : origTarget
-    if (extendedTarget === origTarget) return longPlan
+    const quantityAtoms = calibratedQuantityAtoms ?? BigInt(proposal.funding.receivedQuantityAtoms)
+    let acquisitionCostMicros = BigInt(proposal.funding.acquisitionCostMicros)
+    let estimatedStopNetMicros = BigInt(longPlan.estimatedStopNetMicros)
+    if (calibratedQuantityAtoms !== undefined) {
+      const notional = (quantityAtoms * entryRef + quantityScale - 1n) / quantityScale
+      const buyFees = yield* calculateSessionFees(
+        [{ symbol: proposal.symbol, side: 'buy', quantityAtoms, notionalMicros: notional }],
+        protocol.executionModel,
+        1_000_000n,
+        cryptoMaximumTakerFeeBps,
+        proposal.sourceEndAt,
+      )
+      acquisitionCostMicros = notional + buyFees.cashMicros
+      const stopValue = yield* jevExitLimitValue({
+        protocol,
+        feeAt: proposal.sourceEndAt,
+        symbol: proposal.symbol,
+        quantityAtoms,
+        limitPriceMicros: BigInt(proposal.stopLimitPriceMicros),
+      })
+      estimatedStopNetMicros = stopValue.conservativeNetMicros
+      if (acquisitionCostMicros <= 0n || estimatedStopNetMicros >= acquisitionCostMicros) {
+        return yield* unavailable('Calibrated long exit plan failed fee-inclusive funding checks')
+      }
+    }
+    if (extendedTarget === origTarget && calibratedQuantityAtoms === undefined) return longPlan
     const targetValue = yield* jevExitLimitValue({
       protocol,
       feeAt: proposal.sourceEndAt,
       symbol: proposal.symbol,
-      quantityAtoms: BigInt(proposal.funding.receivedQuantityAtoms),
+      quantityAtoms,
       limitPriceMicros: extendedTarget,
     })
-    if (targetValue.conservativeNetMicros <= BigInt(proposal.funding.acquisitionCostMicros)) return longPlan
+    if (targetValue.conservativeNetMicros <= acquisitionCostMicros) {
+      if (calibratedQuantityAtoms !== undefined) {
+        const origTargetValue = yield* jevExitLimitValue({
+          protocol,
+          feeAt: proposal.sourceEndAt,
+          symbol: proposal.symbol,
+          quantityAtoms,
+          limitPriceMicros: origTarget,
+        })
+        if (origTargetValue.conservativeNetMicros <= acquisitionCostMicros) {
+          return yield* unavailable('Calibrated long exit plan failed fee-inclusive target check')
+        }
+        return {
+          ...longPlan,
+          maximumQuantityAtoms: quantityAtoms.toString(),
+          acquisitionCostMicros: acquisitionCostMicros.toString(),
+          estimatedStopNetMicros: estimatedStopNetMicros.toString(),
+          estimatedTargetNetMicros: origTargetValue.conservativeNetMicros.toString(),
+        } satisfies JevFundedExitPlan
+      }
+      return longPlan
+    }
     return {
       ...longPlan,
       levels: {
         ...longPlan.levels,
         profitLimitPriceMicros: extendedTarget.toString(),
       },
+      maximumQuantityAtoms: quantityAtoms.toString(),
+      acquisitionCostMicros: acquisitionCostMicros.toString(),
+      estimatedStopNetMicros: estimatedStopNetMicros.toString(),
       estimatedTargetNetMicros: targetValue.conservativeNetMicros.toString(),
     } satisfies JevFundedExitPlan
   }).pipe(
@@ -331,6 +449,53 @@ export const selectJevEntryCandidates = (
   }[],
 ) =>
   Result.gen(function* () {
+    const v55Active = isJevProtocolV55OrNewer(observation.protocol)
+    const v55Macro = v55Active
+      ? yield* equityMacroContext(
+          yield* Result.all(
+            observation.snapshot.bars
+              .filter((bar) => bar.symbol === 'SPY')
+              .map((bar) =>
+                signalPriceMicros(bar.close, 'SPY close').pipe(
+                  Result.map((close) => ({
+                    symbol: bar.symbol,
+                    barStartAt: bar.eventAt,
+                    closePriceMicros: close.toString(),
+                  })),
+                ),
+              ),
+          ),
+          observation.snapshot.manifest.observedAt,
+        )
+      : undefined
+    const v55RegimePolicy = v55Active ? intradayRegimePolicyForProtocol(observation.protocol) : undefined
+    const v55FlowPolicy = v55Active ? flowExhaustionGatePolicyForProtocol(observation.protocol) : undefined
+    const v55BreadthSnapshot = (() => {
+      if (!v55Active || v55RegimePolicy === undefined) return undefined
+      const calendar = observation.snapshot.manifest.calendar
+      if (isContinuousMarket(calendar)) return undefined
+      const regularSession = regularEquitySessions(calendar).find(
+        (entry) => entry.date === observation.snapshot.manifest.sessionDate,
+      )
+      if (regularSession === undefined) return undefined
+      const computed = computeSnapshotBreadth({
+        bars: observation.snapshot.bars,
+        allowedSymbols: observation.protocol.candidateSymbols,
+        sessionOpenAt: regularSession.openAt,
+        observedAt: observation.snapshot.manifest.rangeEndAt,
+        policy: v55RegimePolicy,
+      })
+      return Result.isSuccess(computed) ? computed.success : undefined
+    })()
+    const flowBarsCache = new Map<string, readonly FlowExhaustionBar[]>()
+    const ensureFlowBars = (sym: string): readonly FlowExhaustionBar[] => {
+      const cached = flowBarsCache.get(sym)
+      if (cached !== undefined) return cached
+      const converted = snapshotBarsToFlowBars(observation.snapshot.bars, sym)
+      const bars = Result.isSuccess(converted) ? converted.success : []
+      flowBarsCache.set(sym, bars)
+      return bars
+    }
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const eligible: (SupportedEntryCandidate & { readonly proposal: NativeEntryProposal })[] = []
     for (const { symbol, inference } of inferences) {
@@ -383,11 +548,27 @@ export const selectJevEntryCandidates = (
           )
         )
           continue
+        let calibrationMultiplierBps: number | undefined
+        if (v55Active && v55FlowPolicy !== undefined) {
+          ensureFlowBars(symbol)
+          ensureFlowBars(resolveFlowExhaustionBenchmarkSymbol(symbol, v55FlowPolicy))
+          const verdict = evaluateV55EntryGates({
+            snapshot: observation.snapshot,
+            protocol: observation.protocol,
+            proposal,
+            structuralSupport,
+            breadthSnapshot: v55BreadthSnapshot,
+            flowBarsBySymbol: flowBarsCache,
+          })
+          if (!verdict.admitted) continue
+          calibrationMultiplierBps = verdict.calibrationMultiplierBps
+        }
         eligible.push({
           symbol,
           proposalId: proposal.proposalId,
           structuralSupport,
           ...(compositeRank === undefined ? {} : { compositeRank }),
+          ...(calibrationMultiplierBps === undefined ? {} : { calibrationMultiplierBps }),
           modeledGainMicros,
           modeledLossMicros,
           proposal,
@@ -563,6 +744,73 @@ export const selectJevEntryCandidates = (
         reconstructedCeil < (allowedShares + 1n) * entryPriceMicros ? ceilBillionths : floorBillionths
       return Number(weightBillionths) / Number(WEIGHT_SCALE)
     }
+    const calibratedSizeForCandidate = (
+      direction: 'LONG' | 'SHORT',
+      proposal: (typeof eligible)[number]['proposal'],
+      calibrationMultiplierBps: number,
+    ): { readonly allowedShares: bigint; readonly quantityAtoms: bigint; readonly weight: number } | null => {
+      if (equityMicros <= 0n || calibrationMultiplierBps <= 0) return null
+      const netHeadroomMicros =
+        direction === 'LONG'
+          ? maxPortfolioNetMicros > heldNetMicros
+            ? maxPortfolioNetMicros - heldNetMicros
+            : 0n
+          : maxPortfolioNetMicros + heldNetMicros > 0n
+            ? maxPortfolioNetMicros + heldNetMicros
+            : 0n
+      const bpNotionalHeadroomMicros =
+        buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
+      const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+      const exposureHeadroomMicros =
+        grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
+      if (exposureHeadroomMicros <= 0n) return null
+      const levels = nativeEntryProposalExitPlan(proposal).levels
+      const entryPriceMicros =
+        'minimumEntryPriceMicros' in levels
+          ? BigInt(levels.minimumEntryPriceMicros)
+          : BigInt(levels.maximumEntryPriceMicros)
+      const stopPriceMicros = BigInt(levels.stopPriceMicros)
+      const perShareRiskMicros = isShortEntryProposal(proposal)
+        ? stopPriceMicros - entryPriceMicros
+        : entryPriceMicros - stopPriceMicros
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return null
+      const macroMultiplierBps =
+        v55Macro === undefined
+          ? 10_000
+          : direction === 'SHORT'
+            ? v55Macro.short.multiplierBps
+            : v55Macro.long.multiplierBps
+      const baseRiskBudgetMicros =
+        (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps) * BigInt(macroMultiplierBps)) / 100_000_000n
+      const scaledRiskBudgetMicros = scaleRiskBudgetMicrosByCalibrationMultiplier({
+        baseRiskBudgetMicros,
+        multiplierBps: calibrationMultiplierBps,
+        remainingOpenRiskMicros,
+      })
+      if (scaledRiskBudgetMicros <= 0n) return null
+      const maxRiskShares = scaledRiskBudgetMicros / perShareRiskMicros
+      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+      const maxSymbolWeightShares =
+        (equityMicros * BigInt(portfolioRiskPolicy.maxPerPositionWeightBps)) / 10_000n / entryPriceMicros
+      let allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+      if (maxSymbolWeightShares < allowedShares) allowedShares = maxSymbolWeightShares
+      if (direction === 'SHORT') {
+        const maxShortCollateralShares = (equityMicros * 2n) / (entryPriceMicros * 3n)
+        if (maxShortCollateralShares < allowedShares) allowedShares = maxShortCollateralShares
+      }
+      if (allowedShares < 1n) return null
+      const targetNotionalMicros = allowedShares * entryPriceMicros
+      const ceilBillionths = (targetNotionalMicros * WEIGHT_SCALE + equityMicros - 1n) / equityMicros
+      const floorBillionths = (targetNotionalMicros * WEIGHT_SCALE) / equityMicros
+      const reconstructedCeil = (equityMicros * ceilBillionths) / WEIGHT_SCALE
+      const weightBillionths =
+        reconstructedCeil < (allowedShares + 1n) * entryPriceMicros ? ceilBillionths : floorBillionths
+      return {
+        allowedShares,
+        quantityAtoms: allowedShares * quantityScale,
+        weight: Number(weightBillionths) / Number(WEIGHT_SCALE),
+      }
+    }
     const filteredEligible = v52Concurrent
       ? eligible.filter((candidate) => {
           if (heldSymbols.has(candidate.symbol)) return false
@@ -571,6 +819,12 @@ export const selectJevEntryCandidates = (
           if (cluster !== undefined) {
             const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
             if (existingCount >= portfolioRiskPolicy.maxSameDirectionPerCluster) return false
+          }
+          if (v55Active) {
+            return (
+              candidate.calibrationMultiplierBps !== undefined &&
+              calibratedSizeForCandidate(direction, candidate.proposal, candidate.calibrationMultiplierBps) !== null
+            )
           }
           return headroomForCandidate(direction, candidate.proposal) > 0
         })
@@ -585,22 +839,29 @@ export const selectJevEntryCandidates = (
       v52Concurrent,
     )
     const selected = yield* Result.all(
-      ranked.map(({ symbol, proposal }) =>
-        exitPlanForProtocol(observation.protocol, proposal).pipe(
+      ranked.map(({ symbol, proposal, calibrationMultiplierBps }) => {
+        const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
+        const calibrated =
+          v55Active && calibrationMultiplierBps !== undefined
+            ? calibratedSizeForCandidate(direction, proposal, calibrationMultiplierBps)
+            : null
+        return exitPlanForProtocol(observation.protocol, proposal, calibrated?.quantityAtoms).pipe(
           Result.map((exitPlan) => {
-            const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
             const rawWeight = proposal.funding.maximumTargetWeight
-            const cappedWeight = v52Concurrent
-              ? Math.min(rawWeight, headroomForCandidate(direction, proposal))
-              : rawWeight
+            const cappedWeight =
+              calibrated !== null
+                ? calibrated.weight
+                : v52Concurrent
+                  ? Math.min(rawWeight, headroomForCandidate(direction, proposal))
+                  : rawWeight
             return {
               symbol,
               weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),
               exitPlan,
             }
           }),
-        ),
-      ),
+        )
+      }),
     )
     return {
       entryPlanRejections,

@@ -270,7 +270,8 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       if (
         request.purpose !== undefined &&
         request.purpose !== IntradaySnapshotPurpose.PositionCheckpoint &&
-        request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion
+        request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion &&
+        request.purpose !== IntradaySnapshotPurpose.BreadthRegime
       ) {
         if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
         if (request.purpose === IntradaySnapshotPurpose.EntryPricing) {

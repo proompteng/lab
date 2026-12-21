@@ -1,4 +1,4 @@
-import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer } from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
@@ -448,7 +448,18 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       }
       const command = input.be30
       const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-      const requiresBe30 = hasCompositeEntryProtocol(protocol)
+      if (isJevProtocolV55OrNewer(protocol))
+        return Effect.fail(
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.FatalContract,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: 'v55 disables BE20/BE30 breakeven stop replacement',
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: input.parent.brokerOrderId,
+          }),
+        )
+      const requiresBe30 = hasBreakevenRatchetProtocol(protocol)
       if (command === undefined && !requiresBe30)
         return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
       const expectedBeConfig = be30ConfigForProtocol(protocol)

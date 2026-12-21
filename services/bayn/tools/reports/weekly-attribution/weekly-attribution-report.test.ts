@@ -154,7 +154,12 @@ const jevAudit = (date: Session['date'], slipBps: number, sleeve: keyof typeof j
   const symbol = sleeve === 'JEV_V51' ? 'AAPL' : 'MU'
   return {
     ...source,
-    entries: source.entries.map((entry) => ({ ...entry, sleeve, symbol, holdMinutes: 45 })),
+    entries: source.entries.map((entry) => ({
+      ...entry,
+      sleeve,
+      symbol,
+      holdMinutes: jevPrograms[sleeve].protocol.maximumHoldingMinutes,
+    })),
     orders: source.orders.map((order) => ({ ...order, symbol })),
     fills: source.fills.map((fill) => ({ ...fill, symbol })),
   }
@@ -166,7 +171,7 @@ const rejects = (input: unknown, kind: string) => {
   if (Result.isFailure(result)) expect(Redacted.value(result.failure.cause)).toMatchObject({ kind })
 }
 
-test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52', 'JEV_V53', 'JEV_V54'] as const)(
+test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52', 'JEV_V53', 'JEV_V54', 'JEV_V55'] as const)(
   'preserves settled %s returns and keeps daily slippage separate from B0 qualification',
   (cohort) => {
     const program = jevPrograms[cohort]
@@ -181,7 +186,9 @@ test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52', 'JEV_V53', 'JEV_V54'] as 
               ? 'JEV_V53'
               : cohort === 'JEV_V53'
                 ? 'JEV_V54'
-                : 'JEV_V53'
+                : cohort === 'JEV_V54'
+                  ? 'JEV_V55'
+                  : 'JEV_V54'
     const input = fixture(2)
     input.audit = analyzeProfitability({
       schemaVersion: 'bayn.live-profitability-evidence.v3',
