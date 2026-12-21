@@ -873,3 +873,32 @@ test('applyV59BasketHedgePolicy enforces 50% equity cap when scaled F1 hedge fal
   expect(codexRes.droppedReasons['NVDA']).toBe('DIR_SCALED_BELOW_MIN_NOTIONAL')
   expect(codexRes.droppedReasons['INTC']).toBe('DIR_SCALED_BELOW_MIN_NOTIONAL')
 })
+
+test('applyV59BasketHedgePolicy enforces hedge policy when F1 directional orders have no planned hedge', () => {
+  const unhedgedPlanned = [makeOrder('NVDA', 'F1_DIR_SEMI', 'LONG', 60_000)]
+  const decisionsBySymbol = {
+    NVDA: makeDecision('NVDA', 'F1_DIR_SEMI', 'LONG', true),
+  }
+
+  // STRICT_HEDGE_PRESERVING rejects unhedged F1 directional orders even when no hedge was planned
+  const strictRes = applyV59BasketHedgePolicy({
+    orders: unhedgedPlanned,
+    decisionsBySymbol,
+    mode: 'STRICT_HEDGE_PRESERVING',
+    equityUsd: 100_000,
+  })
+  expect(strictRes.admittedOrders).toEqual([])
+  expect(strictRes.unhedgedEmitted).toBe(false)
+  expect(strictRes.droppedReasons['NVDA']).toBe('VETO_MISSING_HEDGE')
+
+  // NET_CAPPED_HEDGE_PRESERVING caps the $60k order at $50k (0.50 * $100k) and marks unhedgedEmitted = true
+  const netCappedRes = applyV59BasketHedgePolicy({
+    orders: unhedgedPlanned,
+    decisionsBySymbol,
+    mode: 'NET_CAPPED_HEDGE_PRESERVING',
+    equityUsd: 100_000,
+  })
+  expect(netCappedRes.admittedOrders.map((o) => o.symbol)).toEqual(['NVDA'])
+  expect(netCappedRes.admittedOrders[0]?.notionalUsd).toBe(50_000)
+  expect(netCappedRes.unhedgedEmitted).toBe(true)
+})

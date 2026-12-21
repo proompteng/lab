@@ -1846,7 +1846,6 @@ export const applyV59BasketHedgePolicy = (input: {
   }
 
   if (isF1) {
-    const plannedHedge = enters.filter((o) => o.tag === 'F1_MEGA_HEDGE')
     const plannedDir = enters.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
     const admHedge = rawAdmitted.filter((o) => o.tag === 'F1_MEGA_HEDGE')
     const admDir = rawAdmitted.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
@@ -1893,7 +1892,7 @@ export const applyV59BasketHedgePolicy = (input: {
       }
     }
 
-    if (plannedHedge.length > 0 && admHedge.length === 0) {
+    if (admHedge.length === 0) {
       if (mode === 'STRICT_HEDGE_PRESERVING') {
         for (const dirOrder of admDir) {
           droppedReasons[dirOrder.symbol] = 'VETO_MISSING_HEDGE'
@@ -1922,7 +1921,7 @@ export const applyV59BasketHedgePolicy = (input: {
         }
       }
     }
-    if (plannedHedge.length > 0 && out.length === 0) {
+    if (out.length === 0) {
       if (mode === 'STRICT_HEDGE_PRESERVING') {
         for (const dirOrder of admDir) {
           droppedReasons[dirOrder.symbol] = 'VETO_MISSING_HEDGE'
