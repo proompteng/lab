@@ -686,7 +686,8 @@ const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record
       },
       criteria: {
         true: `Active ${dirPhrase} momentum with clean visual corridor favors reaching the emerald dashed line ahead of the crimson line`,
-        false: 'The crimson dashed line sits inside ordinary candle chop while heavy opposing bars block the emerald line',
+        false:
+          'The crimson dashed line sits inside ordinary candle chop while heavy opposing bars block the emerald line',
       },
     },
     [V59_XENON_QUESTION_NAMES.exhaustionChase]: {
@@ -1862,18 +1863,7 @@ export const applyV59BasketHedgePolicy = (input: {
       }
     }
 
-    if (plannedHedge.length > 0 && admHedge.length === 0) {
-      if (mode === 'STRICT_HEDGE_PRESERVING') {
-        for (const dirOrder of admDir) {
-          droppedReasons[dirOrder.symbol] = 'VETO_MISSING_HEDGE'
-        }
-        return {
-          admittedOrders: [],
-          droppedReasons,
-          orphanHedgeDropped: false,
-          unhedgedEmitted: false,
-        }
-      }
+    const capUnhedgedF1DirectionalOrders = (): V59BasketFilterResult => {
       // NET_CAPPED_HEDGE_PRESERVING: allow directional legs capped at 0.50 * equityUsd.
       const capUsd = v59XenonJevPolicy.netCappedUnhedgedF1MaxEquityFraction * equityUsd
       const dirSum = admDir.reduce((sum, o) => sum + o.notionalUsd, 0)
@@ -1903,6 +1893,21 @@ export const applyV59BasketHedgePolicy = (input: {
       }
     }
 
+    if (plannedHedge.length > 0 && admHedge.length === 0) {
+      if (mode === 'STRICT_HEDGE_PRESERVING') {
+        for (const dirOrder of admDir) {
+          droppedReasons[dirOrder.symbol] = 'VETO_MISSING_HEDGE'
+        }
+        return {
+          admittedOrders: [],
+          droppedReasons,
+          orphanHedgeDropped: false,
+          unhedgedEmitted: false,
+        }
+      }
+      return capUnhedgedF1DirectionalOrders()
+    }
+
     const out: XenonPlannedEnterOrder[] = []
     if (admHedge.length > 0) {
       const origDirNotional = plannedDir.reduce((sum, o) => sum + o.notionalUsd, 0)
@@ -1929,12 +1934,7 @@ export const applyV59BasketHedgePolicy = (input: {
           unhedgedEmitted: false,
         }
       }
-      return {
-        admittedOrders: admDir,
-        droppedReasons,
-        orphanHedgeDropped: false,
-        unhedgedEmitted: true,
-      }
+      return capUnhedgedF1DirectionalOrders()
     }
     out.push(...admDir)
     const plannedL = enters.filter((o) => o.side === 'LONG').length

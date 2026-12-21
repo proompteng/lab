@@ -348,35 +348,27 @@ test('jaggedness linter catches box, numeric/hash state, forbidden macro keys, c
   }
 
   const badCompound = structuredClone(base) as Record<string, unknown>
-  ;(
-    (badCompound['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
-      V59_XENON_QUESTION_NAMES.brokenTape
-    ]!['instructions']!
-  )['question'] = 'Does chart show gaps and thin prints?'
+  ;(badCompound['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
+    V59_XENON_QUESTION_NAMES.brokenTape
+  ]!['instructions']!['question'] = 'Does chart show gaps and thin prints?'
   expect(lintV59XenonJevRequest(badCompound).some((i) => i.code === 'compound')).toBe(true)
 
   const badArith = structuredClone(base) as Record<string, unknown>
-  ;(
-    (badArith['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
-      V59_XENON_QUESTION_NAMES.brokenTape
-    ]!['instructions']!
-  )['question'] = 'Does chart show 3 missing bars?'
+  ;(badArith['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
+    V59_XENON_QUESTION_NAMES.brokenTape
+  ]!['instructions']!['question'] = 'Does chart show 3 missing bars?'
   expect(lintV59XenonJevRequest(badArith).some((i) => i.code === 'arithmetic')).toBe(true)
 
   const badTime = structuredClone(base) as Record<string, unknown>
-  ;(
-    (badTime['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
-      V59_XENON_QUESTION_NAMES.favorableExcursion
-    ]!['instructions']!
-  )['question'] = 'Will price touch emerald before crimson?'
+  ;(badTime['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
+    V59_XENON_QUESTION_NAMES.favorableExcursion
+  ]!['instructions']!['question'] = 'Will price touch emerald before crimson?'
   expect(lintV59XenonJevRequest(badTime).some((i) => i.code === 'time')).toBe(true)
 
   const badPol = structuredClone(base) as Record<string, unknown>
-  ;(
-    (badPol['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
-      V59_XENON_QUESTION_NAMES.brokenTape
-    ]!['criteria']!
-  )['false'] = 'Not broken'
+  ;(badPol['questions'] as Record<string, Record<string, Record<string, unknown>>>)[
+    V59_XENON_QUESTION_NAMES.brokenTape
+  ]!['criteria']!['false'] = 'Not broken'
   expect(lintV59XenonJevRequest(badPol).some((i) => i.code === 'polarity')).toBe(true)
 
   const badComp = structuredClone(base) as Record<string, unknown>
@@ -817,4 +809,67 @@ test('exhaustive 16 F3_W1A subsets + 16 F1 subsets + W1B & P2 under STRICT_HEDGE
   })
   expect(p2Res.admittedOrders.map((o) => o.symbol)).toEqual(['NVDA'])
   expect(p2Res.droppedReasons['SMH']).toBe('FAIL_CLOSED_MISSING_DECISION')
+})
+
+test('applyV59BasketHedgePolicy enforces 50% equity cap when scaled F1 hedge falls below minOrderNotionalUsd', () => {
+  // Exact scenario where scaled hedge drops below minOrderNotionalUsd ($20k) while capped legs remain >= $20k
+  const orders = [
+    makeOrder('AAPL', 'F1_MEGA_HEDGE', 'SHORT', 30_000),
+    makeOrder('NVDA', 'F1_DIR_SEMI', 'LONG', 35_000),
+    makeOrder('INTC', 'F1_DIR_SEMI', 'LONG', 35_000),
+    makeOrder('QQQ', 'F1_DIR_ETF', 'LONG', 50_000),
+  ]
+  const decisionsBySymbol = {
+    AAPL: makeDecision('AAPL', 'F1_MEGA_HEDGE', 'SHORT', true),
+    NVDA: makeDecision('NVDA', 'F1_DIR_SEMI', 'LONG', true),
+    INTC: makeDecision('INTC', 'F1_DIR_SEMI', 'LONG', true),
+    QQQ: makeDecision('QQQ', 'F1_DIR_ETF', 'LONG', false),
+  }
+
+  // STRICT_HEDGE_PRESERVING drops directional legs cleanly
+  const strictRes = applyV59BasketHedgePolicy({
+    orders,
+    decisionsBySymbol,
+    mode: 'STRICT_HEDGE_PRESERVING',
+    equityUsd: 100_000,
+    minOrderNotionalUsd: 20_000,
+  })
+  expect(strictRes.admittedOrders).toEqual([])
+  expect(strictRes.unhedgedEmitted).toBe(false)
+  expect(strictRes.droppedReasons['AAPL']).toBe('HEDGE_SCALED_BELOW_MIN_NOTIONAL')
+  expect(strictRes.droppedReasons['NVDA']).toBe('VETO_MISSING_HEDGE')
+  expect(strictRes.droppedReasons['INTC']).toBe('VETO_MISSING_HEDGE')
+
+  // NET_CAPPED_HEDGE_PRESERVING caps surviving $70k directional exposure at $50k (0.50 * $100k)
+  const netCappedRes = applyV59BasketHedgePolicy({
+    orders,
+    decisionsBySymbol,
+    mode: 'NET_CAPPED_HEDGE_PRESERVING',
+    equityUsd: 100_000,
+    minOrderNotionalUsd: 20_000,
+  })
+  expect(netCappedRes.droppedReasons['AAPL']).toBe('HEDGE_SCALED_BELOW_MIN_NOTIONAL')
+  expect(netCappedRes.admittedOrders.map((o) => o.symbol).sort()).toEqual(['INTC', 'NVDA'])
+  expect(netCappedRes.admittedOrders.reduce((s, o) => s + o.notionalUsd, 0)).toBe(50_000)
+  expect(netCappedRes.unhedgedEmitted).toBe(true)
+
+  // Codex example: capped legs fall below $30k minimum notional and are dropped cleanly
+  const codexOrders = [
+    makeOrder('AAPL', 'F1_MEGA_HEDGE', 'SHORT', 36_000),
+    makeOrder('NVDA', 'F1_DIR_SEMI', 'LONG', 36_000),
+    makeOrder('INTC', 'F1_DIR_SEMI', 'LONG', 36_000),
+    makeOrder('QQQ', 'F1_DIR_ETF', 'LONG', 45_000),
+  ]
+  const codexRes = applyV59BasketHedgePolicy({
+    orders: codexOrders,
+    decisionsBySymbol,
+    mode: 'NET_CAPPED_HEDGE_PRESERVING',
+    equityUsd: 100_000,
+    minOrderNotionalUsd: 30_000,
+  })
+  expect(codexRes.admittedOrders).toEqual([])
+  expect(codexRes.unhedgedEmitted).toBe(false)
+  expect(codexRes.droppedReasons['AAPL']).toBe('HEDGE_SCALED_BELOW_MIN_NOTIONAL')
+  expect(codexRes.droppedReasons['NVDA']).toBe('DIR_SCALED_BELOW_MIN_NOTIONAL')
+  expect(codexRes.droppedReasons['INTC']).toBe('DIR_SCALED_BELOW_MIN_NOTIONAL')
 })

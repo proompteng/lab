@@ -125,9 +125,7 @@ export const buildXenonCandidateChartOverlay = (input: XenonCandidateChartInput)
     stopBps: input.stopBps,
     lookbackStartIndex: input.lookbackStartIndex,
     lookbackEndIndex: input.lookbackEndIndex,
-    ...(input.favorableExcursionPrice === undefined
-      ? {}
-      : { favorableExcursionPrice: input.favorableExcursionPrice }),
+    ...(input.favorableExcursionPrice === undefined ? {} : { favorableExcursionPrice: input.favorableExcursionPrice }),
   },
 })
 
