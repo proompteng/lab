@@ -177,6 +177,26 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
   expect(rolled).toHaveLength(10)
   expect(f.source.cachedSessionDate?.()).toBe('2026-12-11')
   expect(f.reads()).toBe(2)
+
+  // forceRefresh re-queries and replaces cache only on complete success (fail-closed retention on error).
+  const refreshed = await Effect.runPromise(f.source.prewarm!('2026-12-11', trackedCalendar, { forceRefresh: true }))
+  expect(refreshed.status).toBe('warmed')
+  expect(f.reads()).toBe(3)
+  const afterRefresh = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(afterRefresh).not.toBe(rolled)
+  expect(afterRefresh).toHaveLength(10)
+
+  const removed = f.rows.pop()
+  if (removed === undefined) throw new Error('No test rows')
+  const failedRefresh = await Effect.runPromise(
+    Effect.flip(f.source.prewarm!('2026-12-11', trackedCalendar, { forceRefresh: true })),
+  )
+  expect(failedRefresh.operation).toBe('xenon-history')
+  expect(f.reads()).toBe(4)
+  // Previously warmed snapshot remains intact when a forced refresh fails.
+  const retained = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(retained).toBe(afterRefresh)
+  f.rows.push(removed)
 })
 
 test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avoid evicting the forward cache', async () => {

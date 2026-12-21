@@ -20,17 +20,28 @@ export const defaultXenonPrewarmAttemptTimeoutMs = 20_000
 export const defaultXenonPrewarmRetryDelayMs = 60_000
 export const defaultXenonPrewarmPollIntervalMs = 5 * 60_000
 export const defaultXenonPrewarmPreOpenVerifyLeadMs = 10 * 60_000
+// Alpaca updatedBars arrive up to ~100s after bar close (see bar-publication.ts); wait 5m before rolling over.
+export const defaultXenonPrewarmPostCloseSettleMs = 5 * 60_000
 
 export interface XenonPrewarmOptions {
   readonly attemptTimeoutMs?: number
   readonly retryDelayMs?: number
   readonly pollIntervalMs?: number
   readonly preOpenVerifyLeadMs?: number
+  readonly postCloseSettleMs?: number
   readonly verifiedPreOpenSessions?: Set<string>
 }
 
 export type XenonPrewarmResult =
   | { readonly _tag: 'Skipped'; readonly reason: 'strategy-not-xenon' | 'source-unavailable' }
+  | {
+      readonly _tag: 'Deferred'
+      readonly sessionDate: string
+      readonly sessionOpenAt: string
+      readonly sessionCloseAt: string
+      readonly readyAtMs: number
+      readonly reason: 'prior-session-settling'
+    }
   | {
       readonly _tag: 'AlreadyWarm'
       readonly sessionDate: string
@@ -62,6 +73,10 @@ export interface UpcomingXenonSession {
   readonly date: string
   readonly openAt: string
   readonly closeAt: string
+  readonly mostRecentClosed?: {
+    readonly date: string
+    readonly closeAt: string
+  }
 }
 
 export const resolveUpcomingXenonSession = (
@@ -96,7 +111,8 @@ export const resolveUpcomingXenonSession = (
         message: 'Forward market calendar is not canonical during Xenon prewarm',
       })
     }
-    const upcoming = regularEquitySessions(value)
+    const sessions = regularEquitySessions(value)
+    const upcoming = sessions
       .filter((session) => Date.parse(session.closeAt) > nowMs)
       .toSorted((left, right) => left.date.localeCompare(right.date))[0]
     if (upcoming === undefined) {
@@ -106,13 +122,28 @@ export const resolveUpcomingXenonSession = (
         message: 'No upcoming regular equity session found for Xenon prewarm',
       })
     }
-    return { date: upcoming.date, openAt: upcoming.openAt, closeAt: upcoming.closeAt }
+    const recentClosed = sessions
+      .filter((session) => Date.parse(session.closeAt) <= nowMs)
+      .toSorted((left, right) => right.date.localeCompare(left.date))[0]
+    return {
+      date: upcoming.date,
+      openAt: upcoming.openAt,
+      closeAt: upcoming.closeAt,
+      ...(recentClosed === undefined
+        ? {}
+        : { mostRecentClosed: { date: recentClosed.date, closeAt: recentClosed.closeAt } }),
+    }
   })
 
 const logPrewarmFailure = (
   result: Extract<XenonPrewarmResult, { readonly _tag: 'Failed' }>,
+  retainingWarmSnapshot = false,
 ): Effect.Effect<Extract<XenonPrewarmResult, { readonly _tag: 'Failed' }>> =>
-  Effect.logWarning('Xenon history prewarm attempt failed; on-demand fallback remains armed').pipe(
+  Effect.logWarning(
+    retainingWarmSnapshot
+      ? 'Xenon pre-open history refresh failed; retaining previously warmed snapshot'
+      : 'Xenon history prewarm attempt failed; on-demand fallback remains armed',
+  ).pipe(
     Effect.annotateLogs({
       service: 'bayn',
       ...(result.sessionDate === undefined ? {} : { targetSessionDate: result.sessionDate }),
@@ -125,7 +156,8 @@ const logPrewarmFailure = (
 const logPreOpenReadinessVerified = (
   session: UpcomingXenonSession,
   nowMs: number,
-  verifiedPreOpenSessions?: Set<string>,
+  verifiedPreOpenSessions: Set<string> | undefined,
+  refreshed: boolean,
 ): Effect.Effect<void> => {
   const openMs = Date.parse(session.openAt)
   if (nowMs >= openMs || verifiedPreOpenSessions?.has(session.date) === true) return Effect.void
@@ -137,12 +169,16 @@ const logPreOpenReadinessVerified = (
       sessionOpenAt: session.openAt,
       msBeforeOpen: Math.max(0, openMs - nowMs),
       warm: true,
+      refreshed,
     }),
   )
 }
 
 export const runXenonHistoryPrewarmOnce = (
-  options: Pick<XenonPrewarmOptions, 'attemptTimeoutMs' | 'verifiedPreOpenSessions'> = {},
+  options: Pick<
+    XenonPrewarmOptions,
+    'attemptTimeoutMs' | 'preOpenVerifyLeadMs' | 'postCloseSettleMs' | 'verifiedPreOpenSessions'
+  > = {},
 ): Effect.Effect<XenonPrewarmResult, never, BrokerRead> =>
   Effect.gen(function* () {
     const source = yield* Effect.serviceOption(XenonHistorySource)
@@ -151,6 +187,8 @@ export const runXenonHistoryPrewarmOnce = (
     const brokerRead = yield* BrokerRead
     const nowMs = yield* Clock.currentTimeMillis
     const attemptTimeoutMs = options.attemptTimeoutMs ?? defaultXenonPrewarmAttemptTimeoutMs
+    const preOpenVerifyLeadMs = options.preOpenVerifyLeadMs ?? defaultXenonPrewarmPreOpenVerifyLeadMs
+    const postCloseSettleMs = options.postCloseSettleMs ?? defaultXenonPrewarmPostCloseSettleMs
 
     // Uses brokerRead.marketCalendar so the forward session calendar cache is warmed and shared.
     const sessionOutcome = yield* resolveUpcomingXenonSession(brokerRead.marketCalendar, nowMs).pipe(
@@ -172,9 +210,35 @@ export const runXenonHistoryPrewarmOnce = (
       })
     }
     const session = sessionOutcome.success.value
+    const openMs = Date.parse(session.openAt)
+    const inPreOpenVerifyWindow = nowMs >= openMs - preOpenVerifyLeadMs && nowMs < openMs
+    const alreadyCached = source.value.cachedSessionDate?.() === session.date
 
-    if (source.value.cachedSessionDate?.() === session.date) {
-      yield* logPreOpenReadinessVerified(session, nowMs, options.verifiedPreOpenSessions)
+    if (!alreadyCached && session.mostRecentClosed !== undefined) {
+      const readyAtMs = Date.parse(session.mostRecentClosed.closeAt) + postCloseSettleMs
+      if (nowMs < readyAtMs) {
+        yield* Effect.logInfo('Deferring Xenon history prewarm until prior session bar publication settles').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            targetSessionDate: session.date,
+            priorSessionDate: session.mostRecentClosed.date,
+            readyAt: utcInstantFromEpochMillis(readyAtMs),
+          }),
+        )
+        return {
+          _tag: 'Deferred',
+          sessionDate: session.date,
+          sessionOpenAt: session.openAt,
+          sessionCloseAt: session.closeAt,
+          readyAtMs,
+          reason: 'prior-session-settling',
+        } as const
+      }
+    }
+
+    const forceRefresh =
+      alreadyCached && inPreOpenVerifyWindow && options.verifiedPreOpenSessions?.has(session.date) !== true
+    if (alreadyCached && !forceRefresh) {
       return {
         _tag: 'AlreadyWarm',
         sessionDate: session.date,
@@ -187,7 +251,7 @@ export const runXenonHistoryPrewarmOnce = (
     const priorCalendar = brokerRead.projection?.fresh.marketCalendar ?? brokerRead.marketCalendar
     const loadEffect: Effect.Effect<XenonHistoryPrewarmOutcome, OperationalError> =
       source.value.prewarm !== undefined
-        ? source.value.prewarm(session.date, priorCalendar)
+        ? source.value.prewarm(session.date, priorCalendar, forceRefresh ? { forceRefresh: true } : undefined)
         : Effect.gen(function* () {
             const startedAt = yield* Clock.currentTimeMillis
             const history = yield* source.value.load(session.date, priorCalendar)
@@ -216,34 +280,46 @@ export const runXenonHistoryPrewarmOnce = (
       Effect.result,
     )
     if (Result.isFailure(warmOutcome)) {
-      return yield* logPrewarmFailure({
-        _tag: 'Failed',
-        sessionDate: session.date,
-        reason: 'load-failed',
-        message: warmOutcome.failure.message,
-      })
+      return yield* logPrewarmFailure(
+        {
+          _tag: 'Failed',
+          sessionDate: session.date,
+          reason: 'load-failed',
+          message: warmOutcome.failure.message,
+        },
+        forceRefresh,
+      )
     }
     if (Option.isNone(warmOutcome.success)) {
-      return yield* logPrewarmFailure({
-        _tag: 'Failed',
-        sessionDate: session.date,
-        reason: 'timeout',
-        message: `Xenon history prewarm timed out after ${attemptTimeoutMs}ms`,
-      })
+      return yield* logPrewarmFailure(
+        {
+          _tag: 'Failed',
+          sessionDate: session.date,
+          reason: 'timeout',
+          message: `Xenon history prewarm timed out after ${attemptTimeoutMs}ms`,
+        },
+        forceRefresh,
+      )
     }
 
     const outcome = warmOutcome.success.value
     const finishedMs = yield* Clock.currentTimeMillis
-    const openMs = Date.parse(session.openAt)
-    yield* Effect.logInfo('Xenon history prewarmed for trading session').pipe(
+    yield* Effect.logInfo(
+      forceRefresh
+        ? 'Xenon history refreshed for pre-open verification'
+        : 'Xenon history prewarmed for trading session',
+    ).pipe(
       Effect.annotateLogs({
         service: 'bayn',
         sessionOpenAt: session.openAt,
         msBeforeOpen: Math.max(0, openMs - finishedMs),
+        refreshed: forceRefresh,
         ...outcome,
       }),
     )
-    yield* logPreOpenReadinessVerified(session, finishedMs, options.verifiedPreOpenSessions)
+    if (inPreOpenVerifyWindow || finishedMs >= openMs - preOpenVerifyLeadMs) {
+      yield* logPreOpenReadinessVerified(session, finishedMs, options.verifiedPreOpenSessions, forceRefresh)
+    }
     return {
       _tag: 'Warmed',
       sessionDate: session.date,
@@ -256,14 +332,19 @@ export const runXenonHistoryPrewarmOnce = (
 export const nextXenonPrewarmDelayMs = (
   result: XenonPrewarmResult,
   nowMs: number,
-  options: Pick<XenonPrewarmOptions, 'retryDelayMs' | 'pollIntervalMs' | 'preOpenVerifyLeadMs'> = {},
+  options: Pick<
+    XenonPrewarmOptions,
+    'retryDelayMs' | 'pollIntervalMs' | 'preOpenVerifyLeadMs' | 'postCloseSettleMs'
+  > = {},
 ): number | undefined => {
   const retryDelayMs = options.retryDelayMs ?? defaultXenonPrewarmRetryDelayMs
   const pollIntervalMs = options.pollIntervalMs ?? defaultXenonPrewarmPollIntervalMs
   const preOpenVerifyLeadMs = options.preOpenVerifyLeadMs ?? defaultXenonPrewarmPreOpenVerifyLeadMs
+  const postCloseSettleMs = options.postCloseSettleMs ?? defaultXenonPrewarmPostCloseSettleMs
 
   if (result._tag === 'Skipped') return undefined
   if (result._tag === 'Failed') return Math.max(1_000, retryDelayMs)
+  if (result._tag === 'Deferred') return Math.max(1_000, result.readyAtMs - nowMs)
 
   const openMs = Date.parse(result.sessionOpenAt)
   const closeMs = Date.parse(result.sessionCloseAt)
@@ -272,7 +353,7 @@ export const nextXenonPrewarmDelayMs = (
     return Math.min(pollIntervalMs, Math.max(1_000, preOpenCheckAtMs - nowMs))
   }
   if (nowMs < closeMs) {
-    return Math.min(pollIntervalMs, Math.max(1_000, closeMs - nowMs + 1_000))
+    return Math.min(pollIntervalMs, Math.max(1_000, closeMs + postCloseSettleMs - nowMs))
   }
   return Math.min(pollIntervalMs, Math.max(1_000, retryDelayMs))
 }
@@ -284,6 +365,8 @@ export const startXenonHistoryPrewarm = (strategy: StrategyRuntime, options: Xen
     for (;;) {
       const result = yield* runXenonHistoryPrewarmOnce({
         ...(options.attemptTimeoutMs === undefined ? {} : { attemptTimeoutMs: options.attemptTimeoutMs }),
+        ...(options.preOpenVerifyLeadMs === undefined ? {} : { preOpenVerifyLeadMs: options.preOpenVerifyLeadMs }),
+        ...(options.postCloseSettleMs === undefined ? {} : { postCloseSettleMs: options.postCloseSettleMs }),
         verifiedPreOpenSessions,
       }).pipe(
         Effect.catchCause((cause) =>

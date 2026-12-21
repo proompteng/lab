@@ -193,7 +193,68 @@ test('pre-open warming populates Xenon history and preserves makeSessionMarketCa
   expect(result.sessionOpenAt).toBe('2026-12-21T14:30:00.000Z')
 })
 
-test('startXenonHistoryPrewarm rolls over cleanly after session close and stops on scope close', async () => {
+test('runXenonHistoryPrewarmOnce defers rollover until post-close settle and refreshes once pre-open', async () => {
+  const f = makeSqlFixture()
+  const rawCalendar = makeCalendarReader()
+  const brokerRead = {
+    marketCalendar: rawCalendar,
+    projection: { fresh: { marketCalendar: rawCalendar } },
+  } as unknown as BrokerReadShape
+  const env = Layer.mergeAll(Layer.succeed(XenonHistorySource, f.source), Layer.succeed(BrokerRead, brokerRead))
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const verifiedPreOpenSessions = new Set<string>()
+      const opts = {
+        postCloseSettleMs: 5 * 60_000,
+        preOpenVerifyLeadMs: 10 * 60_000,
+        verifiedPreOpenSessions,
+      }
+
+      // Initial prewarm at 14:15:00Z (09:15 ET) — before the 10m pre-open verify window (14:20Z).
+      yield* TestClock.setTime(Date.parse('2026-12-21T14:15:00.000Z'))
+      const earlyMorning = yield* runXenonHistoryPrewarmOnce(opts).pipe(Effect.provide(env))
+      expect(earlyMorning._tag).toBe('Warmed')
+      expect(f.source.cachedSessionDate?.()).toBe('2026-12-21')
+      expect(verifiedPreOpenSessions.has('2026-12-21')).toBe(false)
+      expect(f.reads()).toBe(1)
+
+      // 5s after 16:00 ET close (21:00:05Z), updatedBars publication is still settling -> defer rollover.
+      yield* TestClock.setTime(Date.parse('2026-12-21T21:00:05.000Z'))
+      const deferred = yield* runXenonHistoryPrewarmOnce(opts).pipe(Effect.provide(env))
+      expect(deferred._tag).toBe('Deferred')
+      if (deferred._tag === 'Deferred') {
+        expect(deferred.sessionDate).toBe('2026-12-22')
+        expect(deferred.readyAtMs).toBe(Date.parse('2026-12-21T21:05:00.000Z'))
+      }
+      expect(f.source.cachedSessionDate?.()).toBe('2026-12-21')
+      expect(f.reads()).toBe(1)
+
+      // Once the 5m post-close settle window elapses, rollover warms 2026-12-22 (not yet pre-open verified).
+      yield* TestClock.setTime(Date.parse('2026-12-21T21:05:05.000Z'))
+      const eveningWarm = yield* runXenonHistoryPrewarmOnce(opts).pipe(Effect.provide(env))
+      expect(eveningWarm._tag).toBe('Warmed')
+      expect(f.source.cachedSessionDate?.()).toBe('2026-12-22')
+      expect(verifiedPreOpenSessions.has('2026-12-22')).toBe(false)
+      expect(f.reads()).toBe(2)
+
+      // Next morning inside the 10m pre-open verify window (14:20Z): forces ONE refresh for overnight corrections.
+      yield* TestClock.setTime(Date.parse('2026-12-22T14:20:00.000Z'))
+      const preOpenRefresh = yield* runXenonHistoryPrewarmOnce(opts).pipe(Effect.provide(env))
+      expect(preOpenRefresh._tag).toBe('Warmed')
+      expect(verifiedPreOpenSessions.has('2026-12-22')).toBe(true)
+      expect(f.reads()).toBe(3)
+
+      // Subsequent check in the same pre-open window returns AlreadyWarm with zero extra queries.
+      yield* TestClock.setTime(Date.parse('2026-12-22T14:25:00.000Z'))
+      const steadyWarm = yield* runXenonHistoryPrewarmOnce(opts).pipe(Effect.provide(env))
+      expect(steadyWarm._tag).toBe('AlreadyWarm')
+      expect(f.reads()).toBe(3)
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+})
+
+test('startXenonHistoryPrewarm runs scoped, rolls over after post-close settle, and stops on scope close', async () => {
   const f = makeSqlFixture()
   const rawCalendar = makeCalendarReader()
   const brokerRead = {
@@ -210,18 +271,21 @@ test('startXenonHistoryPrewarm rolls over cleanly after session close and stops 
         pollIntervalMs: 5 * 60_000,
         retryDelayMs: 60_000,
         preOpenVerifyLeadMs: 10 * 60_000,
+        postCloseSettleMs: 5 * 60_000,
       }).pipe(Effect.provide(env), Scope.provide(scope))
 
-      // Let initial prewarm fiber run at 14:15:00Z (09:15 ET).
       yield* TestClock.adjust('1 second')
       expect(f.source.cachedSessionDate?.()).toBe('2026-12-21')
       expect(f.reads()).toBe(1)
 
-      // Advance past 16:00:00 ET close (21:00:00Z): automatically rolls over to 2026-12-22.
-      yield* TestClock.setTime(Date.parse('2026-12-21T21:00:05.000Z'))
+      // Advance past 16:00 ET close + 5m settle window:
+      // 1) 14:15Z initial warm (2026-12-21)
+      // 2) 14:20Z forced pre-open refresh (2026-12-21)
+      // 3) 21:00Z deferred until 21:05Z settle -> rollover warm (2026-12-22)
+      yield* TestClock.setTime(Date.parse('2026-12-21T21:05:05.000Z'))
       yield* TestClock.adjust('5 minutes')
       expect(f.source.cachedSessionDate?.()).toBe('2026-12-22')
-      expect(f.reads()).toBe(2)
+      expect(f.reads()).toBe(3)
 
       // Closing scope halts the loop cleanly.
       yield* Scope.close(scope, Exit.void)
@@ -305,10 +369,28 @@ test('nextXenonPrewarmDelayMs schedules pre-open readiness check, post-close rol
   }
   expect(nextXenonPrewarmDelayMs({ _tag: 'Skipped', reason: 'strategy-not-xenon' }, 0)).toBeUndefined()
   expect(nextXenonPrewarmDelayMs({ _tag: 'Failed', reason: 'load-failed', message: 'boom' }, 0)).toBe(60_000)
+  // Deferred waits until prior session bar publication settle timestamp.
+  expect(
+    nextXenonPrewarmDelayMs(
+      {
+        _tag: 'Deferred',
+        sessionDate: '2026-12-22',
+        sessionOpenAt: '2026-12-22T14:30:00.000Z',
+        sessionCloseAt: '2026-12-22T21:00:00.000Z',
+        readyAtMs: Date.parse('2026-12-21T21:05:00.000Z'),
+        reason: 'prior-session-settling',
+      },
+      Date.parse('2026-12-21T21:01:00.000Z'),
+    ),
+  ).toBe(240_000)
   // 2 minutes before pre-open verify mark (14:20Z) -> wake at 14:20Z.
   expect(nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T14:18:00.000Z'))).toBe(120_000)
   // Well before open -> capped by 5m poll interval.
   expect(nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T13:00:00.000Z'))).toBe(300_000)
-  // 30s before close -> wake 1s after close (31s) to roll over immediately.
-  expect(nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T20:59:30.000Z'))).toBe(31_000)
+  // 30s before close -> wait until 5m post-close settle (330s), capped by 5m poll interval (300s).
+  expect(nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T20:59:30.000Z'))).toBe(300_000)
+  // Past session close -> wait retryDelayMs (60s) to roll over.
+  expect(
+    nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T21:04:30.000Z'), { pollIntervalMs: 10 * 60_000 }),
+  ).toBe(60_000)
 })

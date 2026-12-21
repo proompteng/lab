@@ -50,6 +50,10 @@ const alreadyWarmOutcome = (sessionDate: string, history: XenonHistory): XenonHi
   totalMs: 0,
 })
 
+export interface XenonHistoryPrewarmOptions {
+  readonly forceRefresh?: boolean
+}
+
 export class XenonHistorySource extends Context.Service<
   XenonHistorySource,
   {
@@ -61,6 +65,7 @@ export class XenonHistorySource extends Context.Service<
     readonly prewarm?: (
       sessionDate: string,
       marketCalendar: BrokerReadShape['marketCalendar'],
+      options?: XenonHistoryPrewarmOptions,
     ) => Effect.Effect<XenonHistoryPrewarmOutcome, OperationalError>
   }
 >()('@proompteng/bayn/market-data/XenonHistorySource') {}
@@ -72,13 +77,14 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
   const loadWithMetrics = (
     sessionDate: string,
     marketCalendar: BrokerReadShape['marketCalendar'],
+    forceRefresh = false,
   ): Effect.Effect<
     { readonly history: XenonHistory; readonly outcome: XenonHistoryPrewarmOutcome },
     OperationalError
   > =>
     Effect.suspend(() => {
       // Lock-free fast path: cached history is deeply frozen and immutable per sessionDate.
-      if (cached?.sessionDate === sessionDate) {
+      if (!forceRefresh && cached?.sessionDate === sessionDate) {
         return Effect.succeed({
           history: cached.history,
           outcome: alreadyWarmOutcome(sessionDate, cached.history),
@@ -86,7 +92,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
       }
       return lock.withPermits(1)(
         Effect.gen(function* () {
-          if (cached?.sessionDate === sessionDate) {
+          if (!forceRefresh && cached?.sessionDate === sessionDate) {
             return {
               history: cached.history,
               outcome: alreadyWarmOutcome(sessionDate, cached.history),
@@ -196,8 +202,10 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
     load: (sessionDate, marketCalendar) =>
       loadWithMetrics(sessionDate, marketCalendar).pipe(Effect.map(({ history }) => history)),
     cachedSessionDate: () => cached?.sessionDate,
-    prewarm: (sessionDate, marketCalendar) =>
-      loadWithMetrics(sessionDate, marketCalendar).pipe(Effect.map(({ outcome }) => outcome)),
+    prewarm: (sessionDate, marketCalendar, options) =>
+      loadWithMetrics(sessionDate, marketCalendar, options?.forceRefresh === true).pipe(
+        Effect.map(({ outcome }) => outcome),
+      ),
   }
 }
 
