@@ -12,6 +12,8 @@ export const isJevProtocolV56 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV57 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v57'
 export const isJevProtocolV58 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v58'
 export const isJevProtocolV59 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v59'
+export const usesRollingXenon = (protocol: Version & { readonly entryMaxMinutesFromOpen?: number }) =>
+  isJevProtocolV59(protocol) && protocol.entryMaxMinutesFromOpen === undefined
 export const isXenonProtocol = (protocol: Version) => isJevProtocolV58(protocol) || isJevProtocolV59(protocol)
 export const usesXenonJevSystemOneFilter = (protocol: Version) => isJevProtocolV59(protocol)
 export const usesXenonExecutionParityV2 = (protocol: Version) => isJevProtocolV59(protocol)

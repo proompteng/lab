@@ -12,6 +12,14 @@ import {
 import { strictParseOptions } from '../../schemas'
 
 export const xenonIntradayCoreStrategyName = 'xenon-intraday-core' as const
+export const rollingXenonSchedule = Object.freeze({
+  firstMinute: 45,
+  intervalMinutes: 15,
+  lookbackMinutes: 30,
+  minimumMinutesBeforeFlatten: 30,
+})
+export const isRollingXenonMinute = (minute: number) =>
+  minute >= rollingXenonSchedule.firstMinute && minute % rollingXenonSchedule.intervalMinutes === 0
 export const xenonIntradayCoreSchemaVersion = 'bayn.xenon-intraday-core-policy.v1' as const
 export const xenonIntradayCoreBehaviorHash = sha256('bayn.xenon-intraday-core.behavior.v1')
 

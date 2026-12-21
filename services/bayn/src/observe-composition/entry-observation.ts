@@ -225,8 +225,8 @@ const xenonActiveEntryMinutes = new Set<number>([1, 29, defaultXenonIntradayCore
 /**
  * Mirrors the exact completed-minute gate in `xenonOrders` (src/jev/xenon-signals.ts):
  * v58 Xenon can only emit entries on completed minutes 1 (09:32 ET), 29 (10:00 ET),
- * and `p2MidEntryMinute` (180 = 12:31 ET); v59 adds its bounded 2m grace window
- * (`{1,2,3,29,30,31,180,181,182}`). Fails safe to `true` for non-Xenon protocols
+ * and `p2MidEntryMinute` (180 = 12:31 ET). Session v59 also admits rolling
+ * checkpoints with two minutes of grace. Fails safe to `true` for non-Xenon protocols
  * or whenever the completed minute cannot be verified against the regular session.
  */
 export const isXenonEntryEligibilityRequired = (
@@ -241,7 +241,9 @@ export const isXenonEntryEligibilityRequired = (
   const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
   const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
-  return graceMinutes === 0 ? xenonActiveEntryMinutes.has(minute) : isXenonDecisionOrGraceMinute(minute, graceMinutes)
+  return graceMinutes === 0
+    ? xenonActiveEntryMinutes.has(minute)
+    : isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol)
 }
 
 const chartEntryEligibility = (context: EntryObservationContext) =>

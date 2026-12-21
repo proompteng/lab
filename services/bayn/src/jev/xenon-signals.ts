@@ -4,7 +4,12 @@ import type { IntradayBar } from '../market-data/intraday/model'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
-import { defaultXenonIntradayCorePolicy as policy } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonIntradayCorePolicy as policy,
+  rollingXenonSchedule,
+  isRollingXenonMinute,
+} from '../strategy/xenon-intraday-core/policy'
+import { usesRollingXenon } from './protocol-features'
 import {
   XenonIntradayCorePlanner,
   type XenonOpenPosition,
@@ -46,6 +51,7 @@ const symbols = v52CandidateSymbols.map((symbol) => {
 type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
 
 interface XenonObservation {
+  readonly protocol?: Parameters<typeof usesRollingXenon>[0]
   readonly snapshot: {
     readonly manifest: Pick<
       StrategyMarketSnapshot['manifest'],
@@ -95,16 +101,27 @@ export interface XenonCandidateFeatureContext {
 
 const xenonDecisionMinutes = [1, 29, policy.p2MidEntryMinute] as const
 
-export const originatingXenonDecisionMinute = (minute: number, graceMinutes: XenonGraceMinutes = 0): number | null => {
+export const originatingXenonDecisionMinute = (
+  minute: number,
+  graceMinutes: XenonGraceMinutes = 0,
+  protocol?: XenonObservation['protocol'],
+): number | null => {
   if (!Number.isInteger(minute) || minute < 0) return null
+  if (protocol !== undefined && usesRollingXenon(protocol)) {
+    const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
+    if (isRollingXenonMinute(start) && minute - start <= graceMinutes) return start
+  }
   for (const decisionMinute of xenonDecisionMinutes) {
     if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
   }
   return null
 }
 
-export const isXenonDecisionOrGraceMinute = (minute: number, graceMinutes: XenonGraceMinutes = 0): boolean =>
-  originatingXenonDecisionMinute(minute, graceMinutes) !== null
+export const isXenonDecisionOrGraceMinute = (
+  minute: number,
+  graceMinutes: XenonGraceMinutes = 0,
+  protocol?: XenonObservation['protocol'],
+): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol) !== null
 
 const medianFinite = (values: readonly number[]): number => {
   const finite: number[] = []
@@ -330,7 +347,7 @@ const rawSignalValueForOrder = (
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
 
 const evaluateXenonPlan = (
-  { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [] }: XenonObservation,
+  { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [], protocol }: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<
   {
@@ -353,7 +370,7 @@ const evaluateXenonPlan = (
   const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
-  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes)
+  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol)
   if (originatingMinute === null) return Result.succeed({ orders: [], fullOriginatingOrders: [], featureContexts: [] })
   if (portfolio === undefined) return invalid('Xenon requires a reconciled broker state')
   const equityUsd = Number(portfolio.brokerState.account.equityMicros) / 1_000_000
@@ -444,11 +461,20 @@ const evaluateXenonPlan = (
   let orders: readonly XenonPlannedOrder[]
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
-  if (originatingMinute === policy.p2MidEntryMinute) {
-    const p2Current = current(policy.p2MidEntryMinute)
-    const c150 = closes(150)
-    const val150 = valid(150)
-    fullOriginatingOrders = planner.onBar(policy.p2MidEntryMinute, { ...p2Current, positions: [], c150, val150 })
+  const rollingEntry = protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute)
+  const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
+  const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
+  if (phaseTwo) {
+    const p2Current = current(originatingMinute)
+    const c150 = closes(signalLookbackStartMinute)
+    const val150 = valid(signalLookbackStartMinute)
+    fullOriginatingOrders = planner.onBar(originatingMinute, {
+      ...p2Current,
+      positions: [],
+      c150,
+      val150,
+      rollingEntry,
+    })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     rqBps = computeP2RqBps(p2Current.cm, p2Current.vm, p2Current.valM, c150, val150, dvol)
   } else {
@@ -507,7 +533,6 @@ const evaluateXenonPlan = (
     }
   }
 
-  const signalLookbackStartMinute = originatingMinute === policy.p2MidEntryMinute ? 150 : 0
   const featureContexts: XenonCandidateFeatureContext[] = []
   for (const order of orders) {
     if (order.action !== 'ENTER') continue
