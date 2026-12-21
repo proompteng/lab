@@ -41,6 +41,7 @@ import {
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
   reproduceJevTradingSignalBatchEvidence,
+  signalPriceMicros,
   type PreparedJevBatch,
 } from './trading-signals'
 import { JevCandidatePlanStatus } from './batch'
@@ -58,6 +59,7 @@ import type { FlowExhaustionBar } from './flow-exhaustion-gate'
 import { resolveFlowExhaustionBenchmarkSymbol } from './flow-exhaustion-gate'
 import { computeSnapshotBreadth, evaluateV55EntryGates, snapshotBarsToFlowBars } from './v55-gates'
 import {
+  equityMacroContext,
   flowExhaustionGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
@@ -448,6 +450,24 @@ export const selectJevEntryCandidates = (
 ) =>
   Result.gen(function* () {
     const v55Active = isJevProtocolV55OrNewer(observation.protocol)
+    const v55Macro = v55Active
+      ? yield* equityMacroContext(
+          yield* Result.all(
+            observation.snapshot.bars
+              .filter((bar) => bar.symbol === 'SPY')
+              .map((bar) =>
+                signalPriceMicros(bar.close, 'SPY close').pipe(
+                  Result.map((close) => ({
+                    symbol: bar.symbol,
+                    barStartAt: bar.eventAt,
+                    closePriceMicros: close.toString(),
+                  })),
+                ),
+              ),
+          ),
+          observation.snapshot.manifest.observedAt,
+        )
+      : undefined
     const v55RegimePolicy = v55Active ? intradayRegimePolicyForProtocol(observation.protocol) : undefined
     const v55FlowPolicy = v55Active ? flowExhaustionGatePolicyForProtocol(observation.protocol) : undefined
     const v55BreadthSnapshot = (() => {
@@ -754,7 +774,14 @@ export const selectJevEntryCandidates = (
         ? stopPriceMicros - entryPriceMicros
         : entryPriceMicros - stopPriceMicros
       if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return null
-      const baseRiskBudgetMicros = (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps)) / 10_000n
+      const macroMultiplierBps =
+        v55Macro === undefined
+          ? 10_000
+          : direction === 'SHORT'
+            ? v55Macro.short.multiplierBps
+            : v55Macro.long.multiplierBps
+      const baseRiskBudgetMicros =
+        (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps) * BigInt(macroMultiplierBps)) / 100_000_000n
       const scaledRiskBudgetMicros = scaleRiskBudgetMicrosByCalibrationMultiplier({
         baseRiskBudgetMicros,
         multiplierBps: calibrationMultiplierBps,

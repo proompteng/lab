@@ -219,7 +219,7 @@ const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: Snap
   )
 }
 
-const signalPriceMicros = (value: number, field: string) =>
+export const signalPriceMicros = (value: number, field: string) =>
   Result.gen(function* () {
     yield* numberToMicros(value, field)
     const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })

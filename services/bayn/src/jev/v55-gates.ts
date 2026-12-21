@@ -82,8 +82,19 @@ export const computeSnapshotBreadth = (input: {
   readonly sessionOpenAt: string
   readonly observedAt: string
   readonly policy: IntradayRegimePolicy
-}): Result.Result<IntradayBreadthSnapshot, JevContractError> =>
-  snapshotBarsToRegimeBars(input.bars, input.allowedSymbols).pipe(
+}): Result.Result<IntradayBreadthSnapshot, JevContractError> => {
+  const currentBarStartMs = Date.parse(input.observedAt) - input.policy.barDurationMs
+  if (!Number.isFinite(currentBarStartMs)) {
+    return Result.fail(new JevContractError({ message: `Invalid breadth observation timestamp: ${input.observedAt}` }))
+  }
+  const allowed = new Set(input.allowedSymbols)
+  const freshSymbols = new Set<string>()
+  for (const bar of input.bars) {
+    if (allowed.has(bar.symbol) && Date.parse(bar.eventAt) === currentBarStartMs) {
+      freshSymbols.add(bar.symbol)
+    }
+  }
+  return snapshotBarsToRegimeBars(input.bars, [...freshSymbols]).pipe(
     Result.flatMap((regimeBars) =>
       computeCausalIntradayBreadthSnapshot({
         bars: regimeBars,
@@ -93,6 +104,7 @@ export const computeSnapshotBreadth = (input: {
       }),
     ),
   )
+}
 
 export type V55EntryGateVerdict =
   | { readonly admitted: true; readonly calibrationMultiplierBps: number }

@@ -11,6 +11,8 @@ import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { regularEquitySessions } from '../market-hours'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
+import { reproduceDecisionEvidence, selectJevEntryCandidates } from './decision'
 import { decideJevExit, JevExitReason, JevExitTargetSchema } from './exit'
 import { defaultFlowExhaustionGatePolicy, type FlowExhaustionBar } from './flow-exhaustion-gate'
 import {
@@ -19,7 +21,7 @@ import {
   v52BreadthRegimeUnchokedPolicy,
 } from './intraday-regime-policy'
 import type { NativeEntryProposal } from './native-entry-proposal'
-import { nativeJevFixture } from './native.test-support'
+import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { makeJevEntryQuery } from './observation-query'
 import { JevPositionStore, JevPurpose } from './portfolio'
 import { calOnlyV53OosFoldPolicy, scaleRiskBudgetMicrosByCalibrationMultiplier } from './probability-calibration'
@@ -29,6 +31,7 @@ import { evaluateJevPositionManagement, jevBreadthRegimeQuery } from './runtime'
 import { jevSignalFor } from './trading-signals'
 import {
   bePolicyForProtocol,
+  equityMacroContext,
   equityRiskParityMode,
   executionRiskParityMode,
   flowExhaustionGatePolicyForProtocol,
@@ -481,6 +484,69 @@ describe('v55 live production cutover wiring', () => {
     const heldUnavailable = await runWithClock(undefined)
     expect(heldUnavailable._tag).toBe('Wait')
 
+    // 4) Codex P2 #1 regression: 9 fresh + 8 lagging symbols (all 17 have opening bars)
+    // must be treated as insufficient breadth (no entry, no flip exit liquidation).
+    const freshSubset = new Set(v55.candidateSymbols.slice(0, 9))
+    const staleRangeEndMs = Date.parse(rangeEndAt) - 60_000
+    const rawStale = trendRawBars(
+      makeIntradayMomentumTestSnapshot(v55, { ...breadthQuery, archiveWatermarks: [] }, {}),
+      rangeEndAt,
+      (_sym, i) => i === 0,
+    )
+    const staleSnapshot = streamingFixtureFromRaw(
+      {
+        ...rawStale,
+        bars: rawStale.bars.filter((bar) => freshSubset.has(bar.symbol) || Date.parse(bar.eventAt) < staleRangeEndMs),
+      },
+      breadthQuery,
+    ).snapshot
+    const staleBreadth = Result.getOrThrow(
+      computeSnapshotBreadth({
+        bars: staleSnapshot.bars,
+        allowedSymbols: v55.candidateSymbols,
+        sessionOpenAt,
+        observedAt: rangeEndAt,
+        policy: v52BreadthRegimeUnchokedPolicy,
+      }),
+    )
+    expect(staleBreadth.sufficient).toBe(false)
+    expect(staleBreadth.observedOpenSymbols).toBe(9)
+    expect((await runWithClock(staleSnapshot))._tag).toBe('Wait')
+    expect(
+      evaluateV55EntryGates({
+        snapshot: staleSnapshot,
+        protocol: v55,
+        proposal: {
+          ...nativeJevFixture(
+            JevPurpose.Entry,
+            new Date(sessionOpenMs + 40 * 60_000 + 2_000).toISOString(),
+            'paper-v55',
+            candidateJevProtocolV55Document,
+          ).snapshot,
+        } as unknown as NativeEntryProposal,
+        structuralSupport: 0.85,
+        breadthSnapshot: staleBreadth,
+        flowBarsBySymbol: new Map(),
+      }).admitted,
+    ).toBe(false)
+    expect(
+      Result.isFailure(
+        decideJevExit({
+          cycleId: fixture.draft.identity.cycleId,
+          sessionDate,
+          protocol: v55,
+          portfolio: fixture.portfolio,
+          observedAt,
+          symbol: 'AAPL',
+          trigger: {
+            reason: JevExitReason.RegimeFlipExit,
+            manifest: staleSnapshot.manifest,
+            rows: Result.getOrThrow(persistIntradayRecordRows(staleSnapshot)),
+          },
+        }),
+      ),
+    ).toBe(true)
+
     // Direct decideJevExit rejects healthy breadth snapshot.
     expect(
       Result.isFailure(
@@ -499,5 +565,96 @@ describe('v55 live production cutover wiring', () => {
         }),
       ),
     ).toBe(true)
+  })
+
+  test('Codex P2 #2: calibrated v55 sizing preserves SPY macro headwind multiplier', () => {
+    const entryFixture = nativeJevFixture(
+      JevPurpose.Entry,
+      new Date(sessionOpenMs + 40 * 60_000 + 2_000).toISOString(),
+      'paper-v55',
+      candidateJevProtocolV55Document,
+    )
+    const evidence = nativeJevDecisionEvidence(entryFixture, true, 0.9)
+    const reproduced = Result.getOrThrow(reproduceDecisionEvidence(evidence, JevBatchPlanVersion.V8))
+    const requested = evidence.batchPlan.candidates
+      .filter(
+        (c): c is Extract<typeof c, { status: JevCandidatePlanStatus.Requested }> =>
+          c.status === JevCandidatePlanStatus.Requested,
+      )
+      .map(({ symbol, status }) => ({ symbol, status }))
+    const neutralObserved = reproduced.observation
+    const endBarMs = Date.parse(neutralObserved.snapshot.manifest.rangeEndAt) - 60_000
+    const startBarMs = endBarMs - 5 * 60_000
+
+    const withSpyPrices = (spyCloseAt: (eventAtMs: number, baseClose: number) => number) => {
+      const hasSpy = neutralObserved.snapshot.bars.some((b) => b.symbol === 'SPY')
+      const baseBars = hasSpy
+        ? neutralObserved.snapshot.bars.map((bar) => {
+            if (bar.symbol !== 'SPY') return bar
+            const close = spyCloseAt(Date.parse(bar.eventAt), bar.close)
+            return { ...bar, close, high: Math.max(bar.high, close), low: Math.min(bar.low, close) }
+          })
+        : [
+            ...neutralObserved.snapshot.bars,
+            ...[startBarMs, endBarMs].map((ms) => {
+              const close = spyCloseAt(ms, 500)
+              return {
+                symbol: 'SPY',
+                sourceTopic: neutralObserved.snapshot.manifest.sourceTopics.bars,
+                sourcePartition: 0,
+                sourceOffset: '0',
+                eventAt: new Date(ms).toISOString(),
+                ingestedAt: new Date(ms + 60_000).toISOString(),
+                open: 500,
+                high: Math.max(500, close),
+                low: Math.min(500, close),
+                close,
+                volume: 1_000,
+                tradeCount: 10,
+                vwap: close,
+              }
+            }),
+          ]
+      return {
+        ...neutralObserved,
+        snapshot: { ...neutralObserved.snapshot, bars: baseBars },
+      } as typeof neutralObserved
+    }
+
+    const neutralObs = withSpyPrices((_ms, base) => base)
+    const headwindObs = withSpyPrices((ms, base) => (ms >= endBarMs ? base * 0.99 : base))
+
+    const spyBarsFor = (obs: typeof neutralObs) =>
+      obs.snapshot.bars
+        .filter((b) => b.symbol === 'SPY')
+        .map((b) => ({
+          symbol: 'SPY',
+          barStartAt: b.eventAt,
+          closePriceMicros: Math.round(b.close * 1_000_000).toString(),
+        }))
+    expect(
+      Result.getOrThrow(equityMacroContext(spyBarsFor(neutralObs), neutralObs.snapshot.manifest.observedAt)).long
+        .multiplierBps,
+    ).toBe(10_000)
+    expect(
+      Result.getOrThrow(equityMacroContext(spyBarsFor(headwindObs), headwindObs.snapshot.manifest.observedAt)).long
+        .multiplierBps,
+    ).toBe(5_000)
+
+    const neutralSelected = Result.getOrThrow(selectJevEntryCandidates(neutralObs, reproduced.inferences, requested))
+    const headwindSelected = Result.getOrThrow(selectJevEntryCandidates(headwindObs, reproduced.inferences, requested))
+    expect(neutralSelected.selected.length).toBeGreaterThan(0)
+    const neutralLong = neutralSelected.selected.find((s) => s.weight > 0)
+    expect(neutralLong).toBeDefined()
+    if (neutralLong !== undefined) {
+      const headwindMatch = headwindSelected.selected.find((s) => s.symbol === neutralLong.symbol)
+      expect(headwindMatch).toBeDefined()
+      if (headwindMatch !== undefined) {
+        expect(BigInt(headwindMatch.exitPlan.maximumQuantityAtoms)).toBeLessThan(
+          BigInt(neutralLong.exitPlan.maximumQuantityAtoms),
+        )
+        expect(headwindMatch.weight).toBeLessThan(neutralLong.weight)
+      }
+    }
   })
 })
