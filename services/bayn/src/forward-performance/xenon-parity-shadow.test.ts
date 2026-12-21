@@ -215,4 +215,43 @@ describe('xenon-parity-shadow', () => {
     expect(gapped.status).toBe('INCOMPLETE')
     expect(gapped.coverageGaps.some((g) => g.startsWith(`MISSING_ACTIVE_BAR:${leg.symbol}:m`))).toBe(true)
   })
+
+  test('marks missing decision-bar evidence as INCOMPLETE and computes comparable round-trip slippage', () => {
+    const history = makeFlatHistory()
+    const empty = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: {},
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    expect(empty.status).toBe('INCOMPLETE')
+    expect(empty.coverageGaps.some((g) => g.startsWith('MISSING_DECISION_BAR:'))).toBe(true)
+
+    const bars = makeSyntheticBars(390)
+    const parity = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '100000000000',
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        liveLegs: [],
+      }),
+    )
+    const challenger = Result.getOrThrow(xenonParityToShadowChallengerReceipt(parity))
+    const legRts = parity.theoreticalLegs.flatMap((leg) => (leg.roundTripBps === null ? [] : [leg.roundTripBps]))
+    expect(challenger.roundTrip.samples).toBe(legRts.length)
+    expect(challenger.roundTrip.meanBps).not.toBeNull()
+    expect(challenger.roundTrip.medianBps).not.toBeNull()
+    const expectedMean = Number((legRts.reduce((a, b) => a + b, 0) / legRts.length).toFixed(6))
+    expect(challenger.roundTrip.meanBps).toBe(expectedMean)
+    // Round-trip reflects entry signal-to-open gap + exit slippage, not just constant 2 * slippageBps.
+    expect(challenger.roundTrip.medianBps).not.toBe(4)
+  })
 })

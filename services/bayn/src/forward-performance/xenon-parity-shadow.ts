@@ -106,6 +106,9 @@ export interface XenonTheoreticalLeg {
   readonly signalPriceMicros: string | null
   readonly entryVsSignalBps: number | null
   readonly exitPriceMicros: string
+  readonly exitBenchmarkMicros: string
+  readonly exitVsBenchmarkBps: number | null
+  readonly roundTripBps: number | null
   readonly grossPnlMicros: string
   readonly feesMicros: string
   readonly netPnlMicros: string
@@ -216,6 +219,7 @@ const closeSimPosition = (
   position: ActiveSimPosition,
   exitMinute: number,
   rawExitPriceMicros: bigint,
+  exitBenchmarkMicros: bigint,
   exitReason: XenonTheoreticalLeg['exitReason'],
   slippageBps: number,
   feeBpsPerSide: number,
@@ -231,14 +235,18 @@ const closeSimPosition = (
   const exitFeeMicros = computeSideFeeMicros(exitNotionalMicros, feeBpsPerSide)
   const feesMicros = entryFeeMicros + exitFeeMicros
   const netPnlMicros = grossPnlMicros - feesMicros
-  const entryVsSignalBps =
+  const entryVsSignalBpsRaw =
     position.signalPriceMicros !== null && position.signalPriceMicros > 0n
-      ? Number(
-          (((isLong ? 1 : -1) * Number(position.entryPriceMicros - position.signalPriceMicros)) /
-            Number(position.signalPriceMicros)) *
-            10_000,
-        )
+      ? (((isLong ? 1 : -1) * Number(position.entryPriceMicros - position.signalPriceMicros)) /
+          Number(position.signalPriceMicros)) *
+        10_000
       : null
+  const exitVsBenchmarkBpsRaw =
+    exitBenchmarkMicros > 0n
+      ? (((isLong ? -1 : 1) * Number(exitPriceMicros - exitBenchmarkMicros)) / Number(exitBenchmarkMicros)) * 10_000
+      : null
+  const roundTripBpsRaw =
+    entryVsSignalBpsRaw !== null && exitVsBenchmarkBpsRaw !== null ? entryVsSignalBpsRaw + exitVsBenchmarkBpsRaw : null
   return {
     symbol: position.order.symbol,
     side: position.order.side,
@@ -250,8 +258,11 @@ const closeSimPosition = (
     shares: position.shares.toString(),
     entryPriceMicros: position.entryPriceMicros.toString(),
     signalPriceMicros: position.signalPriceMicros?.toString() ?? null,
-    entryVsSignalBps: entryVsSignalBps === null ? null : Number(entryVsSignalBps.toFixed(6)),
+    entryVsSignalBps: entryVsSignalBpsRaw === null ? null : Number(entryVsSignalBpsRaw.toFixed(6)),
     exitPriceMicros: exitPriceMicros.toString(),
+    exitBenchmarkMicros: exitBenchmarkMicros.toString(),
+    exitVsBenchmarkBps: exitVsBenchmarkBpsRaw === null ? null : Number(exitVsBenchmarkBpsRaw.toFixed(6)),
+    roundTripBps: roundTripBpsRaw === null ? null : Number(roundTripBpsRaw.toFixed(6)),
     grossPnlMicros: grossPnlMicros.toString(),
     feesMicros: feesMicros.toString(),
     netPnlMicros: netPnlMicros.toString(),
@@ -354,8 +365,9 @@ export const simulateXenonParityShadow = (
           const fallbackClose = lastKnownClose.get(symbol)
           if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
             coverageGaps.push(`MISSING_FLATTEN_BAR:${symbol}:m${m}`)
+            const fallbackMicros = toMicros(fallbackClose)
             theoreticalLegs.push(
-              closeSimPosition(pos, m, toMicros(fallbackClose), 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
+              closeSimPosition(pos, m, fallbackMicros, fallbackMicros, 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
             )
             openPositions.delete(symbol)
           }
@@ -376,20 +388,22 @@ export const simulateXenonParityShadow = (
           : barOpenMicros > stopMicros
             ? barOpenMicros
             : stopMicros
-        theoreticalLegs.push(closeSimPosition(pos, m, fillBase, 'STOP', input.slippageBps, feeBpsPerSide))
+        theoreticalLegs.push(closeSimPosition(pos, m, fillBase, stopMicros, 'STOP', input.slippageBps, feeBpsPerSide))
         openPositions.delete(symbol)
         continue
       }
       if (m >= flattenMinute) {
+        const closeMicros = toMicros(bar.close)
         theoreticalLegs.push(
-          closeSimPosition(pos, m, toMicros(bar.close), 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
+          closeSimPosition(pos, m, closeMicros, closeMicros, 'EOD_FLATTEN', input.slippageBps, feeBpsPerSide),
         )
         openPositions.delete(symbol)
         continue
       }
       if (m >= pos.exitDeadlineMinute) {
+        const closeMicros = toMicros(bar.close)
         theoreticalLegs.push(
-          closeSimPosition(pos, m, toMicros(bar.close), 'MAX_HOLD', input.slippageBps, feeBpsPerSide),
+          closeSimPosition(pos, m, closeMicros, closeMicros, 'MAX_HOLD', input.slippageBps, feeBpsPerSide),
         )
         openPositions.delete(symbol)
       }
@@ -400,6 +414,18 @@ export const simulateXenonParityShadow = (
     const isDecisionMinute =
       m === 0 || m === 1 || m === 29 || m === policy.p2MidEntryMinute || m === p2ExitMinute || m === flattenMinute
     if (!isDecisionMinute) continue
+
+    const requiresBarCoverage = m === 0 || m === 1 || m === 29 || m === policy.p2MidEntryMinute
+    if (requiresBarCoverage) {
+      for (const meta of symbols) {
+        if (barAt(meta.symbol, m) === null) {
+          coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${m}`)
+        }
+        if (m === policy.p2MidEntryMinute && barAt(meta.symbol, 150) === null) {
+          coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m150`)
+        }
+      }
+    }
 
     const o0 = symbols.map((meta) => barAt(meta.symbol, 0)?.open ?? null)
     const c0 = symbols.map((meta) => barAt(meta.symbol, 0)?.close ?? null)
@@ -436,8 +462,11 @@ export const simulateXenonParityShadow = (
           coverageGaps.push(`MISSING_EXIT_BAR:${order.symbol}:m${m}`)
           continue
         }
+        const exitBenchmark = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : rawExit
         const reason = order.tag === 'F3_W1B_DROP' ? 'F3_W1B_DROP' : order.tag === 'P2_EXIT' ? 'P2_EXIT' : 'EOD_FLATTEN'
-        theoreticalLegs.push(closeSimPosition(active, m + 1, rawExit, reason, input.slippageBps, feeBpsPerSide))
+        theoreticalLegs.push(
+          closeSimPosition(active, m + 1, rawExit, exitBenchmark, reason, input.slippageBps, feeBpsPerSide),
+        )
         openPositions.delete(order.symbol)
         continue
       }
@@ -483,11 +512,13 @@ export const simulateXenonParityShadow = (
     const fallbackClose = lastKnownClose.get(symbol)
     if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
       coverageGaps.push(`FORCE_CLOSE_EOD:${symbol}`)
+      const fallbackMicros = toMicros(fallbackClose)
       theoreticalLegs.push(
         closeSimPosition(
           pos,
           input.totalMinutes - 1,
-          toMicros(fallbackClose),
+          fallbackMicros,
+          fallbackMicros,
           'EOD_FLATTEN',
           input.slippageBps,
           feeBpsPerSide,
@@ -666,11 +697,17 @@ const medianOrNull = (values: readonly number[]): number | null => {
   return lower === undefined || upper === undefined ? null : Number(((lower + upper) / 2).toFixed(6))
 }
 
+const meanOrNull = (values: readonly number[]): number | null =>
+  values.length === 0 ? null : Number((values.reduce((sum, v) => sum + v, 0) / values.length).toFixed(6))
+
 export const xenonParityToShadowChallengerReceipt = (
   receipt: XenonParityShadowReceipt,
 ): Result.Result<XenonShadowChallengerReceipt, { readonly _tag: 'XenonParityError'; readonly message: string }> => {
   const signalSlippages = receipt.theoreticalLegs.flatMap((leg) =>
     leg.entryVsSignalBps === null ? [] : [leg.entryVsSignalBps],
+  )
+  const roundTripSlippages = receipt.theoreticalLegs.flatMap((leg) =>
+    leg.roundTripBps === null ? [] : [leg.roundTripBps],
   )
   const material = {
     schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
@@ -691,9 +728,9 @@ export const xenonParityToShadowChallengerReceipt = (
     entryVsSignalMedianBps: medianOrNull(signalSlippages),
     entryVsReferenceMedianBps: null,
     roundTrip: {
-      samples: receipt.theoreticalLegCount,
-      meanBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps * 2 : null,
-      medianBps: receipt.theoreticalLegCount > 0 ? receipt.slippageBps * 2 : null,
+      samples: roundTripSlippages.length,
+      meanBps: meanOrNull(roundTripSlippages),
+      medianBps: medianOrNull(roundTripSlippages),
     },
   }
   const hashed = canonicalHashV1Result(material)
