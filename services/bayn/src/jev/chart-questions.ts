@@ -86,20 +86,29 @@ export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersio
       ? retainedCompositeChartQuestionPolicy
       : chartQuestionPolicy
 
-export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) =>
+const chartQuestionsCache = new WeakMap<object, Record<string, ReturnType<typeof makeChartQuestions>[string]>>()
+const makeChartQuestions = (policy: ReturnType<typeof chartPolicyFor>) =>
   Object.fromEntries(
     Object.entries(policy.definitions).flatMap(([name, definition]) => [
       [
         `${name}_present`,
         {
-          type: 'noul',
+          type: 'noul' as const,
           instructions: definition.presence,
           ...('criteria' in definition ? { criteria: definition.criteria } : {}),
         },
       ],
-      [`${name}_region`, { type: 'box', instructions: definition.region }],
+      [`${name}_region`, { type: 'box' as const, instructions: definition.region }],
     ]),
   )
+
+export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) => {
+  const cached = chartQuestionsCache.get(policy)
+  if (cached !== undefined) return cached
+  const built = Object.freeze(makeChartQuestions(policy))
+  chartQuestionsCache.set(policy, built)
+  return built
+}
 
 export const chartImageAsset = (chart: NativeChartEvidence) => {
   const reference = `bayn_chart_image_${chart.pngHash}`
@@ -134,22 +143,98 @@ const chartReferencePriceMicros = (
   return funding.bidMicros
 }
 
+interface CachedChartRequestEntry {
+  readonly image: string
+  readonly bars: NativeChartEvidence['bars'] | null
+  readonly prepared: Result.Result.Success<ReturnType<typeof prepareJevRequest>>
+}
+
+const CHART_REQUEST_CACHE_MAX_ENTRIES = 512
+const chartRequestCache = new Map<string, CachedChartRequestEntry>()
+
+const sameVisualBars = (left: NativeChartEvidence['bars'], right: NativeChartEvidence['bars']): boolean => {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]
+    const b = right[i]
+    if (
+      a === undefined ||
+      b === undefined ||
+      a.id !== b.id ||
+      a.timestamp !== b.timestamp ||
+      a.chartLabel !== b.chartLabel ||
+      a.minuteBeforeWindowEnd !== b.minuteBeforeWindowEnd ||
+      !Object.is(a.open, b.open) ||
+      !Object.is(a.high, b.high) ||
+      !Object.is(a.low, b.low) ||
+      !Object.is(a.close, b.close) ||
+      !Object.is(a.volume, b.volume)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+const getCachedChartRequest = (
+  key: string,
+  chart: NativeChartEvidence,
+  checkBars: boolean,
+): CachedChartRequestEntry['prepared'] | undefined => {
+  const entry = chartRequestCache.get(key)
+  if (entry === undefined) return undefined
+  if (entry.image !== chart.image) return undefined
+  if (checkBars && (entry.bars === null || !sameVisualBars(entry.bars, chart.bars))) return undefined
+  chartRequestCache.delete(key)
+  chartRequestCache.set(key, entry)
+  return entry.prepared
+}
+
+const setCachedChartRequest = (
+  key: string,
+  chart: NativeChartEvidence,
+  prepared: CachedChartRequestEntry['prepared'],
+  storeBars: boolean,
+): void => {
+  if (chartRequestCache.has(key)) chartRequestCache.delete(key)
+  else if (chartRequestCache.size >= CHART_REQUEST_CACHE_MAX_ENTRIES) {
+    const oldest = chartRequestCache.keys().next().value
+    if (oldest !== undefined) chartRequestCache.delete(oldest)
+  }
+  chartRequestCache.set(key, {
+    image: chart.image,
+    bars: storeBars ? chart.bars.map((bar) => ({ ...bar })) : null,
+    prepared,
+  })
+}
+
 export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecisionSource) => {
-  const { reference, assets } = chartImageAsset(chart)
-  const policy = chartPolicyFor(protocol)
-  if (hasCompositeEntryProtocol(protocol))
-    return prepareJevRequest({
+  if (hasCompositeEntryProtocol(protocol)) {
+    const policy = chartPolicyFor(protocol)
+    const bidGuide = imagePriceGuide(candleProjection(chart.bars), chartReferencePriceMicros(protocol, funding))
+    const key = `c:${protocol.schemaVersion}:${protocol.model}:${chart.symbol}:${chart.barsHash}:${chart.pngHash}:${bidGuide}`
+    const cached = getCachedChartRequest(key, chart, false)
+    if (cached !== undefined) return Result.succeed(cached)
+    const { reference, assets } = chartImageAsset(chart)
+    const result = prepareJevRequest({
       model: protocol.model,
       state: {
         source: { symbol: chart.symbol },
         chart: reference,
         instructions: policy.instructions,
-        bidGuide: imagePriceGuide(candleProjection(chart.bars), chartReferencePriceMicros(protocol, funding)),
+        bidGuide,
       },
       assets,
       questions: buildChartQuestions(policy),
     })
-  return prepareJevRequest({
+    if (Result.isSuccess(result)) setCachedChartRequest(key, chart, result.success, false)
+    return result
+  }
+  const key = `l:${protocol.schemaVersion}:${protocol.model}:${chart.symbol}:${chart.windowEndAt}:${chart.barsHash}:${chart.pngHash}:${funding.bidMicros}`
+  const cached = getCachedChartRequest(key, chart, true)
+  if (cached !== undefined) return Result.succeed(cached)
+  const { reference, assets } = chartImageAsset(chart)
+  const result = prepareJevRequest({
     model: protocol.model,
     state: {
       instructions,
@@ -166,6 +251,8 @@ export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecision
     assets,
     questions: buildChartQuestions(),
   })
+  if (Result.isSuccess(result)) setCachedChartRequest(key, chart, result.success, true)
+  return result
 }
 
 export type PreparedChartRequest = Result.Result.Success<ReturnType<typeof buildChartJevRequest>>

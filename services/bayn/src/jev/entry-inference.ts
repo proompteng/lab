@@ -181,6 +181,9 @@ export class EntryInferenceError extends Data.TaggedError('EntryInferenceError')
   readonly cause?: unknown
 }> {}
 
+const decodeMacroContext = Schema.decodeUnknownResult(MacroContextSchema)
+const decodeSessionObservedAt = Schema.decodeUnknownOption(Schema.Struct({ observedAt: Schema.String }))
+
 export type EntryInferenceCompletion = {
   readonly handoff: EntryHandoff
   readonly completedAt: string
@@ -236,7 +239,7 @@ export const evaluateEntrySourceFeasibility = (
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
     const macro = hasCompositeEntryProtocol(input.protocol)
-      ? yield* Schema.decodeUnknownResult(MacroContextSchema)(input.numericalState?.['macro'])
+      ? yield* decodeMacroContext(input.numericalState?.['macro'])
       : undefined
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
@@ -346,9 +349,7 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
     const observedAt = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Schema.Struct({ observedAt: Schema.String }))(input.numericalState['session']).pipe(
-        Option.map((session) => session.observedAt),
-      ),
+      decodeSessionObservedAt(input.numericalState['session']).pipe(Option.map((session) => session.observedAt)),
     )
     const cooldownSides = hasPostStopCooldownProtocol(input.protocol) ? (input.funding.postStopCooldownSides ?? []) : []
     const longBlocked = cooldownSides.includes('LONG')

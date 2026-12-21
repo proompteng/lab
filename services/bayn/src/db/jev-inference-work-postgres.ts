@@ -7,6 +7,7 @@ import { KillState } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { decodeJevBatchPlan, JevBatchPlanSchema, JevCandidatePlanStatus } from '../jev/batch'
 import { makeClaimedJevSource } from '../jev/batch-evaluation'
+import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
 import { makeJevDispatch } from '../jev/evaluation'
 import {
   JevInferenceWorkStore,
@@ -314,9 +315,12 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         new Set(row.dispatches.map(({ requestId }) => requestId)).size !== requests.length
       )
         return yield* failure('Claimed inference dispatches do not cover the admitted cohort')
+      if (requests.length > 0)
+        yield* prewarmNativeChartEvidenceBatch(requests.map((request) => request.request.chartSource))
+      const retainedByRequestId = new Map(row.dispatches.map((entry) => [entry.requestId, entry]))
       const dispatches = yield* Effect.forEach(requests, (request) =>
         Effect.gen(function* () {
-          const retained = row.dispatches.find(({ requestId }) => requestId === request.requestId)
+          const retained = retainedByRequestId.get(request.requestId)
           if (retained === undefined) return yield* failure('Claimed inference request is absent from its cohort')
           const dispatch = yield* Effect.fromResult(makeJevDispatch({ request, claimedAt: retained.claimedAt }))
           if (
