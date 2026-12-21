@@ -52,6 +52,7 @@ import { startInferenceWatch } from './restate-entry-inference'
 
 const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
+const recoveryTickStateKey = 'recoveryTick'
 const DeadlineTickInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9]+$/))
 const executionTickSerde = restate.serde.json.schema<ExecutionControllerTick>({
   type: 'object',
@@ -296,7 +297,11 @@ const executionAdvanceRunFailure = (cause: unknown, issuedAt: string): restate.T
   })
 }
 
-type ControllerObjectState = { readonly controller: ExecutionControllerState; readonly deadlineTick: string }
+type ControllerObjectState = {
+  readonly controller: ExecutionControllerState
+  readonly deadlineTick: string
+  readonly recoveryTick: string
+}
 
 const terminal = (message: string): restate.TerminalError =>
   new restate.TerminalError(message, {
@@ -421,6 +426,11 @@ const retireDeadlineTick = async (ctx: restate.ObjectContext<ControllerObjectSta
   )
   ctx.clear(deadlineTickStateKey)
   if (invocationId !== ctx.request().id) ctx.invocation(restate.InvocationIdParser.fromString(invocationId)).cancel()
+}
+
+const retireRecoveryTick = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
+  if ((await ctx.get(recoveryTickStateKey)) === null) return
+  ctx.clear(recoveryTickStateKey)
 }
 
 export const executionControllerTickIdempotencyKey = (epoch: number, sequence: number, attempt: number): string =>
@@ -591,6 +601,8 @@ export const makeBaynExecutionController = (
           } else {
             // A new activation must wake a delayed controller even on the same revision. Bind the probe to this
             // invocation so a previous exhausted probe cannot deduplicate an explicit recovery attempt.
+            const recoveryHash = sha256(ctx.request().id)
+            ctx.set(recoveryTickStateKey, recoveryHash)
             scheduleTick(
               ctx,
               decision.state,
@@ -598,7 +610,7 @@ export const makeBaynExecutionController = (
               0,
               undefined,
               config.sourceRevision,
-              sha256(ctx.request().id),
+              recoveryHash,
               undefined,
             )
             await writeRuntimeLog(runtime, 'info', 'Bayn execution controller scheduled an activation recovery pass', {
@@ -631,6 +643,7 @@ export const makeBaynExecutionController = (
           )
           if (decision._tag === 'Activated') {
             await retireDeadlineTick(ctx)
+            await retireRecoveryTick(ctx)
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -638,6 +651,8 @@ export const makeBaynExecutionController = (
             })
             ctx.set(stateKey, decision.state)
           }
+          const recoveryHash = decision._tag === 'Replayed' ? sha256(ctx.request().id) : undefined
+          if (recoveryHash !== undefined) ctx.set(recoveryTickStateKey, recoveryHash)
           scheduleTick(
             ctx,
             decision.state,
@@ -645,7 +660,7 @@ export const makeBaynExecutionController = (
             0,
             undefined,
             decision._tag === 'Replayed' ? config.sourceRevision : undefined,
-            decision._tag === 'Replayed' ? sha256(ctx.request().id) : undefined,
+            recoveryHash,
             undefined,
           )
           await writeRuntimeLog(runtime, 'info', 'Bayn execution controller rotated', {
@@ -772,7 +787,11 @@ export const makeBaynExecutionController = (
             })
             // A source catch-up is a rollout probe queued alongside the established revision's normal tick. Complete
             // the failed probe without changing state so the established revision remains free to advance.
-            if (tick.sourceCatchUpRevision !== undefined) return
+            if (tick.sourceCatchUpRevision !== undefined) {
+              if (tick.retryWindowHash !== undefined && (await ctx.get(recoveryTickStateKey)) === tick.retryWindowHash)
+                ctx.clear(recoveryTickStateKey)
+              return
+            }
             if (state === null) throw terminal('execution controller state disappeared during retry recovery')
             const currentRecoveryWindow = tick.retryWindowHash === undefined ? 0 : (tick.recoveryWindow ?? 1)
             // Bound each delivery's retries, not the lifetime of recovery. Saturating this diagnostic counter
@@ -804,6 +823,7 @@ export const makeBaynExecutionController = (
           // Only a successful pass replaces the original deadline owner. Failed catch-up probes intentionally
           // leave its established delivery/recovery lineage intact; a normally firing timer never cancels itself.
           await retireDeadlineTick(ctx)
+          await retireRecoveryTick(ctx)
           ctx.set(stateKey, completed)
 
           if (
@@ -1013,8 +1033,8 @@ export const makeBaynExecutionController = (
             )
           }
           if (event.reason === MarketChangeReason.Data) {
-            const state = await readState(ctx)
-            if (state !== null && state.active && ownsControllerState(config, state)) {
+            const [state, recoveryTick] = await Promise.all([readState(ctx), ctx.get(recoveryTickStateKey)])
+            if (recoveryTick === null && state !== null && state.active && ownsControllerState(config, state)) {
               const nowMs = sharedMarketDataWakeNeedsClock(state) ? await ctx.date.now() : 0
               const disposition = decideSharedMarketDataWake(state, nowMs)
               if (disposition._tag === 'Suppressed') return { wake: 'suppressed' }
@@ -1072,6 +1092,7 @@ export const makeBaynExecutionController = (
           )
           if (decision._tag === 'Deactivated') {
             await retireDeadlineTick(ctx)
+            await retireRecoveryTick(ctx)
             ctx.set(stateKey, decision.state)
             await writeRuntimeLog(runtime, 'info', 'Bayn execution controller deactivated', {
               controllerKey: ctx.key,

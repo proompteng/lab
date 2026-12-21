@@ -12,7 +12,7 @@ import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 
 
 import { NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Data, Duration, Effect, Layer, Redacted, Result } from 'effect'
+import { Clock, Config, Data, Duration, Effect, Layer, Queue, Redacted, Result } from 'effect'
 
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
@@ -76,12 +76,12 @@ export const marketHintPacingDelayMs = (ack: MarketChangedAck | undefined, nowMs
   return Math.min(marketHintDeferredMaxPaceMs, remainingMs)
 }
 
-export const publishMarketChange = (
+const sendMarketChange = (
   ingressOrigin: string,
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
   event: MarketChangedWakeup,
   activationToken: Redacted.Redacted<string>,
-): Effect.Effect<void, KafkaMarketFailure> => {
+): Effect.Effect<MarketChangedAck | undefined, KafkaMarketFailure> => {
   if (event.sourceRevision !== config.sourceRevision)
     return Effect.fail(
       new KafkaMarketFailure({
@@ -133,18 +133,118 @@ export const publishMarketChange = (
       cause instanceof KafkaMarketFailure
         ? cause
         : new KafkaMarketFailure({ operation: 'read', message: 'durable market change registration failed', cause }),
-  }).pipe(
-    Effect.flatMap((ack) =>
-      event.reason !== MarketChangeReason.Data
-        ? Effect.void
-        : Effect.gen(function* () {
-            const nowMs = yield* Clock.currentTimeMillis
-            const paceDelayMs = marketHintPacingDelayMs(ack, nowMs)
-            if (paceDelayMs > 0) yield* Effect.sleep(Duration.millis(paceDelayMs))
-          }),
-    ),
-  )
+  })
 }
+
+export const publishMarketChange = (
+  ingressOrigin: string,
+  config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
+  event: MarketChangedWakeup,
+  activationToken: Redacted.Redacted<string>,
+): Effect.Effect<void, KafkaMarketFailure> =>
+  sendMarketChange(ingressOrigin, config, event, activationToken).pipe(Effect.asVoid)
+
+/**
+ * Pace deferred and suppressed Data hints outside the caller's acceptance timeout so
+ * projection acknowledgements and control hints (Startup/Ready/Recovery) never stall.
+ */
+export const makeMarketChangePublisher = (
+  ingressOrigin: string,
+  config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
+  activationToken: Redacted.Redacted<string>,
+) =>
+  Effect.gen(function* () {
+    const flushTrigger = yield* Queue.dropping<void>(1)
+    let paceUntilMs = 0
+    let deferredMode = false
+    let deferredPending: MarketChangedWakeup | undefined
+    let generation = 0
+
+    yield* Effect.forever(
+      Queue.take(flushTrigger).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            while (deferredPending !== undefined && deferredMode) {
+              const waitMs = Math.max(0, paceUntilMs - (yield* Clock.currentTimeMillis))
+              if (waitMs > 0) yield* Effect.sleep(Duration.millis(waitMs))
+              const pending = deferredPending
+              if (pending === undefined || !deferredMode) return
+              deferredPending = undefined
+              const flushGen = generation
+              const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, pending, activationToken))
+              if (flushGen !== generation) continue
+              if (Result.isFailure(result)) {
+                if (result.failure.retryable !== false) {
+                  deferredPending ??= pending
+                  paceUntilMs = (yield* Clock.currentTimeMillis) + marketHintDeferredMaxPaceMs
+                }
+                continue
+              }
+              const nowMs = yield* Clock.currentTimeMillis
+              const paceDelayMs = marketHintPacingDelayMs(result.success, nowMs)
+              if (paceDelayMs > 0) {
+                paceUntilMs = nowMs + paceDelayMs
+                if (result.success?.wake === 'deferred') {
+                  deferredMode = true
+                  deferredPending ??= pending
+                } else {
+                  deferredMode = false
+                  deferredPending = undefined
+                }
+              } else {
+                paceUntilMs = 0
+                deferredMode = false
+              }
+            }
+          }),
+        ),
+      ),
+    ).pipe(Effect.forkScoped)
+
+    return (event: MarketChangedWakeup): Effect.Effect<void, KafkaMarketFailure> => {
+      if (event.reason !== MarketChangeReason.Data) {
+        return Effect.suspend(() => {
+          generation += 1
+          return sendMarketChange(ingressOrigin, config, event, activationToken)
+        }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              paceUntilMs = 0
+              deferredMode = false
+            }),
+          ),
+          Effect.asVoid,
+        )
+      }
+      return Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis
+        if (nowMs < paceUntilMs) {
+          if (deferredMode) deferredPending = event
+          return
+        }
+        generation += 1
+        deferredPending = undefined
+        const ack = yield* sendMarketChange(ingressOrigin, config, event, activationToken)
+        const ackNowMs = yield* Clock.currentTimeMillis
+        const paceDelayMs = marketHintPacingDelayMs(ack, ackNowMs)
+        if (paceDelayMs > 0) {
+          paceUntilMs = ackNowMs + paceDelayMs
+          if (ack?.wake === 'deferred') {
+            deferredMode = true
+            deferredPending = event
+            Queue.offerUnsafe(flushTrigger, undefined)
+          } else {
+            deferredMode = false
+            deferredPending = undefined
+          }
+        } else {
+          paceUntilMs = 0
+          deferredMode = false
+          deferredPending = undefined
+        }
+      })
+    }
+  })
 
 export const withNativeStartupReadiness = (
   handler: (request: Http2ServerRequest, response: Http2ServerResponse) => void,
@@ -264,7 +364,8 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     ),
   )
   yield* acquireRestateHttp2Server(server, port)
-  yield* startMarketWakeups((event) => publishMarketChange(ingressOrigin, config, event, activationToken))
+  const publishMarketEvent = yield* makeMarketChangePublisher(ingressOrigin, config, activationToken)
+  yield* startMarketWakeups(publishMarketEvent)
   yield* Effect.logInfo('Bayn native Restate execution endpoint is listening').pipe(
     Effect.annotateLogs({
       controllerKey: config.controllerKey,

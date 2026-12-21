@@ -167,11 +167,18 @@ const handlers = (controller: ReturnType<typeof makeBaynExecutionController>) =>
   ).object
   return {
     ...object,
+    activate: (context: TestContext, candidate: unknown) =>
+      object.activate(contextWithPrivateState(context), candidate),
     tick: (context: TestContext, candidate: unknown) => object.tick(contextWithPrivateState(context), candidate),
     wake: (context: TestContext, candidate: unknown) => object.wake(contextWithPrivateState(context), candidate),
     rotate: (context: TestContext, candidate: unknown) => object.rotate(contextWithPrivateState(context), candidate),
     deactivate: (context: TestContext, candidate: unknown) =>
       object.deactivate(contextWithPrivateState(context), candidate),
+    marketChanged: (context: ObjectSharedContext, candidate: unknown) =>
+      object.marketChanged(
+        contextWithPrivateState(context as unknown as TestContext) as unknown as ObjectSharedContext,
+        candidate,
+      ),
     activateDeployment: (context: ObjectSharedContext, candidate: unknown) =>
       object.activateDeployment(
         {
@@ -460,7 +467,7 @@ test('marketChanged short-circuits ineligible Data hints without acquiring exclu
   })
   const context = {
     key: controllerKey,
-    get: async () => state,
+    get: async (key: string) => (key === 'controller' ? state : null),
     date: {
       now: async () => {
         clockReads += 1
@@ -525,6 +532,86 @@ test('marketChanged short-circuits ineligible Data hints without acquiring exclu
   expect(await object.marketChanged(context, marketChange(7))).toEqual({ wake: 'forwarded' })
   expect(deliveries).toHaveLength(7)
   expect(clockReads).toBe(3)
+})
+
+test('same-revision activation replay preserves Data hints until the recovery probe completes or exhausts retries', async () => {
+  const deliveries: Delivery[] = []
+  let state: ExecutionControllerState = controllerStateFixture({
+    epoch: activation.epoch,
+    initialSequence: activation.firstSequence,
+    nextSequence: activation.firstSequence,
+    marketEligibleAt: '2026-08-13T18:02:00.000Z',
+    marketDataWakeSuppressed: true,
+  })
+  let invocationId = 'replay-probe'
+  let shouldFail = true
+  const object = controllerFixture(config, {
+    advance: async () => {
+      if (shouldFail) throw new Error('controlled probe failure')
+      return {
+        completedAt: '2026-08-13T18:00:01.000Z',
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 1,
+        },
+      }
+    },
+  })
+  const context = {
+    key: controllerKey,
+    get: async () => state,
+    set: (_key: string, value: ExecutionControllerState) => {
+      state = value
+    },
+    genericSend: (delivery: Delivery) => deliveries.push(delivery),
+    genericCall: async (delivery: Delivery) => deliveries.push(delivery),
+    run: async <A>(_name: string, action: () => Promise<A>) => action(),
+    date: { now: async () => Date.parse('2026-08-13T18:00:00.000Z') },
+    request: () => ({
+      ...invocationRequest(invocationId),
+      headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
+    }),
+  } as unknown as TestContext & ObjectSharedContext
+
+  await object.activate(context, activation)
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(1))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(1)
+
+  // Exhausted catch-up probe clears recoveryTick so future suppressed hints short-circuit again.
+  await object.tick(context, {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: state.epoch,
+    sequence: state.nextSequence,
+    attempt: executionControllerAdvanceMaximumAttempts(true) - 1,
+    sourceCatchUpRevision: sourceRevision,
+    retryWindowHash: sha256('replay-probe'),
+  })
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(2))).toEqual({ wake: 'suppressed' })
+  expect(deliveries).toHaveLength(0)
+
+  // Second replay sets recoveryTick again and successful tick completion clears it.
+  invocationId = 'replay-probe-2'
+  shouldFail = false
+  await object.activate(context, activation)
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(3))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(1)
+  await object.tick(context, {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: state.epoch,
+    sequence: state.nextSequence,
+    attempt: 0,
+    sourceCatchUpRevision: sourceRevision,
+    retryWindowHash: sha256('replay-probe-2'),
+  })
+  // Restore suppressed state to verify recoveryTick was cleared on tick completion (not masked by state change).
+  state = { ...state, marketDataWakeSuppressed: true }
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(4))).toEqual({ wake: 'suppressed' })
+  expect(deliveries).toHaveLength(0)
 })
 
 describe.each(['reconcile', 'containment', 'build-decision', 'authority'] as const)('a failed %s pass', (operation) => {

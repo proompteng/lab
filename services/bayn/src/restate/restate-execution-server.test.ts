@@ -7,6 +7,7 @@ import { ConfigProvider, Effect, Redacted, Result } from 'effect'
 import { restateServicePrefixConfig } from './execution-service-names'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import {
+  makeMarketChangePublisher,
   makeRestateExecutionEndpointHandler,
   marketHintDeferredMaxPaceMs,
   marketHintPacingDelayMs,
@@ -171,7 +172,7 @@ test('parseMarketChangedAck and marketHintPacingDelayMs enforce bounded phase-al
   expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligiblePast }, nowMs)).toBe(0)
 })
 
-test('publishMarketChange paces deferred Data hints to marketEligibleAt without delaying legacy or Recovery hints', async () => {
+test('makeMarketChangePublisher paces deferred and suppressed Data hints outside the acceptance timeout', async () => {
   const producerId = '11111111-1111-4111-8111-111111111111'
   const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
     schemaVersion: 'bayn.execution-wakeup.v1' as const,
@@ -182,7 +183,9 @@ test('publishMarketChange paces deferred Data hints to marketEligibleAt without 
     reason,
     eventId: marketChangedEventId(producerId, sequence),
   })
-  let mode: 'deferred' | 'legacy' = 'deferred'
+  let mode: 'deferred' | 'suppressed' | 'forwarded' = 'suppressed'
+  let eligibleAtMs = 0
+  const calls: Array<{ sequence: number; reason: MarketChangeReason; at: number }> = []
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -190,36 +193,62 @@ test('publishMarketChange paces deferred Data hints to marketEligibleAt without 
           Effect.sync(() =>
             Bun.serve({
               port: 0,
-              fetch: () =>
-                mode === 'deferred'
-                  ? Response.json({
-                      wake: 'deferred',
-                      marketEligibleAt: new Date(Date.now() + 60).toISOString(),
-                    })
-                  : new Response('null'),
+              fetch: async (request) => {
+                const body = (await request.json()) as { sequence: number; reason: MarketChangeReason }
+                calls.push({ sequence: body.sequence, reason: body.reason, at: Date.now() })
+                if (body.reason !== MarketChangeReason.Data) return Response.json({ wake: 'forwarded' })
+                if (mode === 'suppressed') return Response.json({ wake: 'suppressed' })
+                if (mode === 'deferred' && Date.now() < eligibleAtMs) {
+                  return Response.json({
+                    wake: 'deferred',
+                    marketEligibleAt: new Date(eligibleAtMs).toISOString(),
+                  })
+                }
+                return Response.json({ wake: 'forwarded' })
+              },
             }),
           ),
           (server) => Effect.promise(() => server.stop(true)),
         )
         const cfg = { controllerKey, sourceRevision, operationTimeoutMs: 1_000 }
         const token = Redacted.make('fixture-token')
+        const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
 
+        // Suppressed Data hint returns immediately well inside operationTimeoutMs=1000.
         const t0 = Date.now()
-        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(1, MarketChangeReason.Data), token)
-        const deferredElapsed = Date.now() - t0
-        expect(deferredElapsed).toBeGreaterThanOrEqual(45)
-        expect(deferredElapsed).toBeLessThan(marketHintDeferredMaxPaceMs)
+        yield* publish(makeEvent(1, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(Date.now() - t0).toBeLessThan(150)
+        // Burst during suppression is paced with zero extra HTTP calls.
+        yield* publish(makeEvent(2, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(1)
 
-        // Non-Data hints never pace even when the endpoint returns deferred.
-        const t1 = Date.now()
-        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(2, MarketChangeReason.Recovery), token)
-        expect(Date.now() - t1).toBeLessThan(40)
+        // Recovery hint bypasses suppression immediately and clears pacing.
+        yield* publish(makeEvent(3, MarketChangeReason.Recovery)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(2)
+        expect(calls[1]).toMatchObject({ sequence: 3, reason: MarketChangeReason.Recovery })
 
-        // Legacy null responses do not pace.
-        mode = 'legacy'
-        const t2 = Date.now()
-        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(3, MarketChangeReason.Data), token)
-        expect(Date.now() - t2).toBeLessThan(40)
+        // Deferred Data hint returns immediately and flushes the latest conflated event at marketEligibleAt.
+        mode = 'deferred'
+        eligibleAtMs = Date.now() + 70
+        const tDeferred = Date.now()
+        yield* publish(makeEvent(4, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(Date.now() - tDeferred).toBeLessThan(50)
+        yield* publish(makeEvent(5, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(3)
+        // Wait for the background deferred flush to deliver sequence 5 at or after eligibleAtMs.
+        yield* Effect.sleep('120 millis')
+        expect(calls.length).toBeGreaterThanOrEqual(4)
+        const last = calls.at(-1)!
+        expect(last.sequence).toBe(5)
+        expect(last.at).toBeGreaterThanOrEqual(eligibleAtMs - 5)
+
+        // Direct publishMarketChange never sleeps even on suppressed responses.
+        mode = 'suppressed'
+        const tDirect = Date.now()
+        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(6, MarketChangeReason.Data), token).pipe(
+          Effect.timeout('200 millis'),
+        )
+        expect(Date.now() - tDirect).toBeLessThan(150)
       }),
     ),
   )
