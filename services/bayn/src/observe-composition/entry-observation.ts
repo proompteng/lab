@@ -1,3 +1,5 @@
+import { isJevProtocolV58 } from '../jev/protocol-features'
+import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { Effect, Option, Schema } from 'effect'
 
@@ -110,7 +112,9 @@ export const observeChartEntry = (
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead
     >(
-      context.observation,
+      isJevProtocolV58(context.observation.protocol)
+        ? { ...context.observation, xenonHistory: yield* loadXenonHistory(context.sessionDate) }
+        : context.observation,
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
@@ -291,7 +295,8 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV57Document.schemaVersion ||
+  return isJevProtocolV58(context.strategy.definition.parameters) ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV57Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV56Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV55Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV54Document.schemaVersion ||

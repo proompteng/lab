@@ -65,6 +65,13 @@ export interface IntradayAlphaSessionState {
   readonly noiseAreaTakenSymbols?: readonly string[]
 }
 
+export interface XenonWindowFill {
+  readonly cycleId: string
+  readonly symbol: string
+  readonly authorityGenerationHash: string
+  readonly protectionIntentIds: readonly string[]
+}
+
 export class CandidateObservationStore extends Context.Service<
   CandidateObservationStore,
   {
@@ -83,6 +90,10 @@ export class CandidateObservationStore extends Context.Service<
         | 'bayn.intraday-alpha-observation.v3'
         | 'bayn.intraday-alpha-observation.v4'
     }) => Effect.Effect<Option.Option<string>, OperationalError>
+    readonly readXenonWindow?: (input: {
+      readonly cycleId: string
+      readonly rangeEndAt: string
+    }) => Effect.Effect<readonly XenonWindowFill[] | null, OperationalError>
     readonly readIntradayAlphaSessionState?: (input: {
       readonly cycleId: string
       readonly accountId: string

@@ -1,3 +1,4 @@
+import { XenonHistorySchema } from './xenon-history'
 import { Schema } from 'effect'
 
 import { Sha256Schema, UtcInstantSchema } from '../schemas'
@@ -20,6 +21,10 @@ export const JevObservationSchema = Schema.Struct({
   protocol: JevProtocolSchema,
   portfolio: JevPortfolioSchema,
   equityShortEligibility: Schema.optionalKey(Schema.Record(SymbolSchema, EquityShortEligibilitySchema)),
+  xenonHistory: Schema.optionalKey(XenonHistorySchema),
+  xenonFilledSymbols: Schema.optionalKey(
+    Schema.Array(SymbolSchema).check(Schema.isMinLength(1), Schema.isMaxLength(3), Schema.isUnique()),
+  ),
   hftOfiBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, JevHftOfiSymbolBucketsSchema)),
   manifest: Schema.Record(Schema.String, Schema.Unknown),
   rows: Schema.Struct({

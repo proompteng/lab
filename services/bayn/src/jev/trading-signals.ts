@@ -2,7 +2,7 @@ import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
-  isJevProtocolV57OrNewer,
+  isJevProtocolV58,
   usesTimedAlphaFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
@@ -713,14 +713,14 @@ export const jevTradingSignalRequestMaterial = (
         : undefined
     const latestQuote = snapshot.latestQuotes[symbol]
     const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
-    const v57Active = isJevProtocolV57OrNewer(native.protocol)
-    const latestBarForVolume = v57Active
+    const usesVolume = isTradeAnchoredEntryPolicyV2(tradeAnchoredEntryPolicyForProtocol(native.protocol))
+    const latestBarForVolume = usesVolume
       ? indexedBarsBySymbol(snapshot, index)
           .get(symbol)
           ?.byEventMs.get(index.rangeEndMs - 60_000)
       : undefined
-    const v57Trailing5sBucket =
-      v57Active && latestQuote !== undefined && latestTrade !== undefined
+    const trailing5sTradeBucket =
+      usesVolume && latestQuote !== undefined && latestTrade !== undefined
         ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
         : undefined
     const tradeAnchoredContext =
@@ -743,10 +743,10 @@ export const jevTradingSignalRequestMaterial = (
               eventAt: latestTrade.eventAt,
               ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
             },
-            ...(v57Active && latestBarForVolume !== undefined
+            ...(latestBarForVolume !== undefined
               ? { prior1mVolumeShares: prior1mBarVolumeWholeShares(latestBarForVolume.volume) }
               : {}),
-            ...(v57Trailing5sBucket === undefined ? {} : { trailing5sTradeBucket: v57Trailing5sBucket }),
+            ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
           }
         : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
@@ -926,6 +926,10 @@ const batchFromObservation = (
           )
         : undefined
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
+    const deterministic =
+      planVersion === JevBatchPlanVersion.V8 &&
+      observation.portfolio.purpose === JevPurpose.Entry &&
+      isJevProtocolV58(protocol)
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -949,6 +953,7 @@ const batchFromObservation = (
         continue
       }
       if (
+        !deterministic &&
         planVersion === JevBatchPlanVersion.V8 &&
         observation.portfolio.purpose === JevPurpose.Entry &&
         hasCompositeEntryProtocol(protocol) &&
@@ -966,12 +971,14 @@ const batchFromObservation = (
         })
         continue
       }
-      const prepared = yield* requestFromSnapshot(
-        snapshot,
-        symbol,
-        observation,
-        planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
-      )
+      const prepared = deterministic
+        ? undefined
+        : yield* requestFromSnapshot(
+            snapshot,
+            symbol,
+            observation,
+            planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
+          )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
         if (hasPostStopCooldownProtocol(protocol)) {
           const cooldownSides = symbolPostStopCooldownSides(
@@ -1002,6 +1009,8 @@ const batchFromObservation = (
           }
         }
         const quote = snapshot.latestQuotes[symbol]
+        if (quote === undefined && deterministic)
+          return yield* unavailable('Xenon requires a current quote for each available candidate')
         if (quote !== undefined) {
           const entryExclusion =
             usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
@@ -1024,6 +1033,15 @@ const batchFromObservation = (
             continue
           }
         }
+      }
+      if (prepared === undefined) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.DeterministicSignal,
+          message: 'Xenon computes this signal directly from the recorded observation without provider inference',
+        })
+        continue
       }
       const request = yield* prepareJevEvaluationRequest(
         {

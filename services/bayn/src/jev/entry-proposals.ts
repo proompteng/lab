@@ -8,7 +8,7 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { isJevProtocolV57OrNewer, usesTimedAlphaFilter } from './protocol-features'
+import { isJevProtocolV57, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
@@ -939,8 +939,8 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
                   quote: context.quote,
                   freshTrade: context.freshTrade,
                   completedBarClosePriceMicros: barClose,
-                  ...(isJevProtocolV57OrNewer(protocol) ? { prior1mVolumeShares } : {}),
-                  ...(isJevProtocolV57OrNewer(protocol) && context.trailing5sTradeBucket !== undefined
+                  ...(isJevProtocolV57(protocol) ? { prior1mVolumeShares } : {}),
+                  ...(isJevProtocolV57(protocol) && context.trailing5sTradeBucket !== undefined
                     ? { trailing5sTradeBucket: context.trailing5sTradeBucket }
                     : {}),
                 },

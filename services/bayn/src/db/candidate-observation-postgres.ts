@@ -7,12 +7,12 @@ import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
-import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
-import { jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV58Identity, jevBehaviorHash } from '../jev/protocol'
 import {
   alphaObservationVersion,
   decodeIntradayAlphaPolicy,
@@ -126,6 +126,29 @@ export const recordReproducedJevObservation = (
   )
 }
 
+const entryWindowCycleIds = (sql: PgClient.PgClient, cycleId: string) => sql`
+  SELECT previous.cycle_id FROM autonomous_cycles AS current
+  JOIN autonomous_cycles AS previous ON (
+    previous.cycle_id = current.cycle_id OR (
+      previous.schema_version = current.schema_version AND
+      previous.identity_schema_version = current.identity_schema_version AND
+      previous.strategy_name = current.strategy_name AND
+      previous.strategy_protocol_hash = current.strategy_protocol_hash AND
+      previous.qualification_run_id = current.qualification_run_id AND
+      previous.account_id = current.account_id AND
+      previous.execution_policy_hash = current.execution_policy_hash AND
+      previous.execution_calendar_schema_version = current.execution_calendar_schema_version AND
+      previous.execution_calendar_source = current.execution_calendar_source AND (
+        (current.execution_calendar_schema_version = ${continuousMarketHours.schemaVersion} AND
+         current.execution_calendar_source = ${continuousMarketHours.source}) OR (
+          previous.execution_calendar_hash = current.execution_calendar_hash AND
+          previous.execution_session_date = current.execution_session_date
+        )
+      )
+    )
+  ) WHERE current.cycle_id = ${cycleId}
+`
+
 export const latestJevObservationWindowQuery = (
   sql: PgClient.PgClient,
   { cycleId, purpose, schemaVersion }: Parameters<CandidateObservationStore['Service']['latestJevWindowEnd']>[0],
@@ -155,26 +178,7 @@ export const latestJevObservationWindowQuery = (
             AND observation.payload #>> '{portfolio,purpose}' = ${purpose}
             AND observation.payload #>> '{manifest,rangeEndAt}' IS NOT NULL
             AND observation.cycle_id = ANY(ARRAY(
-              SELECT previous.cycle_id FROM autonomous_cycles AS current
-              JOIN autonomous_cycles AS previous ON (
-                previous.cycle_id = current.cycle_id OR (
-                  previous.schema_version = current.schema_version AND
-                  previous.identity_schema_version = current.identity_schema_version AND
-                  previous.strategy_name = current.strategy_name AND
-                  previous.strategy_protocol_hash = current.strategy_protocol_hash AND
-                  previous.qualification_run_id = current.qualification_run_id AND
-                  previous.account_id = current.account_id AND
-                  previous.execution_policy_hash = current.execution_policy_hash AND
-                  previous.execution_calendar_schema_version = current.execution_calendar_schema_version AND
-                  previous.execution_calendar_source = current.execution_calendar_source AND (
-                    (current.execution_calendar_schema_version = ${continuousMarketHours.schemaVersion} AND
-                     current.execution_calendar_source = ${continuousMarketHours.source}) OR (
-                      previous.execution_calendar_hash = current.execution_calendar_hash AND
-                      previous.execution_session_date = current.execution_session_date
-                    )
-                  )
-                )
-              ) WHERE current.cycle_id = ${cycleId}
+              ${entryWindowCycleIds(sql, cycleId)}
             ))
           ORDER BY observation.payload #>> '{manifest,rangeEndAt}' DESC LIMIT 1
         ) AS latest
@@ -198,6 +202,69 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             component: 'database',
             operation: 'candidate-observation',
             message: 'Could not read the prior Jev observation window',
+            cause,
+          }),
+        ),
+      ),
+    readXenonWindow: ({ cycleId, rangeEndAt }) =>
+      Effect.gen(function* () {
+        const rows = yield* Schema.decodeUnknownEffect(
+          Schema.Array(
+            Schema.Struct({
+              cycleId: Sha256Schema,
+              authorityGenerationHash: Sha256Schema,
+              symbol: Schema.NullOr(SymbolSchema),
+              protectionIntentIds: Schema.Array(Sha256Schema),
+            }),
+          ),
+          strictParseOptions,
+        )(
+          yield* sql`
+          SELECT c.cycle_id AS "cycleId", o.payload->>'authorityGenerationHash' AS "authorityGenerationHash",
+            entry.symbol,
+            ARRAY(
+              SELECT i.intent_id FROM intents i
+              WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
+                AND (i.protection->>'_tag' IN ('Bracket','EquityShortBracket')
+                     OR i.protection->>'entryDecisionHash' = c.decision_hash)
+            ) AS "protectionIntentIds"
+          FROM intraday_candidate_observations o
+          JOIN autonomous_cycles c ON c.cycle_id = o.cycle_id
+          LEFT JOIN autonomous_cycle_shadow_decisions d
+            ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
+            AND c.state = 'ACTIVE' AND d.document->>'mode' = 'PAPER'
+            AND d.document #>> '{strategyDecision,evidence,batchPlan,observationHash}' = o.content_hash
+          LEFT JOIN intents entry
+            ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
+            AND d.document->'orderedIntentIds' ? entry.intent_id
+            AND entry.symbol = d.document #>> '{strategyDecision,selectedSymbols,0}'
+            AND entry.authority_generation_hash = o.payload->>'authorityGenerationHash'
+            AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
+                         AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
+          WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, cycleId)}))
+            AND c.strategy_protocol_hash = ${candidateJevProtocolV58Identity.protocolHash}
+            AND o.payload->>'schemaVersion' = 'bayn.jev-observation.v1'
+            AND o.payload #>> '{portfolio,purpose}' = 'ENTRY'
+            AND o.payload #>> '{manifest,rangeEndAt}' = ${rangeEndAt}
+            AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz -
+                (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (interval '2 minutes', interval '181 minutes')
+          ORDER BY c.cycle_id
+        `,
+        )
+        const fills = rows.flatMap((row) =>
+          row.symbol === null || row.protectionIntentIds.length === 0 ? [] : [{ ...row, symbol: row.symbol }],
+        )
+        return fills.length > 0 &&
+          fills.length === rows.length &&
+          new Set(fills.map((fill) => fill.symbol)).size === fills.length
+          ? fills
+          : null
+      }).pipe(
+        Effect.mapError((cause) =>
+          operationalError({
+            component: 'database',
+            operation: 'candidate-observation',
+            message: 'Could not verify previous Xenon entry fills for this window',
             cause,
           }),
         ),

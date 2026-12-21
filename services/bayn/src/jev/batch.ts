@@ -43,6 +43,7 @@ export enum JevSourceExclusion {
 }
 
 export enum JevEntryExclusion {
+  DeterministicSignal = 'deterministic-signal',
   Spread = 'spread',
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
@@ -480,6 +481,11 @@ export const usablePreparedJevBatchInferences = (
     }
     if (
       inferences.length === 0 &&
+      !plan.candidates.some(
+        (candidate) =>
+          candidate.status === JevCandidatePlanStatus.Excluded &&
+          candidate.reason === JevEntryExclusion.DeterministicSignal,
+      ) &&
       !plan.candidates.every(
         (candidate) =>
           candidate.status === JevCandidatePlanStatus.Excluded &&

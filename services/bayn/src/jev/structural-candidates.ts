@@ -373,19 +373,22 @@ const stopTouchedAfterIndex = (
   return false
 }
 
-const makeCandidateId = (material: {
-  readonly symbol: string
-  readonly decisionTimeMs: number
-  readonly setup: StructuralSetupKind
-  readonly anchorStartBarId: string
-  readonly anchorEndBarId: string
-  readonly targetBarId: string | null
-  readonly stopPriceMicros: string
-  readonly targetPriceMicros: string
-  readonly referencePriceMicros: string
-}): Result.Result<string, JevContractError> =>
-  canonicalHashV1Result(material).pipe(
+type CandidateLevels = Omit<DeterministicStructuralCandidate, 'candidateId'>
+
+const identifyCandidate = (candidate: CandidateLevels, decisionTimeMs: number) =>
+  canonicalHashV1Result({
+    symbol: candidate.symbol,
+    decisionTimeMs,
+    setup: candidate.setup,
+    anchorStartBarId: candidate.anchorStartBarId,
+    anchorEndBarId: candidate.anchorEndBarId,
+    targetBarId: candidate.targetBarId,
+    stopPriceMicros: candidate.stopPriceMicros.toString(),
+    targetPriceMicros: candidate.targetPriceMicros.toString(),
+    referencePriceMicros: candidate.referencePriceMicros.toString(),
+  }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Unable to hash structural candidate', cause })),
+    Result.map((candidateId) => ({ candidateId, ...candidate })),
   )
 
 const latestCloseRelationToStructure = (
@@ -571,7 +574,7 @@ export const extractDeterministicStructuralCandidates = (input: {
 
     // 1. SUPPORT_RECOVERY (LONG): strict 3-bar swing low below long reference price, unbroken, unobstructed resistance target.
     type SupportScore = {
-      readonly candidate: DeterministicStructuralCandidate
+      readonly candidate: CandidateLevels
       readonly touches: number
       readonly age: number
       readonly rrBps: bigint
@@ -628,19 +631,7 @@ export const extractDeterministicStructuralCandidates = (input: {
           continue
         }
         const rewardRiskBps = (targetDistanceMicros * BPS_SCALE) / stopDistanceMicros
-        const candidateId = yield* makeCandidateId({
-          symbol: input.symbol,
-          decisionTimeMs: input.decisionTimeMs,
-          setup: 'SUPPORT_RECOVERY',
-          anchorStartBarId: anchor.id,
-          anchorEndBarId: anchor.id,
-          targetBarId: resBar.id,
-          stopPriceMicros: stopPriceMicros.toString(),
-          targetPriceMicros: targetPriceMicros.toString(),
-          referencePriceMicros: input.longReferencePriceMicros.toString(),
-        })
-        const cand: DeterministicStructuralCandidate = {
-          candidateId,
+        const cand: CandidateLevels = {
           symbol: input.symbol,
           setup: 'SUPPORT_RECOVERY',
           direction: 'LONG',
@@ -701,11 +692,11 @@ export const extractDeterministicStructuralCandidates = (input: {
         }
       }
     }
-    if (bestSupport !== null) candidates.push(bestSupport.candidate)
+    if (bestSupport !== null) candidates.push(yield* identifyCandidate(bestSupport.candidate, input.decisionTimeMs))
 
     // 2. BASE_BREAKOUT (LONG): tight contiguous overlapping consolidation base with breakout close above base high.
     type BaseScore = {
-      readonly candidate: DeterministicStructuralCandidate
+      readonly candidate: CandidateLevels
       readonly baseWidthBps: bigint
       readonly age: number
       readonly rrBps: bigint
@@ -789,19 +780,7 @@ export const extractDeterministicStructuralCandidates = (input: {
           const rewardRiskBps = (targetDistanceMicros * BPS_SCALE) / stopDistanceMicros
           const baseWidthBps = (baseHeight * BPS_SCALE) / baseLow
           const barsSinceAnchor = n - 1 - end
-          const candidateId = yield* makeCandidateId({
-            symbol: input.symbol,
-            decisionTimeMs: input.decisionTimeMs,
-            setup: 'BASE_BREAKOUT',
-            anchorStartBarId: firstBar.id,
-            anchorEndBarId: curBar.id,
-            targetBarId: null,
-            stopPriceMicros: stopPriceMicros.toString(),
-            targetPriceMicros: targetPriceMicros.toString(),
-            referencePriceMicros: input.longReferencePriceMicros.toString(),
-          })
-          const cand: DeterministicStructuralCandidate = {
-            candidateId,
+          const cand: CandidateLevels = {
             symbol: input.symbol,
             setup: 'BASE_BREAKOUT',
             direction: 'LONG',
@@ -859,12 +838,12 @@ export const extractDeterministicStructuralCandidates = (input: {
         }
       }
     }
-    if (bestBase !== null) candidates.push(bestBase.candidate)
+    if (bestBase !== null) candidates.push(yield* identifyCandidate(bestBase.candidate, input.decisionTimeMs))
 
     // 3. RESISTANCE_REJECTION (SHORT): strict 3-bar swing high above short reference price, unbroken, unobstructed support target.
     if (allowShort) {
       type ResistanceScore = {
-        readonly candidate: DeterministicStructuralCandidate
+        readonly candidate: CandidateLevels
         readonly touches: number
         readonly age: number
         readonly rrBps: bigint
@@ -917,19 +896,7 @@ export const extractDeterministicStructuralCandidates = (input: {
           }
 
           const rewardRiskBps = (targetDistanceMicros * BPS_SCALE) / stopDistanceMicros
-          const candidateId = yield* makeCandidateId({
-            symbol: input.symbol,
-            decisionTimeMs: input.decisionTimeMs,
-            setup: 'RESISTANCE_REJECTION',
-            anchorStartBarId: anchor.id,
-            anchorEndBarId: anchor.id,
-            targetBarId: supBar.id,
-            stopPriceMicros: stopPriceMicros.toString(),
-            targetPriceMicros: targetPriceMicros.toString(),
-            referencePriceMicros: shortRefMicros.toString(),
-          })
-          const cand: DeterministicStructuralCandidate = {
-            candidateId,
+          const cand: CandidateLevels = {
             symbol: input.symbol,
             setup: 'RESISTANCE_REJECTION',
             direction: 'SHORT',
@@ -990,7 +957,8 @@ export const extractDeterministicStructuralCandidates = (input: {
           }
         }
       }
-      if (bestResistance !== null) candidates.push(bestResistance.candidate)
+      if (bestResistance !== null)
+        candidates.push(yield* identifyCandidate(bestResistance.candidate, input.decisionTimeMs))
     }
 
     return {
