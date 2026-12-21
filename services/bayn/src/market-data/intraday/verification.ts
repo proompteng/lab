@@ -298,7 +298,9 @@ const validateQuery = (
       ? marketHistoryMinutes[MarketKind.Crypto]
       : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
         ? 45
-        : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
+        : request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
           ? equitySessionHistoryMinutes
           : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
@@ -384,6 +386,15 @@ const validateQuery = (
       epoch(request.rangeEndAt) - epoch(request.rangeStartAt) !== minuteMs)
   )
     return Result.fail(failure('request', 'position checkpoint requires one completed IEX minute and symbol'))
+  if (
+    request.purpose === IntradaySnapshotPurpose.BreadthRegime &&
+    (request.feed !== 'iex' ||
+      requestedSymbols.length === 0 ||
+      observed < end ||
+      request.candidateEvidencePolicy !== undefined ||
+      request.benchmarkEvidencePolicy !== undefined)
+  )
+    return Result.fail(failure('request', 'breadth regime requires completed IEX bars without candidate policies'))
   if (
     request.candidateEvidencePolicy !== undefined &&
     (!Object.values(IntradayCandidateEvidencePolicy).includes(request.candidateEvidencePolicy) ||
@@ -991,7 +1002,12 @@ export const latestQuotes = (
   const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
   const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
   for (const symbol of intradaySnapshotSymbols(request)) {
-    if (usesCompletedBarBenchmark(request, symbol) || usesOptionalSpyBars(request, symbol)) continue
+    if (
+      request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+      usesCompletedBarBenchmark(request, symbol) ||
+      usesOptionalSpyBars(request, symbol)
+    )
+      continue
     const quote = latest[symbol]
     const trade = latestTrades[symbol]
     const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)

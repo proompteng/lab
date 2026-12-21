@@ -48,6 +48,8 @@ import {
   candidateJevProtocolV53Identity,
   candidateJevProtocolV54Document,
   candidateJevProtocolV54Identity,
+  candidateJevProtocolV55Document,
+  candidateJevProtocolV55Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -65,6 +67,10 @@ import {
   equityAlphaFilterPolicyForProtocol,
   equityMacroContext,
   equityRiskParityMode,
+  executionRiskParityMode,
+  flowExhaustionGatePolicyForProtocol,
+  intradayRegimePolicyForProtocol,
+  probabilityCalibrationPolicyForProtocol,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
   targetExtensionMultiplierBpsForProtocol,
@@ -102,6 +108,14 @@ import {
   v54MaximumSymbolWeight,
   v54PortfolioRiskPolicy,
   v54RiskParityPolicy,
+  v55EquityPolicyHash,
+  v55ExecutionRiskParityPolicy,
+  v55HorizonMinutes,
+  v55MaximumGrossWeight,
+  v55MaximumHoldingMinutes,
+  v55MaximumPositions,
+  v55MaximumSymbolWeight,
+  v55UnchokedExitPolicy,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
   MacroContextSchema,
@@ -871,8 +885,8 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
   expect(equityRiskParityMode(decodedV51)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
   expect(equityRiskParityMode(protocol)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
   expect(bePolicyForProtocol(decodedV52)).toEqual(v52Be20Policy)
-  expect(bePolicyForProtocol(decodedV51).ratchet.triggerBps).toBe(30)
-  expect(bePolicyForProtocol(protocol).ratchet.triggerBps).toBe(30)
+  expect(bePolicyForProtocol(decodedV51).ratchet).toEqual({ kind: 'FIXED_BPS', triggerBps: 30 })
+  expect(bePolicyForProtocol(protocol).ratchet).toEqual({ kind: 'FIXED_BPS', triggerBps: 30 })
   expect(tradeAnchoredEntryPolicyForProtocol(decodedV52)).toEqual(v52TradeAnchoredEntryPolicy)
   expect(tradeAnchoredEntryPolicyForProtocol(decodedV52).maximumTradeToBarCloseDriftBps).toBe(25)
   expect(tradeAnchoredEntryPolicyForProtocol(decodedV51).maximumDisplayedIexSpreadBps).toBe(50)
@@ -2482,4 +2496,30 @@ test('v54 W4 protocol preserves locked v53 identity, applies W4 + wideStop90 + D
   const v54Disp = makeTouchedHandoff(candidateJevProtocolV54Document)
   expect(v53Disp.status).toBe('READY')
   expect(v54Disp.status).toBe('NO_FUNDED_PROPOSALS')
+
+  // v55 Wave 3 live S4 identity and wired module policy bindings.
+  const decodedV55 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV55Document))
+  expect(candidateJevProtocolV55Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v55',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    parameterHash: '7d403d104f3e1a5b5b4776b6231fe42ad37ac6da636a2798387f133a5d3ae3cb',
+    equityPolicyHash: v55EquityPolicyHash,
+    protocolHash: '1e10764aa9574a8b6bee8ef89031e0e74c7c80fe2588de0ecdca6f458cd16d21',
+  })
+  expect(decodedV55.horizonMinutes).toBe(v55HorizonMinutes)
+  expect(decodedV55.maximumHoldingMinutes).toBe(v55MaximumHoldingMinutes)
+  expect(decodedV55.maximumPositions).toBe(v55MaximumPositions)
+  expect(decodedV55.maximumGrossWeight).toBe(v55MaximumGrossWeight)
+  expect(decodedV55.maximumSymbolWeight).toBe(v55MaximumSymbolWeight)
+  expect(decodedV55.candidateSymbols).toContain('MU')
+  expect(decodedV55.candidateSymbols).toHaveLength(17)
+  expect(bePolicyForProtocol(decodedV55)).toEqual(v55UnchokedExitPolicy)
+  expect(bePolicyForProtocol(decodedV55).ratchet).toEqual({ kind: 'DISABLED' })
+  expect(bePolicyForProtocol(decodedV55).maximumHoldingMinutes).toBe(385)
+  expect(equityRiskParityMode(decodedV55)).toEqual({ mode: 'risk-parity', policy: v54RiskParityPolicy })
+  expect(executionRiskParityMode(decodedV55)).toEqual({ mode: 'risk-parity', policy: v55ExecutionRiskParityPolicy })
+  expect(portfolioRiskPolicyForProtocol(decodedV55)).toEqual(v54PortfolioRiskPolicy)
+  expect(probabilityCalibrationPolicyForProtocol(decodedV55)).toBeDefined()
+  expect(flowExhaustionGatePolicyForProtocol(decodedV55)).toBeDefined()
+  expect(intradayRegimePolicyForProtocol(decodedV55)).toBeDefined()
 })

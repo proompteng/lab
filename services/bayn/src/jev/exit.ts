@@ -1,5 +1,5 @@
-import { hasCompositeEntryProtocol, hasVerifiedStopProtocol } from './protocol-features'
-import { exchangeSessions } from '../market-hours'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isJevProtocolV55OrNewer } from './protocol-features'
+import { exchangeSessions, regularEquitySessions } from '../market-hours'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
@@ -23,6 +23,9 @@ import type { JevStrategyExitPlan } from './strategy-exit-plan'
 import { JevProtocolSchema } from './protocol'
 import { isIntradayAlphaExitPlan, isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/constants'
+import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
+import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
+import { computeSnapshotBreadth } from './v55-gates'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -30,12 +33,18 @@ export enum JevExitReason {
   ProtectiveStop = 'PROTECTIVE_STOP',
   ProtectionReleased = 'PROTECTION_RELEASED',
   OppositeBandExit = 'OPPOSITE_BAND_EXIT',
+  RegimeFlipExit = 'REGIME_FLIP_EXIT',
 }
 
 const TriggerSchema = Schema.Union([
   Schema.Struct({ reason: Schema.Literals([JevExitReason.MaximumHold, JevExitReason.ProtectionReleased]) }),
   Schema.Struct({
-    reason: Schema.Literals([JevExitReason.ProtectiveStop, JevExitReason.ProfitTarget, JevExitReason.OppositeBandExit]),
+    reason: Schema.Literals([
+      JevExitReason.ProtectiveStop,
+      JevExitReason.ProfitTarget,
+      JevExitReason.OppositeBandExit,
+      JevExitReason.RegimeFlipExit,
+    ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
   }),
@@ -294,6 +303,66 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
       case JevExitReason.MaximumHold:
         if (now < Date.parse(exitAt)) return yield* invalid('The entry-bound timed exit is not due')
         break
+      case JevExitReason.RegimeFlipExit: {
+        const regimePolicy =
+          protocol.schemaVersion === undefined
+            ? undefined
+            : intradayRegimePolicyForProtocol({ schemaVersion: protocol.schemaVersion })
+        if (
+          protocol.schemaVersion === undefined ||
+          !isJevProtocolV55OrNewer({ schemaVersion: protocol.schemaVersion }) ||
+          regimePolicy === undefined ||
+          isIntradayAlphaExitPlan(entryPlan)
+        )
+          return yield* invalid('Regime-flip exit requires an active v55 equity position')
+        const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
+        const m = snapshot.manifest
+        const market = jevMarketForSymbol(
+          position.symbol,
+          protocol.marketProfiles?.find((profile) => profile.feed === m.feed)?.universeId ?? m.universeId,
+        )
+        const regularSession = isContinuousMarket(m.calendar)
+          ? undefined
+          : regularEquitySessions(m.calendar).find(({ date }) => date === evidence.sessionDate)
+        const minuteEnd = Math.floor(now / 60_000) * 60_000
+        const expectedSymbols = [...protocol.candidateSymbols].sort()
+        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
+        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        if (
+          firstFill === undefined ||
+          regularSession === undefined ||
+          m.purpose !== IntradaySnapshotPurpose.BreadthRegime ||
+          m.observedAt !== evidence.observedAt ||
+          m.sessionDate !== evidence.sessionDate ||
+          m.feed !== market.feed ||
+          m.delayClass !== market.delayClass ||
+          m.universeId !== market.universeId ||
+          m.universeSymbolHash !== market.universeSymbolHash ||
+          !equal(m.universe, market.universe) ||
+          !equal(m.sourceTopics, market.sourceTopics) ||
+          !equal(m.symbols, expectedSymbols) ||
+          m.rangeStartAt !== regularSession.openAt ||
+          Date.parse(m.rangeEndAt) !== minuteEnd ||
+          Date.parse(m.rangeEndAt) <= Date.parse(firstFill.occurredAt) ||
+          evidence.observedAt >= regularSession.closeAt
+        )
+          return yield* invalid('Regime-flip exit requires a fresh post-fill full-session IEX breadth snapshot')
+        const breadth = yield* computeSnapshotBreadth({
+          bars: snapshot.bars,
+          allowedSymbols: expectedSymbols,
+          sessionOpenAt: regularSession.openAt,
+          observedAt: m.rangeEndAt,
+          policy: regimePolicy,
+        })
+        const flip = yield* evaluateIntradayRegimeFlipExit({
+          side: isShortExitPlan(entryPlan) ? IntradayRegimeSide.Short : IntradayRegimeSide.Long,
+          snapshot: breadth,
+          policy: regimePolicy,
+        })
+        if (!flip.shouldExit)
+          return yield* invalid('Intraday breadth regime has not flipped below its protective exit threshold')
+        break
+      }
       case JevExitReason.ProtectiveStop:
       case JevExitReason.ProfitTarget:
       case JevExitReason.OppositeBandExit: {

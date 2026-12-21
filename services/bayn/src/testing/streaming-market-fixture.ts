@@ -146,8 +146,12 @@ export const streamingFixtureFromRaw = (
   ))
     projection = incorporateRecordedMarketValue(projection, record, universe, observed)
   let offset = 0
+  const expectedFeatureStartMs = Math.max(
+    Date.parse(request.rangeEndAt) - 30 * 60_000,
+    Date.parse(request.rangeStartAt),
+  )
   for (const symbol of request.purpose === undefined ? (request.symbols ?? []) : []) {
-    const bars = raw.bars.filter((bar) => bar.symbol === symbol)
+    const bars = raw.bars.filter((bar) => bar.symbol === symbol && Date.parse(bar.eventAt) >= expectedFeatureStartMs)
     if (bars.length === 0 || !bars.some((bar) => Date.parse(bar.eventAt) === Date.parse(request.rangeEndAt) - 60_000))
       continue
     const material = {
@@ -162,7 +166,7 @@ export const streamingFixtureFromRaw = (
       symbol,
       sessionDate: request.sessionDate,
       sessionPolicy: MarketFeatureSessionPolicy.IexClockSegments,
-      windowStartMs: Date.parse(request.rangeStartAt),
+      windowStartMs: expectedFeatureStartMs,
       windowEndMs: Date.parse(request.rangeEndAt),
       inputs: bars.map((bar) => ({
         eventTimeNanos: intradayInstantNanos(bar.eventAt).toString(),

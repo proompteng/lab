@@ -76,7 +76,7 @@ const ProposalMaterial = Schema.Struct({
   chartAssessmentsHash: Sha256Schema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,
-  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   maximumEntryPriceMicros: Price,
   stopPriceMicros: Price,
   stopLimitPriceMicros: Price,

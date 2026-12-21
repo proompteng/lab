@@ -12,6 +12,8 @@ import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from '../market-hours'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import { isJevProtocolV55OrNewer } from '../jev/protocol-features'
+import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevObservation } from '../jev/observation'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
@@ -24,10 +26,19 @@ export const makePersistenceDocumentFixture = (
   protocolDocument: unknown = defaultJevProtocolDocument,
 ) =>
   Effect.gen(function* () {
+    const isV55 =
+      typeof protocolDocument === 'object' &&
+      protocolDocument !== null &&
+      'schemaVersion' in protocolDocument &&
+      typeof protocolDocument.schemaVersion === 'string' &&
+      isJevProtocolV55OrNewer({ schemaVersion: protocolDocument.schemaVersion })
+    const v55Returns = isV55
+      ? Object.fromEntries(v52CandidateSymbols.map((sym) => [sym, short ? -0.002 : 0.002]))
+      : undefined
     const shortFixture = short ? Result.getOrThrow(shortNativeEntryFixture(accountId, protocolDocument)) : undefined
     const native =
       shortFixture === undefined
-        ? nativeJevFixture(JevPurpose.Entry, undefined, accountId, protocolDocument)
+        ? nativeJevFixture(JevPurpose.Entry, undefined, accountId, protocolDocument, undefined, v55Returns)
         : {
             ...shortFixture,
             observation: {
@@ -37,9 +48,16 @@ export const makePersistenceDocumentFixture = (
           }
     const evidence = shortFixture?.evidence ?? nativeJevDecisionEvidence(native)
     const target = Result.getOrThrow(decideJevEntry(evidence))
-    const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...query } = native.query
+    const {
+      candidateEvidencePolicy: _candidates,
+      candidateSymbols: _symbols,
+      benchmarkEvidencePolicy: _benchPolicy,
+      benchmarkSymbols: _benchSymbols,
+      ...query
+    } = native.query
     const pricing = streamingFixtureFromRaw(native.snapshot, {
       ...query,
+      rangeStartAt: new Date(Date.parse(query.rangeEndAt) - 60_000).toISOString(),
       observedAt: target.decidedAt,
       symbols: target.selectedSymbols,
       purpose: IntradaySnapshotPurpose.EntryPricing,

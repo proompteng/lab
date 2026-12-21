@@ -1,5 +1,17 @@
-import { equityRiskParityMode, jevEquityEntryCutoffMs, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
-import { hasCompositeEntryProtocol, isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './protocol-features'
+import {
+  executionRiskParityMode,
+  intradayRegimePolicyForProtocol,
+  jevEquityEntryCutoffMs,
+  tradeAnchoredEntryPolicyForProtocol,
+} from './v47-equity-policy'
+import {
+  hasCompositeEntryProtocol,
+  isJevProtocolV52OrNewer,
+  isJevProtocolV55OrNewer,
+  usesTimedAlphaFilter,
+} from './protocol-features'
+import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
+import { computeSnapshotBreadth } from './v55-gates'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -177,6 +189,51 @@ export const jevObservationQuery = (
       candidates,
     }),
   )
+}
+
+export const jevBreadthRegimeQuery = (
+  cycle: Pick<AutonomousCycle, 'identity' | 'window'>,
+  protocol: JevProtocol,
+  calendar: MarketHours,
+  observedAt: string,
+): Result.Result<IntradaySnapshotQuery, JevContractError | JevAwaitingEvidence> => {
+  const regularSession = isContinuousMarket(calendar)
+    ? undefined
+    : regularEquitySessions(calendar).find((entry) => entry.date === cycle.identity.executionSessionDate)
+  const observedMs = Date.parse(observedAt)
+  const end = Math.floor(observedMs / 60_000) * 60_000
+  if (regularSession === undefined || outsideEquitySession(cycle, calendar))
+    return Result.fail(new JevContractError({ message: 'Breadth regime query requires a regular equity session' }))
+  const regularOpenMs = Date.parse(regularSession.openAt)
+  if (end <= regularOpenMs || observedMs <= end)
+    return Result.fail(
+      new JevAwaitingEvidence({
+        message: 'Breadth regime awaits the first completed post-open minute',
+        readiness: DecisionReadinessReason.LookbackWarmup,
+        availableAt: utcInstantFromEpochMillis(Math.max(regularOpenMs + 60_000, end) + 1),
+      }),
+    )
+  if (observedAt >= regularSession.closeAt)
+    return Result.fail(new JevContractError({ message: 'Breadth regime query is past the regular session close' }))
+  const expectedMarket = jevMarketForCycle(cycle)
+  const market = protocol.marketProfiles.find((profile) => profile.market === expectedMarket.market) ?? expectedMarket
+  return Result.succeed({
+    sessionDate: cycle.identity.executionSessionDate,
+    calendar,
+    observedAt,
+    purpose: IntradaySnapshotPurpose.BreadthRegime,
+    rangeStartAt: regularSession.openAt,
+    rangeEndAt: utcInstantFromEpochMillis(end),
+    universeId: market.universeId,
+    universeSymbolHash: market.universeSymbolHash,
+    universe: market.universe,
+    symbols: [...protocol.candidateSymbols].sort(),
+    feed: market.feed,
+    delayClass: market.delayClass,
+    sourceTopics: market.sourceTopics,
+    maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+    minimumWatermarkLagMs: 0,
+  })
 }
 
 export const jevPricingQuery = (
@@ -544,7 +601,7 @@ export const compileJevEntry = (
       usesTimedAlphaFilter(protocol) &&
       symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const effectiveSizingMode: EntrySizingMode = usesEquityFunding
-      ? equityRiskParityMode(protocol)
+      ? executionRiskParityMode(protocol)
       : defaultEntrySizingMode
     const useTradeAnchored = usesEquityFunding
     const useRiskParity = usesEquityFunding
@@ -998,6 +1055,66 @@ export const evaluateJevPositionManagement = (input: {
             ? JevExitReason.ProfitTarget
             : undefined
         if (reason === undefined) {
+          const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
+          if (
+            isJevProtocolV55OrNewer(input.protocol) &&
+            regimePolicy !== undefined &&
+            !isContinuousMarket(input.calendar)
+          ) {
+            const regularSession = regularEquitySessions(input.calendar).find(
+              (entry) => entry.date === input.cycle.identity.executionSessionDate,
+            )
+            const minuteEndMs = Math.floor(Date.parse(observedAt) / 60_000) * 60_000
+            if (
+              regularSession !== undefined &&
+              minuteEndMs > Date.parse(firstFill.occurredAt) &&
+              minuteEndMs >= Date.parse(regularSession.openAt) + regimePolicy.minimumWarmupMinutes * 60_000 &&
+              observedAt < regularSession.closeAt
+            ) {
+              const breadthSnapshot = yield* Effect.gen(function* () {
+                const breadthQuery = yield* Effect.fromResult(
+                  jevBreadthRegimeQuery(input.cycle, input.protocol, input.calendar, observedAt),
+                )
+                return yield* loadIntradaySnapshot(input.marketData, breadthQuery)
+              }).pipe(
+                Effect.catch((cause) =>
+                  cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
+                    ? Effect.void
+                    : Effect.fail(cause),
+                ),
+              )
+              if (breadthSnapshot !== undefined) {
+                const breadth = yield* Effect.fromResult(
+                  computeSnapshotBreadth({
+                    bars: breadthSnapshot.bars,
+                    allowedSymbols: [...input.protocol.candidateSymbols].sort(),
+                    sessionOpenAt: regularSession.openAt,
+                    observedAt: breadthSnapshot.manifest.rangeEndAt,
+                    policy: regimePolicy,
+                  }),
+                )
+                const flip = yield* Effect.fromResult(
+                  evaluateIntradayRegimeFlipExit({
+                    side: short ? IntradayRegimeSide.Short : IntradayRegimeSide.Long,
+                    snapshot: breadth,
+                    policy: regimePolicy,
+                  }),
+                )
+                if (flip.shouldExit) {
+                  return yield* Effect.fromResult(
+                    decideJevExit({
+                      ...evidence,
+                      trigger: {
+                        reason: JevExitReason.RegimeFlipExit,
+                        manifest: breadthSnapshot.manifest,
+                        rows: yield* Effect.fromResult(persistIntradayRecordRows(breadthSnapshot)),
+                      },
+                    }),
+                  )
+                }
+              }
+            }
+          }
           positionHold = yield* Effect.fromResult(
             decideJevPositionHold({
               ...evidence,

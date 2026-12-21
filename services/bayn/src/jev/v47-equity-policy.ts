@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { unchokedSessionHoldDynamicExitPolicy } from '../execution/dynamic-exit-policy'
 import { JevContractError } from './contract'
 import {
   applyCrossAssetPositionMultiplier,
@@ -13,6 +14,7 @@ import {
   selectCausalBenchmarkBarPair,
   type CrossAssetBenchmarkBar,
 } from './cross-asset-alpha-signal'
+import { defaultFlowExhaustionGatePolicy } from './flow-exhaustion-gate'
 import { intradayExecutionModel, sp100EntrySymbols } from '../strategy/intraday-market'
 import {
   timedCooldownIntradayAlphaFilterPolicy,
@@ -20,15 +22,17 @@ import {
   v52TimedCooldownIntradayAlphaFilterPolicy,
   v54TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
+import { v52BreadthRegimeUnchokedPolicy } from './intraday-regime-policy'
 import type { PortfolioRiskPolicy } from './portfolio-risk-allocator'
+import { calOnlyV53OosFoldPolicy } from './probability-calibration'
 import {
   hasCompositeEntryProtocol,
   isJevProtocolV51,
   isJevProtocolV52,
   isJevProtocolV52OrNewer,
   isJevProtocolV53,
-  isJevProtocolV54,
   isJevProtocolV54OrNewer,
+  isJevProtocolV55OrNewer,
 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
@@ -104,6 +108,37 @@ export const v54PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
   riskBudgetBps: 100,
   hardHaltDrawdownBps: 400,
 })
+
+/**
+ * Wave 3 live S4 policy for v55 on Paper Account #1:
+ * Strictly inside existing bayn.execution-risk-policy.v6 caps ($180k gross, $100k net, $117k single
+ * order/symbol, $5k daily loss, $10k drawdown) with zero symbol blacklists (MU fully retained).
+ * Wires all four verified Wave 1 & Wave 2 modules:
+ * 1) unchoked 1.5x session hold (385m, ratchet: DISABLED)
+ * 2) 2-DOF probability calibration & continuous [0x, 1.5x] EV sizing
+ * 3) 10m relative flow-exhaustion gate (QQQ / fallback IWM, 25bp, FAIL_CLOSED)
+ * 4) causal intraday breadth regime gate (30% entry, 25% flip exit, >=10 symbols, >=5m warmup)
+ */
+export const v55MaximumPositions = 4 as const
+export const v55MaximumGrossWeight = 1.8
+export const v55MaximumSymbolWeight = 1.0
+export const v55HorizonMinutes = 385 as const
+export const v55MaximumHoldingMinutes = 385 as const
+export const v55ExecutionRiskParityPolicy = Object.freeze({
+  ...defaultRiskParitySizingPolicy,
+  riskBudgetBps: 150,
+  maximumWeightBps: 10_000,
+})
+export const v55UnchokedExitPolicy = unchokedSessionHoldDynamicExitPolicy
+
+export const probabilityCalibrationPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
+  isJevProtocolV55OrNewer(protocol) ? calOnlyV53OosFoldPolicy : undefined
+
+export const flowExhaustionGatePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
+  isJevProtocolV55OrNewer(protocol) ? defaultFlowExhaustionGatePolicy : undefined
+
+export const intradayRegimePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
+  isJevProtocolV55OrNewer(protocol) ? v52BreadthRegimeUnchokedPolicy : undefined
 
 export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
   isJevProtocolV54OrNewer(protocol)
@@ -239,7 +274,11 @@ export const v52Be20Policy = Object.freeze({
 })
 
 export const bePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV52OrNewer(protocol) ? v52Be20Policy : be30Policy
+  isJevProtocolV55OrNewer(protocol)
+    ? v55UnchokedExitPolicy
+    : isJevProtocolV52OrNewer(protocol)
+      ? v52Be20Policy
+      : be30Policy
 
 export const v47EquityPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
@@ -338,6 +377,32 @@ export const v54EquityPolicyHash = Result.getOrThrow(
   }),
 )
 
+export const v55EquityPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    sizing: v54RiskParityPolicy,
+    executionSizing: v55ExecutionRiskParityPolicy,
+    portfolioRisk: v54PortfolioRiskPolicy,
+    macro: neutralFallbackCrossAssetLeadLagPolicy,
+    pricing: v52TradeAnchoredEntryPolicy,
+    filter: v54TimedCooldownIntradayAlphaFilterPolicy,
+    targetExtensionMultiplierBps: v52TargetExtensionMultiplierBps,
+    rewardRiskStopLimitSlippageBps: 5,
+    ranking: 'calibrated-ev-composite-rank-capped-2r.v1',
+    chartAnchors: 'v52-trade-anchored-wick-in-box-base-clip.v1',
+    stage2Pruning: 'pre-dispatch-structural-invalidation-and-obstruction.v1',
+    probabilityCalibration: calOnlyV53OosFoldPolicy,
+    flowExhaustionGate: defaultFlowExhaustionGatePolicy,
+    intradayRegime: v52BreadthRegimeUnchokedPolicy,
+    exit: {
+      policy: v55UnchokedExitPolicy,
+      bufferBps: be30BufferBps,
+      limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
+      evidence: 'unchoked-session-hold-breadth-flip.v1',
+    },
+    obstruction: 'two-strict-interior-wick-pivots.v1',
+  }),
+)
+
 const MacroSide = Schema.Struct({
   regime: Schema.Literals([
     'STRONG_TAILWIND',
@@ -425,7 +490,7 @@ export const equityRiskParityMode = (
   hasCompositeEntryProtocol(protocol)
     ? {
         mode: 'risk-parity',
-        policy: isJevProtocolV54(protocol)
+        policy: isJevProtocolV54OrNewer(protocol)
           ? v54RiskParityPolicy
           : isJevProtocolV53(protocol)
             ? v53RiskParityPolicy
@@ -435,6 +500,11 @@ export const equityRiskParityMode = (
         ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
       }
     : { mode: 'risk-parity' }
+
+export const executionRiskParityMode = (protocol: { readonly schemaVersion: string }): EntrySizingMode =>
+  isJevProtocolV55OrNewer(protocol)
+    ? { mode: 'risk-parity', policy: v55ExecutionRiskParityPolicy }
+    : equityRiskParityMode(protocol)
 
 export const fundedRiskParityQuantity = (
   protocol: { readonly schemaVersion: string },

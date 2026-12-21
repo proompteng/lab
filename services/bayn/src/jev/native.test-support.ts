@@ -1,5 +1,6 @@
-import { hasRiskSymmetryProtocol, usesTimedAlphaFilter } from './protocol-features'
-import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
+import { hasRiskSymmetryProtocol, isJevProtocolV55OrNewer, usesTimedAlphaFilter } from './protocol-features'
+import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
+import { exchangeSessions, isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevEntryEconomics } from './entry-economics'
 import { entryCompletionFixture, chartAssessmentsFixture, fixtureEntryAnswers } from './entry-inference.test-support'
@@ -68,7 +69,14 @@ export const withObservedEntryBars = <
   protocol: Pick<{ readonly schemaVersion: string }, 'schemaVersion'>,
   shortFavored = false,
 ): Raw => {
-  const firstMinute = raw.bars[0]?.eventAt
+  const firstMinute =
+    isJevProtocolV55OrNewer(protocol) && raw.bars.length > 0
+      ? (() => {
+          const latestMs = Date.parse(raw.bars.at(-1)!.eventAt)
+          const chartStartMs = latestMs - 29 * 60_000
+          return raw.bars.find((bar) => Date.parse(bar.eventAt) >= chartStartMs)?.eventAt ?? raw.bars[0]?.eventAt
+        })()
+      : raw.bars[0]?.eventAt
   return {
     ...raw,
     bars: raw.bars.map((bar) => {
@@ -130,14 +138,20 @@ export const nativeJevMarketInputs = (
       ? {}
       : { candidateEvidencePolicy: protocol.candidateEvidencePolicy }),
     observedAt: observedAt ?? base.observedAt,
-    rangeStartAt: new Date(
-      jevHistoryStartMs(
-        selectedCalendar,
-        selectedDate,
-        end,
-        isContinuousMarket(selectedCalendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
-      ),
-    ).toISOString(),
+    rangeStartAt:
+      isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(selectedCalendar)
+        ? (regularEquitySessions(selectedCalendar).find((entry) => entry.date === selectedDate)?.openAt ??
+          new Date(
+            jevHistoryStartMs(selectedCalendar, selectedDate, end, protocol.lookbackMinutes.equity),
+          ).toISOString())
+        : new Date(
+            jevHistoryStartMs(
+              selectedCalendar,
+              selectedDate,
+              end,
+              isContinuousMarket(selectedCalendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
+            ),
+          ).toISOString(),
     rangeEndAt: new Date(end).toISOString(),
   }
   const query =
@@ -150,11 +164,27 @@ export const nativeJevMarketInputs = (
               equity.candidateSymbols.some((candidate) => candidate === symbol),
             ),
           ].sort(),
+          ...(isJevProtocolV55OrNewer(protocol) && momentum
+            ? {
+                benchmarkEvidencePolicy: IntradayBenchmarkEvidencePolicy.OptionalSpyBars,
+                benchmarkSymbols: ['SPY'],
+              }
+            : {}),
           candidateSymbols: protocol.candidateSymbols.filter((symbol) =>
             equity.candidateSymbols.some((candidate) => candidate === symbol),
           ),
         }
-      : { ...timedQuery, symbols: ['AAPL', 'SPY'], candidateSymbols: ['AAPL'] }
+      : {
+          ...timedQuery,
+          symbols: ['AAPL', 'SPY'],
+          ...(isJevProtocolV55OrNewer(protocol)
+            ? {
+                benchmarkEvidencePolicy: IntradayBenchmarkEvidencePolicy.OptionalSpyBars,
+                benchmarkSymbols: ['SPY'],
+              }
+            : {}),
+          candidateSymbols: ['AAPL'],
+        }
   return { protocol, query }
 }
 
@@ -216,7 +246,22 @@ export const nativeJevFixture = (
         undefined,
         shortFavored ? { AAPL: 250 } : {},
       )
-      return observedPriceChoices ? withObservedEntryBars(raw, protocol, shortFavored) : raw
+      const alignedRaw = isJevProtocolV55OrNewer(protocol)
+        ? {
+            ...raw,
+            bars: raw.bars.map((bar) => {
+              if (Date.parse(bar.eventAt) !== Date.parse(query.rangeEndAt) - 60_000) return bar
+              const close = shortFavored ? bar.open * 0.998 : bar.open * 1.002
+              return {
+                ...bar,
+                close,
+                high: Math.max(bar.high, close),
+                low: Math.min(bar.low, close),
+              }
+            }),
+          }
+        : raw
+      return observedPriceChoices ? withObservedEntryBars(alignedRaw, protocol, shortFavored) : alignedRaw
     })(),
     query,
   )
