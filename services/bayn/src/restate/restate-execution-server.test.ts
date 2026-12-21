@@ -8,6 +8,10 @@ import { restateServicePrefixConfig } from './execution-service-names'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import {
   makeRestateExecutionEndpointHandler,
+  marketHintDeferredMaxPaceMs,
+  marketHintPacingDelayMs,
+  marketHintSuppressedPaceMs,
+  parseMarketChangedAck,
   publishMarketChange,
   restateExecutionServerConfig,
   withNativeStartupReadiness,
@@ -139,6 +143,85 @@ test.each(['', 'sleeve-4'])('market hint transport preserves its payload for pre
       key: `bayn-market-hint-${event.eventId}`,
       body: JSON.stringify(event),
     })),
+  )
+})
+
+test('parseMarketChangedAck and marketHintPacingDelayMs enforce bounded phase-aligned pacing and legacy compatibility', () => {
+  const nowMs = Date.parse('2026-12-18T14:38:01.000Z')
+  expect(parseMarketChangedAck('')).toBeUndefined()
+  expect(parseMarketChangedAck('null')).toBeUndefined()
+  expect(parseMarketChangedAck('not-json')).toBeUndefined()
+  expect(parseMarketChangedAck('{"wake":"unknown"}')).toBeUndefined()
+  expect(parseMarketChangedAck('{"wake":"forwarded"}')).toEqual({ wake: 'forwarded' })
+  expect(parseMarketChangedAck('{"wake":"suppressed"}')).toEqual({ wake: 'suppressed' })
+  const eligibleFar = '2026-12-18T14:38:02.000Z'
+  const eligibleNear = '2026-12-18T14:38:01.045Z'
+  const eligiblePast = '2026-12-18T14:38:00.900Z'
+  expect(parseMarketChangedAck(JSON.stringify({ wake: 'deferred', marketEligibleAt: eligibleFar }))).toEqual({
+    wake: 'deferred',
+    marketEligibleAt: eligibleFar,
+  })
+  expect(marketHintPacingDelayMs(undefined, nowMs)).toBe(0)
+  expect(marketHintPacingDelayMs({ wake: 'forwarded' }, nowMs)).toBe(0)
+  expect(marketHintPacingDelayMs({ wake: 'suppressed' }, nowMs)).toBe(marketHintSuppressedPaceMs)
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligibleFar }, nowMs)).toBe(
+    marketHintDeferredMaxPaceMs,
+  )
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligibleNear }, nowMs)).toBe(45)
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligiblePast }, nowMs)).toBe(0)
+})
+
+test('publishMarketChange paces deferred Data hints to marketEligibleAt without delaying legacy or Recovery hints', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence,
+    reason,
+    eventId: marketChangedEventId(producerId, sequence),
+  })
+  let mode: 'deferred' | 'legacy' = 'deferred'
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              port: 0,
+              fetch: () =>
+                mode === 'deferred'
+                  ? Response.json({
+                      wake: 'deferred',
+                      marketEligibleAt: new Date(Date.now() + 60).toISOString(),
+                    })
+                  : new Response('null'),
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        const cfg = { controllerKey, sourceRevision, operationTimeoutMs: 1_000 }
+        const token = Redacted.make('fixture-token')
+
+        const t0 = Date.now()
+        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(1, MarketChangeReason.Data), token)
+        const deferredElapsed = Date.now() - t0
+        expect(deferredElapsed).toBeGreaterThanOrEqual(45)
+        expect(deferredElapsed).toBeLessThan(marketHintDeferredMaxPaceMs)
+
+        // Non-Data hints never pace even when the endpoint returns deferred.
+        const t1 = Date.now()
+        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(2, MarketChangeReason.Recovery), token)
+        expect(Date.now() - t1).toBeLessThan(40)
+
+        // Legacy null responses do not pace.
+        mode = 'legacy'
+        const t2 = Date.now()
+        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(3, MarketChangeReason.Data), token)
+        expect(Date.now() - t2).toBeLessThan(40)
+      }),
+    ),
   )
 })
 

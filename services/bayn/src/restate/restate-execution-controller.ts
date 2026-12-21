@@ -4,7 +4,13 @@ import { timingSafeEqual } from 'node:crypto'
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Result, Schema } from 'effect'
 
-import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
+import {
+  checkWakeEligibility,
+  decideSharedMarketDataWake,
+  inspectWakeHint,
+  sharedMarketDataWakeNeedsClock,
+  type MarketChangedAck,
+} from '../execution/controller-wake'
 import { maximumConsistencyDelayMs } from '../execution/mutations/model'
 import {
   completeExecutionControllerTick,
@@ -981,7 +987,10 @@ export const makeBaynExecutionController = (
           journalRetention: 0,
           retryPolicy: executionControllerCommandRetryPolicy,
         },
-        async (ctx: restate.ObjectSharedContext<ControllerObjectState>, candidate: unknown): Promise<void> => {
+        async (
+          ctx: restate.ObjectSharedContext<ControllerObjectState>,
+          candidate: unknown,
+        ): Promise<MarketChangedAck> => {
           const event = decodeOrTerminal(
             Schema.decodeUnknownResult(MarketChangedSchema, strictParseOptions)(candidate),
             'market change notification failed validation',
@@ -1003,6 +1012,16 @@ export const makeBaynExecutionController = (
               { errorCode: 412 },
             )
           }
+          if (event.reason === MarketChangeReason.Data) {
+            const state = await readState(ctx)
+            if (state !== null && state.active && ownsControllerState(config, state)) {
+              const nowMs = sharedMarketDataWakeNeedsClock(state) ? await ctx.date.now() : 0
+              const disposition = decideSharedMarketDataWake(state, nowMs)
+              if (disposition._tag === 'Suppressed') return { wake: 'suppressed' }
+              if (disposition._tag === 'Deferred')
+                return { wake: 'deferred', marketEligibleAt: disposition.marketEligibleAt }
+            }
+          }
           // Backpressure the publisher until this small wake completes; the separate financial tick is not awaited.
           await ctx.genericCall({
             service: executionServiceName('controller', config.servicePrefix),
@@ -1020,6 +1039,7 @@ export const makeBaynExecutionController = (
             hintSequence: event.sequence,
             reason: event.reason,
           })
+          return { wake: 'forwarded' }
         },
       ),
 

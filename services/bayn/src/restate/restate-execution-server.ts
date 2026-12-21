@@ -12,7 +12,7 @@ import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 
 
 import { NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Config, Data, Effect, Layer, Redacted } from 'effect'
+import { Clock, Config, Data, Duration, Effect, Layer, Redacted, Result } from 'effect'
 
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
@@ -32,7 +32,8 @@ import {
 import { startInferenceExpenseProjection } from '../inference-expense-runtime'
 import { initializeErrorTracking, reportTerminalFailure } from '../error-tracking'
 import { makeBaynEntryInference, type EntryInferenceRuntime } from './restate-entry-inference'
-import type { MarketChangedWakeup } from '../execution/events'
+import { decodeMarketChangedAck, type MarketChangedAck } from '../execution/controller-wake'
+import { MarketChangeReason, type MarketChangedWakeup } from '../execution/events'
 import { KafkaMarketFailure } from '../market-data/streaming/kafka'
 import { InternalHttpOriginSchema } from './restate-invocation-client'
 
@@ -51,6 +52,30 @@ export const restateExecutionServerConfig = Config.all({
   ),
 })
 
+export const marketHintDeferredMaxPaceMs = 250
+export const marketHintSuppressedPaceMs = 1_000
+
+export const parseMarketChangedAck = (body: string): MarketChangedAck | undefined => {
+  const trimmed = body.trim()
+  if (trimmed === '' || trimmed === 'null') return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return undefined
+  }
+  const decoded = decodeMarketChangedAck(parsed)
+  return Result.isSuccess(decoded) ? decoded.success : undefined
+}
+
+export const marketHintPacingDelayMs = (ack: MarketChangedAck | undefined, nowMs: number): number => {
+  if (ack === undefined || ack.wake === 'forwarded') return 0
+  if (ack.wake === 'suppressed') return marketHintSuppressedPaceMs
+  const remainingMs = Date.parse(ack.marketEligibleAt) - nowMs
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 0
+  return Math.min(marketHintDeferredMaxPaceMs, remainingMs)
+}
+
 export const publishMarketChange = (
   ingressOrigin: string,
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
@@ -67,7 +92,7 @@ export const publishMarketChange = (
     )
   const body = JSON.stringify(event)
   return Effect.tryPromise({
-    try: async (signal) => {
+    try: async (signal): Promise<MarketChangedAck | undefined> => {
       const response = await fetch(
         `${ingressOrigin}/${executionServiceName('controller', config.servicePrefix)}/${encodeURIComponent(config.controllerKey)}/marketChanged`,
         {
@@ -82,6 +107,7 @@ export const publishMarketChange = (
           signal: AbortSignal.any([signal, AbortSignal.timeout(config.operationTimeoutMs)]),
         },
       )
+      let bodyConsumed = false
       try {
         if (!response.ok)
           throw new KafkaMarketFailure({
@@ -96,15 +122,28 @@ export const publishMarketChange = (
               ? { retryable: false }
               : {}),
           })
+        if (event.reason !== MarketChangeReason.Data) return undefined
+        bodyConsumed = true
+        return parseMarketChangedAck(await response.text())
       } finally {
-        await response.body?.cancel()
+        if (!bodyConsumed) await response.body?.cancel()
       }
     },
     catch: (cause) =>
       cause instanceof KafkaMarketFailure
         ? cause
         : new KafkaMarketFailure({ operation: 'read', message: 'durable market change registration failed', cause }),
-  })
+  }).pipe(
+    Effect.flatMap((ack) =>
+      event.reason !== MarketChangeReason.Data
+        ? Effect.void
+        : Effect.gen(function* () {
+            const nowMs = yield* Clock.currentTimeMillis
+            const paceDelayMs = marketHintPacingDelayMs(ack, nowMs)
+            if (paceDelayMs > 0) yield* Effect.sleep(Duration.millis(paceDelayMs))
+          }),
+    ),
+  )
 }
 
 export const withNativeStartupReadiness = (
