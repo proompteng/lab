@@ -616,6 +616,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
     readonly setup: IntradayAlphaSetup
     readonly evaluatedAt: string
     readonly lastSameSideStopAt?: string | null
+    readonly skipLegacyShortBidDepthGate?: boolean
   },
   policyInput: unknown = defaultIntradayAlphaFilterPolicy,
 ): Result.Result<
@@ -632,10 +633,11 @@ export const prepareIntradayAlphaFilterEvaluator = (
 > =>
   Result.gen(function* () {
     const { policy } = yield* decodeCachedAlphaFilterPolicy(policyInput)
+    const { skipLegacyShortBidDepthGate: skipLegacyFlag, ...schemaContextInput } = contextInput
     const context = yield* Schema.decodeUnknownResult(
       IntradayAlphaFilterContextSchema,
       strictParseOptions,
-    )(contextInput).pipe(
+    )(schemaContextInput).pipe(
       Result.mapError(
         (cause) => new JevContractError({ message: 'Intraday alpha filter candidate is invalid', cause }),
       ),
@@ -651,6 +653,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
       cooldownMs: policy.postStopCooldownMs,
     })
     const alphaSide = toAlphaGateSide(context.side)
+    const skipLegacyShortBidDepthGate = skipLegacyFlag === true
     return (candidate) => {
       if (
         candidate.modeledGainMicros <= 0n ||
@@ -660,12 +663,14 @@ export const prepareIntradayAlphaFilterEvaluator = (
       ) {
         return Result.fail(new JevContractError({ message: 'Intraday alpha filter candidate is invalid' }))
       }
-      const shortBidDepthGate = evaluateShortDisplayedBidDepthGate({
-        side: alphaSide,
-        plannedTargetQuantityAtoms: candidate.plannedTargetQuantityAtoms,
-        displayedBidQuantityAtoms: candidate.displayedBidQuantityAtoms,
-        minimumShortBidDepthCoverageBps: policy.minimumShortBidDepthCoverageBps,
-      })
+      const shortBidDepthGate = skipLegacyShortBidDepthGate
+        ? { admitted: true }
+        : evaluateShortDisplayedBidDepthGate({
+            side: alphaSide,
+            plannedTargetQuantityAtoms: candidate.plannedTargetQuantityAtoms,
+            displayedBidQuantityAtoms: candidate.displayedBidQuantityAtoms,
+            minimumShortBidDepthCoverageBps: policy.minimumShortBidDepthCoverageBps,
+          })
       const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
         modeledGainMicros: candidate.modeledGainMicros,
         modeledLossMicros: candidate.modeledLossMicros,

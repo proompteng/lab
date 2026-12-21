@@ -204,7 +204,8 @@ export const strategyExecutionRiskPolicy = (
       schemaVersion === 'bayn.jev.protocol.v53' ||
       schemaVersion === 'bayn.jev.protocol.v54' ||
       schemaVersion === 'bayn.jev.protocol.v55' ||
-      schemaVersion === 'bayn.jev.protocol.v56',
-    schemaVersion === 'bayn.jev.protocol.v56',
+      schemaVersion === 'bayn.jev.protocol.v56' ||
+      schemaVersion === 'bayn.jev.protocol.v57',
+    schemaVersion === 'bayn.jev.protocol.v56' || schemaVersion === 'bayn.jev.protocol.v57',
   )
 }

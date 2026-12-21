@@ -7,8 +7,8 @@ import { MutationEventType, type MutationEvent } from '../execution/mutations/mo
 import { canonicalHashV1Result } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanVersion } from '../jev/batch'
+import { matchesQualifyingJevProtocolIdentity } from '../jev/protocol'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
-import { jevProtocolIdentityMatches } from '../shadow-decision-contract'
 import { measureControllerLatency, nearestRank95 } from './controller-latency'
 import { sourceFitsRegisteredSession } from './decision-work'
 import type { ScheduledEvaluation } from './policy'
@@ -128,7 +128,7 @@ export const measureFullBatchLatency = (
         observation.portfolio.brokerState.account.accountId !== identity.accountId ||
         candidate === undefined ||
         observation.authorityGenerationHash !== candidate.authorityGenerationHash ||
-        !jevProtocolIdentityMatches(observation.protocol, candidate.protocolHash) ||
+        !matchesQualifyingJevProtocolIdentity(observation.protocol, candidate.protocolHash) ||
         !sourceFitsRegisteredSession(observation.manifest, registration, observation.observedAt)
       ) {
         violations.push(`BATCH_SCOPE_OR_CONTENT_MISMATCH:${plan.success.batchId}`)

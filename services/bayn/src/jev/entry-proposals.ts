@@ -8,7 +8,7 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { usesTimedAlphaFilter } from './protocol-features'
+import { isJevProtocolV57OrNewer, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
@@ -921,6 +921,12 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
               context.completedBarClosePriceMicros ?? (yield* sourcePrice(lastBar.close)).toString()
           }
           const barClose = completedBarClosePriceMicros
+          const lastBarForVolume = chart.bars.at(-1)
+          const prior1mVolumeShares =
+            context.prior1mVolumeShares ??
+            (lastBarForVolume !== undefined && Number.isFinite(lastBarForVolume.volume) && lastBarForVolume.volume > 0
+              ? BigInt(Math.floor(lastBarForVolume.volume)).toString()
+              : '0')
           tradeAnchoredEvaluator = yield* Result.try({
             try: () =>
               prepareTradeAnchoredBracketEvaluator({
@@ -933,6 +939,10 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
                   quote: context.quote,
                   freshTrade: context.freshTrade,
                   completedBarClosePriceMicros: barClose,
+                  ...(isJevProtocolV57OrNewer(protocol) ? { prior1mVolumeShares } : {}),
+                  ...(isJevProtocolV57OrNewer(protocol) && context.trailing5sTradeBucket !== undefined
+                    ? { trailing5sTradeBucket: context.trailing5sTradeBucket }
+                    : {}),
                 },
               }),
             catch: (cause) =>
