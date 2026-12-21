@@ -49,7 +49,7 @@ spec:
               protocol: TCP
           env:
             - name: DORVUD_SOURCE_REVISION
-              value: 7831b8ea6b5be040fc5cd9d2abd0db4b8ca0de41
+              value: 38d2eb6695ee5c3ab91d7f3ca562fae021853f24
             - name: BAYN_ALPACA_ACCOUNT_ID
               valueFrom:
                 secretKeyRef:

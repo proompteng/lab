@@ -10,10 +10,56 @@ Schema version 2 exports ordinary tool arguments, commands, argv, paths, source/
 complete child stdout/stderr. The former arbitrary-text omission policy is removed. This uses the existing private
 Grafana/Loki audience and pod-log pipeline; it does not change OAuth, scopes or sharing permissions.
 
-## Inspect trajectories
+## Inspect trajectories from Agents Shell
+
+Both connectors publish the same tools. Start with `runtime_doctor` for local commands, pstack skill links
+and job limits. For an authorized pod exec, pass `namespace`, `pod`, `container` and one of these to
+`target_probe` under the same policy as `kubectl_admin`.
+
+- `executables: ["psql", "python3"]` lists available names using the target's `sh`. If the shell itself
+  fails, availability is unknown.
+- `postgres: {"database":"agents","schema":"agents_audit","table":"agent_run_activity"}` runs a fixed
+  column lookup using the container's existing psql connection settings. Check the database, output
+  truncation and visible columns. Empty results can also mean insufficient visibility.
+
+```mermaid
+flowchart LR
+  Shell[Agents Shell] -->|audit frames| Loki
+  Loki --> Grafana
+  Loki -->|caller receipts| Inspect[inspect_trajectories]
+  Inspect -->|verify cause| Test[Synthetic regression test]
+  Test --> Review[Reviewed change]
+  Review -->|CI and GitOps| Shell
+  Review -->|reviewed rules| Bundle[Knowledge ConfigMap]
+  Bundle -->|07:15 UTC sync| Catalog[Auto Ontology]
+  Bundle --> Guidance[auto_ontology]
+  Catalog -->|authorized gateway| Runs[AgentRuns]
+```
+
+Call `inspect_trajectories` with `{"hours": 6}`. Repeat the returned `end` and the same `hours` with
+`list: true` or `trace` set to an example key or call ID. Pass `nextOffset` as `offset` to fetch another
+25 entries. Each page re-queries Loki, so late arrivals can change results. The server derives the
+subject from authentication, filters in Loki and checks each frame again before joining fragments.
+A shared identity sees its own combined history. This filter applies to the report tool. Existing
+operator access to logs is unchanged. Diagnostic reports omit payloads and their own audit results.
+Two concurrent reports can run per process. A timeout or incomplete query fails the report.
+
+Use `auto_ontology` to read reviewed rules and analysis names. Gateway health, last successful sync
+and a match between that Job's bundle and the current ConfigMap are separate signals. Verify actual
+catalog content through the [authorized catalog path](ontology/README.md). Raw logs stay out of the
+bundle. No shell caller receives an AgentRun token or publishes rules through this tool.
+
+For a repeatable local exercise, use `exec` to run `pstack-eval prepare --seed 1` and then
+`pstack-eval grade --seed 1 <directory>` only on trusted work. Grading runs code. Remove the exercise
+afterward. Turn confirmed failures into synthetic tests and reviewed tool or rule changes. After
+rollout, compare issue counts against `tool_calls` for like workloads in separate windows. Check
+`catalog_versions` for mixed releases and older unversioned events. An improved rate alone cannot
+prove the change caused it.
+
+## Inspect trajectories from the devbox
 
 Use `agents-trajectories` on the [devbox](../../services/devbox/README.md#restore-the-codex-tools)
-or run `python3 services/devbox/workstation/trajectories.py` directly. The command
+or run `python3 services/agents/scripts/trajectories.py` directly. The command
 requires the current context `galactic-lan` and read access to the Loki gateway
 service proxy in `observability`. It queries the existing audit stream without
 a second store. Pin the end time to compare the same window across commands.
@@ -78,7 +124,7 @@ Native workers use separate repository sessions and pass the returned `sessionId
 generated job ID for task identity. These records describe tool execution; they do not infer a native model's thinking or overall lifecycle.
 
 The server exposes one generated catalog through the direct endpoint and tunnel. `tools/list` and tool replies include
-`_meta["agents-shell/catalog"]` with version `0.3.0` and a SHA-256 fingerprint of the catalog. After an authorized rollout,
+`_meta["agents-shell/catalog"]` with version `0.4.0` and a SHA-256 fingerprint of the catalog. After an authorized rollout,
 refresh both connector catalogs and compare these receipts; a cached connector catalog is not proof of deployed parity.
 Use `git_write` with an owned `sessionId` for `ls-remote`. Git configuration can rewrite URLs and execute configured
 helpers, so remote inspection requires execution authority.
@@ -161,7 +207,7 @@ for admission and completion, returning a running job (`state: "running"`, `ok: 
 (`state: "exited" | "cancelled" | "timed_out"`, boolean `ok`). The timeout still defaults to 60 seconds and caps at 1800;
 `waitMs` only bounds how long the caller waits. Retry an uncertain call with the same key and execution input to retrieve
 the same job. Retain the original execution arguments; previews may be truncated. Completed replay works after session
-close. Changing command, cwd, timeout or agent label returns `IDEMPOTENCY_CONFLICT`. Capacity pressure returns
+close. Changing command, cwd, timeout or agent label returns `IDEMPOTENCY_CONFLICT`. For a started execution, the conflict includes the original job ID and a cursor from byte zero for reconciliation. Pending submissions have no job ID yet. Check `deadlineAt` before waiting. Capacity pressure returns
 `CAPACITY_BUSY` and `retryAfterMs`, with bounded admission waiting and no unbounded queue. A command waiting for capacity
 may start after another retry receives `CAPACITY_BUSY`; retry the same key until the original call resolves.
 

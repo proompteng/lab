@@ -20,8 +20,10 @@ if [[ -n "${GH_TOKEN:-}" ]]; then
 fi
 
 if [[ -z "${KUBECONFIG:-}" && ! -f "${HOME}/.kube/config" && -n "${KUBERNETES_SERVICE_HOST:-}" ]]; then
-  export KUBECONFIG=/tmp/agents-shell-kubeconfig
-  bun ./scripts/configure-agents-shell-kubeconfig.ts
+  # kubectl reads user.tokenFile. The server SDK must load the rotating mount
+  # through its in-cluster provider, so keep this file out of its environment.
+  export AGENTS_SHELL_CLI_KUBECONFIG=/tmp/agents-shell-kubeconfig
+  KUBECONFIG="$AGENTS_SHELL_CLI_KUBECONFIG" bun ./scripts/configure-agents-shell-kubeconfig.ts
 fi
 
 ./scripts/install-agents-shell-pstack.sh

@@ -113,7 +113,7 @@ export type EntryLimitDecision =
       readonly effectiveStopDistanceBps: bigint
     }
 
-const reject = (reason: Rejection): EntryLimitDecision => ({ admitted: false, reason })
+const reject = (reason: Rejection) => ({ admitted: false, reason }) as const
 const min = (a: bigint, b: bigint): bigint => (a < b ? a : b)
 const max = (a: bigint, b: bigint): bigint => (a > b ? a : b)
 
@@ -121,6 +121,49 @@ const ageAt = (observation: { readonly eventAt: string; readonly ingestedAt: str
   const eventAt = intradayInstantNanos(observation.eventAt)
   const ingestedAt = intradayInstantNanos(observation.ingestedAt)
   return eventAt <= ingestedAt && ingestedAt <= observedAt ? observedAt - eventAt : null
+}
+
+const quoteMetrics = (quote: EntryLimitObservation['quote'], now: bigint, policy: EntryLimitOptimizerPolicy) => {
+  const { bidPriceMicros: bid, askPriceMicros: ask } = quote
+  const quoteAge = ageAt(quote, now)
+  if (quoteAge === null) return reject('INVALID_QUOTE_CLOCK')
+  if (quoteAge > ENTRY_LIMIT_QUOTE_AGE_CAP_NS[quote.source]) return reject('STALE_QUOTE')
+  if (bid >= ask) return reject('LOCKED_OR_CROSSED_QUOTE')
+
+  const twiceMid = bid + ask
+  const scaledSpread = 2n * (ask - bid) * ENTRY_LIMIT_BPS_SCALE
+  const budget = policy.maximumDisplayedSpreadBps * twiceMid
+  if (scaledSpread > budget) return reject('DISPLAYED_SPREAD_TOO_WIDE')
+  if (min(quote.bidQuantityAtoms, quote.askQuantityAtoms) < policy.minimumDisplayedQuantityAtoms)
+    return reject('INSUFFICIENT_DISPLAYED_DEPTH')
+  return { admitted: true, quoteAge, twiceMid, scaledSpread, budget } as const
+}
+
+const tightQuotePolicy = Object.freeze({
+  ...defaultEntryLimitOptimizerPolicy,
+  maximumDisplayedSpreadBps: ENTRY_LIMIT_TIGHT_SPREAD_BPS,
+})
+export const spreadAwareEntryLimitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    schemaVersion: 'bayn.jev-spread-aware-entry-limit.v1',
+    optimizerPolicyHash: entryLimitOptimizerPolicyHash(tightQuotePolicy),
+    spreadPlusPremiumMilliBps: ENTRY_LIMIT_TIGHT_SPREAD_BPS.toString(),
+  }),
+)
+
+const decodeQuoteCut = Schema.decodeUnknownResult(
+  Schema.Struct({ observedAt: UtcSourceTimestampSchema, quote: Schema.toType(EntryLimitQuoteSchema) }),
+  strictParseOptions,
+)
+
+/** Fraction of the 5 bp budget left after one displayed spread, in basis points of the budget. */
+export const scoreEntryLimitSpreadQuality = (input: Pick<EntryLimitObservation, 'observedAt' | 'quote'>) => {
+  const cut = decodeQuoteCut({ observedAt: input?.observedAt, quote: input?.quote })
+  if (Result.isFailure(cut)) return reject('INVALID_OBSERVATION')
+  const metrics = quoteMetrics(cut.success.quote, intradayInstantNanos(cut.success.observedAt), tightQuotePolicy)
+  if (!metrics.admitted) return metrics
+  const { budget, scaledSpread } = metrics
+  return { admitted: true, spreadQualityBps: ((budget - scaledSpread) * 10_000n) / budget } as const
 }
 
 /**
@@ -134,22 +177,26 @@ export const optimizeEntryLimit = (
 ): EntryLimitDecision => {
   const decodedPolicy = decodePolicy(policyInput)
   if (Result.isFailure(decodedPolicy)) return reject('INVALID_POLICY')
+  return priceEntryLimit(input, decodedPolicy.success, 'separate')
+}
+
+/** Shadow only. Charge the full midpoint spread and adverse trade-to-limit premium to one 5 bp budget. */
+export const optimizeSpreadAwareEntryLimit = (input: unknown): EntryLimitDecision =>
+  priceEntryLimit(input, tightQuotePolicy, 'combined')
+
+const priceEntryLimit = (
+  input: unknown,
+  policy: EntryLimitOptimizerPolicy,
+  budgetMode: 'separate' | 'combined',
+): EntryLimitDecision => {
   const decoded = decodeObservation(input)
   if (Result.isFailure(decoded)) return reject('INVALID_OBSERVATION')
-  const policy = decodedPolicy.success
   const { quote, trade, observedAt, side, symbol, stopPriceMicros, takeProfitPriceMicros } = decoded.success
   const { bidPriceMicros: bid, askPriceMicros: ask } = quote
   const now = intradayInstantNanos(observedAt)
-  const quoteAge = ageAt(quote, now)
-  if (quoteAge === null) return reject('INVALID_QUOTE_CLOCK')
-  if (quoteAge > ENTRY_LIMIT_QUOTE_AGE_CAP_NS[quote.source]) return reject('STALE_QUOTE')
-  if (bid >= ask) return reject('LOCKED_OR_CROSSED_QUOTE')
-
-  const twiceMid = bid + ask
-  const scaledSpread = 2n * (ask - bid) * ENTRY_LIMIT_BPS_SCALE
-  if (scaledSpread > policy.maximumDisplayedSpreadBps * twiceMid) return reject('DISPLAYED_SPREAD_TOO_WIDE')
-  if (min(quote.bidQuantityAtoms, quote.askQuantityAtoms) < policy.minimumDisplayedQuantityAtoms)
-    return reject('INSUFFICIENT_DISPLAYED_DEPTH')
+  const metrics = quoteMetrics(quote, now, policy)
+  if (!metrics.admitted) return metrics
+  const { twiceMid, scaledSpread, budget, quoteAge } = metrics
 
   if (trade === null) return reject('MISSING_TRADE')
   const tradeAge = ageAt(trade, now)
@@ -174,9 +221,14 @@ export const optimizeEntryLimit = (
     (twiceBudget * (decayHorizon - quoteAge) * (driftCap - absoluteMove)) /
     (2n * ENTRY_LIMIT_BPS_SCALE * regimeDivisor * decayHorizon * driftCap)
 
-  const low = max(bid, anchor - radius)
-  const high = min(ask, anchor + radius)
   const buy = side === 'LONG'
+  // Only adverse ticks spend premium. Keep the passive side of the collar for sub-tick anchors.
+  const premiumRadius =
+    budgetMode === 'combined'
+      ? min(radius, ((budget - scaledSpread) * anchor) / (twiceMid * ENTRY_LIMIT_BPS_SCALE))
+      : radius
+  const low = max(bid, anchor - (buy ? radius : premiumRadius))
+  const high = min(ask, anchor + (buy ? premiumRadius : radius))
   const price = quantizeInstrumentPriceMicros(symbol, buy ? high : low, buy ? 'DOWN' : 'UP')
   if (price < low || price > high) return reject('NO_LEGAL_TICK_IN_COLLAR')
 
@@ -195,7 +247,7 @@ export const optimizeEntryLimit = (
   const quoteDriftBps = min(premium, max(0n, buy ? midpointMove : -midpointMove) / (2n * anchor))
   return {
     admitted: true,
-    policyHash: entryLimitOptimizerPolicyHash(policy),
+    policyHash: budgetMode === 'combined' ? spreadAwareEntryLimitPolicyHash : entryLimitOptimizerPolicyHash(policy),
     spreadRegime: tight ? 'tight' : 'trade-anchored-wide',
     quoteAgeNanos: quoteAge,
     displayedSpreadBps: scaledSpread / twiceMid,
