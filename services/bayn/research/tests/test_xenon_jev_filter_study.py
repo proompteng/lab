@@ -1,0 +1,620 @@
+"""Pure-synthetic unit tests for Wave 3 Xenon -> Jev System One filter study.
+
+Zero reads of NVMe vaults or real market data.
+"""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import json
+from typing import Any, Literal
+
+import pytest
+
+from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord
+from bayn_research.jev.xenon_execution_parity import (
+    V52_CANDIDATE_SYMBOLS,
+    Bar1m,
+    QuoteBucket5s,
+    SessionData,
+    TradeBucket5s,
+    XenonPlannedOrder,
+    plan_xenon_protective_bracket,
+    usd_to_micros,
+)
+from bayn_research.jev.xenon_jev_filter_study import (
+    CHOICE_COMPANION_NOULS,
+    EXPECTED_METRICS_KEYS,
+    V59_JEV_MODEL,
+    V59_QUESTION_NAMES,
+    V59CandidateDecision,
+    V59ContractError,
+    XenonFeatureInputs,
+    apply_basket_hedge_policy,
+    build_v59_xenon_jev_request,
+    decode_v59_jev_response,
+    evaluate_all_choice_order_invariance,
+    evaluate_v59_xenon_candidate,
+    lint_v59_xenon_jev_request,
+    reverse_v59_choice_options,
+    run_full_study,
+)
+
+DUMMY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+ALL_XENON_TAGS: tuple[str, ...] = (
+    "F1_DIR_SEMI",
+    "F1_DIR_ETF",
+    "F1_MEGA_HEDGE",
+    "F3_W1A_L",
+    "F3_W1A_S",
+    "F3_W1B_ETF",
+    "P2_MID_SEMI",
+    "P2_MID_ETF",
+)
+
+
+def _sample_feature_input(
+    tag: str = "F1_DIR_SEMI",
+    side: Literal["LONG", "SHORT"] = "LONG",
+    symbol: str = "NVDA",
+) -> XenonFeatureInputs:
+    return XenonFeatureInputs(
+        symbol=symbol,
+        tag=tag,
+        side=side,
+        raw_signal_value=28.0 if "F1" in tag or "P2" in tag else 0.62,
+        atr10_bps=240.0,
+        vol_scale=1.0,
+        dvol10_usd=2_000_000_000.0,
+        tob_usd=45_000.0,
+        spread_bps=1.1,
+        wide_recovered=False,
+        stop_bps=300 if "F3_W1A" in tag else 150,
+    )
+
+
+def _make_valid_score(
+    probs: dict[str, float],
+    confidence: float = 0.85,
+) -> dict[str, Any]:
+    score = sum(int(k) * v for k, v in probs.items())
+    return {
+        "type": "score",
+        "score": round(score, 4),
+        "confidence": confidence,
+        "probabilities": probs,
+    }
+
+
+def _make_valid_response(
+    *,
+    catalyst: float = 0.82,
+    excursion: float = 0.80,
+    exhaustion_chase: float = 0.12,
+    adverse_reversal: float = 0.10,
+    broken_tape: float = 0.08,
+    chart_identifiable: float = 0.90,
+    vwap_identifiable: float = 0.88,
+    regime_probs: dict[str, float] | None = None,
+    vwap_probs: dict[str, float] | None = None,
+    score_probs: dict[str, float] | None = None,
+    conviction_probs: dict[str, float] | None = None,
+    corridor_probs: dict[str, float] | None = None,
+    tape_probs: dict[str, float] | None = None,
+    score_conf: float = 0.85,
+    model: str = V59_JEV_MODEL,
+) -> dict[str, Any]:
+    rp = regime_probs or {
+        "orderly_directional": 0.72,
+        "tight_compression": 0.16,
+        "erratic_whipsaw": 0.08,
+        "climactic_exhaustion": 0.04,
+    }
+    vp = vwap_probs or {
+        "aligned_favorable": 0.70,
+        "aligned_adverse": 0.06,
+        "pinned_neutral": 0.18,
+        "slicing_whipsaw": 0.06,
+    }
+    default_sp = score_probs or {"0": 0.02, "1": 0.05, "2": 0.18, "3": 0.50, "4": 0.25}
+    return {
+        "model": model,
+        "answers": {
+            V59_QUESTION_NAMES["chart_identifiable"]: {"type": "noul", "noul": chart_identifiable},
+            V59_QUESTION_NAMES["tape_regime"]: {
+                "type": "choice",
+                "choice": max(rp, key=lambda k: rp[k]),
+                "confidence": 0.88,
+                "probabilities": rp,
+            },
+            V59_QUESTION_NAMES["vwap_identifiable"]: {"type": "noul", "noul": vwap_identifiable},
+            V59_QUESTION_NAMES["vwap_posture"]: {
+                "type": "choice",
+                "choice": max(vp, key=lambda k: vp[k]),
+                "confidence": 0.85,
+                "probabilities": vp,
+            },
+            V59_QUESTION_NAMES["catalyst_confirmed"]: {"type": "noul", "noul": catalyst},
+            V59_QUESTION_NAMES["favorable_excursion"]: {"type": "noul", "noul": excursion},
+            V59_QUESTION_NAMES["exhaustion_chase"]: {"type": "noul", "noul": exhaustion_chase},
+            V59_QUESTION_NAMES["adverse_reversal"]: {"type": "noul", "noul": adverse_reversal},
+            V59_QUESTION_NAMES["broken_tape"]: {"type": "noul", "noul": broken_tape},
+            V59_QUESTION_NAMES["directional_conviction"]: _make_valid_score(conviction_probs or default_sp, score_conf),
+            V59_QUESTION_NAMES["corridor_clarity"]: _make_valid_score(corridor_probs or default_sp, score_conf),
+            V59_QUESTION_NAMES["tape_quality"]: _make_valid_score(tape_probs or default_sp, score_conf),
+        },
+        "usage": {"input_tokens": 1150, "output_tokens": 84},
+    }
+
+
+def _make_order(symbol: str, tag: str, side: Literal["LONG", "SHORT"], notional: float = 20_000.0) -> XenonPlannedOrder:
+    stop_bps = 300 if "F3_W1A" in tag else 150
+    br = plan_xenon_protective_bracket(
+        side=side,
+        ref_price_micros=usd_to_micros(100.0),
+        stop_bps=stop_bps,
+        stop_limit_slippage_bps=20,
+        entry_limit_slippage_bps=10,
+    )
+    assert br is not None
+    return XenonPlannedOrder(
+        action="ENTER",
+        symbol=symbol,
+        tag=tag,
+        side=side,
+        notional_usd=notional,
+        stop_price=98.5 if side == "LONG" else 101.5,
+        max_hold_minutes=119,
+        ref_price=100.0,
+        stop_bps=stop_bps,
+        bracket=br,
+    )
+
+
+def _make_dec(
+    symbol: str,
+    tag: str,
+    side: Literal["LONG", "SHORT"],
+    admitted: bool,
+    composite: int = 750_000,
+) -> V59CandidateDecision:
+    return V59CandidateDecision(
+        symbol=symbol,
+        tag=tag,
+        side=side,
+        admitted=admitted,
+        rejection_reason=None if admitted else "POLICY_VETO",
+        tier="HIGH_CONVICTION" if admitted else None,
+        catalyst_band="YES" if admitted else "NO",
+        excursion_band="YES" if admitted else "NO",
+        red_flag_band="NO",
+        max_red_flag_micros=100_000,
+        max_score_lower_tail_micros=70_000,
+        composite_quality_micros=composite,
+    )
+
+
+def test_zero_jaggedness_violations_across_all_tags_and_sides() -> None:
+    for tag in ALL_XENON_TAGS:
+        for side in ("LONG", "SHORT"):
+            built = build_v59_xenon_jev_request(
+                _sample_feature_input(tag=tag, side=side),  # type: ignore[arg-type]
+                png_base64=DUMMY_PNG_B64,
+            )
+            issues = lint_v59_xenon_jev_request(built.request)
+            assert issues == [], f"{tag}:{side} had lint issues: {issues}"
+            assert built.request["model"] == V59_JEV_MODEL
+            assert built.question_count == 12
+            primitives = sorted({q["type"] for q in built.request["questions"].values()})
+            assert primitives == ["choice", "noul", "score"]
+            # Verify every Choice has its companion Noul in the same request
+            for cname, companion in CHOICE_COMPANION_NOULS.items():
+                assert cname in built.request["questions"]
+                assert companion in built.request["questions"]
+                assert built.request["questions"][companion]["type"] == "noul"
+            # Verify every Score has 5 standalone levels with examples
+            for qdef in built.request["questions"].values():
+                if qdef["type"] == "score":
+                    assert len(qdef["criteria"]) == 5
+                    for lvl in qdef["criteria"]:
+                        assert lvl["what"].strip()
+                        assert len(lvl["examples"]) >= 1
+
+
+def test_jaggedness_linter_catches_all_forbidden_patterns() -> None:
+    base = build_v59_xenon_jev_request(_sample_feature_input(), png_base64=DUMMY_PNG_B64).request
+
+    # 1. Box forbidden
+    bad_box = copy.deepcopy(base)
+    bad_box["questions"]["bad_box"] = {
+        "type": "box",
+        "instructions": {"question": "Locate pivot?", "inspect": ["`chart`"]},
+    }
+    assert any(i.code == "box_forbidden" for i in lint_v59_xenon_jev_request(bad_box))
+
+    # 2. Numeric value in state
+    bad_num_state = copy.deepcopy(base)
+    bad_num_state["state"]["candidate"]["atrValue"] = 240.5
+    assert any(i.code == "numeric_state" for i in lint_v59_xenon_jev_request(bad_num_state))
+
+    # 3. Forbidden macro / prose state keys
+    for fk in ("macro", "spy_5m", "breadth", "instructions"):
+        bad_fk = copy.deepcopy(base)
+        bad_fk["state"][fk] = "noisy"
+        assert any(i.code == "forbidden_state_key" for i in lint_v59_xenon_jev_request(bad_fk))
+
+    # 4. Compound question ("and")
+    bad_cmp = copy.deepcopy(base)
+    bad_cmp["questions"][V59_QUESTION_NAMES["broken_tape"]]["instructions"]["question"] = (
+        "Does chart show gaps and thin prints?"
+    )
+    assert any(i.code == "compound" for i in lint_v59_xenon_jev_request(bad_cmp))
+
+    # 5. Arithmetic / numeral in question
+    bad_arith = copy.deepcopy(base)
+    bad_arith["questions"][V59_QUESTION_NAMES["broken_tape"]]["instructions"]["question"] = (
+        "Does the chart show 3 missing bars?"
+    )
+    assert any(i.code == "arithmetic" for i in lint_v59_xenon_jev_request(bad_arith))
+
+    # 6. Time word ("before")
+    bad_time = copy.deepcopy(base)
+    bad_time["questions"][V59_QUESTION_NAMES["favorable_excursion"]]["instructions"]["question"] = (
+        "Will price touch the emerald line before the crimson line?"
+    )
+    assert any(i.code == "time" for i in lint_v59_xenon_jev_request(bad_time))
+
+    # 7. Bare negation Noul criteria
+    bad_pol = copy.deepcopy(base)
+    bad_pol["questions"][V59_QUESTION_NAMES["broken_tape"]]["criteria"]["false"] = "Not broken"
+    assert any(i.code == "polarity" for i in lint_v59_xenon_jev_request(bad_pol))
+
+    # 8. Choice missing companion Noul
+    bad_comp = copy.deepcopy(base)
+    del bad_comp["questions"][V59_QUESTION_NAMES["vwap_identifiable"]]
+    assert any(i.code == "missing_companion_noul" for i in lint_v59_xenon_jev_request(bad_comp))
+
+    # 9. 4-level Score rejected
+    bad_score = copy.deepcopy(base)
+    bad_score["questions"][V59_QUESTION_NAMES["tape_quality"]]["criteria"] = bad_score["questions"][
+        V59_QUESTION_NAMES["tape_quality"]
+    ]["criteria"][:4]
+    assert any(i.code == "score_levels" for i in lint_v59_xenon_jev_request(bad_score))
+
+
+def test_option_order_neutrality_contract() -> None:
+    fwd = build_v59_xenon_jev_request(_sample_feature_input(), png_base64=DUMMY_PNG_B64)
+    rev = reverse_v59_choice_options(fwd.request)
+    assert lint_v59_xenon_jev_request(rev.request) == []
+    # Canonical hash ignores dict key order; wireOrderHash preserves exact option insertion order.
+    assert fwd.canonical_hash == rev.canonical_hash
+    assert fwd.wire_order_hash != rev.wire_order_hash
+    for cname in CHOICE_COMPANION_NOULS:
+        fwd_keys = list(fwd.request["questions"][cname]["criteria"].keys())
+        rev_keys = list(rev.request["questions"][cname]["criteria"].keys())
+        assert rev_keys == list(reversed(fwd_keys))
+
+    fwd_resp = _make_valid_response()
+    rev_resp_ok = _make_valid_response(
+        regime_probs={
+            "orderly_directional": 0.68,
+            "tight_compression": 0.19,
+            "erratic_whipsaw": 0.09,
+            "climactic_exhaustion": 0.04,
+        }
+    )
+    rep_ok = evaluate_all_choice_order_invariance(fwd.request, fwd_resp, rev_resp_ok, max_allowed_drift=0.10)
+    assert rep_ok["allPassed"] is True
+    assert rep_ok["maxAbsDrift"] <= 0.10
+
+    rev_resp_drift = _make_valid_response(
+        regime_probs={
+            "orderly_directional": 0.50,
+            "tight_compression": 0.35,
+            "erratic_whipsaw": 0.10,
+            "climactic_exhaustion": 0.05,
+        }
+    )
+    rep_fail = evaluate_all_choice_order_invariance(fwd.request, fwd_resp, rev_resp_drift, max_allowed_drift=0.10)
+    assert rep_fail["allPassed"] is False
+    assert rep_fail["maxAbsDrift"] > 0.10
+
+
+def test_exhaustive_27_cell_truth_table_and_guards() -> None:
+    built = build_v59_xenon_jev_request(_sample_feature_input(), png_base64=DUMMY_PNG_B64)
+    band_vals = {"NO": 0.20, "UNCERTAIN": 0.55, "YES": 0.80}
+
+    for cat_b, exc_b, rf_b in itertools.product(("NO", "UNCERTAIN", "YES"), repeat=3):
+        resp = _make_valid_response(
+            catalyst=band_vals[cat_b],
+            excursion=band_vals[exc_b],
+            exhaustion_chase=band_vals[rf_b],
+            adverse_reversal=0.10,
+            broken_tape=0.10,
+            # High scores so passing cells clear composite floors
+            score_probs={"0": 0.01, "1": 0.02, "2": 0.07, "3": 0.40, "4": 0.50},
+        )
+        dec = evaluate_v59_xenon_candidate(built.request, resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+        if rf_b == "YES":
+            assert not dec.admitted and dec.rejection_reason == "RED_FLAG_VETO"
+        elif cat_b == "NO" or exc_b == "NO":
+            assert not dec.admitted and dec.rejection_reason == "THESIS_UNSUPPORTED"
+        elif cat_b == "UNCERTAIN" and exc_b == "UNCERTAIN":
+            assert not dec.admitted and dec.rejection_reason == "BOTH_CORE_UNCERTAIN"
+        elif cat_b == "YES" and exc_b == "YES" and rf_b == "NO":
+            assert dec.admitted and dec.tier == "HIGH_CONVICTION"
+        elif cat_b == "YES" and exc_b == "YES" and rf_b == "UNCERTAIN":
+            assert dec.admitted and dec.tier == "CAUTIOUS_STANDARD"
+        elif (cat_b == "YES" and exc_b == "UNCERTAIN" and rf_b == "NO") or (
+            cat_b == "UNCERTAIN" and exc_b == "YES" and rf_b == "NO"
+        ):
+            assert dec.admitted and dec.tier == "STANDARD_CONVICTION"
+        else:
+            assert not dec.admitted and dec.rejection_reason == "MIDDLE_BAND_UNCERTAIN"
+
+    # Red-flag max aggregation: 1 severe flag at 0.75 + 2 at 0.00 (avg=0.25) MUST veto!
+    rf_resp = _make_valid_response(exhaustion_chase=0.75, adverse_reversal=0.0, broken_tape=0.0)
+    rf_dec = evaluate_v59_xenon_candidate(built.request, rf_resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+    assert not rf_dec.admitted and rf_dec.rejection_reason == "RED_FLAG_VETO"
+
+    # Bimodal lower-tail Score guard: P(0)+P(1) = 0.20 + 0.15 = 0.35 even when mean score >= 2.5!
+    bm_resp = _make_valid_response(
+        conviction_probs={"0": 0.20, "1": 0.15, "2": 0.0, "3": 0.05, "4": 0.60},
+    )
+    bm_dec = evaluate_v59_xenon_candidate(built.request, bm_resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+    assert not bm_dec.admitted and bm_dec.rejection_reason == "BIMODAL_SCORE_RISK"
+
+    # Companion-gated unreadable chart vs exhaustion regime
+    unr_resp = _make_valid_response(chart_identifiable=0.25)
+    unr_dec = evaluate_v59_xenon_candidate(built.request, unr_resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+    assert not unr_dec.admitted and unr_dec.rejection_reason == "UNREADABLE_CHART"
+
+    exh_resp = _make_valid_response(
+        chart_identifiable=0.80,
+        regime_probs={
+            "orderly_directional": 0.15,
+            "tight_compression": 0.10,
+            "erratic_whipsaw": 0.10,
+            "climactic_exhaustion": 0.65,
+        },
+    )
+    exh_dec = evaluate_v59_xenon_candidate(built.request, exh_resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+    assert not exh_dec.admitted and exh_dec.rejection_reason == "REGIME_EXHAUSTION"
+
+    # Exact middle-band boundary (no brittle 0.5 cutoff): 0.30 is NO, 0.70 is YES.
+    b30 = _make_valid_response(catalyst=0.30)
+    assert (
+        evaluate_v59_xenon_candidate(built.request, b30, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG").rejection_reason
+        == "THESIS_UNSUPPORTED"
+    )
+
+
+def test_fail_closed_error_semantics() -> None:
+    built = build_v59_xenon_jev_request(_sample_feature_input(), png_base64=DUMMY_PNG_B64)
+
+    bad_payloads: list[Any] = [
+        None,
+        {"error": "timeout"},
+        _make_valid_response(model="jev-1.14.0"),
+    ]
+    missing_q = _make_valid_response()
+    del missing_q["answers"][V59_QUESTION_NAMES["broken_tape"]]
+    bad_payloads.append(missing_q)
+
+    bad_mass = _make_valid_response(
+        regime_probs={
+            "orderly_directional": 0.90,
+            "tight_compression": 0.90,
+            "erratic_whipsaw": 0.0,
+            "climactic_exhaustion": 0.0,
+        }
+    )
+    bad_payloads.append(bad_mass)
+
+    bad_argmax = _make_valid_response()
+    bad_argmax["answers"][V59_QUESTION_NAMES["tape_regime"]]["choice"] = "erratic_whipsaw"
+    bad_payloads.append(bad_argmax)
+
+    bad_score = _make_valid_response()
+    bad_score["answers"][V59_QUESTION_NAMES["tape_quality"]]["score"] = 0.0
+    bad_payloads.append(bad_score)
+
+    for bad in bad_payloads:
+        dec = evaluate_v59_xenon_candidate(built.request, bad, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+        assert dec.admitted is False
+        assert dec.rejection_reason == "FAIL_CLOSED_API_ERROR"
+        with pytest.raises(V59ContractError):
+            decode_v59_jev_response(built.request, bad)
+
+
+def test_hedge_preservation_invariants_f1_f3_and_single_sided() -> None:
+    # F1 basket: 1 hedge (SHORT) + 3 directional (LONG)
+    f1_orders = [
+        _make_order("AAPL", "F1_MEGA_HEDGE", "SHORT", 30_000.0),
+        _make_order("NVDA", "F1_DIR_SEMI", "LONG", 30_000.0),
+        _make_order("INTC", "F1_DIR_SEMI", "LONG", 30_000.0),
+        _make_order("QQQ", "F1_DIR_ETF", "LONG", 30_000.0),
+    ]
+
+    # Case 1: All directional legs vetoed -> orphan hedge MUST be dropped
+    decs_orphan = {
+        "AAPL": _make_dec("AAPL", "F1_MEGA_HEDGE", "SHORT", True),
+        "NVDA": _make_dec("NVDA", "F1_DIR_SEMI", "LONG", False),
+        "INTC": _make_dec("INTC", "F1_DIR_SEMI", "LONG", False),
+        "QQQ": _make_dec("QQQ", "F1_DIR_ETF", "LONG", False),
+    }
+    res_strict = apply_basket_hedge_policy(f1_orders, decs_orphan, mode="STRICT_HEDGE_PRESERVING")
+    assert res_strict.admitted_orders == []
+    assert res_strict.orphan_hedge_dropped is True
+    assert res_strict.dropped_reasons["AAPL"] == "VETO_ORPHAN_HEDGE"
+
+    # Case 2: Hedge vetoed while directional legs pass
+    decs_no_hedge = {
+        "AAPL": _make_dec("AAPL", "F1_MEGA_HEDGE", "SHORT", False),
+        "NVDA": _make_dec("NVDA", "F1_DIR_SEMI", "LONG", True),
+        "INTC": _make_dec("INTC", "F1_DIR_SEMI", "LONG", True),
+        "QQQ": _make_dec("QQQ", "F1_DIR_ETF", "LONG", True),
+    }
+    res_no_hedge_strict = apply_basket_hedge_policy(f1_orders, decs_no_hedge, mode="STRICT_HEDGE_PRESERVING")
+    assert res_no_hedge_strict.admitted_orders == []
+    assert res_no_hedge_strict.unhedged_emitted is False
+
+    res_no_hedge_cap = apply_basket_hedge_policy(
+        f1_orders, decs_no_hedge, mode="NET_CAPPED_HEDGE_PRESERVING", equity_usd=90_000.0
+    )
+    assert sum(o.notional_usd for o in res_no_hedge_cap.admitted_orders) <= 45_000.0 + 0.05
+
+    # Case 3: Hedge + 1 of 3 directional legs pass -> hedge scales proportionally (1/3 of 30k = 10k)
+    decs_partial = {
+        "AAPL": _make_dec("AAPL", "F1_MEGA_HEDGE", "SHORT", True),
+        "NVDA": _make_dec("NVDA", "F1_DIR_SEMI", "LONG", True),
+        "INTC": _make_dec("INTC", "F1_DIR_SEMI", "LONG", False),
+        "QQQ": _make_dec("QQQ", "F1_DIR_ETF", "LONG", False),
+    }
+    res_partial = apply_basket_hedge_policy(f1_orders, decs_partial, mode="STRICT_HEDGE_PRESERVING")
+    by_sym = {o.symbol: o for o in res_partial.admitted_orders}
+    assert set(by_sym) == {"AAPL", "NVDA"}
+    assert abs(by_sym["AAPL"].notional_usd - 10_000.0) < 0.02
+
+    # F3_W1A: exhaust ALL 2^4 = 16 admission subsets -> ZERO unhedged baskets!
+    f3_orders = [
+        _make_order("NVDA", "F3_W1A_L", "LONG", 21_000.0),
+        _make_order("AMD", "F3_W1A_L", "LONG", 21_000.0),
+        _make_order("META", "F3_W1A_S", "SHORT", 21_000.0),
+        _make_order("TSLA", "F3_W1A_S", "SHORT", 21_000.0),
+    ]
+    for bits in itertools.product((False, True), repeat=4):
+        decs_f3 = {
+            o.symbol: _make_dec(o.symbol, o.tag, o.side, b, composite=800_000 if i == 0 else 700_000)  # type: ignore[arg-type]
+            for i, (o, b) in enumerate(zip(f3_orders, bits, strict=True))
+        }
+        r = apply_basket_hedge_policy(f3_orders, decs_f3, mode="STRICT_HEDGE_PRESERVING")
+        n_l = sum(1 for o in r.admitted_orders if o.side == "LONG")
+        n_s = sum(1 for o in r.admitted_orders if o.side == "SHORT")
+        assert n_l == n_s
+        assert r.unhedged_emitted is False
+
+    # Verify highest-quality long kept when 2L + 1S pass
+    decs_2l1s = {
+        "NVDA": _make_dec("NVDA", "F3_W1A_L", "LONG", True, composite=860_000),
+        "AMD": _make_dec("AMD", "F3_W1A_L", "LONG", True, composite=710_000),
+        "META": _make_dec("META", "F3_W1A_S", "SHORT", True, composite=780_000),
+        "TSLA": _make_dec("TSLA", "F3_W1A_S", "SHORT", False, composite=200_000),
+    }
+    r21 = apply_basket_hedge_policy(f3_orders, decs_2l1s, mode="STRICT_HEDGE_PRESERVING")
+    assert {o.symbol for o in r21.admitted_orders} == {"NVDA", "META"}
+
+
+def test_end_to_end_synthetic_study_determinism_and_schema() -> None:
+    sessions: list[SessionData] = []
+    for d_idx in range(26):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 20 else f"2026-11-{(d_idx - 19):02d}"
+        bars: dict[str, dict[int, Bar1m]] = {}
+        q5: dict[str, dict[int, QuoteBucket5s]] = {}
+        t5: dict[str, dict[int, TradeBucket5s]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            base = 100.0 + s_idx * 3.0 + d_idx * 0.4
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                px = base * (1.0 + 0.0005 * m) if d_idx % 2 == 0 else base * (1.0 + 0.0002 * (m - 150))
+                sb[m] = Bar1m(px * 0.999, px * 1.002, px * 0.998, px, 25_000.0)
+            bars[sym] = sb
+            if d_idx >= 22:
+                q5[sym] = {
+                    120: QuoteBucket5s(
+                        120, usd_to_micros(base - 0.02), usd_to_micros(base + 0.02), 500, 500, 500.0, 500.0, 2.0, 100
+                    )
+                }
+                t5[sym] = {
+                    120: TradeBucket5s(
+                        120,
+                        5,
+                        usd_to_micros(base),
+                        usd_to_micros(base + 0.05),
+                        usd_to_micros(base - 0.05),
+                        usd_to_micros(base),
+                        500,
+                        usd_to_micros(base),
+                        300,
+                        200,
+                    )
+                }
+        sessions.append(
+            SessionData(
+                date=date_str,
+                open_epoch_s=1_760_000_000 + d_idx * 86_400,
+                total_minutes=390,
+                bars=bars,
+                quotes_5s=q5,
+                trades_5s=t5,
+                quotes_1s={},
+                trades_1s={},
+            )
+        )
+
+    fake_prop = JevProposalRecord(
+        proposal_id="p_synth_1",
+        session_date="2026-11-02",
+        decision_minute=179.0,
+        entry_minute=180,
+        symbol="NVDA",
+        cluster="SEMICONDUCTORS",
+        direction=1,
+        setup="SUPPORT_RECOVERY",
+        model_version="jev-1.14.0",
+        entry_proxy_usd=140.0,
+        stop_price_usd=138.0,
+        target_price_usd=143.0,
+        stop_bps=143.0,
+        target_bps=214.0,
+        raw_rr=1.5,
+        spread_bps=1.5,
+        setup_noul=0.85,
+        stop_noul=0.80,
+        target_obstructed_noul=0.20,
+        p_min2=0.80,
+        prior_bar_volume=10_000.0,
+        dir_gap_bps=10.0,
+        qqq_align_bps=15.0,
+        pm_align_bps=5.0,
+        pm_range_bps=50.0,
+        pm_volume=25_000.0,
+        pm_break=1,
+        passes_v53_structural=True,
+        joint_confirm_sum=1.65,
+        stop_above_half=True,
+    )
+    audit = {"totalRows": 1, "jev116ReceiptCount": 0, "equityReceivedByModel": {"jev-1.14.0": 1}}
+    digests = {"jev-compound-v1": {"MANIFEST.json": "a" * 64}, "jev-hft-pack-v1": {"MANIFEST.json": "b" * 64}}
+
+    m1, p1 = run_full_study(
+        iex_sessions=sessions,
+        receipt_audit=audit,
+        props_by_date={"2026-11-02": [fake_prop]},
+        receipt_extras={"p_synth_1": (0.20, "clean_trend_continuation")},
+        cal_diagnostics={"totalProposals": 1},
+        cal_models_by_date={},
+        manifest_digests=digests,
+        commit_sha="c" * 40,
+        pr_number=None,
+        pr_merged=False,
+    )
+    m2, p2 = run_full_study(
+        iex_sessions=sessions,
+        receipt_audit=audit,
+        props_by_date={"2026-11-02": [fake_prop]},
+        receipt_extras={"p_synth_1": (0.20, "clean_trend_continuation")},
+        cal_diagnostics={"totalProposals": 1},
+        cal_models_by_date={},
+        manifest_digests=digests,
+        commit_sha="c" * 40,
+        pr_number=None,
+        pr_merged=False,
+    )
+    assert p1 == p2
+    assert json.dumps(m1, sort_keys=True) == json.dumps(m2, sort_keys=True)
+    assert set(EXPECTED_METRICS_KEYS).issubset(m1.keys())
+    assert m1["jaggednessViolations"] == 0
+    assert m1["questionCount"] == 12
+    assert m1["primitivesUsed"] == ["choice", "noul", "score"]
