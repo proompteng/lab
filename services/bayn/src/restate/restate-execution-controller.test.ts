@@ -155,7 +155,7 @@ const handlers = (controller: ReturnType<typeof makeBaynExecutionController>) =>
         readonly tick: (ctx: TestContext, candidate: unknown) => Promise<void>
         readonly wake: (ctx: TestContext, candidate: unknown) => Promise<void>
         readonly health: (ctx: ObjectSharedContext, candidate: unknown) => Promise<unknown>
-        readonly marketChanged: (ctx: ObjectSharedContext, candidate: unknown) => Promise<void>
+        readonly marketChanged: (ctx: ObjectSharedContext, candidate: unknown) => Promise<unknown>
         readonly deactivate: (ctx: TestContext, candidate: unknown) => Promise<ExecutionControllerState>
         readonly prepareActivation: (
           ctx: ObjectSharedContext,
@@ -167,11 +167,18 @@ const handlers = (controller: ReturnType<typeof makeBaynExecutionController>) =>
   ).object
   return {
     ...object,
+    activate: (context: TestContext, candidate: unknown) =>
+      object.activate(contextWithPrivateState(context), candidate),
     tick: (context: TestContext, candidate: unknown) => object.tick(contextWithPrivateState(context), candidate),
     wake: (context: TestContext, candidate: unknown) => object.wake(contextWithPrivateState(context), candidate),
     rotate: (context: TestContext, candidate: unknown) => object.rotate(contextWithPrivateState(context), candidate),
     deactivate: (context: TestContext, candidate: unknown) =>
       object.deactivate(contextWithPrivateState(context), candidate),
+    marketChanged: (context: ObjectSharedContext, candidate: unknown) =>
+      object.marketChanged(
+        contextWithPrivateState(context as unknown as TestContext) as unknown as ObjectSharedContext,
+        candidate,
+      ),
     activateDeployment: (context: ObjectSharedContext, candidate: unknown) =>
       object.activateDeployment(
         {
@@ -384,6 +391,10 @@ test('independent market producers cannot suppress one another and share one que
 test('the authenticated market gateway awaits only its small private wake and rejects invalid source or identity', async () => {
   const deliveries: unknown[] = []
   let releaseWake: () => void = () => undefined
+  let markWakeStarted: () => void = () => undefined
+  const wakeStarted = new Promise<void>((resolve) => {
+    markWakeStarted = resolve
+  })
   const wakeCompletion = new Promise<void>((resolve) => {
     releaseWake = resolve
   })
@@ -395,9 +406,11 @@ test('the authenticated market gateway awaits only its small private wake and re
   })
   const context = {
     key: controllerKey,
+    get: async () => null,
     request: () => ({ headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]) }),
     genericCall: (delivery: unknown) => {
       deliveries.push(delivery)
+      markWakeStarted()
       return wakeCompletion
     },
     objectClient: () => {
@@ -405,15 +418,19 @@ test('the authenticated market gateway awaits only its small private wake and re
     },
   } as unknown as ObjectSharedContext
   const event = marketChange(1)
-  const acknowledgement = object.marketChanged(context, event).then(() => {
+  let ack: unknown
+  const acknowledgement = object.marketChanged(context, event).then((result) => {
+    ack = result
     acknowledged = true
   })
+  await wakeStarted
   expect(acknowledged).toBe(false)
   expect(deliveries).toHaveLength(1)
   expect(deliveries[0]).toMatchObject({ service: 'BaynExecutionController', method: 'wake', parameter: event })
   releaseWake()
   await acknowledgement
   expect(acknowledged).toBe(true)
+  expect(ack).toEqual({ wake: 'forwarded' })
   expect(
     await object.marketChanged(context, { ...event, sourceRevision: 'd'.repeat(40) }).catch((cause: unknown) => cause),
   ).toMatchObject({
@@ -429,6 +446,172 @@ test('the authenticated market gateway awaits only its small private wake and re
       .catch((cause: unknown) => cause),
   ).toMatchObject({ code: 403 })
   expect(deliveries).toHaveLength(1)
+})
+
+test('marketChanged short-circuits ineligible Data hints without acquiring exclusive wake while forwarding eligible and control hints', async () => {
+  const deliveries: unknown[] = []
+  const logs: unknown[] = []
+  let clockReads = 0
+  let now = Date.parse('2026-08-13T18:01:00.000Z')
+  let state: ExecutionControllerState | null = controllerStateFixture({
+    marketEligibleAt: '2026-08-13T18:01:02.000Z',
+    nextDueAt: '2026-08-13T18:01:05.000Z',
+  })
+  const object = controllerFixture(config, {
+    log: async (level, message, annotations) => {
+      logs.push({ level, message, annotations })
+    },
+    advance: async () => {
+      throw new Error('the ingress cannot advance financial work')
+    },
+  })
+  const context = {
+    key: controllerKey,
+    get: async (key: string) => (key === 'controller' ? state : null),
+    date: {
+      now: async () => {
+        clockReads += 1
+        return now
+      },
+    },
+    request: () => ({ headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]) }),
+    genericCall: async (delivery: unknown) => {
+      deliveries.push(delivery)
+    },
+  } as unknown as ObjectSharedContext
+
+  // Before marketEligibleAt: deferred with zero exclusive wake calls and zero runtime logs.
+  expect(await object.marketChanged(context, marketChange(1))).toEqual({
+    wake: 'deferred',
+    marketEligibleAt: '2026-08-13T18:01:02.000Z',
+  })
+  expect(deliveries).toHaveLength(0)
+  expect(logs).toHaveLength(0)
+  expect(clockReads).toBe(1)
+
+  // Non-Data hints bypass gating even before marketEligibleAt.
+  for (const reason of [MarketChangeReason.Startup, MarketChangeReason.Ready, MarketChangeReason.Recovery] as const) {
+    expect(await object.marketChanged(context, { ...marketChange(2), reason })).toEqual({ wake: 'forwarded' })
+  }
+  expect(deliveries).toHaveLength(3)
+  expect(clockReads).toBe(1)
+
+  // Suppressed without nextDueAt short-circuits without even reading ctx.date.now().
+  state = controllerStateFixture({ marketDataWakeSuppressed: true })
+  expect(await object.marketChanged(context, marketChange(3))).toEqual({ wake: 'suppressed' })
+  expect(deliveries).toHaveLength(3)
+  expect(clockReads).toBe(1)
+
+  // Suppressed with overdue nextDueAt forwards.
+  state = controllerStateFixture({
+    marketDataWakeSuppressed: true,
+    nextDueAt: '2026-08-13T18:01:00.000Z',
+  })
+  expect(await object.marketChanged(context, marketChange(4))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(4)
+  expect(clockReads).toBe(2)
+
+  // In-flight wakeScheduledSequence always forwards without clock read.
+  state = controllerStateFixture({
+    marketEligibleAt: '2026-08-13T18:01:02.000Z',
+    wakeScheduledSequence: 4,
+  })
+  expect(await object.marketChanged(context, marketChange(5))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(5)
+  expect(clockReads).toBe(2)
+
+  // Unrestricted state forwards without clock read.
+  state = controllerStateFixture()
+  expect(await object.marketChanged(context, marketChange(6))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(6)
+  expect(clockReads).toBe(2)
+
+  // At or after marketEligibleAt forwards.
+  state = controllerStateFixture({ marketEligibleAt: '2026-08-13T18:01:02.000Z' })
+  now = Date.parse('2026-08-13T18:01:02.000Z')
+  expect(await object.marketChanged(context, marketChange(7))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(7)
+  expect(clockReads).toBe(3)
+})
+
+test('same-revision activation replay preserves Data hints until the recovery probe completes or exhausts retries', async () => {
+  const deliveries: Delivery[] = []
+  let state: ExecutionControllerState = controllerStateFixture({
+    epoch: activation.epoch,
+    initialSequence: activation.firstSequence,
+    nextSequence: activation.firstSequence,
+    marketEligibleAt: '2026-08-13T18:02:00.000Z',
+    marketDataWakeSuppressed: true,
+  })
+  let invocationId = 'replay-probe'
+  let shouldFail = true
+  const object = controllerFixture(config, {
+    advance: async () => {
+      if (shouldFail) throw new Error('controlled probe failure')
+      return {
+        completedAt: '2026-08-13T18:00:01.000Z',
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 1,
+        },
+      }
+    },
+  })
+  const context = {
+    key: controllerKey,
+    get: async () => state,
+    set: (_key: string, value: ExecutionControllerState) => {
+      state = value
+    },
+    genericSend: (delivery: Delivery) => deliveries.push(delivery),
+    genericCall: async (delivery: Delivery) => deliveries.push(delivery),
+    run: async <A>(_name: string, action: () => Promise<A>) => action(),
+    date: { now: async () => Date.parse('2026-08-13T18:00:00.000Z') },
+    request: () => ({
+      ...invocationRequest(invocationId),
+      headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
+    }),
+  } as unknown as TestContext & ObjectSharedContext
+
+  await object.activate(context, activation)
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(1))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(1)
+
+  // Exhausted catch-up probe clears recoveryTick so future suppressed hints short-circuit again.
+  await object.tick(context, {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: state.epoch,
+    sequence: state.nextSequence,
+    attempt: executionControllerAdvanceMaximumAttempts(true) - 1,
+    sourceCatchUpRevision: sourceRevision,
+    retryWindowHash: sha256('replay-probe'),
+  })
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(2))).toEqual({ wake: 'suppressed' })
+  expect(deliveries).toHaveLength(0)
+
+  // Second replay sets recoveryTick again and successful tick completion clears it.
+  invocationId = 'replay-probe-2'
+  shouldFail = false
+  await object.activate(context, activation)
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(3))).toEqual({ wake: 'forwarded' })
+  expect(deliveries).toHaveLength(1)
+  await object.tick(context, {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: state.epoch,
+    sequence: state.nextSequence,
+    attempt: 0,
+    sourceCatchUpRevision: sourceRevision,
+    retryWindowHash: sha256('replay-probe-2'),
+  })
+  // Restore suppressed state to verify recoveryTick was cleared on tick completion (not masked by state change).
+  state = { ...state, marketDataWakeSuppressed: true }
+  deliveries.length = 0
+  expect(await object.marketChanged(context, marketChange(4))).toEqual({ wake: 'suppressed' })
+  expect(deliveries).toHaveLength(0)
 })
 
 describe.each(['reconcile', 'containment', 'build-decision', 'authority'] as const)('a failed %s pass', (operation) => {
