@@ -31,11 +31,13 @@ import {
   buildHftOfiGateCandidate,
   evaluateHftOfiGateFromBuckets,
   readHftOfiSymbolBuckets,
+  selectTrailingCompleted5sTradeRange,
   type HftOfiGateEvaluationInput,
   type HftOfiSymbolBuckets,
   type ReadHftOfiBucketsOptions,
 } from './hft-ofi-buckets'
 import type { HftOfiGateCandidate, HftOfiGateDecision, HftOfiGatePolicy } from '../../jev/hft-ofi-gate'
+import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
@@ -104,6 +106,10 @@ const streamingSnapshotHftOfiBuckets = new WeakMap<
   StrategyMarketSnapshot,
   Readonly<Record<string, HftOfiSymbolBuckets>>
 >()
+const streamingSnapshotTrailing5sTradeBuckets = new WeakMap<
+  StrategyMarketSnapshot,
+  Readonly<Record<string, Trailing5sTradeBucket>>
+>()
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   ownedSnapshots.has(snapshot)
@@ -112,6 +118,41 @@ export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapsho
 export const hftOfiBucketsForSnapshot = (
   snapshot: StrategyMarketSnapshot,
 ): Readonly<Record<string, HftOfiSymbolBuckets>> | undefined => streamingSnapshotHftOfiBuckets.get(snapshot)
+
+/**
+ * Read side-channel completed 5s trade OHLC range buckets captured before streaming latest-trade
+ * compaction. Never alters the snapshot manifest or content hashes.
+ */
+export const trailing5sTradeBucketsForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => streamingSnapshotTrailing5sTradeBuckets.get(snapshot)
+
+const attachTrailing5sTradeBuckets = (
+  owned: StrategyMarketSnapshot,
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  request: IntradaySnapshotQuery,
+): void => {
+  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return
+  const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
+  if (targetSymbols.length === 0) return
+  const observedAtMs = Date.parse(request.observedAt)
+  const rangeBySymbol: Record<string, Trailing5sTradeBucket> = {}
+  let hasAny = false
+  for (const symbol of targetSymbols) {
+    const range = selectTrailingCompleted5sTradeRange(state.hftOfi, symbol, request.observedAt, {
+      observedAtMs,
+      bucketDurationMs: 5_000,
+      maximumAgeMs: 30_000,
+    })
+    if (range !== undefined) {
+      rangeBySymbol[symbol] = Object.freeze(range)
+      hasAny = true
+    }
+  }
+  if (hasAny) {
+    streamingSnapshotTrailing5sTradeBuckets.set(owned, Object.freeze(rangeBySymbol))
+  }
+}
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
 const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
@@ -279,6 +320,7 @@ export const constructStreamingSnapshot = (
         streamingSnapshotHftOfiBuckets.set(owned, Object.freeze(bucketsBySymbol))
       }
     }
+    attachTrailing5sTradeBuckets(owned, state, request)
     return owned
   })
 
@@ -512,7 +554,9 @@ export const constructSimulatedSnapshot = (
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...provenance },
     })
-    return yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
+    const owned = yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
+    attachTrailing5sTradeBuckets(owned, state, request)
+    return owned
   })
 
 /** Read strictly completed streaming 5s CKS OFI & signed trade buckets without altering snapshot hashes. */

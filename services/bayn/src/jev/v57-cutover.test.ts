@@ -13,6 +13,11 @@ import {
 } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
 import { EquityCutFeed } from '../market-data/sip/provenance'
+import {
+  emptyHftOfiProjection,
+  incorporateHftOfiTradeTick,
+  selectTrailingCompleted5sTradeRange,
+} from '../market-data/streaming/hft-ofi-buckets'
 import { quantityScale } from '../quantity'
 import { makeJevStrategyRuntime } from '../strategy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
@@ -31,6 +36,7 @@ import {
   decodeJevProtocol,
   jevBehaviorHash,
   jevDocumentsByVersion,
+  matchesQualifyingJevProtocolIdentity,
 } from './protocol'
 import {
   hasBreakevenRatchetProtocol,
@@ -411,5 +417,101 @@ describe('bayn.jev.protocol.v57 cutover (IEX starvation fix)', () => {
       }),
     )
     expect(v56ReplayedSell.quantities['AAPL']).toBe('0')
+  })
+
+  test('matchesQualifyingJevProtocolIdentity admits exact v57 and rejects wrong hash or tampered protocol', () => {
+    expect(matchesQualifyingJevProtocolIdentity(v57, candidateJevProtocolV57Identity.protocolHash)).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(v57, '0'.repeat(64))).toBe(false)
+    expect(
+      matchesQualifyingJevProtocolIdentity(
+        { ...v57, maximumSymbolWeight: 1.0 },
+        candidateJevProtocolV57Identity.protocolHash,
+      ),
+    ).toBe(false)
+    expect(matchesQualifyingJevProtocolIdentity(v56, candidateJevProtocolV56Identity.protocolHash)).toBe(true)
+  })
+
+  test('pre-compaction 5s trade OHLC range captures volatile intra-bucket high/low and rejects >35bp buckets', () => {
+    const bucketBaseMs = Date.parse('2026-12-21T15:05:00.000Z')
+    let proj = emptyHftOfiProjection()
+    // Volatile completed 5s bucket [15:05:00, 15:05:05): trades swing $400.00 -> $401.60 -> $400.40 (40bp range > 35bp).
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(bucketBaseMs + 500) * 1_000_000n,
+      availableAtMs: bucketBaseMs + 600,
+      priceMicros: 400_000_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(bucketBaseMs + 1_500) * 1_000_000n,
+      availableAtMs: bucketBaseMs + 1_600,
+      priceMicros: 401_600_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(bucketBaseMs + 2_500) * 1_000_000n,
+      availableAtMs: bucketBaseMs + 2_600,
+      priceMicros: 400_400_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    const volatileBucket = selectTrailingCompleted5sTradeRange(proj, 'TSLA', observedAt, {
+      observedAtMs: Date.parse(observedAt),
+      bucketDurationMs: 5_000,
+      maximumAgeMs: 30_000,
+    })
+    expect(volatileBucket).toEqual({
+      highPriceMicros: '401600000',
+      lowPriceMicros: '400000000',
+      closePriceMicros: '400400000',
+      tradeCount: 3,
+    })
+    const rejected = evaluateTradeAnchoredEntryPrice({
+      policy: v57TradeAnchoredEntryPolicy,
+      observation: makeWideTslaObservation({ trailing5sTradeBucket: volatileBucket }),
+    })
+    expect(rejected.admitted).toBe(false)
+    expect(rejected.rejectionReason).toBe(TradeAnchoredEntryRejectionReason.Trailing5sTradeRangeExceedsCap)
+
+    // Calm completed 5s bucket [15:05:05, 15:05:10): trades swing $400.00 -> $400.80 -> $400.40 (20bp <= 35bp).
+    const calmBaseMs = Date.parse('2026-12-21T15:05:05.000Z')
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(calmBaseMs + 500) * 1_000_000n,
+      availableAtMs: calmBaseMs + 600,
+      priceMicros: 400_000_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(calmBaseMs + 1_500) * 1_000_000n,
+      availableAtMs: calmBaseMs + 1_600,
+      priceMicros: 400_800_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    proj = incorporateHftOfiTradeTick(proj, {
+      symbol: 'TSLA',
+      eventAtNanos: BigInt(calmBaseMs + 2_500) * 1_000_000n,
+      availableAtMs: calmBaseMs + 2_600,
+      priceMicros: 400_400_000n,
+      sizeAtoms: 100n * quantityScale,
+    })
+    const calmBucket = selectTrailingCompleted5sTradeRange(proj, 'TSLA', observedAt, {
+      observedAtMs: Date.parse(observedAt),
+      bucketDurationMs: 5_000,
+      maximumAgeMs: 30_000,
+    })
+    expect(calmBucket).toEqual({
+      highPriceMicros: '400800000',
+      lowPriceMicros: '400000000',
+      closePriceMicros: '400400000',
+      tradeCount: 3,
+    })
+    const admitted = evaluateTradeAnchoredEntryPrice({
+      policy: v57TradeAnchoredEntryPolicy,
+      observation: makeWideTslaObservation({ trailing5sTradeBucket: calmBucket }),
+    })
+    expect(admitted.admitted).toBe(true)
   })
 })

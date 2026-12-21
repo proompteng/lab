@@ -18,7 +18,11 @@ import { utcInstantFromEpochMillis } from '../time'
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
-import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import {
+  trailing5sTradeBucketsForSnapshot,
+  type StrategyMarketSnapshot,
+  type VerifiedStrategyMarketSnapshot,
+} from '../market-data/streaming/snapshot'
 
 import {
   IntradayBenchmarkEvidencePolicy,
@@ -256,6 +260,8 @@ export const trailing5sTradeBucketForSymbol = (
   snapshot: StrategyMarketSnapshot,
   symbol: string,
 ): Result.Result<Trailing5sTradeBucket | undefined, JevContractError> => {
+  const preCompacted = trailing5sTradeBucketsForSnapshot(snapshot)?.[symbol]
+  if (preCompacted !== undefined) return Result.succeed(preCompacted)
   const observedMs = Date.parse(snapshot.manifest.observedAt)
   if (!Number.isFinite(observedMs)) return Result.succeed(undefined)
   const bucketEndMs = Math.floor(observedMs / 5_000) * 5_000

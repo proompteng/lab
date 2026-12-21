@@ -988,6 +988,34 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v57': candidateJevProtocolV57Document,
 } as const
 
+/**
+ * Qualification verifier for active and retained Jev protocols (v50, v52..v57).
+ * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
+ */
+export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
+  if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v57' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v55' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v50'
+  )
+    return false
+  const parameters = canonicalHashV1Result(protocol)
+  const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
+  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
+    return false
+  const identity = makeStrategyProtocolHashResult({
+    name: 'jev',
+    behaviorHash: jevBehaviorHash,
+    parameterHash: parameters.success,
+    parameterSchemaVersion: protocol.schemaVersion,
+  })
+  return Result.isSuccess(identity) && identity.success === strategyProtocolHash
+}
+
 export const decodeChartJevProtocol = (input: unknown) =>
   Schema.decodeUnknownResult(
     JevProtocolSchema,
