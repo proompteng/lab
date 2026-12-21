@@ -12,6 +12,7 @@ import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
 import { v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
+import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
@@ -311,6 +312,143 @@ describe('overnight fee refresh', () => {
     expect((await badHarness.refresh()).error).toBeNull()
     expect((await badHarness.handlers.status(badHarness.ctx)).v4Shadow).toEqual({
       mode: 'shadow',
+      session: sessionDate,
+      blocked: 'evidence',
+    })
+  })
+
+  test('stores xenonShadowDay on evening run, settles rolling xenonShadow on refresh, and isolates corrupted tracks', async () => {
+    const baseIntraday = {
+      ...emptyDay(sessionDate, due),
+      evidence: { ...emptyDay(sessionDate, due).evidence, openingEquityMicros: '100000000000' },
+      overnightCash: { reconciledAt: due, cashMicros: '100000000000' },
+    }
+    const xenonShadowDay = buildXenonShadowDay({
+      accountId: '11111111-1234-4234-8123-000000000001',
+      analyzed: {
+        date: sessionDate,
+        asOf: due,
+        calendar: { openAt: `${sessionDate}T14:30:00.000Z`, closeAt: `${sessionDate}T21:00:00.000Z` },
+        verdict: 'INSUFFICIENT_EVIDENCE',
+        metrics: {
+          fills: 0,
+          realizedMicros: '0',
+          eodUnrealizedMicros: '0',
+          directFeesMicros: '0',
+          unallocatedPostedFeesMicros: '0',
+          netRealizedMicros: '0',
+          tradedNotionalMicros: '0',
+          annualizedTurnoverContribution: 0,
+          entries: 0,
+          entryFillRate: null,
+          entryFullFillRate: null,
+          collarMissRate: null,
+          entryVsSignal: { samples: 0, meanBps: null, medianBps: null },
+          entryVsReference: { samples: 0, meanBps: null, medianBps: null },
+          entryVsLimit: { samples: 0, meanBps: null, medianBps: null },
+          protectiveStops: 0,
+          observedStopCrosses: 0,
+          stopLimitFillRate: null,
+          gapThroughIncidents: 0,
+          timedExitBreaches: 0,
+          regularCloseBreaches: 0,
+          nonFlatEodPositions: 0,
+          roundTrip: { samples: 0, meanBps: null, medianBps: null },
+          unmeasuredRoundTrips: 0,
+        },
+        extraCostSensitivity: { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null },
+        sipFillSensitivity: {
+          coveredFills: 0,
+          coveredTradedNotionalMicros: '0',
+          overdrawnQuoteSides: 0,
+          outsideRecordedLimitFills: 0,
+          excessNotionalMicros: null,
+          touchSlippageMicros: null,
+          repricedNetRealizedMicros: null,
+        },
+        decisionPriceSensitivity: {
+          coveredFills: 0,
+          coveredTradedNotionalMicros: '0',
+          referenceSlippageMicros: null,
+          repricedNetRealizedMicros: null,
+        },
+        bySleeve: [],
+        bySymbol: [],
+        slippageGate: {
+          cohort: 'B0 (QQQ+SMH 1.4x)',
+          unmatchedFilledEntries: 0,
+          samples: 0,
+          meanBps: null,
+          medianBps: null,
+          roundTripBps: [],
+          unmeasuredRoundTrips: 0,
+          promotionBps: 2.5,
+          promotion: 'INSUFFICIENT_EVIDENCE',
+          fullPeriodBreakevenBps: 11.2,
+          fullPeriodBreakeven: 'INSUFFICIENT_EVIDENCE',
+          recentBreakevenBps: 15.6,
+          recentBreakeven: 'INSUFFICIENT_EVIDENCE',
+        },
+        marketDrift: [],
+        alerts: [],
+        controller: {
+          passes: 1,
+          window: null,
+          noAdmissibleCut: 0,
+          closeMarketDataUnavailable: 0,
+          closeWindowExpired: 0,
+        },
+        timedExitBreaches: [],
+        regularCloseBreaches: [],
+        eodNonFlat: [],
+        postCloseOrderIds: [],
+        postCloseFillIds: [],
+        evidence: baseIntraday.evidence,
+        positions: [],
+        entries: [],
+        protectiveStops: [],
+      },
+      parity: { status: 'unavailable', reason: 'bars:config' },
+      shadowComparison: null,
+    })
+
+    const { ctx, handlers, refresh, state, setNow } = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      xenonShadowDay,
+    }))
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).error).toBeNull()
+    expect(await handlers.xenonShadowDayResult(ctx, { session: sessionDate })).toEqual(xenonShadowDay)
+    expect(await handlers.xenonShadowDayResult(ctx, { session: 'bad-date' })).toBeNull()
+    const status = await handlers.status(ctx)
+    expect(status.xenonShadow).toMatchObject({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      session: sessionDate,
+      sessionsObserved: 1,
+      dayShadowSession: { status: 'blocked' },
+      compounding: { status: 'blocked', sessions: 0, latestSnapshot: null },
+    })
+    expect(await handlers.xenonShadowResult(ctx, { session: sessionDate })).toEqual(status.xenonShadow)
+    expect(state.has('xenonShadow:' + xenonShadowPolicy.hash)).toBe(true)
+
+    // Corrupted xenonShadow track must isolate failure without breaking scorecard settlement.
+    const badHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      xenonShadowDay,
+    }))
+    await badHarness.handlers.ensureScheduled(badHarness.ctx)
+    badHarness.state.set('xenonShadow:' + xenonShadowPolicy.hash, { corrupted: true })
+    badHarness.setNow(Date.parse(due))
+    expect((await badHarness.refresh()).error).toBeNull()
+    expect((await badHarness.handlers.status(badHarness.ctx)).xenonShadow).toEqual({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
       session: sessionDate,
       blocked: 'evidence',
     })
