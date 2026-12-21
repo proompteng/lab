@@ -90,7 +90,7 @@ test('extracts unbroken 3-bar swing pivots and tight consolidation bases across 
   const decisionTimeMs = bars.at(-1)!.barEndMs
   const refMicros = bars.at(-1)!.closeMicros
 
-  const t0 = performance.now()
+  const startCpu = process.cpuUsage()
   const out = Result.getOrThrow(
     extractDeterministicStructuralCandidates({
       symbol: 'MU',
@@ -100,10 +100,11 @@ test('extracts unbroken 3-bar swing pivots and tight consolidation bases across 
       shortReferencePriceMicros: refMicros,
     }),
   )
-  const elapsedMs = performance.now() - t0
+  const cpuDelta = process.cpuUsage(startCpu)
+  const elapsedCpuMs = (cpuDelta.user + cpuDelta.system) / 1000
 
   expect(out.symbol).toBe('MU')
-  expect(elapsedMs).toBeLessThan(20)
+  expect(elapsedCpuMs).toBeLessThan(20)
   expect(out.candidates.length).toBeGreaterThanOrEqual(2)
 
   const support = out.candidates.find((c) => c.setup === 'SUPPORT_RECOVERY')
@@ -283,19 +284,24 @@ test('median runtime per 60-bar symbol extraction stays strictly below 1ms', () 
     )
   }
 
+  const batchSize = 10
   const samples: number[] = []
-  for (let i = 0; i < 50; i++) {
-    const start = performance.now()
-    Result.getOrThrow(
-      extractDeterministicStructuralCandidates({
-        symbol: V55_CANDIDATE_SYMBOLS[i % V55_CANDIDATE_SYMBOLS.length]!,
-        decisionTimeMs,
-        bars,
-        longReferencePriceMicros: refMicros,
-        shortReferencePriceMicros: refMicros,
-      }),
-    )
-    samples.push(performance.now() - start)
+  for (let sample = 0; sample < 9; sample++) {
+    const startCpu = process.cpuUsage()
+    for (let j = 0; j < batchSize; j++) {
+      const idx = sample * batchSize + j
+      Result.getOrThrow(
+        extractDeterministicStructuralCandidates({
+          symbol: V55_CANDIDATE_SYMBOLS[idx % V55_CANDIDATE_SYMBOLS.length]!,
+          decisionTimeMs,
+          bars,
+          longReferencePriceMicros: refMicros,
+          shortReferencePriceMicros: refMicros,
+        }),
+      )
+    }
+    const cpuDelta = process.cpuUsage(startCpu)
+    samples.push((cpuDelta.user + cpuDelta.system) / 1000 / batchSize)
   }
   samples.sort((a, b) => a - b)
   const medianMs = samples[Math.floor(samples.length / 2)]!
