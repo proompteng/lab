@@ -3,6 +3,7 @@ import { Cause, Clock, Effect, Exit, Fiber, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import {
+  defaultMarketCalendarCacheMaxEntries,
   defaultSessionMarketCalendarMaxAgeMs,
   makePassMarketCalendarRead,
   makeSessionMarketCalendarRead,
@@ -27,6 +28,26 @@ const response = (range: MarketCalendarQuery) =>
         observedAt: new Date(at).toISOString(),
       },
     })),
+  )
+const responseForRange = (range: MarketCalendarQuery) =>
+  Clock.currentTimeMillis.pipe(
+    Effect.map((at) => {
+      const decodedRange = Result.getOrThrow(decodeMarketCalendarQuery(range))
+      return {
+        value: Result.getOrThrow(
+          normalizeMarketCalendarResult(
+            [{ date: decodedRange.start, open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' }],
+            decodedRange,
+          ),
+        ),
+        evidence: {
+          requestId: 'calendar-request',
+          status: 200,
+          contentHash: 'a'.repeat(64),
+          observedAt: new Date(at).toISOString(),
+        },
+      }
+    }),
   )
 const unavailable = new BrokerReadError({
   operation: 'market-calendar',
@@ -78,7 +99,7 @@ describe('pass-owned market calendar reads', () => {
       const other = { ...query, end: '2026-11-07' }
       expect((yield* read(other)).value.requestedRange).toEqual(other)
       yield* read(query)
-      expect(queries).toEqual([query, other, query])
+      expect(queries).toEqual([query, other])
     }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
   })
 
@@ -360,6 +381,172 @@ describe('session-bounded market calendar reads', () => {
       yield* TestClock.setTime(now)
       yield* cache.read(query)
       expect(calls).toBe(5)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test('coexists across forward session and 30-day lookback ranges without evicting each other', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse('2026-12-21T14:15:00.000Z'))
+      expect(defaultMarketCalendarCacheMaxEntries).toBe(8)
+      const calls: MarketCalendarQuery[] = []
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.sync(() => calls.push(range)).pipe(Effect.andThen(responseForRange(range))),
+      )
+      const forward = { start: '2026-12-21', end: '2027-01-20' }
+      const lookback = { start: '2026-11-21', end: '2026-12-20' }
+      const f1 = yield* cache.read(forward)
+      const l1 = yield* cache.read(lookback)
+      const f2 = yield* cache.read(forward)
+      const l2 = yield* cache.read(lookback)
+      expect(calls).toEqual([forward, lookback])
+      expect(f2).toEqual(f1)
+      expect(l2).toEqual(l1)
+      expect(f2).not.toBe(f1)
+      expect(l2).not.toBe(l1)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test('enforces bounded LRU eviction and promotes recency on cache hits', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      const calls: MarketCalendarQuery[] = []
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.sync(() => calls.push(range)).pipe(Effect.andThen(response(range))),
+      )
+      const ranges = Array.from({ length: 9 }, (_, index) => ({
+        start: '2026-11-06',
+        end: `2026-11-${String(10 + index).padStart(2, '0')}`,
+      }))
+      for (let i = 0; i < 8; i++) yield* cache.read(ranges[i]!)
+      expect(calls).toHaveLength(8)
+
+      // Promote ranges[0] so ranges[1] becomes the least-recently-used entry.
+      yield* cache.read(ranges[0]!)
+      expect(calls).toHaveLength(8)
+
+      // Inserting ranges[8] evicts ranges[1], keeping ranges[0] and ranges[2..8].
+      yield* cache.read(ranges[8]!)
+      expect(calls).toHaveLength(9)
+
+      yield* cache.read(ranges[0]!)
+      for (let i = 2; i < 9; i++) yield* cache.read(ranges[i]!)
+      expect(calls).toHaveLength(9)
+
+      // Re-reading evicted ranges[1] triggers a fresh read.
+      yield* cache.read(ranges[1]!)
+      expect(calls).toHaveLength(10)
+      expect(calls.at(-1)).toEqual(ranges[1])
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test.each(['failure', 'defect'] as const)(
+    'a %s refreshing an expired key does not evict other valid cached keys',
+    async (kind) => {
+      await Effect.gen(function* () {
+        yield* TestClock.setTime(now)
+        const keyA = { start: '2026-11-06', end: '2026-11-10' }
+        const keyB = { start: '2026-11-06', end: '2026-11-11' }
+        const calls: MarketCalendarQuery[] = []
+        let failKeyB = false
+        const cache = yield* makeSessionMarketCalendarRead(
+          (range) =>
+            Effect.gen(function* () {
+              calls.push(range)
+              if (failKeyB && range.end === keyB.end) {
+                return yield* kind === 'failure' ? Effect.fail(unavailable) : Effect.die(unavailable)
+              }
+              return yield* response(range)
+            }),
+          5_000,
+        )
+        yield* cache.read(keyB)
+        yield* TestClock.adjust(3_000)
+        const retainedA = yield* cache.read(keyA)
+        yield* TestClock.adjust(2_000) // keyB expired (age 5s), keyA still valid (age 2s)
+        failKeyB = true
+        const failed = yield* Effect.exit(cache.read(keyB))
+        expect(Exit.isFailure(failed)).toBe(true)
+        // keyA remains cached and untouched.
+        expect(yield* cache.read(keyA)).toEqual(retainedA)
+        // keyB was cleared on failure and re-fetches on next read.
+        failKeyB = false
+        yield* cache.read(keyB)
+        expect(calls).toEqual([keyB, keyA, keyB, keyB])
+      }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+    },
+  )
+
+  test('invalidate clears all LRU entries and fences in-flight refresh', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      const keyA = { start: '2026-11-06', end: '2026-11-10' }
+      const keyB = { start: '2026-11-06', end: '2026-11-11' }
+      const calls: MarketCalendarQuery[] = []
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.gen(function* () {
+          calls.push(range)
+          if (calls.length === 3) yield* Effect.sleep(1_000)
+          return yield* response(range)
+        }),
+      )
+      yield* cache.read(keyA)
+      yield* cache.read(keyB)
+      expect(calls).toHaveLength(2)
+
+      yield* cache.invalidate
+      const pending = yield* cache.read(keyA).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.yieldNow
+      yield* cache.invalidate
+      yield* TestClock.adjust(1_000)
+      yield* Fiber.join(pending)
+      yield* cache.read(keyA)
+      yield* cache.read(keyB)
+      expect(calls).toEqual([keyA, keyB, keyA, keyA, keyB])
+    }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+  })
+
+  test.each([0, -1, Number.NaN, 1.5, Number.POSITIVE_INFINITY])(
+    'disables retention when maxEntries is invalid (%s)',
+    async (maxEntries) => {
+      await Effect.gen(function* () {
+        yield* TestClock.setTime(now)
+        let calls = 0
+        const cache = yield* makeSessionMarketCalendarRead(
+          (range) => Effect.sync(() => calls++).pipe(Effect.andThen(response(range))),
+          defaultSessionMarketCalendarMaxAgeMs,
+          maxEntries,
+        )
+        yield* cache.read(query)
+        yield* cache.read(query)
+        expect(calls).toBe(2)
+      }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+    },
+  )
+
+  test('concurrent reads populate distinct keys without eviction and coalesce same key', async () => {
+    await Effect.gen(function* () {
+      yield* TestClock.setTime(now)
+      const forward = { start: '2026-12-21', end: '2027-01-20' }
+      const lookback = { start: '2026-11-21', end: '2026-12-20' }
+      const calls: MarketCalendarQuery[] = []
+      const cache = yield* makeSessionMarketCalendarRead((range) =>
+        Effect.gen(function* () {
+          calls.push(range)
+          yield* Effect.sleep(500)
+          return yield* responseForRange(range)
+        }),
+      )
+      const pending = yield* Effect.all([cache.read(forward), cache.read(lookback), cache.read(forward)], {
+        concurrency: 'unbounded',
+      }).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(1_000)
+      const [f1, l1, f2] = yield* Fiber.join(pending)
+      expect(calls).toEqual([forward, lookback])
+      expect(f1).toEqual(f2)
+      expect(f1).not.toBe(f2)
+      expect(yield* cache.read(forward)).toEqual(f1)
+      expect(yield* cache.read(lookback)).toEqual(l1)
+      expect(calls).toHaveLength(2)
     }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
   })
 })

@@ -1180,32 +1180,6 @@ export const evaluateJevPositionManagement = (input: {
         ),
       )
       return yield* Effect.gen(function* () {
-        const pricingQuery = yield* Effect.fromResult(
-          jevPricingQuery(
-            input.cycle,
-            input.protocol,
-            input.calendar,
-            observedAt,
-            [position.symbol],
-            IntradaySnapshotPurpose.Liquidation,
-          ),
-        )
-        const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
-        const quote = pricing.latestQuotes[position.symbol]
-        if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
-          return yield* new JevAwaitingEvidence({
-            message: 'Held position has no verified current quote',
-            readiness: DecisionReadinessReason.SnapshotStale,
-          })
-        const short = isShortExitPlan(exitPlan)
-        const bid = yield* Effect.fromResult(
-          priceNumberToMicros(short ? quote.askPrice : quote.bidPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN'),
-        )
-        if (short ? quote.askSize <= 0 : quote.bidSize <= 0)
-          return yield* new JevAwaitingEvidence({
-            message: 'Held position has no executable bid quantity',
-            readiness: DecisionReadinessReason.SnapshotStale,
-          })
         const checkpoint = xenonExitCheckpoint(
           input.protocol,
           exitPlan,
@@ -1213,6 +1187,102 @@ export const evaluateJevPositionManagement = (input: {
           evidence.sessionDate,
           observedAt,
         )
+        const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
+        const tryBasketExit = () =>
+          Effect.gen(function* () {
+            if (
+              (checkpoint !== JevExitReason.XenonRebalance && regimePolicy === undefined) ||
+              isContinuousMarket(input.calendar)
+            )
+              return undefined
+            const regularSession = regularEquitySessions(input.calendar).find(
+              (entry) => entry.date === input.cycle.identity.executionSessionDate,
+            )
+            const minuteEndMs = Math.floor(Date.parse(observedAt) / 60_000) * 60_000
+            if (
+              regularSession === undefined ||
+              minuteEndMs <= Date.parse(firstFill.occurredAt) ||
+              (regimePolicy !== undefined &&
+                minuteEndMs < Date.parse(regularSession.openAt) + regimePolicy.minimumWarmupMinutes * 60_000) ||
+              observedAt >= regularSession.closeAt
+            )
+              return undefined
+            const breadthSnapshot = yield* Effect.gen(function* () {
+              const breadthQuery = yield* Effect.fromResult(
+                jevBreadthRegimeQuery(input.cycle, input.protocol, input.calendar, observedAt),
+              )
+              return yield* loadIntradaySnapshot(input.marketData, breadthQuery)
+            }).pipe(
+              Effect.catch((cause) =>
+                cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
+                  ? Effect.void
+                  : Effect.fail(cause),
+              ),
+            )
+            if (breadthSnapshot === undefined) return undefined
+            const basketReason = yield* Effect.fromResult(
+              jevBasketExitReason(input.protocol, exitPlan, portfolio, breadthSnapshot),
+            )
+            if (basketReason === undefined) return undefined
+            return yield* Effect.fromResult(
+              decideJevExit({
+                ...evidence,
+                trigger: {
+                  reason: basketReason,
+                  manifest: breadthSnapshot.manifest,
+                  rows: yield* Effect.fromResult(persistIntradayRecordRows(breadthSnapshot)),
+                },
+              }),
+            )
+          })
+        const pricingResult = yield* Effect.result(
+          Effect.gen(function* () {
+            const pricingQuery = yield* Effect.fromResult(
+              jevPricingQuery(
+                input.cycle,
+                input.protocol,
+                input.calendar,
+                observedAt,
+                [position.symbol],
+                IntradaySnapshotPurpose.Liquidation,
+              ),
+            )
+            const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
+            const quote = pricing.latestQuotes[position.symbol]
+            if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
+              return yield* new JevAwaitingEvidence({
+                message: 'Held position has no verified current quote',
+                readiness: DecisionReadinessReason.SnapshotStale,
+              })
+            const short = isShortExitPlan(exitPlan)
+            const bid = yield* Effect.fromResult(
+              priceNumberToMicros(
+                short ? quote.askPrice : quote.bidPrice,
+                short ? 'ask' : 'bid',
+                short ? 'UP' : 'DOWN',
+              ),
+            )
+            if (short ? quote.askSize <= 0 : quote.bidSize <= 0)
+              return yield* new JevAwaitingEvidence({
+                message: 'Held position has no executable bid quantity',
+                readiness: DecisionReadinessReason.SnapshotStale,
+              })
+            return { pricing, quote, bid }
+          }),
+        )
+        if (Result.isFailure(pricingResult)) {
+          const cause = pricingResult.failure
+          if (
+            checkpoint === JevExitReason.XenonRebalance &&
+            (cause instanceof JevAwaitingEvidence ||
+              (cause._tag === 'OperationalError' && isIntradaySnapshotPending(cause.cause)))
+          ) {
+            const basketExit = yield* tryBasketExit()
+            if (basketExit !== undefined) return basketExit
+          }
+          return yield* Effect.fail(cause)
+        }
+        const { pricing, quote, bid } = pricingResult.success
         const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
         const reason = stopped
           ? JevExitReason.ProtectiveStop
@@ -1222,53 +1292,8 @@ export const evaluateJevPositionManagement = (input: {
               ? checkpoint
               : undefined
         if (reason === undefined) {
-          const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
-          if (
-            (checkpoint === JevExitReason.XenonRebalance || regimePolicy !== undefined) &&
-            !isContinuousMarket(input.calendar)
-          ) {
-            const regularSession = regularEquitySessions(input.calendar).find(
-              (entry) => entry.date === input.cycle.identity.executionSessionDate,
-            )
-            const minuteEndMs = Math.floor(Date.parse(observedAt) / 60_000) * 60_000
-            if (
-              regularSession !== undefined &&
-              minuteEndMs > Date.parse(firstFill.occurredAt) &&
-              (regimePolicy === undefined ||
-                minuteEndMs >= Date.parse(regularSession.openAt) + regimePolicy.minimumWarmupMinutes * 60_000) &&
-              observedAt < regularSession.closeAt
-            ) {
-              const breadthSnapshot = yield* Effect.gen(function* () {
-                const breadthQuery = yield* Effect.fromResult(
-                  jevBreadthRegimeQuery(input.cycle, input.protocol, input.calendar, observedAt),
-                )
-                return yield* loadIntradaySnapshot(input.marketData, breadthQuery)
-              }).pipe(
-                Effect.catch((cause) =>
-                  cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
-                    ? Effect.void
-                    : Effect.fail(cause),
-                ),
-              )
-              if (breadthSnapshot !== undefined) {
-                const basketReason = yield* Effect.fromResult(
-                  jevBasketExitReason(input.protocol, exitPlan, portfolio, breadthSnapshot),
-                )
-                if (basketReason !== undefined) {
-                  return yield* Effect.fromResult(
-                    decideJevExit({
-                      ...evidence,
-                      trigger: {
-                        reason: basketReason,
-                        manifest: breadthSnapshot.manifest,
-                        rows: yield* Effect.fromResult(persistIntradayRecordRows(breadthSnapshot)),
-                      },
-                    }),
-                  )
-                }
-              }
-            }
-          }
+          const basketExit = yield* tryBasketExit()
+          if (basketExit !== undefined) return basketExit
           positionHold = yield* Effect.fromResult(
             decideJevPositionHold({
               ...evidence,

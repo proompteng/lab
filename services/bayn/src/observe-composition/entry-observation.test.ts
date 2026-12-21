@@ -42,9 +42,20 @@ import { JevEvaluationStore } from '../jev/evaluation'
 import { JevInferenceWorkStore } from '../jev/inference-work'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
-import { ownJevObservation, restoreJevObservation, type JevObservation } from '../jev/observation'
+import {
+  ownJevObservation,
+  reproduceJevCandidateObservation,
+  restoreJevObservation,
+  type JevObservation,
+} from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV57Document, decodeJevProtocol } from '../jev/protocol'
+import { reproduceJevTradingSignalBatch } from '../jev/trading-signals'
+import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
+import { XenonHistorySource } from '../market-data/intraday/xenon-history'
+import { continuousMarketHours, regularEquitySessions } from '../market-hours'
 import { strictParseOptions } from '../schemas'
+import { makeJevStrategyRuntime } from '../strategy'
 import { intradayAlphaStrategyIdentity } from '../strategy/intraday-alpha/policy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
 import { Authority } from '../execution/contracts'
@@ -60,7 +71,12 @@ import {
   prepareObserveDecisionReads,
   readObserveDecisionFacts,
 } from './decision-builder'
-import { observeNativeAlphaEntry, observeNativeEntry, type EntryObservationContext } from './entry-observation'
+import {
+  isXenonEntryEligibilityRequired,
+  observeNativeAlphaEntry,
+  observeNativeEntry,
+  type EntryObservationContext,
+} from './entry-observation'
 import { executionAdvanceDeadline, ExecutionDeadlineReason, unusedEntryHandoffDelayMs } from './recovery-driver'
 
 const fixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:30:32.000Z')
@@ -1243,3 +1259,288 @@ test('readObserveDecisionFacts exits before reconciliation when unused entry adm
     },
   })
 })
+
+const makeXenonV58Runtime = (protocol: ReturnType<typeof xenonEntryFixture>['protocol']) =>
+  makeJevStrategyRuntime(protocol, {
+    ...fixtureRuntime.provenance,
+    strategy: {
+      ...fixtureRuntime.provenance.strategy,
+      parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+      parameterSchemaVersion: protocol.schemaVersion,
+    },
+  })
+
+test('isXenonEntryEligibilityRequired matches only minutes 1, 29, 180 and fails safe to true', () => {
+  const x = xenonEntryFixture(true, 1)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const session = regularEquitySessions(calendar).find((day) => day.date === x.draft.identity.executionSessionDate)!
+  const openMs = Date.parse(session.openAt)
+
+  const requiredMinutes: number[] = []
+  let skippedIn390 = 0
+  let skippedIn186 = 0
+  for (let minute = 0; minute < 390; minute++) {
+    const rangeEndAt = new Date(openMs + (minute + 1) * 60_000).toISOString()
+    const required = isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt },
+      observation: x.observation.payload,
+    })
+    if (required) requiredMinutes.push(minute)
+    else {
+      skippedIn390++
+      if (minute < 186) skippedIn186++
+    }
+  }
+  expect(requiredMinutes).toEqual([1, 29, 180])
+  expect(skippedIn390).toBe(387)
+  expect(skippedIn186).toBe(183)
+
+  // Fail safe to true for non-v58 protocols, continuous calendars, missing sessions, or invalid bounds.
+  const v57 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV57Document))
+  const nonEntryRangeEndAt = new Date(openMs + 6 * 60_000).toISOString()
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: nonEntryRangeEndAt },
+      observation: { ...x.observation.payload, protocol: v57 },
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar: continuousMarketHours,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: nonEntryRangeEndAt },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: '2099-01-01',
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: nonEntryRangeEndAt },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: new Date(openMs + 60_000).toISOString(), rangeEndAt: nonEntryRangeEndAt },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: session.openAt },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: new Date(openMs + 90_000).toISOString() },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+  expect(
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate: x.draft.identity.executionSessionDate,
+      query: { ...x.query, rangeStartAt: session.openAt, rangeEndAt: new Date(openMs + 391 * 60_000).toISOString() },
+      observation: x.observation.payload,
+    }),
+  ).toBe(true)
+})
+
+test('Xenon v58 non-entry minute skips all broker eligibility reads and preserves exact replay contract', async () => {
+  const x = xenonEntryFixture(true, 5)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const nowMs = Date.parse(x.snapshot.manifest.observedAt)
+  const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+  const xenonHistory = x.observation.payload.xenonHistory
+  if (xenonHistory === undefined) throw new Error('Expected Xenon history fixture')
+
+  const runtime = makeXenonV58Runtime(x.protocol)
+  const baseContext: EntryObservationContext = {
+    strategy: runtime,
+    query: x.query,
+    observation: {
+      cycleId: x.draft.identity.cycleId,
+      authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+      protocol: x.protocol,
+      portfolio: x.portfolio,
+    },
+    calendar,
+    sessionDate: x.draft.identity.executionSessionDate,
+    observedAt: x.snapshot.manifest.observedAt,
+    admissionExpiresAt: nowMs + 60_000,
+    loadSnapshot: () => Effect.succeed(x.snapshot),
+  }
+
+  const xenonLayer = Layer.succeed(XenonHistorySource, {
+    load: () => Effect.succeed(xenonHistory),
+  })
+
+  const outcome = await Effect.runPromise(
+    TestClock.setTime(nowMs).pipe(
+      Effect.andThen(observeNativeEntry(baseContext)),
+      Effect.result,
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        account: Effect.die('non-entry Xenon minute must not read account'),
+        accountConfiguration: Effect.die('non-entry Xenon minute must not read accountConfiguration'),
+        assetBySymbol: () => Effect.die('non-entry Xenon minute must not read assetBySymbol'),
+      }),
+      Effect.provideService(JevBatchStore, {
+        ...batches,
+        pending: () => Effect.succeed([]),
+        begin: ({ plan, source: { payload: observation } }) =>
+          Effect.sync(() => {
+            admitted.push({ plan, observation })
+            return { plan, result: null, dispatches: null }
+          }),
+      }),
+      Effect.provide(newObservationServices),
+      Effect.provide(xenonLayer),
+      Effect.provide(layer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+
+  expect(Result.isFailure(outcome)).toBe(true)
+  expect(admitted).toHaveLength(1)
+  const admission = admitted[0]!
+  expect(admission.observation.equityShortEligibility).toBeUndefined()
+  const reproducedObs = Result.getOrThrow(reproduceJevCandidateObservation(structuredClone(admission.observation)))
+  expect(reproducedObs.contentHash).toBe(admission.plan.observationHash)
+  const reproducedPlan = Result.getOrThrow(
+    reproduceJevTradingSignalBatch(structuredClone(admission.observation), structuredClone(admission.plan)),
+  )
+  expect(reproducedPlan.batchId).toBe(admission.plan.batchId)
+  const batchResult = Result.getOrThrow(
+    makeJevBatchResult(admission.plan, {
+      schemaVersion: 'bayn.jev-batch-result.v1',
+      batchId: admission.plan.batchId,
+      completedAt: new Date(nowMs + 100).toISOString(),
+      candidates: admission.plan.candidates.map((candidate) => ({
+        status: JevCandidateResultStatus.Excluded,
+        symbol: candidate.symbol,
+      })),
+    }),
+  )
+  const decision = Result.getOrThrow(
+    decideJevEntry({
+      observation: admission.observation,
+      batchPlan: admission.plan,
+      batchResult,
+      decidedAt: new Date(nowMs + 100).toISOString(),
+    }),
+  )
+  expect(decision.selectedSymbols).toEqual([])
+
+  // Stale quote on a non-entry Xenon minute still fails closed with SnapshotStale and zero broker reads.
+  const staleAt = new Date(nowMs + 20_000).toISOString()
+  const staleSnapshot = {
+    ...x.snapshot,
+    manifest: { ...x.snapshot.manifest, observedAt: staleAt },
+  }
+  const staleOutcome = await Effect.runPromise(
+    TestClock.setTime(nowMs).pipe(
+      Effect.andThen(observeNativeEntry({ ...baseContext, loadSnapshot: () => Effect.succeed(staleSnapshot) })),
+      Effect.result,
+      Effect.provideService(BrokerRead, brokerReads),
+      Effect.provide(newObservationServices),
+      Effect.provide(xenonLayer),
+      Effect.provide(layer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(staleOutcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevAwaitingEvidence', readiness: DecisionReadinessReason.SnapshotStale },
+  })
+})
+
+test.each([1, 29, 180])(
+  'Xenon v58 active entry minute %i fetches fresh broker eligibility (19 reads)',
+  async (activeMinute) => {
+    const x = xenonEntryFixture(true, activeMinute)
+    const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+    const nowMs = Date.parse(x.snapshot.manifest.observedAt)
+    const reads = shortEntryBrokerReads(x.portfolio.brokerState.account, x.snapshot.manifest.observedAt)
+    const calls: string[] = []
+    const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+    const xenonHistory = x.observation.payload.xenonHistory
+    if (xenonHistory === undefined) throw new Error('Expected Xenon history fixture')
+
+    const runtime = makeXenonV58Runtime(x.protocol)
+    const outcome = await Effect.runPromise(
+      TestClock.setTime(nowMs).pipe(
+        Effect.andThen(
+          observeNativeEntry({
+            strategy: runtime,
+            query: x.query,
+            observation: {
+              cycleId: x.draft.identity.cycleId,
+              authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+              protocol: x.protocol,
+              portfolio: x.portfolio,
+            },
+            calendar,
+            sessionDate: x.draft.identity.executionSessionDate,
+            observedAt: x.snapshot.manifest.observedAt,
+            admissionExpiresAt: nowMs + 60_000,
+            loadSnapshot: () => Effect.succeed(x.snapshot),
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          account: Effect.sync(() => calls.push('account')).pipe(Effect.andThen(reads.account)),
+          accountConfiguration: Effect.sync(() => calls.push('configuration')).pipe(
+            Effect.andThen(reads.accountConfiguration),
+          ),
+          assetBySymbol: (symbol, purpose) =>
+            Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
+        }),
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan, source: { payload: observation } }) =>
+            Effect.sync(() => {
+              admitted.push({ plan, observation })
+              return { plan, result: null, dispatches: null }
+            }),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(
+          Layer.succeed(XenonHistorySource, {
+            load: () => Effect.succeed(xenonHistory),
+          }),
+        ),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    expect(Result.isFailure(outcome)).toBe(true)
+    expect(admitted).toHaveLength(1)
+    const candidateSymbols = x.query.candidateSymbols ?? []
+    expect(candidateSymbols.length).toBeGreaterThan(0)
+    expect(calls).toHaveLength(2 + candidateSymbols.length)
+    expect(calls.filter((c) => c === 'account')).toHaveLength(1)
+    expect(calls.filter((c) => c === 'configuration')).toHaveLength(1)
+    expect(Object.keys(admitted[0]!.observation.equityShortEligibility ?? {}).sort()).toEqual(
+      [...candidateSymbols].sort(),
+    )
+  },
+)
