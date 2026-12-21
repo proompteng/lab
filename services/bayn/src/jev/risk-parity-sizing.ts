@@ -16,6 +16,7 @@ import { JevContractError } from './contract'
 const BPS_SCALE = 10_000n
 const MAX_RISK_BUDGET_BPS = 1_000
 const MAX_WEIGHT_BPS = 10_000
+const MAX_LEVERAGED_WEIGHT_BPS = 40_000
 const MAX_STOP_FLOOR_BPS = 10_000
 
 export enum RiskParitySide {
@@ -44,17 +45,17 @@ export enum RiskParityBindingConstraint {
 const RiskBudgetBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_RISK_BUDGET_BPS))
 const MinWeightBpsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_WEIGHT_BPS))
 const MaxWeightBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_WEIGHT_BPS))
+const LeveragedMinWeightBpsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_LEVERAGED_WEIGHT_BPS))
+const LeveragedMaxWeightBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_LEVERAGED_WEIGHT_BPS))
 const StopFloorBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_STOP_FLOOR_BPS))
 
-export const RiskParitySizingPolicySchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v1'),
-  riskBudgetBps: RiskBudgetBpsSchema,
-  minimumWeightBps: MinWeightBpsSchema,
-  maximumWeightBps: MaxWeightBpsSchema,
-  minimumPlanStopBps: StopFloorBpsSchema,
-  minimumEffectiveStopBps: StopFloorBpsSchema,
-}).check(
-  Schema.makeFilter((policy) => {
+const riskParityPolicyFilter = Schema.makeFilter(
+  (policy: {
+    readonly minimumWeightBps: number
+    readonly maximumWeightBps: number
+    readonly minimumEffectiveStopBps: number
+    readonly minimumPlanStopBps: number
+  }) => {
     const issues: Array<{ readonly path: readonly string[]; readonly issue: string }> = []
     if (policy.minimumWeightBps > policy.maximumWeightBps) {
       issues.push({
@@ -69,8 +70,32 @@ export const RiskParitySizingPolicySchema = Schema.Struct({
       })
     }
     return issues
-  }),
+  },
 )
+
+export const RiskParitySizingPolicyV1Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v1'),
+  riskBudgetBps: RiskBudgetBpsSchema,
+  minimumWeightBps: MinWeightBpsSchema,
+  maximumWeightBps: MaxWeightBpsSchema,
+  minimumPlanStopBps: StopFloorBpsSchema,
+  minimumEffectiveStopBps: StopFloorBpsSchema,
+}).check(riskParityPolicyFilter)
+
+/** Versioned leveraged risk-parity sizing policy (`bayn.jev-risk-parity-sizing-policy.v2`, up to 4x Reg-T DTBP). */
+export const RiskParitySizingPolicyV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v2'),
+  riskBudgetBps: RiskBudgetBpsSchema,
+  minimumWeightBps: LeveragedMinWeightBpsSchema,
+  maximumWeightBps: LeveragedMaxWeightBpsSchema,
+  minimumPlanStopBps: StopFloorBpsSchema,
+  minimumEffectiveStopBps: StopFloorBpsSchema,
+}).check(riskParityPolicyFilter)
+
+export const RiskParitySizingPolicySchema = Schema.Union([
+  RiskParitySizingPolicyV1Schema,
+  RiskParitySizingPolicyV2Schema,
+])
 export type RiskParitySizingPolicy = typeof RiskParitySizingPolicySchema.Type
 
 /**

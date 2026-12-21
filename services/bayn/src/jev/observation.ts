@@ -1,4 +1,4 @@
-import { hasCompositeEntryProtocol, isJevProtocolV55OrNewer } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV55OrNewer, isJevProtocolV56OrNewer } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
 import { Result, Schema } from 'effect'
@@ -6,17 +6,24 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { maximumBrokerObservationAgeMs } from '../broker/alpaca/observed-snapshot'
-import { intradayAgeNanos } from '../market-data/intraday/time'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayInstantNanos,
+  millisecondsAsNanos,
+} from '../market-data/intraday/time'
 import { strictParseOptions } from '../schemas'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 
 import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import {
+  hftOfiBucketsForSnapshot,
   isOwnedMarketSnapshot,
   type StrategyMarketSnapshot,
   type VerifiedStrategyMarketSnapshot,
 } from '../market-data/streaming/snapshot'
+import type { HftOfiQuoteBucket, HftOfiTradeBucket } from './hft-ofi-gate'
 import { JevContractError } from './contract'
 import { JevObservationSchema, RetainedJevObservationSchema } from './observation-contract'
 import { JevObservationCheck, JevObservationField } from './observation-diagnostics'
@@ -192,6 +199,45 @@ const verifyObservation = <
             return yield* Result.fail(invalidObservation(JevObservationCheck.Features, { requiredBenchmark: symbol }))
         }
       }
+      if (observation.hftOfiBuckets !== undefined) {
+        if (!isJevProtocolV56OrNewer(protocol))
+          return yield* Result.fail(
+            invalidObservation(JevObservationCheck.Schema, 'hftOfiBuckets requires protocol v56 or newer'),
+          )
+        const observedAtNanos = intradayInstantNanos(observation.observedAt)
+        const bucketDurationNanos = millisecondsAsNanos(5_000)
+        const candidateSet = new Set(requestedCandidates)
+        for (const [symbol, entry] of Object.entries(observation.hftOfiBuckets)) {
+          if (!candidateSet.has(symbol))
+            return yield* Result.fail(
+              invalidObservation(JevObservationCheck.Candidates, { hftOfiUnexpectedSymbol: symbol }),
+            )
+          let prevQuoteStart: string | null = null
+          for (const bucket of entry.quoteBuckets) {
+            if (
+              bucket.symbol !== symbol ||
+              (prevQuoteStart !== null && compareIntradayInstants(bucket.bucketStartAt, prevQuoteStart) <= 0) ||
+              intradayInstantNanos(bucket.bucketStartAt) + bucketDurationNanos > observedAtNanos
+            )
+              return yield* Result.fail(
+                invalidObservation(JevObservationCheck.Schema, { invalidHftOfiQuoteBucket: symbol }),
+              )
+            prevQuoteStart = bucket.bucketStartAt
+          }
+          let prevTradeStart: string | null = null
+          for (const bucket of entry.tradeBuckets) {
+            if (
+              bucket.symbol !== symbol ||
+              (prevTradeStart !== null && compareIntradayInstants(bucket.bucketStartAt, prevTradeStart) <= 0) ||
+              intradayInstantNanos(bucket.bucketStartAt) + bucketDurationNanos > observedAtNanos
+            )
+              return yield* Result.fail(
+                invalidObservation(JevObservationCheck.Schema, { invalidHftOfiTradeBucket: symbol }),
+              )
+            prevTradeStart = bucket.bucketStartAt
+          }
+        }
+      }
     }
     return { ...observation, snapshot, contentHash: yield* canonicalHashV1Result(observation) }
   }).pipe(
@@ -292,9 +338,46 @@ const jevObservationPayload = (input: {
   readonly portfolio: JevPortfolio
   readonly snapshot: VerifiedStrategyMarketSnapshot
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+  readonly hftOfiBuckets?: Readonly<
+    Record<
+      string,
+      {
+        readonly quoteBuckets: readonly HftOfiQuoteBucket[]
+        readonly tradeBuckets: readonly HftOfiTradeBucket[]
+      }
+    >
+  >
 }) =>
   Result.gen(function* () {
     const rows = yield* persistIntradayRecordRows(input.snapshot)
+    const rawHftOfiBuckets =
+      input.hftOfiBuckets !== undefined
+        ? input.hftOfiBuckets
+        : isJevProtocolV56OrNewer(input.protocol)
+          ? hftOfiBucketsForSnapshot(input.snapshot)
+          : undefined
+    const candidateSymbols = input.snapshot.manifest.candidateSymbols
+    let hftOfiBuckets: typeof rawHftOfiBuckets
+    if (rawHftOfiBuckets !== undefined && candidateSymbols !== undefined) {
+      const filtered: Record<
+        string,
+        {
+          readonly quoteBuckets: readonly HftOfiQuoteBucket[]
+          readonly tradeBuckets: readonly HftOfiTradeBucket[]
+        }
+      > = {}
+      let hasAny = false
+      for (const symbol of [...new Set(candidateSymbols)].sort()) {
+        const entry = rawHftOfiBuckets[symbol]
+        if (entry !== undefined && (entry.quoteBuckets.length > 0 || entry.tradeBuckets.length > 0)) {
+          filtered[symbol] = entry
+          hasAny = true
+        }
+      }
+      if (hasAny) hftOfiBuckets = filtered
+    } else if (rawHftOfiBuckets !== undefined && Object.keys(rawHftOfiBuckets).length > 0) {
+      hftOfiBuckets = rawHftOfiBuckets
+    }
     return {
       schemaVersion: 'bayn.jev-observation.v1' as const,
       cycleId: input.cycleId,
@@ -303,6 +386,7 @@ const jevObservationPayload = (input: {
       protocol: input.protocol,
       portfolio: input.portfolio,
       ...(input.equityShortEligibility === undefined ? {} : { equityShortEligibility: input.equityShortEligibility }),
+      ...(hftOfiBuckets === undefined ? {} : { hftOfiBuckets }),
       manifest: input.snapshot.manifest,
       rows,
     }

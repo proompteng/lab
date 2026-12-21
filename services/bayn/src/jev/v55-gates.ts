@@ -12,6 +12,13 @@ import {
   type FlowExhaustionBar,
 } from './flow-exhaustion-gate'
 import {
+  evaluateHftOfiGate,
+  HftOfiSide,
+  type HftOfiGateDecision,
+  type HftOfiQuoteBucket,
+  type HftOfiTradeBucket,
+} from './hft-ofi-gate'
+import {
   computeCausalIntradayBreadthSnapshot,
   evaluateIntradayRegimeEntryGate,
   IntradayRegimeSide,
@@ -23,6 +30,7 @@ import { isShortEntryProposal, type NativeEntryProposal } from './native-entry-p
 import { evaluateJevProbabilityCalibration, JevProbabilityCalibrationSide } from './probability-calibration'
 import {
   flowExhaustionGatePolicyForProtocol,
+  hftOfiGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
   probabilityCalibrationPolicyForProtocol,
 } from './v47-equity-policy'
@@ -107,14 +115,24 @@ export const computeSnapshotBreadth = (input: {
 }
 
 export type V55EntryGateVerdict =
-  | { readonly admitted: true; readonly calibrationMultiplierBps: number }
-  | { readonly admitted: false; readonly reason: string }
+  | {
+      readonly admitted: true
+      readonly calibrationMultiplierBps: number
+      readonly hftOfiDecision?: HftOfiGateDecision
+    }
+  | {
+      readonly admitted: false
+      readonly reason: string
+      readonly hftOfiDecision?: HftOfiGateDecision
+    }
 
 /**
- * Evaluates all three live v55 entry gates strictly fail-closed:
+ * Evaluates all live v55+ entry gates strictly fail-closed:
  * 1) Causal intraday breadth regime gate (>=30% aligned breadth, >=10 symbols, >=5m warmup)
  * 2) 10m relative flow-exhaustion gate (QQQ, fallback IWM, <=25bp relative extension)
- * 3) 2-DOF Jev probability calibration & continuous [0x, 1.5x] EV sizing (unextended proposal target)
+ * 3) (v56+) 10s unanimous-adverse 5s CKS OFI + Stoikov depth skew + signed trade veto
+ *    (neutral passthrough only when completed streaming quote buckets are absent or stale)
+ * 4) 2-DOF Jev probability calibration & continuous [0x, 1.5x] EV sizing (unextended proposal target)
  */
 export const evaluateV55EntryGates = (input: {
   readonly snapshot: StrategyMarketSnapshot
@@ -123,6 +141,15 @@ export const evaluateV55EntryGates = (input: {
   readonly structuralSupport: number
   readonly breadthSnapshot: IntradayBreadthSnapshot | undefined
   readonly flowBarsBySymbol: ReadonlyMap<string, readonly FlowExhaustionBar[]>
+  readonly hftOfiBucketsBySymbol?: Readonly<
+    Record<
+      string,
+      {
+        readonly quoteBuckets: readonly HftOfiQuoteBucket[]
+        readonly tradeBuckets: readonly HftOfiTradeBucket[]
+      }
+    >
+  >
 }): V55EntryGateVerdict => {
   const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
   const flowPolicy = flowExhaustionGatePolicyForProtocol(input.protocol)
@@ -170,6 +197,26 @@ export const evaluateV55EntryGates = (input: {
     return { admitted: false, reason: 'FLOW_EXHAUSTION_VETO' }
   }
 
+  // Wave 5 (v56+): Streaming 5s CKS OFI + Stoikov depth skew + tick-signed trade unanimous-adverse veto
+  const hftOfiPolicy = hftOfiGatePolicyForProtocol(input.protocol)
+  let hftOfiDecision: HftOfiGateDecision | undefined
+  if (hftOfiPolicy !== undefined) {
+    const symbolBuckets = input.hftOfiBucketsBySymbol?.[symbol]
+    hftOfiDecision = evaluateHftOfiGate(
+      {
+        symbol,
+        side: isShort ? HftOfiSide.Short : HftOfiSide.Long,
+        evaluatedAt: input.snapshot.manifest.observedAt,
+        quoteBuckets: symbolBuckets?.quoteBuckets ?? [],
+        tradeBuckets: symbolBuckets?.tradeBuckets ?? [],
+      },
+      hftOfiPolicy,
+    )
+    if (!hftOfiDecision.admitted) {
+      return { admitted: false, reason: 'HFT_OFI_VETO', hftOfiDecision }
+    }
+  }
+
   // Module 2: 2-DOF probability calibration & continuous [0x, 1.5x] EV sizing (unextended target)
   const entryPriceMicros = isShort ? input.proposal.minimumEntryPriceMicros : input.proposal.maximumEntryPriceMicros
   const calibrationDecision = evaluateJevProbabilityCalibration(
@@ -186,11 +233,16 @@ export const evaluateV55EntryGates = (input: {
     calibrationPolicy,
   )
   if (!calibrationDecision.admitted || calibrationDecision.sizeMultiplierBps <= 0) {
-    return { admitted: false, reason: 'CALIBRATION_EV_VETO' }
+    return {
+      admitted: false,
+      reason: 'CALIBRATION_EV_VETO',
+      ...(hftOfiDecision === undefined ? {} : { hftOfiDecision }),
+    }
   }
 
   return {
     admitted: true,
     calibrationMultiplierBps: calibrationDecision.sizeMultiplierBps,
+    ...(hftOfiDecision === undefined ? {} : { hftOfiDecision }),
   }
 }
