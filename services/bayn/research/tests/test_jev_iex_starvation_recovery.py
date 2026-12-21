@@ -1,0 +1,441 @@
+"""Pure-synthetic unit tests for W6-IEX-STARVATION recovery module (`v57` blueprint)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+from bayn_research.jev.iex_starvation_recovery import (
+    EXCLUDED_SPARSE_IEX_SYMBOLS,
+    MEGA_CAP_ADV_TIER_SYMBOLS,
+    ShortLiquidityGatePolicyV2,
+    ShortLiquidityGateV2Observation,
+    TradeAnchoredEntryPolicyV2,
+    TradeAnchoredEntryV2Observation,
+    audit_live_fill_slippage_and_bid_depth,
+    audit_morning_rth_starvation_matrix,
+    build_v57_typescript_policy_blueprint,
+    evaluate_short_liquidity_gate_v2,
+    evaluate_trade_anchored_entry_v2,
+    format_proof_and_metrics,
+)
+from bayn_research.jev.regt_scaling_stress import REQUIRED_METRICS_KEYS
+
+USD = 1_000_000
+
+
+def _obs(**overrides: object) -> TradeAnchoredEntryV2Observation:
+    base: dict[str, object] = {
+        "symbol": "TSLA",
+        "side": "LONG",
+        "feed": "iex",
+        "observed_at_ms": 1_765_000_060_000,
+        "quote_bid_micros": 395 * USD,
+        "quote_ask_micros": 405 * USD,  # 250bp displayed IEX spread
+        "quote_event_at_ms": 1_765_000_058_000,
+        "trade_price_micros": 400 * USD,
+        "trade_event_at_ms": 1_765_000_045_000,  # 15s old (<= 30s)
+        "trade_5s_high_micros": 400_200_000,
+        "trade_5s_low_micros": 399_800_000,  # 10bp range
+        "trade_5s_count": 3,
+        "completed_bar_close_micros": 400_400_000,  # 10bp drift (<= 25bp)
+        "prior_1m_volume_shares": 1_200,
+        "stop_price_micros": 398 * USD,  # 50bp stop
+        "take_profit_price_micros": 404 * USD,  # 100bp target
+    }
+    base.update(overrides)
+    return TradeAnchoredEntryV2Observation(**base)  # type: ignore[arg-type]
+
+
+def _short_obs(**overrides: object) -> ShortLiquidityGateV2Observation:
+    base: dict[str, object] = {
+        "symbol": "NVDA",
+        "side": "SHORT",
+        "planned_shares": 500,
+        "planned_notional_micros": 75_000 * USD,
+        "displayed_iex_bid_shares": 100,  # 20% coverage — killed by legacy 90% gate
+        "prior_1m_volume_shares": 5_000,  # 10% participation <= 25%
+        "consolidated_adv_usd_micros": 28_000_000_000 * USD,
+        "trade_price_micros": 150 * USD,
+        "trade_age_ms": 4_000,
+        "completed_bar_close_micros": 150_100_000,
+    }
+    base.update(overrides)
+    return ShortLiquidityGateV2Observation(**base)  # type: ignore[arg-type]
+
+
+def test_megacap_wide_spread_and_missing_quote_admitted_with_exact_limit() -> None:
+    # 500bp wide IEX spread on TSLA bypassed safely by fresh active tape
+    dec = evaluate_trade_anchored_entry_v2(_obs(quote_bid_micros=390 * USD, quote_ask_micros=410 * USD))
+    assert dec.admitted is True
+    assert dec.rejection_reason is None
+    assert dec.recovered_from_wide_or_missing_iex_quote is True
+    assert dec.clamped_to_displayed_quote is False
+    # 400.00 * 1.0005 = 400.20 exactly
+    assert dec.entry_limit_price_micros == 400_200_000
+    assert dec.anchor_price_micros == 400 * USD
+
+    # Missing quote also admitted on mega-cap with valid active tape
+    dec_noq = evaluate_trade_anchored_entry_v2(
+        _obs(quote_bid_micros=None, quote_ask_micros=None, quote_event_at_ms=None)
+    )
+    assert dec_noq.admitted is True
+    assert dec_noq.recovered_from_wide_or_missing_iex_quote is True
+    assert dec_noq.displayed_iex_spread_bps_micros is None
+
+    # Short side limit subtracts 5bp and penny-rounds DOWN
+    dec_s = evaluate_trade_anchored_entry_v2(
+        _obs(
+            symbol="AMD",
+            side="SHORT",
+            quote_bid_micros=390 * USD,
+            quote_ask_micros=410 * USD,
+            stop_price_micros=402 * USD,
+            take_profit_price_micros=396 * USD,
+        )
+    )
+    assert dec_s.admitted is True
+    assert dec_s.entry_limit_price_micros == 399_800_000
+
+
+def test_tight_quote_clamps_entry_limit_inside_touch() -> None:
+    dec = evaluate_trade_anchored_entry_v2(
+        _obs(
+            symbol="NVDA",
+            quote_bid_micros=399_980_000,
+            quote_ask_micros=400_020_000,  # 1bp tight quote
+            trade_price_micros=400 * USD,
+        )
+    )
+    assert dec.admitted is True
+    assert dec.recovered_from_wide_or_missing_iex_quote is False
+    assert dec.clamped_to_displayed_quote is True
+    assert dec.entry_limit_price_micros == 400_020_000
+
+
+def test_excluded_sparse_symbols_rejected_on_wide_spread() -> None:
+    for sym in sorted(EXCLUDED_SPARSE_IEX_SYMBOLS):
+        dec = evaluate_trade_anchored_entry_v2(_obs(symbol=sym, quote_bid_micros=390 * USD, quote_ask_micros=410 * USD))
+        assert dec.admitted is False
+        assert dec.rejection_reason == "EXCLUDED_SPARSE_SYMBOL"
+
+
+def test_trade_anchored_v2_fail_closed_guards() -> None:
+    assert evaluate_trade_anchored_entry_v2(_obs(feed="sip")).rejection_reason == "FEED_MISMATCH"
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(quote_bid_micros=405 * USD, quote_ask_micros=395 * USD)).rejection_reason
+        == "CROSSED_OR_INVALID_QUOTE"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(quote_event_at_ms=1_765_000_061_000)).rejection_reason == "FUTURE_QUOTE"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(trade_event_at_ms=1_765_000_061_000)).rejection_reason == "FUTURE_TRADE"
+    )
+    assert evaluate_trade_anchored_entry_v2(_obs(trade_event_at_ms=1_765_000_029_000)).rejection_reason == "STALE_TRADE"
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(completed_bar_close_micros=402 * USD)).rejection_reason
+        == "TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(
+            _obs(
+                quote_bid_micros=390 * USD,
+                quote_ask_micros=410 * USD,
+                trade_5s_high_micros=402 * USD,
+                trade_5s_low_micros=398 * USD,
+            )
+        ).rejection_reason
+        == "TRADE_TAPE_RANGE_EXCEEDS_CAP"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(
+            _obs(quote_bid_micros=390 * USD, quote_ask_micros=410 * USD, trade_5s_count=0)
+        ).rejection_reason
+        == "INSUFFICIENT_TRADE_TAPE_COUNT"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(
+            _obs(quote_bid_micros=390 * USD, quote_ask_micros=410 * USD, prior_1m_volume_shares=50)
+        ).rejection_reason
+        == "LOW_PRIOR_BAR_VOLUME"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(
+            _obs(stop_price_micros=405 * USD, take_profit_price_micros=404 * USD)
+        ).rejection_reason
+        == "INVALID_BRACKET_PRICES"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(take_profit_price_micros=400_100_000)).rejection_reason
+        == "ENTRY_LIMIT_CROSSES_TAKE_PROFIT"
+    )
+    assert (
+        evaluate_trade_anchored_entry_v2(_obs(stop_price_micros=399_900_000)).rejection_reason
+        == "EFFECTIVE_STOP_DISTANCE_BELOW_MINIMUM"
+    )
+
+
+def test_short_liquidity_gate_v2_megacap_and_sparse_rules() -> None:
+    # LONG side is neutral passthrough
+    d_long = evaluate_short_liquidity_gate_v2(_short_obs(side="LONG", displayed_iex_bid_shares=0))
+    assert d_long.applicable is False
+    assert d_long.admitted is True
+
+    # Mega-cap short with only 20% IEX bid coverage PASSES via participation/ADV cap
+    d_mega = evaluate_short_liquidity_gate_v2(_short_obs())
+    assert d_mega.admitted is True
+    assert d_mega.mode == "MEGA_CAP_TRADE_TAPE_PARTICIPATION"
+    assert d_mega.iex_bid_coverage_bps == 2_000
+
+    # Mega-cap short with low prior-1m vol still PASSES if <= 5bp of consolidated ADV
+    d_adv = evaluate_short_liquidity_gate_v2(_short_obs(prior_1m_volume_shares=100))
+    assert d_adv.admitted is True
+
+    # Mega-cap short FAILS when BOTH prior-1m vol and ADV caps exceeded
+    d_cap = evaluate_short_liquidity_gate_v2(
+        _short_obs(prior_1m_volume_shares=100, consolidated_adv_usd_micros=100_000_000 * USD)
+    )
+    assert d_cap.admitted is False
+    assert d_cap.rejection_reason == "PARTICIPATION_CAP_EXCEEDED"
+
+    # Mega-cap fails closed on zero displayed bid, stale trade, or excessive drift
+    assert (
+        evaluate_short_liquidity_gate_v2(_short_obs(displayed_iex_bid_shares=0)).rejection_reason
+        == "ZERO_DISPLAYED_BID_SHARES"
+    )
+    assert evaluate_short_liquidity_gate_v2(_short_obs(trade_age_ms=35_000)).rejection_reason == "STALE_OR_FUTURE_TRADE"
+    assert (
+        evaluate_short_liquidity_gate_v2(_short_obs(completed_bar_close_micros=151 * USD)).rejection_reason
+        == "TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP"
+    )
+
+    # Non-mega-cap sparse symbol enforces strict 90% single-exchange IEX bid-depth gate
+    d_sparse_fail = evaluate_short_liquidity_gate_v2(_short_obs(symbol="COHR", displayed_iex_bid_shares=400))
+    assert d_sparse_fail.admitted is False
+    assert d_sparse_fail.mode == "LEGACY_IEX_BID_DEPTH_90PCT"
+    assert d_sparse_fail.rejection_reason == "SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT"
+
+    d_sparse_pass = evaluate_short_liquidity_gate_v2(_short_obs(symbol="COHR", displayed_iex_bid_shares=450))
+    assert d_sparse_pass.admitted is True
+
+
+def test_v57_blueprint_schema_and_disjoint_sets() -> None:
+    bp = build_v57_typescript_policy_blueprint()
+    assert bp["schemaVersion"] == "bayn.jev.protocol.v57.iex-recovery-blueprint.v1"
+    entry_bp = bp["tradeAnchoredEntryPolicyV2"]
+    short_bp = bp["shortLiquidityGatePolicyV2"]
+    assert entry_bp["schemaVersion"] == TradeAnchoredEntryPolicyV2().schema_version
+    assert short_bp["schemaVersion"] == ShortLiquidityGatePolicyV2().schema_version
+    assert set(entry_bp["megaCapAdvTierSymbols"]) == MEGA_CAP_ADV_TIER_SYMBOLS
+    assert set(entry_bp["excludedSparseSymbols"]) == EXCLUDED_SPARSE_IEX_SYMBOLS
+    assert MEGA_CAP_ADV_TIER_SYMBOLS.isdisjoint(EXCLUDED_SPARSE_IEX_SYMBOLS)
+    assert short_bp["disableIexBidSizeTruncationForMegaCaps"] is True
+
+
+def test_synthetic_mini_vault_fill_and_starvation_audits(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    hft = tmp_path / "hft"
+    (bundle / "live-pg").mkdir(parents=True)
+    (bundle / "live-ch").mkdir(parents=True)
+    (bundle / "sip-multiyear").mkdir(parents=True)
+    hft.mkdir(parents=True)
+
+    # orders_live.tsv.gz
+    with gzip.open(bundle / "live-pg/orders_live.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "broker_order_id\tintent_id\tsymbol\tside\torder_type\ttime_in_force\tquantity_atoms\tfilled_quantity_atoms\tlimit_price_micros\tstop_price_micros\tstatus\tbroker_updated_at\n"
+        )
+        fh.write(
+            "o1\ti1\tTSLA\tSELL\tLIMIT\tDAY\t100000000000\t100000000000\t399000000\t\tFILLED\t2026-11-16T14:35:02Z\n"
+        )
+
+    # fills_live.tsv.gz
+    with gzip.open(bundle / "live-pg/fills_live.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "fill_id\tbroker_order_id\tintent_id\tsymbol\tside\tquantity_atoms\tprice_atoms\tfee_micros\tsource_timestamp\n"
+        )
+        fh.write("f1\to1\ti1\tTSLA\tSELL\t100000000000\t400000000000\t0\t2026-11-16T14:35:02.100Z\n")
+
+    # slippage_daily.tsv
+    (bundle / "live-pg/slippage_daily.tsv").write_text(
+        "session_date\tsymbol\tside\tstrategy_name\tstrategy_parameter_schema_version\tfill_count\ttotal_notional_micros\ttotal_fill_fee_micros\tlimit_benchmark_fill_count\tlimit_price_improvement_bps\treference_benchmark_fill_count\treference_slippage_bps\tlimit_price_improvement_micros\tlimit_benchmark_notional_micros\treference_slippage_micros\treference_benchmark_notional_micros\n"
+        "2026-11-16\tTSLA\tSELL\tjev\tv52\t1\t40000000000\t0\t1\t25.0\t1\t-5.0\t100000000\t40000000000\t-20000000\t40000000000\n",
+        encoding="utf-8",
+    )
+
+    # iex_1m_bars (TSLA 14:34 & 14:35)
+    with gzip.open(bundle / "live-ch/iex_1m_bars_20260824_20261218.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "universe_id\tfeed\tmarket_session\tsymbol\tts_utc\topen\thigh\tlow\tclose\tvolume\tvwap\ttrade_count\n"
+        )
+        fh.write("u\tiex\tregular\tTSLA\t2026-11-16T14:34:00Z\t399.9\t400.1\t399.8\t400.0\t500\t400.0\t10\n")
+        fh.write("u\tiex\tregular\tTSLA\t2026-11-16T14:35:00Z\t400.0\t400.2\t399.9\t400.1\t600\t400.05\t12\n")
+
+    # quotes_1m_spreads
+    with gzip.open(bundle / "sip-multiyear/quotes_1m_spreads_20260824_20261125.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "symbol\tminute_utc\tquote_count\tfirst_bid\tfirst_ask\tlast_bid\tlast_ask\tmedian_spread_bps\tp75_spread_bps\n"
+        )
+        fh.write("TSLA\t2026-11-16T14:34:00Z\t10\t390\t410\t390\t410\t500.0\t520.0\n")
+
+    # hft_5s_quotes_ofi (wide 500bp spread, bid_sz=50 -> 0.50 coverage of 100sh order)
+    with gzip.open(hft / "hft_5s_quotes_ofi_20261111_20261218.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "symbol\tbucket_5s_utc\tquote_count\tfirst_bid\tfirst_ask\tlast_bid\tlast_ask\tlast_bid_sz\tlast_ask_sz\tavg_bid_sz\tavg_ask_sz\tmin_spread_bps\tmed_spread_bps\tp95_spread_bps\tcks_ofi_5s\n"
+        )
+        fh.write("TSLA\t2026-11-16T14:34:55Z\t5\t390\t410\t390\t410\t50\t50\t50\t50\t500\t500\t500\t0\n")
+        fh.write("TSLA\t2026-11-16T14:35:00Z\t5\t390\t410\t390\t410\t50\t50\t50\t50\t500\t500\t500\t0\n")
+
+    # hft_5s_trades
+    with gzip.open(hft / "hft_5s_trades_20261111_20261218.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "symbol\tbucket_5s_utc\ttrade_count\topen_px\thigh_px\tlow_px\tclose_px\tvolume\tvwap\tmax_trade_sz\tuptick_vol\tdowntick_vol\n"
+        )
+        fh.write("TSLA\t2026-11-16T14:34:55Z\t3\t399.95\t400.05\t399.90\t400.00\t120\t400.00\t50\t60\t60\n")
+        fh.write("TSLA\t2026-11-16T14:35:00Z\t3\t400.00\t400.05\t399.95\t400.00\t120\t400.00\t50\t60\t60\n")
+
+    fa = audit_live_fill_slippage_and_bid_depth(bundle, hft)
+    assert fa["matchedFillsCount"] == 1
+    assert fa["bySpreadBucket"][">250bp"]["n"] == 1
+    assert fa["sellLimitByIexBidCoverage"]["0.25-0.90"]["n"] == 1
+    assert fa["sellLimitByIexBidCoverage"]["0.25-0.90"]["vs5sVwap"]["meanBps"] == 0.0
+
+    sm = audit_morning_rth_starvation_matrix(bundle, hft)
+    tsla = sm["symbols"]["TSLA"]
+    assert tsla["passRateV47_50bpPct"] == 0.0
+    assert tsla["passRateV52_250bpPct"] == 0.0
+    assert tsla["passRateV57_TradeTapePct"] == 100.0
+
+
+def test_format_proof_and_metrics_schema_and_determinism() -> None:
+    study = {
+        "vaultDigests": {
+            "compoundManifestSha256": "a" * 64,
+            "wave6LedgerSha256": "b" * 64,
+            "hftManifestSha256": "c" * 64,
+        },
+        "liveFillAudit": {
+            "totalEquityFills": 100,
+            "matchedFillsCount": 80,
+            "bySpreadBucket": {
+                "<=5bp": {
+                    "n": 80,
+                    "medianSpreadBps": 2.0,
+                    "vs5sVwap": {"n": 80, "meanBps": 0.5, "medianBps": 0.4, "p90Bps": 2.0},
+                    "vsIexTouch": {"n": 80, "meanBps": -0.5, "medianBps": 0.0, "p90Bps": 1.0},
+                },
+            },
+            "sellLimitByIexBidCoverage": {
+                "0.25-0.90": {
+                    "n": 20,
+                    "filledRate": 0.55,
+                    "qtyFillRate": 0.54,
+                    "vs5sVwap": {"n": 11, "meanBps": -0.1, "medianBps": 0.0, "p90Bps": 2.0},
+                },
+            },
+        },
+        "starvationMatrix": {
+            "symbols": {
+                "TSLA": {
+                    "medianSpreadBpsHft23d": 81.4,
+                    "passRateV47_50bpPct": 27.7,
+                    "passRateV52_250bpPct": 76.5,
+                    "passRateV57_TradeTapePct": 99.0,
+                    "failurePct": {"spreadGt250bp": 9.8, "noFreshTrade10s": 12.8},
+                    "medianAnchorErrorBps": {"tradeAgeLe5s": 2.76, "spreadGt250bp": 4.28},
+                    "iexDisplayedBidDepth": {"passRate15kPct": 100.0},
+                }
+            }
+        },
+        "v7Recovery": {
+            "parityRawV7_34d": {"dailyUsd": 477.34, "trades": 66, "sharpe": 7.14, "maxDrawdownUsd": 584.25},
+            "parityRawV7_23d": {"dailyUsd": 568.50, "trades": 56, "sharpe": 7.43, "maxDrawdownUsd": 466.72},
+            "v6Comparison23d": {
+                "live90PctIexBidGate": {"dailyUsd": 170.29},
+                "v57TradeTape": {"dailyUsd": 363.80},
+                "deltaUsd": 193.51,
+            },
+            "shortBidDepthKillAudit23d": {
+                "totalShorts": 40,
+                "killedBy90PctGate": 26,
+                "killedSharePct": 65.0,
+                "killedShortsPnlUsd": 9378.78,
+                "killedShortsDailyUsd": 407.77,
+            },
+            "v7Ladder34d": {
+                k: {"dailyUsd": d, "trades": n, "sharpe": s, "maxDrawdownUsd": dd, "winRate": wr}
+                for k, d, n, s, dd, wr in (
+                    ("LIVE_V56_90PCT_IEX_BID_GATE", 183.10, 36, 4.56, 1085.89, 0.472),
+                    ("IEX_BID_GATE_50PCT", 282.53, 42, 6.58, 765.91, 0.524),
+                    ("IEX_BID_GATE_25PCT", 408.43, 48, 9.17, 584.25, 0.583),
+                    ("IEX_BID_GATE_10PCT", 470.09, 61, 7.13, 584.25, 0.574),
+                    ("V57_NBBO_TRADE_TAPE", 477.34, 66, 7.14, 584.25, 0.591),
+                )
+            },
+            "v7Ladder23d": {
+                k: {"dailyUsd": d, "trades": n, "sharpe": s, "maxDrawdownUsd": dd, "winRate": wr}
+                for k, d, n, s, dd, wr in (
+                    ("LIVE_V56_90PCT_IEX_BID_GATE", 133.53, 26, 3.29, 1085.89, 0.462),
+                    ("IEX_BID_GATE_50PCT", 280.52, 32, 6.24, 765.91, 0.531),
+                    ("IEX_BID_GATE_25PCT", 466.63, 38, 9.98, 283.16, 0.605),
+                    ("IEX_BID_GATE_10PCT", 557.78, 51, 7.41, 407.06, 0.588),
+                    ("V57_NBBO_TRADE_TAPE", 568.50, 56, 7.43, 466.72, 0.607),
+                )
+            },
+            "costStress23d": {"2bp": {"baseline90PctUsd": 133.53, "v57Usd": 568.50, "deltaUsd": 434.97}},
+            "costStress34d": {"2bp": {"baseline90PctUsd": 183.10, "v57Usd": 477.34, "deltaUsd": 294.24}},
+            "regimeSplits": {},
+            "loso23d": {"NVDA": 241.0, "INTC": 480.0},
+            "loso34d": {"NVDA": 149.14, "INTC": 400.0},
+            "losoDelta23d": {"NVDA": 120.0, "INTC": 350.0},
+            "antiOverfit": {
+                "bootstrap23d": {"pPositive": 0.9671, "ci95LowUsd": -10.0, "ci95HighUsd": 900.0},
+                "bootstrap34d": {"pPositive": 0.9600, "ci95LowUsd": -20.0, "ci95HighUsd": 650.0},
+                "permP23d": 0.02,
+                "permP34d": 0.03,
+                "cscvPbo": {
+                    "twoArm23dMean": 0.0,
+                    "twoArm23dSortino": 0.0,
+                    "twoArm23dSharpe": 0.05,
+                    "fiveArm23dMean": 0.1,
+                },
+            },
+            "tailRisk34d": {"allGatesPass": True},
+            "tailRisk23d": {"allGatesPass": True},
+            "peakConcurrentSlots34d": 3,
+        },
+        "sip3yrBreadthAndRoi": {
+            "symbols": {
+                "NVDA": {
+                    "meanAdvUsdM": 28871.2,
+                    "orb30Trades": 606,
+                    "orb30GrossBps": 12.87,
+                    "orb30Net2Bps": 8.87,
+                    "orb30Net3Bps": 6.87,
+                    "orb30Net5Bps": 2.87,
+                    "orb30WinRate2bp": 0.508,
+                }
+            },
+            "sipPositiveMegaCaps": ["NVDA", "AMD", "AVGO"],
+            "meanMegaCapEligibilityPct": {
+                "v47_50bp": 60.0,
+                "v52_250bp": 83.0,
+                "v57_tradeTape": 98.0,
+                "consolidatedSip": 100.0,
+            },
+            "roiComparison": {
+                "softwareV57DailyRecovery23dUsd": 434.97,
+                "torghutWsSipDailyCostUsd": 4.71,
+                "sipUpperBoundIncrementalDailyUsd": 11.37,
+            },
+        },
+    }
+    p1, m1 = format_proof_and_metrics(study)
+    p2, m2 = format_proof_and_metrics(study)
+    assert p1 == p2
+    assert json.dumps(m1, sort_keys=True) == json.dumps(m2, sort_keys=True)
+    assert set(m1.keys()) == REQUIRED_METRICS_KEYS
+    assert m1["verdict"] == "INCREMENTAL_WIN"
+    assert m1["deltaDailyUsd"] == 434.97
