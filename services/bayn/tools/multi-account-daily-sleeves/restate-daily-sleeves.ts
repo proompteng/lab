@@ -186,9 +186,14 @@ const readV4ShadowReceipt = async (
   }
 }
 
-const scorecardReceipts = (sessionDate: string, v4Shadow: V4ShadowSessionReceipt | null = null): DailyReceipts => ({
+const scorecardReceipts = (
+  sessionDate: string,
+  v4Shadow: V4ShadowSessionReceipt | null = null,
+  sip?: unknown,
+): DailyReceipts => ({
   sessionDate,
   ...(v4Shadow === null ? {} : { v4Shadow }),
+  ...(sip === undefined ? {} : { sip }),
 })
 
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {

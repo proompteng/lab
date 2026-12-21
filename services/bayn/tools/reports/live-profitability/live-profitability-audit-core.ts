@@ -173,7 +173,7 @@ const marketDrift = (session: Session) => {
   const bars = session.market.bars.filter(
     ({ at }) =>
       session.calendar !== null &&
-      at >= session.calendar.openAt &&
+      atOrBefore(session.calendar.openAt, at) &&
       Date.parse(at) + 60_000 <= Date.parse(session.calendar.closeAt) &&
       Date.parse(at) + 60_000 <= Date.parse(session.asOf),
   )
@@ -184,7 +184,9 @@ const marketDrift = (session: Session) => {
       const samples: number[] = []
       let unmatchedMinutes = 0
       let conflictingMinutes = 0
-      for (const [, minute] of [...group(rows, ({ at }) => at)].sort(([a], [b]) => byKey(a, b))) {
+      for (const [, minute] of [...group(rows, ({ at }) => String(Date.parse(at)))].sort(
+        ([a], [b]) => Number(a) - Number(b),
+      )) {
         const iex = new Set(minute.filter(({ feed }) => feed === 'iex').map(({ closeMicros }) => closeMicros))
         const sip = new Set(minute.filter(({ feed }) => feed === 'sip').map(({ closeMicros }) => closeMicros))
         const [left] = iex
