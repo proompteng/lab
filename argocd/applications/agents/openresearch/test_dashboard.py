@@ -12,6 +12,11 @@ def test_direct_dashboard():
     storage, deployment, service, retained = yaml.safe_load_all(
         (ROOT / "workloads.yaml").read_text()
     )
+    cache = yaml.safe_load((ROOT.parent / "workspace-cache-daemonset.yaml").read_text())
+    wave = "argocd.argoproj.io/sync-wave"
+    assert int(deployment["metadata"]["annotations"][wave]) > int(
+        cache["metadata"].get("annotations", {}).get(wave, 0)
+    )
     pod = deployment["spec"]["template"]["spec"]
     assert not pod["automountServiceAccountToken"]
     assert retained["metadata"]["name"] == "research-library"

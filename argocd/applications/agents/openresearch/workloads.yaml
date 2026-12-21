@@ -17,6 +17,9 @@ kind: Deployment
 metadata:
   name: openresearch
   namespace: openresearch
+  annotations:
+    # The workspace cache pulls this same image on the GPU node in wave 0.
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   replicas: 1
   strategy:
