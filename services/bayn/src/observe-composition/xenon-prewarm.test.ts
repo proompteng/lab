@@ -14,7 +14,7 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { v52EquityMarketProfile } from '../jev/markets'
-import { jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV58Document, candidateJevProtocolV59Document, jevBehaviorHash } from '../jev/protocol'
 import { loadXenonHistory, makeXenonHistorySource, XenonHistorySource } from '../market-data/intraday/xenon-history'
 import {
   activeStrategyName,
@@ -138,8 +138,38 @@ const makeSqlFixture = (options?: {
   return { source: makeXenonHistorySource(sql), reads: () => reads }
 }
 
-test('isXenonPrewarmStrategy matches only live Jev v58 (Xenon v2d)', () => {
+test('isXenonPrewarmStrategy matches live Jev v58 and v59 (Xenon v2d)', () => {
   expect(isXenonPrewarmStrategy(makeXenonV58Runtime())).toBe(true)
+  const v58Runtime = makeJevStrategyRuntime(
+    candidateJevProtocolV58Document,
+    Result.getOrThrow(
+      makeRuntimeProvenanceResult({
+        ...provenance,
+        strategy: {
+          name: activeStrategyName,
+          behaviorHash: jevBehaviorHash,
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV58Document)),
+          parameterSchemaVersion: candidateJevProtocolV58Document.schemaVersion,
+        },
+      }),
+    ),
+  )
+  const v59Runtime = makeJevStrategyRuntime(
+    candidateJevProtocolV59Document,
+    Result.getOrThrow(
+      makeRuntimeProvenanceResult({
+        ...provenance,
+        strategy: {
+          name: activeStrategyName,
+          behaviorHash: jevBehaviorHash,
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV59Document)),
+          parameterSchemaVersion: candidateJevProtocolV59Document.schemaVersion,
+        },
+      }),
+    ),
+  )
+  expect(isXenonPrewarmStrategy(v58Runtime)).toBe(true)
+  expect(isXenonPrewarmStrategy(v59Runtime)).toBe(true)
   expect(isXenonPrewarmStrategy(fixtureRuntime)).toBe(false)
   const alphaPolicy = Result.getOrThrow(loadPureEtfPolicy())
   const alphaRuntime: StrategyRuntime = {

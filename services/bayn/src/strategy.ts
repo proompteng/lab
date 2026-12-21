@@ -5,7 +5,7 @@ import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
 import {
-  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -42,7 +42,7 @@ export const loadIntradayAlphaV4Policy = () =>
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
 export const activeStrategyBehaviorHash = jevBehaviorHash
-export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV58Document)
+export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV59Document)
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<

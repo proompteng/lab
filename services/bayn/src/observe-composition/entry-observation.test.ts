@@ -49,7 +49,7 @@ import {
   type JevObservation,
 } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { candidateJevProtocolV57Document, decodeJevProtocol } from '../jev/protocol'
+import { candidateJevProtocolV57Document, candidateJevProtocolV59Document, decodeJevProtocol } from '../jev/protocol'
 import { reproduceJevTradingSignalBatch } from '../jev/trading-signals'
 import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
@@ -1544,3 +1544,25 @@ test.each([1, 29, 180])(
     )
   },
 )
+
+test('Xenon v59 REST short-eligibility gating covers decision and 2m grace minutes only', () => {
+  const x = xenonEntryFixture(true, 1)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const sessionDate = x.draft.identity.executionSessionDate
+  const openAt = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
+  const openMs = Date.parse(openAt)
+  const requiredAt = (minute: number) =>
+    isXenonEntryEligibilityRequired({
+      calendar,
+      sessionDate,
+      query: { ...x.query, rangeStartAt: openAt, rangeEndAt: new Date(openMs + (minute + 1) * 60_000).toISOString() },
+      observation: { ...x.observation.payload, protocol: candidateJevProtocolV59Document },
+    })
+
+  for (const minute of [1, 2, 3, 29, 30, 31, 180, 181, 182]) {
+    expect(requiredAt(minute)).toBe(true)
+  }
+  for (const minute of [0, 4, 28, 32, 179, 183]) {
+    expect(requiredAt(minute)).toBe(false)
+  }
+})

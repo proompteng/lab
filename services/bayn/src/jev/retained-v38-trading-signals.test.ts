@@ -195,7 +195,7 @@ describe('v39 entry allowance semantics and immutable v38 evidence', () => {
         continue
       const before = prior.receipt.outcome.completion.handoff.disposition
       const after = successor.receipt.outcome.completion.handoff.disposition
-      if (before.status === 'READY' && after.status === 'READY') {
+      if (before.status === 'READY' && after.status === 'READY' && 'evaluation' in before && 'evaluation' in after) {
         // This includes proposal IDs, stops, targets, adverse stop prices, fees and exact funded quantities.
         for (const original of before.evaluation.proposals) {
           const current = after.evaluation.proposals.find((proposal) => proposal.proposalId === original.proposalId)

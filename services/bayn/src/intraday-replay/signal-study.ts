@@ -151,7 +151,10 @@ export const prepareSignalStudyBatch = (input: unknown) =>
       const liquid = quote.bidSize > 0 && quote.askSize > 0 && metrics.spreadBps <= t.spreadBps
       const inference = inferences.find((entry) => entry.symbol === candidate.symbol)?.inference
       const evaluation =
-        inference?.handoff.disposition.status === 'READY' && inference.jev.status === 'RECEIVED'
+        inference !== undefined &&
+        inference.handoff.schemaVersion !== 'bayn.entry-handoff.v6' &&
+        inference.handoff.disposition.status === 'READY' &&
+        inference.jev.status === 'RECEIVED'
           ? yield* evaluateSupportedEntryProposals({
               proposals: inference.handoff.disposition.evaluation.proposals,
               verifiedRequest: inference.handoff.disposition.jevRequest,

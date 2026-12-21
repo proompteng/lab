@@ -6,7 +6,10 @@ import {
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
   usesTimedAlphaFilter,
+  usesXenonExecutionParityV2,
+  usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
@@ -137,7 +140,11 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         new JevContractError({ message: 'Entry inference input violates its protocol task binding' }),
       )
     const source = yield* decodeChartSource(value.chartSource)
-    if (hasCompositeEntryProtocol(value.protocol)) {
+    if (usesXenonJevSystemOneFilter(value.protocol)) {
+      if (instrumentMarket(source.symbol) !== MarketKind.Equity)
+        return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
+      yield* buildV59XenonJevRequestFromEntryInput(value)
+    } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Composite entry evidence requires a US equity' }))
@@ -156,7 +163,7 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     if (value.funding.tradeAnchoredContext !== undefined) {
       const sessionMeta = yield* decodeSessionMeta(value.numericalState['session'])
       if (
-        !usesTimedAlphaFilter(value.protocol) ||
+        (!usesTimedAlphaFilter(value.protocol) && !usesXenonExecutionParityV2(value.protocol)) ||
         instrumentMarket(source.symbol) !== MarketKind.Equity ||
         value.funding.tradeAnchoredContext.feed !== sessionMeta.feed ||
         value.funding.tradeAnchoredContext.observedAt !== sessionMeta.observedAt ||

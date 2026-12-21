@@ -1546,3 +1546,20 @@ test('scorecard attaches shadowComparison and renders Xenon diagnostics & challe
   expect('xenonDiagnostics' in legacyCard).toBe(false)
   expect('shadowComparison' in legacyCard).toBe(false)
 })
+
+test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => {
+  const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+  const audit = report(calendar[0], '14180000', 'JEV_V59', 'NVDA', 119)
+  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
+  expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(card.intraday.slippage).toEqual({
+    cohort: 'JEV_V59',
+    strategyProtocol: v59Protocol,
+    samples: 1,
+    medianBps: 1,
+    meanBps: 1,
+  })
+  expect(card).toHaveProperty('xenonDiagnostics')
+  expect(renderScorecardMarkdown(card)).toContain('Jev v59')
+})

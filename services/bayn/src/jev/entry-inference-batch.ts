@@ -10,6 +10,7 @@ import {
   deriveEntryHandoffDisposition,
   EntryInferenceError,
   EntryInferenceJournal,
+  type CurrentEntryHandoff,
   type EntryHandoff,
   type EntryInferenceClaim,
   type EntryInferenceCompletion,
@@ -58,7 +59,7 @@ const parallel = <A, B, E, R>(values: readonly A[], run: (value: A) => Effect.Ef
 const visual = (
   work: Work,
   claim: StagedDispatchClaim,
-  request: PreparedEntry['visualRequest'],
+  request: NonNullable<PreparedEntry['visualRequest']>,
   options: EntryInferenceEvaluationOptions,
 ) =>
   Effect.gen(function* () {
@@ -190,13 +191,28 @@ const handoff = (
   terminal: Extract<StagedTerminalReceipt, { readonly schemaVersion: 'bayn.staged-terminal-receipt.v1' }> | null,
 ) =>
   Effect.gen(function* () {
-    let disposition: EntryHandoff['disposition']
+    if (work.xenonPrepared !== null) {
+      const material = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: work.claim.requestId,
+        inputHash: work.prepared.requestHash,
+        visualRequestHash: work.xenonPrepared.chartHash,
+        recordedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+        disposition: {
+          status: 'READY' as const,
+          jevRequest: work.xenonPrepared.jevRequest,
+          jevRequestHash: work.xenonPrepared.jevRequestHash,
+        },
+      }
+      return { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
+    }
+    let disposition: CurrentEntryHandoff['disposition']
     if (terminal === null) disposition = { status: 'SOURCE_INFEASIBLE' }
     else if (terminal.outcome.status === 'FAILED')
       disposition = { status: 'VISUAL_FAILED', failure: terminal.outcome.failure }
     else {
       const derived = deriveEntryHandoffDisposition(
-        { input: work.prepared.input, chart: work.chart, visualRequest: work.visualRequest },
+        { input: work.prepared.input, chart: work.chart, visualRequest: work.visualRequest! },
         terminal.outcome.inference,
       )
       disposition = Result.isSuccess(derived)
@@ -211,7 +227,7 @@ const handoff = (
       schemaVersion: 'bayn.entry-handoff.v5' as const,
       requestId: work.claim.requestId,
       inputHash: work.prepared.requestHash,
-      visualRequestHash: work.visualRequest.requestHash,
+      visualRequestHash: work.visualRequest!.requestHash,
       recordedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
       disposition,
     }
@@ -333,7 +349,9 @@ export const evaluateClaimedEntryInferences = (
           }
           const ready = yield* Effect.gen(function* () {
             const terminal =
-              entry.visualClaim === null ? null : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
+              entry.visualClaim === null || entry.visualRequest === null
+                ? null
+                : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
             if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
               const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
               if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)

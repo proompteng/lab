@@ -166,7 +166,7 @@ export interface XenonShadowChallengerReceipt {
   readonly grantsLiveCapitalAuthority: false
   readonly challengerId: 'xenon-v2d-theoretical-parity'
   readonly strategyName: 'xenon-intraday-core'
-  readonly protocolSchemaVersion: 'bayn.jev.protocol.v58'
+  readonly protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
   readonly sessionDate: string
   readonly status: 'MEASURED' | 'NO_FILLS' | 'INCOMPLETE'
   readonly entries: number

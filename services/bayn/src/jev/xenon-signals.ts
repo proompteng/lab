@@ -335,6 +335,7 @@ const evaluateXenonPlan = (
 ): Result.Result<
   {
     readonly orders: readonly XenonPlannedOrder[]
+    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
   },
   JevContractError
@@ -353,7 +354,7 @@ const evaluateXenonPlan = (
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
   const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes)
-  if (originatingMinute === null) return Result.succeed({ orders: [], featureContexts: [] })
+  if (originatingMinute === null) return Result.succeed({ orders: [], fullOriginatingOrders: [], featureContexts: [] })
   if (portfolio === undefined) return invalid('Xenon requires a reconciled broker state')
   const equityUsd = Number(portfolio.brokerState.account.equityMicros) / 1_000_000
   if (!Number.isFinite(equityUsd) || equityUsd <= 0) return invalid('Invalid Xenon account equity')
@@ -441,14 +442,14 @@ const evaluateXenonPlan = (
   let mktEr: number | null = null
   let rqBps: number | null = null
   let orders: readonly XenonPlannedOrder[]
+  let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
   if (originatingMinute === policy.p2MidEntryMinute) {
     const p2Current = current(policy.p2MidEntryMinute)
     const c150 = closes(150)
     const val150 = valid(150)
-    orders = remainingReconciledBasketOrders(
-      planner.onBar(policy.p2MidEntryMinute, { ...p2Current, positions: [], c150, val150 }),
-    )
+    fullOriginatingOrders = planner.onBar(policy.p2MidEntryMinute, { ...p2Current, positions: [], c150, val150 })
+    orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     rqBps = computeP2RqBps(p2Current.cm, p2Current.vm, p2Current.valM, c150, val150, dvol)
   } else {
     const opening = {
@@ -460,6 +461,7 @@ const evaluateXenonPlan = (
     const first = planner.onBar(1, { ...opening, ...current(1), positions: [] })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
+      fullOriginatingOrders = first
       orders = remainingReconciledBasketOrders(first)
     } else {
       const closes0to29 = rows.map((row) => {
@@ -471,10 +473,12 @@ const evaluateXenonPlan = (
       })
       const cur29 = current(29)
       if (graceMinutes === 0 && xenonFilledSymbols.length === 0) {
-        orders = planner.onBar(29, { ...opening, ...cur29, positions, closes0to29 })
+        fullOriginatingOrders = planner.onBar(29, { ...opening, ...cur29, positions, closes0to29 })
+        orders = fullOriginatingOrders
       } else {
         const filledSet = new Set(xenonFilledSymbols)
         if (filledSet.size !== xenonFilledSymbols.length) {
+          fullOriginatingOrders = []
           orders = []
         } else {
           const filledPositions = positions.filter((p) => filledSet.has(p.symbol))
@@ -483,6 +487,7 @@ const evaluateXenonPlan = (
             (p) => portfolioRiskClusterForSymbol(p.symbol) === 'BROAD_INDEX',
           )
           if (filledPositions.length !== filledSet.size || hasUnattributedEtf) {
+            fullOriginatingOrders = []
             orders = []
           } else {
             const planned = planner.onBar(29, { ...opening, ...cur29, positions: preWindowPositions, closes0to29 })
@@ -491,6 +496,7 @@ const evaluateXenonPlan = (
                 (order) => order.action === 'ENTER' && order.symbol === position.symbol && order.side === position.side,
               ),
             )
+            fullOriginatingOrders = reconciled ? planned : []
             orders = reconciled
               ? planned.filter((order) => order.action === 'EXIT' || !filledSet.has(order.symbol))
               : []
@@ -532,8 +538,20 @@ const evaluateXenonPlan = (
     })
   }
 
-  return Result.succeed({ orders, featureContexts })
+  return Result.succeed({ orders, fullOriginatingOrders, featureContexts })
 }
+
+export const evaluateXenonPlanWithFullBasket = (
+  observation: XenonObservation,
+  options?: XenonSignalOptions,
+): Result.Result<
+  {
+    readonly orders: readonly XenonPlannedOrder[]
+    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
+    readonly featureContexts: readonly XenonCandidateFeatureContext[]
+  },
+  JevContractError
+> => evaluateXenonPlan(observation, options)
 
 export const xenonOrders = (
   observation: XenonObservation,

@@ -36,8 +36,10 @@ import {
   hasRiskSymmetryProtocol,
   isJevProtocolV54OrNewer,
   usesTimedAlphaFilter,
+  usesXenonJevSystemOneFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
@@ -78,6 +80,24 @@ type HandoffDispositionFor<A extends ChartAssessmentsMaterial> =
 
 type HandoffDisposition = HandoffDispositionFor<ChartAssessments>
 
+export type XenonV59HandoffDisposition =
+  | { readonly status: 'SOURCE_INFEASIBLE' }
+  | {
+      readonly status: 'READY'
+      readonly jevRequest: JevRequest
+      readonly jevRequestHash: string
+    }
+
+export interface XenonV59EntryHandoff {
+  readonly schemaVersion: 'bayn.entry-handoff.v6'
+  readonly requestId: string
+  readonly inputHash: string
+  readonly visualRequestHash: string
+  readonly recordedAt: string
+  readonly disposition: XenonV59HandoffDisposition
+  readonly handoffHash: string
+}
+
 export interface CurrentEntryHandoff {
   readonly schemaVersion: 'bayn.entry-handoff.v5'
   readonly requestId: string
@@ -88,22 +108,25 @@ export interface CurrentEntryHandoff {
   readonly handoffHash: string
 }
 export type EntryHandoff =
+  | XenonV59EntryHandoff
   | CurrentEntryHandoff
   | (Omit<CurrentEntryHandoff, 'schemaVersion'> & {
       readonly schemaVersion: 'bayn.entry-handoff.v4'
       readonly baseStart: BaseStartEvidence
     })
 
-export type EntryHandoffMaterial = Omit<EntryHandoff, 'disposition' | 'schemaVersion' | 'baseStart'> & {
-  readonly schemaVersion:
-    | 'bayn.entry-handoff.v1'
-    | 'bayn.entry-handoff.v2'
-    | 'bayn.entry-handoff.v3'
-    | 'bayn.entry-handoff.v4'
-    | 'bayn.entry-handoff.v5'
-  readonly disposition: HandoffDispositionFor<ChartAssessmentsMaterial>
-  readonly baseStart?: BaseStartEvidence
-}
+export type EntryHandoffMaterial =
+  | XenonV59EntryHandoff
+  | (Omit<CurrentEntryHandoff, 'disposition' | 'schemaVersion'> & {
+      readonly schemaVersion:
+        | 'bayn.entry-handoff.v1'
+        | 'bayn.entry-handoff.v2'
+        | 'bayn.entry-handoff.v3'
+        | 'bayn.entry-handoff.v4'
+        | 'bayn.entry-handoff.v5'
+      readonly disposition: HandoffDispositionFor<ChartAssessmentsMaterial>
+      readonly baseStart?: BaseStartEvidence
+    })
 
 export type VisualTransition = {
   readonly terminal: StagedTerminalReceipt
@@ -154,6 +177,24 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     const chart = yield* makeNativeChartEvidence(prepared.input.chartSource)
+    if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+      const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
+      return {
+        claim,
+        prepared,
+        chart,
+        visualRequest: null,
+        visualClaim: null,
+        xenonPrepared,
+        sourceFeasibility: {
+          feasible: true,
+          reason: EntrySourceFeasibilityReason.Feasible,
+          supportBarCount: prepared.input.chartSource.bars.length,
+          resistanceBarCount: prepared.input.chartSource.bars.length,
+          baseWindowCount: 1,
+        },
+      }
+    }
     const visualRequest = yield* makeInitialChartStageRequest({
       chart,
       protocol: prepared.input.protocol,
@@ -172,7 +213,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           expiresAt: claim.expiresAt,
         })
       : null
-    return { claim, prepared, chart, visualRequest, visualClaim, sourceFeasibility }
+    return { claim, prepared, chart, visualRequest, visualClaim, xenonPrepared: null, sourceFeasibility }
   })
 
 export class EntryInferenceError extends Data.TaggedError('EntryInferenceError')<{

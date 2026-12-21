@@ -270,15 +270,17 @@ export const validateReplayBatchInferenceCalls = (
         const receipt = candidate.receipt
         if (receipt?.outcome.status !== 'COMPLETED') continue
         const completion = receipt.outcome.completion
-        const { disposition, visualRequestHash } = completion.handoff
-        if (disposition.status !== 'SOURCE_INFEASIBLE') {
-          const received = disposition.status !== 'VISUAL_FAILED'
+        const { handoff } = completion
+        if (handoff.schemaVersion !== 'bayn.entry-handoff.v6' && handoff.disposition.status !== 'SOURCE_INFEASIBLE') {
+          const received = handoff.disposition.status !== 'VISUAL_FAILED'
           const responseHash =
-            disposition.status === 'VISUAL_FAILED' ? disposition.failure.responseHash : disposition.visual.responseHash
+            handoff.disposition.status === 'VISUAL_FAILED'
+              ? handoff.disposition.failure.responseHash
+              : handoff.disposition.visual.responseHash
           if (
             !consume(
               'CHART',
-              visualRequestHash,
+              handoff.visualRequestHash,
               responseHash,
               received ? 'RECEIVED' : 'FAILED',
               receipt.startedAt,
@@ -291,10 +293,10 @@ export const validateReplayBatchInferenceCalls = (
         }
         if (completion.jev.status === 'RECEIVED' || completion.jev.status === 'FAILED') {
           if (
-            disposition.status !== 'READY' ||
+            handoff.disposition.status !== 'READY' ||
             !consume(
               'JEV',
-              disposition.jevRequestHash,
+              handoff.disposition.jevRequestHash,
               completion.jev.status === 'RECEIVED'
                 ? completion.jev.inference.responseHash
                 : completion.jev.responseHash,

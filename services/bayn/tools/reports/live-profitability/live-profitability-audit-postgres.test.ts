@@ -77,7 +77,15 @@ test('rejects a late commit that adds a decision before the original session cut
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
         if (!statement.startsWith('WITH cycles')) return Effect.die('The audit accepted different decision inventories')
-        expect(values.slice(2)).toEqual([endAt, endAt, jevPrograms.JEV_V58.strategyProtocol, endAt, endAt, endAt])
+        expect(values.slice(2)).toEqual([
+          endAt,
+          endAt,
+          jevPrograms.JEV_V58.strategyProtocol,
+          jevPrograms.JEV_V59.strategyProtocol,
+          endAt,
+          endAt,
+          endAt,
+        ])
         return Effect.succeed(
           reads++ === 0
             ? []

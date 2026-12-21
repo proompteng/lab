@@ -153,8 +153,10 @@ test.each(['REQUEST', 'TRANSPORT', 'STATUS', 'RESPONSE', 'DEADLINE'] as const)(
   'projects only the closed visual failure category %s',
   async (category: NonNullable<EntryHandoff['disposition'] & { status: 'VISUAL_FAILED' }>['failure']['category']) => {
     const request = entryEvaluationRequestFixture()
+    const base = entryCompletionFixture(request).handoff
+    if (base.schemaVersion !== 'bayn.entry-handoff.v5') throw new Error('Expected v5 handoff')
     const handoff: EntryHandoff = {
-      ...entryCompletionFixture(request).handoff,
+      ...base,
       disposition: {
         status: 'VISUAL_FAILED',
         failure: {
@@ -212,7 +214,8 @@ test('projects authentic ready and unfunded derivations without provider or fina
     'sourceFeasibility',
   ])
   const unfunded = entryCompletionFixture(noQuantityRequest()).handoff
-  if (ready.disposition.status !== 'READY') throw new Error('Expected a ready fixture')
+  if (ready.schemaVersion !== 'bayn.entry-handoff.v5' || ready.disposition.status !== 'READY')
+    throw new Error('Expected a ready fixture')
   const otherHandoffs: readonly EntryHandoff[] = [
     ready,
     unfunded,
