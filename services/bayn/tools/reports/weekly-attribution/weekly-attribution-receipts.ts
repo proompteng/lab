@@ -188,7 +188,7 @@ const ShadowComparisonScorecardSummary = Schema.Struct({
 })
 
 const KnownJevCohort = Schema.Literals(Object.keys(jevPrograms) as (keyof typeof jevPrograms)[])
-const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:59|[6-9]\d|\d{3,})$/))
+const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:6\d|[7-9]\d|\d{3,})$/))
 const JevCohortSlippage = Schema.Struct({
   ...Distribution.fields,
   cohort: Schema.Union([KnownJevCohort, FutureJevCohort]),

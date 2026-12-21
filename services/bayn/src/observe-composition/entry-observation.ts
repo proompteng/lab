@@ -1,4 +1,5 @@
-import { isJevProtocolV58 } from '../jev/protocol-features'
+import { isJevProtocolV59, isXenonProtocol } from '../jev/protocol-features'
+import { isXenonDecisionOrGraceMinute } from '../jev/xenon-signals'
 import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { Effect, Option, Schema } from 'effect'
@@ -114,7 +115,7 @@ export const observeChartEntry = (
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead
     >(
-      isJevProtocolV58(context.observation.protocol)
+      isXenonProtocol(context.observation.protocol)
         ? { ...context.observation, xenonHistory: yield* loadXenonHistory(context.sessionDate) }
         : context.observation,
       context.query.rangeEndAt,
@@ -224,13 +225,14 @@ const xenonActiveEntryMinutes = new Set<number>([1, 29, defaultXenonIntradayCore
 /**
  * Mirrors the exact completed-minute gate in `xenonOrders` (src/jev/xenon-signals.ts):
  * v58 Xenon can only emit entries on completed minutes 1 (09:32 ET), 29 (10:00 ET),
- * and `p2MidEntryMinute` (180 = 12:31 ET). Fails safe to `true` for non-v58 protocols
+ * and `p2MidEntryMinute` (180 = 12:31 ET); v59 adds its bounded 2m grace window
+ * (`{1,2,3,29,30,31,180,181,182}`). Fails safe to `true` for non-Xenon protocols
  * or whenever the completed minute cannot be verified against the regular session.
  */
 export const isXenonEntryEligibilityRequired = (
   context: Pick<EntryObservationContext, 'calendar' | 'sessionDate' | 'query' | 'observation'>,
 ): boolean => {
-  if (!isJevProtocolV58(context.observation.protocol)) return true
+  if (!isXenonProtocol(context.observation.protocol)) return true
   if (isContinuousMarket(context.calendar)) return true
   const session = regularEquitySessions(context.calendar).find((day) => day.date === context.sessionDate)
   if (session === undefined || session.openAt !== context.query.rangeStartAt) return true
@@ -238,7 +240,8 @@ export const isXenonEntryEligibilityRequired = (
   const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
   const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
-  return xenonActiveEntryMinutes.has(minute)
+  const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
+  return graceMinutes === 0 ? xenonActiveEntryMinutes.has(minute) : isXenonDecisionOrGraceMinute(minute, graceMinutes)
 }
 
 const chartEntryEligibility = (context: EntryObservationContext) =>
@@ -319,7 +322,7 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return isJevProtocolV58(context.strategy.definition.parameters) ||
+  return isXenonProtocol(context.strategy.definition.parameters) ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV57Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV56Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV55Document.schemaVersion ||

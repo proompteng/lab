@@ -66,7 +66,12 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
     )
     const saved = original.handoff?.disposition
     // The owning financial reader verifies the original graph and its exact question policy.
-    const evaluation = saved?.status === 'READY' || saved?.status === 'NO_FUNDED_PROPOSALS' ? saved.evaluation : null
+    const evaluation =
+      saved !== undefined &&
+      (saved.status === 'READY' || saved.status === 'NO_FUNDED_PROPOSALS') &&
+      'evaluation' in saved
+        ? saved.evaluation
+        : null
     const evaluationHash = evaluation === null ? null : yield* Effect.fromResult(canonicalHashV1Result(evaluation))
     // Original model responses retain their contracts; the dispatch probe never calls either provider.
     const protocol =

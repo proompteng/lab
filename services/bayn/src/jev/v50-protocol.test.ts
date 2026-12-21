@@ -62,7 +62,8 @@ test('chart, dependent judgment and batch replay bind the same model and reject 
     const completion = entryCompletionFixture(request)
     const { handoff } = completion
     const { disposition } = handoff
-    if (disposition.status !== 'READY' || completion.jev.status !== 'RECEIVED') throw new Error('Expected both stages')
+    if (disposition.status !== 'READY' || !('visual' in disposition) || completion.jev.status !== 'RECEIVED')
+      throw new Error('Expected both stages')
     expect(disposition.visual.response.model).toBe(protocol.model)
     expect(disposition.jevRequest.model).toBe(protocol.model)
     expect(completion.jev.inference.response.model).toBe(protocol.model)

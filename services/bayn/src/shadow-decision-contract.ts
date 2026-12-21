@@ -1,5 +1,11 @@
-import { isJevProtocolV52OrNewer, isJevProtocolV56OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
-import { executionRiskParityMode } from './jev/v47-equity-policy'
+import {
+  isJevProtocolV52OrNewer,
+  isJevProtocolV56OrNewer,
+  usesTimedAlphaFilter,
+  usesXenonExecutionParityV2,
+} from './jev/protocol-features'
+import { executionRiskParityMode, shortLiquidityGatePolicyForProtocol } from './jev/v47-equity-policy'
+import { isMegaCapShortLiquidityTierSymbol } from './jev/short-liquidity-gate'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
   entryAblationStrategyIdentity,
@@ -1126,7 +1132,8 @@ const streamingPricingEvidenceIssues = (
     const anchoredTarget =
       !isIntradayAlpha &&
       isProtectedEntryTarget(target) &&
-      usesTimedAlphaFilter(target.evidence.observation.protocol) &&
+      (usesTimedAlphaFilter(target.evidence.observation.protocol) ||
+        usesXenonExecutionParityV2(target.evidence.observation.protocol)) &&
       instrumentMarket(symbol) === MarketKind.Equity &&
       target.selectedSymbols.includes(symbol)
         ? target
@@ -1255,6 +1262,11 @@ const streamingPricingEvidenceIssues = (
       }
     }
     const increment = BigInt(plannerInput.precision.quantityIncrementAtoms)
+    const shortLiquidityGate = isProtectedEntryTarget(target)
+      ? shortLiquidityGatePolicyForProtocol(target.evidence.observation.protocol)
+      : undefined
+    const skipDisplayedBidSizeCheck =
+      shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)
     if (isIntradayAlpha) {
       const barClose = alphaBarCloses?.success.get(symbol)
       if (
@@ -1285,7 +1297,8 @@ const streamingPricingEvidenceIssues = (
         prices.priceMicros[symbol] !== expectedAsk ||
         askSize === 0n ||
         bidSize === 0n ||
-        BigInt(terms.maximumSellQuantityAtoms[symbol] ?? '0') > (bidSize / increment) * increment
+        (!skipDisplayedBidSizeCheck &&
+          BigInt(terms.maximumSellQuantityAtoms[symbol] ?? '0') > (bidSize / increment) * increment)
       )
         return [
           {
@@ -1298,7 +1311,8 @@ const streamingPricingEvidenceIssues = (
       prices.askPriceMicros[symbol] !== quantizeInstrumentPriceMicros(symbol, ask, 'UP').toString() ||
       prices.priceMicros[symbol] !== prices.askPriceMicros[symbol] ||
       (BigInt(terms.maximumBuyQuantityAtoms[symbol] ?? '0') > 0n && (askSize === 0n || bidSize === 0n)) ||
-      BigInt(terms.maximumSellQuantityAtoms[symbol] ?? '0') > (bidSize / increment) * increment
+      (!skipDisplayedBidSizeCheck &&
+        BigInt(terms.maximumSellQuantityAtoms[symbol] ?? '0') > (bidSize / increment) * increment)
     )
       return [
         {
@@ -1486,6 +1500,7 @@ const reconstructProposedPositionSequence = (
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v59' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v58' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v57' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
@@ -1648,6 +1663,12 @@ const jevEntryEvidenceIssues = (
               : {}),
             ...(isJevProtocolV56OrNewer(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { collateralCapitalMicros: observation.portfolio.brokerState.account.buyingPowerMicros }
+              : {}),
+            ...(usesXenonExecutionParityV2(observation.protocol) && !isIntradayAlphaTarget(target)
+              ? (() => {
+                  const gate = shortLiquidityGatePolicyForProtocol(observation.protocol)
+                  return gate === undefined ? {} : { shortLiquidityGatePolicy: gate }
+                })()
               : {}),
             ...(useRiskParity
               ? {

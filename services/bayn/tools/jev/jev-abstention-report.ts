@@ -257,7 +257,11 @@ export const reportJevAbstention = (input: unknown, historicalMatchedFees?: unkn
         : null
     const disposition = completion?.handoff.disposition
     const evaluation =
-      disposition?.status === 'READY' || disposition?.status === 'NO_FUNDED_PROPOSALS' ? disposition.evaluation : null
+      disposition !== undefined &&
+      (disposition.status === 'READY' || disposition.status === 'NO_FUNDED_PROPOSALS') &&
+      'evaluation' in disposition
+        ? disposition.evaluation
+        : null
     const plans = (evaluation?.proposals ?? []).map((proposal) => {
       const plan = nativeEntryProposalExitPlan(proposal)
       const loss = isShortExitPlan(plan)
@@ -392,13 +396,13 @@ export const reportJevPlanPath = (input: {
   if (candidate?.status !== JevCandidatePlanStatus.Requested)
     throw new Error('Plan path requires a requested candidate')
   const result = target.evidence.batchResult.candidates.find((value) => value.symbol === assumptions.symbol)
-  const disposition =
+  const handoff =
     result?.status === JevCandidateResultStatus.Resolved && result.receipt?.outcome.status === JevOutcome.Completed
-      ? result.receipt.outcome.completion.handoff.disposition
+      ? result.receipt.outcome.completion.handoff
       : null
   const proposal =
-    disposition?.status === 'READY'
-      ? disposition.evaluation.proposals.find((value) => value.proposalId === assumptions.proposalId)
+    handoff !== null && handoff.schemaVersion !== 'bayn.entry-handoff.v6' && handoff.disposition.status === 'READY'
+      ? handoff.disposition.evaluation.proposals.find((value) => value.proposalId === assumptions.proposalId)
       : undefined
   if (proposal === undefined) throw new Error('Plan path requires an exact funded proposal from the committed handoff')
   const plan = nativeEntryProposalExitPlan(proposal)

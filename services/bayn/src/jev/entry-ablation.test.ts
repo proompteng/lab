@@ -55,9 +55,11 @@ const fixture = () => {
 
 test('removing Jev selects the least modeled loss from reproduced funded chart proposals', () => {
   const input = fixture()
-  const disposition = input.completion.handoff.disposition
-  expect(disposition.status).toBe('READY')
-  if (disposition.status !== 'READY') throw new Error('Expected two funded source proposals')
+  const handoff = input.completion.handoff
+  expect(handoff.disposition.status).toBe('READY')
+  if (handoff.schemaVersion !== 'bayn.entry-handoff.v5' || handoff.disposition.status !== 'READY')
+    throw new Error('Expected two funded source proposals')
+  const disposition = handoff.disposition
   expect(disposition.evaluation.proposals).toHaveLength(2)
   const selected = Result.getOrThrow(selectEntryAblationProposal(input))
   expect(selected.proposal?.source.setup).toBe(EntrySetup.SupportRecovery)
@@ -84,8 +86,10 @@ test('ablation cannot consume candidate judgments, missing receipts, future evid
 
 test('rehashing a receipt cannot replace original proposals with a more attractive result', () => {
   const input = fixture()
-  const disposition = input.completion.handoff.disposition
-  if (disposition.status !== 'READY') throw new Error('Expected funded proposals')
+  const srcHandoff = input.completion.handoff
+  if (srcHandoff.schemaVersion !== 'bayn.entry-handoff.v5' || srcHandoff.disposition.status !== 'READY')
+    throw new Error('Expected funded proposals')
+  const disposition = srcHandoff.disposition
   const proposals = disposition.evaluation.proposals.slice().reverse()
   const { handoffHash: _, ...handoff } = input.completion.handoff
   const changed = { ...handoff, disposition: { ...disposition, evaluation: { ...disposition.evaluation, proposals } } }

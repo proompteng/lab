@@ -72,8 +72,10 @@ test('retains a native long selection when its candidate evidence also contains 
     candidate.receipt.outcome.status !== 'COMPLETED'
   )
     throw new Error('Expected source-bound native AAPL completion')
-  const disposition = candidate.receipt.outcome.completion.handoff.disposition
-  if (disposition.status !== 'READY') throw new Error('Expected funded native proposals')
+  const handoff = candidate.receipt.outcome.completion.handoff
+  if (handoff.schemaVersion === 'bayn.entry-handoff.v6' || handoff.disposition.status !== 'READY')
+    throw new Error('Expected funded native proposals')
+  const disposition = handoff.disposition
   expect(
     disposition.evaluation.proposals.some(
       (proposal) => proposal.schemaVersion === 'bayn.equity-short-entry-proposal.v1',

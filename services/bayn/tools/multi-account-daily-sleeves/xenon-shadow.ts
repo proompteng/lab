@@ -189,13 +189,17 @@ export const defaultXenonParityMarketReaders: XenonParityMarketReaders = {
   readOneMinBars: xenonParityOneMinBars,
 }
 
+const isXenonAuditSleeve = (sleeve: string): boolean =>
+  sleeve === jevPrograms.JEV_V58.cohort || sleeve === jevPrograms.JEV_V59.cohort
+
 export const isXenonV58Session = (
   strategyProtocol: string | null | undefined,
   session: Pick<AuditSession, 'entries' | 'skippedEntries'>,
 ): boolean =>
   strategyProtocol === jevPrograms.JEV_V58.strategyProtocol ||
-  session.entries.some((entry) => entry.sleeve === jevPrograms.JEV_V58.cohort) ||
-  (session.skippedEntries?.some((skip) => skip.sleeve === jevPrograms.JEV_V58.cohort) ?? false)
+  strategyProtocol === jevPrograms.JEV_V59.strategyProtocol ||
+  session.entries.some((entry) => isXenonAuditSleeve(entry.sleeve)) ||
+  (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
 
 const closedMarketDay = (session: AuditSession): MarketShadowSession | null => {
   if (session.calendar === null || Date.parse(session.asOf) < Date.parse(session.calendar.closeAt)) return null
@@ -234,7 +238,7 @@ export const extractXenonLiveLegs = (
   const legs: XenonLiveLegObservation[] = []
   const closedEntryIds = new Set<string>()
   for (const episode of episodes) {
-    if (episode.entry.sleeve !== jevPrograms.JEV_V58.cohort) continue
+    if (!isXenonAuditSleeve(episode.entry.sleeve)) continue
     closedEntryIds.add(episode.entry.id)
     const entered = fillTotals(episode.entered)
     const exited = fillTotals(episode.exited)
@@ -258,9 +262,9 @@ export const extractXenonLiveLegs = (
       signalMicros: episode.entry.signalMicros,
     })
   }
-  // Surface any filled JEV_V58 entry without a closed flat-to-flat episode so parity fails closed as INCOMPLETE.
+  // Surface any filled Xenon entry (JEV_V58 / JEV_V59) without a closed flat-to-flat episode so parity fails closed as INCOMPLETE.
   for (const entry of analyzed.entries) {
-    if (entry.sleeve !== jevPrograms.JEV_V58.cohort || closedEntryIds.has(entry.id)) continue
+    if (!isXenonAuditSleeve(entry.sleeve) || closedEntryIds.has(entry.id)) continue
     const filledAtoms = BigInt(entry.filledQuantityAtoms)
     if (filledAtoms <= 0n) continue
     legs.push({

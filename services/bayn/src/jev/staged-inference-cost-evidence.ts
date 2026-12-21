@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
 
-import { hasBoxChartProtocol } from './protocol-features'
+import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { JevContractError, JevFailure } from './contract'
 import { decodeStagedEntryHandoff, verifyEntryCompletion } from './entry-inference-evidence'
@@ -141,7 +141,13 @@ export const verifyStagedCheckpointHandoff = <H extends EntryHandoffMaterial>(
       if (at > handoff.recordedAt) return yield* invalid('Staged handoff precedes committed provider evidence')
     }
     const chart = checkpoint.terminals.find((row) => row.stage === 'CHART')
-    const disposition = handoff.disposition
+    const material: EntryHandoffMaterial = handoff
+    if (material.schemaVersion === 'bayn.entry-handoff.v6') {
+      if (checkpoint.claims.length !== 0 || checkpoint.terminals.length !== 0 || checkpoint.skips.length !== 0)
+        return yield* invalid('Xenon v59 single-stage handoff cannot contain Stage-1 evidence')
+      return handoff
+    }
+    const disposition = material.disposition
     if (disposition.status === 'SOURCE_INFEASIBLE') {
       if (checkpoint.claims.length !== 0) return yield* invalid('Source-infeasible handoff omits a visual dispatch')
     } else {
@@ -153,7 +159,7 @@ export const verifyStagedCheckpointHandoff = <H extends EntryHandoffMaterial>(
       if ((yield* canonicalHashV1Result(expected)) !== (yield* canonicalHashV1Result(chart.outcome)))
         return yield* invalid('Staged handoff changes the committed chart outcome')
     }
-    const base = handoff.baseStart
+    const base = material.baseStart
     if (base === undefined) {
       if (
         checkpoint.claims.some((row) => row.stage !== 'CHART') ||
@@ -301,9 +307,7 @@ export const readStagedInferenceCostEvidence = (row: {
         if (
           completion.completedAt > receipt.completedAt ||
           handoff.recordedAt < receipt.startedAt ||
-          (handoff.disposition.status !== 'VISUAL_FAILED' &&
-            handoff.disposition.status !== 'SOURCE_INFEASIBLE' &&
-            handoff.disposition.visual.startedAt < receipt.startedAt)
+          ('visual' in handoff.disposition && handoff.disposition.visual.startedAt < receipt.startedAt)
         )
           return yield* invalid('Staged receipt precedes its provider evidence')
       } else if (
@@ -328,9 +332,11 @@ export const readStagedInferenceCostEvidence = (row: {
     )
     if (undispatchedChart !== undefined && (handoff !== null || receipt !== null))
       return yield* invalid('Undispatched visual evidence conflicts with a provider handoff or evaluation receipt')
-    const stageNames: readonly ('CHART' | 'BASE_START')[] = hasBoxChartProtocol(request.request.protocol)
-      ? ['CHART']
-      : ['CHART', 'BASE_START']
+    const stageNames: readonly ('CHART' | 'BASE_START')[] = usesXenonJevSystemOneFilter(request.request.protocol)
+      ? []
+      : hasBoxChartProtocol(request.request.protocol)
+        ? ['CHART']
+        : ['CHART', 'BASE_START']
     const visualStages = stageNames.map((stage): VisualCostStage => {
       const claim = checkpoint.claims.find((value) => value.stage === stage)
       const terminal = checkpoint.terminals.find((value) => value.stage === stage)

@@ -24,6 +24,7 @@ import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
 import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
 import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
+import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
@@ -32,6 +33,7 @@ import {
   candidateJevProtocolV56Document,
   candidateJevProtocolV57Document,
   candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -673,6 +675,12 @@ const protocolCutovers = [
     successor: candidateJevProtocolV58Document,
     cutover: v58ProtocolCutover,
   },
+  {
+    migrationId: 260,
+    predecessor: candidateJevProtocolV58Document,
+    successor: candidateJevProtocolV59Document,
+    cutover: v59ProtocolCutover,
+  },
 ] as const
 
 const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: (typeof protocolCutovers)[number]) => {
@@ -806,16 +814,34 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
-      if (successor.schemaVersion === 'bayn.jev.protocol.v58') {
-        const [guard] = yield* sql<{ readonly request: string; readonly ratchet: string }>`
+      if (successor.schemaVersion === 'bayn.jev.protocol.v58' || successor.schemaVersion === 'bayn.jev.protocol.v59') {
+        const [guard] = yield* sql<{
+          readonly request: string
+          readonly ratchet: string
+          readonly stagedClaim: string
+          readonly handoffFn: string
+          readonly checkpointFn: string
+          readonly expenseCountFn: string
+        }>`
           SELECT pg_get_constraintdef(oid) AS request,
-            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet
+            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet,
+            pg_get_functiondef('enforce_staged_dispatch_claim()'::regprocedure) AS "stagedClaim",
+            pg_get_functiondef('enforce_entry_inference_handoff()'::regprocedure) AS "handoffFn",
+            pg_get_functiondef('enforce_staged_checkpoint_handoff()'::regprocedure) AS "checkpointFn",
+            pg_get_functiondef('inference_expense_source_needs_quotes(text)'::regprocedure) AS "expenseCountFn"
           FROM pg_constraint WHERE conrelid='jev_evaluation_requests'::regclass
             AND conname='jev_evaluation_requests_check'`
         expect(guard?.request).toContain(
           `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
         )
         expect(guard?.ratchet).not.toContain(successor.schemaVersion)
+        if (successor.schemaVersion === 'bayn.jev.protocol.v59') {
+          expect(guard?.request).toContain(`'10'::jsonb`)
+          expect(guard?.stagedClaim).not.toContain(successor.schemaVersion)
+          expect(guard?.handoffFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.checkpointFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.expenseCountFn).toContain(successor.schemaVersion)
+        }
       }
       const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(successor))
       const registrationJson = JSON.stringify({
