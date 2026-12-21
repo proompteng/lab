@@ -33,6 +33,7 @@ from bayn_research.jev.xenon_jev_filter_study import (
     XenonCandidateEvent,
     XenonFeatureInputs,
     _evaluate_basket_policy_panel,
+    _to_micros,
     apply_basket_hedge_policy,
     build_v59_xenon_jev_request,
     decode_v59_jev_response,
@@ -772,3 +773,174 @@ def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
     b_rets = sorted(e.bundle_ret_bps for e in m1_longs if e.bundle_filled)
     assert len(b_rets) == 2
     assert b_rets[0] < -200.0 and abs(b_rets[1]) < 120.0
+
+
+def test_to_micros_matches_typescript_half_up_rounding() -> None:
+    assert _to_micros(0.3000005) == 300_001
+    assert _to_micros(0.7000005) == 700_001
+    assert _to_micros(0.0) == 0
+    assert _to_micros(1.0) == 1_000_000
+
+    built = build_v59_xenon_jev_request(_sample_feature_input(), png_base64=DUMMY_PNG_B64)
+    resp = _make_valid_response(
+        catalyst=0.3000005,
+        excursion=1.0,
+        exhaustion_chase=0.10,
+        adverse_reversal=0.10,
+        broken_tape=0.10,
+        score_probs={"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.10, "4": 0.90},
+    )
+    dec = evaluate_v59_xenon_candidate(built.request, resp, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
+    assert dec.catalyst_band == "UNCERTAIN"
+    assert dec.admitted is True
+    assert dec.tier == "STANDARD_CONVICTION"
+
+
+def test_generate_xenon_candidate_events_prunes_stopped_f3_legs_before_m29_planning() -> None:
+    # Build 21 flat warmup sessions plus 1 active session where F3_W1A selects 2L+2S.
+    # Crash the FIRST (highest-ranked) F3_W1A_L symbol at m=5 so it stops out strictly before m=29.
+    # With pre-planning pruning, planner.on_bar(29) sees only 1 surviving opposite leg (<2),
+    # so the surviving F3_W1A_L leg must NOT be dropped at m=29 and instead hits the post-m=29 stop.
+    def _build_sessions(crash_sym: str | None) -> list[SessionData]:
+        sessions: list[SessionData] = []
+        for d_idx in range(22):
+            date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-02"
+            bars: dict[str, dict[int, Bar1m]] = {}
+            for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+                base = 100.0 + s_idx * 2.0
+                sb: dict[int, Bar1m] = {}
+                for m in range(390):
+                    if d_idx < 21:
+                        px = base
+                    else:
+                        step = (s_idx - 8) * 0.0005
+                        if m == 0:
+                            px = base * (1.0 + step)
+                        elif crash_sym == sym and m >= 5:
+                            px = base * (1.0 + step - 0.05)
+                        elif m <= 29:
+                            px = base * (1.0 + step + 0.0002 * m)
+                        else:
+                            px = base * (1.0 + step + 0.0002 * 29 - 0.04)
+                    sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 20_000.0)
+                bars[sym] = sb
+            sessions.append(
+                SessionData(
+                    date=date_str,
+                    open_epoch_s=1_760_000_000 + d_idx * 86_400,
+                    total_minutes=390,
+                    bars=bars,
+                    quotes_5s={},
+                    trades_5s={},
+                    quotes_1s={},
+                    trades_1s={},
+                )
+            )
+        return sessions
+
+    baseline_events, _ = generate_xenon_candidate_events(
+        _build_sessions(None),
+        start_date="2026-11-02",
+        end_date="2026-11-02",
+        hft_dates=frozenset(),
+    )
+    baseline_longs = [e for e in baseline_events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"]
+    assert len(baseline_longs) == 2
+    # Highest-ranked long is the one that was NOT dropped at m=29 in baseline (worse return, hit post-m=29 stop).
+    retained_sym = min(baseline_longs, key=lambda e: e.theo_ret_bps).order.symbol
+    survivor_sym = max(baseline_longs, key=lambda e: e.theo_ret_bps).order.symbol
+
+    pruned_events, _ = generate_xenon_candidate_events(
+        _build_sessions(retained_sym),
+        start_date="2026-11-02",
+        end_date="2026-11-02",
+        hft_dates=frozenset(),
+    )
+    pruned_longs = {e.order.symbol: e for e in pruned_events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"}
+    assert pruned_longs[retained_sym].theo_exit_minute < 29
+    assert pruned_longs[retained_sym].bundle_exit_minute < 29
+    # Surviving leg must NOT be dropped at m=29 (no second open opposite leg); it takes the post-m=29 stop.
+    assert pruned_longs[survivor_sym].theo_ret_bps < -200.0
+    assert pruned_longs[survivor_sym].bundle_ret_bps < -200.0
+
+
+def test_basket_policy_panel_recomputes_w1b_drop_after_filtering() -> None:
+    sessions: list[SessionData] = []
+    for d_idx in range(22):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-02"
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            base = 100.0 + s_idx * 2.0
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if d_idx < 21:
+                    px = base
+                else:
+                    step = (s_idx - 8) * 0.0005
+                    if m == 0:
+                        px = base * (1.0 + step)
+                    elif m <= 29:
+                        px = base * (1.0 + step + 0.0002 * m)
+                    else:
+                        px = base * (1.0 + step + 0.0002 * 29 - 0.04)
+                sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 20_000.0)
+            bars[sym] = sb
+        sessions.append(
+            SessionData(
+                date=date_str,
+                open_epoch_s=1_760_000_000 + d_idx * 86_400,
+                total_minutes=390,
+                bars=bars,
+                quotes_5s={},
+                trades_5s={},
+                quotes_1s={},
+                trades_1s={},
+            )
+        )
+
+    events, dates = generate_xenon_candidate_events(
+        sessions,
+        start_date="2026-11-02",
+        end_date="2026-11-02",
+        hft_dates=frozenset(),
+    )
+    m1_longs = [e for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"]
+    assert len(m1_longs) == 2
+    dropped_long = max(m1_longs, key=lambda e: e.theo_ret_bps)
+    assert dropped_long.theo_full_hold_pnl_usd is not None
+    assert dropped_long.theo_m29_pnl_usd is not None
+    assert dropped_long.bundle_full_hold_pnl_usd is not None
+    assert dropped_long.bundle_m29_pnl_usd is not None
+    assert dropped_long.theo_full_hold_pnl_usd < dropped_long.theo_m29_pnl_usd - 100.0
+
+    # Retain only the dropped long (1L) + shorts (so <2 opposite legs remain open at m=29).
+    kept_syms = {dropped_long.order.symbol} | {
+        e.order.symbol for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_S"
+    }
+    res_theo = _evaluate_basket_policy_panel(
+        [e for e in events if e.decision_minute == 1],
+        dates,
+        lambda ev: ev.order.symbol in kept_syms,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=False,
+    )
+    res_bundle = _evaluate_basket_policy_panel(
+        [e for e in events if e.decision_minute == 1],
+        dates,
+        lambda ev: ev.order.symbol in kept_syms,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+    )
+
+    # STRICT_HEDGE_PRESERVING pairs 1L + 1S -> dropped_long receives full-hold stop-loss PnL, not m=29 PnL.
+    shorts = sorted(
+        (e for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_S"),
+        key=lambda e: e.order.symbol,
+    )
+    # With equal composite quality, apply_basket_hedge_policy keeps the first admitted short in order.
+    expected_theo = dropped_long.theo_full_hold_pnl_usd + shorts[0].theo_full_hold_pnl_usd  # type: ignore[operator]
+    expected_bundle = dropped_long.bundle_full_hold_pnl_usd + shorts[0].bundle_full_hold_pnl_usd  # type: ignore[operator]
+    wrong_theo = dropped_long.theo_m29_pnl_usd + shorts[0].theo_full_hold_pnl_usd  # type: ignore[operator]
+    assert abs(res_theo["totalUsd"] - expected_theo) < 0.05
+    assert abs(res_theo["totalUsd"] - wrong_theo) > 100.0
+    assert abs(res_bundle["totalUsd"] - expected_bundle) < 0.05

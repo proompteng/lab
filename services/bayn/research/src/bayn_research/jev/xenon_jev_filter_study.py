@@ -1101,8 +1101,9 @@ def evaluate_all_choice_order_invariance(
 
 
 def _to_micros(prob: float) -> int:
+    # Match TypeScript Math.round(clamped * 1_000_000) half-up semantics (not Python ties-to-even round()).
     clamped = max(0.0, min(1.0, prob))
-    return round(clamped * SCALE)
+    return math.floor(clamped * SCALE + 0.5)
 
 
 def _div_round_signed(num: int, den: int) -> int:
@@ -1466,6 +1467,14 @@ class XenonCandidateEvent:
     bundle_ret_bps: float
     bundle_pnl_usd: float
     proxy_admitted: bool
+    theo_full_hold_pnl_usd: float | None = None
+    bundle_full_hold_pnl_usd: float | None = None
+    theo_m29_pnl_usd: float | None = None
+    bundle_m29_pnl_usd: float | None = None
+    theo_exit_minute: int = 385
+    bundle_exit_minute: int = 385
+    w1a_score: float = 0.0
+    w1b_d_am: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1607,6 +1616,48 @@ def generate_xenon_candidate_events(
         open_pos_for_bundle: list[XenonOpenPos] = []
         m1_theo_meta: dict[str, tuple[int, float, int, int]] = {}
         m1_bundle_meta: dict[str, tuple[int, float, int, int]] = {}
+
+        def _prune_exited_positions(
+            positions: list[XenonOpenPos],
+            meta_map: dict[str, tuple[int, float, int, int]],
+            *,
+            minute: int = 29,
+        ) -> None:
+            exited_syms = {sym for sym, (_idx, _ent, _sh, orig_exit_m) in meta_map.items() if orig_exit_m < minute}
+            if not exited_syms:
+                return
+            positions[:] = [p for p in positions if p.symbol not in exited_syms]
+            for sym in exited_syms:
+                meta_map.pop(sym, None)
+
+        def _compute_w1b_d_am(
+            closes_0_to_29: Sequence[Sequence[float]],
+            val0_arr: Sequence[bool],
+            val29_arr: Sequence[bool],
+            o0_arr: Sequence[float],
+        ) -> int | None:
+            ers: list[float] = []
+            for i in range(len(V52_CANDIDATE_SYMBOLS)):
+                row = closes_0_to_29[i]
+                if len(row) < 30:
+                    continue
+                if (
+                    val0_arr[i]
+                    and val29_arr[i]
+                    and math.isfinite(o0_arr[i])
+                    and o0_arr[i] > 0.0
+                    and all(math.isfinite(v) for v in row[:30])
+                ):
+                    path = abs(row[0] - o0_arr[i]) + 1e-6
+                    for t in range(1, 30):
+                        path += abs(row[t] - row[t - 1])
+                    ers.append((row[29] - o0_arr[i]) / path)
+            if not ers:
+                return None
+            mkt_er = sum(ers) / len(ers)
+            if math.isfinite(mkt_er) and abs(mkt_er) > 1e-6:
+                return -1 if mkt_er > 0.0 else 1
+            return None
 
         def _mark_positions(
             positions: Sequence[XenonOpenPos],
@@ -1773,6 +1824,31 @@ def generate_xenon_candidate_events(
                             )
                             b_ret_bps = dsign * (b_ex / b_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS
 
+                t_m29_pnl: float | None = None
+                b_m29_pnl: float | None = None
+                if m == 1 and not planner.f1_fired:
+                    m29_bar = _sess.bars.get(order.symbol, {}).get(29)
+                    if t_sh > 0:
+                        t_m29_px = m29_bar.close if m29_bar is not None else t_ent
+                        t_m29_pnl = _compute_net_pnl(
+                            side=order.side,
+                            shares=t_sh,
+                            entry_price=t_ent,
+                            exit_price=t_m29_px,
+                            cost_bps_per_side=HEADLINE_COST_BPS,
+                            session_date=_sess.date,
+                        )
+                    if b_filled:
+                        b_m29_px = m29_bar.close if m29_bar is not None else b_ent
+                        b_m29_pnl = _compute_net_pnl(
+                            side=order.side,
+                            shares=b_allowed,
+                            entry_price=b_ent,
+                            exit_price=b_m29_px,
+                            cost_bps_per_side=HEADLINE_COST_BPS,
+                            session_date=_sess.date,
+                        )
+
                 ev_idx = len(events)
                 events.append(
                     XenonCandidateEvent(
@@ -1788,6 +1864,13 @@ def generate_xenon_candidate_events(
                         bundle_ret_bps=b_ret_bps,
                         bundle_pnl_usd=b_pnl,
                         proxy_admitted=_causal_proxy_admit(_sess, order, m),
+                        theo_full_hold_pnl_usd=t_pnl if m == 1 and not planner.f1_fired else None,
+                        bundle_full_hold_pnl_usd=b_pnl if m == 1 and not planner.f1_fired else None,
+                        theo_m29_pnl_usd=t_m29_pnl,
+                        bundle_m29_pnl_usd=b_m29_pnl,
+                        theo_exit_minute=t_ex_m,
+                        bundle_exit_minute=b_ex_m,
+                        w1a_score=planner.w1a_scores.get(order.symbol, 0.0) if m == 1 and not planner.f1_fired else 0.0,
                     )
                 )
                 if m == 1 and not planner.f1_fired:
@@ -1815,6 +1898,15 @@ def generate_xenon_candidate_events(
                     row.append(prev)
                 closes_0_to_29.append(row)
             _, _, v29, val29 = _build_minute_arrays(sess, 29)
+            d_am_m29 = _compute_w1b_d_am(closes_0_to_29, val0, val29, o0)
+            for idx_ev in range(len(events) - 1, -1, -1):
+                if events[idx_ev].date != sess.date:
+                    break
+                if events[idx_ev].decision_minute == 1 and events[idx_ev].order.tag.startswith("F3_W1A_"):
+                    events[idx_ev] = replace(events[idx_ev], w1b_d_am=d_am_m29)
+
+            # Prune opening positions that stopped out strictly before m=29 BEFORE planning m=29.
+            _prune_exited_positions(open_pos_theo, m1_theo_meta, minute=29)
             orders_m29_theo = planner.on_bar(
                 29,
                 positions=_mark_positions(open_pos_theo, 29),
@@ -1826,6 +1918,7 @@ def generate_xenon_candidate_events(
             )
             _settle_w1b_exits(orders_m29_theo, m1_theo_meta, open_pos_theo, is_bundle=False)
 
+            _prune_exited_positions(open_pos_for_bundle, m1_bundle_meta, minute=29)
             planner.w1b_done = False
             orders_m29_bundle = planner.on_bar(
                 29,
@@ -1976,14 +2069,38 @@ def _evaluate_basket_policy_panel(
         if any(o.tag == "F1_MEGA_HEDGE" for o in executed) and not any(o.tag != "F1_MEGA_HEDGE" for o in executed):
             filled_orphan_hedge_count += 1
 
+        # Recompute counterfactual F3_W1B_DROP selection against ONLY executed legs still open at m=29.
+        w1b_drop_sym: str | None = None
+        f3_exec = [ev_by_sym[o.symbol] for o in executed if o.tag.startswith("F3_W1A_")]
+        d_am_vals = [e.w1b_d_am for e in f3_exec if e.w1b_d_am is not None]
+        if d_am_vals:
+            d_am = d_am_vals[0]
+            opp_open = [
+                e
+                for e in f3_exec
+                if (-1 if e.order.side == "SHORT" else 1) == -d_am
+                and (e.bundle_exit_minute if use_bundle_pnl else e.theo_exit_minute) >= 29
+            ]
+            if len(opp_open) >= 2:
+                opp_open.sort(key=lambda e: -(-d_am * e.w1a_score))
+                w1b_drop_sym = opp_open[-1].order.symbol
+
         admitted_orders += len(res.admitted_orders)
         for o in executed:
             e = ev_by_sym[o.symbol]
             filled_orders += 1
             orig_not = e.order.notional_usd
             scale = (o.notional_usd / orig_not) if orig_not > 0.0 else 0.0
-            pnl = (e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd) * scale
-            by_day[e.date] += pnl
+            if e.order.tag.startswith("F3_W1A_") and e.w1b_d_am is not None:
+                if o.symbol == w1b_drop_sym:
+                    base_pnl = e.bundle_m29_pnl_usd if use_bundle_pnl else e.theo_m29_pnl_usd
+                else:
+                    base_pnl = e.bundle_full_hold_pnl_usd if use_bundle_pnl else e.theo_full_hold_pnl_usd
+                if base_pnl is None:
+                    base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
+            else:
+                base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
+            by_day[e.date] += base_pnl * scale
 
     series = [by_day[d] for d in dates]
     tot = sum(series)
