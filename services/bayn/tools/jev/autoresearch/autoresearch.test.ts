@@ -169,7 +169,8 @@ test('binds projected candles and prices to the canonical native proposal ID', (
     const result = batchResult.candidates.find((other) => other.symbol === candidate.symbol)
     if (result?.status !== 'RESOLVED' || result.receipt?.outcome.status !== 'COMPLETED') continue
     const { handoff, jev } = result.receipt.outcome.completion
-    if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED') continue
+    if (handoff.disposition.status !== 'READY' || !('evaluation' in handoff.disposition) || jev.status !== 'RECEIVED')
+      continue
     const proposal = handoff.disposition.evaluation.proposals[0]
     const source = candidate.request.request.chartSource
     const input = {
@@ -202,7 +203,7 @@ test('current wire lint flags are confined to the content-addressed PNG referenc
     const result = batchResult.candidates.find((other) => other.symbol === candidate.symbol)
     if (result?.status !== 'RESOLVED' || result.receipt?.outcome.status !== 'COMPLETED') continue
     const disposition = result.receipt.outcome.completion.handoff.disposition
-    if (disposition.status !== 'READY') continue
+    if (disposition.status !== 'READY' || !('visual' in disposition)) continue
     const { chartSource, protocol, funding } = candidate.request.request
     const chart = Result.getOrThrow(makeNativeChartEvidence(chartSource))
     const visual = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding }))

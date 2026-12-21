@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
 
-import { hasBoxChartProtocol, hasEquityShortProtocol } from './protocol-features'
+import { hasBoxChartProtocol, hasEquityShortProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence } from './chart-evidence'
@@ -162,6 +162,11 @@ export const decodeStagedCheckpointForRequest = (
     for (const rows of [checkpoint.claims, checkpoint.terminals, checkpoint.skips])
       if (new Set(rows.map((row) => row.stage)).size !== rows.length)
         return yield* invalid('Duplicate staged journal row')
+    if (usesXenonJevSystemOneFilter(request.request.protocol)) {
+      if (checkpoint.claims.length !== 0 || checkpoint.terminals.length !== 0 || checkpoint.skips.length !== 0)
+        return yield* invalid('Xenon v59 single-stage checkpoints must not contain Stage-1 visual calls')
+      return checkpoint
+    }
     if (
       hasBoxChartProtocol(request.request.protocol) &&
       (checkpoint.claims.some((claim) => claim.stage !== 'CHART') ||

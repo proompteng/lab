@@ -93,6 +93,12 @@ export class CandidateObservationStore extends Context.Service<
     readonly readXenonWindow?: (input: {
       readonly cycleId: string
       readonly rangeEndAt: string
+      readonly strategyProtocolHash?: string
+      readonly graceWindowEndAt?: string
+      readonly rangeEndAtWindow?: {
+        readonly startAt: string
+        readonly endAt: string
+      }
     }) => Effect.Effect<readonly XenonWindowFill[] | null, OperationalError>
     readonly readIntradayAlphaSessionState?: (input: {
       readonly cycleId: string

@@ -849,7 +849,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const latest = last === undefined ? undefined : economicsByDate.get(last.date)
     const auditValues = [...audits.values()]
     const xenonDiag = summarizeXenonDiagnostics(auditValues)
-    const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || xenonDiag.hasAny
+    const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny
     const shadowComparison =
       receipts.shadowChallengers !== undefined && receipts.shadowChallengers.length > 0
         ? yield* compareLiveVsShadowChallengers(auditValues, receipts.shadowChallengers).pipe(

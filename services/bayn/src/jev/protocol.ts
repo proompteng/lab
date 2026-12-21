@@ -56,6 +56,8 @@ import {
   isJevProtocolV56OrNewer,
   isJevProtocolV57,
   isJevProtocolV58,
+  isJevProtocolV59,
+  isXenonProtocol,
   usesJev116,
 } from './protocol-features'
 import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
@@ -100,8 +102,13 @@ import {
   v56MaximumSymbolWeight,
   v56PortfolioRiskPolicy,
   v57EquityPolicyHash,
+  v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
+  v59XenonTradeAnchoredEntryPolicy,
+  XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
+  XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
+import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import { defaultXenonIntradayCorePolicy as xenon } from '../strategy/xenon-intraday-core/policy'
 import {
   V48DeterministicCoreProtocolSchema,
@@ -177,8 +184,25 @@ export const v58EquityPolicyHash = Result.getOrThrow(
   }),
 )
 
+export const v59EquityPolicy = Object.freeze({
+  schemaVersion: 'bayn.v59-equity-policy.v1' as const,
+  xenon,
+  portfolioRisk: v56PortfolioRiskPolicy,
+  brokerEnvironment: BrokerEnvironment.Sandbox,
+  safetyTakeProfitBps: v58SafetyTakeProfitBps,
+  ratchet: Object.freeze({ kind: 'DISABLED' as const }),
+  xenonJevFilterPolicyHash: v59XenonJevPolicyHash,
+  shortLiquidityGatePolicy: v57ShortLiquidityGatePolicy,
+  tradeAnchoredEntryPolicy: v59XenonTradeAnchoredEntryPolicy,
+  graceMinutes: 2 as const,
+  graceAntiChaseMaxDriftBps: XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
+})
+
+export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
+
 const equityPolicyHashForProtocol = (protocol: { readonly schemaVersion: string }) => {
   if (!hasCompositeEntryProtocol(protocol)) return undefined
+  if (isJevProtocolV59(protocol)) return v59EquityPolicyHash
   if (isJevProtocolV58(protocol)) return v58EquityPolicyHash
   if (isJevProtocolV57(protocol)) return v57EquityPolicyHash
   if (isJevProtocolV56(protocol)) return v56EquityPolicyHash
@@ -375,6 +399,7 @@ export const JevProtocolSchema = Schema.Struct({
     'bayn.jev.protocol.v56',
     'bayn.jev.protocol.v57',
     'bayn.jev.protocol.v58',
+    'bayn.jev.protocol.v59',
   ]),
   horizonMinutes: SessionMinutes,
   maximumHoldingMinutes: SessionMinutes,
@@ -413,6 +438,7 @@ export const JevProtocolSchema = Schema.Struct({
       v56EquityPolicyHash,
       v57EquityPolicyHash,
       v58EquityPolicyHash,
+      v59EquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([
@@ -459,7 +485,7 @@ export const JevProtocolSchema = Schema.Struct({
       ? []
       : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
     ...(protocol.entryMaxMinutesFromOpen ===
-    (isJevProtocolV58(protocol)
+    (isXenonProtocol(protocol)
       ? xenon.entryMaxMinutesFromOpen
       : isJevProtocolV53OrNewer(protocol)
         ? v53EntryMaxMinutesFromOpen
@@ -481,8 +507,10 @@ export const JevProtocolSchema = Schema.Struct({
               : hasVerifiedStopProtocol(protocol)
                 ? retainedVerifiedStopQuestionPolicyHash
                 : compositeQuestionPolicyHash) &&
-          protocol.maximumEntryQuoteDriftBps === 5 &&
-          protocol.maximumEntryLimitSlippageBps === 5 &&
+          protocol.maximumEntryQuoteDriftBps ===
+            (isJevProtocolV59(protocol) ? XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS : 5) &&
+          protocol.maximumEntryLimitSlippageBps ===
+            (isJevProtocolV59(protocol) ? XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS : 5) &&
           (isJevProtocolV56OrNewer(protocol)
             ? protocol.maximumGrossWeight === v56MaximumGrossWeight &&
               protocol.maximumSymbolWeight === v56MaximumSymbolWeight
@@ -500,7 +528,7 @@ export const JevProtocolSchema = Schema.Struct({
                       protocol.maximumSymbolWeight === v52MaximumSymbolWeight
                     : protocol.maximumGrossWeight <= 0.2) &&
           protocol.horizonMinutes ===
-            (isJevProtocolV58(protocol)
+            (isXenonProtocol(protocol)
               ? xenon.maximumHoldingMinutes
               : isJevProtocolV55OrNewer(protocol)
                 ? v55HorizonMinutes
@@ -780,6 +808,10 @@ export {
   isJevProtocolV57,
   isJevProtocolV57OrNewer,
   isJevProtocolV58,
+  isJevProtocolV59,
+  isXenonProtocol,
+  usesXenonExecutionParityV2,
+  usesXenonJevSystemOneFilter,
 } from './protocol-features'
 
 export const usesJevOnlyInference = (
@@ -976,6 +1008,14 @@ export const candidateJevProtocolV58Document = Object.freeze({
   entryMaxMinutesFromOpen: xenon.entryMaxMinutesFromOpen,
 } as const)
 
+export const candidateJevProtocolV59Document = Object.freeze({
+  ...candidateJevProtocolV58Document,
+  schemaVersion: 'bayn.jev.protocol.v59',
+  equityPolicyHash: v59EquityPolicyHash,
+  maximumEntryLimitSlippageBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+  maximumEntryQuoteDriftBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -1018,14 +1058,16 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v56': candidateJevProtocolV56Document,
   'bayn.jev.protocol.v57': candidateJevProtocolV57Document,
   'bayn.jev.protocol.v58': candidateJevProtocolV58Document,
+  'bayn.jev.protocol.v59': candidateJevProtocolV59Document,
 } as const
 
 /**
- * Qualification verifier for active and retained Jev protocols (v50, v52..v58).
+ * Qualification verifier for active and retained Jev protocols (v50, v52..v59).
  * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
  */
 export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v59' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v58' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v57' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
@@ -1199,6 +1241,22 @@ export const candidateJevProtocolV58Identity = Object.freeze({
       behaviorHash: jevBehaviorHash,
       parameterHash: v58ParameterHash,
       parameterSchemaVersion: candidateJevProtocolV58Document.schemaVersion,
+    }),
+  ),
+})
+
+const v59ParameterHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV59Document))
+export const candidateJevProtocolV59Identity = Object.freeze({
+  schemaVersion: candidateJevProtocolV59Document.schemaVersion,
+  behaviorHash: jevBehaviorHash,
+  parameterHash: v59ParameterHash,
+  equityPolicyHash: v59EquityPolicyHash,
+  protocolHash: Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v59ParameterHash,
+      parameterSchemaVersion: candidateJevProtocolV59Document.schemaVersion,
     }),
   ),
 })

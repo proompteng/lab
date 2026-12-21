@@ -3,9 +3,10 @@ import { Effect, Option, Result } from 'effect'
 import type { EntryWindowContext, EntryWindowReadiness } from '../cycle/runner/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../jev/observation-query'
-import { isJevProtocolV58 } from '../jev/protocol-features'
+import { isJevProtocolV59, isXenonProtocol } from '../jev/protocol-features'
 import { JevPurpose } from '../jev/portfolio'
-import type { JevProtocol } from '../jev/protocol'
+import { candidateJevProtocolV59Identity, type JevProtocol } from '../jev/protocol'
+import { originatingXenonDecisionMinute } from '../jev/xenon-signals'
 import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import { JevAwaitingEvidence } from '../jev/runtime'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
@@ -91,14 +92,35 @@ export const nextEntryWindowReadiness = (
           })
       }
     }
-    if (intradayPolicy === undefined && isJevProtocolV58(protocol) && Option.isSome(consumed)) {
+    if (intradayPolicy === undefined && isXenonProtocol(protocol) && Option.isSome(consumed)) {
       const end = jevSignalWindowEndMs(now, protocol)
       if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
         const { readXenonWindow } = yield* CandidateObservationStore
-        const fills =
-          readXenonWindow === undefined
-            ? null
-            : yield* readXenonWindow({ cycleId, rangeEndAt: utcInstantFromEpochMillis(end) })
+        const endAt = utcInstantFromEpochMillis(end)
+        let windowInput: {
+          readonly cycleId: string
+          readonly rangeEndAt: string
+          readonly strategyProtocolHash?: string
+          readonly rangeEndAtWindow?: { readonly startAt: string; readonly endAt: string }
+        } = { cycleId, rangeEndAt: endAt }
+        if (isJevProtocolV59(protocol) && !isContinuousMarket(context.calendar)) {
+          const session = regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
+          if (session !== undefined) {
+            const openMs = Date.parse(session.openAt)
+            const minute = (end - openMs) / 60_000 - 1
+            const originatingMinute = Number.isInteger(minute) ? originatingXenonDecisionMinute(minute, 2) : null
+            if (originatingMinute !== null) {
+              const startAt = utcInstantFromEpochMillis(openMs + (originatingMinute + 1) * 60_000)
+              windowInput = {
+                cycleId,
+                rangeEndAt: startAt,
+                strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
+                rangeEndAtWindow: { startAt, endAt },
+              }
+            }
+          }
+        }
+        const fills = readXenonWindow === undefined ? null : yield* readXenonWindow(windowInput)
         if (fills !== null && fills.length > 0 && fills.length < protocol.maximumPositions)
           return Option.none<EntryWindowReadiness>()
       }

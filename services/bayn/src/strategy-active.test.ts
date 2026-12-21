@@ -8,6 +8,8 @@ import {
   candidateJevProtocolV56Document,
   candidateJevProtocolV57Identity,
   candidateJevProtocolV58Identity,
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV59Identity,
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
@@ -27,7 +29,9 @@ import {
   tradeAnchoredEntryPolicyForProtocol,
   v52TradeAnchoredEntryPolicy,
   v56PortfolioRiskPolicy,
+  v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
+  v59XenonTradeAnchoredEntryPolicy,
 } from './jev/v47-equity-policy'
 import { regularEquitySessions } from './market-hours'
 import { streamingFixtureRequest } from './testing/streaming-market-fixture'
@@ -61,9 +65,9 @@ describe('active strategy composition', () => {
 
     const runtime = makeJevStrategyRuntime(protocol, provenance)
 
-    expect(parameterHash).toBe(candidateJevProtocolV58Identity.parameterHash)
+    expect(parameterHash).toBe(candidateJevProtocolV59Identity.parameterHash)
     expect(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy))).toBe(
-      candidateJevProtocolV58Identity.protocolHash,
+      candidateJevProtocolV59Identity.protocolHash,
     )
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
@@ -74,19 +78,22 @@ describe('active strategy composition', () => {
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v58',
+      parameterSchemaVersion: 'bayn.jev.protocol.v59',
     })
   })
 
   test('binds the two-phase Xenon policy to the paper protocol and retains portfolio limits', () => {
     const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
-    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v58'])
+    expect(protocol).toEqual(candidateJevProtocolV59Document)
+    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v59'])
+    // Pin v58 hashes byte-for-byte immutable.
     expect(candidateJevProtocolV58Identity).toMatchObject({
       equityPolicyHash: '206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c',
       parameterHash: '74284354a2ffdd8275b35be229d029174e0c9734a1b24d07b787b3dc225e389c',
       protocolHash: 'f1ec5f74f0bb27bf231862177dd52d8977f8be0666668cbb739bb296cd929d40',
     })
-    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV59Identity.protocolHash)).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
     expect(v58SafetyTakeProfitBps).toBe(1500)
     expect(portfolioRiskPolicyForProtocol(protocol)).toEqual(v56PortfolioRiskPolicy)
@@ -94,14 +101,19 @@ describe('active strategy composition', () => {
       entryMaxMinutesFromOpen: 186,
       maximumHoldingMinutes: 149,
       flattenBeforeCloseMinutes: 5,
-      maximumEntryQuoteDriftBps: 5,
-      maximumEntryLimitSlippageBps: 5,
+      maximumEntryQuoteDriftBps: 10,
+      maximumEntryLimitSlippageBps: 10,
       warmupMinutesAfterOpen: 0,
     })
     expect(hasShortBidDepthGateProtocol(protocol)).toBe(true)
-    expect(tradeAnchoredEntryPolicyForProtocol(protocol)).toBe(v52TradeAnchoredEntryPolicy)
-    expect(shortLiquidityGatePolicyForProtocol(protocol)).toBeUndefined()
-    expect(shortLiquidityGateForSizingMode(executionRiskParityMode(protocol))).toBeUndefined()
+    expect(tradeAnchoredEntryPolicyForProtocol(protocol)).toBe(v59XenonTradeAnchoredEntryPolicy)
+    expect(shortLiquidityGatePolicyForProtocol(protocol)).toBe(v57ShortLiquidityGatePolicy)
+    expect(shortLiquidityGateForSizingMode(executionRiskParityMode(protocol))).toBe(v57ShortLiquidityGatePolicy)
+    // v58 retains legacy trade-anchored and displayed-bid-depth behavior unchanged.
+    const v58 = jevDocumentsByVersion['bayn.jev.protocol.v58']
+    expect(tradeAnchoredEntryPolicyForProtocol(v58)).toBe(v52TradeAnchoredEntryPolicy)
+    expect(shortLiquidityGatePolicyForProtocol(v58)).toBeUndefined()
+    expect(shortLiquidityGateForSizingMode(executionRiskParityMode(v58))).toBeUndefined()
     expect(intradayRegimePolicyForProtocol(protocol)).toBeUndefined()
     expect(hftOfiGatePolicyForProtocol(protocol)).toBeUndefined()
     expect(adaptiveStopCollarPolicyForProtocol(protocol)).toBeUndefined()
@@ -113,8 +125,8 @@ describe('active strategy composition', () => {
       { schemaVersion: candidateJevProtocolV56Document.schemaVersion },
       { entryMaxMinutesFromOpen: 150 },
       { maximumHoldingMinutes: 385, horizonMinutes: 385 },
-      { maximumEntryLimitSlippageBps: 10 },
-      { maximumEntryQuoteDriftBps: 10 },
+      { maximumEntryLimitSlippageBps: 5 },
+      { maximumEntryQuoteDriftBps: 5 },
     ]) {
       expect(Result.isFailure(decodeJevProtocol({ ...protocol, ...mutation }))).toBe(true)
     }

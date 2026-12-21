@@ -432,4 +432,30 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect('selfLearningFeedback' in result.intraday).toBe(false)
     expect('shadowCompoundingSession' in result.intraday).toBe(false)
   })
+
+  test('recognizes JEV_V59 protocol and sleeve for daily sleeves Xenon shadow', async () => {
+    const monday = '2026-12-21'
+    const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+    const baseSession = makeXenonAuditInput(monday).sessions[0]!
+    const v59Audit = makeXenonAuditInput(monday, {
+      entries: baseSession.entries.map((entry) => ({ ...entry, sleeve: 'JEV_V59' })),
+      skippedEntries: (baseSession.skippedEntries ?? []).map((entry) => ({
+        ...entry,
+        sleeve: 'JEV_V59',
+      })),
+    })
+    expect(isXenonV58Session(v59Protocol, v59Audit.sessions[0]!)).toBe(true)
+    const result = await runScore(
+      monday,
+      v59Audit,
+      {
+        readPriorHistory: () => Effect.succeed(makeHistory()),
+        readOneMinBars: () => Effect.succeed(makePanel(390)),
+      },
+      v59Protocol,
+    )
+    expect(result.scorecard).toHaveProperty('xenonDiagnostics')
+    expect(result.xenonShadowDay).not.toBeNull()
+    expect(result.xenonShadowDay?.parity.status).toBe('ok')
+  })
 })

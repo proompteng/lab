@@ -4,7 +4,7 @@ import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
 import { marketCalendarQueryFromSession } from '../cycle/runner/calendar-decisions'
 import { retryableOperationalError, type OperationalError } from '../errors'
 import { v52EquityMarketProfile as market } from '../jev/markets'
-import { isJevProtocolV58 } from '../jev/protocol-features'
+import { isXenonProtocol } from '../jev/protocol-features'
 import { XenonHistorySource, type XenonHistoryPrewarmOutcome } from '../market-data/intraday/xenon-history'
 import { marketHoursAreCanonical, regularEquitySessions } from '../market-hours'
 import {
@@ -67,7 +67,7 @@ export const isXenonPrewarmStrategy = (strategy: StrategyRuntime): boolean =>
   strategy.definition.holdingPeriod === 'INTRADAY' &&
   !isIntradayAlphaRuntime(strategy) &&
   !isRepeatedMomentumRuntime(strategy) &&
-  isJevProtocolV58(strategyTradingProtocol(strategy))
+  isXenonProtocol(strategyTradingProtocol(strategy))
 
 export interface UpcomingXenonSession {
   readonly date: string

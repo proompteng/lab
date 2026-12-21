@@ -434,7 +434,7 @@ for (const [bps, regime, shares] of [
       if (candidate?.status !== 'RESOLVED' || candidate.receipt?.outcome.status !== 'COMPLETED')
         throw new Error('Missing judgment')
       const { disposition } = candidate.receipt.outcome.completion.handoff
-      if (disposition.status !== 'READY') throw new Error('Missing proposal')
+      if (disposition.status !== 'READY' || !('evaluation' in disposition)) throw new Error('Missing proposal')
       expect(disposition.jevRequest.state).toMatchObject({
         proposals: { SUPPORT_RECOVERY: { macroLeadLagRegime: regime } },
       })
@@ -1655,7 +1655,8 @@ test('v52 outside-envelope trade-anchored recovery clamps passive quote side so 
   if (
     winningInference?.status !== 'RESOLVED' ||
     winningInference.receipt?.outcome.status !== 'COMPLETED' ||
-    winningInference.receipt.outcome.completion.handoff.disposition.status !== 'READY'
+    winningInference.receipt.outcome.completion.handoff.disposition.status !== 'READY' ||
+    !('evaluation' in winningInference.receipt.outcome.completion.handoff.disposition)
   ) {
     throw new Error('Expected completed READY inference for AAPL')
   }

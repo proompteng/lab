@@ -14,12 +14,15 @@ export const requiredInferenceInputs = (strategy: ExecutionDecisionDocument['str
     if (receipt.outcome.status !== 'COMPLETED') continue
     const completion = receipt.outcome.completion
     inputs.push({ contentHash: completion.handoff.handoffHash, availableAt: completion.handoff.recordedAt })
-    const disposition = completion.handoff.disposition
-    if (disposition.status === 'VISUAL_FAILED') {
-      if (disposition.failure.responseHash !== null)
-        inputs.push({ contentHash: disposition.failure.responseHash, availableAt: completion.handoff.recordedAt })
-    } else if (disposition.status !== 'SOURCE_INFEASIBLE')
-      inputs.push({ contentHash: disposition.visual.responseHash, availableAt: disposition.visual.completedAt })
+    const handoff = completion.handoff
+    if (handoff.disposition.status === 'VISUAL_FAILED') {
+      if (handoff.disposition.failure.responseHash !== null)
+        inputs.push({ contentHash: handoff.disposition.failure.responseHash, availableAt: handoff.recordedAt })
+    } else if (handoff.schemaVersion !== 'bayn.entry-handoff.v6' && handoff.disposition.status !== 'SOURCE_INFEASIBLE')
+      inputs.push({
+        contentHash: handoff.disposition.visual.responseHash,
+        availableAt: handoff.disposition.visual.completedAt,
+      })
     const baseStart = 'baseStart' in completion.handoff ? completion.handoff.baseStart : undefined
     if (baseStart?.status === 'RECEIVED')
       inputs.push({ contentHash: baseStart.inference.responseHash, availableAt: baseStart.inference.completedAt })

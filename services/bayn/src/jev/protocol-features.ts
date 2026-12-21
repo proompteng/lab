@@ -11,7 +11,12 @@ export const isJevProtocolV55 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV56 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v56'
 export const isJevProtocolV57 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v57'
 export const isJevProtocolV58 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v58'
-export const isJevProtocolV57OrNewer = (protocol: Version) => isJevProtocolV57(protocol) || isJevProtocolV58(protocol)
+export const isJevProtocolV59 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v59'
+export const isXenonProtocol = (protocol: Version) => isJevProtocolV58(protocol) || isJevProtocolV59(protocol)
+export const usesXenonJevSystemOneFilter = (protocol: Version) => isJevProtocolV59(protocol)
+export const usesXenonExecutionParityV2 = (protocol: Version) => isJevProtocolV59(protocol)
+export const isJevProtocolV57OrNewer = (protocol: Version) =>
+  isJevProtocolV57(protocol) || isJevProtocolV58(protocol) || isJevProtocolV59(protocol)
 export const isJevProtocolV56OrNewer = (protocol: Version) =>
   isJevProtocolV56(protocol) || isJevProtocolV57OrNewer(protocol)
 export const isJevProtocolV55OrNewer = (protocol: Version) =>
@@ -36,10 +41,10 @@ export const isJevProtocolV48 = (protocol: Version): protocol is { readonly sche
   protocol.schemaVersion === 'bayn.jev.protocol.v48'
 
 export const usesTimedAlphaFilter = (protocol: Version) =>
-  isJevProtocolV46(protocol) || hasCompositeEntryProtocol(protocol)
+  !isJevProtocolV59(protocol) && (isJevProtocolV46(protocol) || hasCompositeEntryProtocol(protocol))
 
 export const hasPostStopCooldownProtocol = (protocol: Version) =>
-  isJevProtocolV45(protocol) || usesTimedAlphaFilter(protocol)
+  isJevProtocolV45(protocol) || isJevProtocolV59(protocol) || usesTimedAlphaFilter(protocol)
 
 export const hasShortBidDepthGateProtocol = hasPostStopCooldownProtocol
 
@@ -57,4 +62,5 @@ export const hasEquityShortProtocol = (protocol: Version) =>
 
 export const hasBoxChartProtocol = (protocol: Version) =>
   !isJevProtocolV48(protocol) &&
+  !isJevProtocolV59(protocol) &&
   (protocol.schemaVersion === 'bayn.jev.protocol.v40' || hasEquityShortProtocol(protocol))
