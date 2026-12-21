@@ -14,6 +14,13 @@ import {
   type V4ShadowSessionReceipt,
   type V4ShadowTrack,
 } from './v4-shadow'
+import {
+  learnXenonShadow,
+  xenonShadowPolicy,
+  type XenonShadowDay,
+  type XenonShadowReport,
+  type XenonShadowTrack,
+} from './xenon-shadow'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -110,6 +117,7 @@ export interface ScorecardRecord {
   readonly reentryDay?: ReentryDay | null
   readonly pressureDay?: PressureResult | null
   readonly v4ShadowDay?: V4ShadowDay | null
+  readonly xenonShadowDay?: XenonShadowDay | null
   readonly error?: string
 }
 
@@ -121,6 +129,7 @@ export interface DailySleevesStatus {
   readonly reentry: ReentryStatus | null
   readonly pressure: PressureStatus | null
   readonly v4Shadow: V4ShadowStatus | null
+  readonly xenonShadow: XenonShadowStatus | null
 }
 
 export interface RunScheduledInput {
@@ -193,6 +202,9 @@ const scorecardReceipts = (
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
   ctx.set(stateKeys.latestScorecard, record)
   if (record.ok && record.intraday?.date === sessionDate) ctx.set('intraday:' + sessionDate, record.intraday)
+  if (record.ok && record.xenonShadowDay?.sessionDate === sessionDate) {
+    ctx.set('xenonShadowDay:' + sessionDate, record.xenonShadowDay)
+  }
 }
 
 const executeDailySession = async (ctx: restate.ObjectContext, runtime: DailySleevesRuntime, sessionDate: string) => {
@@ -399,6 +411,65 @@ const settleV4Shadow = async (
   }
 }
 
+type XenonShadowStatus =
+  | XenonShadowReport
+  | {
+      readonly mode: 'shadow'
+      readonly grantsLiveCapitalAuthority: false
+      readonly session: string
+      readonly blocked: 'evidence' | 'continuity'
+    }
+const xenonShadowTrackKey = 'xenonShadow:' + xenonShadowPolicy.hash
+const settleXenonShadow = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const intraday = record.intraday
+  const day = record.xenonShadowDay
+  if (intraday == null || day == null) return
+  try {
+    const complete =
+      day.sessionDate === intraday.date &&
+      day.liveBridge.netRealizedMicros === intraday.netRealizedMicros &&
+      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+    const stored = complete ? await ctx.get<XenonShadowTrack>(xenonShadowTrackKey) : null
+    if (
+      stored !== null &&
+      (typeof stored !== 'object' ||
+        !Array.isArray(stored.observations) ||
+        typeof stored.lastFrozenAt !== 'string' ||
+        typeof stored.historyHash !== 'string' ||
+        typeof stored.policy !== 'string' ||
+        typeof stored.accountHash !== 'string')
+    ) {
+      throw new Error('corrupted xenonShadow track')
+    }
+    const result = complete ? learnXenonShadow(stored, day, frozenAt, revision) : null
+    if (result !== null) ctx.set(xenonShadowTrackKey, result.track)
+    const status: XenonShadowStatus = result?.report ?? {
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      session: intraday.date,
+      blocked: complete ? 'continuity' : 'evidence',
+    }
+    ctx.set('latestXenonShadow', status)
+    ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
+  } catch {
+    const status: XenonShadowStatus = {
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      session: intraday.date,
+      blocked: 'evidence',
+    }
+    ctx.set('latestXenonShadow', status)
+    ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
+  }
+}
+
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
@@ -467,6 +538,20 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<V4ShadowStatus>(v4ShadowTrackKey + ':' + input.session)
     },
   ),
+  xenonShadowResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<XenonShadowStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<XenonShadowStatus>(xenonShadowTrackKey + ':' + input.session)
+    },
+  ),
+  xenonShadowDayResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<XenonShadowDay | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<XenonShadowDay>('xenonShadowDay:' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -515,6 +600,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
       await settleV4Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settleXenonShadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = finished < retry ? retry : weekend
     if (error !== null && retryAt !== null && finished < retryAt) {
@@ -549,6 +635,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
       v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
+      xenonShadow: await ctx.get<XenonShadowStatus>('latestXenonShadow'),
     }),
   ),
 })

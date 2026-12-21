@@ -1,5 +1,6 @@
 import { Clock, Effect } from 'effect'
 import type { HttpClient } from 'effect/http'
+import type { ShadowChallengerReceiptLike } from '@/src/forward-performance/prospective-shadow-challenger'
 import { measureV53Ct50Shadow } from '@/src/forward-performance/v53-ct50-shadow'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import {
@@ -11,6 +12,13 @@ import { tryReadSipShadowParityReport } from '@/tools/market-data/verify-sip-vs-
 import { measureReentries } from './reentry'
 import { measurePressure } from './pressure'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
+import {
+  buildXenonShadowDay,
+  defaultXenonParityMarketReaders,
+  isXenonV58Session,
+  measureXenonParity,
+  type XenonParityMarketReaders,
+} from './xenon-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
@@ -20,6 +28,11 @@ export interface DailyReceipts {
   readonly sessionDate: string
   readonly v4Shadow?: V4ShadowSessionReceipt | null
   readonly sip?: unknown
+  readonly shadowChallengers?: readonly ShadowChallengerReceiptLike[]
+}
+
+export interface ScorePaperDayOptions<E = unknown, R = HttpClient.HttpClient> {
+  readonly xenonMarket?: XenonParityMarketReaders<E, R>
 }
 
 type SipBarsEnrichmentResult =
@@ -152,6 +165,7 @@ export const compareFills = (session: AuditSession) =>
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
   { input, executionQuality, daily, overnightCash, clocks, quoteCuts }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  options?: ScorePaperDayOptions,
 ) {
   const session = input.sessions[0]
   if (
@@ -165,19 +179,45 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
   const sipShadow = yield* resolveSipShadowReceipt(receipts, session)
   const episodes: ClosedEpisode[] = []
   const audit = analyzeProfitability({ ...input, sessions: [enriched.session] }, (episode) => episodes.push(episode))
+  const analyzedSession = audit.sessions[0]!
+  const isXenon = isXenonV58Session(daily.strategyProtocol, session)
+  const xenonParity = isXenon
+    ? yield* measureXenonParity(
+        session,
+        analyzedSession,
+        episodes,
+        options?.xenonMarket ?? (defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<unknown>),
+      )
+    : null
+  const shadowChallengers = [
+    ...(receipts.shadowChallengers ?? []),
+    ...(xenonParity?.status === 'ok' ? [xenonParity.challenger] : []),
+  ]
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
         intraday: [audit],
         executionQuality,
         ...(sipShadow.receipt === null || sipShadow.receipt === undefined ? {} : { sip: [sipShadow.receipt] }),
+        ...(shadowChallengers.length === 0 ? {} : { shadowChallengers }),
       },
       daily,
     ),
   )
 
+  const xenonShadowDay =
+    isXenon && xenonParity !== null
+      ? buildXenonShadowDay({
+          accountId: daily.intradayAccountId,
+          analyzed: analyzedSession,
+          parity: xenonParity,
+          shadowComparison: 'shadowComparison' in scorecard ? (scorecard.shadowComparison ?? null) : null,
+          extraChallengers: receipts.shadowChallengers ?? [],
+        })
+      : null
+
   // Price the separate comparisons only after the official scorecard is final.
-  const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = audit.sessions[0]!
+  const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = analyzedSession
   const flatToFlat =
     evidence.eodEvidence &&
     positions.every(
@@ -219,6 +259,13 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     })),
     sip,
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
+    ...(xenonShadowDay === null
+      ? {}
+      : {
+          xenonParityShadow: xenonShadowDay.parity,
+          selfLearningFeedback: xenonShadowDay.selfLearningFeedback,
+          shadowCompoundingSession: xenonShadowDay.shadowSession,
+        }),
     ...(enriched.status === 'unavailable'
       ? { sipBars: { status: 'unavailable' as const, reason: enriched.reason } }
       : {}),
@@ -236,6 +283,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     pressureDay,
     reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks),
     v4ShadowDay: measureV4Shadow(daily.intradayAccountId, session, intraday, clocks, receipts.v4Shadow ?? null),
+    xenonShadowDay,
   }
 })
 

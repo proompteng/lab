@@ -18,6 +18,7 @@ const nyTime = (date: string, time: string) =>
     DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
   )
 
+import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
 import {
   ShadowMarketError,
   paperSessionSipBars,
@@ -29,6 +30,8 @@ import {
   v4ShadowOneMinBars,
   v4ShadowShortableAssets,
   v53ShadowOneMinBars,
+  xenonParityOneMinBars,
+  xenonParityPriorHistory,
   type ShadowSession,
 } from './market'
 import { TestClock } from 'effect/testing'
@@ -1065,4 +1068,111 @@ test('paperSessionSipBars enforces the 16-minute SIP embargo, skips HTTP without
       { symbol: 'QQQ', at: '2026-12-18T14:30:00.000Z', feed: 'sip', closeMicros: '661500000' },
     ])
   }
+})
+
+test('xenonParityOneMinBars fetches full raw IEX 1m bars for all 17 v52CandidateSymbols and retries transient 503', async () => {
+  let attempt = 0
+  const lastMinute = regularDay.minutes - 1
+  const t = utcInstantFromEpochMillis(regularDay.openMs + lastMinute * 60_000)
+  const { requests, exit } = await runWithMock(xenonParityOneMinBars(regularDay), () => {
+    attempt += 1
+    if (attempt === 1) return new Response(null, { status: 503 })
+    return Response.json({
+      bars: { NVDA: [wireBar(t, 120)] },
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.url.pathname).toBe('/v2/stocks/bars')
+  expect(requests[1]!.url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+  expect(requests[1]!.url.searchParams.get('feed')).toBe('iex')
+  expect(requests[1]!.url.searchParams.get('adjustment')).toBe('raw')
+  expect(requests[1]!.url.searchParams.get('end')).toBe(t)
+  expect(Exit.isSuccess(exit)).toBe(true)
+  if (Exit.isSuccess(exit)) {
+    expect(exit.value['NVDA']).toHaveLength(regularDay.minutes)
+    expect(exit.value['NVDA']?.[lastMinute]).toEqual(toIntradayBar(wireBar(t, 120)))
+  }
+
+  const half = await runWithMock(xenonParityOneMinBars(halfDay), () =>
+    Response.json({ bars: {}, feed: 'iex', adjustment: 'raw', timeframe: '1Min', next_page_token: null }),
+  )
+  expect(Exit.isSuccess(half.exit)).toBe(true)
+  if (Exit.isSuccess(half.exit)) {
+    expect(half.exit.value['QQQ']).toHaveLength(halfDay.minutes)
+  }
+})
+
+test('xenonParityPriorHistory builds exact 10-session history snapshot and fails closed on missing data', async () => {
+  const priorDates = [
+    '2026-12-07',
+    '2026-12-08',
+    '2026-12-09',
+    '2026-12-10',
+    '2026-12-11',
+    '2026-12-14',
+    '2026-12-15',
+    '2026-12-16',
+    '2026-12-17',
+    '2026-12-18',
+  ]
+  const calendarRows = priorDates.map((date) => ({ date, open: '09:30', close: '16:00' }))
+  const makeDailyBars = (omitLastSymbol: boolean) =>
+    Object.fromEntries(
+      v52CandidateSymbols.map((symbol, i) => [
+        symbol,
+        priorDates
+          .filter((date) => !(omitLastSymbol && symbol === v52CandidateSymbols.at(-1) && date === priorDates.at(-1)))
+          .map((date, d) => {
+            const o = 100 + i + d
+            const h = o + 2
+            const l = o - 1
+            const c = o + 1
+            const v = 10_000 + d
+            return { t: `${date}T05:00:00Z`, o, h, l, c, v }
+          }),
+      ]),
+    )
+
+  const ok = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+    return Response.json({
+      bars: makeDailyBars(false),
+      feed: 'iex',
+      adjustment: 'split',
+      timeframe: '1Day',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(ok.exit)).toBe(true)
+  if (Exit.isSuccess(ok.exit)) {
+    expect(ok.exit.value.lastSymbols).toEqual([...v52CandidateSymbols])
+    expect(ok.exit.value.histCloses).toHaveLength(10)
+    expect(ok.exit.value.histCloses[0]![0]).toBe(101)
+    expect(ok.exit.value.histRanges[0]![0]).toBeCloseTo((10_000 * (102 - 99)) / 100, 10)
+    expect(ok.exit.value.histDvols[0]![0]).toBe(10_000 * 101)
+  }
+
+  const missingSession = await runWithMock(xenonParityPriorHistory('2026-12-21'), () =>
+    Response.json(calendarRows.slice(1)),
+  )
+  expect(Exit.isFailure(missingSession.exit)).toBe(true)
+
+  const missingSymbolDay = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    return Response.json({
+      bars: makeDailyBars(true),
+      feed: 'iex',
+      adjustment: 'split',
+      timeframe: '1Day',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isFailure(missingSymbolDay.exit)).toBe(true)
 })
