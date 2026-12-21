@@ -27,6 +27,15 @@ import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
 import { selectStreamingInputs } from './inputs'
+import {
+  buildHftOfiGateCandidate,
+  evaluateHftOfiGateFromBuckets,
+  readHftOfiSymbolBuckets,
+  type HftOfiGateEvaluationInput,
+  type HftOfiSymbolBuckets,
+  type ReadHftOfiBucketsOptions,
+} from './hft-ofi-buckets'
+import type { HftOfiGateCandidate, HftOfiGateDecision, HftOfiGatePolicy } from '../../jev/hft-ofi-gate'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
@@ -470,3 +479,30 @@ export const constructSimulatedSnapshot = (
     })
     return yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
   })
+
+/** Read strictly completed streaming 5s CKS OFI & signed trade buckets without altering snapshot hashes. */
+export const readStreamingHftOfiBuckets = (
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  symbol: string,
+  evaluatedAt: string,
+  options?: ReadHftOfiBucketsOptions,
+): HftOfiSymbolBuckets => readHftOfiSymbolBuckets(state.hftOfi, symbol, evaluatedAt, options)
+
+/** Build a `#17488` `HftOfiGateCandidate` from a live `StreamingProjection`. */
+export const buildHftOfiGateCandidateFromProjection = (
+  state: Pick<StreamingProjection, 'hftOfi'>,
+  input: HftOfiGateEvaluationInput,
+): HftOfiGateCandidate => buildHftOfiGateCandidate(state.hftOfi, input)
+
+/** Build a `#17488` `HftOfiGateCandidate` from a `KafkaProjectionCut`. */
+export const buildHftOfiGateCandidateFromCut = (
+  cut: Pick<KafkaProjectionCut, 'projection'>,
+  input: HftOfiGateEvaluationInput,
+): HftOfiGateCandidate => buildHftOfiGateCandidate(cut.projection.hftOfi, input)
+
+/** Evaluate `#17488` `evaluateHftOfiGate()` directly against a live `KafkaProjectionCut`. */
+export const evaluateStreamingHftOfiGate = (
+  cut: Pick<KafkaProjectionCut, 'projection'>,
+  input: Omit<HftOfiGateEvaluationInput, 'bucketDurationMs'>,
+  policy?: HftOfiGatePolicy,
+): HftOfiGateDecision => evaluateHftOfiGateFromBuckets(cut.projection.hftOfi, input, policy)

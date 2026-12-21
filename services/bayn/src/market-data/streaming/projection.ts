@@ -13,6 +13,12 @@ import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
 import { incorporateTechnicalRecord, type TechnicalInputRejection } from './technical-projection'
 import { emptyWebullProjection, incorporateWebullRecord, type WebullProjection } from './webull-projection'
+import {
+  emptyHftOfiProjection,
+  incorporateStreamingQuote,
+  incorporateStreamingTrade,
+  type HftOfiProjection,
+} from './hft-ofi-buckets'
 
 import { compareIntradayInstants, intradayInstantNanos } from '../intraday/time'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/model'
@@ -58,6 +64,7 @@ export interface ObservedFeature<A = NativeMarketFeature> extends ObservedMarket
 }
 export interface StreamingProjection {
   readonly webull: WebullProjection
+  readonly hftOfi: HftOfiProjection
   readonly availabilityMode: 'observed' | 'simulated'
   readonly epoch: string
   readonly sequence: number
@@ -90,6 +97,7 @@ export const emptyStreamingProjection = (
   webullTopic?: string,
 ): StreamingProjection => ({
   webull: emptyWebullProjection(webullTopic),
+  hftOfi: emptyHftOfiProjection(),
   availabilityMode: 'observed',
   epoch,
   sequence: 0,
@@ -521,6 +529,7 @@ const incorporateDecodedRecord = (
       }
       return {
         ...state,
+        hftOfi: incorporateStreamingQuote(state.hftOfi, event.value, availableAtMs),
         quoteHistory: new Map(state.quoteHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
         minimumQuoteObservationMs,
@@ -545,6 +554,7 @@ const incorporateDecodedRecord = (
       const history = appendBoundedHistory(previousHistory, entry, 512)
       return {
         ...state,
+        hftOfi: incorporateStreamingTrade(state.hftOfi, event.value, availableAtMs),
         tradeHistory: new Map(state.tradeHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
         trades: new Map(state.trades).set(symbol, entry),
