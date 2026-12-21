@@ -1,4 +1,5 @@
 import { BrokerEnvironment } from '../broker/identity'
+import { rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
 import { MarketKind } from '../instruments'
 import { marketHistoryMinutes, marketQuoteMaximumAgeMs } from '../market-data/history'
 import {
@@ -184,7 +185,7 @@ export const v58EquityPolicyHash = Result.getOrThrow(
   }),
 )
 
-export const v59EquityPolicy = Object.freeze({
+const morningV59EquityPolicy = Object.freeze({
   schemaVersion: 'bayn.v59-equity-policy.v1' as const,
   xenon,
   portfolioRisk: v56PortfolioRiskPolicy,
@@ -198,11 +199,21 @@ export const v59EquityPolicy = Object.freeze({
   graceAntiChaseMaxDriftBps: XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 })
 
+const morningV59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(morningV59EquityPolicy))
+const { entryMaxMinutesFromOpen: _morningLimit, ...sessionXenon } = xenon
+export const v59EquityPolicy = Object.freeze({
+  ...morningV59EquityPolicy,
+  xenon: Object.freeze({ ...sessionXenon, rollingSchedule: rollingXenonSchedule }),
+})
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
-const equityPolicyHashForProtocol = (protocol: { readonly schemaVersion: string }) => {
+const equityPolicyHashForProtocol = (protocol: {
+  readonly schemaVersion: string
+  readonly entryMaxMinutesFromOpen?: number
+}) => {
   if (!hasCompositeEntryProtocol(protocol)) return undefined
-  if (isJevProtocolV59(protocol)) return v59EquityPolicyHash
+  if (isJevProtocolV59(protocol))
+    return protocol.entryMaxMinutesFromOpen === undefined ? v59EquityPolicyHash : morningV59EquityPolicyHash
   if (isJevProtocolV58(protocol)) return v58EquityPolicyHash
   if (isJevProtocolV57(protocol)) return v57EquityPolicyHash
   if (isJevProtocolV56(protocol)) return v56EquityPolicyHash
@@ -438,6 +449,7 @@ export const JevProtocolSchema = Schema.Struct({
       v56EquityPolicyHash,
       v57EquityPolicyHash,
       v58EquityPolicyHash,
+      morningV59EquityPolicyHash,
       v59EquityPolicyHash,
     ]),
   ),
@@ -485,11 +497,13 @@ export const JevProtocolSchema = Schema.Struct({
       ? []
       : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
     ...(protocol.entryMaxMinutesFromOpen ===
-    (isXenonProtocol(protocol)
-      ? xenon.entryMaxMinutesFromOpen
-      : isJevProtocolV53OrNewer(protocol)
-        ? v53EntryMaxMinutesFromOpen
-        : undefined)
+    (isJevProtocolV59(protocol) && protocol.equityPolicyHash === v59EquityPolicyHash
+      ? undefined
+      : isXenonProtocol(protocol)
+        ? xenon.entryMaxMinutesFromOpen
+        : isJevProtocolV53OrNewer(protocol)
+          ? v53EntryMaxMinutesFromOpen
+          : undefined)
       ? []
       : [{ path: ['entryMaxMinutesFromOpen'], issue: 'entry max minutes from open must match the protocol version' }]),
     ...(protocol.maximumPositions === (isJevProtocolV52OrNewer(protocol) ? v52MaximumPositions : 1)
@@ -1008,12 +1022,18 @@ export const candidateJevProtocolV58Document = Object.freeze({
   entryMaxMinutesFromOpen: xenon.entryMaxMinutesFromOpen,
 } as const)
 
-export const candidateJevProtocolV59Document = Object.freeze({
+export const retainedMorningV59Document = Object.freeze({
   ...candidateJevProtocolV58Document,
   schemaVersion: 'bayn.jev.protocol.v59',
-  equityPolicyHash: v59EquityPolicyHash,
+  equityPolicyHash: morningV59EquityPolicyHash,
   maximumEntryLimitSlippageBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
   maximumEntryQuoteDriftBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+} as const)
+
+const { entryMaxMinutesFromOpen: _retainedMorningLimit, ...sessionV59 } = retainedMorningV59Document
+export const candidateJevProtocolV59Document = Object.freeze({
+  ...sessionV59,
+  equityPolicyHash: v59EquityPolicyHash,
 } as const)
 
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
@@ -1079,7 +1099,11 @@ export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, stra
   )
     return false
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
+  const expected = canonicalHashV1Result(
+    isJevProtocolV59(protocol) && protocol.equityPolicyHash === morningV59EquityPolicyHash
+      ? retainedMorningV59Document
+      : jevDocumentsByVersion[protocol.schemaVersion],
+  )
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({
