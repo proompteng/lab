@@ -2,7 +2,11 @@ import { describe, expect, test } from 'bun:test'
 import { ConfigProvider, Effect, Result } from 'effect'
 import { HttpClient } from 'effect/http'
 
-import { evaluateShadowCompoundingStep, initializeShadowCompounding } from '@/src/compounding/shadow-advisor'
+import {
+  evaluateShadowCompoundingStep,
+  initializeShadowCompounding,
+  ShadowSleeveLifecycle,
+} from '@/src/compounding/shadow-advisor'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
@@ -338,6 +342,16 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(step1).not.toBeNull()
     expect(step1!.report.sessionsObserved).toBe(1)
     expect(step1!.report.compounding.status).toBe('evaluated')
+    if (step1!.report.compounding.status === 'evaluated') {
+      const snap = step1!.report.compounding.snapshot
+      expect(snap.grantsLiveCapitalAuthority).toBe(false)
+      expect(snap.openingPlan.experimentWeightMicros).toBe('200000')
+      expect(snap.sleeves.map((s) => s.lifecycle)).toEqual([
+        ShadowSleeveLifecycle.AuthorizedMicro,
+        ShadowSleeveLifecycle.AuthorizedMicro,
+      ])
+      expect(snap.closingWealthMicros).not.toBe(snap.openingWealthMicros)
+    }
 
     const step2 = learnXenonShadow(step1!.track, d2, '2026-12-23T10:20:00.000Z', 'a'.repeat(40))
     expect(step2).not.toBeNull()
@@ -346,6 +360,9 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(step2!.report.compounding.status).toBe('evaluated')
     if (step1!.report.compounding.status === 'evaluated' && step2!.report.compounding.status === 'evaluated') {
       expect(step2!.report.compounding.snapshot.previousReceiptSha256).toBe(step1!.report.compounding.snapshot.sha256)
+      expect(step2!.report.compounding.snapshot.closingWealthMicros).not.toBe(
+        step1!.report.compounding.snapshot.closingWealthMicros,
+      )
     }
 
     // Duplicate session date, non-monotonic timestamp, account mismatch, and tampered historyHash all fail closed.

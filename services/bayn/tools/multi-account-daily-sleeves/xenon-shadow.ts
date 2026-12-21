@@ -551,7 +551,19 @@ export const learnXenonShadow = (
   let latestSnapshot: XenonShadowCompoundingSnapshot | null = null
   for (const row of observations) {
     if (row.shadowSession === null) continue
-    const step = evaluateShadowCompoundingStep(state, row.shadowSession)
+    // Activate advisory sleeves into AuthorizedMicro on the first evaluated session so weights respond to returns
+    // while keeping grantsLiveCapitalAuthority strictly false.
+    const sessionToEvaluate: ShadowSession =
+      evaluatedCount === 0 && (row.shadowSession.actions === undefined || row.shadowSession.actions.length === 0)
+        ? {
+            ...row.shadowSession,
+            actions: [
+              { _tag: 'AuthorizeMicroExperiment', sleeveId: xenonLiveSleeveId, killEpoch: state.killEpoch },
+              { _tag: 'AuthorizeMicroExperiment', sleeveId: xenonParityChallengerId, killEpoch: state.killEpoch },
+            ],
+          }
+        : row.shadowSession
+    const step = evaluateShadowCompoundingStep(state, sessionToEvaluate)
     if (Result.isFailure(step)) {
       return null
     }

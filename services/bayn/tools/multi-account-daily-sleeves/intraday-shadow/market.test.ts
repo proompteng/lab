@@ -1106,7 +1106,7 @@ test('xenonParityOneMinBars fetches full raw IEX 1m bars for all 17 v52Candidate
   }
 })
 
-test('xenonParityPriorHistory builds exact 10-session history snapshot and fails closed on missing data', async () => {
+test('xenonParityPriorHistory builds exact 10-session history snapshot from raw regular-session 1m bars and fails closed', async () => {
   const priorDates = [
     '2026-12-07',
     '2026-12-08',
@@ -1120,59 +1120,119 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot and fails
     '2026-12-18',
   ]
   const calendarRows = priorDates.map((date) => ({ date, open: '09:30', close: '16:00' }))
-  const makeDailyBars = (omitLastSymbol: boolean) =>
+  const makeSessionMinuteBars = (
+    date: string,
+    symIdx: number,
+    dayIdx: number,
+    dropLastMinute: boolean,
+    includePreMarket: boolean,
+    includeAfterHours: boolean,
+  ) => {
+    const openMs = nyTime(date, '09:30')
+    const baseOpen = 100 + symIdx + dayIdx
+    const rows = []
+    if (includePreMarket) {
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs - 60_000),
+        o: baseOpen,
+        h: baseOpen + 50,
+        l: baseOpen - 50,
+        c: baseOpen + 25,
+        vw: baseOpen,
+        v: 999_999,
+      })
+    }
+    for (let m = 0; m < 200; m += 1) {
+      const minute = m === 199 ? 389 : m
+      if (dropLastMinute && minute === 389) continue
+      const o = baseOpen
+      const c = minute === 389 ? baseOpen + 1 : baseOpen
+      const h = m === 1 ? baseOpen + 2 : minute === 389 ? baseOpen + 1.5 : baseOpen + 0.5
+      const l = m === 2 ? baseOpen - 1 : baseOpen - 0.5
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs + minute * 60_000),
+        o,
+        h,
+        l,
+        c,
+        vw: (o + c) / 2,
+        v: 100,
+      })
+    }
+    if (includeAfterHours) {
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs + 390 * 60_000),
+        o: baseOpen,
+        h: baseOpen + 50,
+        l: baseOpen - 50,
+        c: baseOpen - 25,
+        vw: baseOpen,
+        v: 999_999,
+      })
+    }
+    return rows
+  }
+  const makeChunkBars = (dates: readonly string[], omitLastClose: boolean, chunkDates: readonly string[]) =>
     Object.fromEntries(
       v52CandidateSymbols.map((symbol, i) => [
         symbol,
-        priorDates
-          .filter((date) => !(omitLastSymbol && symbol === v52CandidateSymbols.at(-1) && date === priorDates.at(-1)))
-          .map((date, d) => {
-            const o = 100 + i + d
-            const h = o + 2
-            const l = o - 1
-            const c = o + 1
-            const v = 10_000 + d
-            return { t: `${date}T05:00:00Z`, o, h, l, c, v }
-          }),
+        dates.flatMap((date) => {
+          const dayIdx = priorDates.indexOf(date)
+          const posInChunk = chunkDates.indexOf(date)
+          const drop = omitLastClose && symbol === v52CandidateSymbols.at(-1) && date === priorDates.at(-1)
+          return makeSessionMinuteBars(date, i, dayIdx, drop, posInChunk > 0, posInChunk < chunkDates.length - 1)
+        }),
       ]),
     )
 
-  let page1Calls = 0
+  let firstChunkPage1Calls = 0
   const ok = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
     if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
     expect(url.pathname).toBe('/v2/stocks/bars')
-    expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
     expect(url.searchParams.get('adjustment')).toBe('raw')
     expect(url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
-    const fullBars = makeDailyBars(false)
-    // Simulate transient 503 on page 2 during first attempt to verify retry resets accumulators cleanly.
-    if (url.searchParams.has('page_token')) {
-      if (page1Calls === 1) return new Response(null, { status: 503 })
+    const startParam = url.searchParams.get('start') ?? ''
+    const isFirstChunk = startParam.startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    // Simulate transient 503 on page 2 of chunk 1 to verify retry resets accumulators cleanly.
+    if (isFirstChunk) {
+      if (url.searchParams.has('page_token')) {
+        if (firstChunkPage1Calls === 1) return new Response(null, { status: 503 })
+        return Response.json({
+          bars: makeChunkBars(chunkDates.slice(2), false, chunkDates),
+          feed: 'iex',
+          adjustment: 'raw',
+          timeframe: '1Min',
+          next_page_token: null,
+        })
+      }
+      firstChunkPage1Calls += 1
       return Response.json({
-        bars: Object.fromEntries(Object.entries(fullBars).map(([sym, rows]) => [sym, rows.slice(5)])),
+        bars: makeChunkBars(chunkDates.slice(0, 2), false, chunkDates),
         feed: 'iex',
         adjustment: 'raw',
-        timeframe: '1Day',
-        next_page_token: null,
+        timeframe: '1Min',
+        next_page_token: 'page-2',
       })
     }
-    page1Calls += 1
     return Response.json({
-      bars: Object.fromEntries(Object.entries(fullBars).map(([sym, rows]) => [sym, rows.slice(0, 5)])),
+      bars: makeChunkBars(chunkDates, false, chunkDates),
       feed: 'iex',
       adjustment: 'raw',
-      timeframe: '1Day',
-      next_page_token: 'page-2',
+      timeframe: '1Min',
+      next_page_token: null,
     })
   })
-  expect(page1Calls).toBe(2)
+  expect(firstChunkPage1Calls).toBe(2)
   expect(Exit.isSuccess(ok.exit)).toBe(true)
   if (Exit.isSuccess(ok.exit)) {
     expect(ok.exit.value.lastSymbols).toEqual([...v52CandidateSymbols])
     expect(ok.exit.value.histCloses).toHaveLength(10)
-    expect(ok.exit.value.histCloses[0]![0]).toBe(101)
-    expect(ok.exit.value.histRanges[0]![0]).toBeCloseTo((10_000 * (102 - 99)) / 100, 10)
-    expect(ok.exit.value.histDvols[0]![0]).toBe(10_000 * 101)
+    // Extended-hours 999,999 volume and +/-50 high/low on interior days (e.g. index 1) must be excluded completely.
+    expect(ok.exit.value.histCloses[1]![0]).toBe(102)
+    expect(ok.exit.value.histRanges[1]![0]).toBeCloseTo((10_000 * (103 - 100)) / 101, 10)
+    expect(ok.exit.value.histDvols[1]![0]).toBe(200 * 100 * 102)
   }
 
   const missingSession = await runWithMock(xenonParityPriorHistory('2026-12-21'), () =>
@@ -1180,15 +1240,17 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot and fails
   )
   expect(Exit.isFailure(missingSession.exit)).toBe(true)
 
-  const missingSymbolDay = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+  const missingCloseMinute = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
     if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    const isFirstChunk = (url.searchParams.get('start') ?? '').startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
     return Response.json({
-      bars: makeDailyBars(true),
+      bars: makeChunkBars(chunkDates, !isFirstChunk, chunkDates),
       feed: 'iex',
       adjustment: 'raw',
-      timeframe: '1Day',
+      timeframe: '1Min',
       next_page_token: null,
     })
   })
-  expect(Exit.isFailure(missingSymbolDay.exit)).toBe(true)
+  expect(Exit.isFailure(missingCloseMinute.exit)).toBe(true)
 })
