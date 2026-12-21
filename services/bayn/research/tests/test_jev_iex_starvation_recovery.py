@@ -6,6 +6,7 @@ import gzip
 import json
 from pathlib import Path
 
+from bayn_research.jev.compound_stack_w2 import CompoundReplayConfig, replay_compound_portfolio
 from bayn_research.jev.iex_starvation_recovery import (
     EXCLUDED_SPARSE_IEX_SYMBOLS,
     MEGA_CAP_ADV_TIER_SYMBOLS,
@@ -13,6 +14,7 @@ from bayn_research.jev.iex_starvation_recovery import (
     ShortLiquidityGateV2Observation,
     TradeAnchoredEntryPolicyV2,
     TradeAnchoredEntryV2Observation,
+    _replay_short_liquidity_gated_portfolio,
     audit_live_fill_slippage_and_bid_depth,
     audit_morning_rth_starvation_matrix,
     build_v57_typescript_policy_blueprint,
@@ -20,6 +22,7 @@ from bayn_research.jev.iex_starvation_recovery import (
     evaluate_trade_anchored_entry_v2,
     format_proof_and_metrics,
 )
+from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord, MinuteBar
 from bayn_research.jev.regt_scaling_stress import REQUIRED_METRICS_KEYS
 
 USD = 1_000_000
@@ -258,10 +261,10 @@ def test_synthetic_mini_vault_fill_and_starvation_audits(tmp_path: Path) -> None
         )
         fh.write("f1\to1\ti1\tTSLA\tSELL\t100000000000\t400000000000\t0\t2026-11-16T14:35:02.100Z\n")
 
-    # slippage_daily.tsv
+    # slippage_daily.tsv with distinct total_notional vs benchmark notionals
     (bundle / "live-pg/slippage_daily.tsv").write_text(
         "session_date\tsymbol\tside\tstrategy_name\tstrategy_parameter_schema_version\tfill_count\ttotal_notional_micros\ttotal_fill_fee_micros\tlimit_benchmark_fill_count\tlimit_price_improvement_bps\treference_benchmark_fill_count\treference_slippage_bps\tlimit_price_improvement_micros\tlimit_benchmark_notional_micros\treference_slippage_micros\treference_benchmark_notional_micros\n"
-        "2026-11-16\tTSLA\tSELL\tjev\tv52\t1\t40000000000\t0\t1\t25.0\t1\t-5.0\t100000000\t40000000000\t-20000000\t40000000000\n",
+        "2026-11-16\tTSLA\tSELL\tjev\tv52\t2\t80000000000\t0\t1\t25.0\t1\t-5.0\t100000000\t40000000000\t-20000000\t20000000000\n",
         encoding="utf-8",
     )
 
@@ -273,11 +276,18 @@ def test_synthetic_mini_vault_fill_and_starvation_audits(tmp_path: Path) -> None
         fh.write("u\tiex\tregular\tTSLA\t2026-11-16T14:34:00Z\t399.9\t400.1\t399.8\t400.0\t500\t400.0\t10\n")
         fh.write("u\tiex\tregular\tTSLA\t2026-11-16T14:35:00Z\t400.0\t400.2\t399.9\t400.1\t600\t400.05\t12\n")
 
-    # quotes_1m_spreads
+    # quotes_1m_spreads spanning EDT (Aug) and EST (Nov) DST boundary:
+    # - 2026-08-24T13:35:00Z = 09:35 ET (INCLUDE: 100.0)
+    # - 2026-08-24T16:30:00Z = 12:30 ET (EXCLUDE: 999.0)
+    # - 2026-11-16T13:35:00Z = 08:35 ET (EXCLUDE: 888.0)
+    # - 2026-11-16T14:34:00Z = 09:34 ET (INCLUDE: 500.0)
     with gzip.open(bundle / "sip-multiyear/quotes_1m_spreads_20260824_20261125.tsv.gz", "wt", encoding="utf-8") as fh:
         fh.write(
             "symbol\tminute_utc\tquote_count\tfirst_bid\tfirst_ask\tlast_bid\tlast_ask\tmedian_spread_bps\tp75_spread_bps\n"
         )
+        fh.write("TSLA\t2026-08-24T13:35:00Z\t10\t390\t410\t390\t410\t100.0\t120.0\n")
+        fh.write("TSLA\t2026-08-24T16:30:00Z\t10\t390\t410\t390\t410\t999.0\t999.0\n")
+        fh.write("TSLA\t2026-11-16T13:35:00Z\t10\t390\t410\t390\t410\t888.0\t888.0\n")
         fh.write("TSLA\t2026-11-16T14:34:00Z\t10\t390\t410\t390\t410\t500.0\t520.0\n")
 
     # hft_5s_quotes_ofi (wide 500bp spread, bid_sz=50 -> 0.50 coverage of 100sh order)
@@ -301,12 +311,21 @@ def test_synthetic_mini_vault_fill_and_starvation_audits(tmp_path: Path) -> None
     assert fa["bySpreadBucket"][">250bp"]["n"] == 1
     assert fa["sellLimitByIexBidCoverage"]["0.25-0.90"]["n"] == 1
     assert fa["sellLimitByIexBidCoverage"]["0.25-0.90"]["vs5sVwap"]["meanBps"] == 0.0
+    # Verify benchmark notional normalization: ref = -20 / 20_000 * 1e4 = -10.0bp; lim = 100 / 40_000 * 1e4 = +25.0bp
+    tsla_sd = fa["slippageDailyBySymbol"]["TSLA"]
+    assert tsla_sd["notionalUsd"] == 80_000.0
+    assert tsla_sd["refBenchmarkNotionalUsd"] == 20_000.0
+    assert tsla_sd["refSlippageBps"] == -10.0
+    assert tsla_sd["limitBenchmarkNotionalUsd"] == 40_000.0
+    assert tsla_sd["limitImprovementBps"] == 25.0
 
     sm = audit_morning_rth_starvation_matrix(bundle, hft)
     tsla = sm["symbols"]["TSLA"]
     assert tsla["passRateV47_50bpPct"] == 0.0
     assert tsla["passRateV52_250bpPct"] == 0.0
     assert tsla["passRateV57_TradeTapePct"] == 100.0
+    # DST filter keeps only 100.0 (Aug 09:35 ET) and 500.0 (Nov 09:34 ET) -> median 300.0
+    assert tsla["medianSpreadBps67d"] == 300.0
 
 
 def test_format_proof_and_metrics_schema_and_determinism() -> None:
@@ -439,3 +458,97 @@ def test_format_proof_and_metrics_schema_and_determinism() -> None:
     assert set(m1.keys()) == REQUIRED_METRICS_KEYS
     assert m1["verdict"] == "INCREMENTAL_WIN"
     assert m1["deltaDailyUsd"] == 434.97
+    # Dynamic keyFindings[0] reflects supplied study counts (80 / 20 / 11), never hardcoded 154/425.
+    assert "n=80 fills" in m1["keyFindings"][0]
+    assert "orders=20, fills=11" in m1["keyFindings"][0]
+    assert "154" not in m1["keyFindings"][0]
+    assert "425" not in m1["keyFindings"][0]
+
+    # Regression: unfilled SELL LIMIT coverage bucket (orders > 0, matched fills == 0) must not crash formatter.
+    study["liveFillAudit"]["sellLimitByIexBidCoverage"]["cov>=0.90"] = {
+        "n": 5,
+        "filledRate": 0.0,
+        "qtyFillRate": 0.0,
+        "vs5sVwap": {"n": 0, "meanBps": None, "medianBps": None, "p90Bps": None},
+    }
+    p_unfilled, m_unfilled = format_proof_and_metrics(study)
+    assert "vs_5sVWAP n/a (0 matched fills)" in p_unfilled
+    assert "cov>=0.90: no matched fills (orders=5)" in m_unfilled["keyFindings"][0]
+
+
+def test_gated_replay_parity_and_exact_planned_shares() -> None:
+    d = "2026-11-16"
+    bars = {
+        ("NVDA", d): {
+            m: MinuteBar(open=100.0, high=100.5, low=99.5, close=100.0, volume=100.0, vwap=100.0) for m in range(5, 390)
+        }
+    }
+    prop = JevProposalRecord(
+        proposal_id="p1",
+        session_date=d,
+        decision_minute=10.1,
+        entry_minute=11,
+        symbol="NVDA",
+        cluster="SEMICONDUCTORS",
+        direction=-1,
+        setup="RESISTANCE_REJECTION",
+        model_version="jev-1.13.0",
+        entry_proxy_usd=100.0,
+        stop_price_usd=100.5,
+        target_price_usd=99.0,
+        stop_bps=50.0,
+        target_bps=100.0,
+        raw_rr=2.0,
+        spread_bps=2.0,
+        setup_noul=0.85,
+        stop_noul=0.85,
+        target_obstructed_noul=0.1,
+        p_min2=0.85,
+        prior_bar_volume=100.0,  # 25% participation cap -> exactly 25 shares (far below risk-budget shares!)
+        dir_gap_bps=0.0,
+        qqq_align_bps=0.0,
+        pm_align_bps=0.0,
+        pm_range_bps=0.0,
+        pm_volume=0.0,
+        pm_break=0.0,
+        joint_confirm_sum=1.7,
+        stop_above_half=True,
+        modeled_rr=2.0,
+        composite_rank=0.85,
+        passes_v53_structural=True,
+    )
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=92_905.77,
+        max_concurrent_positions=4,
+        max_gross_weight=2.5,
+        max_net_weight=1.6667,
+        max_position_weight=1.5,
+        max_open_risk_bps=375.0,
+        max_same_dir_per_cluster=2,
+        risk_budget_bps=166.67,
+        hard_halt_drawdown_bps=400.0,
+        slippage_bps_per_side=2.0,
+        max_participation_rate=0.25,
+        enable_flow_exhaustion_gate=False,
+        enable_breadth_gate=False,
+        buying_power_multiplier=4.0,
+    )
+    ref = replay_compound_portfolio({d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg)
+    mir = _replay_short_liquidity_gated_portfolio(
+        {d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg, short_liquidity_gate_fn=None
+    )
+    assert mir.replay.total_pnl_usd == ref.replay.total_pnl_usd
+    assert mir.replay.trade_count == ref.replay.trade_count
+    assert mir.replay.daily_pnl == ref.replay.daily_pnl
+
+    seen_shares: list[int] = []
+
+    def _capture_gate(_d: str, _p: JevProposalRecord, planned_sh: int, _notl: float) -> bool:
+        seen_shares.append(planned_sh)
+        return planned_sh <= 25
+
+    gated = _replay_short_liquidity_gated_portfolio(
+        {d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg, short_liquidity_gate_fn=_capture_gate
+    )
+    assert seen_shares == [25]
+    assert gated.replay.trade_count == ref.replay.trade_count
