@@ -1,5 +1,5 @@
 import { makeJevDispatch } from '../jev/evaluation'
-import { recordEntryVisualClaim } from './entry-inference-postgres'
+import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import { insertJevEvaluationReceipts, insertJevEvaluationResolutions } from './jev-evaluation-postgres'
 import { PgClient } from '@effect/sql-pg'
 import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
@@ -25,6 +25,7 @@ import {
   type JevBatchAdmissionOptions,
   type JevBatchEvidence,
 } from '../jev/batch-evaluation'
+import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest } from '../jev/evidence'
 import { jevInferenceWorkChannel } from '../jev/inference-work'
 import {
@@ -176,6 +177,11 @@ export const makeJevBatchStore = Effect.gen(function* () {
         return checkedAt
       })
       yield* checkWindow
+      const candidateRequests = plan.candidates.flatMap((candidate) =>
+        candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+      )
+      if (candidateRequests.length > 0)
+        yield* prewarmNativeChartEvidenceBatch(candidateRequests.map((request) => request.request.chartSource))
       const dispatches = yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
@@ -230,19 +236,20 @@ export const makeJevBatchStore = Effect.gen(function* () {
               })),
             )}`
             const dispatches = []
+            const initialVisualClaims = []
             for (const request of requests) {
               const dispatch = yield* Effect.fromResult(makeJevDispatch({ request, claimedAt: checkedAt }))
               if (dispatch.visualClaim !== null) {
-                // This transaction inserted the request. Its checkpoint is empty and
-                // no other transaction can create dependent rows before this commit.
-                const admitted = yield* recordEntryVisualClaim(sql, dispatch.visualClaim, {
-                  request,
-                  checkpoint: { claims: [], terminals: [], skips: [] },
-                })
-                if (!admitted.dispatchAllowed)
-                  return yield* persistError('Initial visual claim could not be admitted with its request')
+                initialVisualClaims.push({ request, claim: dispatch.visualClaim })
               }
               dispatches.push(dispatch)
+            }
+            if (initialVisualClaims.length > 0) {
+              // This transaction inserted the requests. Their checkpoints are empty and
+              // no other transaction can create dependent rows before this commit.
+              const admitted = yield* recordInitialEntryVisualClaims(sql, initialVisualClaims)
+              if (!admitted.dispatchAllowed)
+                return yield* persistError('Initial visual claim could not be admitted with its request')
             }
             if (options?.deferProviderDispatch === true) {
               const reference = options.sourceReference

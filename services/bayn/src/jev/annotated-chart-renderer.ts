@@ -1,3 +1,4 @@
+import * as zlib from 'node:zlib'
 import { deflateSync, inflateSync } from 'node:zlib'
 import { Result } from 'effect'
 
@@ -142,6 +143,11 @@ const RIGHT_BADGE_RIGHT = 615
 const ARROW_CENTER_X = 626
 const STRIDE = 1 + ANNOTATED_CHART_WIDTH / 2
 
+const nativeCrc32 =
+  'crc32' in zlib && typeof zlib.crc32 === 'function'
+    ? (zlib.crc32 as (data: Uint8Array, value?: number) => number)
+    : undefined
+
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
   let crc = index
   for (let shift = 0; shift < 8; shift++) crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
@@ -149,6 +155,7 @@ const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
 })
 
 const crc32 = (data: Uint8Array): number => {
+  if (nativeCrc32 !== undefined) return nativeCrc32(data) >>> 0
   let crc = 0xffffffff
   for (let i = 0; i < data.length; i++) {
     const byte = data[i] ?? 0
@@ -350,28 +357,35 @@ const createIndexedCanvas = () => {
   }
 
   const fillRect = (left: number, top: number, right: number, bottom: number, color: PaletteIndexValue) => {
-    const x0 = Math.max(0, Math.min(left, right))
-    const x1 = Math.min(ANNOTATED_CHART_WIDTH - 1, Math.max(left, right))
-    const y0 = Math.max(0, Math.min(top, bottom))
-    const y1 = Math.min(ANNOTATED_CHART_HEIGHT - 1, Math.max(top, bottom))
+    const x0 = Math.max(0, left <= right ? left : right)
+    const x1 = Math.min(ANNOTATED_CHART_WIDTH - 1, left <= right ? right : left)
+    const y0 = Math.max(0, top <= bottom ? top : bottom)
+    const y1 = Math.min(ANNOTATED_CHART_HEIGHT - 1, top <= bottom ? bottom : top)
     if (x0 > x1 || y0 > y1) return
-    const pairByte = (color << 4) | (color & 0x0f)
+    const highMask = color << 4
+    const lowMask = color & 0x0f
+    const pairByte = highMask | lowMask
+    const oddStart = (x0 & 1) === 1
+    const oddEnd = (x1 & 1) === 0
+    const fastStart = oddStart ? x0 + 1 : x0
+    const fastEnd = oddEnd ? x1 - 1 : x1
+    const hasFast = fastStart <= fastEnd
+    const fastStartByte = 1 + (fastStart >> 1)
+    const fastEndByte = 2 + (fastEnd >> 1)
+    const leftEdgeByte = 1 + (x0 >> 1)
+    const rightEdgeByte = 1 + (x1 >> 1)
     for (let y = y0; y <= y1; y++) {
-      const rowBase = y * STRIDE + 1
-      let x = x0
-      if ((x & 1) === 1) {
-        const off = rowBase + (x >> 1)
-        raw[off] = ((raw[off] ?? 0) & 0xf0) | (color & 0x0f)
-        x += 1
+      const rowBase = y * STRIDE
+      if (oddStart) {
+        const off = rowBase + leftEdgeByte
+        raw[off] = (raw[off]! & 0xf0) | lowMask
       }
-      const fastEnd = x1 - ((x1 & 1) === 0 ? 1 : 0)
-      if (x <= fastEnd) {
-        raw.fill(pairByte, rowBase + (x >> 1), rowBase + (fastEnd >> 1) + 1)
-        x = fastEnd + 1
+      if (hasFast) {
+        raw.fill(pairByte, rowBase + fastStartByte, rowBase + fastEndByte)
       }
-      if (x <= x1) {
-        const off = rowBase + (x >> 1)
-        raw[off] = ((raw[off] ?? 0) & 0x0f) | (color << 4)
+      if (oddEnd) {
+        const off = rowBase + rightEdgeByte
+        raw[off] = (raw[off]! & 0x0f) | highMask
       }
     }
   }

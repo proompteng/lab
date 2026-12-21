@@ -13,6 +13,7 @@ import {
   stableU64,
   type CanonicalJsonFailure,
 } from './hash'
+import { freezeEvidence } from './immutable-evidence'
 import { checkProperty } from './testing/property-test-support'
 
 const failureOf = <A>(result: Result.Result<A, CanonicalJsonFailure>): CanonicalJsonFailure => {
@@ -681,6 +682,34 @@ describe('canonical hashing', () => {
     for (const [parts, u128, u64] of cases) {
       expect(stableU128(...parts)).toBe(u128)
       expect(stableU64(...parts)).toBe(u64)
+    }
+  })
+
+  test('frozen-evidence canonical fast path matches full serialization and still rejects invalid frozen values', () => {
+    const valid = freezeEvidence({ z: [1, { b: 'ok', a: true }], a: 'hello' })
+    const expectedJson = '{"a":"hello","z":[1,{"a":true,"b":"ok"}]}'
+    const expectedHash = sha256(expectedJson)
+    expect(canonicalHashV1Result(valid)).toEqual(Result.succeed(expectedHash))
+    expect(canonicalHashV1Result(valid)).toEqual(Result.succeed(expectedHash))
+    expect(canonicalJsonV1Result(valid)).toEqual(Result.succeed(expectedJson))
+    expect(canonicalJsonWithHashV1Result(valid)).toEqual(Result.succeed({ body: expectedJson, hash: expectedHash }))
+    expect(canonicalJsonEqualV1(valid, valid)).toBe(true)
+
+    const frozenNaN = freezeEvidence({ nested: { value: Number.NaN } })
+    const frozenSymbol = freezeEvidence({ value: 1, [Symbol('secret')]: 2 })
+    const frozenHidden = freezeEvidence(Object.defineProperty({ visible: 1 }, 'hidden', { value: 2 }))
+    const frozenGetter = freezeEvidence(
+      Object.defineProperty({}, 'value', {
+        enumerable: true,
+        get() {
+          throw new Error('getter must not run')
+        },
+      }),
+    )
+    for (const bad of [frozenNaN, frozenSymbol, frozenHidden, frozenGetter]) {
+      expect(Result.isFailure(canonicalHashV1Result(bad))).toBe(true)
+      expect(Result.isFailure(canonicalJsonV1Result(bad))).toBe(true)
+      expect(canonicalJsonEqualV1(bad, bad)).toBe(false)
     }
   })
 })

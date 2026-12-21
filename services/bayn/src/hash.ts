@@ -3,7 +3,12 @@ import { types } from 'node:util'
 
 import { Result } from 'effect'
 
+import { isFrozenEvidence } from './immutable-evidence'
+
 export const sha256 = (value: string | Uint8Array): string => hash('sha256', value, 'hex')
+
+const frozenCanonicalHashes = new WeakMap<object, string>()
+const verifiedFrozenCanonical = new WeakSet<object>()
 
 const hasEnumerableOwnProperty = (value: object, key: PropertyKey): boolean =>
   Object.prototype.propertyIsEnumerable.call(value, key)
@@ -243,6 +248,47 @@ const serializeProxyArray = (
   ancestors.delete(value)
 }
 
+const serializeVerifiedFrozenArray = (
+  value: readonly unknown[],
+  ancestors: Set<object>,
+  path: CanonicalJsonPath,
+  quotedKeys: Map<string, string>,
+  writer: CanonicalWriter,
+): void => {
+  writer.write('[')
+  for (let index = 0; index < value.length; index++) {
+    if (index > 0) writer.write(',')
+    serializeCanonicalValue(value[index], ancestors, path, quotedKeys, writer)
+  }
+  writer.write(']')
+}
+
+const serializeVerifiedFrozenObject = (
+  value: object,
+  ancestors: Set<object>,
+  path: CanonicalJsonPath,
+  quotedKeys: Map<string, string>,
+  writer: CanonicalWriter,
+): void => {
+  const keys = Object.keys(value)
+  if (keys.length > 1 && !isSortedStrings(keys)) keys.sort()
+  const record = value as Record<string, unknown>
+  writer.write('{')
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]
+    if (key === undefined) continue
+    if (index > 0) writer.write(',')
+    let quotedKey = quotedKeys.get(key)
+    if (quotedKey === undefined) {
+      quotedKey = `${quoteCanonicalString(key)}:`
+      quotedKeys.set(key, quotedKey)
+    }
+    writer.write(quotedKey)
+    serializeCanonicalValue(record[key], ancestors, path, quotedKeys, writer)
+  }
+  writer.write('}')
+}
+
 const serializeNonProxyArray = (
   value: readonly unknown[],
   ancestors: Set<object>,
@@ -259,18 +305,16 @@ const serializeNonProxyArray = (
   for (let index = 0; index < length; index++) {
     if (index > 0) writer.write(',')
     path.push(index)
-    try {
-      const descriptor = Object.getOwnPropertyDescriptor(value, index)
-      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
-        return validationFailure(path, 'non-data-property', 'array-property')
-      }
-      serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
-    } finally {
-      path.pop()
+    const descriptor = Object.getOwnPropertyDescriptor(value, index)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+      return validationFailure(path, 'non-data-property', 'array-property')
     }
+    serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
+    path.pop()
   }
   writer.write(']')
   ancestors.delete(value)
+  if (isFrozenEvidence(value)) verifiedFrozenCanonical.add(value)
 }
 
 const serializeProxyObject = (
@@ -296,11 +340,10 @@ const serializeProxyObject = (
       const item = dataProperty(value, key, path, 'object')
       let quotedKey = quotedKeys.get(key)
       if (quotedKey === undefined) {
-        quotedKey = quoteCanonicalString(key)
+        quotedKey = `${quoteCanonicalString(key)}:`
         quotedKeys.set(key, quotedKey)
       }
       writer.write(quotedKey)
-      writer.write(':')
       serializeCanonicalValue(item, ancestors, path, quotedKeys, writer)
     } finally {
       path.pop()
@@ -326,28 +369,25 @@ const serializeNonProxyObject = (
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index]
     if (key === undefined) continue
-    if (!key.isWellFormed()) validationFailure(path, 'invalid-unicode-key', 'string')
+    let quotedKey = quotedKeys.get(key)
+    if (quotedKey === undefined) {
+      if (!key.isWellFormed()) validationFailure(path, 'invalid-unicode-key', 'string')
+      quotedKey = `${quoteCanonicalString(key)}:`
+      quotedKeys.set(key, quotedKey)
+    }
     if (index > 0) writer.write(',')
     path.push(key)
-    try {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key)
-      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
-        return validationFailure(path, 'non-data-property', 'object-property')
-      }
-      let quotedKey = quotedKeys.get(key)
-      if (quotedKey === undefined) {
-        quotedKey = quoteCanonicalString(key)
-        quotedKeys.set(key, quotedKey)
-      }
-      writer.write(quotedKey)
-      writer.write(':')
-      serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
-    } finally {
-      path.pop()
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+      return validationFailure(path, 'non-data-property', 'object-property')
     }
+    writer.write(quotedKey)
+    serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
+    path.pop()
   }
   writer.write('}')
   ancestors.delete(value)
+  if (isFrozenEvidence(value)) verifiedFrozenCanonical.add(value)
 }
 
 const serializeCanonicalValue = (
@@ -377,6 +417,14 @@ const serializeCanonicalValue = (
   }
   if (typeof value !== 'object') return validationFailure(path, 'non-json-type', typeof value)
 
+  if (verifiedFrozenCanonical.has(value)) {
+    if (Array.isArray(value)) {
+      serializeVerifiedFrozenArray(value, ancestors, path, quotedKeys, writer)
+    } else {
+      serializeVerifiedFrozenObject(value, ancestors, path, quotedKeys, writer)
+    }
+    return
+  }
   if (types.isProxy(value)) {
     if (inspect(path, 'object', 'array-classification', () => Array.isArray(value))) {
       serializeProxyArray(value as readonly unknown[], ancestors, path, quotedKeys, writer)
@@ -460,6 +508,9 @@ const equalCanonicalValue = (
 
 /** Compare canonical data without allocating its encodings; invalid evidence never compares equal. */
 export const canonicalJsonEqualV1 = (left: unknown, right: unknown): boolean => {
+  if (left === right && typeof left === 'object' && left !== null && verifiedFrozenCanonical.has(left)) {
+    return true
+  }
   try {
     const equal = equalCanonicalValue(left, right, new Set(), new Set(), [])
     if (equal !== undefined) return equal
@@ -496,6 +547,10 @@ const hashStep = <A>(evaluate: () => A): A => {
 }
 
 export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
+  if (typeof value === 'object' && value !== null) {
+    const cached = frozenCanonicalHashes.get(value)
+    if (cached !== undefined) return Result.succeed(cached)
+  }
   try {
     const hasher = hashStep(() => createHash('sha256'))
     let buffer = ''
@@ -511,7 +566,11 @@ export const canonicalHashV1Result = (value: unknown): Result.Result<string, Can
     }
     serializeCanonicalValue(value, new Set(), [], new Map(), writer)
     if (buffer.length > 0) hashStep(() => hasher.update(buffer))
-    return Result.succeed(hashStep(() => hasher.digest('hex')))
+    const digest = hashStep(() => hasher.digest('hex'))
+    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+      frozenCanonicalHashes.set(value, digest)
+    }
+    return Result.succeed(digest)
   } catch (cause) {
     if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
     throw cause
@@ -543,6 +602,9 @@ export const canonicalJsonWithHashV1Result = (
     }
     const body = chunks.length === 0 ? '' : chunks.length === 1 ? (chunks[0] ?? '') : chunks.join('')
     const digest = hashStep(() => hasher.digest('hex'))
+    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+      frozenCanonicalHashes.set(value, digest)
+    }
     return Result.succeed({ body, hash: digest })
   } catch (cause) {
     if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)

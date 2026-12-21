@@ -119,6 +119,7 @@ export const evaluateAdmittedJevBatch = (
     )
     if (completions === null) return yield* store.finish(saved.plan.batchId)
     const byRequest = new Map(completions.map((completion) => [completion.handoff.requestId, completion]))
+    const dispatchByRequest = new Map(dispatches.map((item) => [item.request.requestId, item]))
     const records: JevEvaluationRecord[] = []
     return yield* Effect.gen(function* () {
       const candidates: JevBatchResult['candidates'][number][] = []
@@ -129,7 +130,7 @@ export const evaluateAdmittedJevBatch = (
         }
         const request = candidate.request
         const completion = byRequest.get(request.requestId)
-        const dispatch = dispatches.find((item) => item.request.requestId === request.requestId)
+        const dispatch = dispatchByRequest.get(request.requestId)
         if (completion === undefined || dispatch === undefined)
           return yield* new JevEvidenceError({ message: 'Completed evaluations do not cover the admitted batch' })
         const receipt = yield* Effect.fromResult(
