@@ -746,55 +746,59 @@ export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPri
   const lastDate = sessions.at(-1)!.session
   const startMs = nyTime(firstDate, '00:00')
   const endMs = nyTime(lastDate, '00:00')
-  const lastTimeBySymbol = new Map<string, number>()
-  const barsByKey = new Map<
-    string,
-    { readonly o: number; readonly h: number; readonly l: number; readonly c: number; readonly v: number }
-  >()
 
-  yield* fetchPagedBars(
-    'closes',
-    credentials,
-    {
-      symbols: [...v52CandidateSymbols],
-      timeframe: '1Day',
-      start: utcInstantFromEpochMillis(startMs),
-      end: utcInstantFromEpochMillis(endMs),
-    },
-    DailyBarsPageSchema,
-    (symbol, bar) => {
-      if (
-        !wholeHourUtcPattern.test(bar.t) ||
-        bar.o <= 0 ||
-        bar.c <= 0 ||
-        bar.l > Math.min(bar.o, bar.c) ||
-        bar.h < Math.max(bar.o, bar.c)
-      ) {
-        return Effect.fail(failure('closes', 'Malformed IEX daily bar for Xenon parity prior history'))
-      }
-      const timestampMs = parseUtcEpochMs(bar.t)
-      if (timestampMs === null || timestampMs < startMs || timestampMs > endMs) {
-        return Effect.fail(failure('closes', 'IEX daily bar timestamp is outside the Xenon parity range'))
-      }
-      const date = accountTradingDate(bar.t)
-      if (
-        !isIsoDate(date) ||
-        date < firstDate ||
-        date > lastDate ||
-        nyTime(date, '00:00') !== timestampMs ||
-        !isWeekdayUtc(nyTime(date, '09:30'))
-      ) {
-        return Effect.fail(failure('closes', 'IEX daily bar is not aligned to an exchange trading date'))
-      }
-      const previousMs = lastTimeBySymbol.get(symbol)
-      if (previousMs !== undefined && timestampMs <= previousMs) {
-        return Effect.fail(failure('closes', 'IEX daily bars must be strictly ascending without duplicates'))
-      }
-      lastTimeBySymbol.set(symbol, timestampMs)
-      barsByKey.set(`${date}/${symbol}`, { o: bar.o, h: bar.h, l: bar.l, c: bar.c, v: bar.v })
-      return Effect.void
-    },
-  ).pipe(Effect.retry(transientShadowRetry))
+  // Allocate pagination accumulators per attempt so transient retries restart cleanly without duplicate timestamps.
+  const barsByKey = yield* Effect.suspend(() => {
+    const lastTimeBySymbol = new Map<string, number>()
+    const attemptBars = new Map<
+      string,
+      { readonly o: number; readonly h: number; readonly l: number; readonly c: number; readonly v: number }
+    >()
+    return fetchPagedBars(
+      'closes',
+      credentials,
+      {
+        symbols: [...v52CandidateSymbols],
+        timeframe: '1Day',
+        start: utcInstantFromEpochMillis(startMs),
+        end: utcInstantFromEpochMillis(endMs),
+      },
+      DailyBarsPageSchema,
+      (symbol, bar) => {
+        if (
+          !wholeHourUtcPattern.test(bar.t) ||
+          bar.o <= 0 ||
+          bar.c <= 0 ||
+          bar.l > Math.min(bar.o, bar.c) ||
+          bar.h < Math.max(bar.o, bar.c)
+        ) {
+          return Effect.fail(failure('closes', 'Malformed IEX daily bar for Xenon parity prior history'))
+        }
+        const timestampMs = parseUtcEpochMs(bar.t)
+        if (timestampMs === null || timestampMs < startMs || timestampMs > endMs) {
+          return Effect.fail(failure('closes', 'IEX daily bar timestamp is outside the Xenon parity range'))
+        }
+        const date = accountTradingDate(bar.t)
+        if (
+          !isIsoDate(date) ||
+          date < firstDate ||
+          date > lastDate ||
+          nyTime(date, '00:00') !== timestampMs ||
+          !isWeekdayUtc(nyTime(date, '09:30'))
+        ) {
+          return Effect.fail(failure('closes', 'IEX daily bar is not aligned to an exchange trading date'))
+        }
+        const previousMs = lastTimeBySymbol.get(symbol)
+        if (previousMs !== undefined && timestampMs <= previousMs) {
+          return Effect.fail(failure('closes', 'IEX daily bars must be strictly ascending without duplicates'))
+        }
+        lastTimeBySymbol.set(symbol, timestampMs)
+        attemptBars.set(`${date}/${symbol}`, { o: bar.o, h: bar.h, l: bar.l, c: bar.c, v: bar.v })
+        return Effect.void
+      },
+      'raw',
+    ).pipe(Effect.as(attemptBars))
+  }).pipe(Effect.retry(transientShadowRetry))
 
   const histCloses: number[][] = []
   const histRanges: number[][] = []

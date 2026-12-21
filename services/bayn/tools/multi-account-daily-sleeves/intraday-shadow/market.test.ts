@@ -1137,19 +1137,35 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot and fails
       ]),
     )
 
+  let page1Calls = 0
   const ok = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
     if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
     expect(url.pathname).toBe('/v2/stocks/bars')
     expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('adjustment')).toBe('raw')
     expect(url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+    const fullBars = makeDailyBars(false)
+    // Simulate transient 503 on page 2 during first attempt to verify retry resets accumulators cleanly.
+    if (url.searchParams.has('page_token')) {
+      if (page1Calls === 1) return new Response(null, { status: 503 })
+      return Response.json({
+        bars: Object.fromEntries(Object.entries(fullBars).map(([sym, rows]) => [sym, rows.slice(5)])),
+        feed: 'iex',
+        adjustment: 'raw',
+        timeframe: '1Day',
+        next_page_token: null,
+      })
+    }
+    page1Calls += 1
     return Response.json({
-      bars: makeDailyBars(false),
+      bars: Object.fromEntries(Object.entries(fullBars).map(([sym, rows]) => [sym, rows.slice(0, 5)])),
       feed: 'iex',
-      adjustment: 'split',
+      adjustment: 'raw',
       timeframe: '1Day',
-      next_page_token: null,
+      next_page_token: 'page-2',
     })
   })
+  expect(page1Calls).toBe(2)
   expect(Exit.isSuccess(ok.exit)).toBe(true)
   if (Exit.isSuccess(ok.exit)) {
     expect(ok.exit.value.lastSymbols).toEqual([...v52CandidateSymbols])
@@ -1169,7 +1185,7 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot and fails
     return Response.json({
       bars: makeDailyBars(true),
       feed: 'iex',
-      adjustment: 'split',
+      adjustment: 'raw',
       timeframe: '1Day',
       next_page_token: null,
     })
