@@ -1,13 +1,18 @@
 import { Result, Schema } from 'effect'
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { marketHoursAreCanonical } from '../market-hours'
-import { UtcInstantSchema } from '../schemas'
+import {
+  IsoDateSchema,
+  PositiveIntegerSchema,
+  SignalRowSymbolSchema,
+  StrictNonEmptyStringSchema,
+  UtcInstantSchema,
+} from '../schemas'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { OwnedJevObservation } from './observation'
 import { xenonV59RequestFromObservation } from './trading-signals'
-import { V48CorporateActionsSchema } from './v48-corporate-actions'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { buildV59XenonJevRequest, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import type { XenonCandidateFeatureContext } from './xenon-signals'
@@ -27,10 +32,50 @@ export const OpeningChartBarSchema = Schema.Struct({
 })
 export type OpeningChartBar = typeof OpeningChartBarSchema.Type
 
+const OpeningChartSplitSchema = Schema.Struct({
+  fromShares: PositiveIntegerSchema,
+  toShares: PositiveIntegerSchema,
+}).check(
+  Schema.makeFilter(({ fromShares, toShares }) => fromShares !== toShares, {
+    expected: 'a change in share units',
+  }),
+)
+
+const OpeningChartCorporateActionEventSchema = Schema.Union([
+  Schema.Struct({
+    symbol: SignalRowSymbolSchema,
+    session: IsoDateSchema,
+    knownAt: UtcInstantSchema,
+    kind: Schema.Literal('split'),
+    split: OpeningChartSplitSchema,
+  }),
+  Schema.Struct({
+    symbol: SignalRowSymbolSchema,
+    session: IsoDateSchema,
+    knownAt: UtcInstantSchema,
+    kind: Schema.Literal('unsupported'),
+    eventType: StrictNonEmptyStringSchema,
+  }),
+])
+
+const OpeningChartCorporateActionsSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.v48-corporate-actions.v1'),
+  asOf: UtcInstantSchema,
+  calendar: Schema.Array(IsoDateSchema).check(Schema.isMinLength(1)),
+  coverage: Schema.Record(
+    SignalRowSymbolSchema,
+    Schema.Struct({
+      from: IsoDateSchema,
+      through: IsoDateSchema,
+    }),
+  ),
+  events: Schema.Array(OpeningChartCorporateActionEventSchema),
+})
+
 export const OpeningChartHistorySchema = Schema.Struct({
   calendar: MarketCalendarObservationSchema,
   prior: Schema.Array(OpeningChartBarSchema),
-  corporateActions: Schema.optionalKey(V48CorporateActionsSchema),
+  corporateActions: Schema.optionalKey(OpeningChartCorporateActionsSchema),
 })
 export type OpeningChartHistory = typeof OpeningChartHistorySchema.Type
 

@@ -51,12 +51,7 @@ toast_columns AS (
   ORDER BY c.relname, a.attnum
 ),
 retired_candidates AS (
-  SELECT 'v48_shadow_history' AS table_name, count(*)::bigint AS exact_rows FROM v48_shadow_history
-  UNION ALL SELECT 'v48_shadow_cuts', count(*)::bigint FROM v48_shadow_cuts
-  UNION ALL SELECT 'v48_shadow_inferences', count(*)::bigint FROM v48_shadow_inferences
-  UNION ALL SELECT 'v48_shadow_decisions', count(*)::bigint FROM v48_shadow_decisions
-  UNION ALL SELECT 'v48_shadow_be30', count(*)::bigint FROM v48_shadow_be30
-  UNION ALL SELECT 'execution_unit_cutover_archive', count(*)::bigint FROM execution_unit_cutover_archive
+  SELECT 'execution_unit_cutover_archive' AS table_name, count(*)::bigint AS exact_rows FROM execution_unit_cutover_archive
   UNION ALL SELECT 'autonomous_cycle_paper_close_replans', count(*)::bigint FROM autonomous_cycle_paper_close_replans
 )
 SELECT jsonb_pretty(jsonb_build_object(

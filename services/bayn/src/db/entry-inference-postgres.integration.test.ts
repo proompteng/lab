@@ -65,7 +65,6 @@ import cryptoEntryAskCap from '../../migrations/0157_crypto_entry_ask_cap'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { PgMigrator } from '@effect/sql-pg'
 import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import sequentialEntryInference from '../../migrations/0147_sequential_entry_inference'
@@ -128,7 +127,6 @@ import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { postgresMigrations } from './postgres-migrations'
-import { migrationLoader } from './migrations'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import { inferenceExpenseRateCard, makeInferenceExpenseQuotes, buildInferenceExpensePlan } from '../inference-expense'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
@@ -146,6 +144,10 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { Authority } from '../execution/contracts'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
+import {
+  resetAndMigratePostgresSchema,
+  resetAndMigratePostgresSchemaWhere,
+} from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://localhost/bayn_sequential_entry_0391_test'
@@ -259,9 +261,7 @@ const retainCheckpoint = (current: typeof request) =>
 const retainReplayDispatch = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   // Native fixtures intentionally reuse synthetic reconciliation identities; keep the replay graph isolated.
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
-  yield* postgresMigrations
+  yield* resetAndMigratePostgresSchema
   const selected = replayBatch.candidates.find((value) => value.status === JevCandidatePlanStatus.Requested)
   if (selected?.status !== JevCandidatePlanStatus.Requested) throw new Error('Missing replay entry request')
   const current = selected.request
@@ -360,13 +360,7 @@ integration('committed sequential provider handoff', () => {
     }
     return runtime.runPromise(
       Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 150))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 150)
         yield* chartDispatchCheckpoints
         return yield* seedReplayGraph(false, fixture, request, batch)
       }),
@@ -409,12 +403,7 @@ integration('committed sequential provider handoff', () => {
       runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([version]) => version < id))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((version) => version < id)
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
           VALUES (${replayAccountId},${replaySourceHash},${request.observedAt})`
           yield* (yield* CycleStore).acquire(fixture.draft, request.observedAt)
@@ -842,12 +831,7 @@ integration('committed sequential provider handoff', () => {
     runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 154))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 154)
         yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
         VALUES (${replayAccountId},${replaySourceHash},${request.observedAt})`
         yield* (yield* CycleStore).acquire(fixture.draft, request.observedAt)
@@ -922,16 +906,9 @@ integration('committed sequential provider handoff', () => {
       runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(
-              Effect.map((rows) =>
-                rows.filter(([id]) => id < (retainedVersion === 'bayn.jev.protocol.v38' ? 184 : 188)),
-              ),
-            ),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere(
+            (id) => id < (retainedVersion === 'bayn.jev.protocol.v38' ? 184 : 188),
+          )
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
           VALUES (${replayAccountId},${replaySourceHash},${request.observedAt})`
           const broker = Result.getOrThrow(
@@ -1989,12 +1966,7 @@ integration('committed sequential provider handoff', () => {
   const retainedRequest = (expiresAt: string) =>
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
-      yield* sql`DROP SCHEMA public CASCADE`
-      yield* sql`CREATE SCHEMA public`
-      yield* PgMigrator.run({
-        loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 147))),
-        table: 'schema_migrations',
-      })
+      yield* resetAndMigratePostgresSchemaWhere((id) => id < 147)
       yield* sql`INSERT INTO simulated_execution_clocks (account_id,source_manifest_hash,observed_at)
         VALUES (${replayAccountId},${replaySourceHash},${request.observedAt})`
       yield* (yield* CycleStore).acquire(fixture.draft, request.observedAt)
@@ -2098,12 +2070,7 @@ integration('committed sequential provider handoff', () => {
               outcome: { status: 'RECEIVED', inference: visual },
             }),
           )
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= 152))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((id) => id <= 152)
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
           VALUES (${replayAccountId},${replaySourceHash},${historical.observedAt})`
           yield* (yield* CycleStore).acquire(fixture.draft, historical.observedAt)
@@ -2186,12 +2153,7 @@ integration('committed sequential provider handoff', () => {
       runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
           yield* sql`INSERT INTO simulated_execution_clocks (account_id,source_manifest_hash,observed_at)
             VALUES (${replayAccountId},${replaySourceHash},${request.observedAt})`
           yield* (yield* CycleStore).acquire(fixture.draft, request.observedAt)
@@ -2536,12 +2498,7 @@ integration('committed sequential provider handoff', () => {
       runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
           const bindCycle = <T extends typeof request>(value: T, snapshotId: string): T => ({
             ...value,
             cycleId: request.cycleId,

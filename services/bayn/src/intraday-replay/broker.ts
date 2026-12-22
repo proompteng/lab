@@ -1,4 +1,14 @@
-import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
+import {
+  AccountStatus,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TimeInForce,
+  isBracketProtection,
+  isOcoProtection,
+  isStopProtection,
+  isEquityShortProtection,
+} from '../execution/contracts'
 import { replayFeeActivity } from './broker-fees'
 import { applyReplayReplacement, replayPatchFailure } from './be30-broker'
 import type { Be30Command } from '../execution/be30'
@@ -7,15 +17,10 @@ import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-hi
 import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
 
 import {
-  AccountStatus,
   AssetClass,
   OrderClass,
-  OrderSide,
   OrderCollection,
-  OrderStatus,
-  OrderType,
   PositionSide,
-  TimeInForce,
   TradeActivityType,
   MarketCalendarResponseSchema,
   MarketCalendarQueryBase,
@@ -29,6 +34,22 @@ import {
   type Position,
   type ReadResult,
 } from '../broker/alpaca/model'
+import {
+  alpacaHeldOrderStatus,
+  alpacaOrderSideToContract,
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+  contractAccountStatusToAlpaca,
+  contractOrderSideToAlpaca,
+  contractOrderStatusToAlpaca,
+  contractOrderTypeToAlpaca,
+  isAlpacaHeldOrderStatus,
+  type AlpacaExecutionOrderTypeWire,
+  type AlpacaExecutionTimeInForceWire,
+  type AlpacaOrderSideWire,
+  type AlpacaOrderStatusWire,
+} from '../broker/alpaca/wire-adapters'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import {
   decimalToMicrosResult,
@@ -65,8 +86,9 @@ import {
   ReplayQuoteRejection,
   type ReplayOrderExecution,
 } from './broker-execution-evidence'
+import { compareCodePoint } from '../compare'
 import { intradayInstantNanos } from '../market-data/intraday/time'
-import { utcInstantFromEpochMillis } from '../time'
+import { newYorkDateFromEpochMillis, utcInstantFromEpochMillis } from '../time'
 import type { ReplayExecutionAssumptions } from './execution-core'
 import {
   executeReplayQuote,
@@ -120,8 +142,8 @@ export interface ReplayBrokerFill extends EconomicReplayFill {
 }
 
 export type ReplayOrder = Order & {
-  readonly orderType: OrderType.Limit | OrderType.StopLimit
-  readonly timeInForce: TimeInForce.Day | TimeInForce.ImmediateOrCancel | TimeInForce.GoodUntilCanceled
+  readonly orderType: AlpacaExecutionOrderTypeWire
+  readonly timeInForce: AlpacaExecutionTimeInForceWire
   readonly limitPriceMicros: string
   readonly quantityAtoms: string
   readonly submittedAt: string
@@ -216,23 +238,32 @@ const simulatedUuid = (digest: string) =>
   `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
 export const simulatedReplayBrokerOrderId = (runId: string, clientOrderId: string) =>
   hash({ runId, clientOrderId }).pipe(Result.map(simulatedUuid))
-const isOpen = (order: Order) => order.status === OrderStatus.New || order.status === OrderStatus.PartiallyFilled
-const isWorking = (order: Order) => isOpen(order) || order.status === OrderStatus.Held
+const isOpen = (order: Order) => {
+  const status = alpacaOrderStatusToContract(order.status)
+  return status === OrderStatus.New || status === OrderStatus.PartiallyFilled
+}
+const isWorking = (order: Order) => isOpen(order) || isAlpacaHeldOrderStatus(order.status)
 const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
   const { nativeProtection: _terms, stopTriggeredAt: _trigger, firstArrivedAt: _arrival, ...value } = order
   return { ...value, observedAt }
 }
 const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerPassOrder[], observedAt: string): Order => {
   const legs = orders.filter(
-    (entry) => entry.order.parentBrokerOrderId === order.brokerOrderId && entry.order.status !== OrderStatus.Replaced,
+    (entry) =>
+      entry.order.parentBrokerOrderId === order.brokerOrderId &&
+      alpacaOrderStatusToContract(entry.order.status) !== OrderStatus.Replaced,
   )
   return {
     ...publicOrder(order, observedAt),
     ...(legs.length === 0 ? {} : { legs: legs.map((entry) => publicOrder(entry.order, observedAt)) }),
   }
 }
-const isTerminalCancellation = (status: OrderStatus) =>
-  status === OrderStatus.Canceled || status === OrderStatus.Expired || status === OrderStatus.Rejected
+const isTerminalCancellation = (status: AlpacaOrderStatusWire) => {
+  const normalized = alpacaOrderStatusToContract(status)
+  return (
+    normalized === OrderStatus.Canceled || normalized === OrderStatus.Expired || normalized === OrderStatus.Rejected
+  )
+}
 const groupOrders = (
   selected: readonly ReplayOrder[],
   allOrders: readonly ReplayBrokerPassOrder[],
@@ -245,7 +276,12 @@ const groupOrders = (
   for (let i = 0; i < allOrders.length; i += 1) {
     const order = allOrders[i]!.order
     const parentId = order.parentBrokerOrderId
-    if (parentId === undefined || order.status === OrderStatus.Replaced || !selectedIds.has(parentId)) continue
+    if (
+      parentId === undefined ||
+      alpacaOrderStatusToContract(order.status) === OrderStatus.Replaced ||
+      !selectedIds.has(parentId)
+    )
+      continue
     const leg = publicOrder(order, observedAt)
     const legs = legsByParent.get(parentId)
     if (legs === undefined) legsByParent.set(parentId, [leg])
@@ -265,7 +301,7 @@ const reconcileProtectionGroups = (
   for (let i = 0; i < orders.length; i += 1) {
     const order = orders[i]!.order
     if (!isWorking(order)) continue
-    if (order.parentBrokerOrderId !== undefined && order.status !== OrderStatus.Replaced) {
+    if (order.parentBrokerOrderId !== undefined && alpacaOrderStatusToContract(order.status) !== OrderStatus.Replaced) {
       activeParents.add(order.parentBrokerOrderId)
     }
     if (order.nativeProtection !== undefined && isOcoProtection(order.nativeProtection)) {
@@ -286,7 +322,11 @@ const reconcileProtectionGroups = (
       parentIndices.push(i)
     }
     const parentId = order.parentBrokerOrderId
-    if (parentId !== undefined && order.status !== OrderStatus.Replaced && activeParents.has(parentId)) {
+    if (
+      parentId !== undefined &&
+      alpacaOrderStatusToContract(order.status) !== OrderStatus.Replaced &&
+      activeParents.has(parentId)
+    ) {
       const children = childrenByParent.get(parentId)
       if (children === undefined) childrenByParent.set(parentId, [i])
       else children.push(i)
@@ -308,8 +348,9 @@ const reconcileProtectionGroups = (
     for (let c = 0; c < childIndices.length; c += 1) {
       const childIndex = childIndices[c]!
       const child = currentOrders[childIndex]!.order
-      if (profitIndex === undefined && child.orderType === OrderType.Limit) profitIndex = childIndex
-      if (stopIndex === undefined && child.orderType === OrderType.StopLimit) stopIndex = childIndex
+      const childType = alpacaOrderTypeToContract(child.orderType)
+      if (profitIndex === undefined && childType === OrderType.Limit) profitIndex = childIndex
+      if (stopIndex === undefined && childType === OrderType.StopLimit) stopIndex = childIndex
       if (!canceled && isTerminalCancellation(child.status)) canceled = true
     }
     if (profitIndex === undefined || stopIndex === undefined) continue
@@ -317,7 +358,9 @@ const reconcileProtectionGroups = (
     const stop = currentOrders[stopIndex]!.order
     const original = BigInt(parent.quantityAtoms)
     const residual = original - BigInt(profit.filledQuantityAtoms) - BigInt(stop.filledQuantityAtoms)
-    const active = isOcoProtection(terms) ? parent.firstArrivedAt !== undefined : parent.status === OrderStatus.Filled
+    const active = isOcoProtection(terms)
+      ? parent.firstArrivedAt !== undefined
+      : alpacaOrderStatusToContract(parent.status) === OrderStatus.Filled
     const updateLeg = (targetIndex: number) => {
       const entry = (result ?? orders)[targetIndex]!
       const order = entry.order
@@ -326,7 +369,13 @@ const reconcileProtectionGroups = (
         result ??= orders.slice()
         result[targetIndex] = {
           ...entry,
-          order: { ...order, status: OrderStatus.Canceled, canceledAt: at, updatedAt: at, observedAt: at },
+          order: {
+            ...order,
+            status: contractOrderStatusToAlpaca(OrderStatus.Canceled),
+            canceledAt: at,
+            updatedAt: at,
+            observedAt: at,
+          },
         }
         return
       }
@@ -334,7 +383,7 @@ const reconcileProtectionGroups = (
         order.brokerOrderId === stop.brokerOrderId
           ? (original - BigInt(profit.filledQuantityAtoms)).toString()
           : order.quantityAtoms
-      const activated = active && (order.status === OrderStatus.Held || order.firstArrivedAt === undefined)
+      const activated = active && (isAlpacaHeldOrderStatus(order.status) || order.firstArrivedAt === undefined)
       if (!activated && quantityAtoms === order.quantityAtoms) return
       result ??= orders.slice()
       result[targetIndex] = {
@@ -342,7 +391,7 @@ const reconcileProtectionGroups = (
         order: {
           ...order,
           quantityAtoms,
-          ...(activated ? { status: OrderStatus.New, firstArrivedAt: at } : {}),
+          ...(activated ? { status: contractOrderStatusToAlpaca(OrderStatus.New), firstArrivedAt: at } : {}),
           updatedAt: at,
           observedAt: at,
         },
@@ -356,7 +405,7 @@ const reconcileProtectionGroups = (
 const consumedQuoteLiquidity = (
   fills: ReplayBrokerState['ledger']['fills'],
   symbol: string,
-  side: OrderSide,
+  side: AlpacaOrderSideWire,
   source: ReplayBrokerFill['quoteSource'],
 ) => {
   let consumed = 0n
@@ -375,12 +424,6 @@ const consumedQuoteLiquidity = (
   }
   return consumed
 }
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
 
 /** No HTTP client or credentials are acquired. Both ports operate on the same simulated broker state. */
 export const makeReplayBroker = (config: ReplayBrokerConfig) =>
@@ -514,13 +557,13 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
           closeAt: session.regularCloseAt,
         })),
       )
-      .toSorted((a, b) => a.date.localeCompare(b.date))
+      .toSorted((a, b) => compareCodePoint(a.date, b.date))
     const sessionFor = (order: ReplayOrder) => {
-      const date = newYorkDate.format(Date.parse(order.submittedAt))
+      const date = newYorkDateFromEpochMillis(Date.parse(order.submittedAt))
       return sessions.find((session) => session?.date === date)
     }
     const expirationAt = (order: ReplayOrder) => {
-      if (order.timeInForce !== TimeInForce.Day || !isWorking(order)) return undefined
+      if (alpacaTimeInForceToContract(order.timeInForce) !== TimeInForce.Day || !isWorking(order)) return undefined
       const session = sessionFor(order)
       return session === undefined ? undefined : order.extendedHours ? session.sessionCloseAt : session.regularCloseAt
     }
@@ -543,7 +586,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   ...record,
                   order: {
                     ...record.order,
-                    status: OrderStatus.Expired,
+                    status: contractOrderStatusToAlpaca(OrderStatus.Expired),
                     updatedAt: closeAt,
                     observedAt: utcInstantFromEpochMillis(atMs),
                   },
@@ -562,7 +605,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       return rejection === null || rejection === ReplayQuoteRejection.Stale
     }
     const executeQuote = (
-      side: OrderSide,
+      side: AlpacaOrderSideWire,
       quantity: string,
       limit: string,
       quote: IntradayQuote,
@@ -617,9 +660,13 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                       entry.order.brokerOrderId === brokerOrderId ? { ...entry, order: previous } : entry,
                     ),
                   }
-            if (previous.orderType === OrderType.StopLimit && previous.stopTriggeredAt === undefined) {
+            if (
+              alpacaOrderTypeToContract(previous.orderType) === OrderType.StopLimit &&
+              previous.stopTriggeredAt === undefined
+            ) {
               if (unavailableReason !== null || quote === undefined) return acceptedWithoutTrigger()
               const stop = previous.stopPriceMicros ?? '0'
+              const previousSide = alpacaOrderSideToContract(previous.side)
               if (equityTape !== undefined && usesEquityTape(previous.symbol)) {
                 if (
                   stopTradeIndex === undefined ||
@@ -627,7 +674,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                     tape: equityTape,
                     index: stopTradeIndex,
                     symbol: previous.symbol,
-                    side: previous.side,
+                    side: previousSide,
                     stopMicros: stop,
                     atMs: Date.parse(arrivedAt),
                     maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
@@ -635,7 +682,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 )
                   return acceptedWithoutTrigger()
               } else {
-                const buy = previous.side === OrderSide.Buy
+                const buy = previousSide === OrderSide.Buy
                 const price = yield* numberToMicros(
                   buy ? quote.value.askPrice : quote.value.bidPrice,
                   'stop trigger quote',
@@ -681,7 +728,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               outcome,
               ...(stopTradeIndex === undefined ? {} : { stopTradeIndex }),
             })
-            const day = previous.timeInForce !== TimeInForce.ImmediateOrCancel
+            const day = alpacaTimeInForceToContract(previous.timeInForce) !== TimeInForce.ImmediateOrCancel
             let order: ReplayOrder = day
               ? { ...previous, observedAt: arrivedAt, updatedAt: arrivedAt }
               : {
@@ -689,7 +736,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   observedAt: arrivedAt,
                   updatedAt: arrivedAt,
                   canceledAt: arrivedAt,
-                  status: OrderStatus.Canceled,
+                  status: contractOrderStatusToAlpaca(OrderStatus.Canceled),
                 }
             let nextLedger = current.ledger
             let fees: readonly FeeActivity[] = current.fees
@@ -740,7 +787,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   )
                 order = {
                   ...previous,
-                  status: OrderStatus.Rejected,
+                  status: contractOrderStatusToAlpaca(OrderStatus.Rejected),
                   failedAt: arrivedAt,
                   updatedAt: arrivedAt,
                   observedAt: arrivedAt,
@@ -773,7 +820,9 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   updatedAt: arrivedAt,
                   filledAt: arrivedAt,
                   ...(complete || day ? {} : { canceledAt: arrivedAt }),
-                  status: complete ? OrderStatus.Filled : day ? OrderStatus.PartiallyFilled : OrderStatus.Canceled,
+                  status: contractOrderStatusToAlpaca(
+                    complete ? OrderStatus.Filled : day ? OrderStatus.PartiallyFilled : OrderStatus.Canceled,
+                  ),
                   filledQuantityAtoms: totalQuantity.toString(),
                   filledAveragePriceMicros: (
                     (totalNotional * 1_000_000_000n + totalQuantity / 2n) /
@@ -855,7 +904,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
           if (
             !isOpen(order) ||
             order.symbol !== quote.value.symbol ||
-            order.timeInForce === TimeInForce.ImmediateOrCancel ||
+            alpacaTimeInForceToContract(order.timeInForce) === TimeInForce.ImmediateOrCancel ||
             order.firstArrivedAt === undefined ||
             Date.parse(order.firstArrivedAt) > atMs
           )
@@ -891,7 +940,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         for (const { order } of (yield* SynchronizedRef.get(state)).orders) {
           if (
             order.symbol === event.symbol &&
-            order.orderType === OrderType.StopLimit &&
+            alpacaOrderTypeToContract(order.orderType) === OrderType.StopLimit &&
             order.stopTriggeredAt === undefined &&
             order.firstArrivedAt !== undefined &&
             Date.parse(order.firstArrivedAt) <= event.atMs &&
@@ -1117,10 +1166,10 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         yield* synchronizeReferenceEquities
         const current = yield* readState
         const { positions, observedAt } = yield* markedPositions
-        const date = newYorkDate.format(Date.parse(observedAt))
+        const date = newYorkDateFromEpochMillis(Date.parse(observedAt))
         const previousSession = referenceSessions
           .filter((session) => session.date < date && Date.parse(session.closeAt) >= startedAtMs)
-          .toSorted((a, b) => a.date.localeCompare(b.date))
+          .toSorted((a, b) => compareCodePoint(a.date, b.date))
           .at(-1)
         const previousClose = current.sessionCloses.find((session) => session.sessionDate === previousSession?.date)
         if (previousSession !== undefined && previousClose === undefined)
@@ -1136,7 +1185,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             nonMarginableBuyingPowerMicros: cryptoEnabled ? current.ledger.cashMicros : null,
 
             id: accountId,
-            status: AccountStatus.Active,
+            status: contractAccountStatusToAlpaca(AccountStatus.Active),
             currency: 'USD',
             cashMicros: current.ledger.cashMicros,
             equityMicros: equity.toString(),
@@ -1214,7 +1263,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               (order) =>
                 (query?.status === 'open'
                   ? isWorking(order)
-                  : (order.parentBrokerOrderId === undefined || order.status === OrderStatus.Replaced) &&
+                  : (order.parentBrokerOrderId === undefined ||
+                      alpacaOrderStatusToContract(order.status) === OrderStatus.Replaced) &&
                     (query?.status !== 'closed' || !isWorking(order))) &&
                 (query?.symbols === undefined || query.symbols.includes(order.symbol)) &&
                 (query?.side === undefined || query.side === order.side) &&
@@ -1432,7 +1482,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               side: request.side,
               timeInForce: request.time_in_force,
               limitPriceMicros: limit,
-              status: OrderStatus.New,
+              status: contractOrderStatusToAlpaca(OrderStatus.New),
               extendedHours: request.extended_hours,
               observedAt,
             }
@@ -1451,12 +1501,14 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                     clientOrderId,
                     brokerOrderId: childId,
                     parentBrokerOrderId: brokerOrderId,
-                    side: isEquityShortProtection(terms) ? OrderSide.Buy : OrderSide.Sell,
+                    side: contractOrderSideToAlpaca(isEquityShortProtection(terms) ? OrderSide.Buy : OrderSide.Sell),
                     orderClass: OrderClass.Simple,
-                    orderType: kind === 'stop' ? OrderType.StopLimit : OrderType.Limit,
+                    orderType: contractOrderTypeToAlpaca(kind === 'stop' ? OrderType.StopLimit : OrderType.Limit),
                     limitPriceMicros: kind === 'stop' ? terms.stopLimitPriceMicros : terms.profitLimitPriceMicros,
                     ...(kind === 'stop' ? { stopPriceMicros: terms.stopPriceMicros } : {}),
-                    status: isBracketProtection(terms) ? OrderStatus.Held : OrderStatus.New,
+                    status: isBracketProtection(terms)
+                      ? alpacaHeldOrderStatus
+                      : contractOrderStatusToAlpaca(OrderStatus.New),
                   },
                 })
               }
@@ -1485,7 +1537,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             if (existing === undefined) {
               const delivery = yield* Effect.gen(function* () {
                 const submittedAtMs = Date.parse(observedAt)
-                const sessionDate = newYorkDate.format(submittedAtMs)
+                const sessionDate = newYorkDateFromEpochMillis(submittedAtMs)
                 const calendar = yield* read.marketCalendar({ start: sessionDate, end: sessionDate })
                 const session = calendar.value.providerSessions.find((value) => value.date === sessionDate)
                 const continuous = instrumentMarket(intent.symbol) === MarketKind.Crypto
@@ -1536,7 +1588,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                                     deliveryFailure: causeSummary(Cause.squash(exit.cause)),
                                     order: {
                                       ...entry.order,
-                                      status: OrderStatus.Canceled,
+                                      status: contractOrderStatusToAlpaca(OrderStatus.Canceled),
                                       canceledAt: failedAt,
                                       updatedAt: failedAt,
                                       observedAt: failedAt,
@@ -1590,7 +1642,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                         observedAt,
                         updatedAt: observedAt,
                         canceledAt: observedAt,
-                        status: OrderStatus.Canceled,
+                        status: contractOrderStatusToAlpaca(OrderStatus.Canceled),
                       },
                     }
                   : entry,

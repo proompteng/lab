@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 import { equityFeatureSegmentStartMs } from '../../equity-hours'
 import { strictParseOptions } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 import type { IntradayBar } from '../intraday/model'
 import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import {
@@ -69,12 +70,6 @@ export const technicalFeatureDefinitionMaterial = [
   `cross-host-clock-skew-ms:${marketFeatureClockSkewAllowanceMs}`,
 ]
 const expectedDefinitionHash = marketFeatureHash(technicalFeatureDefinitionMaterial)
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
 const fail = (reason: MarketFeatureFailure['reason'], message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
 const horizons: Record<keyof TechnicalMarketFeature['material']['values'], { count: number; recursive: boolean }> = {
@@ -114,7 +109,7 @@ export const decodeTechnicalMarketFeature = (
       material.windowEndMs % 60_000 !== 0 ||
       material.windowEndMs <= material.windowStartMs ||
       material.windowEndMs - material.windowStartMs > 390 * 60_000 ||
-      newYorkDate.format(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
       material.windowStartMs !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs
     )

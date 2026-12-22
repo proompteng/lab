@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import type { DynamicExitPolicy } from '../execution/dynamic-exit-policy'
+import { floorDivSigned } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { quantityScale } from '../quantity'
@@ -70,9 +71,6 @@ export const describeJevExitEconomicsPolicy = (id: string, policy: JevExitEconom
 const fail = (message: string) => Result.fail(new JevContractError({ message }))
 
 const signOf = (side: JevExitEconomicsSide) => (side === 'LONG' ? 1n : -1n)
-
-const floorDivSigned = (numerator: bigint, denominator: bigint): bigint =>
-  numerator < 0n ? (numerator - denominator + 1n) / denominator : numerator / denominator
 
 /**
  * Computes the proxy-anchored resting take-profit limit price on the instrument tick grid,

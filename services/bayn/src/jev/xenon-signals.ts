@@ -5,6 +5,7 @@ import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import {
+  defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
   rollingXenonSchedule,
   isRollingXenonMinute,
@@ -23,28 +24,8 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 
-const frozenRankingInputs = {
-  AAPL: [0.85, 45_000],
-  AMD: [1.5, 25_000],
-  AMZN: [1.25, 30_000],
-  AVGO: [1.25, 28_000],
-  COHR: [2.5, 15_000],
-  GOOGL: [1.25, 30_000],
-  INTC: [1.25, 35_000],
-  IWM: [0.4, 180_000],
-  META: [2, 35_000],
-  MRVL: [2.5, 15_000],
-  MSFT: [1.35, 35_000],
-  MU: [2, 20_000],
-  NFLX: [1.25, 30_000],
-  NVDA: [0.85, 45_000],
-  QQQ: [0.4, 180_000],
-  SMH: [1.25, 35_000],
-  TSLA: [1.5, 28_000],
-} satisfies Record<(typeof v52CandidateSymbols)[number], [baseHalfSpreadBps: number, tobUsd: number]>
-
 const symbols = v52CandidateSymbols.map((symbol) => {
-  const [baseHalfSpreadBps, tobUsd] = frozenRankingInputs[symbol]
+  const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
   return { symbol, baseHalfSpreadBps, tobUsd, cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER' } as const
 })
 

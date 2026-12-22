@@ -31,7 +31,7 @@ import { requireSettledCashFees } from './broker/alpaca/observed-snapshot'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './broker/alpaca-test-support'
 import { verifyProtectionGroup } from './broker/alpaca/protection-group'
 import { canonicalHashV1Result } from './hash'
-import { ReconciliationStatus, type AccountingReceipt, type Valuation } from './execution/contracts'
+import { OrderStatus, ReconciliationStatus, type AccountingReceipt, type Valuation } from './execution/contracts'
 import {
   BrokerEventStore,
   AuthorityRestrictionStore,
@@ -704,7 +704,7 @@ describe('reconciliation pure decisions', () => {
           fillMismatch: {
             activityRelation: scenario.activityRelation,
             orderRole: scenario.orderRole,
-            orderStatus: BrokerOrderStatus.Filled,
+            orderStatus: OrderStatus.Filled,
           },
         },
       },

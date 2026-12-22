@@ -11,7 +11,9 @@ import {
 import { describe, expect, test } from 'bun:test'
 import { Clock, Deferred, Effect, Exit, Fiber, Logger, Redacted, Result, Scope } from 'effect'
 import { readFileSync } from 'node:fs'
-import { AuthenticationError, ProtocolError } from '@platformatic/kafka'
+import { AuthenticationError, Consumer, ProtocolError } from '@platformatic/kafka'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
 import { decodeTechnicalMarketFeature } from '../features/technical-contract'
@@ -37,6 +39,7 @@ import { constructStreamingSnapshot } from './snapshot'
 import {
   makeKafkaMarketProjection,
   decodeKafkaTransportValue,
+  platformaticProjectionTransport,
   type KafkaConsumedRecord,
   type KafkaMarketConfig,
   type KafkaProjectionStream,
@@ -3011,5 +3014,252 @@ describe('Kafka bootstrap and scoped consumption', () => {
         expect(transports.every((transport) => transport.closeCount === 1)).toBe(true)
       }),
     )
+  })
+
+  test('clears bootstrapDeadlineAtMs once ready while keeping it while bootstrapping', async () => {
+    const transport = new FakeTransport()
+    transport.offsets = async (topics, timestamp) =>
+      positions(timestamp === -1n ? '1' : '0').filter((position) => topics.includes(position.topic))
+    transport.drained = positions('0')
+    await program(
+      Effect.gen(function* () {
+        const projection = yield* makeKafkaMarketProjection(config, [universe], () => transport)
+        yield* TestClock.adjust('100 millis')
+        const bootstrapping = yield* projection.status
+        expect(bootstrapping.ready).toBe(false)
+        expect(bootstrapping.bootstrapDeadlineAtMs).toBe(5_000)
+        transport.drained = positions('1')
+        yield* TestClock.adjust('100 millis')
+        const readyStatus = yield* projection.status
+        expect(readyStatus.ready).toBe(true)
+        expect(readyStatus.bootstrapDeadlineAtMs).toBeNull()
+      }),
+    )
+  })
+
+  test('post-invalidation records cannot mutate deliveredPositions, consumerSequence, or capture and terminate stream cleanly', async () => {
+    const transports: FakeTransport[] = []
+    let captureObservations = 0
+    let streamReturned = 0
+    const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+    if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+    await program(
+      Effect.gen(function* () {
+        const now = Date.parse(fixture.query.observedAt)
+        yield* TestClock.setTime(now)
+        const projection = yield* makeKafkaMarketProjection(
+          config,
+          [source],
+          () => {
+            const transport = new FakeTransport()
+            const baseBounds = Object.values(source.topics).map((topic) => ({ topic, partition: 0, offset: '0' }))
+            transport.offsets = async (topics) => baseBounds.filter((p) => topics.includes(p.topic))
+            transport.drained = baseBounds
+            const origConsume = transport.consume
+            transport.consume = async (pos, inv, prog) => {
+              const stream = await origConsume(pos, inv, prog)
+              return {
+                queuedRecords: stream.queuedRecords,
+                drainedPositions: stream.drainedPositions,
+                [Symbol.asyncIterator]() {
+                  const iter = stream[Symbol.asyncIterator]()
+                  return {
+                    next: () => iter.next(),
+                    return: async () => {
+                      streamReturned += 1
+                      return iter.return?.() ?? { done: true, value: undefined }
+                    },
+                  }
+                },
+              }
+            }
+            transports.push(transport)
+            return transport
+          },
+          undefined,
+          () =>
+            Effect.succeed({
+              observe: () =>
+                Effect.sync(() => {
+                  captureObservations += 1
+                }),
+              flush: Effect.void,
+              status: () => ({
+                captureId: 'cap-post-invalidation',
+                status: 'RECORDING' as const,
+                observedConsumerSequence: captureObservations,
+                durableConsumerSequence: captureObservations,
+                queuedCompressedBytes: 0,
+                failure: null,
+                failureSnapshot: null,
+              }),
+            }),
+        )
+        while (!(yield* projection.status).ready) yield* Effect.yieldNow
+        const first = transports[0]!
+        const makeRecord = (offset: string): KafkaConsumedRecord => {
+          const raw = Buffer.from(quoteTemplate.value, 'utf8')
+          return {
+            ...quoteTemplate,
+            offset,
+            timestampMs: now,
+            rawByteLength: raw.byteLength,
+            rawValue: raw,
+            rawValueSha256: sha256(raw),
+          }
+        }
+        first.send(makeRecord('0'))
+        while ((yield* projection.read).consumerSequence < 1) yield* Effect.yieldNow
+        expect(captureObservations).toBe(1)
+        // Queue a record AFTER invalidating the epoch; it must be fenced before any mutation or capture.observe.
+        first.invalidated?.(new Error('synthetic rebalance'))
+        first.send(makeRecord('1'))
+        yield* Effect.yieldNow
+        yield* Effect.yieldNow
+        expect(captureObservations).toBe(1)
+        expect(streamReturned).toBeGreaterThanOrEqual(1)
+        expect(first.closeCount).toBe(1)
+      }),
+    )
+  })
+
+  test('immediate capture expiry after captureFactory fires onWindowClosed and onAllExpired while closing captureScope', async () => {
+    for (const hasSecondWindow of [true, false]) {
+      const baseMs = Date.parse('2026-12-24T12:45:00.000Z')
+      const firstUntilMs = baseMs + 1_000
+      const windows = hasSecondWindow
+        ? [
+            { startMs: baseMs, untilMs: firstUntilMs },
+            { startMs: baseMs + 60_000, untilMs: baseMs + 120_000 },
+          ]
+        : [{ startMs: baseMs, untilMs: firstUntilMs }]
+      let captureScopeClosed = 0
+      let windowClosedCount = 0
+      let allExpiredCount = 0
+      await program(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(baseMs)
+          const projection = yield* makeKafkaMarketProjection(
+            config,
+            [universe],
+            () => new FakeTransport(),
+            undefined,
+            () =>
+              Effect.gen(function* () {
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    captureScopeClosed += 1
+                  }),
+                )
+                // Advance time past cycleCaptureUntilMs during captureFactory open.
+                yield* TestClock.setTime(firstUntilMs + 50)
+                return {
+                  observe: () => Effect.void,
+                  flush: Effect.void,
+                  status: () => ({
+                    captureId: 'immediate-expiry',
+                    status: 'STOPPED' as const,
+                    observedConsumerSequence: 0,
+                    durableConsumerSequence: 0,
+                    queuedCompressedBytes: 0,
+                    failure: null,
+                    failureSnapshot: null,
+                  }),
+                }
+              }),
+            undefined,
+            {
+              windows,
+              onWindowClosed: Effect.sync(() => {
+                windowClosedCount += 1
+              }),
+              onAllExpired: Effect.sync(() => {
+                allExpiredCount += 1
+              }),
+            },
+          )
+          while (!(yield* projection.status).ready) yield* Effect.yieldNow
+          expect(captureScopeClosed).toBe(1)
+          expect(windowClosedCount).toBe(hasSecondWindow ? 1 : 0)
+          expect(allExpiredCount).toBe(hasSecondWindow ? 0 : 1)
+        }),
+      )
+    }
+  })
+
+  test('platformaticProjectionTransport preserves rebalance/rejoin before join and keeps pending consistent across iterator.next', async () => {
+    const originalConsume = Consumer.prototype.consume
+    const originalClose = Consumer.prototype.close
+    const fakeSource = Object.assign(
+      new Readable({
+        objectMode: true,
+        read() {},
+      }),
+      {
+        offsetsToFetch: new Map<string, bigint>([['quotes:0', 1n]]),
+      },
+    )
+    Consumer.prototype.consume = function (
+      this: EventEmitter,
+      _options: unknown,
+      callback?: (err: Error | null, stream: unknown) => void,
+    ) {
+      // Emit rebalance and rejoin BEFORE any consumer:group:join event!
+      this.emit('consumer:group:rebalance', { groupId: 'test' })
+      this.emit('consumer:group:rejoin')
+      callback?.(null, fakeSource)
+      return undefined as never
+    } as unknown as typeof Consumer.prototype.consume
+    Consumer.prototype.close = function (_force?: unknown, callback?: (err: Error | null) => void) {
+      callback?.(null)
+      return undefined as never
+    } as unknown as typeof Consumer.prototype.close
+    try {
+      const transport = platformaticProjectionTransport(config, 'prejoin-epoch', false, false)
+      const invalidations: unknown[] = []
+      const stream = await transport.consume(
+        [{ topic: 'quotes', partition: 0, offset: '0' }],
+        (cause) => invalidations.push(cause),
+        () => {},
+      )
+      expect(invalidations).toHaveLength(2)
+      // Push one buffered message and verify drainedPositions stays undefined across iterator.next().
+      fakeSource.push({
+        topic: 'quotes',
+        partition: 0,
+        offset: 0n,
+        value: Buffer.from('{"ok":true}', 'utf8'),
+        timestamp: 1000n,
+        leaderEpoch: 1,
+      })
+      expect(stream.drainedPositions()).toBeUndefined()
+      const iter = stream[Symbol.asyncIterator]()
+      const nextPromise = iter.next()
+      // Immediately after calling next() while a buffered record was pulled, drainedPositions MUST remain undefined!
+      expect(stream.drainedPositions()).toBeUndefined()
+      const first = await nextPromise
+      expect(first.done).toBe(false)
+      expect(stream.drainedPositions()).toBeUndefined()
+      // Calling next() when source is genuinely empty clears pending and exposes drainedPositions.
+      const waitPromise = iter.next()
+      expect(stream.drainedPositions()).toEqual([{ topic: 'quotes', partition: 0, offset: '1' }])
+      // Pushing a new message while waiting immediately hides drainedPositions via 'readable'.
+      fakeSource.push({
+        topic: 'quotes',
+        partition: 0,
+        offset: 1n,
+        value: Buffer.from('{"ok":true}', 'utf8'),
+        timestamp: 1001n,
+        leaderEpoch: 1,
+      })
+      expect(stream.drainedPositions()).toBeUndefined()
+      const second = await waitPromise
+      expect(second.done).toBe(false)
+      await iter.return?.()
+      await transport.close()
+    } finally {
+      Consumer.prototype.consume = originalConsume
+      Consumer.prototype.close = originalClose
+    }
   })
 })

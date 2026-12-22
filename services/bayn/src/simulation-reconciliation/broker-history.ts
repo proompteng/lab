@@ -1,10 +1,8 @@
-import { Effect, Fiber, HashSet, Result, Schedule, pipe } from 'effect'
+import { Effect, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
   OrderClass,
-  OrderStatus,
-  OrderType,
   SortDirection,
   type BrokerReadProjection,
   type BrokerReadShape,
@@ -14,6 +12,8 @@ import {
   type ReadResult,
   type FillActivityPage,
 } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract, alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
+import { OrderStatus, OrderType } from '../execution/contracts'
 import type { AccountActivityCut } from '../broker/activities'
 import { type BrokerReadError } from '../broker/alpaca/failures'
 import { canonicalHashV1Result } from '../hash'
@@ -321,7 +321,12 @@ const readMissingStopPredecessors = (
     for (const { value: parent } of rows) {
       if (parent.orderClass !== OrderClass.Bracket && parent.orderClass !== OrderClass.OneCancelsOther) continue
       for (const leg of parent.legs ?? []) {
-        if (leg.orderType !== OrderType.StopLimit || leg.replaces === undefined || listed.has(leg.replaces)) continue
+        if (
+          alpacaOrderTypeToContract(leg.orderType) !== OrderType.StopLimit ||
+          leg.replaces === undefined ||
+          listed.has(leg.replaces)
+        )
+          continue
         if (
           leg.parentBrokerOrderId !== parent.brokerOrderId ||
           leg.replaces === leg.brokerOrderId ||
@@ -340,8 +345,8 @@ const readMissingStopPredecessors = (
           if (
             prior.brokerOrderId !== id ||
             prior.replacedBy !== successor.brokerOrderId ||
-            prior.status !== OrderStatus.Replaced ||
-            prior.orderType !== OrderType.StopLimit ||
+            alpacaOrderStatusToContract(prior.status) !== OrderStatus.Replaced ||
+            alpacaOrderTypeToContract(prior.orderType) !== OrderType.StopLimit ||
             prior.legs !== undefined ||
             prior.filledQuantityAtoms !== '0' ||
             prior.accountId !== successor.accountId ||
@@ -451,9 +456,10 @@ const readFillPages = (
   })
 
 export const makeFeePageReader = () => {
-  let hints: readonly string[] = []
+  const hints = Ref.makeUnsafe<readonly string[]>([])
   return (read: BrokerReadShape) =>
     Effect.gen(function* () {
+      const currentHints = yield* Ref.get(hints)
       const rows: Observed<FeeActivity>[] = []
       const ids = new Set<string>()
       const cursors: string[] = []
@@ -487,11 +493,11 @@ export const makeFeePageReader = () => {
             }
             return next
           }),
-        hints,
+        currentHints,
         feePageConcurrency,
         true,
       )
-      hints = cursors
+      yield* Ref.set(hints, cursors)
       return rows
     })
 }
@@ -642,7 +648,7 @@ const decideStableHistoryWithHash = (
                       ? FillActivityRelation.BelowOrder
                       : FillActivityRelation.AboveOrder,
                   orderRole: isLeg ? FillMismatchOrderRole.Leg : FillMismatchOrderRole.Order,
-                  orderStatus: member.status,
+                  orderStatus: alpacaOrderStatusToContract(member.status),
                 },
               },
             }),

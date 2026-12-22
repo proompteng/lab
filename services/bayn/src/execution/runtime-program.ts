@@ -267,6 +267,70 @@ export const submitTransmissionMachine = setup({
   },
 })
 
+type ProtectionCancelEvent =
+  | { readonly type: 'NOT_ELIGIBLE' }
+  | { readonly type: 'ACCEPTED_DURABLE' }
+  | { readonly type: 'NEW_COMMAND' }
+  | { readonly type: 'VERIFY_WORKING_ORDER' }
+  | { readonly type: 'PENDING_UNKNOWN' }
+  | { readonly type: 'READBACK_SUCCEEDED' }
+  | { readonly type: 'READBACK_FAILED' }
+  | { readonly type: 'CANCEL_RETURNED' }
+  | { readonly type: 'CANCEL_FAILED' }
+  | { readonly type: 'RECEIPT_ACCEPTED' }
+  | { readonly type: 'RECEIPT_PENDING_UNKNOWN' }
+  | { readonly type: 'RECEIPT_FAILED' }
+
+export const protectionCancelMachine = setup({
+  types: { events: {} as ProtectionCancelEvent },
+}).createMachine({
+  id: 'protectionCancel',
+  initial: 'Admitting',
+  states: {
+    Admitting: {
+      on: {
+        NOT_ELIGIBLE: 'NotEligible',
+        ACCEPTED_DURABLE: 'AcceptedDurable',
+        NEW_COMMAND: 'CancelingBroker',
+        VERIFY_WORKING_ORDER: 'VerifyingWorkingOrder',
+        PENDING_UNKNOWN: 'PendingUnknown',
+      },
+    },
+    VerifyingWorkingOrder: {
+      on: {
+        READBACK_SUCCEEDED: 'Readmitting',
+        READBACK_FAILED: 'PendingUnknown',
+      },
+    },
+    Readmitting: {
+      on: {
+        NOT_ELIGIBLE: 'NotEligible',
+        ACCEPTED_DURABLE: 'AcceptedDurable',
+        NEW_COMMAND: 'CancelingBroker',
+        PENDING_UNKNOWN: 'PendingUnknown',
+      },
+    },
+    CancelingBroker: {
+      on: {
+        CANCEL_RETURNED: 'RecordingReceipt',
+        CANCEL_FAILED: 'Failed',
+      },
+    },
+    RecordingReceipt: {
+      on: {
+        RECEIPT_ACCEPTED: 'AcceptedFresh',
+        RECEIPT_PENDING_UNKNOWN: 'PendingUnknown',
+        RECEIPT_FAILED: 'Failed',
+      },
+    },
+    NotEligible: { type: 'final' },
+    AcceptedDurable: { type: 'final' },
+    AcceptedFresh: { type: 'final' },
+    PendingUnknown: { type: 'final' },
+    Failed: { type: 'final' },
+  },
+})
+
 export const authorizeFinalBrokerSubmit = <A, E, R>(
   authority: MutationExecutionAuthority,
   intent: Intent,
@@ -521,63 +585,81 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       exitTarget: JevExitTarget | undefined,
       reanchor?: boolean,
     ) =>
-      dependencies.brokerStateCache.invalidate.pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const observedAt = yield* dependencies.currentUtcInstant
-            let admission = yield* dependencies.intentStore.beginProtectionCancel(
-              intentId,
-              brokerOrderId,
-              observedAt,
-              exitTarget,
-              reanchor,
+      Effect.gen(function* () {
+        let state = initialTransition(protectionCancelMachine)[0]
+        const transition = (event: ProtectionCancelEvent) => {
+          state = getNextSnapshot(protectionCancelMachine, state, event)
+        }
+        const observedAt = yield* dependencies.currentUtcInstant
+        let admission = yield* dependencies.intentStore.beginProtectionCancel(
+          intentId,
+          brokerOrderId,
+          observedAt,
+          exitTarget,
+          reanchor,
+        )
+        if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
+          transition({ type: 'VERIFY_WORKING_ORDER' })
+          // No SQL lease spans this network read. A child lookup may omit its verified parent.
+          const { parentBrokerOrderId } = admission.verifyWorkingOrder
+          const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+          const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+          if (Result.isFailure(read)) {
+            transition({ type: 'READBACK_FAILED' })
+            return { _tag: 'PendingUnknown', command: admission.command } as const
+          }
+          transition({ type: 'READBACK_SUCCEEDED' })
+          const { value, evidence } = read.success
+          const retryObservedAt = yield* dependencies.currentUtcInstant
+          admission = yield* dependencies.intentStore.beginProtectionCancel(
+            intentId,
+            brokerOrderId,
+            retryObservedAt,
+            exitTarget,
+            reanchor,
+            {
+              requestedAt: admission.command.requestedAt,
+              startedAt: observedAt,
+              read: {
+                evidence,
+                value:
+                  parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                    ? { ...value, parentBrokerOrderId }
+                    : value,
+              },
+            },
+          )
+        }
+        switch (admission._tag) {
+          case 'NotEligible':
+            transition({ type: 'NOT_ELIGIBLE' })
+            return { _tag: 'NotEligible' } as const
+          case 'PendingUnknown':
+            transition({ type: 'PENDING_UNKNOWN' })
+            return admission
+          case 'Accepted':
+            transition({ type: 'ACCEPTED_DURABLE' })
+            return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
+          case 'New': {
+            transition({ type: 'NEW_COMMAND' })
+            const receipt = yield* dependencies.brokerStateCache.invalidate.pipe(
+              Effect.andThen(defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)),
+              Effect.ensuring(dependencies.brokerStateCache.invalidate),
+              Effect.tapError(() => Effect.sync(() => transition({ type: 'CANCEL_FAILED' }))),
             )
-            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
-              // No SQL lease spans this network read. A child lookup may omit its verified parent.
-              const { parentBrokerOrderId } = admission.verifyWorkingOrder
-              const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
-              const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
-              if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
-              const { value, evidence } = read.success
-              admission = yield* dependencies.intentStore.beginProtectionCancel(
-                intentId,
-                brokerOrderId,
-                observedAt,
-                exitTarget,
-                reanchor,
-                {
-                  requestedAt: admission.command.requestedAt,
-                  read: {
-                    evidence,
-                    value:
-                      parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
-                        ? { ...value, parentBrokerOrderId }
-                        : value,
-                  },
-                },
-              )
+            transition({ type: 'CANCEL_RETURNED' })
+            const accepted = yield* dependencies.intentStore
+              .recordProtectionCancelAccepted(admission.command, receipt)
+              .pipe(Effect.tapError(() => Effect.sync(() => transition({ type: 'RECEIPT_FAILED' }))))
+            if (accepted._tag === 'Accepted') {
+              transition({ type: 'RECEIPT_ACCEPTED' })
+              return { _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const
             }
-            switch (admission._tag) {
-              case 'NotEligible':
-                return { _tag: 'NotEligible' } as const
-              case 'PendingUnknown':
-                return admission
-              case 'Accepted':
-                return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
-              case 'New': {
-                const receipt = yield* defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)
-                const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(
-                  admission.command,
-                  receipt,
-                )
-                return accepted._tag === 'Accepted'
-                  ? ({ _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const)
-                  : accepted
-              }
-            }
-          }),
-        ),
-      ),
+            transition({ type: 'RECEIPT_PENDING_UNKNOWN' })
+            return accepted
+          }
+        }
+      }),
     cancel: (
       intentId: string,
       consistencyDelayMs: number,

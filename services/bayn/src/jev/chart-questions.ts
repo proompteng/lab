@@ -1,5 +1,7 @@
 import { Result } from 'effect'
 
+import { createBoundedLruMap } from '../lru'
+
 import {
   hasEquityShortProtocol,
   hasCompositeEntryProtocol,
@@ -150,7 +152,7 @@ interface CachedChartRequestEntry {
 }
 
 const CHART_REQUEST_CACHE_MAX_ENTRIES = 512
-const chartRequestCache = new Map<string, CachedChartRequestEntry>()
+const chartRequestCache = createBoundedLruMap<string, CachedChartRequestEntry>(CHART_REQUEST_CACHE_MAX_ENTRIES)
 
 const sameVisualBars = (left: NativeChartEvidence['bars'], right: NativeChartEvidence['bars']): boolean => {
   if (left.length !== right.length) return false
@@ -181,11 +183,10 @@ const getCachedChartRequest = (
   chart: NativeChartEvidence,
   checkBars: boolean,
 ): CachedChartRequestEntry['prepared'] | undefined => {
-  const entry = chartRequestCache.get(key)
+  const entry = chartRequestCache.peek(key)
   if (entry === undefined) return undefined
   if (entry.image !== chart.image) return undefined
   if (checkBars && (entry.bars === null || !sameVisualBars(entry.bars, chart.bars))) return undefined
-  chartRequestCache.delete(key)
   chartRequestCache.set(key, entry)
   return entry.prepared
 }
@@ -196,11 +197,6 @@ const setCachedChartRequest = (
   prepared: CachedChartRequestEntry['prepared'],
   storeBars: boolean,
 ): void => {
-  if (chartRequestCache.has(key)) chartRequestCache.delete(key)
-  else if (chartRequestCache.size >= CHART_REQUEST_CACHE_MAX_ENTRIES) {
-    const oldest = chartRequestCache.keys().next().value
-    if (oldest !== undefined) chartRequestCache.delete(oldest)
-  }
   chartRequestCache.set(key, {
     image: chart.image,
     bars: storeBars ? chart.bars.map((bar) => ({ ...bar })) : null,

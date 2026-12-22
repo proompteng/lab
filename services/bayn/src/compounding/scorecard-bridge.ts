@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 
 import { IsoDateSchema } from '../schemas'
-import { floorDiv } from '../system-assessment/sequential-confidence'
+import { floorDiv } from '../stats/sequential-confidence'
 import { COMPOUNDING_SCALE } from './kernel'
 import type { ShadowSession } from './shadow-advisor'
 

@@ -38,8 +38,6 @@ resources:
 - research-worker.yaml
 - daily-sleeves-worker.yaml
 - daily-sleeves-networkpolicy.yaml
-- retained-daily-sleeve-receipts.yaml
-- opencode-retained-state.yaml
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
 - research-writer-networkpolicy.yaml
@@ -57,10 +55,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:676190c8b6525615c95f5658aed5ba82f972ec892619f061237e7c0b6300a179
+  digest: sha256:2c06cafb66434ea4bb0dba1eea65c5161797825c5d8373717bf17bd4eb463c3d
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:3b859eb68180902b436c60cf11a4fff602f239e2b58f5f92c1646c6e5b39938b
+  digest: sha256:4034b608b814c28943a03239483aac245ef8d9845e5b120a8db5558b9d29d20e
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:d336f17b9cad1f1055adb1e28523b8b4faaaf50820b6a61e6750c6af6c6c9853
+  digest: sha256:5874c6b0438d205d35eca89954afd9145bd0356e8bdece7254f1fdf67e94de9c

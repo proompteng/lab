@@ -18,19 +18,15 @@ import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import {
-  AssetClass,
-  MarketCalendarResponseSchema,
-  OrderType,
-  RetainedAssetResponseSchema,
-} from '../broker/alpaca/model'
+import { AssetClass, MarketCalendarResponseSchema, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import { alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
 import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
 import { resolveExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { researchCapitalGrantGenerationFromRow } from '../db/execution-store/authority-shared'
-import { decodeAuthorityGenerationRows } from '../db/execution-store/rows'
+import { decodeAuthorityGenerationRows } from '../execution/store-rows'
 import { readSystemDecisionAdmissions, readSystemMutationEvidence } from '../system-assessment/capture-queries'
 import { readSystemProtectionIntents } from '../system-assessment/execution-capture'
 import { causeSummary } from '../broker/alpaca-mutations/model'
@@ -129,7 +125,7 @@ import type { RuntimeConfig } from '../config/model'
 import type { RecordAutonomousCyclePass } from '../app'
 import { operationalError, type OperationalError } from '../errors'
 import { postgresMigrations } from '../db/postgres-migrations'
-import { ReconciliationStatus } from '../execution/contracts'
+import { OrderType, ReconciliationStatus } from '../execution/contracts'
 import type { ReconciliationMetrics } from '../simulation-reconciliation/broker-model'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { decodeExecutionCycleClosureResult } from '../db/execution-cycle-closure'
@@ -166,7 +162,7 @@ export const equityStopEvidenceIssues = (
   orders.some(
     ({ order }) =>
       order.assetClass === AssetClass.UsEquity &&
-      order.orderType === OrderType.StopLimit &&
+      alpacaOrderTypeToContract(order.orderType) === OrderType.StopLimit &&
       order.firstArrivedAt !== undefined &&
       (through === undefined || order.firstArrivedAt <= through),
   )

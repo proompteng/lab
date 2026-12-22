@@ -21,7 +21,7 @@ import {
   jevUniverse,
   v52EquityOnlyJevMarketProfiles,
 } from './markets'
-import { hasRiskSymmetryProtocol, isJevProtocolV48, isJevProtocolV59 } from './protocol-features'
+import { hasRiskSymmetryProtocol, isJevProtocolV59 } from './protocol-features'
 import {
   JevProtocolSchema,
   RegisteredJevProtocolSchema,
@@ -79,18 +79,6 @@ import {
   v56MaximumSymbolWeight,
   v57EquityPolicyHash,
 } from './v47-equity-policy'
-import {
-  v48DeterministicCoreProtocolDocument,
-  type V48DeterministicCoreProtocol,
-} from './v48-deterministic-core-policy'
-
-export {
-  makeV48DeterministicCoreProtocol,
-  v48DeterministicCoreIdentity,
-  v48DeterministicCoreProtocolDocument,
-  V48DeterministicCoreProtocolSchema,
-  type V48DeterministicCoreProtocol,
-} from './v48-deterministic-core-policy'
 
 export {
   isJevProtocolV45,
@@ -101,7 +89,6 @@ export {
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
   hasVerifiedStopProtocol,
-  isJevProtocolV48,
   isJevProtocolV51,
   isJevProtocolV52,
   isJevProtocolV52OrNewer,
@@ -152,10 +139,7 @@ export {
   type JevProtocolMaterial,
 } from './retained-protocol-schemas'
 
-export const usesJevOnlyInference = (
-  protocol: Pick<JevProtocolMaterial | V48DeterministicCoreProtocol, 'schemaVersion'>,
-) =>
-  isJevProtocolV48(protocol) ||
+export const usesJevOnlyInference = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
   hasRiskSymmetryProtocol(protocol) ||
   protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
@@ -391,7 +375,6 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v45': retainedJevProtocolV45Document,
   'bayn.jev.protocol.v46': retainedJevProtocolV46Document,
   'bayn.jev.protocol.v47': retainedJevProtocolV47Document,
-  'bayn.jev.protocol.v48': v48DeterministicCoreProtocolDocument,
   'bayn.jev.protocol.v49': retainedJevProtocolV49Document,
   'bayn.jev.protocol.v50': defaultJevProtocolDocument,
   'bayn.jev.protocol.v51': candidateJevProtocolV51Document,
@@ -450,9 +433,6 @@ export const decodeChartJevProtocol = (input: unknown) =>
 export function decodeJevProtocol<T extends Pick<JevProtocol, 'schemaVersion'>>(
   input: T,
 ): Result.Result<JevProtocol, JevContractError>
-export function decodeJevProtocol<T extends Pick<V48DeterministicCoreProtocol, 'schemaVersion'>>(
-  input: T,
-): Result.Result<V48DeterministicCoreProtocol, JevContractError>
 export function decodeJevProtocol(input: unknown): Result.Result<RegisteredJevProtocol, JevContractError>
 export function decodeJevProtocol(input: unknown) {
   return Schema.decodeUnknownResult(

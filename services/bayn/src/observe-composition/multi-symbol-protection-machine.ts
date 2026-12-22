@@ -1,10 +1,14 @@
 import { assign, getNextSnapshot, initialTransition, setup } from 'xstate'
 
+import { type Order as BrokerOrder } from '../broker/alpaca/model'
 import {
-  OrderStatus as BrokerOrderStatus,
-  OrderType as BrokerOrderType,
-  type Order as BrokerOrder,
-} from '../broker/alpaca/model'
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  isAlpacaActiveRawOrderStatus,
+  isAlpacaHeldOrderStatus,
+  isAlpacaPendingCancelOrderStatus,
+  isAlpacaPendingReplaceOrderStatus,
+} from '../broker/alpaca/wire-adapters'
 import { OrderStatus, OrderType, type Order } from '../execution/contracts'
 import { JevExitReason, type JevExitTarget } from '../jev/exit'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
@@ -37,11 +41,6 @@ type BracketLegEvent = {
   readonly facts: BracketLegObservation
 }
 
-const isActiveRawOrderStatus = (status: BrokerOrderStatus): boolean =>
-  status === BrokerOrderStatus.New ||
-  status === BrokerOrderStatus.PartiallyFilled ||
-  status === BrokerOrderStatus.Accepted
-
 export const observeBracketLegEvidence = (input: {
   readonly open: readonly Order[]
   readonly ownerIntentId: string
@@ -51,22 +50,22 @@ export const observeBracketLegEvidence = (input: {
   const { open, ownerIntentId, bracketParent, rawParent } = input
   const openIds = new Set(open.map((order) => order.brokerOrderId))
   const rawOpenLegs = (rawParent?.legs ?? []).filter((leg) => openIds.has(leg.brokerOrderId))
-  const rawProfit = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.Limit)
-  const rawStop = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.StopLimit)
+  const rawProfit = rawOpenLegs.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
+  const rawStop = rawOpenLegs.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
   const openProfit = open.find((order) => order.intentId === ownerIntentId && order.orderType === OrderType.Limit)
   const openStop = open.find((order) => order.intentId === ownerIntentId && order.orderType === OrderType.StopLimit)
   const parentNotFilled =
     (bracketParent !== undefined && bracketParent.status !== OrderStatus.Filled) ||
-    (rawParent !== undefined && rawParent.status !== BrokerOrderStatus.Filled)
+    (rawParent !== undefined && alpacaOrderStatusToContract(rawParent.status) !== OrderStatus.Filled)
   const hasRawOpenLegs = rawParent !== undefined && rawOpenLegs.length === open.length
-  const rawProfitHeld = rawProfit?.status === BrokerOrderStatus.Held
-  const rawAllOpenLegsHeld = hasRawOpenLegs && rawOpenLegs.every((leg) => leg.status === BrokerOrderStatus.Held)
-  const rawLegPendingCancel = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingCancel)
-  const rawLegPendingReplace = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingReplace)
+  const rawProfitHeld = rawProfit !== undefined && isAlpacaHeldOrderStatus(rawProfit.status)
+  const rawAllOpenLegsHeld = hasRawOpenLegs && rawOpenLegs.every((leg) => isAlpacaHeldOrderStatus(leg.status))
+  const rawLegPendingCancel = rawOpenLegs.some((leg) => isAlpacaPendingCancelOrderStatus(leg.status))
+  const rawLegPendingReplace = rawOpenLegs.some((leg) => isAlpacaPendingReplaceOrderStatus(leg.status))
   const rawProfitNonActivePending =
-    rawProfit !== undefined && !rawProfitHeld && !isActiveRawOrderStatus(rawProfit.status)
+    rawProfit !== undefined && !rawProfitHeld && !isAlpacaActiveRawOrderStatus(rawProfit.status)
   const rawStopNonActivePending =
-    rawStop !== undefined && rawStop.status !== BrokerOrderStatus.Held && !isActiveRawOrderStatus(rawStop.status)
+    rawStop !== undefined && !isAlpacaHeldOrderStatus(rawStop.status) && !isAlpacaActiveRawOrderStatus(rawStop.status)
   return {
     openLegCount: open.length,
     hasOpenStop: openStop !== undefined,

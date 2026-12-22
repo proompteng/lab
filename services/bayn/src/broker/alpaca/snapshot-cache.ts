@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
+import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import { makeFeePageReader, readBrokerSnapshotOnce } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
@@ -629,11 +630,84 @@ export const makeBrokerPageHints = () => ({
   readFeePages: makeFeePageReader(),
 })
 
+type SnapshotHistoryCacheContext = {
+  readonly hasVerifiedFees: boolean
+}
+
+type SnapshotHistoryCacheEvent =
+  | { readonly type: 'START_CAPTURE'; readonly generationContinuous: boolean }
+  | { readonly type: 'REUSE_VALIDATED' }
+  | { readonly type: 'HISTORY_CHANGED'; readonly feeVersionChanged: boolean }
+  | { readonly type: 'FEES_VERIFIED' }
+  | { readonly type: 'CAPTURE_SETTLED' }
+  | { readonly type: 'CAPTURE_FAILED' }
+  | { readonly type: 'RESET' }
+
+export const snapshotHistoryCacheMachine = setup({
+  types: { context: {} as SnapshotHistoryCacheContext, events: {} as SnapshotHistoryCacheEvent },
+  guards: {
+    isGenerationContinuous: ({ event }) => event.type === 'START_CAPTURE' && event.generationContinuous,
+    isFeeVersionChanged: ({ event }) => event.type === 'HISTORY_CHANGED' && event.feeVersionChanged,
+  },
+  actions: {
+    clearVerifiedFees: assign({ hasVerifiedFees: () => false }),
+    markFeesVerified: assign({ hasVerifiedFees: () => true }),
+  },
+}).createMachine({
+  id: 'snapshotHistoryCache',
+  context: { hasVerifiedFees: false },
+  initial: 'Cold',
+  states: {
+    Cold: {
+      on: {
+        START_CAPTURE: { target: 'CapturingFull', actions: 'clearVerifiedFees' },
+      },
+    },
+    Warm: {
+      on: {
+        START_CAPTURE: [
+          { guard: 'isGenerationContinuous', target: 'Validating' },
+          { target: 'CapturingFull', actions: 'clearVerifiedFees' },
+        ],
+        RESET: { target: 'Cold', actions: 'clearVerifiedFees' },
+      },
+    },
+    Validating: {
+      on: {
+        REUSE_VALIDATED: { target: 'CapturingIncremental' },
+        HISTORY_CHANGED: [
+          { guard: 'isFeeVersionChanged', target: 'CapturingFull', actions: 'clearVerifiedFees' },
+          { target: 'CapturingFull' },
+        ],
+        CAPTURE_FAILED: { target: 'Cold', actions: 'clearVerifiedFees' },
+      },
+    },
+    CapturingFull: {
+      on: {
+        FEES_VERIFIED: { target: 'CapturingFull', actions: 'markFeesVerified' },
+        CAPTURE_SETTLED: { target: 'Warm' },
+        CAPTURE_FAILED: { target: 'Cold', actions: 'clearVerifiedFees' },
+      },
+    },
+    CapturingIncremental: {
+      on: {
+        FEES_VERIFIED: { target: 'CapturingIncremental', actions: 'markFeesVerified' },
+        CAPTURE_SETTLED: { target: 'Warm' },
+        CAPTURE_FAILED: { target: 'Cold', actions: 'clearVerifiedFees' },
+      },
+    },
+  },
+})
+
 export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
   pages: ReturnType<typeof makeBrokerPageHints> = makeBrokerPageHints(),
 ) {
   const permit = yield* Semaphore.make(1)
   const { readFeePages } = pages
+  let cacheState: SnapshotFrom<typeof snapshotHistoryCacheMachine> = initialTransition(snapshotHistoryCacheMachine)[0]
+  const sendCache = (event: SnapshotHistoryCacheEvent) => {
+    cacheState = getNextSnapshot(snapshotHistoryCacheMachine, cacheState, event)
+  }
   let previous:
     | {
         readonly history: BrokerHistory
@@ -645,6 +719,10 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
+  const clearCache = () => {
+    previous = undefined
+    verifiedFees = undefined
+  }
   return (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
@@ -661,13 +739,13 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
           capturedHistoryHash = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
-          if (
+          const generationContinuous =
             previous !== undefined &&
-            (previous.completedAt > startedAt ||
-              previous.completedAt > now ||
-              ticket.generation !== previous.generation + 1)
-          )
-            previous = undefined
+            previous.completedAt <= startedAt &&
+            previous.completedAt <= now &&
+            ticket.generation === previous.generation + 1
+          sendCache({ type: 'START_CAPTURE', generationContinuous })
+          if (!generationContinuous) clearCache()
           const accountActivity = fresh.accountActivity
           const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
@@ -683,7 +761,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                   _tag: 'Complete',
                   read: Effect.gen(function* () {
                     const cut = yield* accountActivity
-                    if (verifiedFees?.feeVersion === cut.feeVersion)
+                    if (cacheState.context.hasVerifiedFees && verifiedFees?.feeVersion === cut.feeVersion)
                       return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
                     if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
                     const fees = yield* readFeePages(fresh)
@@ -695,7 +773,10 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                         undefined,
                         BrokerPollFailureReason.SnapshotRejected,
                       )
-                    if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    if (pendingCashFeeCount === 0) {
+                      verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                      sendCache({ type: 'FEES_VERIFIED' })
+                    }
                     sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
                     return { cut: confirmed, ...sampledFees }
                   }),
@@ -726,24 +807,37 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     }),
                   } as const)
                 : undefined
-          if (previous !== undefined) {
+          if (previous !== undefined && cacheState.matches('Validating')) {
             if (accountActivity === undefined) {
               const latest = yield* fresh.fillActivities({ pageSize: 1, direction: SortDirection.Descending })
-              if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) previous = undefined
-              else if (retainedFeeWitnesses !== undefined) {
+              if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) {
+                previous = undefined
+                sendCache({ type: 'HISTORY_CHANGED', feeVersionChanged: false })
+              } else if (retainedFeeWitnesses !== undefined) {
                 const witnesses = yield* retainedFeeWitnesses
-                if (previous.retainedFeeVersion !== witnesses.feeVersion) previous = undefined
+                if (previous.retainedFeeVersion !== witnesses.feeVersion) {
+                  previous = undefined
+                  sendCache({ type: 'HISTORY_CHANGED', feeVersionChanged: true })
+                } else {
+                  sendCache({ type: 'REUSE_VALIDATED' })
+                }
+              } else {
+                sendCache({ type: 'REUSE_VALIDATED' })
               }
             } else {
               const cut = yield* accountActivity
-              if (
-                verifiedFees?.feeVersion !== cut.feeVersion ||
-                previous.latestFillId !== (cut.fills.at(-1)?.value.activityId ?? null)
-              )
+              const feeVersionChanged =
+                !cacheState.context.hasVerifiedFees || verifiedFees?.feeVersion !== cut.feeVersion
+              if (feeVersionChanged || previous.latestFillId !== (cut.fills.at(-1)?.value.activityId ?? null)) {
                 previous = undefined
+                if (feeVersionChanged) verifiedFees = undefined
+                sendCache({ type: 'HISTORY_CHANGED', feeVersionChanged })
+              } else {
+                sendCache({ type: 'REUSE_VALIDATED' })
+              }
             }
           }
-          yield* Effect.annotateCurrentSpan('broker.history.reused', previous !== undefined)
+          yield* Effect.annotateCurrentSpan('broker.history.reused', cacheState.matches('CapturingIncremental'))
           const value = yield* Effect.all(
             {
               // Restart unstable cuts through the owner, with a new durable ticket and the existing quota wait.
@@ -790,19 +884,22 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 pages.orders = capturedOrderPageCursors
               }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
-              previous =
-                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined
-                  ? {
-                      history: exit.value.snapshot.history,
-                      historyHash: capturedHistoryHash,
-                      completedAt: exit.value.completedAt,
-                      generation: ticket.generation,
-                      latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
-                      ...(capturedRetainedFeeVersion === undefined
-                        ? {}
-                        : { retainedFeeVersion: capturedRetainedFeeVersion }),
-                    }
-                  : undefined
+              if (Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined) {
+                previous = {
+                  history: exit.value.snapshot.history,
+                  historyHash: capturedHistoryHash,
+                  completedAt: exit.value.completedAt,
+                  generation: ticket.generation,
+                  latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
+                  ...(capturedRetainedFeeVersion === undefined
+                    ? {}
+                    : { retainedFeeVersion: capturedRetainedFeeVersion }),
+                }
+                sendCache({ type: 'CAPTURE_SETTLED' })
+              } else {
+                clearCache()
+                sendCache({ type: 'CAPTURE_FAILED' })
+              }
             }),
           ),
         ),

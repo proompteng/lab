@@ -11,7 +11,7 @@ import {
   type StagedDispatchClaim,
   type StagedTerminalReceipt,
   type BaseStartEvidence,
-} from './staged-checkpoint'
+} from './staged-checkpoint-schema'
 import { type ChartAssessments, type ChartAssessmentsMaterial } from './chart-assessments'
 import { assessPreparedChart, makeInitialChartStageRequest } from './staged-chart-questions'
 import type { JevInference } from './client'

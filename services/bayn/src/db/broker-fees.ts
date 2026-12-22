@@ -19,7 +19,7 @@ import {
   type StoredBrokerFee,
 } from '../accounting/broker-fees'
 import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
-import { ReconciliationStoreError } from './reconciliation'
+import { ReconciliationStoreError } from './reconciliation/types'
 import { readOpeningCash } from './account-baseline'
 import { readFeeAccruals, postFeeAccrualsTracked, type FeeAccrualRecords } from './fee-accruals'
 import {
@@ -30,7 +30,7 @@ import {
   valuesDeepEqual,
   type BoundedLruMap,
   type ReconciliationTableFingerprints,
-} from './reconciliation-cache'
+} from '../reconciliation/cache'
 
 type Identity = { readonly clusterId: bigint; readonly ledger: number }
 type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never

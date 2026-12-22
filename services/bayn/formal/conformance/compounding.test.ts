@@ -14,8 +14,6 @@ import {
   stepMultiplicativeWealthNet,
 } from '../../src/compounding/kernel'
 import { allocateMetaPortfolio, updateSleeveScoreLogGradientMicros } from '../../src/compounding/meta-allocator'
-import { planNoiseAreaEntries, planNoiseAreaProtection } from '../../src/strategy/etf-noise-area/exit-plan'
-import { defaultEtfNoiseAreaPolicy } from '../../src/strategy/etf-noise-area/policy'
 import { formalModelExecutable, runFormalModel } from '../../src/system-assessment/formal-model.test-support'
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe
@@ -146,34 +144,7 @@ formal('compounding kernel and active production strategies conform to Lean', ()
     expect(leaned).toEqual(allRequests.map((row) => row.expected))
   })
 
-  test('etf-noise-area collar/budget and protection-close-basis conform to Bayn.ActiveStrategies', () => {
-    const policy = defaultEtfNoiseAreaPolicy
-    const plans = Result.getOrThrow(
-      planNoiseAreaEntries({
-        policy,
-        signals: [
-          {
-            _tag: 'LongBreakout',
-            symbol: 'QQQ',
-            checkpointAt: '2026-04-06T14:00:00.000Z',
-            flattenAt: '2026-04-06T19:55:00.000Z',
-            referencePriceMicros: 500_000_000n,
-            sessionOpenPriceMicros: 498_000_000n,
-            atr14Micros: 6_000_000n,
-          },
-        ],
-        capitalBudgetMicros: 50_000_000_000n,
-        usedGrossMicros: 0n,
-      }),
-    )
-    const entry = plans[0]
-    if (entry === undefined) throw new Error('Expected ETF noise-area entry plan')
-    const protection = Result.getOrThrow(planNoiseAreaProtection(policy, entry, entry.limitPriceMicros))
-    const stopMicros = protection.stopPriceMicros
-    const minCollarBps = BigInt(policy.minimumStopLimitCollarBps)
-    const maxCollarBps = BigInt(policy.maximumStopLimitCollarBps)
-    const atrMultipleBps = BigInt(policy.stopLimitAtrMultiple * 10_000)
-
+  test('protection-close-basis conforms to Bayn.ActiveStrategies', () => {
     const closeCases = [
       { inventory: 5_000_000_000n, side: OrderSide.Sell, quantity: 5_000_000_000n },
       { inventory: 5_000_000_000n, side: OrderSide.Buy, quantity: 1_000_000_000n },
@@ -211,168 +182,17 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       return { reduces, postInventory: postInventory.toString() }
     })
 
-    const shortCrossingPlans = Result.getOrThrow(
-      planNoiseAreaEntries({
-        policy,
-        signals: [
-          {
-            _tag: 'ShortBreakout',
-            symbol: 'QQQ',
-            checkpointAt: '2026-04-06T14:00:00.000Z',
-            flattenAt: '2026-04-06T19:55:00.000Z',
-            referencePriceMicros: 999_750n,
-            sessionOpenPriceMicros: 1_005_000n,
-            atr14Micros: 100n,
-          },
-        ],
-        capitalBudgetMicros: 50_000_000_000n,
-        usedGrossMicros: 0n,
-      }),
-    )
-    const shortCrossingEntry = shortCrossingPlans[0]
-    if (shortCrossingEntry === undefined) throw new Error('Expected sub-dollar short QQQ entry plan')
-    const shortCrossingProtection = Result.getOrThrow(planNoiseAreaProtection(policy, shortCrossingEntry, 999_750n))
-    expect(shortCrossingProtection.stopPriceMicros).toBe(999_900n)
-    expect(shortCrossingProtection.stopLimitPriceMicros).toBe(1_000_000n)
-
-    const longCrossingPlans = Result.getOrThrow(
-      planNoiseAreaEntries({
-        policy,
-        signals: [
-          {
-            _tag: 'LongBreakout',
-            symbol: 'QQQ',
-            checkpointAt: '2026-04-06T14:00:00.000Z',
-            flattenAt: '2026-04-06T19:55:00.000Z',
-            referencePriceMicros: 1_010_000n,
-            sessionOpenPriceMicros: 1_000_000n,
-            atr14Micros: 10_000n,
-          },
-        ],
-        capitalBudgetMicros: 50_000_000_000n,
-        usedGrossMicros: 0n,
-      }),
-    )
-    const longCrossingEntry = longCrossingPlans[0]
-    if (longCrossingEntry === undefined) throw new Error('Expected $1-crossing long QQQ entry plan')
-    const longCrossingProtection = Result.getOrThrow(planNoiseAreaProtection(policy, longCrossingEntry, 1_015_000n))
-    expect(longCrossingProtection.stopPriceMicros).toBe(1_000_000n)
-    expect(longCrossingProtection.stopLimitPriceMicros).toBe(995_000n)
-
-    const leaned = runFormalModel([
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaCollar',
-        stopPriceMicros: stopMicros.toString(),
-        atr14Micros: entry.atr14Micros.toString(),
-        minCollarBps: minCollarBps.toString(),
-        maxCollarBps: maxCollarBps.toString(),
-        atrMultipleBps: atrMultipleBps.toString(),
-      },
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaAlpacaStopLimit',
-        long: true,
-        stopPriceMicros: stopMicros.toString(),
-        atr14Micros: entry.atr14Micros.toString(),
-        minCollarBps: minCollarBps.toString(),
-        maxCollarBps: maxCollarBps.toString(),
-        atrMultipleBps: atrMultipleBps.toString(),
-        bpsScale: '10000',
-      },
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaAlpacaStopLimit',
-        long: true,
-        stopPriceMicros: '101990000',
-        atr14Micros: '1000000',
-        minCollarBps: '50',
-        maxCollarBps: '150',
-        atrMultipleBps: '2500',
-        bpsScale: '10000',
-      },
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaAlpacaStopLimit',
-        long: false,
-        stopPriceMicros: shortCrossingProtection.stopPriceMicros.toString(),
-        atr14Micros: '100',
-        minCollarBps: '50',
-        maxCollarBps: '150',
-        atrMultipleBps: '2500',
-        bpsScale: '10000',
-      },
-      {
-        operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaAlpacaStopLimit',
-        long: true,
-        stopPriceMicros: longCrossingProtection.stopPriceMicros.toString(),
-        atr14Micros: '10000',
-        minCollarBps: '50',
-        maxCollarBps: '150',
-        atrMultipleBps: '2500',
-        bpsScale: '10000',
-      },
-      ...closeCases.map(({ inventory, side, quantity }) => ({
+    const leaned = runFormalModel(
+      closeCases.map(({ inventory, side, quantity }) => ({
         operation: 'activeStrategyInvariants',
         kind: 'signedCloseReducesExposure',
         inventory: inventory.toString(),
         side,
         quantity: quantity.toString(),
       })),
-    ])
-
-    const expectedCollar =
-      stopMicros * maxCollarBps <
-      (entry.atr14Micros * atrMultipleBps > stopMicros * minCollarBps
-        ? entry.atr14Micros * atrMultipleBps
-        : stopMicros * minCollarBps)
-        ? stopMicros * maxCollarBps
-        : entry.atr14Micros * atrMultipleBps > stopMicros * minCollarBps
-          ? entry.atr14Micros * atrMultipleBps
-          : stopMicros * minCollarBps
-
-    // Oracle Finding #6 regression: Long QQQ fill $103.49, ATR $1 -> stop $101.99, inward tick limit $101.49 (49.0244 bps, within cap & <1 tick of 50 bps floor)
-    const oraclePlans = Result.getOrThrow(
-      planNoiseAreaEntries({
-        policy,
-        signals: [
-          {
-            _tag: 'LongBreakout',
-            symbol: 'QQQ',
-            checkpointAt: '2026-04-06T14:00:00.000Z',
-            flattenAt: '2026-04-06T19:55:00.000Z',
-            referencePriceMicros: 103_490_000n,
-            sessionOpenPriceMicros: 103_000_000n,
-            atr14Micros: 1_000_000n,
-          },
-        ],
-        capitalBudgetMicros: 50_000_000_000n,
-        usedGrossMicros: 0n,
-      }),
     )
-    const oracleEntry = oraclePlans[0]
-    if (oracleEntry === undefined) throw new Error('Expected QQQ entry plan')
-    const oracleProtection = Result.getOrThrow(planNoiseAreaProtection(policy, oracleEntry, 103_490_000n))
-    expect(oracleProtection.stopPriceMicros).toBe(101_990_000n)
-    expect(oracleProtection.stopLimitPriceMicros).toBe(101_490_000n)
 
-    expect(leaned).toEqual([
-      { collarScaled: expectedCollar.toString() },
-      { stopLimitPriceMicros: protection.stopLimitPriceMicros.toString() },
-      { stopLimitPriceMicros: oracleProtection.stopLimitPriceMicros.toString() },
-      { stopLimitPriceMicros: shortCrossingProtection.stopLimitPriceMicros.toString() },
-      { stopLimitPriceMicros: longCrossingProtection.stopLimitPriceMicros.toString() },
-      ...closeExpected,
-    ])
-    // Verify BOTH ceiling cap AND 1-tick inward-rounding floor bound on quantized executable limit prices
-    const tickMicros = 10_000n
-    const actualCollarMicros = stopMicros - protection.stopLimitPriceMicros
-    expect(actualCollarMicros * 10_000n <= stopMicros * maxCollarBps).toBe(true)
-    expect((actualCollarMicros + tickMicros) * 10_000n >= stopMicros * minCollarBps).toBe(true)
-    const oracleCollar = oracleProtection.stopPriceMicros - oracleProtection.stopLimitPriceMicros
-    expect(oracleCollar * 10_000n <= oracleProtection.stopPriceMicros * maxCollarBps).toBe(true)
-    expect((oracleCollar + tickMicros) * 10_000n >= oracleProtection.stopPriceMicros * minCollarBps).toBe(true)
+    expect(leaned).toEqual(closeExpected)
   })
 
   test('two-tier water-filling meta-allocator weights, residual carry, and log-gradient score updates conform to Bayn.MetaAllocator', () => {

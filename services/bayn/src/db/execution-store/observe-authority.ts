@@ -46,7 +46,7 @@ import {
   decodeDatabaseInstant,
   decodeEnsureAuthorityGenerationInput,
   type AuthorityGenerationRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 export const LEGACY_AUTONOMOUS_OBSERVE_GENERATION_HASH =
   'd290539ec85334d8ce267f98919c139cb382068101042d69b5433832136dc063'

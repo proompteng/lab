@@ -1,28 +1,31 @@
-import { Clock, Config, Data, DateTime, Effect, Redacted, Result, Schedule, Schema } from 'effect'
-import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
+import { Clock, Data, DateTime, Effect, Result, Schedule, type Schema } from 'effect'
+import type { HttpClient } from 'effect/http'
 
-import { MarketCalendarResponseSchema, redactedHeaders } from '@/src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { canonicalHashV1Result } from '@/src/hash'
 import { jevExitEconomicsCandidates } from '@/src/jev/exit-economics'
 import { candidateJevProtocolV53Document } from '@/src/jev/protocol'
 import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
+import {
+  AlpacaDailyBarsPageSchema,
+  AlpacaIntradayBarsPageSchema,
+  AlpacaRestError,
+  alpacaSipEmbargoMs,
+  fetchAlpacaAsset,
+  fetchAlpacaBarsPages,
+  fetchAlpacaCalendar,
+  fetchAlpacaCalendarDays,
+  loadAlpacaRestCredentials,
+  type AlpacaBarsAdjustment,
+  type AlpacaBarsPageOf,
+  type AlpacaRestCredentials,
+} from '@/src/market-data/alpaca-rest'
 import {
   pureEtfCheckpointMinutes,
   pureEtfFullSessionMinimumBars,
   type PriorSessionCheckpointSummary,
   type PriorSessionDailySummary,
 } from '@/src/market-data/intraday/trailing-baseline'
-import {
-  IsoDateSchema,
-  NonNegativeFiniteSchema,
-  NonNegativeIntegerSchema,
-  PositiveFiniteSchema,
-  StrictNonEmptyStringSchema,
-  UtcSourceTimestampSchema,
-  isIsoDate,
-  type IsoDate,
-} from '@/src/schemas'
+import { isIsoDate, type IsoDate } from '@/src/schemas'
 import {
   intradayLimits,
   type IntradayBar,
@@ -42,11 +45,8 @@ const nyTime = (date: string, time: string) =>
     DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
   )
 
-const paperOrigin = 'https://paper-api.alpaca.markets'
-const dataOrigin = 'https://data.alpaca.markets'
 const minuteMs = 60_000
 const openingMinutesLimit = 120
-const barsPageLimit = 10_000
 const maxPages = 64
 
 const oneSymbols: readonly string[] = [...new Set([...openingStocks, ...intradayLimits.benchmarks])]
@@ -56,60 +56,6 @@ const fiveSymbols: readonly string[] = [
 
 const wholeHourUtcPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:00:00(?:\.0+)?Z$/
 const wholeMinuteUtcPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00(?:\.0+)?Z$/
-
-const WallTimeSchema = Schema.String.check(Schema.isPattern(/^(?:[01]\d|2[0-3]):[0-5]\d$/))
-const CalendarResponseSchema = Schema.Array(
-  Schema.Struct({
-    date: IsoDateSchema,
-    open: WallTimeSchema,
-    close: WallTimeSchema,
-  }),
-)
-
-const DailyWireBarSchema = Schema.Struct({
-  t: UtcSourceTimestampSchema,
-  o: PositiveFiniteSchema,
-  h: PositiveFiniteSchema,
-  l: PositiveFiniteSchema,
-  c: PositiveFiniteSchema,
-  v: NonNegativeFiniteSchema,
-  vw: Schema.optionalKey(NonNegativeFiniteSchema),
-  n: Schema.optionalKey(NonNegativeIntegerSchema),
-})
-
-const IntradayWireBarSchema = Schema.Struct({
-  t: UtcSourceTimestampSchema,
-  o: PositiveFiniteSchema,
-  h: PositiveFiniteSchema,
-  l: PositiveFiniteSchema,
-  c: PositiveFiniteSchema,
-  vw: PositiveFiniteSchema,
-  v: PositiveFiniteSchema,
-  n: Schema.optionalKey(NonNegativeIntegerSchema),
-})
-
-const makeBarsPageSchema = <S extends Schema.Top>(barSchema: S) =>
-  Schema.Struct({
-    // Decode with Schema.String so non-symbol keys are never silently dropped as excess properties.
-    bars: Schema.Record(Schema.String, Schema.Array(barSchema)),
-    next_page_token: Schema.NullOr(StrictNonEmptyStringSchema),
-    feed: Schema.optionalKey(StrictNonEmptyStringSchema),
-    adjustment: Schema.optionalKey(StrictNonEmptyStringSchema),
-    timeframe: Schema.optionalKey(StrictNonEmptyStringSchema),
-  })
-
-const DailyBarsPageSchema = makeBarsPageSchema(DailyWireBarSchema)
-const IntradayBarsPageSchema = makeBarsPageSchema(IntradayWireBarSchema)
-
-const AssetResponseSchema = Schema.Struct({
-  symbol: StrictNonEmptyStringSchema,
-  status: StrictNonEmptyStringSchema,
-  class: StrictNonEmptyStringSchema,
-  tradable: Schema.Boolean,
-  marginable: Schema.optionalKey(Schema.Boolean),
-  shortable: Schema.optionalKey(Schema.Boolean),
-  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
-})
 
 export type ShadowMarketStage = 'config' | 'calendar' | 'closes' | 'bars' | 'assets'
 
@@ -154,9 +100,11 @@ const failure = (
     ...(details?.reason === undefined ? {} : { reason: details.reason }),
   })
 
-const isAllowedGetUrl = (url: URL): boolean =>
-  (url.origin === paperOrigin && (url.pathname === '/v2/calendar' || /^\/v2\/assets\/[A-Z]+$/.test(url.pathname))) ||
-  (url.origin === dataOrigin && url.pathname === '/v2/stocks/bars')
+const mapRestError = (stage: ShadowMarketStage, error: AlpacaRestError): ShadowMarketError =>
+  failure(error.reason === 'config' ? 'config' : stage, error.message, {
+    ...(error.status === undefined ? {} : { status: error.status }),
+    ...(error.detail === undefined ? {} : { reason: error.detail }),
+  })
 
 const isWeekdayUtc = (epochMs: number): boolean => {
   const { weekDay } = DateTime.toPartsUtc(DateTime.makeUnsafe(epochMs))
@@ -189,92 +137,13 @@ const validateShadowSession = (day: ShadowSession): Effect.Effect<void, ShadowMa
   return Effect.void
 }
 
-const loadCredentials = Effect.gen(function* () {
-  const key = yield* Config.Redacted('BAYN_ALPACA_KEY_ID').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_KEY_ID')),
-  )
-  const secret = yield* Config.Redacted('BAYN_ALPACA_SECRET_KEY').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_SECRET_KEY')),
-  )
-  if (Redacted.value(key).trim().length === 0 || Redacted.value(secret).trim().length === 0) {
-    return yield* failure('config', 'Alpaca shadow credentials must not be empty')
-  }
-  return { key, secret }
-})
-
-type Credentials = Effect.Success<typeof loadCredentials>
-
-const getJson = <S extends Schema.ConstraintDecoder<unknown, never>>(
-  stage: ShadowMarketStage,
-  credentials: Credentials,
-  url: URL,
-  schema: S,
-) =>
-  Effect.gen(function* () {
-    if (!isAllowedGetUrl(url)) {
-      return yield* failure(stage, 'Blocked request outside the fixed Alpaca GET allowlist')
-    }
-    const http = yield* HttpClient.HttpClient
-    const request = HttpClientRequest.get(url).pipe(
-      HttpClientRequest.acceptJson,
-      HttpClientRequest.setHeader('APCA-API-KEY-ID', Redacted.value(credentials.key)),
-      HttpClientRequest.setHeader('APCA-API-SECRET-KEY', Redacted.value(credentials.secret)),
-    )
-    const response = yield* http
-      .execute(request)
-      .pipe(Effect.mapError((cause) => failure(stage, 'Alpaca HTTP transport failed', { reason: cause.reason._tag })))
-    if (response.status !== 200) {
-      return yield* failure(stage, `Alpaca returned HTTP ${response.status}`, { status: response.status })
-    }
-    const json = yield* response.json.pipe(
-      Effect.mapError((cause) => failure(stage, 'Alpaca response was not valid JSON', { reason: cause.reason._tag })),
-    )
-    return yield* Schema.decodeUnknownEffect(schema)(json).pipe(
-      Effect.mapError((cause) => failure(stage, 'Unexpected Alpaca response shape', { reason: cause.issue._tag })),
-    )
-  }).pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-    Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
-  )
-
-type BarsAdjustment = 'raw' | 'split'
-
-const buildBarsUrl = (params: {
-  readonly symbols: readonly string[]
-  readonly timeframe: '1Day' | '1Min' | '5Min'
-  readonly start: string
-  readonly end: string
-  readonly adjustment: BarsAdjustment
-  readonly pageToken: string | null
-  readonly feed?: 'iex' | 'sip'
-}): URL => {
-  const url = new URL('/v2/stocks/bars', dataOrigin)
-  url.search = new URLSearchParams({
-    symbols: params.symbols.join(','),
-    timeframe: params.timeframe,
-    start: params.start,
-    end: params.end,
-    adjustment: params.adjustment,
-    asof: '-',
-    feed: params.feed ?? 'iex',
-    sort: 'asc',
-    limit: String(barsPageLimit),
-    ...(params.pageToken === null ? {} : { page_token: params.pageToken }),
-  }).toString()
-  return url
-}
-
-interface BarsPageOf<Bar> {
-  readonly bars: Readonly<Record<string, readonly Bar[]>>
-  readonly next_page_token: string | null
-  readonly feed?: string
-  readonly adjustment?: string
-  readonly timeframe?: string
-}
+const loadCredentials: Effect.Effect<AlpacaRestCredentials, ShadowMarketError> = loadAlpacaRestCredentials.pipe(
+  Effect.mapError((error) => mapRestError('config', error)),
+)
 
 const fetchPagedBars = <Bar>(
   stage: 'closes' | 'bars',
-  credentials: Credentials,
+  credentials: AlpacaRestCredentials,
   query: {
     readonly symbols: readonly string[]
     readonly timeframe: '1Day' | '1Min' | '5Min'
@@ -282,49 +151,17 @@ const fetchPagedBars = <Bar>(
     readonly end: string
     readonly feed?: 'iex' | 'sip'
   },
-  schema: Schema.ConstraintDecoder<BarsPageOf<Bar>, never>,
+  schema: Schema.ConstraintDecoder<AlpacaBarsPageOf<Bar>, never>,
   onBar: (symbol: string, bar: Bar) => Effect.Effect<void, ShadowMarketError>,
-  adjustment: BarsAdjustment = 'split',
-) =>
-  Effect.gen(function* () {
-    const expectedFeed = query.feed ?? 'iex'
-    const allowedSymbols = new Set(query.symbols)
-    const seenTokens = new Set<string>()
-    let pageToken: string | null = null
-    do {
-      const url = buildBarsUrl({ ...query, pageToken, adjustment })
-      const page = yield* getJson(stage, credentials, url, schema)
-      if (page.feed !== undefined && page.feed !== expectedFeed) {
-        return yield* failure(stage, `Alpaca bars response feed must be ${expectedFeed}`)
-      }
-      if (page.adjustment !== undefined && page.adjustment !== adjustment) {
-        return yield* failure(stage, `Alpaca bars response adjustment must be ${adjustment}`)
-      }
-      if (page.timeframe !== undefined && page.timeframe !== query.timeframe) {
-        return yield* failure(stage, `Alpaca bars response timeframe must be ${query.timeframe}`)
-      }
-      let pageBarCount = 0
-      for (const [symbol, rows] of Object.entries(page.bars)) {
-        if (!allowedSymbols.has(symbol)) {
-          return yield* failure(stage, 'Alpaca bars response contained an unrequested symbol')
-        }
-        for (const bar of rows) {
-          yield* onBar(symbol, bar)
-          pageBarCount++
-        }
-      }
-      pageToken = page.next_page_token
-      if (pageBarCount === 0 && (seenTokens.size > 0 || pageToken !== null)) {
-        return yield* failure(stage, 'Alpaca bars pagination returned an empty continuation')
-      }
-      if (pageToken !== null) {
-        if (seenTokens.has(pageToken) || seenTokens.size >= maxPages - 1) {
-          return yield* failure(stage, 'Alpaca bars pagination did not terminate within its bound')
-        }
-        seenTokens.add(pageToken)
-      }
-    } while (pageToken !== null)
-  })
+  adjustment: AlpacaBarsAdjustment = 'split',
+): Effect.Effect<void, ShadowMarketError, HttpClient.HttpClient> =>
+  fetchAlpacaBarsPages({
+    credentials,
+    query: { ...query, adjustment },
+    schema,
+    maxPages,
+    onBar,
+  }).pipe(Effect.mapError((error) => (error instanceof AlpacaRestError ? mapRestError(stage, error) : error)))
 
 export const shadowCalendar = Effect.fn('intraday-shadow.calendar')(function* (
   start: string,
@@ -332,9 +169,9 @@ export const shadowCalendar = Effect.fn('intraday-shadow.calendar')(function* (
 ): Effect.fn.Return<readonly ShadowSession[], ShadowMarketError, HttpClient.HttpClient> {
   yield* validateDateSpan('calendar', start, end)
   const credentials = yield* loadCredentials
-  const url = new URL('/v2/calendar', paperOrigin)
-  url.search = new URLSearchParams({ start, end, date_type: 'TRADING' }).toString()
-  const rows = yield* getJson('calendar', credentials, url, CalendarResponseSchema)
+  const rows = yield* fetchAlpacaCalendarDays({ credentials, start, end }).pipe(
+    Effect.mapError((error) => mapRestError('calendar', error)),
+  )
 
   const sessions: ShadowSession[] = []
   let previousDate: string | null = null
@@ -394,7 +231,7 @@ export const shadowCloses = Effect.fn('intraday-shadow.closes')(function* (
       start: utcInstantFromEpochMillis(startMs),
       end: utcInstantFromEpochMillis(endMs),
     },
-    DailyBarsPageSchema,
+    AlpacaDailyBarsPageSchema,
     (symbol, bar) => {
       if (!wholeHourUtcPattern.test(bar.t) || bar.l > Math.min(bar.o, bar.c) || bar.h < Math.max(bar.o, bar.c)) {
         return Effect.fail(failure('closes', 'Malformed IEX daily bar'))
@@ -446,12 +283,12 @@ const emptyPanel = (symbols: readonly string[]): Panel =>
   Object.fromEntries(symbols.map((symbol) => [symbol, [] as Series]))
 
 const readIncrementalPanel = (
-  credentials: Credentials,
+  credentials: AlpacaRestCredentials,
   day: ShadowSession,
   params: {
     readonly symbols: readonly string[]
     readonly timeframe: '1Min' | '5Min'
-    readonly adjustment?: BarsAdjustment
+    readonly adjustment?: AlpacaBarsAdjustment
     readonly stepMinutes: 1 | 5
     readonly startIndex: number
     readonly endExclusive: number
@@ -479,7 +316,7 @@ const readIncrementalPanel = (
         start: utcInstantFromEpochMillis(firstOpenMs),
         end: utcInstantFromEpochMillis(lastOpenMs),
       },
-      IntradayBarsPageSchema,
+      AlpacaIntradayBarsPageSchema,
       (symbol, bar) => {
         if (
           !wholeMinuteUtcPattern.test(bar.t) ||
@@ -608,7 +445,7 @@ export const v4ShadowDailyOhlc = Effect.fn('intraday-shadow.v4DailyOhlc')(functi
       start: utcInstantFromEpochMillis(startMs),
       end: utcInstantFromEpochMillis(endMs),
     },
-    DailyBarsPageSchema,
+    AlpacaDailyBarsPageSchema,
     (symbol, bar) => {
       if (!wholeHourUtcPattern.test(bar.t) || bar.l > Math.min(bar.o, bar.c) || bar.h < Math.max(bar.o, bar.c)) {
         return Effect.fail(failure('closes', 'Malformed IEX daily bar'))
@@ -731,12 +568,9 @@ export const openingHistory = Effect.fn('intraday-shadow.openingHistory')(functi
   const start = utcDateFromEpochMillis(Date.parse(date) - 14 * 86_400_000)
   if (!isIsoDate(start)) return yield* failure('calendar', 'Invalid opening calendar range')
   const credentials = yield* loadCredentials
-  const url = new URL('/v2/calendar', paperOrigin)
-  url.search = new URLSearchParams({ start, end: date, date_type: 'TRADING' }).toString()
-  const rows = yield* getJson('calendar', credentials, url, MarketCalendarResponseSchema)
-  const normalized = normalizeMarketCalendarResult(rows, { start, end: date })
-  if (Result.isFailure(normalized)) return yield* failure('calendar', 'Invalid opening calendar')
-  const calendar = normalized.success
+  const calendar = yield* fetchAlpacaCalendar({ credentials, start, end: date }).pipe(
+    Effect.mapError((error) => mapRestError('calendar', error)),
+  )
   const today = calendar.providerSessions.at(-1)
   if (today === undefined) return yield* failure('calendar', 'Empty opening calendar')
   if (today.date !== date) return null
@@ -849,7 +683,7 @@ export const xenonParityPriorHistory = Effect.fn('intraday-shadow.xenonParityPri
           start: utcInstantFromEpochMillis(chunkStartMs),
           end: utcInstantFromEpochMillis(chunkEndMs),
         },
-        IntradayBarsPageSchema,
+        AlpacaIntradayBarsPageSchema,
         (symbol, bar) => {
           if (
             !wholeMinuteUtcPattern.test(bar.t) ||
@@ -999,7 +833,7 @@ export const v4ShadowNoiseHistory = Effect.fn('intraday-shadow.v4NoiseHistory')(
         start: utcInstantFromEpochMillis(chunkStartMs),
         end: utcInstantFromEpochMillis(chunkEndMs),
       },
-      IntradayBarsPageSchema,
+      AlpacaIntradayBarsPageSchema,
       (symbol, bar) => {
         if (
           !wholeMinuteUtcPattern.test(bar.t) ||
@@ -1097,11 +931,9 @@ export const v4ShadowShortableAssets = Effect.fn('intraday-shadow.v4ShortableAss
     uniqueSymbols,
     (symbol) =>
       Effect.gen(function* () {
-        const url = new URL(`/v2/assets/${symbol}`, paperOrigin)
-        const raw = yield* getJson('assets', credentials, url, AssetResponseSchema)
-        if (raw.symbol !== symbol) {
-          return yield* failure('assets', `Alpaca asset response symbol mismatch for ${symbol}`)
-        }
+        const raw = yield* fetchAlpacaAsset({ credentials, symbol }).pipe(
+          Effect.mapError((error) => mapRestError('assets', error)),
+        )
         const observedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
         const hashResult = canonicalHashV1Result(raw)
         if (Result.isFailure(hashResult)) {
@@ -1125,7 +957,6 @@ export const v4ShadowShortableAssets = Effect.fn('intraday-shadow.v4ShortableAss
 })
 
 const equityTickerPattern = /^[A-Z][A-Z0-9.-]{0,14}$/
-const sipEmbargoMs = 16 * minuteMs
 
 export interface PaperSessionSipBar {
   readonly symbol: string
@@ -1157,7 +988,7 @@ export const paperSessionSipBars = Effect.fn('daily-sleeves.paperSessionSipBars'
     return yield* failure('bars', 'Invalid session calendar bounds for SIP bar drift comparison')
   }
   const now = yield* Clock.currentTimeMillis
-  if (closeMs + sipEmbargoMs > now) return []
+  if (closeMs + alpacaSipEmbargoMs > now) return []
   const symbols = [
     ...new Set(
       session.market.bars
@@ -1179,7 +1010,7 @@ export const paperSessionSipBars = Effect.fn('daily-sleeves.paperSessionSipBars'
       end: utcInstantFromEpochMillis(closeMs - minuteMs),
       feed: 'sip',
     },
-    IntradayBarsPageSchema,
+    AlpacaIntradayBarsPageSchema,
     (symbol, bar) => {
       if (
         !wholeMinuteUtcPattern.test(bar.t) ||

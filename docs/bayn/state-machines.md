@@ -125,6 +125,65 @@ stateDiagram-v2
     Finish --> [*]
 ```
 
+### Recovery driver pass phase
+
+[Machine source](../../services/bayn/src/observe-composition/recovery-driver.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> ConfirmingCancellation: BEGIN_PASS / clearInterrupt
+    Idle --> Idle: CONSUME_TIMEOUT / clearInterrupt
+    ConfirmingCancellation --> ReadingUnfinished: UNFINISHED_STEP
+    ConfirmingCancellation --> ComputingDeadline: COMPUTE_DEADLINE
+    ConfirmingCancellation --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ConfirmingCancellation --> Idle: RESET / clearInterrupt
+    ReadingUnfinished --> ExecutingProtectionRelease: PROTECTION_RELEASE_STEP
+    ReadingUnfinished --> ComputingDeadline: COMPUTE_DEADLINE
+    ReadingUnfinished --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ReadingUnfinished --> Idle: RESET / clearInterrupt
+    ExecutingProtectionRelease --> ContainingExpiredEntry: EXPIRED_ENTRY_STEP
+    ExecutingProtectionRelease --> ComputingDeadline: COMPUTE_DEADLINE
+    ExecutingProtectionRelease --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ExecutingProtectionRelease --> Idle: RESET / clearInterrupt
+    ContainingExpiredEntry --> PreflightReconciling: PREFLIGHT_STEP
+    ContainingExpiredEntry --> ComputingDeadline: COMPUTE_DEADLINE
+    ContainingExpiredEntry --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ContainingExpiredEntry --> Idle: RESET / clearInterrupt
+    PreflightReconciling --> AdvancingCycles: ADVANCE_CYCLES_STEP
+    PreflightReconciling --> ComputingDeadline: COMPUTE_DEADLINE
+    PreflightReconciling --> Idle: INTERRUPT / recordPreflightInterrupt
+    PreflightReconciling --> Idle: RESET / clearInterrupt
+    AdvancingCycles --> ComputingDeadline: COMPUTE_DEADLINE
+    AdvancingCycles --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    AdvancingCycles --> Idle: RESET / clearInterrupt
+    ComputingDeadline --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ComputingDeadline --> Idle: RESET / clearInterrupt
+```
+
+### Reconciliation preparation cache
+
+[Machine source](../../services/bayn/src/observe-composition/recovery-driver.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Empty
+    Empty --> PreflightFresh: SEED_PREFLIGHT / storeCached
+    Empty --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    Empty --> Invalidated: REFRESH_FAILED / clearCached
+    PreflightFresh --> ConfirmedFresh: CONSUME_PREFLIGHT [authorityMatches]
+    PreflightFresh --> Invalidated: CONSUME_PREFLIGHT / clearCached
+    PreflightFresh --> ConfirmedFresh: USE_FOR_PRICING
+    PreflightFresh --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    PreflightFresh --> Invalidated: REFRESH_FAILED / clearCached
+    PreflightFresh --> Invalidated: INVALIDATE / clearCached
+    ConfirmedFresh --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    ConfirmedFresh --> Invalidated: REFRESH_FAILED / clearCached
+    ConfirmedFresh --> Invalidated: INVALIDATE / clearCached
+    Invalidated --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    Invalidated --> Invalidated: REFRESH_FAILED / clearCached
+```
+
 ### Execution intent
 
 [Machine source](../../services/bayn/src/execution/intents/lifecycle.ts)
@@ -234,6 +293,38 @@ stateDiagram-v2
     Rejected --> [*]
     Denied --> [*]
     Unresolved --> [*]
+```
+
+### Mutation intent batch
+
+[Machine source](../../services/bayn/src/observe-composition/mutation-intent-interpreter.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ScanningRecovery
+    ScanningRecovery --> Executing: RECOVERY_SCAN [hasDueRecovery]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [hasBackoffRecovery]
+    ScanningRecovery --> Executing: RECOVERY_SCAN [blockedWithDuePending]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [blockedWithBackoffPending]
+    ScanningRecovery --> Blocked: RECOVERY_SCAN [blockedBeforeCommit]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [waitingBeforeCommit]
+    ScanningRecovery --> CommittingIntents: RECOVERY_SCAN
+    CommittingIntents --> InspectingBatch: COMMITTED
+    InspectingBatch --> Executing: INSPECT_PENDING [shouldCancelPending]
+    InspectingBatch --> InspectingBatch: INSPECT_PENDING
+    InspectingBatch --> Executing: RECOVER_DUE
+    InspectingBatch --> Executing: SUBMIT_ADMITTED
+    InspectingBatch --> Completed: FINISH_BATCH [drainComplete]
+    InspectingBatch --> Waiting: FINISH_BATCH [hasPendingIntents]
+    InspectingBatch --> Waiting: FINISH_BATCH [hasUnsuccessfulWaiting]
+    InspectingBatch --> Blocked: FINISH_BATCH [hasUnsuccessfulBlock]
+    InspectingBatch --> Blocked: FINISH_BATCH [hasDeferredExpiration]
+    InspectingBatch --> Completed: FINISH_BATCH [phaseCompleted]
+    InspectingBatch --> Waiting: FINISH_BATCH
+    Executing --> [*]
+    Waiting --> [*]
+    Blocked --> [*]
+    Completed --> [*]
 ```
 
 ### Position protection
@@ -491,6 +582,81 @@ stateDiagram-v2
     readback_shape --> [*]
 ```
 
+### Protection cancel
+
+[Machine source](../../services/bayn/src/execution/runtime-program.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Admitting
+    Admitting --> NotEligible: NOT_ELIGIBLE
+    Admitting --> AcceptedDurable: ACCEPTED_DURABLE
+    Admitting --> CancelingBroker: NEW_COMMAND
+    Admitting --> VerifyingWorkingOrder: VERIFY_WORKING_ORDER
+    Admitting --> PendingUnknown: PENDING_UNKNOWN
+    VerifyingWorkingOrder --> Readmitting: READBACK_SUCCEEDED
+    VerifyingWorkingOrder --> PendingUnknown: READBACK_FAILED
+    Readmitting --> NotEligible: NOT_ELIGIBLE
+    Readmitting --> AcceptedDurable: ACCEPTED_DURABLE
+    Readmitting --> CancelingBroker: NEW_COMMAND
+    Readmitting --> PendingUnknown: PENDING_UNKNOWN
+    CancelingBroker --> RecordingReceipt: CANCEL_RETURNED
+    CancelingBroker --> Failed: CANCEL_FAILED
+    RecordingReceipt --> AcceptedFresh: RECEIPT_ACCEPTED
+    RecordingReceipt --> PendingUnknown: RECEIPT_PENDING_UNKNOWN
+    RecordingReceipt --> Failed: RECEIPT_FAILED
+    NotEligible --> [*]
+    AcceptedDurable --> [*]
+    AcceptedFresh --> [*]
+    PendingUnknown --> [*]
+    Failed --> [*]
+```
+
+### Stop replace transaction
+
+[Machine source](../../services/bayn/src/broker/alpaca/client.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ValidatingRequest
+    ValidatingRequest --> PatchingStop: REQUEST_VALID
+    ValidatingRequest --> Failed: FAILED
+    PatchingStop --> ReadingBackLineage: PATCH_ACCEPTED
+    PatchingStop --> Failed: FAILED
+    ReadingBackLineage --> VerifyingLineage: READBACK_COMPLETED
+    ReadingBackLineage --> Failed: FAILED
+    VerifyingLineage --> Replaced: LINEAGE_VERIFIED
+    VerifyingLineage --> Failed: FAILED
+    Replaced --> [*]
+    Failed --> [*]
+```
+
+### Writer fence transaction
+
+[Machine source](../../services/bayn/src/execution/writer-fence.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> AcquiringPermit
+    AcquiringPermit --> ReservingConnection: PERMIT_ACQUIRED
+    AcquiringPermit --> Closed: FAILED
+    ReservingConnection --> Beginning: CONNECTION_RESERVED
+    ReservingConnection --> Closed: FAILED
+    Beginning --> AcquiringAdvisoryLock: BEGAN
+    Beginning --> RollingBack: BEGIN_INTERRUPTED
+    Beginning --> Closed: BEGIN_FAILED
+    AcquiringAdvisoryLock --> Executing: LOCK_ACQUIRED
+    AcquiringAdvisoryLock --> RollingBack: FAILED
+    Executing --> SavepointFinalizing: FINALIZE
+    Executing --> Committing: COMMIT
+    Executing --> RollingBack: FAILED
+    SavepointFinalizing --> Committing: COMMIT
+    SavepointFinalizing --> RollingBack: FAILED
+    Committing --> Closed: DONE
+    RollingBack --> Closed: DONE
+    Closed --> [*]
+```
+
 ### Execution controller
 
 [Machine source](../../services/bayn/src/execution/controller.ts)
@@ -605,6 +771,37 @@ stateDiagram-v2
     ReplayGrant --> [*]
 ```
 
+### Runtime authority driver
+
+[Machine source](../../services/bayn/src/composition/generation-cycle.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Rebinding
+    ObserveHeld --> Rebinding: AUTHORITY_CHANGED
+    ObserveHeld --> ObserveHeld: HOLD_CONFIRMED
+    ObserveActive --> Rebinding: AUTHORITY_CHANGED
+    ObserveActive --> Rearming: REARM
+    ExecutionMutation --> Rebinding: RESTRICTED_OR_CHANGED
+    ExecutionMutation --> ExecutionMutation: HELD
+    ExecutionMutation --> ExecutionMutation: CONTINUE
+    ExecutionCloseOnly --> SettlingTerminalGeneration: BEGIN_SETTLEMENT
+    ExecutionCloseOnly --> Rebinding: AUTHORITY_CHANGED
+    ExecutionCloseOnly --> ExecutionCloseOnly: HELD
+    SettlingTerminalGeneration --> Rebinding: SETTLED_AND_ROLLED_OVER
+    SettlingTerminalGeneration --> ExecutionCloseOnly: SETTLEMENT_WAITING
+    SettlingTerminalGeneration --> ExecutionCloseOnly: HELD
+    Rebinding --> Rearming: REARM
+    Rebinding --> ObserveHeld: BOUND_OBSERVE_HELD
+    Rebinding --> ObserveActive: BOUND_OBSERVE_ACTIVE
+    Rebinding --> ExecutionMutation: BOUND_EXECUTION_MUTATION
+    Rebinding --> ExecutionCloseOnly: BOUND_EXECUTION_CLOSE_ONLY
+    Rebinding --> Rebinding: REBIND_FAILED
+    Rearming --> ExecutionMutation: REARMED_EXECUTION_MUTATION
+    Rearming --> ExecutionCloseOnly: DEFERRED_CLOSE_ONLY
+    Rearming --> Rebinding: REARM_FAILED
+```
+
 ### Broker connection
 
 [Machine source](../../services/bayn/src/broker/connection.ts)
@@ -646,4 +843,396 @@ stateDiagram-v2
     Reconciling --> RestrictAuthority: PASS_FAILED
     PreserveAuthority --> [*]
     RestrictAuthority --> [*]
+```
+
+### Reconciliation pass
+
+[Machine source](../../services/bayn/src/simulation-reconciliation/broker-reconciler-program.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ReadingSnapshot
+    ReadingSnapshot --> Persisting: SNAPSHOT_READ
+    ReadingSnapshot --> Failed: FAILED
+    Persisting --> CheckingRollover: COMMITTED
+    Persisting --> RetryingPreCommitRollover: TRADING_DAY_CHANGED
+    Persisting --> Failed: FAILED
+    CheckingRollover --> Completed: SAME_DAY
+    CheckingRollover --> RetryingPostCommitRollover: DAY_ROLLED_OVER
+    CheckingRollover --> Failed: FAILED
+    RetryingPreCommitRollover --> Completed: RETRY_SUCCEEDED
+    RetryingPreCommitRollover --> Failed: FAILED
+    RetryingPostCommitRollover --> Completed: RETRY_SUCCEEDED
+    RetryingPostCommitRollover --> Completed: RETRY_TRADING_DAY_CHANGED
+    RetryingPostCommitRollover --> Failed: FAILED
+    Completed --> [*]
+    Failed --> [*]
+```
+
+### Deployment activation
+
+[Machine source](../../services/bayn/src/restate/restate-execution-controller.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Preflighting
+    Preflighting --> AwaitingBrokerReady: PREFLIGHT_DECIDED [validBounds] / recordPreflight
+    Preflighting --> Failed: PREFLIGHT_DECIDED / recordFailure({"reason":"invalid-bounds"})
+    Preflighting --> Failed: PREFLIGHT_FAILED / recordFailure({"reason":"preflight-failed"})
+    AwaitingBrokerReady --> ApplyingTransition: BROKER_READY
+    AwaitingBrokerReady --> CheckingPredecessor: BROKER_CYCLE_EXHAUSTED [hasRemainingBrokerCycles] / incrementBrokerCycle
+    AwaitingBrokerReady --> Failed: BROKER_CYCLE_EXHAUSTED / recordFailure({"reason":"broker-readiness-exhausted"})
+    AwaitingBrokerReady --> Failed: BROKER_OBSERVATION_FAILED / recordFailure({"reason":"broker-observation-invalid"})
+    CheckingPredecessor --> Superseded: PREDECESSOR_CHECKED [concurrentSuccessorActivated]
+    CheckingPredecessor --> Superseded: PREDECESSOR_CHECKED [predecessorChanged]
+    CheckingPredecessor --> AwaitingBrokerReady: PREDECESSOR_CHECKED
+    CheckingPredecessor --> Failed: PREDECESSOR_CHECK_FAILED / recordFailure({"reason":"preflight-failed"})
+    ApplyingTransition --> PollingSuccessorPass: TRANSITION_APPLIED / resetPollAttempt
+    ApplyingTransition --> Failed: TRANSITION_FAILED / recordFailure({"reason":"transition-failed"})
+    PollingSuccessorPass --> Completed: PASS_POLLED [progressCompleted]
+    PollingSuccessorPass --> Superseded: PASS_POLLED [progressSuperseded]
+    PollingSuccessorPass --> Failed: PASS_POLLED [progressInactive] / recordFailure({"reason":"inactive"})
+    PollingSuccessorPass --> Failed: PASS_POLLED [progressInconsistentSequence] / recordFailure({"reason":"inconsistent-sequence"})
+    PollingSuccessorPass --> PollingSuccessorPass: PASS_POLLED [hasRemainingPollAttempts] / incrementPollAttempt
+    PollingSuccessorPass --> Failed: PASS_POLLED / recordFailure({"reason":"pass-timeout"})
+    Completed --> [*]
+    Superseded --> [*]
+    Failed --> [*]
+```
+
+### Controller tick retry
+
+[Machine source](../../services/bayn/src/restate/restate-execution-controller.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Idle: ACTIVATE_FRESH / retireAll
+    Idle --> Idle: ROTATE_FRESH / retireAll
+    Idle --> Idle: DEACTIVATE / retireAll
+    Idle --> RecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    Idle --> Idle: TICK_DROPPED / recordNoop
+    Idle --> Idle: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    Idle --> Idle: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    Idle --> Idle: TICK_FAILED / recordScheduleRecoveryWindow
+    Idle --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    Idle --> Idle: TICK_COMPLETED / retireAll
+    DeadlineArmed --> Idle: ACTIVATE_FRESH / retireAll
+    DeadlineArmed --> Idle: ROTATE_FRESH / retireAll
+    DeadlineArmed --> Idle: DEACTIVATE / retireAll
+    DeadlineArmed --> DeadlineAndRecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    DeadlineArmed --> DeadlineArmed: TICK_DROPPED / recordNoop
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    DeadlineArmed --> Idle: TICK_COMPLETED / retireAll
+    RecoveryProbeArmed --> Idle: ACTIVATE_FRESH / retireAll
+    RecoveryProbeArmed --> Idle: ROTATE_FRESH / retireAll
+    RecoveryProbeArmed --> Idle: DEACTIVATE / retireAll
+    RecoveryProbeArmed --> RecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    RecoveryProbeArmed --> Idle: TICK_DROPPED [clearsRecoveryProbeOnDrop] / clearRecoveryProbe
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_DROPPED / recordNoop
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    RecoveryProbeArmed --> Idle: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    RecoveryProbeArmed --> Idle: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    RecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    RecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: ACTIVATE_FRESH / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: ROTATE_FRESH / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: DEACTIVATE / retireAll
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_DROPPED [clearsRecoveryProbeOnDrop] / clearRecoveryProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_DROPPED / recordNoop
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    DeadlineAndRecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
+```
+
+### Broker observation owner
+
+[Machine source](../../services/bayn/src/restate/restate-broker-observations.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> CaptureScheduled: RECONCILE / setPendingNotification
+    Idle --> CaptureScheduled: FRESHNESS_DUE / clearNotifications
+    Idle --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
+    Idle --> Capturing: START_ACTIVATE / resetQuotaRetries
+    CaptureScheduled --> CaptureScheduled: RECONCILE [hasNoPendingNotification] / setPendingNotification
+    CaptureScheduled --> CaptureScheduled: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    CaptureScheduled --> CaptureScheduled: RECONCILE
+    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH
+    CaptureScheduled --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> Capturing: START_CAPTURE / resetQuotaRetries
+    CaptureScheduled --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> Capturing: START_ACTIVATE / resetQuotaRetries
+    Capturing --> CapturingWithDirtyRequeue: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    Capturing --> Capturing: RECONCILE
+    Capturing --> Capturing: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
+    Capturing --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
+    Capturing --> Idle: POLL_PUBLISHED / clearNotifications
+    Capturing --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE [isNewerDirtyNotification] / recordDirtyNotification
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
+    CapturingWithDirtyRequeue --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
+    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_PUBLISHED / promoteDirtyToPending
+    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
+    QuotaBackoff --> QuotaBackoff: RECONCILE [hasNoPendingNotification] / setPendingNotification
+    QuotaBackoff --> QuotaBackoff: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    QuotaBackoff --> QuotaBackoff: RECONCILE
+    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH
+    QuotaBackoff --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> Capturing: START_CAPTURE / resetQuotaRetries
+    QuotaBackoff --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> Capturing: START_ACTIVATE / resetQuotaRetries
+```
+
+### Market hint pacer
+
+[Machine source](../../services/bayn/src/restate/restate-execution-server.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Sending: SEND_CONTROL / beginControlSend
+    Idle --> Sending: SEND_DATA / beginDataSend
+    Sending --> Sending: SEND_CONTROL / beginControlSend
+    Sending --> Sending: SEND_DATA / beginDataSend
+    Sending --> Sending: CONTROL_SUCCEEDED [staleGeneration]
+    Sending --> Idle: CONTROL_SUCCEEDED / resetPacing
+    Sending --> Sending: CONTROL_FAILED [staleGeneration]
+    Sending --> Idle: CONTROL_FAILED / resetPacing
+    Sending --> Sending: DATA_ACK [staleGeneration]
+    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / armPacingFromAck
+    Sending --> Idle: DATA_ACK / resetPacing
+    Sending --> Sending: DATA_FAILED [staleGeneration]
+    Sending --> PacedWaiting: DATA_FAILED [isRetryableFailure] / armRetryBackoff
+    Sending --> Idle: DATA_FAILED / resetPacing
+    PacedWaiting --> Sending: SEND_CONTROL / beginControlSend
+    PacedWaiting --> PacedWaiting: SEND_DATA [isPaced] / queuePendingEvent
+    PacedWaiting --> Sending: SEND_DATA / beginDataSend
+    PacedWaiting --> Sending: FLUSH_WAKE [canFlushNow] / beginFlushSend
+    PacedWaiting --> PacedWaiting: FLUSH_WAKE
+```
+
+### Kafka market projection epoch
+
+[Machine source](../../services/bayn/src/market-data/streaming/kafka.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Bootstrapping: START_EPOCH / resetEpoch
+    Idle --> Closed: OWNER_CLOSE / clearCloseReason
+    Bootstrapping --> Bootstrapping: BOOTSTRAP_DEADLINE_SET / recordBootstrapDeadline
+    Bootstrapping --> CatchingUp: BOOTSTRAPPED
+    Bootstrapping --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    Bootstrapping --> Invalidated: INVALIDATE / markFailure
+    Bootstrapping --> Closed: OWNER_CLOSE / clearCloseReason
+    CatchingUp --> Ready: CAUGHT_UP / clearBootstrapDeadline
+    CatchingUp --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    CatchingUp --> Invalidated: INVALIDATE / markFailure
+    CatchingUp --> Closed: OWNER_CLOSE / clearCloseReason
+    Ready --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    Ready --> Invalidated: INVALIDATE / markFailure
+    Ready --> Closed: OWNER_CLOSE / clearCloseReason
+    RotatingCapture --> ClosingEpoch: CLOSE_EPOCH
+    RotatingCapture --> Closed: OWNER_CLOSE / clearCloseReason
+    Invalidated --> ClosingEpoch: CLOSE_EPOCH
+    Invalidated --> Closed: OWNER_CLOSE / clearCloseReason
+    ClosingEpoch --> Closed: EPOCH_CLOSED [isOwnerClosing] / clearCloseReason
+    ClosingEpoch --> Idle: EPOCH_CLOSED [isRotating] / clearCloseReason
+    ClosingEpoch --> BackoffRetry: EPOCH_CLOSED / clearCloseReason
+    ClosingEpoch --> Closed: OWNER_CLOSE / clearCloseReason
+    BackoffRetry --> Idle: RETRY_ELAPSED
+    BackoffRetry --> Closed: OWNER_CLOSE / clearCloseReason
+    Closed --> [*]
+```
+
+### Projection worker supervisor
+
+[Machine source](../../services/bayn/src/market-data/streaming/worker.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Ready: READY
+    Starting --> TerminalFailed: WORKER_FAILED
+    Starting --> Stopping: STOP
+    Ready --> Restarting: WORKER_FAILED
+    Ready --> Stopping: STOP
+    Restarting --> Ready: READY
+    Restarting --> Restarting: WORKER_FAILED
+    Restarting --> Stopping: STOP
+    Stopping --> Stopped: STOPPED
+    Stopping --> Stopped: WORKER_FAILED
+    Stopped --> [*]
+    TerminalFailed --> [*]
+```
+
+### Worker IPC hint acknowledgement
+
+[Machine source](../../services/bayn/src/market-data/streaming/market-projection-worker.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> AwaitingAck: SEND / recordPending
+    AwaitingAck --> Idle: ACK [matchesPendingEvent] / clearPending
+    AwaitingAck --> TimedOut: TIMEOUT / clearPending
+    AwaitingAck --> Idle: RESET / clearPending
+    TimedOut --> AwaitingAck: SEND / recordPending
+    TimedOut --> Idle: RESET / clearPending
+```
+
+### Native arrival journal
+
+[Machine source](../../services/bayn/src/market-data/streaming/native-arrival-journal.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Recording
+    Recording --> DrainingForClose: BEGIN_CLOSE
+    Recording --> Incomplete: FAIL
+    DrainingForClose --> Ending: DRAINED_FOR_END
+    DrainingForClose --> Incomplete: FAIL
+    Ending --> Stopped: END_CONFIRMED
+    Ending --> Incomplete: FAIL
+    Stopped --> [*]
+    Incomplete --> [*]
+```
+
+### Broker quota budget
+
+[Machine source](../../services/bayn/src/broker/alpaca/poll-budget.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> OpenWindow
+    OpenWindow --> OpenWindow: BEGIN_CAPTURE / openFreshCapture
+    OpenWindow --> CapturePaced: RESERVE / chargeRequest
+    OpenWindow --> OpenWindow: OBSERVE [isStaleWindow]
+    OpenWindow --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    OpenWindow --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    OpenWindow --> OpenWindow: OBSERVE / applyObservation
+    OpenWindow --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+    CapturePaced --> OpenWindow: BEGIN_CAPTURE [isNextPollReached] / openFreshCapture
+    CapturePaced --> CapturePaced: RESERVE / chargeRequest
+    CapturePaced --> CapturePaced: OBSERVE [isStaleWindow]
+    CapturePaced --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    CapturePaced --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    CapturePaced --> OpenWindow: OBSERVE / applyObservation
+    CapturePaced --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+    QuotaExhausted --> OpenWindow: BEGIN_CAPTURE [isNextPollReached] / openFreshCapture
+    QuotaExhausted --> CapturePaced: RESERVE [isQuotaResetReached] / reopenAfterQuotaReset
+    QuotaExhausted --> QuotaExhausted: OBSERVE [isStaleWindow]
+    QuotaExhausted --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    QuotaExhausted --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    QuotaExhausted --> OpenWindow: OBSERVE / applyObservation
+    QuotaExhausted --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+```
+
+### Snapshot history cache
+
+[Machine source](../../services/bayn/src/broker/alpaca/snapshot-cache.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Cold
+    Cold --> CapturingFull: START_CAPTURE / clearVerifiedFees
+    Warm --> Validating: START_CAPTURE [isGenerationContinuous]
+    Warm --> CapturingFull: START_CAPTURE / clearVerifiedFees
+    Warm --> Cold: RESET / clearVerifiedFees
+    Validating --> CapturingIncremental: REUSE_VALIDATED
+    Validating --> CapturingFull: HISTORY_CHANGED [isFeeVersionChanged] / clearVerifiedFees
+    Validating --> CapturingFull: HISTORY_CHANGED
+    Validating --> Cold: CAPTURE_FAILED / clearVerifiedFees
+    CapturingFull --> CapturingFull: FEES_VERIFIED / markFeesVerified
+    CapturingFull --> Warm: CAPTURE_SETTLED
+    CapturingFull --> Cold: CAPTURE_FAILED / clearVerifiedFees
+    CapturingIncremental --> CapturingIncremental: FEES_VERIFIED / markFeesVerified
+    CapturingIncremental --> Warm: CAPTURE_SETTLED
+    CapturingIncremental --> Cold: CAPTURE_FAILED / clearVerifiedFees
+```
+
+### Broker capture lifecycle
+
+[Machine source](../../services/bayn/src/composition/broker-observation-runtime.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Claiming: BEGIN_CLAIM / clearPoolReset
+    Claiming --> Pacing: CLAIM_RESERVED
+    Claiming --> QuotaWait: CLAIM_QUOTA_WAIT
+    Claiming --> Unavailable: CLAIM_UNAVAILABLE
+    Pacing --> Capturing: PACE_READY
+    Pacing --> FailingTicket: TICKET_EXPIRED / clearPoolReset
+    Capturing --> Publishing: CAPTURE_SUCCEEDED
+    Capturing --> FailingTicket: CAPTURE_FAILED [shouldResetPool] / markPoolReset
+    Capturing --> FailingTicket: CAPTURE_FAILED / clearPoolReset
+    Capturing --> ResettingPool: CAPTURE_ABORTED / markPoolReset
+    Publishing --> Published: PUBLISH_SUCCEEDED
+    Publishing --> FailingTicket: PUBLISH_INVALIDATED / markInvalidated
+    Publishing --> FailingTicket: PUBLISH_FAILED / clearPoolReset
+    FailingTicket --> Invalidated: TICKET_FAILED [isInvalidated]
+    FailingTicket --> ResettingPool: TICKET_FAILED [needsPoolReset]
+    FailingTicket --> Unavailable: TICKET_FAILED
+    ResettingPool --> Unavailable: POOL_RESET_DONE
+    ResettingPool --> Unavailable: POOL_RESET_TIMED_OUT
+    Published --> [*]
+    Invalidated --> [*]
+    Unavailable --> [*]
+    QuotaWait --> [*]
+```
+
+### Alpaca read attempt
+
+[Machine source](../../services/bayn/src/broker/alpaca/http.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PrimaryAttempt
+    PrimaryAttempt --> PrimaryAttempt: RESPONSE [shouldRetryResponse] / incrementRetries
+    PrimaryAttempt --> Succeeded: RESPONSE
+    PrimaryAttempt --> IsolatedRetry: HEADER_STALL_SPLIT [canSplitStall] / recordStallSplit
+    PrimaryAttempt --> Failed: HEADER_STALL_SPLIT
+    PrimaryAttempt --> IsolatedRetry: TRANSPORT_ERROR [canRetryTransport] / incrementRetries
+    PrimaryAttempt --> Failed: TRANSPORT_ERROR
+    PrimaryAttempt --> Failed: DEADLINE_EXCEEDED
+    IsolatedRetry --> IsolatedRetry: RESPONSE [shouldRetryResponse] / incrementRetries
+    IsolatedRetry --> Succeeded: RESPONSE
+    IsolatedRetry --> IsolatedRetry: HEADER_STALL_SPLIT [canSplitStall] / recordStallSplit
+    IsolatedRetry --> Failed: HEADER_STALL_SPLIT
+    IsolatedRetry --> IsolatedRetry: TRANSPORT_ERROR [canRetryTransport] / incrementRetries
+    IsolatedRetry --> Failed: TRANSPORT_ERROR
+    IsolatedRetry --> Failed: DEADLINE_EXCEEDED
+    Succeeded --> [*]
+    Failed --> [*]
+```
+
+### Alpaca HTTP pool health
+
+[Machine source](../../services/bayn/src/broker/alpaca/http.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PrimaryHealthy
+    PrimaryHealthy --> IsolatedActive: ENSURE_ISOLATED
+    PrimaryHealthy --> Closed: CLOSE
+    IsolatedActive --> IsolatedActive: ISOLATED_SUCCEEDED
+    IsolatedActive --> IsolatedPoisoned: ISOLATED_STALLED
+    IsolatedActive --> Closed: CLOSE
+    IsolatedPoisoned --> IsolatedActive: REBUILD_ISOLATED
+    IsolatedPoisoned --> Closed: CLOSE
+    Closed --> [*]
 ```

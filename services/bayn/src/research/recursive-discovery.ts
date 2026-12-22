@@ -23,7 +23,7 @@ import {
   type RegisteredCohort,
   type SelectorEValue,
   type SequentialEProcessConfig,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 
 export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscoveryError')<{
   readonly message: string

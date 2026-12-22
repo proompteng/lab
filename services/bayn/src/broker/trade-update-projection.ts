@@ -7,7 +7,7 @@ import type { IntentBinding } from '../db/intent-bindings'
 import { isBracketProtection, isEquityShortProtection, isStopProtection, type Order } from '../execution/contracts'
 import { fillObservation, orderObservation, type BrokerEventInput, type FillEventInput } from './observations'
 import { fillActivityIdentity } from './activities'
-import { OrderResponseSchema, OrderSide, U128_MAX, responseParseOptions } from './alpaca/model'
+import { OrderResponseSchema, U128_MAX, responseParseOptions } from './alpaca/model'
 import { normalizeOrderResult } from './alpaca/normalizers'
 import type { BrokerNotification } from './notifications'
 
@@ -275,7 +275,7 @@ export const projectBrokerTradeUpdate = (
       activityId: identity.success.activityId,
       brokerOrderId: normalizedOrder.success.brokerOrderId,
       symbol: normalizedOrder.success.symbol,
-      side: normalizedOrder.success.side === OrderSide.Buy ? OrderSide.Buy : OrderSide.Sell,
+      side: normalizedOrder.success.side,
       quantityAtoms: quantity.success.toString(),
       priceAtoms: price.success.toString(),
       transactionTime: identity.success.transactionTime,

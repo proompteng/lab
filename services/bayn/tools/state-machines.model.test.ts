@@ -4,9 +4,19 @@ import { Cause, Effect, Result } from 'effect'
 import fc from 'fast-check'
 import { initialTransition, transition, type AnyStateMachine, type EventFrom } from 'xstate'
 
+import { stopReplaceTransactionMachine } from '@/src/broker/alpaca/client'
 import { BrokerReadError, BrokerReadErrorKind } from '@/src/broker/alpaca/failures'
 import { MutationOperation } from '@/src/broker/alpaca-mutations/model'
 import { brokerConnectionMachine } from '@/src/broker/connection'
+import { alpacaReadAttemptMachine, httpPoolHealthMachine } from '@/src/broker/alpaca/http'
+import { brokerQuotaBudgetMachine } from '@/src/broker/alpaca/poll-budget'
+import { snapshotHistoryCacheMachine } from '@/src/broker/alpaca/snapshot-cache'
+import { brokerCaptureLifecycleMachine } from '@/src/composition/broker-observation-runtime'
+import { kafkaProjectionEpochMachine } from '@/src/market-data/streaming/kafka'
+import { workerIpcHintMachine } from '@/src/market-data/streaming/market-projection-worker'
+import { nativeArrivalJournalMachine } from '@/src/market-data/streaming/native-arrival-journal'
+import { projectionWorkerSupervisorMachine } from '@/src/market-data/streaming/worker'
+import { runtimeAuthorityDriverMachine } from '@/src/composition/generation-cycle'
 import { CycleState } from '@/src/cycle/model'
 import { CycleOperationsCondition } from '@/src/cycle/observability'
 import { cyclePassMachine } from '@/src/cycle/runner/pass-continuation'
@@ -16,7 +26,14 @@ import { cycleMachine } from '@/src/cycle/transitions'
 import { cachedBrokerStateFixture } from '@/src/execution/broker-state-cache.fixture'
 import { brokerStateCacheMachine } from '@/src/execution/broker-state-cache'
 import { authorityGenerationMachine } from '@/src/execution/capital-grant-algebra'
-import { Authority, IntentState, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
+import {
+  Authority,
+  IntentState,
+  KillState,
+  ReconciliationStatus,
+  RiskOutcome,
+  TerminalOutcome,
+} from '@/src/execution/contracts'
 import {
   decideExecutionControllerActivation,
   decideExecutionControllerDeactivation,
@@ -36,7 +53,8 @@ import {
   type ProtectionOrderState,
 } from '@/src/execution/position-protection'
 import { protectionReleaseMachine } from '@/src/execution/protection-release'
-import { submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { protectionCancelMachine, submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { writerFenceTransactionMachine } from '@/src/execution/writer-fence'
 import { be30EvaluationMachine } from '@/src/observe-composition/be30'
 import { boundCyclePhaseMachine, multiCycleSchedulerMachine } from '@/src/observe-composition/cycle-scheduler-machines'
 import {
@@ -44,11 +62,22 @@ import {
   multiSymbolProtectionCoordinatorMachine,
   type BracketLegObservation,
 } from '@/src/observe-composition/multi-symbol-protection-machine'
+import { mutationIntentBatchMachine } from '@/src/observe-composition/mutation-intent-interpreter'
 import { preparedMutationMachine, type MutationAction } from '@/src/observe-composition/mutation-lifecycle'
+import {
+  reconciliationPreparationCacheMachine,
+  recoveryDriverPassMachine,
+} from '@/src/observe-composition/recovery-driver'
 import { nativeJevFixture } from '@/src/jev/native.test-support'
 import { buildLongStopTarget } from '@/src/observe-composition/position-protection.test-support'
+import type { ReconciliationPassResult } from '@/src/reconciler'
 import { capitalProjectionMachine, initialState, runtimeHealthMachine } from '@/src/runtime-state'
+import { MarketChangeReason, marketChangedEventId } from '@/src/execution/events'
+import { brokerObservationOwnerMachine } from '@/src/restate/restate-broker-observations'
+import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/restate/restate-execution-controller'
+import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
+import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
 import { persistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus, TargetPlanReason, blockedTargetPlanReasons } from '@/src/target-planner/model'
 
@@ -789,4 +818,653 @@ chart(multiCycleSchedulerMachine, {
       assert(after.matches('TerminalizeExpiredUnbound'), 'Expired unbound cycles must never be stranded')
     }
   },
+})
+
+chart(recoveryDriverPassMachine, {
+  recovered: ['Idle'],
+  events: [
+    { type: 'BEGIN_PASS' },
+    { type: 'UNFINISHED_STEP' },
+    { type: 'PROTECTION_RELEASE_STEP' },
+    { type: 'EXPIRED_ENTRY_STEP' },
+    { type: 'PREFLIGHT_STEP' },
+    { type: 'ADVANCE_CYCLES_STEP' },
+    { type: 'COMPUTE_DEADLINE' },
+    { type: 'INTERRUPT' },
+    { type: 'RESET' },
+    { type: 'CONSUME_TIMEOUT' },
+  ],
+  check: (before, event, after) => {
+    if (event.type === 'INTERRUPT' && !before.matches('Idle')) {
+      assert.equal(after.value, 'Idle')
+      assert.equal(after.context.interruptedInPreflight, before.matches('PreflightReconciling'))
+    }
+    if (event.type === 'RESET' || event.type === 'CONSUME_TIMEOUT' || event.type === 'BEGIN_PASS') {
+      if (before !== after) assert.equal(after.context.interruptedInPreflight, false)
+    }
+  },
+})
+
+chart(deploymentActivationMachine, {
+  events: [
+    ...(['Activate', 'Rotate'] as const).flatMap((transition) => [
+      { type: 'PREFLIGHT_DECIDED' as const, transition, maximumBrokerCycles: 2, maximumPollAttempts: 2 },
+      { type: 'PREFLIGHT_DECIDED' as const, transition, maximumBrokerCycles: 0, maximumPollAttempts: 1 },
+    ]),
+    { type: 'PREFLIGHT_FAILED' },
+    { type: 'BROKER_READY' },
+    { type: 'BROKER_CYCLE_EXHAUSTED' },
+    { type: 'BROKER_OBSERVATION_FAILED' },
+    ...bools.flatMap((predecessorUnchanged) =>
+      bools.map((successorActivated) => ({
+        type: 'PREDECESSOR_CHECKED' as const,
+        predecessorUnchanged,
+        successorActivated,
+      })),
+    ),
+    { type: 'PREDECESSOR_CHECK_FAILED' },
+    { type: 'TRANSITION_APPLIED' },
+    { type: 'TRANSITION_FAILED' },
+    ...(['Completed', 'Superseded', 'Inactive', 'InconsistentSequence', 'AwaitingState', 'AwaitingPass'] as const).map(
+      (progress) => ({ type: 'PASS_POLLED' as const, progress }),
+    ),
+  ],
+  check: (before, event, after) => {
+    if (
+      before.matches('CheckingPredecessor') &&
+      event.type === 'PREDECESSOR_CHECKED' &&
+      !event.predecessorUnchanged &&
+      event.successorActivated
+    ) {
+      assert(after.matches('Superseded'))
+    }
+    if (after.matches('AwaitingBrokerReady')) {
+      assert(after.context.brokerCycles < after.context.maximumBrokerCycles)
+    }
+  },
+})
+
+chart(controllerTickRetryMachine, {
+  recovered: ['Idle'],
+  events: [
+    { type: 'ACTIVATE_FRESH' },
+    { type: 'ROTATE_FRESH' },
+    { type: 'DEACTIVATE' },
+    { type: 'ARM_RECOVERY_PROBE', recoveryHash: hash('1') },
+    { type: 'ARM_RECOVERY_PROBE', recoveryHash: hash('2') },
+    ...(['ForeignSourceCatchUp', 'ForeignBinding', 'Inactive', 'StaleEpoch', 'StaleSequence'] as const).flatMap(
+      (reason) =>
+        ([undefined, hash('1'), hash('2')] as const).map((retryWindowHash) => ({
+          type: 'TICK_DROPPED' as const,
+          reason,
+          ...(retryWindowHash === undefined ? {} : { retryWindowHash }),
+        })),
+    ),
+    ...[0, 2].flatMap((attempt) =>
+      bools.flatMap((isSourceCatchUp) =>
+        ([undefined, hash('1'), hash('2')] as const).map((retryWindowHash) => ({
+          type: 'TICK_FAILED' as const,
+          attempt,
+          maximumAttempts: 3,
+          isSourceCatchUp,
+          ...(retryWindowHash === undefined ? {} : { retryWindowHash }),
+        })),
+      ),
+    ),
+    { type: 'TICK_COMPLETED' },
+    { type: 'TICK_COMPLETED', nextDeadlineTickId: 'inv_1' },
+  ],
+  check: (_before, event, after) => {
+    assert.equal(
+      after.matches('RecoveryProbeArmed') || after.matches('DeadlineAndRecoveryProbeArmed'),
+      after.context.recoveryTickHash !== undefined,
+    )
+    assert.equal(
+      after.matches('DeadlineArmed') || after.matches('DeadlineAndRecoveryProbeArmed'),
+      after.context.deadlineTickId !== undefined,
+    )
+    if (event.type === 'DEACTIVATE') assert(after.matches('Idle'))
+    if (event.type === 'TICK_COMPLETED') assert.equal(after.context.recoveryTickHash, undefined)
+  },
+})
+
+chart(brokerObservationOwnerMachine, {
+  recovered: ['Idle'],
+  events: [
+    { type: 'RECONCILE', notificationId: hash('1') },
+    { type: 'RECONCILE', notificationId: hash('2') },
+    { type: 'FRESHNESS_DUE' },
+    { type: 'MUTATION_REFRESH' },
+    { type: 'START_ACTIVATE' },
+    { type: 'START_CAPTURE' },
+    { type: 'POLL_PUBLISHED' },
+    { type: 'QUOTA_WAIT', allowInlineSleep: false },
+    { type: 'QUOTA_WAIT', allowInlineSleep: true },
+    { type: 'POLL_UNAVAILABLE' },
+  ],
+  check: (before, event, after) => {
+    assert(after.context.quotaWaitRetries <= after.context.maximumQuotaWaitRetries)
+    if (before.matches('CapturingWithDirtyRequeue') && event.type === 'POLL_PUBLISHED') {
+      assert(after.matches('CaptureScheduled'))
+      assert.equal(after.context.pendingNotificationId, before.context.dirtyNotificationId)
+      assert.equal(after.context.dirtyNotificationId, undefined)
+    }
+  },
+})
+
+const matchingAuthority = {
+  schemaVersion: 'bayn.paper-authority.v1' as const,
+  generationHash: first.version.authorityGenerationHash,
+  maximum: Authority.Execution,
+  effective: Authority.Execution,
+  kill: KillState.Clear,
+  version: first.version.authorityVersion,
+  updatedAt: at,
+}
+const mismatchedAuthority = { ...matchingAuthority, version: matchingAuthority.version + 1 }
+const cachedReconciliation: ReconciliationPassResult = {
+  report: {
+    reconciliation: {
+      ...first.state.reconciliation,
+      status: ReconciliationStatus.Exact,
+    },
+    metrics: {
+      brokerPollAgeMs: 0,
+      oldestUnknownMutationAgeMs: 0,
+      cashDifferenceMicros: '0',
+      positionDifferenceMicros: '0',
+      equityDifferenceMicros: '0',
+      accountingExact: true,
+      discrepancyCount: 0,
+    },
+  },
+  brokerState: first.state,
+  riskContext: {
+    tradingDate: '2026-09-04',
+    authority: matchingAuthority,
+    authorityObservedAt: at,
+    unknownMutationCount: 0,
+    dailyTradedNotionalMicros: '0',
+    dayStartEquityMicros: first.state.account.equityMicros,
+    peakEquityMicros: first.state.account.equityMicros,
+  },
+}
+chart(reconciliationPreparationCacheMachine, {
+  recovered: ['ConfirmedFresh'],
+  events: [
+    { type: 'SEED_PREFLIGHT', result: cachedReconciliation },
+    { type: 'CONSUME_PREFLIGHT', authority: matchingAuthority },
+    { type: 'CONSUME_PREFLIGHT', authority: mismatchedAuthority },
+    { type: 'USE_FOR_PRICING' },
+    { type: 'REFRESH_SUCCEEDED', result: cachedReconciliation },
+    { type: 'REFRESH_FAILED' },
+    { type: 'INVALIDATE' },
+  ],
+  check: (_, __, after) => {
+    const hasCached = after.matches('PreflightFresh') || after.matches('ConfirmedFresh')
+    assert.equal(after.context.cached !== undefined, hasCached)
+  },
+})
+
+chart(writerFenceTransactionMachine, {
+  events: [
+    { type: 'PERMIT_ACQUIRED' },
+    { type: 'CONNECTION_RESERVED' },
+    { type: 'BEGAN' },
+    { type: 'BEGIN_INTERRUPTED' },
+    { type: 'BEGIN_FAILED' },
+    { type: 'LOCK_ACQUIRED' },
+    { type: 'FINALIZE' },
+    { type: 'COMMIT' },
+    { type: 'FAILED' },
+    { type: 'DONE' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Beginning') && event.type === 'BEGIN_FAILED') assert.equal(after.value, 'Closed')
+    if (before.matches('Beginning') && event.type === 'BEGIN_INTERRUPTED') assert.equal(after.value, 'RollingBack')
+  },
+})
+
+chart(reconciliationPassMachine, {
+  events: [
+    { type: 'SNAPSHOT_READ' },
+    { type: 'COMMITTED' },
+    { type: 'TRADING_DAY_CHANGED' },
+    { type: 'SAME_DAY' },
+    { type: 'DAY_ROLLED_OVER' },
+    { type: 'RETRY_SUCCEEDED' },
+    { type: 'RETRY_TRADING_DAY_CHANGED' },
+    { type: 'FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('RetryingPostCommitRollover') && event.type === 'RETRY_TRADING_DAY_CHANGED') {
+      assert.equal(after.value, 'Completed')
+    }
+  },
+})
+
+chart(runtimeAuthorityDriverMachine, {
+  recovered: ['ObserveHeld', 'ObserveActive', 'ExecutionMutation', 'ExecutionCloseOnly'],
+  events: [
+    { type: 'AUTHORITY_CHANGED' },
+    { type: 'HOLD_CONFIRMED' },
+    { type: 'RESTRICTED_OR_CHANGED' },
+    { type: 'HELD' },
+    { type: 'CONTINUE' },
+    { type: 'BEGIN_SETTLEMENT' },
+    { type: 'SETTLED_AND_ROLLED_OVER' },
+    { type: 'SETTLEMENT_WAITING' },
+    { type: 'REARM' },
+    { type: 'BOUND_OBSERVE_HELD' },
+    { type: 'BOUND_OBSERVE_ACTIVE' },
+    { type: 'BOUND_EXECUTION_MUTATION' },
+    { type: 'BOUND_EXECUTION_CLOSE_ONLY' },
+    { type: 'REBIND_FAILED' },
+    { type: 'REARMED_EXECUTION_MUTATION' },
+    { type: 'DEFERRED_CLOSE_ONLY' },
+    { type: 'REARM_FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Rearming') && event.type === 'DEFERRED_CLOSE_ONLY') {
+      assert.equal(after.value, 'ExecutionCloseOnly')
+    }
+  },
+})
+
+chart(protectionCancelMachine, {
+  events: [
+    { type: 'NOT_ELIGIBLE' },
+    { type: 'ACCEPTED_DURABLE' },
+    { type: 'NEW_COMMAND' },
+    { type: 'VERIFY_WORKING_ORDER' },
+    { type: 'PENDING_UNKNOWN' },
+    { type: 'READBACK_SUCCEEDED' },
+    { type: 'READBACK_FAILED' },
+    { type: 'CANCEL_RETURNED' },
+    { type: 'CANCEL_FAILED' },
+    { type: 'RECEIPT_ACCEPTED' },
+    { type: 'RECEIPT_PENDING_UNKNOWN' },
+    { type: 'RECEIPT_FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('VerifyingWorkingOrder') && event.type === 'READBACK_FAILED') {
+      assert.equal(after.value, 'PendingUnknown')
+    }
+  },
+})
+
+chart(stopReplaceTransactionMachine, {
+  events: [
+    { type: 'REQUEST_VALID' },
+    { type: 'PATCH_ACCEPTED' },
+    { type: 'READBACK_COMPLETED' },
+    { type: 'LINEAGE_VERIFIED' },
+    { type: 'FAILED' },
+  ],
+})
+
+const baseRecoveryScan = {
+  type: 'RECOVERY_SCAN' as const,
+  hasDueRecovery: false,
+  hasBackoffRecovery: false,
+  gateBlocked: false,
+  hasDuePending: false,
+  hasBackoffPending: false,
+  preCommitWait: false,
+}
+const baseInspectPending = {
+  type: 'INSPECT_PENDING' as const,
+  drainOpenOrders: false,
+  profitDeadlineReached: false,
+  entryBasketFailed: false,
+  entryPartialFill: false,
+  entryExpired: false,
+  boundaryCrossed: false,
+}
+const baseFinishBatch = {
+  type: 'FINISH_BATCH' as const,
+  drainOpenOrders: false,
+  pendingIntentFound: false,
+  unsuccessfulIntentFound: false,
+  unsuccessfulAwaitingRecovery: false,
+  hasDeferredExpiration: false,
+  phaseCompleted: false,
+}
+chart(mutationIntentBatchMachine, {
+  events: [
+    { ...baseRecoveryScan, hasDueRecovery: true, hasBackoffRecovery: true },
+    { ...baseRecoveryScan, hasBackoffRecovery: true },
+    { ...baseRecoveryScan, gateBlocked: true, hasDuePending: true, hasBackoffPending: true },
+    { ...baseRecoveryScan, gateBlocked: true, hasBackoffPending: true },
+    { ...baseRecoveryScan, gateBlocked: true },
+    { ...baseRecoveryScan, preCommitWait: true },
+    baseRecoveryScan,
+    { type: 'COMMITTED' },
+    { ...baseInspectPending, entryBasketFailed: true },
+    baseInspectPending,
+    { type: 'RECOVER_DUE' },
+    { type: 'SUBMIT_ADMITTED' },
+    { ...baseFinishBatch, drainOpenOrders: true },
+    { ...baseFinishBatch, pendingIntentFound: true },
+    { ...baseFinishBatch, unsuccessfulIntentFound: true, unsuccessfulAwaitingRecovery: true },
+    { ...baseFinishBatch, unsuccessfulIntentFound: true },
+    { ...baseFinishBatch, hasDeferredExpiration: true },
+    { ...baseFinishBatch, phaseCompleted: true },
+    baseFinishBatch,
+  ],
+  check: (before, event, after) => {
+    if (before.matches('ScanningRecovery') && event.type === 'RECOVERY_SCAN') {
+      if (event.hasDueRecovery) assert.equal(after.value, 'Executing')
+      if (!event.hasDueRecovery && !event.hasBackoffRecovery && event.gateBlocked && event.hasDuePending) {
+        assert.equal(after.value, 'Executing')
+      }
+    }
+    if (before.matches('InspectingBatch') && event.type === 'INSPECT_PENDING' && event.entryBasketFailed) {
+      assert.equal(after.value, 'Executing')
+    }
+  },
+})
+
+const pacerProducerId = '11111111-1111-4111-8111-111111111111'
+const pacerDataEvent = {
+  schemaVersion: 'bayn.execution-wakeup.v1' as const,
+  _tag: 'MarketChanged' as const,
+  sourceRevision: commonBinding.sourceRevision,
+  producerId: pacerProducerId,
+  sequence: 1,
+  reason: MarketChangeReason.Data,
+  eventId: marketChangedEventId(pacerProducerId, 1),
+}
+chart(marketHintPacerMachine, {
+  recovered: ['Idle'],
+  events: [1, 2].flatMap((generation) => [
+    { type: 'SEND_CONTROL' as const, generation },
+    { type: 'CONTROL_SUCCEEDED' as const, generation },
+    { type: 'CONTROL_FAILED' as const, generation },
+    ...[0, 250].flatMap((nowMs) => [
+      { type: 'SEND_DATA' as const, generation, event: pacerDataEvent, nowMs },
+      { type: 'FLUSH_WAKE' as const, generation, nowMs },
+      ...(['forwarded', 'suppressed', 'deferred', undefined] as const).flatMap((ackWake) =>
+        [0, 250].map((paceDelayMs) => ({
+          type: 'DATA_ACK' as const,
+          generation,
+          event: pacerDataEvent,
+          ackWake,
+          paceDelayMs,
+          nowMs,
+        })),
+      ),
+      ...bools.map((retryable) => ({
+        type: 'DATA_FAILED' as const,
+        generation,
+        event: pacerDataEvent,
+        retryable,
+        retryDelayMs: 250,
+        nowMs,
+      })),
+    ]),
+  ]),
+  check: (before, event, after) => {
+    if (
+      before.matches('Sending') &&
+      (event.type === 'DATA_ACK' || event.type === 'DATA_FAILED') &&
+      event.generation !== before.context.generation
+    ) {
+      assert.deepEqual(after.value, before.value)
+      assert.deepEqual(after.context, before.context)
+    }
+    if (before.matches('Idle') && (event.type === 'DATA_ACK' || event.type === 'DATA_FAILED')) {
+      assert(after.matches('Idle'))
+      assert.equal(after.context.wakeAtMs, 0)
+    }
+  },
+})
+
+chart(kafkaProjectionEpochMachine, {
+  recovered: ['Ready'],
+  events: [
+    { type: 'START_EPOCH' },
+    { type: 'BOOTSTRAP_DEADLINE_SET', deadlineAtMs: 5_000 },
+    { type: 'BOOTSTRAPPED' },
+    { type: 'CAUGHT_UP' },
+    { type: 'ROTATE_CAPTURE' },
+    { type: 'INVALIDATE' },
+    { type: 'CLOSE_EPOCH' },
+    { type: 'EPOCH_CLOSED', ownerClosing: false },
+    { type: 'EPOCH_CLOSED', ownerClosing: true },
+    { type: 'RETRY_ELAPSED' },
+    { type: 'OWNER_CLOSE' },
+  ],
+  check: (_before, _event, after) => {
+    if (after.matches('Ready')) assert.equal(after.context.bootstrapDeadlineAtMs, null)
+  },
+})
+
+chart(projectionWorkerSupervisorMachine, {
+  recovered: ['Ready'],
+  events: [{ type: 'READY' }, { type: 'WORKER_FAILED' }, { type: 'STOP' }, { type: 'STOPPED' }],
+  check: (before, _event, after) => {
+    if (before.matches('Stopping')) assert(!after.matches('Ready') && !after.matches('Restarting'))
+  },
+})
+
+chart(workerIpcHintMachine, {
+  recovered: ['Idle'],
+  events: [
+    { type: 'SEND', eventId: 'evt-1' },
+    { type: 'SEND', eventId: 'evt-2' },
+    { type: 'ACK', eventId: 'evt-1' },
+    { type: 'ACK', eventId: 'evt-2' },
+    { type: 'TIMEOUT' },
+    { type: 'RESET' },
+  ],
+  check: (before, event, after) => {
+    if (after.matches('Idle') || after.matches('TimedOut')) assert.equal(after.context.pendingEventId, null)
+    if (before.matches('AwaitingAck') && event.type === 'ACK' && event.eventId !== before.context.pendingEventId) {
+      assert(after.matches('AwaitingAck'))
+    }
+  },
+})
+
+chart(nativeArrivalJournalMachine, {
+  events: [{ type: 'BEGIN_CLOSE' }, { type: 'DRAINED_FOR_END' }, { type: 'END_CONFIRMED' }, { type: 'FAIL' }],
+  check: (before, _event, after) => {
+    if (before.matches('Stopped')) assert(after.matches('Stopped'))
+    if (before.matches('Incomplete')) assert(after.matches('Incomplete'))
+    if (!before.matches('Ending') && !before.matches('Stopped')) assert(!after.matches('Stopped'))
+  },
+})
+
+chart(brokerQuotaBudgetMachine, {
+  recovered: ['OpenWindow'],
+  events: [
+    { type: 'BEGIN_CAPTURE', nowMs: 0, nextWindowId: 1 },
+    { type: 'BEGIN_CAPTURE', nowMs: 60_000, nextWindowId: 0 },
+    { type: 'BEGIN_CAPTURE', nowMs: 60_600, nextWindowId: 1 },
+    { type: 'RESERVE', nowMs: 0, nextWindowId: 1, pacedUntilMs: 600 },
+    { type: 'RESERVE', nowMs: 60_000, nextWindowId: 1, pacedUntilMs: 60_600 },
+    ...[0, 1].flatMap((windowId) => [
+      {
+        type: 'OBSERVE' as const,
+        windowId,
+        observation: {
+          nowMs: 0,
+          status: 200,
+          reportedLimit: 200,
+          remaining: 52,
+          windowEndsAtMs: 60_000,
+          retryAtMs: 0,
+          requestCostMs: 600,
+        },
+        quotaResetAtMs: 0,
+        pacedUntilMs: 600,
+      },
+      {
+        type: 'OBSERVE' as const,
+        windowId,
+        observation: {
+          nowMs: 60_000,
+          status: 200,
+          reportedLimit: 200,
+          remaining: 199,
+          windowEndsAtMs: 120_000,
+          retryAtMs: 0,
+          requestCostMs: 600,
+        },
+        quotaResetAtMs: 0,
+        pacedUntilMs: 60_000,
+      },
+      {
+        type: 'OBSERVE' as const,
+        windowId,
+        observation: {
+          nowMs: 60_000,
+          status: 200,
+          reportedLimit: 200,
+          remaining: 190,
+          windowEndsAtMs: 120_000,
+          retryAtMs: 0,
+          requestCostMs: 600,
+        },
+        quotaResetAtMs: 0,
+        pacedUntilMs: 60_600,
+      },
+      {
+        type: 'OBSERVE' as const,
+        windowId,
+        observation: {
+          nowMs: 0,
+          status: 429,
+          reportedLimit: 200,
+          remaining: 0,
+          windowEndsAtMs: 60_000,
+          retryAtMs: 60_000,
+          requestCostMs: 600,
+        },
+        quotaResetAtMs: 60_000,
+        pacedUntilMs: 600,
+      },
+    ]),
+    { type: 'EXTERNAL_BACKOFF', nowMs: 0, quotaResetAtMs: 60_000 },
+    { type: 'EXTERNAL_BACKOFF', nowMs: 60_000, quotaResetAtMs: 0 },
+  ],
+  check: (before, event, after) => {
+    if (event.type === 'OBSERVE' && event.windowId !== before.context.windowId) {
+      assert.deepEqual(after.context, before.context)
+      assert.equal(after.value, before.value)
+    }
+    if (
+      event.type === 'OBSERVE' &&
+      event.windowId === before.context.windowId &&
+      before.context.headroom !== undefined &&
+      event.observation.windowEndsAtMs > before.context.headroom.resetAtMs &&
+      event.observation.status === 200 &&
+      event.observation.remaining !== undefined
+    ) {
+      assert.equal(after.context.headroom?.remaining, event.observation.remaining)
+    }
+  },
+})
+
+chart(snapshotHistoryCacheMachine, {
+  recovered: ['Cold', 'Warm'],
+  events: [
+    ...bools.map((generationContinuous) => ({ type: 'START_CAPTURE' as const, generationContinuous })),
+    { type: 'REUSE_VALIDATED' },
+    ...bools.map((feeVersionChanged) => ({ type: 'HISTORY_CHANGED' as const, feeVersionChanged })),
+    { type: 'FEES_VERIFIED' },
+    { type: 'CAPTURE_SETTLED' },
+    { type: 'CAPTURE_FAILED' },
+    { type: 'RESET' },
+  ],
+  check: (before, event, after) => {
+    if (after.matches('Cold')) assert.equal(after.context.hasVerifiedFees, false)
+    if (before.matches('Warm') && event.type === 'START_CAPTURE' && !event.generationContinuous) {
+      assert.equal(after.context.hasVerifiedFees, false)
+    }
+  },
+})
+
+chart(brokerCaptureLifecycleMachine, {
+  events: [
+    { type: 'BEGIN_CLAIM' },
+    { type: 'CLAIM_RESERVED' },
+    { type: 'CLAIM_QUOTA_WAIT' },
+    { type: 'CLAIM_UNAVAILABLE' },
+    { type: 'PACE_READY' },
+    { type: 'TICKET_EXPIRED' },
+    { type: 'CAPTURE_SUCCEEDED' },
+    ...bools.map((resetPool) => ({ type: 'CAPTURE_FAILED' as const, resetPool })),
+    { type: 'CAPTURE_ABORTED' },
+    { type: 'PUBLISH_SUCCEEDED' },
+    { type: 'PUBLISH_INVALIDATED' },
+    { type: 'PUBLISH_FAILED' },
+    { type: 'TICKET_FAILED' },
+    { type: 'POOL_RESET_DONE' },
+    { type: 'POOL_RESET_TIMED_OUT' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Capturing') && event.type === 'CAPTURE_FAILED') {
+      assert(after.matches('FailingTicket'))
+    }
+  },
+})
+
+chart(alpacaReadAttemptMachine, {
+  events: [
+    ...bools.flatMap((transient) =>
+      bools.flatMap((quotaBackoff) =>
+        bools.flatMap((budgetRemaining) =>
+          [0, 1, 2].map((maxRetries) => ({
+            type: 'RESPONSE' as const,
+            transient,
+            quotaBackoff,
+            maxRetries,
+            budgetRemaining,
+          })),
+        ),
+      ),
+    ),
+    ...bools.flatMap((budgetRemaining) =>
+      [0, 1, 2].map((maxRetries) => ({
+        type: 'HEADER_STALL_SPLIT' as const,
+        maxRetries,
+        budgetRemaining,
+      })),
+    ),
+    ...bools.flatMap((transient) =>
+      bools.flatMap((budgetRemaining) =>
+        [0, 1, 2].map((maxRetries) => ({
+          type: 'TRANSPORT_ERROR' as const,
+          transient,
+          maxRetries,
+          budgetRemaining,
+        })),
+      ),
+    ),
+    { type: 'DEADLINE_EXCEEDED' },
+  ],
+  check: (before, event, after) => {
+    if (
+      before.matches('PrimaryAttempt') &&
+      event.type === 'TRANSPORT_ERROR' &&
+      event.transient &&
+      before.context.retriesUsed < event.maxRetries &&
+      event.budgetRemaining
+    ) {
+      assert(after.matches('IsolatedRetry'))
+      assert.equal(after.context.stallSplitUsed, false)
+    }
+  },
+})
+
+chart(httpPoolHealthMachine, {
+  recovered: ['PrimaryHealthy', 'IsolatedActive'],
+  events: [
+    { type: 'ENSURE_ISOLATED' },
+    { type: 'ISOLATED_SUCCEEDED' },
+    { type: 'ISOLATED_STALLED' },
+    { type: 'REBUILD_ISOLATED' },
+    { type: 'CLOSE' },
+  ],
 })

@@ -932,6 +932,68 @@ test.each(['read', 'readForPricing'] as const)(
   },
 )
 
+test('reconciliationForPreparation preserves preflight across failed readAuthority and invalidates stale cache on failed refresh', async () => {
+  const initial = reconciliationResult()
+  if (initial.riskContext.authority === null) throw new Error('fixture authority missing')
+  const authority = initial.riskContext.authority
+  const authFailure = new ExecutionStoreError({
+    operation: 'authority',
+    failure: 'query',
+    message: 'transient authority failure',
+  })
+  const refreshFailure = new ExecutionStoreError({
+    operation: 'reconciliation',
+    failure: 'query',
+    message: 'transient refresh failure',
+  })
+  let authCalls = 0
+  let refreshCalls = 0
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(reconciledAt))
+      const cache = yield* reconciliationForPreparation(
+        initial,
+        Effect.suspend(() => {
+          refreshCalls += 1
+          if (refreshCalls === 1) return Effect.fail(refreshFailure)
+          return currentUtcInstant.pipe(
+            Effect.map((now) => ({
+              ...initial,
+              brokerState: {
+                ...initial.brokerState,
+                account: { ...initial.brokerState.account, observedAt: now },
+                positionsObservedAt: now,
+                ordersObservedAt: now,
+              },
+              report: { ...initial.report, reconciliation: { ...initial.report.reconciliation, reconciledAt: now } },
+              riskContext: { ...initial.riskContext, authority, authorityObservedAt: now },
+            })),
+          )
+        }),
+        Effect.suspend(() => {
+          authCalls += 1
+          return authCalls === 1 ? Effect.fail(authFailure) : Effect.succeed(authority)
+        }),
+        1_000,
+      )
+      // Failed authority read must NOT consume PreflightFresh.
+      expect(yield* cache.read.pipe(Effect.result)).toEqual(Result.fail(authFailure))
+      expect(refreshCalls).toBe(0)
+      // Subsequent read still uses the preserved preflight even if clock aged slightly past maximumAgeMs.
+      yield* TestClock.adjust(2_000)
+      expect(yield* cache.read).toBe(initial)
+      expect(refreshCalls).toBe(0)
+      // Failed refresh invalidates stale cache; a follow-up read even before age expiry must refresh again.
+      expect(yield* cache.refresh.pipe(Effect.result)).toEqual(Result.fail(refreshFailure))
+      expect(refreshCalls).toBe(1)
+      yield* TestClock.setTime(Date.parse(reconciledAt))
+      const fresh = yield* cache.read
+      expect(refreshCalls).toBe(2)
+      expect(fresh).not.toBe(initial)
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+})
+
 test.each([19_999, 20_000, 29_999])('pricing reserves quote headroom when cached facts are %sms old', async (ageMs) => {
   let refreshes = 0
   await Effect.runPromise(
@@ -7381,6 +7443,11 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
             expect(result.observation.result).not.toBe('SUCCESS')
             expect(order).toEqual(['confirm', 'restrict'])
             expect(passes).toBe(1)
+            // Failed confirmation must preserve cancellationContinuation for the next pass!
+            confirmed = true
+            const retryResult = yield* driver.advance
+            expect(retryResult.observation.result).not.toBe('SUCCESS')
+            expect(order).toEqual(['confirm', 'restrict', 'confirm', 'restrict'])
             return
           }
           expect(result.observation.result).toBe('SUCCESS')
@@ -7447,7 +7514,7 @@ test.each([
     kind: BrokerReadErrorKind.Timeout,
     closeMs: 60_000,
     fast: true,
-    clearOnError: true,
+    preserveOnUnrelatedError: true,
   },
   { phase: 'ENTRY' as const, marked: true, kind: BrokerReadErrorKind.Timeout, closeMs: 60_000, fast: false },
   { phase: 'CLOSE' as const, marked: false, kind: BrokerReadErrorKind.Timeout, closeMs: 60_000, fast: false },
@@ -7518,7 +7585,7 @@ test.each([
           // A new driver cannot inherit the previous driver's exit continuation hint.
           const restarted = yield* makeDriver
           expect((yield* restarted.advance).nextDelayMs).toBe(30_000)
-          if ('clearOnError' in scenario) {
+          if ('preserveOnUnrelatedError' in scenario) {
             errorKind = BrokerReadErrorKind.Authentication
             errorMarked = false
             yield* TestClock.adjust(1_000)
@@ -7527,7 +7594,8 @@ test.each([
             errorMarked = true
             yield* TestClock.adjust(30_000)
             const previousReads = reads
-            expect((yield* driver.advance).nextDelayMs).toBe(30_000)
+            // Unrelated error while remaining > 0 must NOT wipe postExitCloseAt; fast missing-cut retry resumes.
+            expect((yield* driver.advance).nextDelayMs).toBe(1_000)
             expect(reads).toBe(previousReads + 1)
             expect(cyclePasses).toBe(1)
             return
@@ -9455,5 +9523,208 @@ test('ablation uses native risk, entry protection and exact policy-bound executi
       ),
     ).toBe(true)
   }
+})
+
+const makeTwoIntentEntryDoc = async (fixture: Awaited<ReturnType<typeof executionLifecycleFixture>>) => {
+  const baseDoc = fixture.document
+  if (baseDoc.targetPlan.status !== TargetPlanStatus.Planned) {
+    throw new Error('expected planned targetPlan')
+  }
+  const firstIntent = fixture.intent
+  const firstTargetIntent = baseDoc.targetPlan.intentTargets[0]!
+  const firstTarget = baseDoc.targetPlan.targets.find((target) => target.symbol === firstTargetIntent.symbol)!
+  const firstRiskBinding = baseDoc.deltaRisk[0]!
+  const secondSymbol = firstTargetIntent.symbol === 'MSFT' ? 'AAPL' : 'MSFT'
+  const secondTargetIntent = { ...firstTargetIntent, symbol: secondSymbol }
+  const secondTarget = { ...firstTarget, symbol: secondSymbol }
+  const secondIntent = await Effect.runPromise(
+    planExecutionIntent(
+      {
+        schemaVersion: 'bayn.intent-plan.v3',
+        ...secondTargetIntent,
+        notionalLimitMicros: firstRiskBinding.notionalLimitMicros,
+        limitPriceMicros: firstRiskBinding.limitPriceMicros,
+        ...(firstRiskBinding.protection === undefined ? {} : { protection: firstRiskBinding.protection }),
+        createdAt: baseDoc.createdAt,
+      },
+      {
+        authority: {
+          schemaVersion: 'bayn.paper-authority.v1',
+          generationHash: baseDoc.bindings.authorityGenerationHash,
+          maximum: Authority.Execution,
+          effective: Authority.Execution,
+          kill: KillState.Clear,
+          version: 1,
+          updatedAt: baseDoc.createdAt,
+        },
+      },
+    ),
+  )
+  const { decisionId: _firstDecisionId, ...secondDecisionMaterial } = {
+    ...firstRiskBinding.evaluation.decision,
+    intentId: secondIntent.intentId,
+  }
+  const secondRiskDecision = {
+    ...secondDecisionMaterial,
+    decisionId: Result.getOrThrow(canonicalHashV1Result(secondDecisionMaterial)),
+  }
+  const multiDoc: typeof baseDoc = {
+    ...baseDoc,
+    orderedIntentIds: [firstIntent.intentId, secondIntent.intentId],
+    targetPlan: {
+      ...baseDoc.targetPlan,
+      targets: [...baseDoc.targetPlan.targets.filter((target) => target.symbol !== secondSymbol), secondTarget],
+      intentTargets: [firstTargetIntent, secondTargetIntent],
+    },
+    deltaRisk: [
+      firstRiskBinding,
+      {
+        ...firstRiskBinding,
+        evaluation: { ...firstRiskBinding.evaluation, decision: secondRiskDecision },
+      },
+    ],
+  }
+  return { baseDoc, firstIntent, secondIntent, secondRiskDecision, multiDoc }
+}
+
+test('multi-intent ObservePending does not starve a ready intent behind an earlier intent in MUTATION_RECOVERY_BACKOFF', async () => {
+  const fixture = await executionLifecycleFixture()
+  const { baseDoc, firstIntent, secondIntent, multiDoc } = await makeTwoIntentEntryDoc(fixture)
+  const observedAt = utcInstantFromEpochMillis(Date.parse(baseDoc.createdAt) + 5_000)
+  // Intent #1 submitted at observedAt (in backoff: consistencyDelayMs = 10_000 -> due at +10_000)
+  const backoffSubmit: MutationEvent = {
+    schemaVersion: 'bayn.paper-mutation-event.v1',
+    eventId: '1'.repeat(64),
+    mutationId: '2'.repeat(64),
+    intentId: firstIntent.intentId,
+    sequence: 2,
+    operation: MutationOperation.Submit,
+    eventType: MutationEventType.SubmitAccepted,
+    requestHash: '3'.repeat(64),
+    consistencyDelayMs: 10_000,
+    brokerOrderId: 'order-1',
+    occurredAt: observedAt,
+  }
+  // Intent #2 submitted 2_000ms ago with consistencyDelayMs = 1_000 -> ALREADY DUE!
+  const dueSubmit: MutationEvent = {
+    schemaVersion: 'bayn.paper-mutation-event.v1',
+    eventId: '4'.repeat(64),
+    mutationId: '5'.repeat(64),
+    intentId: secondIntent.intentId,
+    sequence: 2,
+    operation: MutationOperation.Submit,
+    eventType: MutationEventType.SubmitAccepted,
+    requestHash: '6'.repeat(64),
+    consistencyDelayMs: 1_000,
+    brokerOrderId: 'order-2',
+    occurredAt: utcInstantFromEpochMillis(Date.parse(observedAt) - 2_000),
+  }
+  const records = new Map<string, StoredIntent>([
+    [firstIntent.intentId, storedIntent(firstIntent, IntentState.Acknowledged, baseDoc.createdAt)],
+    [secondIntent.intentId, storedIntent(secondIntent, IntentState.Acknowledged, baseDoc.createdAt)],
+  ])
+  const latestSubmits = new Map<string, MutationEvent | undefined>([
+    [firstIntent.intentId, backoffSubmit],
+    [secondIntent.intentId, dueSubmit],
+  ])
+  // Superseded generation forces the ObservePending recovery gate.
+  const step = await prepareStoredExecutionStep(
+    fixture,
+    records.get(firstIntent.intentId)!,
+    backoffSubmit,
+    observedAt,
+    {
+      input: { ...fixture.input, authorityGenerationHash: 'f'.repeat(64) },
+      records,
+      latestSubmits,
+      document: multiDoc,
+    },
+  )
+  expect(step).toEqual({
+    _tag: 'Execute',
+    action: 'RECOVER_SUBMIT',
+    intentId: secondIntent.intentId,
+    observedAt,
+  })
+})
+
+test('entry basket failure immediately cancels remaining resting Pending sibling entry intents', async () => {
+  const fixture = await executionLifecycleFixture()
+  const { baseDoc, firstIntent, secondIntent, secondRiskDecision, multiDoc } = await makeTwoIntentEntryDoc(fixture)
+  const observedAt = utcInstantFromEpochMillis(Date.parse(baseDoc.createdAt) + 500)
+  const acceptedSibling: MutationEvent = {
+    schemaVersion: 'bayn.paper-mutation-event.v1',
+    eventId: '7'.repeat(64),
+    mutationId: '8'.repeat(64),
+    intentId: secondIntent.intentId,
+    sequence: 2,
+    operation: MutationOperation.Submit,
+    eventType: MutationEventType.SubmitAccepted,
+    requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(secondIntent)))),
+    consistencyDelayMs: 1_000,
+    brokerOrderId: 'resting-sibling-order',
+    occurredAt: baseDoc.createdAt,
+  }
+  const restingOrder: Order = {
+    schemaVersion: 'bayn.order.v3',
+    accountId: secondIntent.accountId,
+    brokerOrderId: 'resting-sibling-order',
+    clientOrderId: secondIntent.clientOrderId,
+    intentId: secondIntent.intentId,
+    symbol: secondIntent.symbol,
+    side: secondIntent.side,
+    orderType: secondIntent.orderType,
+    timeInForce: secondIntent.timeInForce,
+    quantityAtoms: secondIntent.quantityAtoms,
+    filledQuantityAtoms: '0',
+    limitPriceMicros: secondIntent.limitPriceMicros,
+    status: OrderStatus.New,
+    observedAt,
+  }
+  const firstRiskDecision = baseDoc.deltaRisk[0]!.evaluation.decision
+  const records = new Map<string, StoredIntent>([
+    [
+      firstIntent.intentId,
+      {
+        ...storedIntent(
+          { ...firstIntent, riskDecisionId: firstRiskDecision.decisionId },
+          IntentState.Terminal,
+          observedAt,
+          TerminalOutcome.Rejected,
+        ),
+        decision: firstRiskDecision,
+      },
+    ],
+    [
+      secondIntent.intentId,
+      {
+        ...storedIntent(
+          { ...secondIntent, riskDecisionId: secondRiskDecision.decisionId },
+          IntentState.Acknowledged,
+          baseDoc.createdAt,
+        ),
+        decision: secondRiskDecision,
+      },
+    ],
+  ])
+  const latestSubmits = new Map<string, MutationEvent | undefined>([
+    [firstIntent.intentId, undefined],
+    [secondIntent.intentId, acceptedSibling],
+  ])
+  const restrictions: string[] = []
+  const step = await prepareStoredExecutionStep(fixture, records.get(firstIntent.intentId)!, undefined, observedAt, {
+    onRestriction: (reason) => restrictions.push(reason),
+    records,
+    latestSubmits,
+    document: multiDoc,
+    reconciledOrders: [restingOrder],
+  })
+  expect(step).toEqual({
+    _tag: 'Execute',
+    action: 'CANCEL',
+    intentId: secondIntent.intentId,
+    observedAt,
+  })
+  expect(restrictions).toHaveLength(1)
 })
 import { longEntryBrokerReads } from './testing/entry-broker-reads.test-support'
