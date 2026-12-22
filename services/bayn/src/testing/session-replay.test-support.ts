@@ -138,10 +138,10 @@ const replay = Effect.gen(function* () {
     const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, query))
     const { manifest } = snapshot
     const screened = 17
-    assert.equal(manifest.tradeCount, screened)
-    assert.equal(manifest.quoteCount, screened)
-    assert.equal(manifest.streaming.features.length, screened)
-    assert.equal(manifest.streaming.technical?.features.length, screened)
+    assert.equal(manifest.tradeCount, screened, 'trade coverage')
+    assert.equal(manifest.quoteCount, screened, 'quote coverage')
+    assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
+    assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(
       makeOwnedJevObservation({

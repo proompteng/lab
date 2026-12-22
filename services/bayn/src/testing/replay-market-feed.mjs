@@ -104,7 +104,6 @@ const children = []
 function start(module, main, memory, env) {
   const cp = readFileSync(`${dir}/${module}.cp`, 'utf8')
   const flags = [
-    '-XX:TieredStopAtLevel=1',
     `-Dlogback.configurationFile=${process.cwd()}/services/dorvud/websockets/src/main/resources/logback.xml`,
     ...['java.util', 'java.lang', 'java.time', 'java.nio'].map((pkg) => `--add-opens=java.base/${pkg}=ALL-UNNAMED`),
   ]

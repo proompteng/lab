@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "$(dirname "$0")/integration-fixtures.sh"
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+source services/bayn/scripts/integration-fixtures.sh
 results="${RUNNER_TEMP:-$directory}/bayn-streaming-integration/$run_id"
 mkdir -p "$results"
 run_required() {

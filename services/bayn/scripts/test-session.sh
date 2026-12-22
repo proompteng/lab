@@ -21,17 +21,16 @@ scenario() (
   export LD_PRELOAD="$dir/clock.so"
   bash "$feed" >"$dir/feed.log" 2>&1 &
   producer=$!
-  stop_feed() {
+  trap '
     if (( $? != 0 )); then tail -80 "$dir/feed.log" >&2; fi
     kill "$producer" 2>/dev/null || true
     wait "$producer" || true
-  }
-  trap stop_feed EXIT
+  ' EXIT
   trap 'exit 143' TERM INT
   timeout 125s node "$dir/session.mjs"
   kill -0 "$producer"
 )
-scenario late 300 75
+scenario late 300 90
 scenario first 0 30
 scenario open 1 30
 scenario veto 1 30

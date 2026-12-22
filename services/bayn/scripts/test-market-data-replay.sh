@@ -5,7 +5,9 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --session ]]; then
   echo 'Usage: test-market-data-replay.sh [--session]' >&2
   exit 2
 fi
-source "$(dirname "$0")/integration-fixtures.sh"
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+source services/bayn/scripts/integration-fixtures.sh
 export BAYN_TEST_KAFKA_USERNAME="bayn-fixture-${run_id}"
 export BAYN_TEST_KAFKA_PASSWORD
 BAYN_TEST_KAFKA_PASSWORD=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')

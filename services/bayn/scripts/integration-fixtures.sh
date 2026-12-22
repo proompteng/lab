@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(git rev-parse --show-toplevel)
 run_id=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(8).toString("hex"))')
 kafka_name="bayn-test-kafka-${run_id}"
 postgres_name="bayn-test-postgres-${run_id}"
