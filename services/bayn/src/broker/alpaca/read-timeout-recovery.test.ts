@@ -1106,6 +1106,50 @@ describe('market-calendar single-stall header recovery', () => {
     )
   })
 
+  test('alpacaHttpLayer disposes a stale isolated pool even when replacement acquisition fails', async () => {
+    const primaryDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('primary reset'), { code: 'ECONNRESET' })
+    })
+    const poisonedIsolatedDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('isolated pool stalled'), { code: 'ECONNRESET' })
+    })
+
+    let created = 0
+    let staleDestroyed = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 1 })
+          const first = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(first)).toBe(true)
+          const second = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(second)).toBe(true)
+          for (let i = 0; i < 5; i++) yield* Effect.yieldNow
+          expect(staleDestroyed).toBe(1)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 1 },
+              {
+                create: () => {
+                  created += 1
+                  if (created === 1) return primaryDispatcher
+                  if (created === 2) return poisonedIsolatedDispatcher
+                  throw new Error('replacement pool creation failed')
+                },
+                destroy: async (dispatcher) => {
+                  if (dispatcher === poisonedIsolatedDispatcher) staleDestroyed += 1
+                },
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+    expect(staleDestroyed).toBe(1)
+  })
+
   test('executeMarketCalendarHeaders retries a fast client TransportError(TimeoutError) when budget remains even below split threshold', async () => {
     let calls = 0
     const client = HttpClient.make((request) => {

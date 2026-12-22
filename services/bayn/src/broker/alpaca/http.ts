@@ -610,55 +610,52 @@ export const alpacaHttpLayer = (
         }),
       )
       const acquireIsolatedPool = (request: HttpClientRequest.HttpClientRequest) =>
-        Effect.gen(function* () {
-          const acquired = yield* poolLock.withPermit(
-            Effect.gen(function* () {
-              if (poolHealth.matches('Closed')) {
-                return yield* new HttpClientError.HttpClientError({
-                  reason: new HttpClientError.TransportError({
-                    request,
-                    description: 'Alpaca isolated HTTP pool is closed',
-                  }),
-                })
-              }
-              if (isolatedPool !== undefined && poolHealth.matches('IsolatedActive')) {
-                return { entry: isolatedPool, stale: undefined }
-              }
-              const stale = isolatedPool
-              isolatedPool = undefined
-              const childScope = yield* Scope.make()
-              const client = yield* acquire.pipe(
-                Effect.provideService(Scope.Scope, childScope),
-                Effect.onExit((exit) => (Exit.isFailure(exit) ? closeIsolatedScopeDetached(childScope) : Effect.void)),
-                Effect.mapError(
-                  (cause) =>
-                    new HttpClientError.HttpClientError({
-                      reason: new HttpClientError.TransportError({ request, cause }),
-                    }),
-                ),
-              )
-              if (poolHealth.matches('Closed')) {
-                yield* closeIsolatedScopeDetached(childScope)
-                return yield* new HttpClientError.HttpClientError({
-                  reason: new HttpClientError.TransportError({
-                    request,
-                    description: 'Alpaca isolated HTTP pool closed during acquisition',
-                  }),
-                })
-              }
-              const entry = { scope: childScope, client }
-              isolatedPool = entry
-              sendPoolHealth({
-                type: poolHealth.matches('IsolatedPoisoned') ? 'REBUILD_ISOLATED' : 'ENSURE_ISOLATED',
+        poolLock.withPermit(
+          Effect.gen(function* () {
+            if (poolHealth.matches('Closed')) {
+              return yield* new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  description: 'Alpaca isolated HTTP pool is closed',
+                }),
               })
-              return { entry, stale }
-            }),
-          )
-          if (acquired.stale !== undefined) {
-            yield* closeIsolatedScopeDetached(acquired.stale.scope)
-          }
-          return acquired.entry
-        })
+            }
+            if (isolatedPool !== undefined && poolHealth.matches('IsolatedActive')) {
+              return isolatedPool
+            }
+            const stale = isolatedPool
+            isolatedPool = undefined
+            if (stale !== undefined) {
+              yield* closeIsolatedScopeDetached(stale.scope)
+            }
+            const childScope = yield* Scope.make()
+            const client = yield* acquire.pipe(
+              Effect.provideService(Scope.Scope, childScope),
+              Effect.onExit((exit) => (Exit.isFailure(exit) ? closeIsolatedScopeDetached(childScope) : Effect.void)),
+              Effect.mapError(
+                (cause) =>
+                  new HttpClientError.HttpClientError({
+                    reason: new HttpClientError.TransportError({ request, cause }),
+                  }),
+              ),
+            )
+            if (poolHealth.matches('Closed')) {
+              yield* closeIsolatedScopeDetached(childScope)
+              return yield* new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  description: 'Alpaca isolated HTTP pool closed during acquisition',
+                }),
+              })
+            }
+            const entry = { scope: childScope, client }
+            isolatedPool = entry
+            sendPoolHealth({
+              type: poolHealth.matches('IsolatedPoisoned') ? 'REBUILD_ISOLATED' : 'ENSURE_ISOLATED',
+            })
+            return entry
+          }),
+        )
       return HttpClient.transform(primary, (read, request) =>
         Effect.gen(function* () {
           if (request.method !== 'GET' || !(yield* isolatedReadRetry)) return yield* read

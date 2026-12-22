@@ -360,7 +360,13 @@ test('a persistence failure releases a backpressured producer without claiming a
     ),
   )
   expect(chunks).toHaveLength(0)
-  expect(ends).toHaveLength(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 100,
+    durableConsumerSequence: 0,
+    lastChunkHash: null,
+  })
   expect(capture.status()).toMatchObject({
     status: 'INCOMPLETE',
     observedConsumerSequence: 100,
@@ -620,7 +626,13 @@ test('failed persistence leaves the epoch unsealed and cannot claim a durable de
       }),
     ),
   )
-  expect(ends).toHaveLength(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 1,
+    durableConsumerSequence: 0,
+    lastChunkHash: null,
+  })
   expect(capture.status()).toMatchObject({ status: 'INCOMPLETE', durableConsumerSequence: 0 })
 })
 
@@ -1402,8 +1414,13 @@ test('failed batch append in INCOMPLETE is never re-drained or re-appended durin
       ),
     )
     expect(appendCalls).toBe(1)
-    expect(ends).toHaveLength(0)
-    expect(capture.status().status).toBe('INCOMPLETE')
+    expect(ends).toHaveLength(1)
+    expect(ends[0]).toMatchObject({
+      status: 'INCOMPLETE',
+      durableConsumerSequence: 0,
+      lastChunkHash: null,
+    })
+    expect(capture.status()).toMatchObject({ status: 'INCOMPLETE', durableConsumerSequence: 0 })
   }
 })
 
