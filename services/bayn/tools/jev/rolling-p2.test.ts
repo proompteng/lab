@@ -1,0 +1,259 @@
+import { expect, test } from 'bun:test'
+import { Schema } from 'effect'
+import { v52CandidateSymbols } from '../../src/jev/v47-equity-policy'
+import { v59SessionFixture } from '../../src/jev/v59-xenon-cutover.test-support'
+import { streamingFixtureRequest } from '../../src/testing/streaming-market-fixture'
+import { OpeningSessionSchema } from './opening-chart-study'
+import { planWindows, replayP2 } from './rolling-p2'
+
+const { calendar, sessionDate } = streamingFixtureRequest()
+const open = Date.parse('2026-09-04T13:30:00Z')
+const at = (m: number) => open + m * 60_000
+const { xenonHistory } = v59SessionFixture(v52CandidateSymbols, 'paper', new Date(open).toISOString(), open, true)
+const session = Schema.decodeUnknownSync(OpeningSessionSchema)({
+  calendar,
+  sessionDate,
+  observedAtMs: at(2),
+  xenonHistory,
+  equityMicros: '92905770000',
+  spreads: {},
+  prior: [],
+  bars: v52CandidateSymbols.flatMap((symbol) =>
+    Array.from({ length: 390 }, (_, minute) => {
+      const price = 100 + minute / 100
+      return {
+        symbol,
+        minute,
+        eventAt: new Date(at(minute)).toISOString(),
+        ingested: at(minute + 1),
+        final: true,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: 50_000,
+      }
+    }),
+  ),
+})
+
+test('rolling windows honor the flatten boundary and use available bars only', () => {
+  const plan = planWindows(session)
+  expect(plan.windows.filter((w) => w.minute < 329)).toHaveLength(19)
+  expect(plan.windows[18]?.minute).toBe(315)
+  expect(plan.windows[0]?.signals[0]).toMatchObject({ chartBars: 46, missing: 0 })
+  expect(plan.windows[9]?.signals[0]?.chartBars).toBe(120)
+  const changed = planWindows({
+    ...session,
+    bars: session.bars.map((b) =>
+      b.minute === 13 ? { ...b, ingested: at(47) } : b.minute > 45 ? { ...b, final: false } : b,
+    ),
+  })
+  expect(changed.windows[0]?.signals[0]).toMatchObject({ chartBars: 45, missing: 1 })
+  expect(changed.windows[0]?.signals[0]?.symbol).toBe(plan.windows[0]?.signals[0]?.symbol)
+  expect(changed.windows[1]?.signals).toEqual([])
+  expect(replayP2(changed, 'fixed', 'bars').netUsd).toBeNull()
+  const early = planWindows({
+    ...session,
+    calendar: {
+      ...session.calendar,
+      providerSessions: session.calendar.providerSessions.map((day) =>
+        day.date === sessionDate ? { ...day, regularCloseAt: new Date(at(210)).toISOString() } : day,
+      ),
+    },
+  })
+  expect(early.windows.at(-1)?.minute).toBe(165)
+})
+
+test('a held P2 basket blocks new windows, with no invented model replies or quote fills', () => {
+  const plan = planWindows(session)
+  expect(replayP2(plan, 'off', 'bars').netUsd).toBe(0)
+  const fixed = replayP2(plan, 'fixed', 'bars')
+  expect(fixed.trades.map((t) => t.minute)).toEqual([180, 180, 180])
+  expect(fixed.trades.every((t) => t.exitMinute === 329)).toBe(true)
+  const rolling = replayP2(plan, 'rolling', 'bars')
+  expect(rolling.trades[0]?.entryMinute).toBe(47)
+  expect(rolling.skips['held']).toBeGreaterThan(0)
+  expect(rolling.netUsd).toBeGreaterThan(0)
+  expect(rolling.stressNetUsd).toBeLessThan(rolling.netUsd!)
+  expect(rolling.trades.every((t) => t.exitMinute < 385)).toBe(true)
+  expect(replayP2(plan, 'rolling', 'quotes')).toMatchObject({
+    trades: [],
+    netUsd: null,
+    stressNetUsd: null,
+    observedNetUsd: 0,
+  })
+  const missingOpen = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 182) })
+  expect(replayP2(missingOpen, 'fixed', 'bars')).toMatchObject({ netUsd: null, stressNetUsd: null, observedNetUsd: 0 })
+})
+
+test('signal coverage requires timely final bars at both ends of the return', () => {
+  const absent = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 150) })
+  expect(replayP2(absent, 'fixed', 'bars')).toMatchObject({
+    netUsd: null,
+    stressNetUsd: null,
+    observedNetUsd: 0,
+    skips: { 'missing-lookback': 1 },
+  })
+  for (const minute of [150, 180]) {
+    const partial = planWindows({
+      ...session,
+      bars: session.bars.map((b) => (b.minute === minute && b.symbol === 'AAPL' ? { ...b, ingested: at(182) } : b)),
+    })
+    const result = replayP2(partial, 'fixed', 'bars')
+    expect(result.netUsd).toBeNull()
+    expect(result.observedNetUsd).toBeGreaterThan(0)
+  }
+})
+
+test('grace requires every filled leg to remain open even if another leg is held', () => {
+  const basket = planWindows(session).windows.find((w) => w.minute === 180)!.signals
+  const quotes = basket.map(({ symbol }, index) => {
+    const minute = 180 + index
+    const end = at(minute + 1)
+    return [
+      sessionDate,
+      minute,
+      symbol,
+      [end + 900, end + 950, 101.8, 101.81, 10, 10],
+      [end + 2300, end + 2400, 101.8, 101.81, 10, 10],
+    ] as const
+  })
+  expect(replayP2(planWindows(session, quotes), 'fixed', 'quotes').trades).toHaveLength(3)
+  const stopped = planWindows(
+    {
+      ...session,
+      bars: session.bars.map((b) => (b.minute === 182 && b.symbol === basket[0]!.symbol ? { ...b, low: 100 } : b)),
+    },
+    quotes,
+  )
+  const result = replayP2(stopped, 'fixed', 'quotes')
+  expect(result.trades.map((t) => [t.entryMinute, t.exitMinute])).toEqual([
+    [181, 182],
+    [182, 329],
+  ])
+  expect(result.skips['grace-leg-exited']).toBe(1)
+})
+
+test('late entries face an immediate phase close, including spread and costs', () => {
+  const minute = 330
+  const signals = planWindows(session).windows.find((w) => w.minute === 315)!.signals
+  const symbol = signals[0]!.symbol
+  const end = at(minute + 1)
+  const q = [end + 900, end + 950, 103.3, 103.31, 10, 5] as const
+  const plan = {
+    ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
+    windows: [{ minute, present: 17, lookbackPresent: 17, signals }],
+  }
+  const result = replayP2(plan, 'rolling', 'quotes')
+  expect(result.trades).toHaveLength(1)
+  expect(result.trades[0]).toMatchObject({ minute, entryMinute: 331, exitMinute: 331, shares: 5 })
+  expect(result.netUsd).toBeLessThan(-0.05)
+  expect(replayP2(plan, 'before-close', 'quotes').netUsd).toBe(0)
+})
+
+test('missing stop observations make strict net unknown', () => {
+  const plan = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 200) })
+  const result = replayP2(plan, 'fixed', 'bars')
+  expect(result.netUsd).toBeNull()
+  expect(result.observedNetUsd).toBeGreaterThan(0)
+})
+
+test('the grace window rejects adverse drift and late quotes, then permits one partial fill', () => {
+  const origin = 180
+  const symbol = planWindows(session).windows.find((w) => w.minute === origin)!.signals[0]!.symbol
+  const book = (minute: number, ask: number, delay: number) => {
+    const end = at(minute + 1)
+    const q = [end + 500, end + delay, ask - 0.01, ask, 10, 3] as const
+    return [sessionDate, minute, symbol, q, [end + 2300, end + 2400, ask - 0.01, ask, 10, 3]] as const
+  }
+  const plan = planWindows(session, [book(180, 101.8, 2500), book(181, 102.1, 1000), book(182, 101.83, 1000)])
+  const result = replayP2(plan, 'fixed', 'quotes')
+  expect(result.skips).toMatchObject({ 'late-quote': 1, 'adverse-grace': 1 })
+  expect(result.trades).toHaveLength(1)
+  expect(result.trades[0]).toMatchObject({ symbol, entryMinute: 183, shares: 3 })
+  expect(result.netUsd).toBeNull()
+  expect(result.observedNetUsd).not.toBeNull()
+})
+
+test('execution quotes must follow both the decision and the anchor snapshot', () => {
+  const end = at(181)
+  const symbol = planWindows(session).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const quote = (event: number, arrival: number) => [end + event, end + arrival, 101.8, 101.81, 10, 5] as const
+  for (const when of [900, 1700, 2000]) {
+    const plan = planWindows(session, [[sessionDate, 180, symbol, quote(800, 1800), quote(when, 2500)]])
+    expect(replayP2(plan, 'fixed', 'quotes')).toMatchObject({ trades: [], netUsd: null, observedNetUsd: 0 })
+  }
+})
+
+test('quote fallback requires valid anchor and submitted limit before considering the fill', () => {
+  const end = at(181)
+  const symbol = planWindows(session).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const simulate = (ask: number, execution: number) => {
+    const plan = planWindows(session, [
+      [
+        sessionDate,
+        180,
+        symbol,
+        [end + 500, end + 800, ask - 0.01, ask, 1000, 1000],
+        [end + 2300, end + 2400, execution - 0.01, execution, 1000, 1000],
+      ],
+    ])
+    return replayP2(plan, 'fixed', 'quotes')
+  }
+  expect(simulate(100.4, 100.45).skips['invalid-bracket']).toBe(1)
+  expect(simulate(117.1, 117.1).skips['invalid-bracket']).toBe(1)
+  expect(simulate(101.8, 101.901).skips['missed-limit']).toBe(1)
+  expect(simulate(101.8, 101.8).trades[0]).toMatchObject({ limit: 101.9, price: 101.8, requested: 353 })
+})
+
+test('short limits round up to a tick and the safety buy covers a falling position', () => {
+  const end = at(181)
+  const falling = {
+    ...session,
+    bars: session.bars.map((b) => {
+      const price = 200 - b.open
+      return { ...b, open: price, high: price, low: b.minute === 183 ? 80 : price, close: price }
+    }),
+  }
+  const symbol = planWindows(falling).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const run = (bid: number) =>
+    replayP2(
+      planWindows(falling, [
+        [
+          sessionDate,
+          180,
+          symbol,
+          [end + 500, end + 800, 98.2, 98.21, 1000, 1000],
+          [end + 2300, end + 2400, bid, bid + 0.01, 1000, 1000],
+        ],
+      ]),
+      'fixed',
+      'quotes',
+    )
+  expect(run(98.105).skips['missed-limit']).toBe(1)
+  expect(run(98.2).trades[0]).toMatchObject({
+    side: 'SHORT',
+    limit: 98.11,
+    exitMinute: 183,
+    exit: 83.39,
+    stopped: false,
+  })
+})
+
+test('the funded profit limit exits before a reversal, and simultaneous stop and target are unresolved', () => {
+  const run = (low: number) =>
+    replayP2(
+      planWindows({
+        ...session,
+        bars: session.bars.map((b) =>
+          b.minute === 183 ? { ...b, high: 119, low } : b.minute === 184 ? { ...b, low: 95 } : b,
+        ),
+      }),
+      'fixed',
+      'bars',
+    )
+  const winner = run(101)
+  expect(winner.trades[0]).toMatchObject({ exitMinute: 183, exit: 117.19, stopped: false })
+  expect(run(95)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { unpriced: 1 } })
+})

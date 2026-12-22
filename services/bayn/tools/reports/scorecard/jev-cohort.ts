@@ -2,7 +2,7 @@ import { Result } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
-import { jevBehaviorHash, jevDocumentsByVersion } from '@/src/jev/protocol'
+import { jevBehaviorHash, jevDocumentsByVersion, retainedMorningV59Document } from '@/src/jev/protocol'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
 import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
@@ -37,8 +37,10 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   )
 }
 
-const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59>(version: V) => {
-  const protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const]
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59>(
+  version: V,
+  protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const],
+) => {
   return {
     cohort: `JEV_V${version}` as const,
     label: `Jev v${version}` as const,
@@ -68,8 +70,19 @@ export const jevPrograms = {
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
+// The morning and rolling policies share a sleeve name but have distinct, immutable identities.
+export const morningV59 = jevProgram(59, retainedMorningV59Document)
+export const xenonStrategyProtocols = [
+  jevPrograms.JEV_V58.strategyProtocol,
+  jevPrograms.JEV_V59.strategyProtocol,
+  morningV59.strategyProtocol,
+]
+
+const programs = Object.values(jevPrograms)
+const programsByHash = new Map([...programs, morningV59].map((program) => [program.strategyProtocol, program]))
+export const jevProgramForHash = (hash: string) => programsByHash.get(hash)
+
 export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {
-  const programs = Object.values(jevPrograms)
   const observedPrograms = programs.filter(({ cohort }) =>
     audits.some(
       (audit) =>
@@ -85,7 +98,9 @@ export const selectJevProgram = (audits: readonly AuditSession[], strategyProtoc
     }
     if (observedJevSleeves.size > 1) return 'MIXED' as const
   }
-  return observedPrograms.at(0) ?? programs.find((p) => p.strategyProtocol === strategyProtocol)
+  const observed = observedPrograms.at(0)
+  const bound = strategyProtocol == null ? undefined : jevProgramForHash(strategyProtocol)
+  return observed === undefined || observed.cohort === bound?.cohort ? bound : observed
 }
 
 export const inJevScope = (

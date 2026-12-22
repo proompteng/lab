@@ -11,7 +11,7 @@ import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { AuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { buildScorecard, Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { runWeeklyAttribution } from '@/tools/reports/weekly-attribution/bayn-weekly-attribution-report'
 import { ScorecardReceipt } from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
@@ -172,6 +172,25 @@ const rejects = (input: unknown, kind: string) => {
   expect(Result.isFailure(result)).toBe(true)
   if (Result.isFailure(result)) expect(Redacted.value(result.failure.cause)).toMatchObject({ kind })
 }
+
+test('weekly attribution accepts the exact historical v59 daily receipt and rejects a substituted hash', () => {
+  const source = jevAudit(dates[0], 0, 'JEV_V59')
+  const audit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [{ ...source, entries: [], orders: [], fills: [] }],
+  })
+  const scorecard = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [audit] },
+      { intradayAccountId: intradayId, date: dates[0], strategyProtocol: morningV59.strategyProtocol },
+    ),
+  )
+  const report = Result.getOrThrow(buildWeeklyAttributionReport({ audit, scorecard }))
+  expect(report.accounts.intraday.slippage).toMatchObject({ cohort: 'JEV_V59', samples: 0 })
+  const slippage = { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms.JEV_V58.strategyProtocol }
+  const wrong = { ...scorecard, intraday: { ...scorecard.intraday, slippage } }
+  expect(Result.isFailure(buildWeeklyAttributionReport({ audit, scorecard: wrong }))).toBe(true)
+})
 
 const jevCohorts = [
   'JEV_V49',
