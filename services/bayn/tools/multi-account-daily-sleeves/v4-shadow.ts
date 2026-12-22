@@ -1132,11 +1132,9 @@ export const evaluateV4ShadowTick = (input: {
   const baseContext = Result.isSuccess(sessionContextResult) ? sessionContextResult.success : null
 
   for (const variant of variants) {
-    // Keep exposure reserved only for filled open tickets — collar-missed/quote-failed entries remain open
-    // solely for post-close SIP audit timing and must not lock live shadow exposure all day.
-    const activeVariantTickets = journal.tickets.filter(
-      (t) => t.variantId === variant.id && t.open && t.iexEntry.status === 'filled',
-    )
+    // Keep exposure reserved across all open tickets (including collar-missed/quote-failed IEX marks)
+    // because post-close SIP audits can still admit those entries against variant notional limits.
+    const activeVariantTickets = journal.tickets.filter((t) => t.variantId === variant.id && t.open)
     const openBySymbol = new Map<string, bigint>()
     let openGrossMicros = 0n
     for (const t of activeVariantTickets) {
@@ -1488,8 +1486,8 @@ export const settleV4ShadowCut = (
     return {
       ...ticket,
       exitReason: ticket.exitReason ?? exit.reason,
-      exitDecidedMinute: ticket.exitDecidedMinute ?? cut.minute,
-      exitDecidedAt: ticket.exitDecidedAt ?? cut.at,
+      exitDecidedMinute: cut.minute,
+      exitDecidedAt: cut.at,
       iexExit: mark,
       open: stillWaiting,
     }

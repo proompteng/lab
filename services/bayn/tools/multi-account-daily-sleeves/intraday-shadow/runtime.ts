@@ -507,8 +507,10 @@ export const shadowHandlers = (market: Market) => {
           late: at > day.openMs + (through + 1) * minuteMs + 30_000,
         }
         stage = 'settlement'
-        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
+        // Persist the bar prefix before settlement so draining a deferred pending cut on a later tick
+        // always finds the matching bar prefix and never triggers RangeError('Broken shadow series').
         ctx.set('prefix', encoded)
+        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
         ctx.set(resultKey(day.session), result)
         ctx.set('latest', day.session)
         ctx.clear('fault')
