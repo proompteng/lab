@@ -10,7 +10,7 @@ import { entryBracketProtection } from './execution/position-protection'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { isFrozenEvidence } from './immutable-evidence'
 import { createInternalSlot } from './internal-brand'
-import { isP2ShadowEntry, verifiedJevEntryTargetHash } from './jev/decision'
+import { verifiedJevEntryTargetHash } from './jev/decision'
 import { makeEntryAblationPolicy } from './jev/entry-ablation-policy'
 import { jevProfitTargetLimitCeilings, jevProfitTargetLimitFloors } from './jev/exit'
 import {
@@ -174,17 +174,6 @@ const executionMaterialIssues = (
       })
   }
   const isClosePlan = isFlatExecutionTarget(strategyDecision) || usesExtendedCloseLease
-  const shadowP2 = strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' && isP2ShadowEntry(strategyDecision)
-  if (
-    shadowP2 !== (document.plannerInput?.entryRestriction === 'P2_SHADOW_ONLY') ||
-    (shadowP2 &&
-      (document.targetPlan.status === TargetPlanStatus.Planned || document.targetPlan.intentTargets.length !== 0))
-  ) {
-    issues.push({
-      path: ['plannerInput', 'entryRestriction'],
-      issue: 'P2 shadow decisions must retain the execution restriction and never emit intents',
-    })
-  }
   if (
     document.entryLimitSlippageBps !== undefined &&
     (isClosePlan ||

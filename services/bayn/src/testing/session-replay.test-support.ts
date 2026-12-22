@@ -207,7 +207,7 @@ const replay = Effect.gen(function* () {
       projection: fresh.projection,
       persist,
     })
-    assert.equal(fills, scenario === 'late' ? 0 : 1)
+    assert.equal(fills, 1)
     return { ...summary, fills }
   })
 })

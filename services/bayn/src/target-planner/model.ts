@@ -214,7 +214,6 @@ const QuoteBoundTargetPlannerInputBase = Schema.Struct({
   allocationCapitalMicros: UnsignedMicrosSchema,
   executionTerms: QuoteBoundExecutionTermsSchema,
   protectionClose: Schema.optionalKey(ProtectionCloseBasisSchema),
-  entryRestriction: Schema.optionalKey(Schema.Literal('P2_SHADOW_ONLY')),
   entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
   freshAnchorControl: Schema.optionalKey(ReplayFreshAnchorControlSchema),
   freshAnchorEvaluation: Schema.optionalKey(ReplayFreshAnchorEvaluationSchema),
@@ -317,19 +316,6 @@ const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Ty
       path: ['executionTerms'],
       issue: 'buy and sell limits must use the declared quantity precision',
     })
-  }
-  if (
-    input.entryRestriction !== undefined &&
-    (input.strategyName !== 'jev' ||
-      (input.executionTerms.executionPurpose !== undefined &&
-        input.executionTerms.executionPurpose !== 'disjoint-entry') ||
-      input.protectionClose !== undefined ||
-      Object.keys(input.targetWeights).length !== 1 ||
-      input.brokerState.positions.some(
-        (position) => position.symbol in input.targetWeights && BigInt(position.quantityAtoms) !== 0n,
-      ))
-  ) {
-    issues.push({ path: ['entryRestriction'], issue: 'P2 shadow restriction requires a new Jev entry' })
   }
   if (
     input.entrySizingControl !== undefined &&

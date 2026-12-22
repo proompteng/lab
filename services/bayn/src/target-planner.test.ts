@@ -267,7 +267,7 @@ test('native equity short planning allocates whole shares and reserves 150 perce
   ).toBe(TargetPlanStatus.Blocked)
 })
 
-test.each([0.1, -0.1])('P2 shadow planning records weight %d without generating an order', (weight) => {
+test.each([0.1, -0.1])('funded Jev weight %d plans a single order on the correct side', (weight) => {
   const base = fixture({
     positions: [],
     targetWeights: { AMD: weight },
@@ -285,21 +285,11 @@ test.each([0.1, -0.1])('P2 shadow planning records weight %d without generating 
         : { equityShortEntries: { AMD: shortEligibilityFixture(base.accountId, 'AMD', base.observedAt) } }),
     },
   }
-  const control = Result.getOrThrow(planTargets(input))
-  expect(control.status).toBe(TargetPlanStatus.Planned)
-  const restricted = { ...input, entryRestriction: 'P2_SHADOW_ONLY' }
-  const plan = Result.getOrThrow(planTargets(restricted))
-  expect(plan.status).toBe(TargetPlanStatus.NoTrade)
-  expect(plan.targets).toMatchObject([{ symbol: 'AMD', targetWeight: weight, targetQuantityAtoms: '0' }])
-  expect(plan.intentTargets).toEqual([])
-  expect(plan.inputHash).not.toBe(control.inputHash)
-  expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(restricted))))).toEqual(plan)
-  expect(Result.isFailure(planTargets({ ...restricted, strategyName: 'intraday-momentum' }))).toBe(true)
-  expect(
-    Result.isFailure(
-      planTargets({ ...restricted, executionTerms: { ...input.executionTerms, executionPurpose: 'forced-close' } }),
-    ),
-  ).toBe(true)
+  const plan = Result.getOrThrow(planTargets(input))
+  expect(plan.status).toBe(TargetPlanStatus.Planned)
+  expect(plan.intentTargets).toMatchObject([{ symbol: 'AMD', side: weight > 0 ? OrderSide.Buy : OrderSide.Sell }])
+  expect(BigInt(plan.intentTargets[0]!.quantityAtoms)).toBeGreaterThan(0n)
+  expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(input))))).toEqual(plan)
 })
 
 test('a negative allocation below one whole share persists a zero-share abstention', () => {
