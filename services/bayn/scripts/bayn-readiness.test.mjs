@@ -36,10 +36,19 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
   metrics.push(
     series('torghut_ws_readyz_status', 1),
     series('flink_jobmanager_job_uptime', 10),
-    series('kube_pod_info', 1, { pod: 'bayn-execution-controller-1' }),
-    ...manifests.map((row) =>
-      series('container_memory_working_set_bytes', 4096, { image: (row.newName ?? row.name) + '@' + row.digest }),
-    ),
+    series('bayn:execution_worker_observed_ready_replicas', 2),
+    ...['bayn-execution-controller-1', 'bayn-execution-controller-2', 'draining'].flatMap((pod) => [
+      series('kube_pod_info', 1, { pod }),
+      series('container_memory_working_set_bytes', 4096, {
+        pod,
+        image: image + 'bayn@' + (pod === 'draining' ? 'sha256:' + 'd'.repeat(64) : digest),
+      }),
+    ]),
+    ...manifests
+      .slice(1)
+      .map((row) =>
+        series('container_memory_working_set_bytes', 4096, { image: (row.newName ?? row.name) + '@' + row.digest }),
+      ),
   )
   const history = {
     sessionDate: sessionOpen.slice(0, 10),
@@ -47,6 +56,7 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
     sessionCount: 10,
     symbolCount: 17,
   }
+  const stream = { pod: 'bayn-execution-controller-1' }
   const probe = { check: 'bayn-jev-rehearsal', status: 'PASS', revision, durationMs: 620 }
   const query = async (url) =>
     Response.json({
@@ -57,14 +67,14 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
           : String(url).includes('loki')
             ? [
                 {
-                  stream: { pod: 'bayn-execution-controller-1' },
+                  stream,
                   values: [['123', JSON.stringify({ annotations: history })]],
                 },
               ]
             : metrics,
       },
     })
-  return { now, manifests, revision, metrics, history, probe, query, scheduled: true }
+  return { now, manifests, revision, metrics, history, stream, probe, query, scheduled: true }
 }
 
 test('exchange session follows the broker calendar on both sides of DST and holidays', async () => {
@@ -123,4 +133,19 @@ test('a veto is valid but a failed, expired or different-build Jev rehearsal is 
     Object.assign(s.probe, patch)
     await expect(readiness(s)).rejects.toThrow(/Jev rehearsal/)
   }
+})
+
+test('draining Restate pods cannot supply warm history or replace a current worker', async () => {
+  const s = sample()
+  expect((await readiness(s)).status).toBe('READY')
+  s.stream.pod = 'draining'
+  await expect(readiness(s)).rejects.toThrow(/history/)
+  s.metrics.find((r) => r.metric.__name__ === 'bayn:execution_worker_observed_ready_replicas').value[1] = '1'
+  await expect(readiness(s)).rejects.toThrow(/current BAYN workers/)
+  const missing = sample()
+  missing.metrics.splice(
+    missing.metrics.findIndex((r) => r.metric.pod === 'bayn-execution-controller-2'),
+    1,
+  )
+  await expect(readiness(missing)).rejects.toThrow(/current BAYN workers/)
 })
