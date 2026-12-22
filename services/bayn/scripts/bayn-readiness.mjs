@@ -13,6 +13,7 @@ const metrics = [
   'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
   'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
+  'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
   'container_memory_working_set_bytes{namespace=~"torghut|bayn",pod=~"torghut-ta-.*|torghut-ws-.*|bayn-execution-controller-.*",image=~".*/lab/(bayn|torghut-ws|torghut-ta)@sha256:.*"}',
 ].join(' or ')
@@ -59,17 +60,24 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   const session = ny.format(open)
   if (scheduled && session !== ny.format(now)) return { status: 'CLOSED', nextSession: session }
   const expected = {}
-  const images = series('container_memory_working_set_bytes').map((row) => row.metric.image)
+  const images = series('container_memory_working_set_bytes').map((row) => row.metric)
+  const workers = new Set(series('kube_pod_info').map((row) => row.metric.pod))
+  const pods = new Set()
   for (const name of ['bayn', 'torghut-ws', 'torghut-ta']) {
     const image = registry + name
     const declared = manifests.filter((entry) => (entry.newName ?? entry.name) === image)
-    const live = images.filter((actual) => actual.startsWith(image + '@'))
+    const live = images.filter((actual) => actual.image.startsWith(image + '@'))
     assert(declared.length === 1 && /^sha256:[a-f0-9]{64}$/.test(declared[0].digest), `invalid Kargo image for ${name}`)
     expected[name] = declared[0].digest
-    assert(
-      live.length && live.every((actual) => actual === image + '@' + expected[name]),
-      `deployed ${name} image differs from Kargo`,
-    )
+    const target = image + '@' + expected[name]
+    if (name === 'bayn') {
+      // Restate keeps the previous ReplicaSet alive while its invocations drain.
+      for (const row of live) if (row.image === target && workers.has(row.pod)) pods.add(row.pod)
+      const ready = series('bayn:execution_worker_observed_ready_replicas')
+      assert(pods.size === 2 && ready.length === 1 && Number(ready[0].value[1]) === 2, 'missing current BAYN workers')
+      continue
+    }
+    assert(live.length && live.every((actual) => actual.image === target), `deployed ${name} image differs from Kargo`)
   }
   const builds = series('bayn_build_info').map((row) => row.metric)
   const source = revision ?? builds[0].source_revision
@@ -90,7 +98,6 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     since: '120h',
     limit: '100',
   })
-  const pods = new Set(series('kube_pod_info').map((row) => row.metric.pod))
   const warm = streams
     .filter(({ stream }) => pods.has(stream.pod))
     .flatMap(({ values }) => values.map(([, line]) => JSON.parse(line).annotations))
