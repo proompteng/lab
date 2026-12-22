@@ -47,7 +47,32 @@ const secretRefs = (container: Container) =>
     ),
   )
 
-test('daily sleeves and scorecard run on Restate with legacy CronJobs and receipts PVC removed', () => {
+test('historical receipt claims stay protected and unmounted', () => {
+  const file = 'retained-daily-sleeve-receipts.yaml'
+  expect(kustomization.resources).toContain(file)
+  const claims = parseAllDocuments(readManifest(file)).map((doc) => doc.toJSON())
+  const claim = (name: string, storageClassName: string, accessMode: string) => ({
+    apiVersion: 'v1',
+    kind: 'PersistentVolumeClaim',
+    metadata: {
+      name,
+      annotations: { 'argocd.argoproj.io/sync-options': 'Prune=false,Delete=false' },
+      labels: { 'app.kubernetes.io/part-of': 'bayn' },
+    },
+    spec: { accessModes: [accessMode], storageClassName, resources: { requests: { storage: '1Gi' } } },
+  })
+  expect(claims).toEqual([
+    claim('bayn-macro-daily-sleeves-receipts', 'rook-cephfs', 'ReadWriteMany'),
+    claim('bayn-macro-daily-sleeves-receipts-rbd', 'rook-ceph-block', 'ReadWriteOncePod'),
+  ])
+  for (const resource of kustomization.resources) {
+    if (resource !== file && resource.endsWith('.yaml')) {
+      expect(readManifest(resource)).not.toContain('bayn-macro-daily-sleeves-receipts')
+    }
+  }
+})
+
+test('daily sleeves and scorecard run on Restate without legacy CronJobs or storage mounts', () => {
   expect(kustomization.resources).toContain('daily-sleeves-worker.yaml')
   expect(kustomization.resources).toContain('daily-sleeves-networkpolicy.yaml')
   for (const removed of [
@@ -57,7 +82,6 @@ test('daily sleeves and scorecard run on Restate with legacy CronJobs and receip
     'macro-daily-sleeves-receipts.yaml',
     'alpaca-macro-core-sealedsecret.yaml',
     'alpaca-macro-canary-sealedsecret.yaml',
-    'retained-daily-sleeve-receipts.yaml',
   ]) {
     expect(kustomization.resources).not.toContain(removed)
     expect(existsSync(resolve(baynDir, removed))).toBe(false)
