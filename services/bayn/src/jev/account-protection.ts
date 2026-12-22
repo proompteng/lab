@@ -9,7 +9,7 @@ import {
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
-import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
+import { accountTradingDate, parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { decodeJevPortfolio, JevPortfolioSchema, JevPurpose } from './portfolio'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 
@@ -60,8 +60,9 @@ export type AccountProtectionFacts = (
 export const decideAccountProtection = (inputs: AccountProtectionFacts, authorityGenerationHash: string) => {
   const { portfolio, policy, authority, reconciliation, observedAt } = inputs
   const { brokerState } = portfolio
-  const nowMs = Date.parse(observedAt)
+  const nowMs = parseUtcMillis(observedAt)
   if (
+    nowMs === undefined ||
     !Number.isSafeInteger(nowMs) ||
     portfolio.purpose !== JevPurpose.Entry ||
     authority.generationHash !== authorityGenerationHash ||
@@ -95,9 +96,16 @@ export const decideAccountProtection = (inputs: AccountProtectionFacts, authorit
     brokerState.ordersObservedAt,
     reconciliation.reconciledAt,
     inputs.authorityObservedAt,
-  ].map(Date.parse)
+  ].map((at) => parseUtcMillis(at) ?? Number.NaN)
   if (timestamps.some((at) => !Number.isSafeInteger(at) || at > nowMs)) return undefined
-  if (Date.parse(authority.updatedAt) > Date.parse(inputs.authorityObservedAt)) return undefined
+  const authorityUpdatedAtMs = parseUtcMillis(authority.updatedAt)
+  const authorityObservedAtMs = parseUtcMillis(inputs.authorityObservedAt)
+  if (
+    authorityUpdatedAtMs === undefined ||
+    authorityObservedAtMs === undefined ||
+    authorityUpdatedAtMs > authorityObservedAtMs
+  )
+    return undefined
   const validUntilMs = Math.min(...timestamps) + policy.maxBrokerStateAgeMs
   if (!Number.isSafeInteger(validUntilMs) || nowMs >= validUntilMs) return undefined
   const verifiedPortfolio = decodeJevPortfolio({

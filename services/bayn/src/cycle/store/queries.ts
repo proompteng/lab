@@ -7,6 +7,7 @@ import { peakEquityQuery } from '../../db/risk-valuation-query'
 import { PositiveMicrosSchema } from '../../execution/contracts'
 import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
+import { createInternalSlot } from '../../internal-brand'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { Sha256Schema, StrictNonEmptyStringSchema, strictParseOptions } from '../../schemas'
 import { isChartEntryTarget } from '../../strategy/runtime-decision'
@@ -50,14 +51,13 @@ type PersistDecisionWithEvidenceFn = (
   document: CycleDecisionDocument,
 ) => Effect.Effect<PersistedDecisionWithEvidence, CycleStoreInternalError>
 
-const combinedDecisionPersisters = new WeakMap<
-  CycleQueries['decisionEvidenceMismatch'],
-  PersistDecisionWithEvidenceFn
->()
+const combinedDecisionPersisterSlot = createInternalSlot<PersistDecisionWithEvidenceFn>(
+  'bayn.cycle.combinedDecisionPersister',
+)
 
 export const getCombinedDecisionPersister = (
   decisionEvidenceMismatch: CycleQueries['decisionEvidenceMismatch'],
-): PersistDecisionWithEvidenceFn | undefined => combinedDecisionPersisters.get(decisionEvidenceMismatch)
+): PersistDecisionWithEvidenceFn | undefined => combinedDecisionPersisterSlot.get(decisionEvidenceMismatch)
 
 const CombinedDecisionInsertRowsSchema = Schema.Tuple([
   Schema.Struct({
@@ -822,7 +822,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       })),
     )
 
-  combinedDecisionPersisters.set(decisionEvidenceMismatch, persistDecisionWithEvidence)
+  combinedDecisionPersisterSlot.attach(decisionEvidenceMismatch, persistDecisionWithEvidence)
 
   const executionCompletionEvidenceMatches: CycleQueries['executionCompletionEvidenceMatches'] = (
     document,

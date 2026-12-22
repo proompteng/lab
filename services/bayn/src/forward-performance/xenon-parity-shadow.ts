@@ -11,6 +11,7 @@ import {
   type XenonPlannedEnterOrder,
   type XenonSymbolMeta,
 } from '../strategy/xenon-intraday-core/signals'
+import { compareCodePoint } from '../compare'
 
 const BPS_SCALE = 10_000n
 const PRICE_MICROS_SCALE = 1_000_000n
@@ -603,7 +604,7 @@ export const simulateXenonParityShadow = (
 
   let extraLiveLegCount = 0
   let extraLiveLegPnlMicros = 0n
-  for (const [key, remaining] of [...liveByKey.entries()].toSorted(([a], [b]) => a.localeCompare(b))) {
+  for (const [key, remaining] of [...liveByKey.entries()].toSorted(([a], [b]) => compareCodePoint(a, b))) {
     for (const live of remaining) {
       extraLiveLegCount += 1
       if (live.netPnlMicros !== null) {
@@ -667,10 +668,12 @@ export const simulateXenonParityShadow = (
     missedLegOpportunityMicros: missedLegOpportunityMicros.toString(),
     extraLiveLegPnlMicros: extraLiveLegPnlMicros.toString(),
     missedByReason: Object.fromEntries(
-      [...missedByReasonBig.entries()].toSorted(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.toString()]),
+      [...missedByReasonBig.entries()]
+        .toSorted(([a], [b]) => compareCodePoint(a, b))
+        .map(([k, v]) => [k, v.toString()]),
     ),
     missedByTag: Object.fromEntries(
-      [...missedByTagBig.entries()].toSorted(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.toString()]),
+      [...missedByTagBig.entries()].toSorted(([a], [b]) => compareCodePoint(a, b)).map(([k, v]) => [k, v.toString()]),
     ),
     theoreticalLegs,
     comparisons,

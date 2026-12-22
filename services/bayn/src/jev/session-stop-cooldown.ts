@@ -6,6 +6,7 @@ import { compareIntradayInstants } from '../market-data/intraday/time'
 import { SymbolSchema, UtcSourceTimestampSchema } from '../schemas'
 import { accountTradingDate } from '../time'
 import { evaluateTimedPostStopCooldownGate, timedCooldownIntradayAlphaFilterPolicy } from './intraday-alpha-filter'
+import { compareCodePoint } from '../compare'
 
 export type CooldownPositionSide = 'LONG' | 'SHORT'
 
@@ -26,8 +27,8 @@ const isCanonicalStoppedSides = (entries: readonly SessionStoppedSide[]): boolea
     const previous = entries[index - 1]
     const current = entries[index]
     if (previous === undefined || current === undefined) return false
-    const bySymbol = previous.symbol.localeCompare(current.symbol)
-    if (bySymbol > 0 || (bySymbol === 0 && previous.side.localeCompare(current.side) >= 0)) return false
+    const bySymbol = compareCodePoint(previous.symbol, current.symbol)
+    if (bySymbol > 0 || (bySymbol === 0 && compareCodePoint(previous.side, current.side) >= 0)) return false
   }
   return true
 }
@@ -79,8 +80,8 @@ export const deriveSessionStoppedSides = (input: {
   }
   const stopped = [...latestByKey.values()]
   stopped.sort((left, right) => {
-    const bySymbol = left.symbol.localeCompare(right.symbol)
-    return bySymbol !== 0 ? bySymbol : left.side.localeCompare(right.side)
+    const bySymbol = compareCodePoint(left.symbol, right.symbol)
+    return bySymbol !== 0 ? bySymbol : compareCodePoint(left.side, right.side)
   })
   return stopped
 }

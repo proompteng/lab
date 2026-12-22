@@ -12,6 +12,7 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
 import { createBoundedLruMap } from '../lru'
+import { parseUtcMillis } from '../time'
 import type { LedgerPlan } from '../ledger-plan'
 import {
   Authority,
@@ -476,6 +477,7 @@ export const makeAccountingReceiptVerifier = (config: AccountingLedgerIdentity) 
 }
 
 const MAX_CACHED_ACCOUNTING_STATES = 32
+// Memoization tracker for already-frozen plain graphs (cannot attach own properties post-freeze).
 const verifiedDeeplyFrozen = new WeakSet<object>()
 
 const isDeeplyFrozenPlain = (value: unknown): boolean => {
@@ -1095,7 +1097,13 @@ export const riskContextFromRow = (
     )
     const authorityObservedAt = yield* timestamp('authority_observed_at', row.authority_observed_at)
     // Observation clocks remain millisecond-resolution; the unmodified timestamp still binds exact SQL identity.
-    if (Date.parse(authority.updatedAt) > Date.parse(authorityObservedAt)) {
+    const authorityUpdatedAtMs = parseUtcMillis(authority.updatedAt)
+    const authorityObservedAtMs = parseUtcMillis(authorityObservedAt)
+    if (
+      authorityUpdatedAtMs === undefined ||
+      authorityObservedAtMs === undefined ||
+      authorityUpdatedAtMs > authorityObservedAtMs
+    ) {
       return yield* fail({
         _tag: 'InvalidRiskContext',
         reason: 'authority-update-after-observation',

@@ -12,6 +12,7 @@ import { ShortEntrySourceSchema, type ShortEntryProposal } from './short-entry'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { XenonEntrySourceSchema } from './strategy-exit-plan'
 import { quantityScale } from '../quantity'
+import { parseUtcMillis } from '../time'
 
 export const ShortStrategyExitPlanSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-short-strategy-exit-plan.v1'),
@@ -28,15 +29,19 @@ export const ShortStrategyExitPlanSchema = Schema.Struct({
   stopLimitPriceMicros: PositiveMicrosSchema,
   profitLimitPriceMicros: PositiveMicrosSchema,
 }).check(
-  Schema.makeFilter((plan) =>
-    instrumentMarket(plan.symbol) === MarketKind.Equity &&
-    Date.parse(plan.sourceStartAt) < Date.parse(plan.sourceEndAt) &&
-    BigInt(plan.profitLimitPriceMicros) < BigInt(plan.minimumEntryPriceMicros) &&
-    BigInt(plan.minimumEntryPriceMicros) < BigInt(plan.stopPriceMicros) &&
-    BigInt(plan.stopPriceMicros) <= BigInt(plan.stopLimitPriceMicros)
+  Schema.makeFilter((plan) => {
+    const sourceStartMs = parseUtcMillis(plan.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(plan.sourceEndAt)
+    return instrumentMarket(plan.symbol) === MarketKind.Equity &&
+      sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs &&
+      BigInt(plan.profitLimitPriceMicros) < BigInt(plan.minimumEntryPriceMicros) &&
+      BigInt(plan.minimumEntryPriceMicros) < BigInt(plan.stopPriceMicros) &&
+      BigInt(plan.stopPriceMicros) <= BigInt(plan.stopLimitPriceMicros)
       ? []
-      : [{ path: [], issue: 'short cover prices and pre-entry source window must be ordered' }],
-  ),
+      : [{ path: [], issue: 'short cover prices and pre-entry source window must be ordered' }]
+  }),
 )
 
 export const ShortFundedExitPlanSchema = Schema.Struct({

@@ -22,6 +22,7 @@ import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
 import { utcInstantFromEpochMillis } from '../time'
+import { createInternalFlag } from '../internal-brand'
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
@@ -78,6 +79,7 @@ import {
   type AnyTradeAnchoredEntryPolicy,
   type Trailing5sTradeBucket,
 } from './trade-anchored-entry'
+import { compareCodePoint } from '../compare'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
@@ -116,6 +118,7 @@ interface SnapshotSignalIndex {
   webullBarsResult: Result.Result<ReadonlyMap<string, ObservedWebullBar> | null, JevContractError> | undefined
 }
 
+// Pure read-time memoization cache keyed by already-frozen StrategyMarketSnapshot references.
 const snapshotSignalIndexes = new WeakMap<StrategyMarketSnapshot, SnapshotSignalIndex>()
 
 const buildSnapshotSignalIndex = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex => {
@@ -177,7 +180,7 @@ const indexedBarsBySymbol = (
         break
       }
     }
-    if (!alreadySorted) list.sort((a, b) => a.eventAt.localeCompare(b.eventAt))
+    if (!alreadySorted) list.sort((a, b) => compareCodePoint(a.eventAt, b.eventAt))
     const eventMs: number[] = Array.from({ length: list.length })
     const byEventAt = new Map<string, SnapshotBar>()
     const byEventMs = new Map<number, SnapshotBar>()
@@ -1294,9 +1297,9 @@ export interface PreparedJevBatch {
 }
 
 // Admission authenticates the original frozen object, including its plan and source pairing.
-const preparedBatches = new WeakSet<PreparedJevBatch>()
+const preparedBatchFlag = createInternalFlag('bayn.jev.preparedBatch')
 
-export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatches.has(batch)
+export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatchFlag.has(batch)
 
 export const prepareJevTradingSignalBatch = (
   source: OwnedJevObservation,
@@ -1306,14 +1309,14 @@ export const prepareJevTradingSignalBatch = (
   Result.gen(function* () {
     if (!isOwnedJevObservation(source)) return yield* unavailable('Jev batch requires an independently verified source')
     const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion)
-    const batch = Object.freeze({
+    const batch: PreparedJevBatch = {
       [PreparedBatchTypeId]: true,
       plan: preparedPlan.plan,
       preparedPlan,
       source,
-    } satisfies PreparedJevBatch)
-    preparedBatches.add(batch)
-    return batch
+    }
+    preparedBatchFlag.mark(batch)
+    return Object.freeze(batch)
   })
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>

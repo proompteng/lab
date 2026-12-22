@@ -8,6 +8,7 @@ import {
   type SequentialEProcessConfig,
 } from '../stats/sequential-confidence'
 import type { XenonParityShadowReceipt } from './xenon-parity-shadow'
+import { compareCodePoint } from '../compare'
 
 const RETURN_SCALE = 1_000_000n
 
@@ -166,7 +167,7 @@ export const compareLiveVsShadowChallengers = (
   ProspectiveShadowComparisonReceipt,
   { readonly _tag: 'ShadowComparisonError'; readonly message: string }
 > => {
-  const sortedLive = liveSessions.toSorted((a, b) => a.date.localeCompare(b.date))
+  const sortedLive = liveSessions.toSorted((a, b) => compareCodePoint(a.date, b.date))
   const byChallenger = new Map<string, Map<string, ShadowChallengerReceiptLike>>()
   const metaByChallenger = new Map<string, { strategyName: string; protocolSchemaVersion: string | null }>()
   for (const receipt of challengerReceipts) {
@@ -363,7 +364,7 @@ export const buildSelfLearningFeedbackReceipt = (input: {
   readonly shadowComparison?: ProspectiveShadowComparisonReceipt
 }): Result.Result<SelfLearningFeedbackReceipt, { readonly _tag: 'SelfLearningError'; readonly message: string }> => {
   const signals: SelfLearningSignal[] = []
-  const sessionDates = input.liveSessions.map((s) => s.date).toSorted((a, b) => a.localeCompare(b))
+  const sessionDates = input.liveSessions.map((s) => s.date).toSorted((a, b) => compareCodePoint(a, b))
 
   let totalEntries = 0
   let collarMissedWeighted = 0
@@ -480,7 +481,7 @@ export const buildSelfLearningFeedbackReceipt = (input: {
     })
   }
 
-  for (const [tag, stat] of [...tagStats.entries()].toSorted(([a], [b]) => a.localeCompare(b))) {
+  for (const [tag, stat] of [...tagStats.entries()].toSorted(([a], [b]) => compareCodePoint(a, b))) {
     if (stat.fills >= 3 && stat.netMicros < 0n) {
       signals.push({
         code: 'TAG_NEGATIVE_EXPECTANCY_WATCH',

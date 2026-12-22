@@ -8,6 +8,7 @@ import {
 } from '../strategy/intraday-alpha/observation'
 import { SystemAssessmentError } from './economics'
 import type { AlphaObservationEvidenceSchema, SystemSourceCut } from './source-cut'
+import { compareCodePoint } from '../compare'
 
 export const AlphaObservationWitnessSchema = Schema.Struct({
   registrationHash: Sha256Schema,
@@ -124,6 +125,7 @@ export const deriveAlphaBaselineSources = (
     if ([...witnesses.keys()].some((hash) => !seen.has(hash)))
       return yield* invalid('Alpha observation witness has no retained payload')
     return sources.toSorted(
-      (a, b) => a.availableAt.localeCompare(b.availableAt) || a.observationHash.localeCompare(b.observationHash),
+      (a, b) =>
+        compareCodePoint(a.availableAt, b.availableAt) || compareCodePoint(a.observationHash, b.observationHash),
     )
   })

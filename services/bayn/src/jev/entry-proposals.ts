@@ -13,6 +13,7 @@ import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { parseUtcMillis } from '../time'
 import { quantityScale } from '../quantity'
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 import { calculateSessionFees, receivedCryptoFee } from '../strategy/execution-model/fees'
@@ -97,7 +98,11 @@ export const EntryProposalSchema = Schema.Struct({ ...ProposalMaterial.fields, p
   Schema.makeFilter((proposal) => {
     const { proposalId, ...material } = proposal
     const hash = canonicalHashV1Result(material)
-    return Date.parse(proposal.sourceStartAt) < Date.parse(proposal.sourceEndAt) &&
+    const sourceStartMs = parseUtcMillis(proposal.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(proposal.sourceEndAt)
+    return sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs &&
       BigInt(proposal.stopLimitPriceMicros) <= BigInt(proposal.stopPriceMicros) &&
       BigInt(proposal.stopPriceMicros) < BigInt(proposal.maximumEntryPriceMicros) &&
       BigInt(proposal.maximumEntryPriceMicros) < BigInt(proposal.profitLimitPriceMicros) &&

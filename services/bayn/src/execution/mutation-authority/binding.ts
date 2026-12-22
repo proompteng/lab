@@ -3,6 +3,7 @@ import { Result } from 'effect'
 import type { Order, Position } from '../../broker/alpaca/model'
 import { alpacaAccountStatusToContract } from '../../broker/alpaca/wire-adapters'
 import { canonicalHashV1Result } from '../../hash'
+import { parseUtcMillis } from '../../time'
 import type { Policy } from '../../risk'
 import {
   BrokerAccess,
@@ -21,6 +22,7 @@ import type {
   PersistedCapitalGrantRefreshFailure,
   PersistedGrantExecutionAuthority,
 } from './types'
+import { compareCodePoint } from '../../compare'
 
 export const isPersistedGrantExecutionAuthority = (
   authority: MutationExecutionAuthority | ExecutionAuthority,
@@ -69,7 +71,7 @@ const positionExposureIdentity = (
       averageEntryPriceMicros: position.averageEntryPriceMicros,
       costBasisMicros: position.costBasisMicros,
     }))
-    .sort((left, right) => left.symbol.localeCompare(right.symbol))
+    .sort((left, right) => compareCodePoint(left.symbol, right.symbol))
 
 export const validateStablePositionSnapshot = (
   before: Parameters<typeof positionExposureIdentity>[0],
@@ -225,8 +227,8 @@ export const validateBrokerStateFreshness = (
   evaluatedAt: string,
   maxAgeMs: number,
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
-  const evaluatedAtMs = Date.parse(evaluatedAt)
-  if (!Number.isFinite(evaluatedAtMs)) {
+  const evaluatedAtMs = parseUtcMillis(evaluatedAt)
+  if (evaluatedAtMs === undefined) {
     return Result.fail({ _tag: 'BrokerStateObservationInvalid', observedAt: evaluatedAt })
   }
 
@@ -241,14 +243,14 @@ export const validateBrokerStateFreshness = (
     ...snapshot.openOrders.map((order) => order.observedAt),
   ]
   let oldestObservedAt = snapshot.account.observedAt
-  let oldestObservedAtMs = Date.parse(oldestObservedAt)
-  if (!Number.isFinite(oldestObservedAtMs)) {
+  let oldestObservedAtMs = parseUtcMillis(oldestObservedAt)
+  if (oldestObservedAtMs === undefined) {
     return Result.fail({ _tag: 'BrokerStateObservationInvalid', observedAt: oldestObservedAt })
   }
 
   for (const observedAt of [snapshot.account.observedAt, ...observations]) {
-    const observedAtMs = Date.parse(observedAt)
-    if (!Number.isFinite(observedAtMs)) {
+    const observedAtMs = parseUtcMillis(observedAt)
+    if (observedAtMs === undefined) {
       return Result.fail({ _tag: 'BrokerStateObservationInvalid', observedAt })
     }
     if (observedAtMs > evaluatedAtMs) {
