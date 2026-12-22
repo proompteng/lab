@@ -553,6 +553,18 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const next = await armNextWeekdayRun(ctx)
     const sessionDate = accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
     const session = await executeDailySession(ctx, runtime, sessionDate)
+    // A manual same-session run refreshes the evening scorecard without canceling pending overnight settlement.
+    const priorRefresh = await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)
+    if (
+      priorRefresh !== null &&
+      priorRefresh.completedAt === null &&
+      accountTradingDate(priorRefresh.scheduledFor) === sessionDate
+    ) {
+      ctx.set(stateKeys.scorecardRefresh, {
+        ...priorRefresh,
+        lastRunAt: session.lastRunAt,
+      } satisfies ScorecardRefresh)
+    }
     return { ...session, next }
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => {
