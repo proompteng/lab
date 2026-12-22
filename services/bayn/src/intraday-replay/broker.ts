@@ -65,8 +65,9 @@ import {
   ReplayQuoteRejection,
   type ReplayOrderExecution,
 } from './broker-execution-evidence'
+import { compareCodePoint } from '../compare'
 import { intradayInstantNanos } from '../market-data/intraday/time'
-import { utcInstantFromEpochMillis } from '../time'
+import { newYorkDateFromEpochMillis, utcInstantFromEpochMillis } from '../time'
 import type { ReplayExecutionAssumptions } from './execution-core'
 import {
   executeReplayQuote,
@@ -375,12 +376,6 @@ const consumedQuoteLiquidity = (
   }
   return consumed
 }
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
 
 /** No HTTP client or credentials are acquired. Both ports operate on the same simulated broker state. */
 export const makeReplayBroker = (config: ReplayBrokerConfig) =>
@@ -514,9 +509,9 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
           closeAt: session.regularCloseAt,
         })),
       )
-      .toSorted((a, b) => a.date.localeCompare(b.date))
+      .toSorted((a, b) => compareCodePoint(a.date, b.date))
     const sessionFor = (order: ReplayOrder) => {
-      const date = newYorkDate.format(Date.parse(order.submittedAt))
+      const date = newYorkDateFromEpochMillis(Date.parse(order.submittedAt))
       return sessions.find((session) => session?.date === date)
     }
     const expirationAt = (order: ReplayOrder) => {
@@ -1117,10 +1112,10 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         yield* synchronizeReferenceEquities
         const current = yield* readState
         const { positions, observedAt } = yield* markedPositions
-        const date = newYorkDate.format(Date.parse(observedAt))
+        const date = newYorkDateFromEpochMillis(Date.parse(observedAt))
         const previousSession = referenceSessions
           .filter((session) => session.date < date && Date.parse(session.closeAt) >= startedAtMs)
-          .toSorted((a, b) => a.date.localeCompare(b.date))
+          .toSorted((a, b) => compareCodePoint(a.date, b.date))
           .at(-1)
         const previousClose = current.sessionCloses.find((session) => session.sessionDate === previousSession?.date)
         if (previousSession !== undefined && previousClose === undefined)
@@ -1485,7 +1480,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             if (existing === undefined) {
               const delivery = yield* Effect.gen(function* () {
                 const submittedAtMs = Date.parse(observedAt)
-                const sessionDate = newYorkDate.format(submittedAtMs)
+                const sessionDate = newYorkDateFromEpochMillis(submittedAtMs)
                 const calendar = yield* read.marketCalendar({ start: sessionDate, end: sessionDate })
                 const session = calendar.value.providerSessions.find((value) => value.date === sessionDate)
                 const continuous = instrumentMarket(intent.symbol) === MarketKind.Crypto

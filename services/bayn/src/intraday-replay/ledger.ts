@@ -7,6 +7,7 @@ import { calculateSessionFees, receivedCryptoFee, type FeeInput } from '../strat
 import { notionalMicros } from '../strategy/execution-model/fixed-point'
 import { type ExecutionModelFailure } from '../strategy/execution-model/model'
 import { UtcInstantSchema } from '../schemas'
+import { newYorkDateFromEpochMillis } from '../time'
 import { instrumentMarket, MarketKind } from '../instruments'
 
 const MAX_U128 = (1n << 128n) - 1n
@@ -107,7 +108,6 @@ const parseFeeMultiplier = (value: number): Result.Result<bigint, IntradayReplay
     ? Result.succeed(BigInt(value))
     : invalid('feeMultiplierPpm', value, 'invalid-fee-multiplier')
 
-const sessionDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 const cumulativeFees = (
   fills: readonly EconomicReplayFill[],
   model: Pick<ExecutionModel, 'fees'>,
@@ -118,7 +118,7 @@ const cumulativeFees = (
     for (const fill of fills) {
       if (Result.isFailure(Schema.decodeUnknownResult(UtcInstantSchema)(fill.observedAt)))
         return yield* invalid<bigint>('fill.observedAt', fill.observedAt, 'invalid-observed-at')
-      const date = sessionDate.format(Date.parse(fill.observedAt))
+      const date = newYorkDateFromEpochMillis(Date.parse(fill.observedAt))
       const inputs = sessions.get(date) ?? []
       inputs.push({
         symbol: fill.symbol,

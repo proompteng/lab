@@ -11,6 +11,7 @@ import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
+import { createBoundedLruMap } from '../lru'
 import type { LedgerPlan } from '../ledger-plan'
 import {
   Authority,
@@ -652,15 +653,9 @@ interface CachedAccountingState {
   readonly accountingHash: string
 }
 
-const accountingStateCache = new Map<string, CachedAccountingState>()
+const accountingStateCache = createBoundedLruMap<string, CachedAccountingState>(MAX_CACHED_ACCOUNTING_STATES)
 
 const touchAccountingStateCache = (accountId: string, entry: CachedAccountingState): void => {
-  if (accountingStateCache.has(accountId)) {
-    accountingStateCache.delete(accountId)
-  } else if (accountingStateCache.size >= MAX_CACHED_ACCOUNTING_STATES) {
-    const oldest = accountingStateCache.keys().next().value
-    if (oldest !== undefined) accountingStateCache.delete(oldest)
-  }
   accountingStateCache.set(accountId, entry)
 }
 
