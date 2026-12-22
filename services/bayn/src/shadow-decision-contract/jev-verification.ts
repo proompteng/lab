@@ -20,6 +20,7 @@ import {
   hasShortBidDepthGateProtocol,
   jevBehaviorHash,
   jevDocumentsByVersion,
+  matchesQualifyingJevProtocolIdentity,
   type JevProtocol,
   type RetainedVisualJevProtocolSchema,
 } from '../jev/protocol'
@@ -60,31 +61,7 @@ import { absoluteMicros } from './position-projection'
 import { streamingPricingEvidenceIssues } from './streaming-pricing-verification'
 import { executionDecisionPlannerInput, type ExecutionDecisionValidationMaterial } from './types'
 
-export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
-  if (
-    protocol.schemaVersion !== 'bayn.jev.protocol.v59' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v58' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v57' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v55' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v50'
-  )
-    return false
-  const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
-  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
-    return false
-  const identity = makeStrategyProtocolHashResult({
-    name: 'jev',
-    behaviorHash: jevBehaviorHash,
-    parameterHash: parameters.success,
-    parameterSchemaVersion: protocol.schemaVersion,
-  })
-  return Result.isSuccess(identity) && identity.success === strategyProtocolHash
-}
+export const jevProtocolIdentityMatches = matchesQualifyingJevProtocolIdentity
 
 const retainedExpectedProtocolDocument = (protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type) =>
   jevDocumentsByVersion[protocol.schemaVersion]

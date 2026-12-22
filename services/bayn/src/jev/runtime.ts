@@ -342,7 +342,7 @@ export const loadNativeEntryObservation = <E, R>(
               order.intentId !== undefined &&
               fill.protectionIntentIds.includes(order.intentId) &&
               order.orderType === OrderType.StopLimit &&
-              order.status === OrderStatus.New &&
+              (order.status === OrderStatus.New || order.status === OrderStatus.Pending) &&
               BigInt(order.quantityAtoms ?? '0') === (held < 0n ? -held : held),
           )
         })
@@ -360,9 +360,10 @@ export const loadNativeEntryObservation = <E, R>(
       )
       if (session === undefined) return undefined
       const openMs = Date.parse(session.openAt)
+      const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
       const minute = (Date.parse(rangeEndAt) - openMs) / 60_000 - 1
       if (!Number.isInteger(minute) || minute < 0) return undefined
-      const originatingMinute = originatingXenonDecisionMinute(minute, 2, input.protocol)
+      const originatingMinute = originatingXenonDecisionMinute(minute, 2, input.protocol, totalMinutes)
       if (originatingMinute === null) return undefined
       return {
         minute,

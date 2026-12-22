@@ -107,9 +107,10 @@ export const nextEntryWindowReadiness = (
           const session = regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
           if (session !== undefined) {
             const openMs = Date.parse(session.openAt)
+            const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
             const minute = (end - openMs) / 60_000 - 1
             const originatingMinute = Number.isInteger(minute)
-              ? originatingXenonDecisionMinute(minute, 2, protocol)
+              ? originatingXenonDecisionMinute(minute, 2, protocol, totalMinutes)
               : null
             if (originatingMinute !== null) {
               const startAt = utcInstantFromEpochMillis(openMs + (originatingMinute + 1) * 60_000)

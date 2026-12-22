@@ -130,6 +130,27 @@ export const v59XenonJevPolicy = Object.freeze({
   netCappedUnhedgedF1MaxEquityFraction: 0.5,
 })
 
+/**
+ * Legacy v59 hash omitted these two regime/VWAP weights from `v59XenonJevPolicyMaterial`.
+ * Keeping them pinned here preserves wire compatibility with active v59 Postgres constraints
+ * (`0260`/`0261`) while ensuring TypeScript rejects any untrusted drift or unhashed new field.
+ */
+const v59LegacyHashOmittedWeights = Object.freeze({
+  erraticWhipsawRegimeWeightMicros: 350_000n,
+  pinnedNeutralVwapWeightMicros: 500_000n,
+} as const)
+
+const serializeCanonicalPolicyValue = (value: unknown): unknown => {
+  if (typeof value === 'bigint') return value.toString()
+  if (Array.isArray(value)) return value.map(serializeCanonicalPolicyValue)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = serializeCanonicalPolicyValue(v)
+    return Object.freeze(out)
+  }
+  return value
+}
+
 const v59XenonJevPolicyMaterial = Object.freeze({
   schemaVersion: V59_XENON_POLICY_SCHEMA_VERSION,
   model: V59_XENON_JEV_MODEL,
@@ -156,13 +177,40 @@ const v59XenonJevPolicyMaterial = Object.freeze({
     vwapQuality: Number(v59XenonJevPolicy.weights.vwapQuality),
   }),
   netCappedUnhedgedF1MaxEquityFraction: v59XenonJevPolicy.netCappedUnhedgedF1MaxEquityFraction,
-})
+} satisfies Record<Exclude<keyof typeof v59XenonJevPolicy, keyof typeof v59LegacyHashOmittedWeights>, unknown>)
+
+// Compile-time guard: adding any field to `v59XenonJevPolicy` or editing either omitted weight fails typecheck.
+const _v59ExhaustivePolicyCoverage: Record<keyof typeof v59XenonJevPolicy, unknown> = {
+  ...v59XenonJevPolicyMaterial,
+  erraticWhipsawRegimeWeightMicros: v59XenonJevPolicy.erraticWhipsawRegimeWeightMicros satisfies 350_000n,
+  pinnedNeutralVwapWeightMicros: v59XenonJevPolicy.pinnedNeutralVwapWeightMicros satisfies 500_000n,
+}
+void _v59ExhaustivePolicyCoverage
+
+export type V59XenonJevPolicyLike = {
+  readonly [K in keyof typeof v59XenonJevPolicy]: (typeof v59XenonJevPolicy)[K] extends bigint
+    ? bigint
+    : (typeof v59XenonJevPolicy)[K] extends number
+      ? number
+      : (typeof v59XenonJevPolicy)[K] extends string
+        ? string
+        : (typeof v59XenonJevPolicy)[K]
+}
+
+export const deriveCanonicalV59XenonJevPolicyHash = (policy: V59XenonJevPolicyLike): string => {
+  const computed = canonicalHashV1Result(serializeCanonicalPolicyValue(policy))
+  if (Result.isFailure(computed)) {
+    throw new Error('Failed to compute canonical complete v59 Xenon Jev policy hash')
+  }
+  return computed.success
+}
 
 const computedPolicyHash = canonicalHashV1Result(v59XenonJevPolicyMaterial)
 if (Result.isFailure(computedPolicyHash)) {
   throw new Error('Failed to compute canonical v59 Xenon Jev policy hash')
 }
 export const v59XenonJevPolicyHash: string = computedPolicyHash.success
+export const v59XenonJevCompletePolicyHash: string = deriveCanonicalV59XenonJevPolicyHash(v59XenonJevPolicy)
 
 export const V59_XENON_CHART_LEGEND = Object.freeze({
   blue_dashed_line: 'proposed entry reference price',

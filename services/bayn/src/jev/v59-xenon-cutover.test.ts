@@ -59,6 +59,7 @@ import {
   type V59XenonJevResponse,
 } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard, XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS } from './xenon-orders'
+import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
 import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
@@ -1057,5 +1058,83 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         loaded.observation.payload.observedAt,
       ),
     ).toBe(true)
+  })
+
+  test('validateXenonFills accepts Alpaca Held/Accepted stops normalized to OrderStatus.Pending', async () => {
+    const f = makeV59Fixture({ minute: 2, shortAllowed: true, filledSymbol: 'AAPL', filledSide: 'SHORT' })
+    const protectionIntentId = 'c'.repeat(64)
+    const aaplPos = f.portfolio.brokerState.positions.find((p) => p.symbol === 'AAPL')!
+    const absQty =
+      BigInt(aaplPos.quantityAtoms) < 0n ? (-BigInt(aaplPos.quantityAtoms)).toString() : aaplPos.quantityAtoms
+    const pendingStopOrder = {
+      ...f.portfolio.brokerState.orders[0]!,
+      brokerOrderId: 'broker-stop-pending-1',
+      clientOrderId: 'client-stop-pending-1',
+      intentId: protectionIntentId,
+      symbol: 'AAPL',
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Pending,
+      quantityAtoms: absQty,
+    }
+    const baseState = {
+      ...f.portfolio.brokerState,
+      orders: [pendingStopOrder],
+    }
+    const hash = Result.getOrThrow(reconciledStateHash(baseState))
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...f.portfolio,
+        brokerState: {
+          ...baseState,
+          reconciliation: {
+            ...baseState.reconciliation,
+            expectedHash: hash,
+            observedHash: hash,
+          },
+        },
+      }),
+    )
+    const loaded = await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId: f.draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          protocol: f.protocol,
+          portfolio,
+          xenonHistory: f.observation.payload.xenonHistory!,
+        },
+        f.snapshot.manifest.rangeEndAt,
+        Effect.succeed(f.snapshot),
+        Effect.succeed(f.observation.payload.equityShortEligibility!),
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () =>
+            Effect.succeed([
+              {
+                cycleId: 'other-cycle-id',
+                authorityGenerationHash: 'b'.repeat(64),
+                symbol: 'AAPL',
+                protectionIntentIds: [protectionIntentId],
+              },
+            ]),
+        }),
+      ),
+    )
+    expect(loaded.observation.payload.xenonFilledSymbols).toEqual(['AAPL'])
+  })
+
+  test('rolling v59 and P2 entry minutes respect 210-minute NYSE early-close half-days', () => {
+    expect(isRollingXenonMinute(165, 210)).toBe(true)
+    expect(isRollingXenonMinute(180, 210)).toBe(false)
+    expect(isRollingXenonMinute(315, 210)).toBe(false)
+    expect(isRollingXenonMinute(315, 390)).toBe(true)
+    expect(originatingXenonDecisionMinute(165, 2, candidateJevProtocolV59Document, 210)).toBe(165)
+    expect(originatingXenonDecisionMinute(167, 2, candidateJevProtocolV59Document, 210)).toBe(165)
+    expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 210)).toBeNull()
+    expect(originatingXenonDecisionMinute(182, 2, candidateJevProtocolV59Document, 210)).toBeNull()
+    expect(originatingXenonDecisionMinute(195, 2, candidateJevProtocolV59Document, 210)).toBeNull()
+    expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 390)).toBe(180)
   })
 })
