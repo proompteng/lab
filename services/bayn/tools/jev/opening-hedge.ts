@@ -4,18 +4,13 @@ import { canonicalHashV1Result } from '../../src/hash'
 import { JevInferenceSchema } from '../../src/jev/contract'
 import { entryCapacity } from '../../src/jev/entry-capacity'
 import { reproduceJevCandidateObservation } from '../../src/jev/observation'
-import { JevPurpose } from '../../src/jev/portfolio'
-import { portfolioRiskClusterForSymbol } from '../../src/jev/portfolio-risk-allocator'
-import { usesXenonJevSystemOneFilter } from '../../src/jev/protocol-features'
-import { jevTradeAnchoredQuoteExclusion, xenonV59RequestFromObservation } from '../../src/jev/trading-signals'
-import { tradeAnchoredEntryPolicyForProtocol } from '../../src/jev/v47-equity-policy'
+import { planObservedOpening } from '../../src/jev/observed-opening'
+import { xenonV59RequestFromObservation } from '../../src/jev/trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from '../../src/jev/v59-xenon-candidate-request'
 import type { V59XenonJevRequest } from '../../src/jev/v59-xenon-jev-questions'
-import { fundV59Order, selectFundedXenonBasket } from '../../src/jev/xenon-basket'
-import { evaluateXenonPlanWithFullBasket } from '../../src/jev/xenon-signals'
+import { selectFundedXenonBasket } from '../../src/jev/xenon-basket'
 import { intradayAgeNanos, millisecondsAsNanos } from '../../src/market-data/intraday/time'
 import { Sha256Schema, strictParseOptions } from '../../src/schemas'
-import type { XenonPlannedEnterOrder } from '../../src/strategy/xenon-intraday-core/signals'
 
 const decode = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -30,75 +25,28 @@ export const prepareOpeningHedge = (input: unknown) => {
   const { payload, contentHash, inferences = [] } = decode(input)
   const observation = Result.getOrThrow(reproduceJevCandidateObservation(payload))
   if (observation.contentHash !== contentHash) throw new Error('Observation hash mismatch')
-  const { protocol, portfolio, snapshot, xenonFilledSymbols = [] } = observation
-  const { manifest } = snapshot
-  if (portfolio.purpose !== JevPurpose.Entry || !usesXenonJevSystemOneFilter(protocol))
-    throw new Error('Expected a Xenon Jev entry')
-  const original = Result.getOrThrow(evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 }))
-  const baseline = original.fullOriginatingOrders.filter(
-    (o): o is XenonPlannedEnterOrder => o.action === 'ENTER' && o.tag.startsWith('F1_'),
-  )
-  if (baseline.length === 0) throw new Error('Expected an F1 opening or grace observation')
-  const capacity = entryCapacity(observation)
-  const pinned = xenonFilledSymbols.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
-  const rejected: Record<string, string> = {}
-  const exclusion = (order: XenonPlannedEnterOrder) => {
-    const { symbol } = order
-    if (capacity === null || capacity.heldSymbols.has(symbol)) return 'occupied'
-    const excluded = manifest.candidateExclusions?.find((entry) => entry.symbol === symbol)
-    if (excluded !== undefined) return excluded.reason
-    if (manifest.candidateSymbols?.includes(symbol) !== true) return 'outside_universe'
-    const quote = snapshot.latestQuotes[symbol]
-    if (quote === undefined) return 'missing_quote'
-    const age = intradayAgeNanos(manifest.observedAt, quote.eventAt)
-    if (age < 0n || age > millisecondsAsNanos(manifest.maximumQuoteAgeMs)) return 'stale_quote'
-    const reason = Result.getOrThrow(
-      jevTradeAnchoredQuoteExclusion({ snapshot, symbol, policy: tradeAnchoredEntryPolicyForProtocol(protocol) }),
-    )
-    if (reason !== null) return reason
-    return Result.getOrThrow(fundV59Order(observation, capacity, order)) === null ? 'unfunded' : null
-  }
-  const eligible = (order: XenonPlannedEnterOrder) => {
-    const reason = exclusion(order)
-    if (reason === null) return true
-    rejected[order.symbol] = reason
-    return false
-  }
-  const plan = Result.getOrThrow(
-    evaluateXenonPlanWithFullBasket(observation, {
-      graceMinutes: 2,
-      eligibleF1Hedge: (order) => (pinned === undefined ? eligible(order) : order.symbol === pinned),
-    }),
-  )
-  const contexts = plan.featureContexts.filter((ctx) => ctx.order.tag === 'F1_MEGA_HEDGE' || eligible(ctx.order))
-  const available = new Set([...xenonFilledSymbols, ...contexts.map((ctx) => ctx.order.symbol)])
-  const hedge = plan.fullOriginatingOrders.find((o) => o.tag === 'F1_MEGA_HEDGE')?.symbol
-  const paired =
-    capacity !== null &&
-    contexts.length > 0 &&
-    hedge !== undefined &&
-    available.has(hedge) &&
-    plan.fullOriginatingOrders.some((o) => o.tag !== 'F1_MEGA_HEDGE' && available.has(o.symbol))
-  const requests = (paired ? contexts : []).map((ctx) => {
+  const { baseline, basket: plan, contexts, hedge, rejected } = Result.getOrThrow(planObservedOpening(observation))
+  if (!baseline.some((o) => o.tag.startsWith('F1_'))) throw new Error('Expected an F1 opening or grace observation')
+  const requests = contexts.map((ctx) => {
     const prepared = Result.getOrThrow(xenonV59RequestFromObservation(observation, ctx))
     const { jevRequest, jevRequestHash } = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input))
     return { symbol: ctx.order.symbol, requestHash: jevRequestHash, request: jevRequest as V59XenonJevRequest }
   })
   return {
     observation,
-    capacity,
+    capacity: entryCapacity(observation),
     plan,
     requests,
     inferences,
     report: {
       contentHash,
-      observedAt: manifest.observedAt,
+      observedAt: observation.snapshot.manifest.observedAt,
       baseline: baseline.map(({ symbol, side, tag, notionalUsd }) => ({ symbol, side, tag, notionalUsd })),
       rejected,
-      hedge: paired ? hedge : null,
+      hedge,
       coverage: {
-        baseline: paired && baseline.some((o) => o.tag === 'F1_MEGA_HEDGE' && o.symbol === hedge),
-        ranked: paired,
+        baseline: baseline.some((o) => o.tag === 'F1_MEGA_HEDGE' && o.symbol === hedge),
+        ranked: hedge !== null,
       },
     },
   }
