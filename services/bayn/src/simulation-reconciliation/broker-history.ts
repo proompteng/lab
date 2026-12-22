@@ -1,4 +1,4 @@
-import { Effect, Fiber, HashSet, Result, Schedule, pipe } from 'effect'
+import { Effect, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
@@ -451,9 +451,10 @@ const readFillPages = (
   })
 
 export const makeFeePageReader = () => {
-  let hints: readonly string[] = []
+  const hints = Ref.makeUnsafe<readonly string[]>([])
   return (read: BrokerReadShape) =>
     Effect.gen(function* () {
+      const currentHints = yield* Ref.get(hints)
       const rows: Observed<FeeActivity>[] = []
       const ids = new Set<string>()
       const cursors: string[] = []
@@ -487,11 +488,11 @@ export const makeFeePageReader = () => {
             }
             return next
           }),
-        hints,
+        currentHints,
         feePageConcurrency,
         true,
       )
-      hints = cursors
+      yield* Ref.set(hints, cursors)
       return rows
     })
 }

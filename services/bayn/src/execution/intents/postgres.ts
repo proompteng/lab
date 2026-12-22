@@ -6,8 +6,9 @@ import { Effect, Layer, Option, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
+import type { JevExitTarget } from '../../jev/exit'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
-import { canonicalHashV1Result } from '../../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 
 import { type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
@@ -52,6 +53,8 @@ const nativeProtectionCancelRowSchema = Schema.Struct({
   account_id: Schema.String,
   broker_order_id: Schema.String,
   requested_at: Schema.String,
+  exit_target: Schema.NullOr(Schema.Unknown),
+  reanchor: Schema.Boolean,
   request_hash: Schema.NullOr(Sha256),
   request_id: Schema.NullOr(Schema.String),
   response_status: Schema.NullOr(Schema.Int),
@@ -65,7 +68,18 @@ type NativeProtectionCancelRow = typeof nativeProtectionCancelRowSchema.Type
 
 type NativeProtectionCancelState = {
   readonly command: NativeProtectionCancelCommand
+  readonly exitTarget: unknown
+  readonly reanchor: boolean
   readonly receipt?: NativeProtectionCancelReceipt
+}
+
+export const protectionCancelCommandScopeMatches = (
+  stored: { readonly exitTarget: unknown; readonly reanchor: boolean },
+  requested: { readonly exitTarget: JevExitTarget | undefined; readonly reanchor: boolean },
+): boolean => {
+  if (stored.reanchor !== requested.reanchor) return false
+  if (requested.exitTarget === undefined) return stored.exitTarget === null
+  return stored.exitTarget !== null && canonicalJsonEqualV1(stored.exitTarget, requested.exitTarget)
 }
 
 const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
@@ -259,6 +273,8 @@ const protectionCancelStateQuery = (
     command.account_id,
     command.broker_order_id,
     to_char(command.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS requested_at,
+    command.exit_target,
+    command.reanchor,
     receipt.request_hash,
     receipt.request_id,
     receipt.response_status::integer AS response_status,
@@ -300,7 +316,8 @@ const decodeProtectionCancelState = (
     row.response_content_hash,
     row.observed_at,
   ]
-  if (receiptValues.every((value) => value === null)) return Result.succeed({ command })
+  if (receiptValues.every((value) => value === null))
+    return Result.succeed({ command, exitTarget: row.exit_target, reanchor: row.reanchor })
   if (receiptValues.some((value) => value === null))
     return Result.fail(storeError('decode', 'protection-cancel', 'native protection cancel receipt is incomplete'))
   const receiptResult = Schema.decodeUnknownResult(
@@ -341,7 +358,12 @@ const decodeProtectionCancelState = (
     return Result.fail(
       storeError('conflict', 'protection-cancel', 'native protection cancel receipt predates its command'),
     )
-  return Result.succeed({ command, receipt: receiptResult.success })
+  return Result.succeed({
+    command,
+    exitTarget: row.exit_target,
+    reanchor: row.reanchor,
+    receipt: receiptResult.success,
+  })
 }
 
 const readLatestProtectionCancel = (
@@ -834,8 +856,16 @@ const makeStore = Effect.gen(function* () {
           FROM eligible
           WHERE (verify_after IS NULL AND ${retry === undefined})
              OR (verify_after = ${retry?.requestedAt ?? null}::timestamptz
+               AND EXISTS (
+                 SELECT 1 FROM native_protection_cancel_commands prior_cmd
+                 WHERE prior_cmd.intent_id = eligible.intent_id
+                   AND prior_cmd.broker_order_id = eligible.broker_order_id
+                   AND prior_cmd.requested_at = verify_after
+                   AND prior_cmd.reanchor = ${reanchor}
+                   AND prior_cmd.exit_target IS NOT DISTINCT FROM ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb
+               )
                AND content_hash = ${working?.contentHash ?? null}
-               AND ${working?.observedAt ?? null}::timestamptz >= greatest(verify_after + interval '5 seconds', observed_at, ${observedAt}::timestamptz)
+               AND ${working?.observedAt ?? null}::timestamptz >= greatest(verify_after + interval '5 seconds', observed_at, ${retry?.startedAt ?? observedAt}::timestamptz)
                AND admitted_at >= ${working?.observedAt ?? null}::timestamptz
                AND admitted_at < ${working?.observedAt ?? null}::timestamptz + interval '5 seconds')
           RETURNING broker_order_id
@@ -852,18 +882,24 @@ const makeStore = Effect.gen(function* () {
             const state = yield* readLatestProtectionCancel(sql, intentId, brokerOrderId)
             return Option.match(state, {
               onNone: () => ({ _tag: 'NotEligible' }) as const,
-              onSome: (current) =>
-                current.receipt === undefined
-                  ? rows[0]?.inserted === true
-                    ? ({ _tag: 'New', command: current.command } as const)
-                    : ({
-                        _tag: 'PendingUnknown',
-                        command: current.command,
-                        ...(retry === undefined && rows[0] !== undefined
-                          ? { verifyWorkingOrder: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
-                          : {}),
-                      } as const)
-                  : ({ _tag: 'Accepted', receipt: current.receipt } as const),
+              onSome: (current) => {
+                if (current.receipt !== undefined) {
+                  return { _tag: 'Accepted', receipt: current.receipt } as const
+                }
+                if (rows[0]?.inserted === true) {
+                  return { _tag: 'New', command: current.command } as const
+                }
+                if (!protectionCancelCommandScopeMatches(current, { exitTarget, reanchor })) {
+                  return { _tag: 'NotEligible' } as const
+                }
+                return {
+                  _tag: 'PendingUnknown',
+                  command: current.command,
+                  ...(retry === undefined && rows[0] !== undefined
+                    ? { verifyWorkingOrder: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
+                    : {}),
+                } as const
+              },
             }) satisfies ProtectionCancelAdmission
           }),
         ),

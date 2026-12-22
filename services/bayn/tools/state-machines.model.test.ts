@@ -4,9 +4,11 @@ import { Cause, Effect, Result } from 'effect'
 import fc from 'fast-check'
 import { initialTransition, transition, type AnyStateMachine, type EventFrom } from 'xstate'
 
+import { stopReplaceTransactionMachine } from '@/src/broker/alpaca/client'
 import { BrokerReadError, BrokerReadErrorKind } from '@/src/broker/alpaca/failures'
 import { MutationOperation } from '@/src/broker/alpaca-mutations/model'
 import { brokerConnectionMachine } from '@/src/broker/connection'
+import { runtimeAuthorityDriverMachine } from '@/src/composition/generation-cycle'
 import { CycleState } from '@/src/cycle/model'
 import { CycleOperationsCondition } from '@/src/cycle/observability'
 import { cyclePassMachine } from '@/src/cycle/runner/pass-continuation'
@@ -16,7 +18,14 @@ import { cycleMachine } from '@/src/cycle/transitions'
 import { cachedBrokerStateFixture } from '@/src/execution/broker-state-cache.fixture'
 import { brokerStateCacheMachine } from '@/src/execution/broker-state-cache'
 import { authorityGenerationMachine } from '@/src/execution/capital-grant-algebra'
-import { Authority, IntentState, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
+import {
+  Authority,
+  IntentState,
+  KillState,
+  ReconciliationStatus,
+  RiskOutcome,
+  TerminalOutcome,
+} from '@/src/execution/contracts'
 import {
   decideExecutionControllerActivation,
   decideExecutionControllerDeactivation,
@@ -36,7 +45,8 @@ import {
   type ProtectionOrderState,
 } from '@/src/execution/position-protection'
 import { protectionReleaseMachine } from '@/src/execution/protection-release'
-import { submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { protectionCancelMachine, submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { writerFenceTransactionMachine } from '@/src/execution/writer-fence'
 import { be30EvaluationMachine } from '@/src/observe-composition/be30'
 import { boundCyclePhaseMachine, multiCycleSchedulerMachine } from '@/src/observe-composition/cycle-scheduler-machines'
 import {
@@ -44,11 +54,18 @@ import {
   multiSymbolProtectionCoordinatorMachine,
   type BracketLegObservation,
 } from '@/src/observe-composition/multi-symbol-protection-machine'
+import { mutationIntentBatchMachine } from '@/src/observe-composition/mutation-intent-interpreter'
 import { preparedMutationMachine, type MutationAction } from '@/src/observe-composition/mutation-lifecycle'
+import {
+  reconciliationPreparationCacheMachine,
+  recoveryDriverPassMachine,
+} from '@/src/observe-composition/recovery-driver'
 import { nativeJevFixture } from '@/src/jev/native.test-support'
 import { buildLongStopTarget } from '@/src/observe-composition/position-protection.test-support'
+import type { ReconciliationPassResult } from '@/src/reconciler'
 import { capitalProjectionMachine, initialState, runtimeHealthMachine } from '@/src/runtime-state'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
+import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
 import { persistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus, TargetPlanReason, blockedTargetPlanReasons } from '@/src/target-planner/model'
 
@@ -787,6 +804,244 @@ chart(multiCycleSchedulerMachine, {
   check: (before, event, after) => {
     if (before.matches('EvaluatingUnbound') && event.type === 'SELECT_UNBOUND' && event.hasExpiredUnbound) {
       assert(after.matches('TerminalizeExpiredUnbound'), 'Expired unbound cycles must never be stranded')
+    }
+  },
+})
+
+chart(recoveryDriverPassMachine, {
+  recovered: ['Idle'],
+  events: [
+    { type: 'BEGIN_PASS' },
+    { type: 'UNFINISHED_STEP' },
+    { type: 'PROTECTION_RELEASE_STEP' },
+    { type: 'EXPIRED_ENTRY_STEP' },
+    { type: 'PREFLIGHT_STEP' },
+    { type: 'ADVANCE_CYCLES_STEP' },
+    { type: 'COMPUTE_DEADLINE' },
+    { type: 'INTERRUPT' },
+    { type: 'RESET' },
+    { type: 'CONSUME_TIMEOUT' },
+  ],
+  check: (before, event, after) => {
+    if (event.type === 'INTERRUPT' && !before.matches('Idle')) {
+      assert.equal(after.value, 'Idle')
+      assert.equal(after.context.interruptedInPreflight, before.matches('PreflightReconciling'))
+    }
+    if (event.type === 'RESET' || event.type === 'CONSUME_TIMEOUT' || event.type === 'BEGIN_PASS') {
+      if (before !== after) assert.equal(after.context.interruptedInPreflight, false)
+    }
+  },
+})
+
+const matchingAuthority = {
+  schemaVersion: 'bayn.paper-authority.v1' as const,
+  generationHash: first.version.authorityGenerationHash,
+  maximum: Authority.Execution,
+  effective: Authority.Execution,
+  kill: KillState.Clear,
+  version: first.version.authorityVersion,
+  updatedAt: at,
+}
+const mismatchedAuthority = { ...matchingAuthority, version: matchingAuthority.version + 1 }
+const cachedReconciliation: ReconciliationPassResult = {
+  report: {
+    reconciliation: {
+      ...first.state.reconciliation,
+      status: ReconciliationStatus.Exact,
+    },
+    metrics: {
+      brokerPollAgeMs: 0,
+      oldestUnknownMutationAgeMs: 0,
+      cashDifferenceMicros: '0',
+      positionDifferenceMicros: '0',
+      equityDifferenceMicros: '0',
+      accountingExact: true,
+      discrepancyCount: 0,
+    },
+  },
+  brokerState: first.state,
+  riskContext: {
+    tradingDate: '2026-09-04',
+    authority: matchingAuthority,
+    authorityObservedAt: at,
+    unknownMutationCount: 0,
+    dailyTradedNotionalMicros: '0',
+    dayStartEquityMicros: first.state.account.equityMicros,
+    peakEquityMicros: first.state.account.equityMicros,
+  },
+}
+chart(reconciliationPreparationCacheMachine, {
+  recovered: ['ConfirmedFresh'],
+  events: [
+    { type: 'SEED_PREFLIGHT', result: cachedReconciliation },
+    { type: 'CONSUME_PREFLIGHT', authority: matchingAuthority },
+    { type: 'CONSUME_PREFLIGHT', authority: mismatchedAuthority },
+    { type: 'USE_FOR_PRICING' },
+    { type: 'REFRESH_SUCCEEDED', result: cachedReconciliation },
+    { type: 'REFRESH_FAILED' },
+    { type: 'INVALIDATE' },
+  ],
+  check: (_, __, after) => {
+    const hasCached = after.matches('PreflightFresh') || after.matches('ConfirmedFresh')
+    assert.equal(after.context.cached !== undefined, hasCached)
+  },
+})
+
+chart(writerFenceTransactionMachine, {
+  events: [
+    { type: 'PERMIT_ACQUIRED' },
+    { type: 'CONNECTION_RESERVED' },
+    { type: 'BEGAN' },
+    { type: 'BEGIN_INTERRUPTED' },
+    { type: 'BEGIN_FAILED' },
+    { type: 'LOCK_ACQUIRED' },
+    { type: 'FINALIZE' },
+    { type: 'COMMIT' },
+    { type: 'FAILED' },
+    { type: 'DONE' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Beginning') && event.type === 'BEGIN_FAILED') assert.equal(after.value, 'Closed')
+    if (before.matches('Beginning') && event.type === 'BEGIN_INTERRUPTED') assert.equal(after.value, 'RollingBack')
+  },
+})
+
+chart(reconciliationPassMachine, {
+  events: [
+    { type: 'SNAPSHOT_READ' },
+    { type: 'COMMITTED' },
+    { type: 'TRADING_DAY_CHANGED' },
+    { type: 'SAME_DAY' },
+    { type: 'DAY_ROLLED_OVER' },
+    { type: 'RETRY_SUCCEEDED' },
+    { type: 'RETRY_TRADING_DAY_CHANGED' },
+    { type: 'FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('RetryingPostCommitRollover') && event.type === 'RETRY_TRADING_DAY_CHANGED') {
+      assert.equal(after.value, 'Completed')
+    }
+  },
+})
+
+chart(runtimeAuthorityDriverMachine, {
+  recovered: ['ObserveHeld', 'ObserveActive', 'ExecutionMutation', 'ExecutionCloseOnly'],
+  events: [
+    { type: 'AUTHORITY_CHANGED' },
+    { type: 'HOLD_CONFIRMED' },
+    { type: 'RESTRICTED_OR_CHANGED' },
+    { type: 'HELD' },
+    { type: 'CONTINUE' },
+    { type: 'BEGIN_SETTLEMENT' },
+    { type: 'SETTLED_AND_ROLLED_OVER' },
+    { type: 'SETTLEMENT_WAITING' },
+    { type: 'REARM' },
+    { type: 'BOUND_OBSERVE_HELD' },
+    { type: 'BOUND_OBSERVE_ACTIVE' },
+    { type: 'BOUND_EXECUTION_MUTATION' },
+    { type: 'BOUND_EXECUTION_CLOSE_ONLY' },
+    { type: 'REBIND_FAILED' },
+    { type: 'REARMED_EXECUTION_MUTATION' },
+    { type: 'DEFERRED_CLOSE_ONLY' },
+    { type: 'REARM_FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Rearming') && event.type === 'DEFERRED_CLOSE_ONLY') {
+      assert.equal(after.value, 'ExecutionCloseOnly')
+    }
+  },
+})
+
+chart(protectionCancelMachine, {
+  events: [
+    { type: 'NOT_ELIGIBLE' },
+    { type: 'ACCEPTED_DURABLE' },
+    { type: 'NEW_COMMAND' },
+    { type: 'VERIFY_WORKING_ORDER' },
+    { type: 'PENDING_UNKNOWN' },
+    { type: 'READBACK_SUCCEEDED' },
+    { type: 'READBACK_FAILED' },
+    { type: 'CANCEL_RETURNED' },
+    { type: 'CANCEL_FAILED' },
+    { type: 'RECEIPT_ACCEPTED' },
+    { type: 'RECEIPT_PENDING_UNKNOWN' },
+    { type: 'RECEIPT_FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('VerifyingWorkingOrder') && event.type === 'READBACK_FAILED') {
+      assert.equal(after.value, 'PendingUnknown')
+    }
+  },
+})
+
+chart(stopReplaceTransactionMachine, {
+  events: [
+    { type: 'REQUEST_VALID' },
+    { type: 'PATCH_ACCEPTED' },
+    { type: 'READBACK_COMPLETED' },
+    { type: 'LINEAGE_VERIFIED' },
+    { type: 'FAILED' },
+  ],
+})
+
+const baseRecoveryScan = {
+  type: 'RECOVERY_SCAN' as const,
+  hasDueRecovery: false,
+  hasBackoffRecovery: false,
+  gateBlocked: false,
+  hasDuePending: false,
+  hasBackoffPending: false,
+  preCommitWait: false,
+}
+const baseInspectPending = {
+  type: 'INSPECT_PENDING' as const,
+  drainOpenOrders: false,
+  profitDeadlineReached: false,
+  entryBasketFailed: false,
+  entryPartialFill: false,
+  entryExpired: false,
+  boundaryCrossed: false,
+}
+const baseFinishBatch = {
+  type: 'FINISH_BATCH' as const,
+  drainOpenOrders: false,
+  pendingIntentFound: false,
+  unsuccessfulIntentFound: false,
+  unsuccessfulAwaitingRecovery: false,
+  hasDeferredExpiration: false,
+  phaseCompleted: false,
+}
+chart(mutationIntentBatchMachine, {
+  events: [
+    { ...baseRecoveryScan, hasDueRecovery: true, hasBackoffRecovery: true },
+    { ...baseRecoveryScan, hasBackoffRecovery: true },
+    { ...baseRecoveryScan, gateBlocked: true, hasDuePending: true, hasBackoffPending: true },
+    { ...baseRecoveryScan, gateBlocked: true, hasBackoffPending: true },
+    { ...baseRecoveryScan, gateBlocked: true },
+    { ...baseRecoveryScan, preCommitWait: true },
+    baseRecoveryScan,
+    { type: 'COMMITTED' },
+    { ...baseInspectPending, entryBasketFailed: true },
+    baseInspectPending,
+    { type: 'RECOVER_DUE' },
+    { type: 'SUBMIT_ADMITTED' },
+    { ...baseFinishBatch, drainOpenOrders: true },
+    { ...baseFinishBatch, pendingIntentFound: true },
+    { ...baseFinishBatch, unsuccessfulIntentFound: true, unsuccessfulAwaitingRecovery: true },
+    { ...baseFinishBatch, unsuccessfulIntentFound: true },
+    { ...baseFinishBatch, hasDeferredExpiration: true },
+    { ...baseFinishBatch, phaseCompleted: true },
+    baseFinishBatch,
+  ],
+  check: (before, event, after) => {
+    if (before.matches('ScanningRecovery') && event.type === 'RECOVERY_SCAN') {
+      if (event.hasDueRecovery) assert.equal(after.value, 'Executing')
+      if (!event.hasDueRecovery && !event.hasBackoffRecovery && event.gateBlocked && event.hasDuePending) {
+        assert.equal(after.value, 'Executing')
+      }
+    }
+    if (before.matches('InspectingBatch') && event.type === 'INSPECT_PENDING' && event.entryBasketFailed) {
+      assert.equal(after.value, 'Executing')
     }
   },
 })
