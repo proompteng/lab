@@ -303,7 +303,7 @@ const collectHealthProbeResults = (
               'execution controller status unavailable',
             ),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 6 },
     ),
     ([postgresql, signal, tigerBeetle, cycle, brokerResult, executionControllerResult]) => ({
       postgresql,

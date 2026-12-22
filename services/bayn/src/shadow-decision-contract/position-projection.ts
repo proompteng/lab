@@ -1,4 +1,7 @@
+import { compareCodePoint } from '../compare'
 import type { Position } from '../execution/contracts'
+import { ceilDivNonNegative } from '../fixed-point'
+import { quantityScale } from '../quantity'
 import {
   quoteBoundTargetPlannerInputSchemaVersion,
   type PlannedTargetQuantity,
@@ -6,21 +9,17 @@ import {
   type TargetPlannerInput,
 } from '../target-planner/index'
 
-export const quantityScale = 1_000_000_000n
+export { quantityScale }
 
 export const absoluteMicros = (value: bigint): bigint => (value < 0n ? -value : value)
 
 const dividePositionMicrosAwayFromZero = (numerator: bigint): bigint => {
   const magnitude = absoluteMicros(numerator)
-  const rounded = magnitude === 0n ? 0n : (magnitude + quantityScale - 1n) / quantityScale
+  const rounded = ceilDivNonNegative(magnitude, quantityScale)
   return numerator < 0n ? -rounded : rounded
 }
 
-const comparePositionSymbols = (left: Position, right: Position): number => {
-  if (left.symbol < right.symbol) return -1
-  if (left.symbol > right.symbol) return 1
-  return 0
-}
+const comparePositionSymbols = (left: Position, right: Position): number => compareCodePoint(left.symbol, right.symbol)
 
 const revaluePosition = (position: Position, referencePriceMicros: string): Position => {
   const quantity = BigInt(position.quantityAtoms)

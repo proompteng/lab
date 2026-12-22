@@ -1,6 +1,7 @@
 import { Data, Result, Schema, SchemaTransformation } from 'effect'
 
 import { alpacaLimitPriceIncrementMicros, quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { ceilDivNonNegative as ceilDiv } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { InstrumentSymbolSchema, instrumentMarket, MarketKind } from '../instruments'
 import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
@@ -225,8 +226,6 @@ const ageNanosAt = (eventAtIso: string, ingestedAtIso: string, observedAtNanos: 
   const ingestedAt = intradayInstantNanos(ingestedAtIso)
   return eventAt <= ingestedAt && ingestedAt <= observedAtNanos ? observedAtNanos - eventAt : null
 }
-
-const ceilDiv = (numerator: bigint, denominator: bigint): bigint => (numerator + denominator - 1n) / denominator
 
 const quantizeWithMinTick = (priceMicros: bigint, direction: 'DOWN' | 'UP'): bigint => {
   const tick = alpacaLimitPriceIncrementMicros(priceMicros)

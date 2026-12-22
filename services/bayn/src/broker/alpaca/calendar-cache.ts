@@ -1,5 +1,6 @@
 import { Clock, Effect, Semaphore } from 'effect'
 
+import { createBoundedLruMap } from '../../lru'
 import { invalidRequest } from './failures'
 import {
   BrokerRead,
@@ -51,15 +52,15 @@ const makeRetainedMarketCalendarRead = (
 ) =>
   Effect.gen(function* () {
     const reads = yield* Semaphore.make(1)
-    const retained = new Map<string, RetainedCalendar>()
-    let generation = 0
     const retainable =
       (maxAgeMs === Number.POSITIVE_INFINITY || (Number.isFinite(maxAgeMs) && maxAgeMs > 0)) &&
       Number.isSafeInteger(maxEntries) &&
       maxEntries > 0
+    const retained = retainable ? createBoundedLruMap<string, RetainedCalendar>(maxEntries) : undefined
+    let generation = 0
     const invalidate: Effect.Effect<void> = Effect.sync(() => {
       generation += 1
-      retained.clear()
+      retained?.clear()
     })
     const read: BrokerReadShape['marketCalendar'] = (query: MarketCalendarQuery) =>
       Effect.fromResult(decodeMarketCalendarQuery(query)).pipe(
@@ -70,34 +71,37 @@ const makeRetainedMarketCalendarRead = (
             Effect.gen(function* () {
               const startedAt = yield* Clock.currentTimeMillis
               const key = calendarCacheKey(decoded)
-              const entry = retained.get(key)
-              if (retainable && entry !== undefined && startedAt >= entry.checkedAt && startedAt < entry.expiresAt) {
-                retained.delete(key)
+              const entry = retained?.peek(key)
+              if (
+                retained !== undefined &&
+                entry !== undefined &&
+                startedAt >= entry.checkedAt &&
+                startedAt < entry.expiresAt
+              ) {
                 retained.set(key, { ...entry, checkedAt: startedAt })
                 return structuredClone(entry.result)
               }
 
               // A failed or interrupted refresh cannot restore the previous observation for this key
               // and must not evict unrelated valid entries.
-              retained.delete(key)
+              retained?.delete(key)
               const readGeneration = generation
               const result = yield* fresh(decoded)
               const completedAt = yield* Clock.currentTimeMillis
               const boundary = nextCalendarBoundary(result.value, startedAt)
               const expiresAt = Number.isFinite(maxAgeMs) ? Math.min(boundary, startedAt + maxAgeMs) : boundary
-              if (retainable && generation === readGeneration && completedAt >= startedAt && completedAt < expiresAt) {
-                retained.delete(key)
+              if (
+                retained !== undefined &&
+                generation === readGeneration &&
+                completedAt >= startedAt &&
+                completedAt < expiresAt
+              ) {
                 retained.set(key, {
                   query: decoded,
                   checkedAt: completedAt,
                   expiresAt,
                   result: structuredClone(result),
                 })
-                while (retained.size > maxEntries) {
-                  const oldestKey = retained.keys().next().value
-                  if (oldestKey === undefined) break
-                  retained.delete(oldestKey)
-                }
               }
               return result
             }),
