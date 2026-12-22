@@ -6,7 +6,7 @@ import {
   floorDiv,
   runCohortSequentialEBh,
   type SequentialEProcessConfig,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 import type { XenonParityShadowReceipt } from './xenon-parity-shadow'
 
 const RETURN_SCALE = 1_000_000n

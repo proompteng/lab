@@ -1,4 +1,4 @@
-import { Result, Schema } from 'effect'
+import { Data, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../hash'
 import {
@@ -10,7 +10,10 @@ import {
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
-import { SystemAssessmentError } from './economics'
+export class SequentialConfidenceError extends Data.TaggedError('SequentialConfidenceError')<{
+  readonly message: string
+  readonly cause?: unknown
+}> {}
 
 export const E_PROCESS_SCALE = 1_000_000n
 export const E_PROCESS_INITIAL_WEALTH = 1_000_000_000n
@@ -188,21 +191,23 @@ export const combineValidEValues = (
   components: readonly { readonly weightMicros: bigint; readonly selectorEValue: SelectorEValue }[],
   scale: bigint = E_PROCESS_SCALE,
   targetInitialWealth: bigint = E_PROCESS_INITIAL_WEALTH,
-): Result.Result<SelectorEValue, SystemAssessmentError> => {
+): Result.Result<SelectorEValue, SequentialConfidenceError> => {
   if (scale <= 0n || targetInitialWealth <= 0n) {
-    return Result.fail(new SystemAssessmentError({ message: 'Mixture scale and targetInitialWealth must be positive' }))
+    return Result.fail(
+      new SequentialConfidenceError({ message: 'Mixture scale and targetInitialWealth must be positive' }),
+    )
   }
   let weightSum = 0n
   let normalizedSum = 0n
   for (const component of components) {
     if (component.weightMicros < 0n) {
-      return Result.fail(new SystemAssessmentError({ message: 'E-value mixture weights must be non-negative' }))
+      return Result.fail(new SequentialConfidenceError({ message: 'E-value mixture weights must be non-negative' }))
     }
     const w = BigInt(component.selectorEValue.wealth)
     const w0 = BigInt(component.selectorEValue.initialWealth)
     if (w < 0n || w0 <= 0n) {
       return Result.fail(
-        new SystemAssessmentError({ message: 'Component e-value requires non-negative wealth and W0 > 0' }),
+        new SequentialConfidenceError({ message: 'Component e-value requires non-negative wealth and W0 > 0' }),
       )
     }
     weightSum += component.weightMicros
@@ -210,7 +215,7 @@ export const combineValidEValues = (
     normalizedSum += (component.weightMicros * w * targetInitialWealth) / (scale * w0)
   }
   if (weightSum > scale) {
-    return Result.fail(new SystemAssessmentError({ message: 'E-value mixture weights must sum to at most scale' }))
+    return Result.fail(new SequentialConfidenceError({ message: 'E-value mixture weights must sum to at most scale' }))
   }
   return Result.succeed(makeSelectorEValue(normalizedSum, targetInitialWealth))
 }
@@ -242,10 +247,10 @@ export const directedReturnDifferencesMicros = (
   benchmarkPnlMicros: bigint,
   benchmarkEquityMicros: bigint,
   scale: bigint = E_PROCESS_SCALE,
-): Result.Result<DirectedReturnDifference, SystemAssessmentError> => {
+): Result.Result<DirectedReturnDifference, SequentialConfidenceError> => {
   if (candidateEquityMicros <= 0n || benchmarkEquityMicros <= 0n || scale <= 0n) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Return normalization requires strictly positive candidate equity, benchmark equity, and scale',
       }),
     )
@@ -326,25 +331,25 @@ export const advanceEProcessState = (
   },
   state: EProcessState,
   step: SequentialBetStep,
-): Result.Result<EProcessState, SystemAssessmentError> => {
+): Result.Result<EProcessState, SequentialConfidenceError> => {
   const { scale, initialWealth, promotionMultiplier, returnBoundMicros } = config
   const bet = BigInt(step.betMicros)
   const decayBet = BigInt(step.decayBetMicros)
   const diff = BigInt(step.diffMicros)
   const decayDiff = BigInt(step.decayDiffMicros)
   if (bet < 0n || decayBet < 0n) {
-    return Result.fail(new SystemAssessmentError({ message: 'Sequential betting fractions must be non-negative' }))
+    return Result.fail(new SequentialConfidenceError({ message: 'Sequential betting fractions must be non-negative' }))
   }
   if (diff > decayDiff) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Conservative directed bounds require promotion diffMicros <= decayDiffMicros',
       }),
     )
   }
   if (diff < -returnBoundMicros || decayDiff > returnBoundMicros) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: `Observed return difference exceeds registered support bound ${returnBoundMicros.toString()} — contract invalidated`,
       }),
     )
@@ -352,7 +357,7 @@ export const advanceEProcessState = (
   const limit = scale * scale
   if (bet * returnBoundMicros >= limit || decayBet * returnBoundMicros >= limit) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Predictable bet exceeds strict positivity boundary for the registered return support',
       }),
     )
@@ -386,7 +391,7 @@ export const eProcessDecayed = (initialWealth: bigint, decayMultiplier: bigint, 
 export const runSequentialEProcess = (
   config: SequentialEProcessConfig,
   steps: readonly SequentialBetStep[],
-): Result.Result<SequentialEProcessOutcome, SystemAssessmentError> => {
+): Result.Result<SequentialEProcessOutcome, SequentialConfidenceError> => {
   const scale = BigInt(config.scale)
   const initialWealth = BigInt(config.initialWealth)
   const promotionMultiplier = BigInt(config.promotionMultiplier)
@@ -400,7 +405,7 @@ export const runSequentialEProcess = (
     returnBoundMicros <= 0n
   ) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Sequential e-process config requires strictly positive scale, wealth, thresholds, and return bound',
       }),
     )
@@ -450,7 +455,7 @@ export const evaluateAdaptiveReturnSeries = (
   config: SequentialEProcessConfig,
   series: readonly (bigint | DirectedReturnDifference)[],
   options: AdaptiveBettingOptions = {},
-): Result.Result<SequentialEProcessOutcome, SystemAssessmentError> => {
+): Result.Result<SequentialEProcessOutcome, SequentialConfidenceError> => {
   const scale = BigInt(config.scale)
   const returnBound = BigInt(config.returnBoundMicros)
   const variancePrior = options.variancePriorMicros2 ?? 100_000_000n
@@ -525,7 +530,7 @@ export const evaluateBettingMixtureSeries = (
     readonly adaptiveOutcome: SequentialEProcessOutcome
     readonly componentFinalWealths: readonly string[]
   },
-  SystemAssessmentError
+  SequentialConfidenceError
 > =>
   Result.gen(function* () {
     const scale = BigInt(config.scale)
@@ -593,10 +598,10 @@ export const selectEBhStrategies = (
   candidates: readonly EBhCandidate[],
   alphaDenominator: bigint,
   alphaNumerator: bigint = 1n,
-): Result.Result<EBhSelectionOutcome, SystemAssessmentError> => {
+): Result.Result<EBhSelectionOutcome, SequentialConfidenceError> => {
   if (alphaNumerator <= 0n || alphaDenominator <= 0n || alphaNumerator > alphaDenominator) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'e-BH selection requires rational 0 < alphaNumerator <= alphaDenominator',
       }),
     )
@@ -606,7 +611,7 @@ export const selectEBhStrategies = (
   for (const candidate of candidates) {
     if (candidate.strategyId.trim().length === 0 || seen.has(candidate.strategyId)) {
       return Result.fail(
-        new SystemAssessmentError({
+        new SequentialConfidenceError({
           message: `e-BH requires unique non-empty strategy IDs (invalid or duplicate: ${candidate.strategyId})`,
         }),
       )
@@ -616,7 +621,7 @@ export const selectEBhStrategies = (
     const initialWealth = BigInt(candidate.selectorEValue.initialWealth)
     if (wealth < 0n || initialWealth <= 0n) {
       return Result.fail(
-        new SystemAssessmentError({
+        new SequentialConfidenceError({
           message: 'e-BH candidate witnesses require non-negative wealth and strictly positive initialWealth',
         }),
       )
@@ -663,7 +668,7 @@ export const selectEBhStrategies = (
  */
 export const validateRegisteredCohort = (
   cohort: RegisteredCohort,
-): Result.Result<RegisteredCohort, SystemAssessmentError> => {
+): Result.Result<RegisteredCohort, SequentialConfidenceError> => {
   if (
     cohort.memberIds.length === 0 ||
     cohort.alphaNumerator <= 0 ||
@@ -671,14 +676,14 @@ export const validateRegisteredCohort = (
     cohort.alphaNumerator > cohort.alphaDenominator
   ) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Registered cohort requires non-empty memberIds and 0 < alphaNumerator <= alphaDenominator',
       }),
     )
   }
   const unique = new Set(cohort.memberIds)
   if (unique.size !== cohort.memberIds.length) {
-    return Result.fail(new SystemAssessmentError({ message: 'Registered cohort memberIds must be unique' }))
+    return Result.fail(new SequentialConfidenceError({ message: 'Registered cohort memberIds must be unique' }))
   }
   return Result.succeed(cohort)
 }
@@ -687,7 +692,7 @@ export const validateRegisteredCohort = (
  * Canonical SHA-256 digest committing to the immutable cohort roster (`cohortId`, sorted `memberIds`,
  * and rational `alpha = alphaNumerator / alphaDenominator`).
  */
-export const hashRegisteredCohort = (cohort: RegisteredCohort): Result.Result<string, SystemAssessmentError> =>
+export const hashRegisteredCohort = (cohort: RegisteredCohort): Result.Result<string, SequentialConfidenceError> =>
   Result.gen(function* () {
     const valid = yield* validateRegisteredCohort(cohort)
     const sortedMemberIds = [...valid.memberIds].sort()
@@ -700,7 +705,7 @@ export const hashRegisteredCohort = (cohort: RegisteredCohort): Result.Result<st
     }).pipe(
       Result.mapError(
         (error) =>
-          new SystemAssessmentError({
+          new SequentialConfidenceError({
             message: `Failed to hash registered cohort ${valid.cohortId}: ${renderCanonicalJsonFailure(error)}`,
           }),
       ),
@@ -748,12 +753,12 @@ const gcdBigInt = (a: bigint, b: bigint): bigint => {
 const validateCumulativeRegistryAlpha = (
   entries: Iterable<{ readonly alphaNumerator: number; readonly alphaDenominator: number }>,
   lifetime: CohortLifetimeAlphaBudget,
-): Result.Result<void, SystemAssessmentError> => {
+): Result.Result<void, SequentialConfidenceError> => {
   const maxNum = BigInt(lifetime.alphaNumerator)
   const maxDenom = BigInt(lifetime.alphaDenominator)
   if (maxNum <= 0n || maxDenom <= 0n || maxNum > maxDenom) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: 'Cohort registry lifetime alpha requires 0 < alphaNumerator <= alphaDenominator',
       }),
     )
@@ -765,7 +770,7 @@ const validateCumulativeRegistryAlpha = (
     const denom = BigInt(entry.alphaDenominator)
     if (num <= 0n || denom <= 0n || num > denom) {
       return Result.fail(
-        new SystemAssessmentError({
+        new SequentialConfidenceError({
           message: 'Each registered cohort requires 0 < alphaNumerator <= alphaDenominator',
         }),
       )
@@ -778,7 +783,7 @@ const validateCumulativeRegistryAlpha = (
   }
   if (sumNum * maxDenom > maxNum * sumDenom) {
     return Result.fail(
-      new SystemAssessmentError({
+      new SequentialConfidenceError({
         message: `Cumulative registered cohort alpha ${sumNum.toString()}/${sumDenom.toString()} exceeds lifetime registry budget ${maxNum.toString()}/${maxDenom.toString()}`,
       }),
     )
@@ -793,12 +798,15 @@ const validateCumulativeRegistryAlpha = (
 export interface CohortRegistry {
   readonly lifetimeAlphaNumerator: number
   readonly lifetimeAlphaDenominator: number
-  register(cohort: RegisteredCohort, committedAt: string): Result.Result<CommittedCohortRecord, SystemAssessmentError>
+  register(
+    cohort: RegisteredCohort,
+    committedAt: string,
+  ): Result.Result<CommittedCohortRecord, SequentialConfidenceError>
   verifyCommitted(
     cohort: RegisteredCohort,
     expectedCohortDigest: string,
     candidateBornAt?: string,
-  ): Result.Result<CommittedCohortRecord, SystemAssessmentError>
+  ): Result.Result<CommittedCohortRecord, SequentialConfidenceError>
   get(cohortId: string): CommittedCohortRecord | undefined
   snapshot(): CohortRegistrySnapshot
 }
@@ -820,7 +828,7 @@ const cloneFrozenCohortRecord = (record: CommittedCohortRecord): CommittedCohort
 export const createCohortRegistry = (
   initialRecords: readonly CommittedCohortRecord[] = [],
   lifetimeAlpha: CohortLifetimeAlphaBudget = defaultCohortLifetimeAlphaBudget,
-): Result.Result<CohortRegistry, SystemAssessmentError> =>
+): Result.Result<CohortRegistry, SequentialConfidenceError> =>
   Result.gen(function* () {
     yield* validateCumulativeRegistryAlpha([], lifetimeAlpha)
     const records = new Map<string, CommittedCohortRecord>()
@@ -828,12 +836,12 @@ export const createCohortRegistry = (
     for (const raw of initialRecords) {
       const record = yield* Schema.decodeUnknownResult(CommittedCohortRecordSchema)(raw).pipe(
         Result.mapError(
-          (error) => new SystemAssessmentError({ message: `Invalid committed cohort record: ${String(error)}` }),
+          (error) => new SequentialConfidenceError({ message: `Invalid committed cohort record: ${String(error)}` }),
         ),
       )
       if (record.cohort.cohortId !== record.cohortId) {
         return yield* Result.fail(
-          new SystemAssessmentError({
+          new SequentialConfidenceError({
             message: `Committed record cohortId ${record.cohortId} disagrees with cohort payload ${record.cohort.cohortId}`,
           }),
         )
@@ -841,7 +849,7 @@ export const createCohortRegistry = (
       const actualDigest = yield* hashRegisteredCohort(record.cohort)
       if (actualDigest !== record.cohortDigest) {
         return yield* Result.fail(
-          new SystemAssessmentError({
+          new SequentialConfidenceError({
             message: `Committed cohort record ${record.cohortId} failed digest verification`,
           }),
         )
@@ -849,7 +857,7 @@ export const createCohortRegistry = (
       const existing = records.get(record.cohortId)
       if (existing !== undefined && existing.cohortDigest !== record.cohortDigest) {
         return yield* Result.fail(
-          new SystemAssessmentError({
+          new SequentialConfidenceError({
             message: `Conflicting committed cohort digests for cohortId ${record.cohortId}`,
           }),
         )
@@ -871,7 +879,8 @@ export const createCohortRegistry = (
         return Result.gen(function* () {
           const validTimestamp = yield* Schema.decodeUnknownResult(UtcInstantSchema)(committedAt).pipe(
             Result.mapError(
-              (error) => new SystemAssessmentError({ message: `Invalid cohort committedAt instant: ${String(error)}` }),
+              (error) =>
+                new SequentialConfidenceError({ message: `Invalid cohort committedAt instant: ${String(error)}` }),
             ),
           )
           const validCohort = yield* validateRegisteredCohort(cohort)
@@ -880,7 +889,7 @@ export const createCohortRegistry = (
           if (existing !== undefined) {
             if (existing.cohortDigest !== cohortDigest) {
               return yield* Result.fail(
-                new SystemAssessmentError({
+                new SequentialConfidenceError({
                   message: `Cohort ${validCohort.cohortId} is already committed with digest ${existing.cohortDigest}; replacing roster (${cohortDigest}) is forbidden`,
                 }),
               )
@@ -913,7 +922,7 @@ export const createCohortRegistry = (
           const actualDigest = yield* hashRegisteredCohort(validCohort)
           if (actualDigest !== expectedCohortDigest) {
             return yield* Result.fail(
-              new SystemAssessmentError({
+              new SequentialConfidenceError({
                 message: `Supplied cohort ${validCohort.cohortId} digest ${actualDigest} does not match manifest cohortDigest ${expectedCohortDigest}`,
               }),
             )
@@ -921,14 +930,14 @@ export const createCohortRegistry = (
           const committed = records.get(validCohort.cohortId)
           if (committed === undefined) {
             return yield* Result.fail(
-              new SystemAssessmentError({
+              new SequentialConfidenceError({
                 message: `Cohort ${validCohort.cohortId} is not pre-registered in the committed cohort registry`,
               }),
             )
           }
           if (committed.cohortDigest !== expectedCohortDigest) {
             return yield* Result.fail(
-              new SystemAssessmentError({
+              new SequentialConfidenceError({
                 message: `Cohort ${validCohort.cohortId} was committed with digest ${committed.cohortDigest}, rejecting mismatched digest ${expectedCohortDigest}`,
               }),
             )
@@ -936,14 +945,15 @@ export const createCohortRegistry = (
           if (candidateBornAt !== undefined) {
             const validBornAt = yield* Schema.decodeUnknownResult(UtcInstantSchema)(candidateBornAt).pipe(
               Result.mapError(
-                (error) => new SystemAssessmentError({ message: `Invalid candidateBornAt instant: ${String(error)}` }),
+                (error) =>
+                  new SequentialConfidenceError({ message: `Invalid candidateBornAt instant: ${String(error)}` }),
               ),
             )
             const committedMs = Date.parse(committed.committedAt)
             const bornAtMs = Date.parse(validBornAt)
             if (!Number.isFinite(committedMs) || !Number.isFinite(bornAtMs) || committedMs > bornAtMs) {
               return yield* Result.fail(
-                new SystemAssessmentError({
+                new SequentialConfidenceError({
                   message: `Cohort ${validCohort.cohortId} was committed at ${committed.committedAt} after candidate birth ${validBornAt}`,
                 }),
               )
@@ -977,7 +987,7 @@ export const runCohortSequentialEBh = (input: {
   readonly cohort: RegisteredCohort
   readonly config: SequentialEProcessConfig
   readonly memberSeriesByStrategyId: Readonly<Record<string, readonly (bigint | DirectedReturnDifference)[]>>
-}): Result.Result<CohortSequentialEBhOutcome, SystemAssessmentError> =>
+}): Result.Result<CohortSequentialEBhOutcome, SequentialConfidenceError> =>
   Result.gen(function* () {
     const cohort = yield* validateRegisteredCohort(input.cohort)
     const initialWealth = BigInt(input.config.initialWealth)
@@ -985,7 +995,7 @@ export const runCohortSequentialEBh = (input: {
     for (const suppliedId of Object.keys(input.memberSeriesByStrategyId)) {
       if (!memberSet.has(suppliedId)) {
         return yield* Result.fail(
-          new SystemAssessmentError({
+          new SequentialConfidenceError({
             message: `Unregistered strategy ${suppliedId} supplied for cohort ${cohort.cohortId}`,
           }),
         )

@@ -1,20 +1,39 @@
 import { pipe, Result } from 'effect'
 
-import type { PreparedAccounting } from '../../accounting/model'
-import type { AccountingTransaction } from '../../accounting/schema'
+import type { PreparedAccounting } from '../accounting/model'
+import type { AccountingTransaction } from '../accounting/schema'
 import {
   orderSourceContentHashResult,
   type BrokerEventInput,
   type PositionSnapshotInput,
   type ValuationInput,
-} from '../../broker/observations'
-import { canonicalHashV1Result, type CanonicalHashFailure } from '../../hash'
-import type { AccountingReceipt, Valuation } from '../../execution/contracts'
-import type { EventReceipt, PositionSnapshotReceipt } from './contract'
-import type { AccountRow, CurrentOrderVersionRow, EventIdRow, EventRow, PositionRow, PositionSnapshotRow } from './rows'
-import { EventKind } from './rows'
+} from '../broker/observations'
+import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
+import type { AccountingReceipt, Valuation } from './contracts'
+import type {
+  AccountRow,
+  CurrentOrderVersionRow,
+  EventIdRow,
+  EventRow,
+  PositionRow,
+  PositionSnapshotRow,
+} from './store-rows'
+import { EventKind } from './store-rows'
 
-import { utcInstantFromEpochMillisResult } from '../../time'
+import { utcInstantFromEpochMillisResult } from '../time'
+
+export interface EventReceipt {
+  readonly eventId: string
+  readonly sourceSequence: string
+  readonly deduplicated: boolean
+  readonly superseded?: boolean
+}
+
+export interface PositionSnapshotReceipt {
+  readonly snapshotId: string
+  readonly eventIds: readonly string[]
+  readonly deduplicated: boolean
+}
 
 export interface ExecutionStoreDecisionFailure {
   readonly failure: 'conflict' | 'invariant'

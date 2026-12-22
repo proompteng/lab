@@ -39,7 +39,7 @@ import { baynTestPostgresUrl, baynTestTigerBeetleAddress } from '../test-environ
 import { Journal, JournalLive } from '../ledger'
 import { rebuildAccountingLedger } from '../accounting/domain'
 import { Schema } from 'effect'
-import { AccountingTransactionRowSchema, accountingTransactionFromRow } from './accounting-rows'
+import { AccountingTransactionRowSchema, accountingTransactionFromRow } from '../reconciliation/accounting-rows'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'

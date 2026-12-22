@@ -11,8 +11,8 @@ import { migrationLoader } from './migrations'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { canonicalHashV1Result } from '../hash'
 import { prepareAccounting, rebuildAccountingLedger } from '../accounting/domain'
-import { planAccountingReceipt } from './execution-store/decisions'
-import { AccountingTransactionRowSchema, accountingTransactionFromRow } from './accounting-rows'
+import { planAccountingReceipt } from '../execution/store-decisions'
+import { AccountingTransactionRowSchema, accountingTransactionFromRow } from '../reconciliation/accounting-rows'
 import { OrderSide } from '../execution/contracts'
 
 const integration = baynTestPostgresUrl === undefined ? test.skip : test

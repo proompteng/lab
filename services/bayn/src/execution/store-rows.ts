@@ -1,13 +1,13 @@
 import { Schema } from 'effect'
 
-import { AccountingTransactionSchema } from '../../accounting/schema'
+import { AccountingTransactionSchema } from '../accounting/schema'
 import {
   BrokerEventInputSchema,
   FillEventInputSchema,
   PositionSnapshotInputSchema,
   ValuationInputSchema,
-} from '../../broker/observations'
-import { BrokerEnvironmentSchema, BrokerProviderSchema } from '../../broker/identity'
+} from '../broker/observations'
+import { BrokerEnvironmentSchema, BrokerProviderSchema } from '../broker/identity'
 import {
   AccountingReceiptSchema,
   Authority,
@@ -15,7 +15,7 @@ import {
   KillState,
   ReconciliationStatus,
   ValuationSchema,
-} from '../../execution/contracts'
+} from './contracts'
 import {
   Sha256Schema as Sha256,
   StrictNonEmptyStringSchema as NonEmptyString,
@@ -23,8 +23,8 @@ import {
   UtcDatabaseInstantSchema,
   UtcSourceTimestampSchema,
   strictParseOptions,
-} from '../../schemas'
-import { AccountingReceiptRowSchema, AccountingTransactionRowSchema } from '../accounting-rows'
+} from '../schemas'
+import { AccountingReceiptRowSchema, AccountingTransactionRowSchema } from '../reconciliation/accounting-rows'
 
 export const EventKind = Schema.Literals(['ACCOUNT', 'POSITION', 'ORDER', 'FILL'])
 export const EventRow = Schema.Struct({

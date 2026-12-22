@@ -682,7 +682,7 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   ask-quoted ceiling liabilities (`signedMarkedValue`), BUY exit legs, and `EquityShortBracket`/`EquityShortOco` /
   `EquityShortStopLimit` tags while explicitly forbidding short crypto positions (`short_crypto_cannot_be_marked`).
 - **Anytime-valid sequential statistics and FDR control** (`Bayn/SequentialConfidence.lean`, `BaynProbability.lean`,
-  `src/system-assessment/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
+  `src/stats/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
   Proves conservative directed floor/ceil return quantization (`directed_quantization_sandwiches_exact`), integer-floor
   supermartingale preservation (`step_e_value_conservative`, `discretized_e_process_dominated_by_continuous`), single-step
   betting supermartingales (`betting_wealth_step_condExp_le`), Ville's anytime-valid inequality (`ville_anytime_valid_type_i_bound`),
