@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { Effect, Layer, Logger, Option, Result } from 'effect'
+import { Clock, Effect, Layer, Logger, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { initialTransition, transition, type AnyStateMachine, type EventFrom } from 'xstate'
 
@@ -230,11 +230,11 @@ describe('Machine #20a: jevEntryObservationMachine', () => {
     })
   })
 
-  test('unconsumed expired pending batch transitions through Expired -> Observing and starts a fresh observation instead of wedging', async () => {
+  test('unsettled pending batch returned by store.finish preserves the source boundary without loading a new snapshot', async () => {
     const earlierFixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:30:10.000Z')
     const fixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:30:32.000Z')
     const now = Date.parse(fixture.observation.payload.observedAt)
-    const expiredPlan = Result.getOrThrow(
+    const pendingPlan = Result.getOrThrow(
       makeJevTradingSignalBatch({
         observation: earlierFixture.observation.payload,
         expiresAt: utcInstantFromEpochMillis(
@@ -262,8 +262,8 @@ describe('Machine #20a: jevEntryObservationMachine', () => {
         ),
         Effect.result,
         Effect.provideService(JevBatchStore, {
-          pending: () => Effect.succeed([expiredPlan.batchId]),
-          finish: () => Effect.succeed({ plan: expiredPlan, result: null }),
+          pending: () => Effect.succeed([pendingPlan.batchId]),
+          finish: () => Effect.succeed({ plan: pendingPlan, result: null }),
           read: () => Effect.die('Should not read old batch'),
           begin: ({ plan }) =>
             Effect.sync(() => {
@@ -289,13 +289,13 @@ describe('Machine #20a: jevEntryObservationMachine', () => {
       ),
     )
 
-    expect(snapshotLoads).toBe(1)
-    expect(beginCalls).toBe(1)
+    expect(snapshotLoads).toBe(0)
+    expect(beginCalls).toBe(0)
     expect(result).toMatchObject({
       failure: {
         _tag: 'JevAwaitingEvidence',
         readiness: DecisionReadinessReason.DecisionPending,
-        availableAt: utcInstantFromEpochMillis(now + fixture.protocol.inferenceValidityMs),
+        availableAt: pendingPlan.expiresAt,
       },
     })
   })
@@ -630,6 +630,79 @@ describe('Machine #20b: jevPositionManagementMachine', () => {
     expect(maxHoldOutcome).toMatchObject({
       _tag: 'Exit',
       target: { reason: JevExitReason.MaximumHold },
+    })
+
+    // 3) Pricing exit found right before deadline, then clock crosses both deadline & broker-evidence expiry
+    //    must still return JEV_POSITION_AWAITING_RECONCILIATION instead of rejecting stale evidence.
+    const observedJustBeforeHold = at(384, 39)
+    const justBeforeHold = makeScenario(observedJustBeforeHold, at(0, 10))
+    const stopPricingQuery = Result.getOrThrow(
+      jevPricingQuery(
+        justBeforeHold.fixture.draft,
+        v55,
+        calendar,
+        observedJustBeforeHold,
+        ['AAPL'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const stopPricing = streamingFixtureFromRaw(
+      makeIntradayMomentumTestSnapshot(v55, { ...stopPricingQuery, archiveWatermarks: [] }, { AAPL: -0.05 }),
+      stopPricingQuery,
+    ).snapshot
+
+    let pricingExitLogged = false
+    const staleBrokerAfterPricingOutcome = await Effect.runPromise(
+      TestClock.setTime(Date.parse(observedJustBeforeHold)).pipe(
+        Effect.andThen(
+          Effect.clockWith((baseClock) =>
+            evaluateJevPositionManagement({
+              cycle: justBeforeHold.cycle,
+              entryDecisionHash: justBeforeHold.portfolio.entryDecisionHash,
+              authorityGenerationHash: '1'.repeat(64),
+              protocol: v55,
+              calendar,
+              brokerState: justBeforeHold.portfolio.brokerState,
+              marketData: {
+                check: Effect.void,
+                verifyReference: () => Effect.die('unused'),
+                loadSnapshot: () => Effect.succeed(stopPricing),
+              },
+            }).pipe(
+              Effect.provideService(Clock.Clock, {
+                ...baseClock,
+                currentTimeMillis: baseClock.currentTimeMillis.pipe(
+                  Effect.map((now) => (pricingExitLogged ? now + 120_000 : now)),
+                ),
+              }),
+              Effect.provide(
+                Logger.layer([
+                  Logger.make(({ message }) => {
+                    if (
+                      message === 'Entry-bound position exit' ||
+                      (Array.isArray(message) && message.includes('Entry-bound position exit'))
+                    ) {
+                      pricingExitLogged = true
+                    }
+                  }),
+                ]),
+              ),
+            ),
+          ),
+        ),
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(JevPositionStore, { read: () => Effect.succeed(justBeforeHold.portfolio) }),
+            TestClock.layer(),
+          ),
+        ),
+      ),
+    )
+
+    expect(pricingExitLogged).toBe(true)
+    expect(staleBrokerAfterPricingOutcome).toMatchObject({
+      _tag: 'Wait',
+      details: { waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' },
     })
   })
 })

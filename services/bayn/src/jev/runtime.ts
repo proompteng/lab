@@ -557,9 +557,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         }
       }
       const pending = yield* recoverPendingJevBatches(input.cycleId, input.authorityGenerationHash)
-      const pendingCheckAt = yield* Clock.currentTimeMillis
-      const activePending = pending.filter((plan) => Date.parse(plan.expiresAt) > pendingCheckAt)
-      if (activePending.length > 0) {
+      if (pending.length > 0) {
         entryState = stepJevEntryObservation(entryState, {
           type: 'BATCH_ADMITTED',
           admissionKind: 'DeferredToDurableWorker',
@@ -568,44 +566,13 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         return yield* new JevAwaitingEvidence({
           message: 'A committed Jev batch still awaits its original deadline',
           availableAt: utcInstantFromEpochMillis(
-            activePending.reduce(
+            pending.reduce(
               (earliest, plan) => Math.min(earliest, Date.parse(plan.expiresAt)),
               options.admissionDeadlineAt ?? Number.POSITIVE_INFINITY,
             ),
           ),
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      }
-      if (pending.length > 0) {
-        // Every recovered pending batch already expired without producing a consumed result;
-        // transition cleanly through `Expired` -> `Observing` when a fresh observation window is open.
-        entryState = stepJevEntryObservation(entryState, {
-          type: 'BATCH_ADMITTED',
-          admissionKind: 'DeferredToDurableWorker',
-        })
-        entryState = stepJevEntryObservation(entryState, { type: 'DISPATCH_DEFERRED' })
-        entryState = stepJevEntryObservation(entryState, {
-          type: 'BATCH_EXPIRED',
-          batchConsumed: false,
-          reason: 'BatchValidityExpired',
-        })
-        const windowOpen =
-          options.admissionDeadlineAt === undefined ||
-          pendingCheckAt + input.protocol.inferenceValidityMs <= options.admissionDeadlineAt
-        entryState = stepJevEntryObservation(entryState, {
-          type: 'START_FRESH_OBSERVATION',
-          windowOpen,
-        })
-        if (entryState.value !== 'Observing') {
-          entryState = stepJevEntryObservation(entryState, { type: 'OBSERVATION_WINDOW_CLOSED' })
-          return yield* new JevAwaitingEvidence({
-            message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
-            readiness: DecisionReadinessReason.DecisionPending,
-            ...(options.admissionDeadlineAt === undefined
-              ? {}
-              : { availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt) }),
-          })
-        }
       }
       const beforeSourceAt = yield* Clock.currentTimeMillis
       if (options.admissionDeadlineAt !== undefined && beforeSourceAt >= options.admissionDeadlineAt) {
@@ -1414,7 +1381,7 @@ export const evaluateJevPositionManagement = (input: {
             brokerEvidenceFreshUntil: utcInstantFromEpochMillis(freshUntil),
           }),
         )
-        if (positionState.value === 'WaitingReconciliation') {
+        if (!brokerEvidenceFresh || positionState.value === 'WaitingReconciliation') {
           return positionWaitResult({
             waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
             ...timing,
@@ -1541,7 +1508,6 @@ export const evaluateJevPositionManagement = (input: {
           // Only Xenon rebalance (never RegimeFlipExit) may bypass a stale quote via breadth bars.
           const basketExit = yield* tryBasketExit(false)
           if (basketExit !== undefined) {
-            positionState = stepJevPositionManagement(positionState, { type: 'XENON_REBALANCE_TRIGGERED' })
             return { kind: 'Exit', target: basketExit } satisfies EvaluationOutcome
           }
         }
@@ -1559,12 +1525,6 @@ export const evaluateJevPositionManagement = (input: {
       if (reason === undefined) {
         const basketExit = yield* tryBasketExit(true)
         if (basketExit !== undefined) {
-          positionState = stepJevPositionManagement(
-            positionState,
-            basketExit.reason === JevExitReason.RegimeFlipExit
-              ? { type: 'REGIME_FLIP_DETECTED', snapshotStale: false }
-              : { type: 'XENON_REBALANCE_TRIGGERED' },
-          )
           return { kind: 'Exit', target: basketExit } satisfies EvaluationOutcome
         }
         const positionHold = yield* Effect.fromResult(
@@ -1582,14 +1542,6 @@ export const evaluateJevPositionManagement = (input: {
         )
         return { kind: 'Held', positionHold } satisfies EvaluationOutcome
       }
-      positionState = stepJevPositionManagement(
-        positionState,
-        reason === JevExitReason.ProtectiveStop
-          ? { type: 'PROTECTIVE_STOP_CROSSED' }
-          : reason === JevExitReason.ProfitTarget
-            ? { type: 'PROFIT_TARGET_CROSSED' }
-            : { type: 'XENON_PHASE_CLOSE_DUE' },
-      )
       const target = yield* Effect.fromResult(
         decideJevExit({
           ...evidence,
@@ -1659,8 +1611,21 @@ export const evaluateJevPositionManagement = (input: {
     }
 
     switch (evaluation.kind) {
-      case 'Exit':
+      case 'Exit': {
+        positionState = stepJevPositionManagement(
+          positionState,
+          evaluation.target.reason === JevExitReason.ProtectiveStop
+            ? { type: 'PROTECTIVE_STOP_CROSSED' }
+            : evaluation.target.reason === JevExitReason.ProfitTarget
+              ? { type: 'PROFIT_TARGET_CROSSED' }
+              : evaluation.target.reason === JevExitReason.RegimeFlipExit
+                ? { type: 'REGIME_FLIP_DETECTED', snapshotStale: false }
+                : evaluation.target.reason === JevExitReason.XenonRebalance
+                  ? { type: 'XENON_REBALANCE_TRIGGERED' }
+                  : { type: 'XENON_PHASE_CLOSE_DUE' },
+        )
         return positionExitResult(evaluation.target)
+      }
       case 'SnapshotStale': {
         const wait = awaitPositionEvidence(evaluation.readiness)
         return wait._tag === 'Wait' ? positionWaitResult({ ...wait.details, ...timing }) : wait
