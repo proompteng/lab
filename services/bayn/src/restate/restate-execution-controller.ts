@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto'
 
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Result, Schema } from 'effect'
+import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import {
   checkWakeEligibility,
@@ -93,6 +94,424 @@ export const executionControllerCommandRetryPolicy = {
 export const executionControllerInitialTickDelayMs = 0
 export const executionControllerRecoveryTickDelayMs = 30_000
 export const executionControllerDeploymentCompletionPollIntervalMs = 5_000
+export const executionControllerBrokerReadinessMaximumCycles = 3
+
+export type DeploymentTransitionKind = 'Activate' | 'Rotate'
+
+export type DeploymentActivationFailureReason =
+  | 'invalid-bounds'
+  | 'preflight-failed'
+  | 'broker-readiness-exhausted'
+  | 'broker-observation-invalid'
+  | 'transition-failed'
+  | 'inactive'
+  | 'inconsistent-sequence'
+  | 'pass-timeout'
+
+export interface DeploymentActivationContext {
+  readonly transition: DeploymentTransitionKind | undefined
+  readonly brokerCycles: number
+  readonly maximumBrokerCycles: number
+  readonly pollAttempt: number
+  readonly maximumPollAttempts: number
+  readonly failureReason: DeploymentActivationFailureReason | undefined
+}
+
+export type DeploymentActivationEvent =
+  | {
+      readonly type: 'PREFLIGHT_DECIDED'
+      readonly transition: DeploymentTransitionKind
+      readonly maximumBrokerCycles: number
+      readonly maximumPollAttempts: number
+    }
+  | { readonly type: 'PREFLIGHT_FAILED' }
+  | { readonly type: 'BROKER_READY' }
+  | { readonly type: 'BROKER_CYCLE_EXHAUSTED' }
+  | { readonly type: 'BROKER_OBSERVATION_FAILED' }
+  | {
+      readonly type: 'PREDECESSOR_CHECKED'
+      readonly predecessorUnchanged: boolean
+      readonly successorActivated: boolean
+    }
+  | { readonly type: 'PREDECESSOR_CHECK_FAILED' }
+  | { readonly type: 'TRANSITION_APPLIED' }
+  | { readonly type: 'TRANSITION_FAILED' }
+  | {
+      readonly type: 'PASS_POLLED'
+      readonly progress:
+        | 'Completed'
+        | 'Superseded'
+        | 'Inactive'
+        | 'InconsistentSequence'
+        | 'AwaitingState'
+        | 'AwaitingPass'
+    }
+
+export const deploymentActivationMachine = setup({
+  types: {
+    context: {} as DeploymentActivationContext,
+    events: {} as DeploymentActivationEvent,
+  },
+  guards: {
+    validBounds: ({ event }) =>
+      event.type === 'PREFLIGHT_DECIDED' && event.maximumBrokerCycles >= 1 && event.maximumPollAttempts >= 1,
+    hasRemainingBrokerCycles: ({ context }) => context.brokerCycles + 1 < context.maximumBrokerCycles,
+    concurrentSuccessorActivated: ({ event }) =>
+      event.type === 'PREDECESSOR_CHECKED' && !event.predecessorUnchanged && event.successorActivated,
+    predecessorChanged: ({ event }) => event.type === 'PREDECESSOR_CHECKED' && !event.predecessorUnchanged,
+    progressCompleted: ({ event }) => event.type === 'PASS_POLLED' && event.progress === 'Completed',
+    progressSuperseded: ({ event }) => event.type === 'PASS_POLLED' && event.progress === 'Superseded',
+    progressInactive: ({ event }) => event.type === 'PASS_POLLED' && event.progress === 'Inactive',
+    progressInconsistentSequence: ({ event }) =>
+      event.type === 'PASS_POLLED' && event.progress === 'InconsistentSequence',
+    hasRemainingPollAttempts: ({ context }) => context.pollAttempt + 1 < context.maximumPollAttempts,
+  },
+  actions: {
+    recordPreflight: assign(({ event }) =>
+      event.type === 'PREFLIGHT_DECIDED'
+        ? {
+            transition: event.transition,
+            brokerCycles: 0,
+            maximumBrokerCycles: event.maximumBrokerCycles,
+            pollAttempt: 0,
+            maximumPollAttempts: event.maximumPollAttempts,
+            failureReason: undefined,
+          }
+        : {},
+    ),
+    incrementBrokerCycle: assign({
+      brokerCycles: ({ context }) => context.brokerCycles + 1,
+    }),
+    resetPollAttempt: assign({
+      pollAttempt: () => 0,
+    }),
+    incrementPollAttempt: assign({
+      pollAttempt: ({ context }) => context.pollAttempt + 1,
+    }),
+    recordFailure: assign({
+      failureReason: (_, params: { readonly reason: DeploymentActivationFailureReason }) => params.reason,
+    }),
+  },
+}).createMachine({
+  id: 'deploymentActivation',
+  initial: 'Preflighting',
+  context: {
+    transition: undefined,
+    brokerCycles: 0,
+    maximumBrokerCycles: executionControllerBrokerReadinessMaximumCycles,
+    pollAttempt: 0,
+    maximumPollAttempts: 1,
+    failureReason: undefined,
+  },
+  states: {
+    Preflighting: {
+      on: {
+        PREFLIGHT_DECIDED: [
+          { guard: 'validBounds', target: 'AwaitingBrokerReady', actions: 'recordPreflight' },
+          { target: 'Failed', actions: { type: 'recordFailure', params: { reason: 'invalid-bounds' } } },
+        ],
+        PREFLIGHT_FAILED: {
+          target: 'Failed',
+          actions: { type: 'recordFailure', params: { reason: 'preflight-failed' } },
+        },
+      },
+    },
+    AwaitingBrokerReady: {
+      on: {
+        BROKER_READY: { target: 'ApplyingTransition' },
+        BROKER_CYCLE_EXHAUSTED: [
+          { guard: 'hasRemainingBrokerCycles', target: 'CheckingPredecessor', actions: 'incrementBrokerCycle' },
+          { target: 'Failed', actions: { type: 'recordFailure', params: { reason: 'broker-readiness-exhausted' } } },
+        ],
+        BROKER_OBSERVATION_FAILED: {
+          target: 'Failed',
+          actions: { type: 'recordFailure', params: { reason: 'broker-observation-invalid' } },
+        },
+      },
+    },
+    CheckingPredecessor: {
+      on: {
+        PREDECESSOR_CHECKED: [
+          { guard: 'concurrentSuccessorActivated', target: 'Superseded' },
+          { guard: 'predecessorChanged', target: 'Superseded' },
+          { target: 'AwaitingBrokerReady' },
+        ],
+        PREDECESSOR_CHECK_FAILED: {
+          target: 'Failed',
+          actions: { type: 'recordFailure', params: { reason: 'preflight-failed' } },
+        },
+      },
+    },
+    ApplyingTransition: {
+      on: {
+        TRANSITION_APPLIED: { target: 'PollingSuccessorPass', actions: 'resetPollAttempt' },
+        TRANSITION_FAILED: {
+          target: 'Failed',
+          actions: { type: 'recordFailure', params: { reason: 'transition-failed' } },
+        },
+      },
+    },
+    PollingSuccessorPass: {
+      on: {
+        PASS_POLLED: [
+          { guard: 'progressCompleted', target: 'Completed' },
+          { guard: 'progressSuperseded', target: 'Superseded' },
+          {
+            guard: 'progressInactive',
+            target: 'Failed',
+            actions: { type: 'recordFailure', params: { reason: 'inactive' } },
+          },
+          {
+            guard: 'progressInconsistentSequence',
+            target: 'Failed',
+            actions: { type: 'recordFailure', params: { reason: 'inconsistent-sequence' } },
+          },
+          { guard: 'hasRemainingPollAttempts', target: 'PollingSuccessorPass', actions: 'incrementPollAttempt' },
+          { target: 'Failed', actions: { type: 'recordFailure', params: { reason: 'pass-timeout' } } },
+        ],
+      },
+    },
+    Completed: { type: 'final' },
+    Superseded: { type: 'final' },
+    Failed: { type: 'final' },
+  },
+})
+
+export type ControllerTickRetryAction =
+  | 'None'
+  | 'RetireAll'
+  | 'ArmRecoveryProbe'
+  | 'ClearRecoveryProbe'
+  | 'RetryAttempt'
+  | 'DropExhaustedProbe'
+  | 'ScheduleRecoveryWindow'
+  | 'RetireAndScheduleDeadline'
+
+export interface ControllerTickRetryContext {
+  readonly deadlineTickId: string | undefined
+  readonly recoveryTickHash: string | undefined
+  readonly action: ControllerTickRetryAction
+}
+
+export type ControllerTickDropReason =
+  | 'ForeignSourceCatchUp'
+  | 'ForeignBinding'
+  | 'Inactive'
+  | 'StaleEpoch'
+  | 'StaleSequence'
+
+export type ControllerTickRetryEvent =
+  | { readonly type: 'ACTIVATE_FRESH' }
+  | { readonly type: 'ROTATE_FRESH' }
+  | { readonly type: 'DEACTIVATE' }
+  | { readonly type: 'ARM_RECOVERY_PROBE'; readonly recoveryHash: string }
+  | {
+      readonly type: 'TICK_DROPPED'
+      readonly reason: ControllerTickDropReason
+      readonly retryWindowHash?: string
+    }
+  | {
+      readonly type: 'TICK_FAILED'
+      readonly attempt: number
+      readonly maximumAttempts: number
+      readonly isSourceCatchUp: boolean
+      readonly retryWindowHash?: string
+    }
+  | {
+      readonly type: 'TICK_COMPLETED'
+      readonly nextDeadlineTickId?: string
+    }
+
+export const controllerTickRetryMachine = setup({
+  types: {
+    context: {} as ControllerTickRetryContext,
+    events: {} as ControllerTickRetryEvent,
+  },
+  guards: {
+    canRetryAttempt: ({ event }) => event.type === 'TICK_FAILED' && event.attempt + 1 < event.maximumAttempts,
+    isSourceCatchUp: ({ event }) => event.type === 'TICK_FAILED' && event.isSourceCatchUp,
+    exhaustedCatchUpClearsProbe: ({ context, event }) =>
+      event.type === 'TICK_FAILED' &&
+      event.isSourceCatchUp &&
+      event.retryWindowHash !== undefined &&
+      event.retryWindowHash === context.recoveryTickHash,
+    matchingRecoveryHash: ({ context, event }) =>
+      event.type === 'TICK_FAILED' &&
+      event.retryWindowHash !== undefined &&
+      event.retryWindowHash === context.recoveryTickHash,
+    clearsRecoveryProbeOnDrop: ({ context, event }) =>
+      event.type === 'TICK_DROPPED' &&
+      (event.reason === 'Inactive' ||
+        (event.retryWindowHash !== undefined && event.retryWindowHash === context.recoveryTickHash)),
+    hasNextDeadline: ({ event }) => event.type === 'TICK_COMPLETED' && event.nextDeadlineTickId !== undefined,
+  },
+  actions: {
+    retireAll: assign({
+      deadlineTickId: () => undefined,
+      recoveryTickHash: () => undefined,
+      action: () => 'RetireAll' as const,
+    }),
+    armRecoveryProbe: assign(({ event }) =>
+      event.type === 'ARM_RECOVERY_PROBE'
+        ? {
+            recoveryTickHash: event.recoveryHash,
+            action: 'ArmRecoveryProbe' as const,
+          }
+        : {},
+    ),
+    clearRecoveryProbe: assign({
+      recoveryTickHash: () => undefined,
+      action: () => 'ClearRecoveryProbe' as const,
+    }),
+    recordNoop: assign({
+      action: () => 'None' as const,
+    }),
+    recordRetryAttempt: assign({
+      action: () => 'RetryAttempt' as const,
+    }),
+    recordDropExhaustedProbe: assign({
+      action: () => 'DropExhaustedProbe' as const,
+    }),
+    dropExhaustedProbeAndClear: assign({
+      recoveryTickHash: () => undefined,
+      action: () => 'DropExhaustedProbe' as const,
+    }),
+    recordScheduleRecoveryWindow: assign({
+      action: () => 'ScheduleRecoveryWindow' as const,
+    }),
+    scheduleRecoveryWindowAndClear: assign({
+      recoveryTickHash: () => undefined,
+      action: () => 'ScheduleRecoveryWindow' as const,
+    }),
+    completeWithDeadline: assign(({ event }) =>
+      event.type === 'TICK_COMPLETED'
+        ? {
+            deadlineTickId: event.nextDeadlineTickId,
+            recoveryTickHash: undefined,
+            action: 'RetireAndScheduleDeadline' as const,
+          }
+        : {},
+    ),
+  },
+}).createMachine({
+  id: 'controllerTickRetry',
+  initial: 'Idle',
+  context: {
+    deadlineTickId: undefined,
+    recoveryTickHash: undefined,
+    action: 'None',
+  },
+  states: {
+    Idle: {
+      on: {
+        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        ARM_RECOVERY_PROBE: { target: 'RecoveryProbeArmed', actions: 'armRecoveryProbe' },
+        TICK_DROPPED: { target: 'Idle', actions: 'recordNoop' },
+        TICK_FAILED: [
+          { guard: 'canRetryAttempt', target: 'Idle', actions: 'recordRetryAttempt' },
+          { guard: 'isSourceCatchUp', target: 'Idle', actions: 'recordDropExhaustedProbe' },
+          { target: 'Idle', actions: 'recordScheduleRecoveryWindow' },
+        ],
+        TICK_COMPLETED: [
+          { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
+          { target: 'Idle', actions: 'retireAll' },
+        ],
+      },
+    },
+    DeadlineArmed: {
+      on: {
+        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        ARM_RECOVERY_PROBE: { target: 'DeadlineAndRecoveryProbeArmed', actions: 'armRecoveryProbe' },
+        TICK_DROPPED: { target: 'DeadlineArmed', actions: 'recordNoop' },
+        TICK_FAILED: [
+          { guard: 'canRetryAttempt', target: 'DeadlineArmed', actions: 'recordRetryAttempt' },
+          { guard: 'isSourceCatchUp', target: 'DeadlineArmed', actions: 'recordDropExhaustedProbe' },
+          { target: 'DeadlineArmed', actions: 'recordScheduleRecoveryWindow' },
+        ],
+        TICK_COMPLETED: [
+          { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
+          { target: 'Idle', actions: 'retireAll' },
+        ],
+      },
+    },
+    RecoveryProbeArmed: {
+      on: {
+        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        ARM_RECOVERY_PROBE: { target: 'RecoveryProbeArmed', actions: 'armRecoveryProbe' },
+        TICK_DROPPED: [
+          { guard: 'clearsRecoveryProbeOnDrop', target: 'Idle', actions: 'clearRecoveryProbe' },
+          { target: 'RecoveryProbeArmed', actions: 'recordNoop' },
+        ],
+        TICK_FAILED: [
+          { guard: 'canRetryAttempt', target: 'RecoveryProbeArmed', actions: 'recordRetryAttempt' },
+          { guard: 'exhaustedCatchUpClearsProbe', target: 'Idle', actions: 'dropExhaustedProbeAndClear' },
+          { guard: 'isSourceCatchUp', target: 'RecoveryProbeArmed', actions: 'recordDropExhaustedProbe' },
+          { guard: 'matchingRecoveryHash', target: 'Idle', actions: 'scheduleRecoveryWindowAndClear' },
+          { target: 'RecoveryProbeArmed', actions: 'recordScheduleRecoveryWindow' },
+        ],
+        TICK_COMPLETED: [
+          { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
+          { target: 'Idle', actions: 'retireAll' },
+        ],
+      },
+    },
+    DeadlineAndRecoveryProbeArmed: {
+      on: {
+        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
+        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        ARM_RECOVERY_PROBE: { target: 'DeadlineAndRecoveryProbeArmed', actions: 'armRecoveryProbe' },
+        TICK_DROPPED: [
+          { guard: 'clearsRecoveryProbeOnDrop', target: 'DeadlineArmed', actions: 'clearRecoveryProbe' },
+          { target: 'DeadlineAndRecoveryProbeArmed', actions: 'recordNoop' },
+        ],
+        TICK_FAILED: [
+          { guard: 'canRetryAttempt', target: 'DeadlineAndRecoveryProbeArmed', actions: 'recordRetryAttempt' },
+          { guard: 'exhaustedCatchUpClearsProbe', target: 'DeadlineArmed', actions: 'dropExhaustedProbeAndClear' },
+          {
+            guard: 'isSourceCatchUp',
+            target: 'DeadlineAndRecoveryProbeArmed',
+            actions: 'recordDropExhaustedProbe',
+          },
+          { guard: 'matchingRecoveryHash', target: 'DeadlineArmed', actions: 'scheduleRecoveryWindowAndClear' },
+          { target: 'DeadlineAndRecoveryProbeArmed', actions: 'recordScheduleRecoveryWindow' },
+        ],
+        TICK_COMPLETED: [
+          { guard: 'hasNextDeadline', target: 'DeadlineArmed', actions: 'completeWithDeadline' },
+          { target: 'Idle', actions: 'retireAll' },
+        ],
+      },
+    },
+  },
+})
+
+type ControllerTickRetrySnapshot = SnapshotFrom<typeof controllerTickRetryMachine>
+
+const reconstituteTickRetrySnapshot = (
+  deadlineTickId: string | undefined,
+  recoveryTickHash: string | undefined,
+): ControllerTickRetrySnapshot =>
+  controllerTickRetryMachine.resolveState({
+    value:
+      deadlineTickId !== undefined && recoveryTickHash !== undefined
+        ? 'DeadlineAndRecoveryProbeArmed'
+        : deadlineTickId !== undefined
+          ? 'DeadlineArmed'
+          : recoveryTickHash !== undefined
+            ? 'RecoveryProbeArmed'
+            : 'Idle',
+    context: {
+      deadlineTickId,
+      recoveryTickHash,
+      action: 'None',
+    },
+  })
 
 export interface ExecutionControllerConfig {
   readonly servicePrefix?: string
@@ -121,6 +540,7 @@ export interface NativeExecutionRuntime {
 }
 
 const writeRuntimeLog = (
+  ctx: Pick<restate.ObjectSharedContext<ControllerObjectState>, 'console'>,
   runtime: NativeExecutionRuntime,
   level: 'info' | 'warning' | 'error',
   message: string,
@@ -128,7 +548,22 @@ const writeRuntimeLog = (
 ): Promise<void> =>
   Promise.resolve()
     .then(() => runtime.log(level, message, annotations))
-    .catch(() => undefined)
+    .catch((cause: unknown) => {
+      const errorMessage = cause instanceof Error ? cause.message : String(cause)
+      if (typeof ctx.console?.warn === 'function') {
+        ctx.console.warn('Bayn runtime log delivery failed', { level, message, errorMessage })
+      }
+    })
+
+const writeDurableRuntimeLog = (
+  ctx: restate.ObjectSharedContext<ControllerObjectState>,
+  runtime: NativeExecutionRuntime,
+  name: string,
+  level: 'info' | 'warning' | 'error',
+  message: string,
+  annotations: Readonly<Record<string, string | number | boolean>>,
+): Promise<void> =>
+  ctx.run(name, () => writeRuntimeLog(ctx, runtime, level, message, annotations), { maxRetryAttempts: 0 })
 
 interface ExecutionAdvanceFailureDiagnostic {
   readonly issuedAt?: string
@@ -417,20 +852,63 @@ const readState = async (
     : decodeOrTerminal(decodeExecutionControllerState(candidate), 'execution controller state failed validation')
 }
 
-const retireDeadlineTick = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
-  const candidate = await ctx.get(deadlineTickStateKey)
-  if (candidate === null) return
-  const invocationId = decodeOrTerminal(
-    Schema.decodeUnknownResult(DeadlineTickInvocationSchema, strictParseOptions)(candidate),
-    'execution controller deadline invocation failed validation',
-  )
-  ctx.clear(deadlineTickStateKey)
-  if (invocationId !== ctx.request().id) ctx.invocation(restate.InvocationIdParser.fromString(invocationId)).cancel()
+const readTickRetrySnapshot = async (
+  ctx: restate.ObjectContext<ControllerObjectState> | restate.ObjectSharedContext<ControllerObjectState>,
+): Promise<ControllerTickRetrySnapshot> => {
+  const [deadlineCandidate, recoveryCandidate] = await Promise.all([
+    ctx.get(deadlineTickStateKey),
+    ctx.get(recoveryTickStateKey),
+  ])
+  const deadlineTickId =
+    deadlineCandidate === null
+      ? undefined
+      : decodeOrTerminal(
+          Schema.decodeUnknownResult(DeadlineTickInvocationSchema, strictParseOptions)(deadlineCandidate),
+          'execution controller deadline invocation failed validation',
+        )
+  const recoveryTickHash =
+    recoveryCandidate === null
+      ? undefined
+      : decodeOrTerminal(
+          Schema.decodeUnknownResult(Sha256Schema, strictParseOptions)(recoveryCandidate),
+          'execution controller recovery probe failed validation',
+        )
+  return reconstituteTickRetrySnapshot(deadlineTickId, recoveryTickHash)
 }
 
-const retireRecoveryTick = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
-  if ((await ctx.get(recoveryTickStateKey)) === null) return
-  ctx.clear(recoveryTickStateKey)
+const applyTickRetryTransition = (
+  ctx: restate.ObjectContext<ControllerObjectState>,
+  before: ControllerTickRetrySnapshot,
+  after: ControllerTickRetrySnapshot,
+): void => {
+  const beforeDeadline = before.context.deadlineTickId
+  const afterDeadline = after.context.deadlineTickId
+  if (beforeDeadline !== undefined && beforeDeadline !== afterDeadline) {
+    ctx.clear(deadlineTickStateKey)
+    if (beforeDeadline !== ctx.request().id) {
+      ctx.invocation(restate.InvocationIdParser.fromString(beforeDeadline)).cancel()
+    }
+  }
+  if (afterDeadline !== undefined && afterDeadline !== beforeDeadline) {
+    ctx.set(deadlineTickStateKey, afterDeadline)
+  }
+  const beforeRecovery = before.context.recoveryTickHash
+  const afterRecovery = after.context.recoveryTickHash
+  if (beforeRecovery !== undefined && afterRecovery === undefined) {
+    ctx.clear(recoveryTickStateKey)
+  } else if (afterRecovery !== undefined && afterRecovery !== beforeRecovery) {
+    ctx.set(recoveryTickStateKey, afterRecovery)
+  }
+}
+
+const transitionTickRetry = async (
+  ctx: restate.ObjectContext<ControllerObjectState>,
+  event: ControllerTickRetryEvent,
+): Promise<ControllerTickRetrySnapshot> => {
+  const before = await readTickRetrySnapshot(ctx)
+  const after = getNextSnapshot(controllerTickRetryMachine, before, event)
+  applyTickRetryTransition(ctx, before, after)
+  return after
 }
 
 export const executionControllerTickIdempotencyKey = (epoch: number, sequence: number, attempt: number): string =>
@@ -575,6 +1053,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
+            await transitionTickRetry(ctx, { type: 'ACTIVATE_FRESH' })
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -591,7 +1070,7 @@ export const makeBaynExecutionController = (
               undefined,
               undefined,
             )
-            await writeRuntimeLog(runtime, 'info', 'Bayn execution controller activated', {
+            await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller activated', {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
               invocationId: ctx.request().id,
@@ -602,7 +1081,7 @@ export const makeBaynExecutionController = (
             // A new activation must wake a delayed controller even on the same revision. Bind the probe to this
             // invocation so a previous exhausted probe cannot deduplicate an explicit recovery attempt.
             const recoveryHash = sha256(ctx.request().id)
-            ctx.set(recoveryTickStateKey, recoveryHash)
+            await transitionTickRetry(ctx, { type: 'ARM_RECOVERY_PROBE', recoveryHash })
             scheduleTick(
               ctx,
               decision.state,
@@ -613,13 +1092,19 @@ export const makeBaynExecutionController = (
               recoveryHash,
               undefined,
             )
-            await writeRuntimeLog(runtime, 'info', 'Bayn execution controller scheduled an activation recovery pass', {
-              controllerKey: ctx.key,
-              epoch: decision.state.epoch,
-              invocationId: ctx.request().id,
-              sequence: decision.state.nextSequence,
-              sourceRevision: config.sourceRevision,
-            })
+            await writeRuntimeLog(
+              ctx,
+              runtime,
+              'info',
+              'Bayn execution controller scheduled an activation recovery pass',
+              {
+                controllerKey: ctx.key,
+                epoch: decision.state.epoch,
+                invocationId: ctx.request().id,
+                sequence: decision.state.nextSequence,
+                sourceRevision: config.sourceRevision,
+              },
+            )
           }
           return decision.state
         },
@@ -642,8 +1127,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
-            await retireDeadlineTick(ctx)
-            await retireRecoveryTick(ctx)
+            await transitionTickRetry(ctx, { type: 'ROTATE_FRESH' })
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -652,7 +1136,9 @@ export const makeBaynExecutionController = (
             ctx.set(stateKey, decision.state)
           }
           const recoveryHash = decision._tag === 'Replayed' ? sha256(ctx.request().id) : undefined
-          if (recoveryHash !== undefined) ctx.set(recoveryTickStateKey, recoveryHash)
+          if (recoveryHash !== undefined) {
+            await transitionTickRetry(ctx, { type: 'ARM_RECOVERY_PROBE', recoveryHash })
+          }
           scheduleTick(
             ctx,
             decision.state,
@@ -663,7 +1149,7 @@ export const makeBaynExecutionController = (
             recoveryHash,
             undefined,
           )
-          await writeRuntimeLog(runtime, 'info', 'Bayn execution controller rotated', {
+          await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller rotated', {
             controllerKey: ctx.key,
             epoch: decision.state.epoch,
             invocationId: ctx.request().id,
@@ -684,17 +1170,34 @@ export const makeBaynExecutionController = (
           const state = await readState(ctx)
           verifyTickKey(config, ctx.key)
           if (tick.sourceCatchUpRevision !== undefined && tick.sourceCatchUpRevision !== config.sourceRevision) {
-            await writeRuntimeLog(runtime, 'warning', 'Bayn execution controller quiesced a foreign source catch-up', {
-              controllerKey: ctx.key,
-              epoch: tick.epoch,
-              invocationId: ctx.request().id,
-              sequence: tick.sequence,
-              sourceRevision: config.sourceRevision,
+            await transitionTickRetry(ctx, {
+              type: 'TICK_DROPPED',
+              reason: 'ForeignSourceCatchUp',
+              ...(tick.retryWindowHash === undefined ? {} : { retryWindowHash: tick.retryWindowHash }),
             })
+            await writeRuntimeLog(
+              ctx,
+              runtime,
+              'warning',
+              'Bayn execution controller quiesced a foreign source catch-up',
+              {
+                controllerKey: ctx.key,
+                epoch: tick.epoch,
+                invocationId: ctx.request().id,
+                sequence: tick.sequence,
+                sourceRevision: config.sourceRevision,
+              },
+            )
             return
           }
           if (state !== null && !ownsControllerState(config, state)) {
+            await transitionTickRetry(ctx, {
+              type: 'TICK_DROPPED',
+              reason: 'ForeignBinding',
+              ...(tick.retryWindowHash === undefined ? {} : { retryWindowHash: tick.retryWindowHash }),
+            })
             await writeRuntimeLog(
+              ctx,
               runtime,
               'info',
               'Bayn execution controller quiesced a foreign binding pending activation',
@@ -712,6 +1215,11 @@ export const makeBaynExecutionController = (
             decideExecutionControllerTick(state, tick, ctx.key, config.sourceRevision),
           )
           if (decision._tag === 'Ignored') {
+            await transitionTickRetry(ctx, {
+              type: 'TICK_DROPPED',
+              reason: decision.reason,
+              ...(tick.retryWindowHash === undefined ? {} : { retryWindowHash: tick.retryWindowHash }),
+            })
             return
           }
 
@@ -751,7 +1259,14 @@ export const makeBaynExecutionController = (
             const replacementFirstPass =
               state !== null && state.lastCompletion === undefined && state.nextSequence === state.initialSequence
             const maximumAttempts = executionControllerAdvanceMaximumAttempts(replacementFirstPass)
-            if (attempt + 1 < maximumAttempts && state !== null) {
+            const retryDecision = await transitionTickRetry(ctx, {
+              type: 'TICK_FAILED',
+              attempt,
+              maximumAttempts,
+              isSourceCatchUp: tick.sourceCatchUpRevision !== undefined,
+              ...(tick.retryWindowHash === undefined ? {} : { retryWindowHash: tick.retryWindowHash }),
+            })
+            if (retryDecision.context.action === 'RetryAttempt' && state !== null) {
               const nextAttempt = attempt + 1
               const retryDelayMs = Math.min(1_000 * 2 ** attempt, 30_000)
               scheduleTick(
@@ -764,7 +1279,7 @@ export const makeBaynExecutionController = (
                 tick.retryWindowHash,
                 tick.recoveryWindow,
               )
-              await writeRuntimeLog(runtime, 'warning', 'Bayn execution controller advance will retry', {
+              await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller advance will retry', {
                 controllerKey: ctx.key,
                 epoch: state.epoch,
                 ...failure,
@@ -776,7 +1291,7 @@ export const makeBaynExecutionController = (
               })
               return
             }
-            await writeRuntimeLog(runtime, 'error', 'Bayn execution controller advance exhausted retries', {
+            await writeRuntimeLog(ctx, runtime, 'error', 'Bayn execution controller advance exhausted retries', {
               controllerKey: ctx.key,
               epoch: tick.epoch,
               ...failure,
@@ -787,9 +1302,7 @@ export const makeBaynExecutionController = (
             })
             // A source catch-up is a rollout probe queued alongside the established revision's normal tick. Complete
             // the failed probe without changing state so the established revision remains free to advance.
-            if (tick.sourceCatchUpRevision !== undefined) {
-              if (tick.retryWindowHash !== undefined && (await ctx.get(recoveryTickStateKey)) === tick.retryWindowHash)
-                ctx.clear(recoveryTickStateKey)
+            if (retryDecision.context.action === 'DropExhaustedProbe') {
               return
             }
             if (state === null) throw terminal('execution controller state disappeared during retry recovery')
@@ -800,7 +1313,7 @@ export const makeBaynExecutionController = (
             const retryWindowHash = sha256(`${ctx.request().id}:${nextRecoveryWindow}`)
             const recoveryDelayMs = executionControllerRecoveryTickDelayMs
             scheduleTick(ctx, state, recoveryDelayMs, 0, issuedAt, undefined, retryWindowHash, nextRecoveryWindow)
-            await writeRuntimeLog(runtime, 'warning', 'Bayn execution controller scheduled a recovery window', {
+            await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller scheduled a recovery window', {
               controllerKey: ctx.key,
               epoch: state.epoch,
               invocationId: ctx.request().id,
@@ -822,8 +1335,11 @@ export const makeBaynExecutionController = (
           )
           // Only a successful pass replaces the original deadline owner. Failed catch-up probes intentionally
           // leave its established delivery/recovery lineage intact; a normally firing timer never cancels itself.
-          await retireDeadlineTick(ctx)
-          await retireRecoveryTick(ctx)
+          const retryBeforeCompletion = await readTickRetrySnapshot(ctx)
+          const retired = getNextSnapshot(controllerTickRetryMachine, retryBeforeCompletion, {
+            type: 'TICK_COMPLETED',
+          })
+          applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
           ctx.set(stateKey, completed)
 
           if (
@@ -882,9 +1398,14 @@ export const makeBaynExecutionController = (
               undefined,
               undefined,
             )
-            ctx.set(deadlineTickStateKey, await successor.invocationId)
+            const nextDeadlineTickId = await successor.invocationId
+            const armed = getNextSnapshot(controllerTickRetryMachine, retired, {
+              type: 'TICK_COMPLETED',
+              nextDeadlineTickId,
+            })
+            applyTickRetryTransition(ctx, retired, armed)
           }
-          await writeRuntimeLog(runtime, 'info', 'Bayn execution controller tick completed', {
+          await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller tick completed', {
             completionToScheduleMs: scheduleAt - Date.parse(result.completedAt),
             controllerKey: ctx.key,
             epoch: completed.epoch,
@@ -914,7 +1435,7 @@ export const makeBaynExecutionController = (
           if (event.sourceRevision !== config.sourceRevision) return
           let nextState = state
           if (event._tag === 'InferenceCompleted' && event.epoch !== state.epoch) {
-            await writeRuntimeLog(runtime, 'info', 'Bayn ignored a stale inference completion', {
+            await writeRuntimeLog(ctx, runtime, 'info', 'Bayn ignored a stale inference completion', {
               controllerKey: ctx.key,
               completionEpoch: event.epoch,
               currentEpoch: state.epoch,
@@ -988,7 +1509,7 @@ export const makeBaynExecutionController = (
             idempotencyKey: `bayn-execution-wake-${state.epoch}-${state.nextSequence}`,
           })
           if (event._tag === 'MarketChanged')
-            await writeRuntimeLog(runtime, 'info', 'Bayn scheduled the owner from a market change', {
+            await writeRuntimeLog(ctx, runtime, 'info', 'Bayn scheduled the owner from a market change', {
               controllerKey: ctx.key,
               eventId: event.eventId,
               producerId: event.producerId,
@@ -1020,21 +1541,30 @@ export const makeBaynExecutionController = (
           if (event.eventId !== marketChangedEventId(event.producerId, event.sequence))
             throw terminal('market change identity differs')
           if (event.sourceRevision !== config.sourceRevision) {
-            await writeRuntimeLog(runtime, 'warning', 'Bayn market change awaits source registration', {
-              eventId: event.eventId,
-              producerId: event.producerId,
-              hintSequence: event.sequence,
-              expectedSourceRevision: event.sourceRevision,
-              registeredSourceRevision: config.sourceRevision,
-            })
+            await writeDurableRuntimeLog(
+              ctx,
+              runtime,
+              'log market change awaiting source registration',
+              'warning',
+              'Bayn market change awaits source registration',
+              {
+                eventId: event.eventId,
+                producerId: event.producerId,
+                hintSequence: event.sequence,
+                expectedSourceRevision: event.sourceRevision,
+                registeredSourceRevision: config.sourceRevision,
+              },
+            )
             throw new restate.TerminalError(
               `market change source is not registered: expected ${event.sourceRevision}, served ${config.sourceRevision}`,
               { errorCode: 412 },
             )
           }
           if (event.reason === MarketChangeReason.Data) {
-            const [state, recoveryTick] = await Promise.all([readState(ctx), ctx.get(recoveryTickStateKey)])
-            if (recoveryTick === null && state !== null && state.active && ownsControllerState(config, state)) {
+            const [state, retryState] = await Promise.all([readState(ctx), readTickRetrySnapshot(ctx)])
+            const hasRecoveryProbe =
+              retryState.matches('RecoveryProbeArmed') || retryState.matches('DeadlineAndRecoveryProbeArmed')
+            if (!hasRecoveryProbe && state !== null && state.active && ownsControllerState(config, state)) {
               const nowMs = sharedMarketDataWakeNeedsClock(state) ? await ctx.date.now() : 0
               const disposition = decideSharedMarketDataWake(state, nowMs)
               if (disposition._tag === 'Suppressed') return { wake: 'suppressed' }
@@ -1052,13 +1582,20 @@ export const makeBaynExecutionController = (
             outputSerde: brokerObservationJsonSerde,
             idempotencyKey: `bayn-market-change-${event.eventId}`,
           })
-          await writeRuntimeLog(runtime, 'info', 'Bayn completed a market wake', {
-            controllerKey: ctx.key,
-            eventId: event.eventId,
-            producerId: event.producerId,
-            hintSequence: event.sequence,
-            reason: event.reason,
-          })
+          await writeDurableRuntimeLog(
+            ctx,
+            runtime,
+            'log completed market wake',
+            'info',
+            'Bayn completed a market wake',
+            {
+              controllerKey: ctx.key,
+              eventId: event.eventId,
+              producerId: event.producerId,
+              hintSequence: event.sequence,
+              reason: event.reason,
+            },
+          )
           return { wake: 'forwarded' }
         },
       ),
@@ -1091,10 +1628,9 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Deactivated') {
-            await retireDeadlineTick(ctx)
-            await retireRecoveryTick(ctx)
+            await transitionTickRetry(ctx, { type: 'DEACTIVATE' })
             ctx.set(stateKey, decision.state)
-            await writeRuntimeLog(runtime, 'info', 'Bayn execution controller deactivated', {
+            await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller deactivated', {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
               invocationId: ctx.request().id,
@@ -1158,11 +1694,21 @@ export const makeBaynExecutionController = (
           verifyDeploymentBinding(config, ctx.key, request)
           authorizeDeployment(config.activationAuthorizationHash, ctx.request().headers.get('authorization'))
           const client = ctx.objectClient(controller, ctx.key)
+          let phase = initialTransition(deploymentActivationMachine)[0]
           // Fence a pinned coordinator against the latest immutable target before reading its predecessor.
           const state = await client.prepareActivation(request)
           const decision = decisionOrTerminal(decideExecutionDeploymentActivation(state, request))
           const expectedEpoch = decision._tag === 'Rotate' ? decision.deactivation.epoch + 1 : (state?.epoch ?? 1)
           const maximumAttempts = executionControllerDeploymentCompletionMaximumAttempts(config.operationTimeoutMs)
+          phase = getNextSnapshot(deploymentActivationMachine, phase, {
+            type: 'PREFLIGHT_DECIDED',
+            transition: decision._tag,
+            maximumBrokerCycles: executionControllerBrokerReadinessMaximumCycles,
+            maximumPollAttempts: maximumAttempts,
+          })
+          if (phase.matches('Failed')) {
+            throw terminal('execution controller deployment activation completion bound is invalid')
+          }
           const observeBroker = async (method: 'activate' | 'status') => {
             const observation = Schema.decodeUnknownResult(
               BrokerObservationOwnerStateSchema,
@@ -1177,14 +1723,15 @@ export const makeBaynExecutionController = (
                 outputSerde: brokerObservationJsonSerde,
               }),
             )
-            if (Result.isFailure(observation) || observation.success.sourceRevision !== config.sourceRevision)
+            if (Result.isFailure(observation) || observation.success.sourceRevision !== config.sourceRevision) {
+              phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'BROKER_OBSERVATION_FAILED' })
               throw terminal('execution controller deployment activation requires a fresh published broker observation')
+            }
             return observation.success
           }
           // A failed initial capture already schedules a serial broker poll. Let that owner recover before
           // rotating the controller. Status proves progress, so confirm recovery with a fresh exclusive capture.
-          let brokerReady = false
-          while (!brokerReady) {
+          while (phase.matches('AwaitingBrokerReady')) {
             const brokerReadinessDeadline =
               (await ctx.date.now()) + executionControllerDeploymentRotationBoundMs(config.operationTimeoutMs)
             for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
@@ -1193,18 +1740,30 @@ export const makeBaynExecutionController = (
                 observation.lastSnapshotHash !== undefined &&
                 (attempt === 1 || (await observeBroker('activate')).lastSnapshotHash !== undefined)
               ) {
-                brokerReady = true
+                phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'BROKER_READY' })
                 break
               }
               if (attempt === maximumAttempts || (await ctx.date.now()) >= brokerReadinessDeadline) break
               await ctx.sleep({ milliseconds: executionControllerDeploymentCompletionPollIntervalMs })
             }
-            if (!brokerReady) {
-              await writeRuntimeLog(runtime, 'warning', 'Bayn deployment is waiting for broker publication recovery', {
-                controllerKey: ctx.key,
-                invocationId: ctx.request().id,
-                sourceRevision: config.sourceRevision,
-              })
+            if (phase.matches('AwaitingBrokerReady')) {
+              phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'BROKER_CYCLE_EXHAUSTED' })
+              if (phase.matches('Failed')) {
+                throw terminal('execution controller deployment activation timed out awaiting broker readiness')
+              }
+              await writeDurableRuntimeLog(
+                ctx,
+                runtime,
+                `log broker publication recovery wait ${phase.context.brokerCycles}`,
+                'warning',
+                'Bayn deployment is waiting for broker publication recovery',
+                {
+                  brokerCycle: phase.context.brokerCycles,
+                  controllerKey: ctx.key,
+                  invocationId: ctx.request().id,
+                  sourceRevision: config.sourceRevision,
+                },
+              )
               // Advance the journal with a new wait and preflight, rather than retrying cached failed reads.
               // The shared handler holds no execution lock; a newer deployment or withdrawn authority fences it.
               await ctx.sleep({ milliseconds: executionControllerRecoveryTickDelayMs })
@@ -1223,10 +1782,16 @@ export const makeBaynExecutionController = (
                 prepared.active &&
                 prepared.epoch === expectedEpoch &&
                 ownsControllerState(config, prepared)
-              if (!predecessorUnchanged && !successorActivated)
+              phase = getNextSnapshot(deploymentActivationMachine, phase, {
+                type: 'PREDECESSOR_CHECKED',
+                predecessorUnchanged,
+                successorActivated,
+              })
+              if (phase.matches('Superseded')) {
                 throw terminal(
                   'execution controller deployment activation was superseded while awaiting broker readiness',
                 )
+              }
             }
           }
           let activated: ExecutionControllerState | null =
@@ -1237,31 +1802,34 @@ export const makeBaynExecutionController = (
                   predecessor: decision.deactivation,
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
+          phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'TRANSITION_APPLIED' })
           const completionBinding = {
             epoch: expectedEpoch,
             planHash: request.planHash,
             sourceRevision: request.sourceRevision,
             firstSequence: Math.max(activated.initialSequence, state?.nextSequence ?? 0),
           }
-          for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+          while (phase.matches('PollingSuccessorPass')) {
             const progress = executionDeploymentProgress(activated, completionBinding)
-            switch (progress._tag) {
-              case 'Completed':
-                return progress.state
-              case 'Superseded':
-                throw terminal('execution controller deployment activation was superseded before completion')
-              case 'Inactive':
-                throw terminal('execution controller deployment activation did not prove the expected active binding')
-              case 'InconsistentSequence':
-                throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
-              case 'AwaitingState':
-              case 'AwaitingPass':
-                break
+            phase = getNextSnapshot(deploymentActivationMachine, phase, {
+              type: 'PASS_POLLED',
+              progress: progress._tag,
+            })
+            if (phase.matches('Completed') && progress._tag === 'Completed') return progress.state
+            if (phase.matches('Superseded')) {
+              throw terminal('execution controller deployment activation was superseded before completion')
             }
-            if (attempt === maximumAttempts) {
-              throw terminal(
-                'execution controller deployment activation did not observe a completed durable successor pass',
-              )
+            if (phase.matches('Failed')) {
+              switch (phase.context.failureReason) {
+                case 'inactive':
+                  throw terminal('execution controller deployment activation did not prove the expected active binding')
+                case 'inconsistent-sequence':
+                  throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
+                default:
+                  throw terminal(
+                    'execution controller deployment activation did not observe a completed durable successor pass',
+                  )
+              }
             }
             await ctx.sleep({ milliseconds: executionControllerDeploymentCompletionPollIntervalMs })
             activated = await client.status(undefined)

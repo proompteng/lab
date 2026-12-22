@@ -13,6 +13,7 @@ import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 
 import { NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Config, Data, Deferred, Duration, Effect, Exit, Layer, Queue, Redacted, Result } from 'effect'
+import { assign, getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
@@ -54,6 +55,173 @@ export const restateExecutionServerConfig = Config.all({
 
 export const marketHintDeferredMaxPaceMs = 250
 export const marketHintSuppressedPaceMs = 1_000
+
+export type MarketHintKind = 'Control' | 'Data'
+
+export interface MarketHintPacerContext {
+  readonly generation: number
+  readonly sendingKind: MarketHintKind | undefined
+  readonly wakeAtMs: number
+  readonly pendingEvent: MarketChangedWakeup | undefined
+}
+
+export type MarketHintPacerEvent =
+  | { readonly type: 'SEND_CONTROL'; readonly generation: number }
+  | {
+      readonly type: 'SEND_DATA'
+      readonly generation: number
+      readonly event: MarketChangedWakeup
+      readonly nowMs: number
+    }
+  | { readonly type: 'FLUSH_WAKE'; readonly generation: number; readonly nowMs: number }
+  | { readonly type: 'CONTROL_SUCCEEDED'; readonly generation: number }
+  | { readonly type: 'CONTROL_FAILED'; readonly generation: number }
+  | {
+      readonly type: 'DATA_ACK'
+      readonly generation: number
+      readonly event: MarketChangedWakeup
+      readonly ackWake: MarketChangedAck['wake'] | undefined
+      readonly paceDelayMs: number
+      readonly nowMs: number
+    }
+  | {
+      readonly type: 'DATA_FAILED'
+      readonly generation: number
+      readonly event: MarketChangedWakeup
+      readonly retryable: boolean
+      readonly retryDelayMs: number
+      readonly nowMs: number
+    }
+
+export const marketHintPacerMachine = setup({
+  types: {
+    context: {} as MarketHintPacerContext,
+    events: {} as MarketHintPacerEvent,
+  },
+  guards: {
+    isPaced: ({ context, event }) => event.type === 'SEND_DATA' && event.nowMs < context.wakeAtMs,
+    canFlushNow: ({ context, event }) =>
+      event.type === 'FLUSH_WAKE' && context.pendingEvent !== undefined && event.nowMs >= context.wakeAtMs,
+    staleGeneration: ({ context, event }) =>
+      (event.type === 'CONTROL_SUCCEEDED' ||
+        event.type === 'CONTROL_FAILED' ||
+        event.type === 'DATA_ACK' ||
+        event.type === 'DATA_FAILED') &&
+      event.generation !== context.generation,
+    hasPaceDelay: ({ event }) => event.type === 'DATA_ACK' && event.paceDelayMs > 0,
+    isRetryableFailure: ({ event }) => event.type === 'DATA_FAILED' && event.retryable,
+  },
+  actions: {
+    beginControlSend: assign(({ event }) =>
+      event.type === 'SEND_CONTROL'
+        ? {
+            generation: event.generation,
+            sendingKind: 'Control' as const,
+            wakeAtMs: 0,
+            pendingEvent: undefined,
+          }
+        : {},
+    ),
+    beginDataSend: assign(({ event }) =>
+      event.type === 'SEND_DATA'
+        ? {
+            generation: event.generation,
+            sendingKind: 'Data' as const,
+            wakeAtMs: 0,
+            pendingEvent: undefined,
+          }
+        : {},
+    ),
+    beginFlushSend: assign(({ event }) =>
+      event.type === 'FLUSH_WAKE'
+        ? {
+            generation: event.generation,
+            sendingKind: 'Data' as const,
+            wakeAtMs: 0,
+            pendingEvent: undefined,
+          }
+        : {},
+    ),
+    queuePendingEvent: assign(({ event }) => (event.type === 'SEND_DATA' ? { pendingEvent: event.event } : {})),
+    armPacingFromAck: assign(({ event }) =>
+      event.type === 'DATA_ACK'
+        ? {
+            sendingKind: undefined,
+            wakeAtMs: event.nowMs + event.paceDelayMs,
+            pendingEvent: event.ackWake === 'deferred' ? event.event : undefined,
+          }
+        : {},
+    ),
+    armRetryBackoff: assign(({ event }) =>
+      event.type === 'DATA_FAILED'
+        ? {
+            sendingKind: undefined,
+            wakeAtMs: event.nowMs + event.retryDelayMs,
+            pendingEvent: event.event,
+          }
+        : {},
+    ),
+    resetPacing: assign({
+      sendingKind: () => undefined,
+      wakeAtMs: () => 0,
+      pendingEvent: () => undefined,
+    }),
+  },
+}).createMachine({
+  id: 'marketHintPacer',
+  initial: 'Idle',
+  context: {
+    generation: 0,
+    sendingKind: undefined,
+    wakeAtMs: 0,
+    pendingEvent: undefined,
+  },
+  states: {
+    Idle: {
+      on: {
+        SEND_CONTROL: { target: 'Sending', actions: 'beginControlSend' },
+        SEND_DATA: { target: 'Sending', actions: 'beginDataSend' },
+      },
+    },
+    Sending: {
+      on: {
+        SEND_CONTROL: { target: 'Sending', actions: 'beginControlSend' },
+        SEND_DATA: { target: 'Sending', actions: 'beginDataSend' },
+        CONTROL_SUCCEEDED: [
+          { guard: 'staleGeneration', target: 'Sending' },
+          { target: 'Idle', actions: 'resetPacing' },
+        ],
+        CONTROL_FAILED: [
+          { guard: 'staleGeneration', target: 'Sending' },
+          { target: 'Idle', actions: 'resetPacing' },
+        ],
+        DATA_ACK: [
+          { guard: 'staleGeneration', target: 'Sending' },
+          { guard: 'hasPaceDelay', target: 'PacedWaiting', actions: 'armPacingFromAck' },
+          { target: 'Idle', actions: 'resetPacing' },
+        ],
+        DATA_FAILED: [
+          { guard: 'staleGeneration', target: 'Sending' },
+          { guard: 'isRetryableFailure', target: 'PacedWaiting', actions: 'armRetryBackoff' },
+          { target: 'Idle', actions: 'resetPacing' },
+        ],
+      },
+    },
+    PacedWaiting: {
+      on: {
+        SEND_CONTROL: { target: 'Sending', actions: 'beginControlSend' },
+        SEND_DATA: [
+          { guard: 'isPaced', target: 'PacedWaiting', actions: 'queuePendingEvent' },
+          { target: 'Sending', actions: 'beginDataSend' },
+        ],
+        FLUSH_WAKE: [
+          { guard: 'canFlushNow', target: 'Sending', actions: 'beginFlushSend' },
+          { target: 'PacedWaiting' },
+        ],
+      },
+    },
+  },
+})
 
 export const parseMarketChangedAck = (body: string): MarketChangedAck | undefined => {
   const trimmed = body.trim()
@@ -155,51 +323,64 @@ export const makeMarketChangePublisher = (
 ) =>
   Effect.gen(function* () {
     const flushTrigger = yield* Queue.dropping<void>(1)
-    let paceUntilMs = 0
-    let deferredPending: MarketChangedWakeup | undefined
-    let generation = 0
+    let pacer = initialTransition(marketHintPacerMachine)[0]
+    let nextGeneration = 0
     let cancelSleep: Deferred.Deferred<void> | undefined
     const interruptSleep = () => {
       if (cancelSleep !== undefined) Deferred.doneUnsafe(cancelSleep, Exit.void)
+    }
+    const step = (event: MarketHintPacerEvent) => {
+      pacer = getNextSnapshot(marketHintPacerMachine, pacer, event)
+      return pacer
     }
 
     yield* Effect.forever(
       Queue.take(flushTrigger).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            while (deferredPending !== undefined) {
-              const waitMs = Math.max(0, paceUntilMs - (yield* Clock.currentTimeMillis))
+            while (pacer.matches('PacedWaiting') && pacer.context.pendingEvent !== undefined) {
+              const nowMs = yield* Clock.currentTimeMillis
+              const waitMs = Math.max(0, pacer.context.wakeAtMs - nowMs)
               if (waitMs > 0) {
                 const signal = yield* Deferred.make<void>()
                 cancelSleep = signal
-                yield* Effect.raceFirst(Effect.sleep(Duration.millis(waitMs)), Deferred.await(signal))
-                if (cancelSleep === signal) cancelSleep = undefined
+                yield* Effect.raceFirst(Effect.sleep(Duration.millis(waitMs)), Deferred.await(signal)).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (cancelSleep === signal) cancelSleep = undefined
+                    }),
+                  ),
+                )
                 // Re-check loop condition after an early wakeup (e.g., Recovery or updated deadline).
                 continue
               }
-              const pending = deferredPending
+              const pending = pacer.context.pendingEvent
               if (pending === undefined) return
-              deferredPending = undefined
-              const flushGen = generation
+              const flushGen = ++nextGeneration
+              const started = step({ type: 'FLUSH_WAKE', generation: flushGen, nowMs })
+              if (!started.matches('Sending') || started.context.generation !== flushGen) continue
               const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, pending, activationToken))
-              if (flushGen !== generation) continue
+              const doneNowMs = yield* Clock.currentTimeMillis
               if (Result.isFailure(result)) {
-                if (result.failure.retryable !== false) {
-                  deferredPending ??= pending
-                  paceUntilMs = (yield* Clock.currentTimeMillis) + marketHintDeferredMaxPaceMs
-                }
+                step({
+                  type: 'DATA_FAILED',
+                  generation: flushGen,
+                  event: pending,
+                  retryable: result.failure.retryable !== false,
+                  retryDelayMs: marketHintDeferredMaxPaceMs,
+                  nowMs: doneNowMs,
+                })
                 continue
               }
-              const nowMs = yield* Clock.currentTimeMillis
-              const paceDelayMs = marketHintPacingDelayMs(result.success, nowMs)
-              if (paceDelayMs > 0) {
-                paceUntilMs = nowMs + paceDelayMs
-                // Re-arm deferred hints across the wait boundary; for suppressed responses, only
-                // recheck if a newer hint arrived while this request was in flight.
-                if (result.success?.wake === 'deferred') deferredPending ??= pending
-              } else {
-                paceUntilMs = 0
-              }
+              const paceDelayMs = marketHintPacingDelayMs(result.success, doneNowMs)
+              step({
+                type: 'DATA_ACK',
+                generation: flushGen,
+                event: pending,
+                ackWake: result.success?.wake,
+                paceDelayMs,
+                nowMs: doneNowMs,
+              })
             }
           }),
         ),
@@ -208,43 +389,66 @@ export const makeMarketChangePublisher = (
 
     return (event: MarketChangedWakeup): Effect.Effect<void, KafkaMarketFailure> => {
       if (event.reason !== MarketChangeReason.Data) {
-        return Effect.suspend(() => {
-          generation += 1
-          return sendMarketChange(ingressOrigin, config, event, activationToken)
-        }).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              paceUntilMs = 0
-              deferredPending = undefined
-              interruptSleep()
-            }),
-          ),
-          Effect.asVoid,
-        )
+        return Effect.gen(function* () {
+          const sendGeneration = ++nextGeneration
+          step({ type: 'SEND_CONTROL', generation: sendGeneration })
+          interruptSleep()
+          const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, event, activationToken))
+          if (Result.isFailure(result)) {
+            step({ type: 'CONTROL_FAILED', generation: sendGeneration })
+            return yield* result.failure
+          }
+          step({ type: 'CONTROL_SUCCEEDED', generation: sendGeneration })
+          interruptSleep()
+        })
       }
       return Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis
-        if (nowMs < paceUntilMs) {
+        if (pacer.matches('PacedWaiting') && nowMs < pacer.context.wakeAtMs) {
           // Retain the latest Data hint during both deferred and suppressed pacing so clearing the
           // controller gate mid-window cannot silently lose it.
-          deferredPending = event
+          step({ type: 'SEND_DATA', generation: pacer.context.generation, event, nowMs })
           Queue.offerUnsafe(flushTrigger, undefined)
           return
         }
-        generation += 1
-        deferredPending = undefined
-        const ack = yield* sendMarketChange(ingressOrigin, config, event, activationToken)
-        const ackNowMs = yield* Clock.currentTimeMillis
-        const paceDelayMs = marketHintPacingDelayMs(ack, ackNowMs)
-        if (paceDelayMs > 0) {
-          paceUntilMs = ackNowMs + paceDelayMs
-          if (ack?.wake === 'deferred') {
-            deferredPending = event
+        const sendGeneration = ++nextGeneration
+        step({ type: 'SEND_DATA', generation: sendGeneration, event, nowMs })
+        interruptSleep()
+        const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, event, activationToken))
+        const doneNowMs = yield* Clock.currentTimeMillis
+        if (Result.isFailure(result)) {
+          const afterFailure = step({
+            type: 'DATA_FAILED',
+            generation: sendGeneration,
+            event,
+            retryable: result.failure.retryable !== false,
+            retryDelayMs: marketHintDeferredMaxPaceMs,
+            nowMs: doneNowMs,
+          })
+          if (
+            afterFailure.context.generation === sendGeneration &&
+            afterFailure.matches('PacedWaiting') &&
+            afterFailure.context.pendingEvent !== undefined
+          ) {
             Queue.offerUnsafe(flushTrigger, undefined)
             interruptSleep()
           }
-        } else {
-          paceUntilMs = 0
+          return yield* result.failure
+        }
+        const paceDelayMs = marketHintPacingDelayMs(result.success, doneNowMs)
+        const afterAck = step({
+          type: 'DATA_ACK',
+          generation: sendGeneration,
+          event,
+          ackWake: result.success?.wake,
+          paceDelayMs,
+          nowMs: doneNowMs,
+        })
+        if (afterAck.context.generation !== sendGeneration) return
+        if (afterAck.matches('PacedWaiting') && afterAck.context.pendingEvent !== undefined) {
+          Queue.offerUnsafe(flushTrigger, undefined)
+          interruptSleep()
+        } else if (afterAck.matches('Idle')) {
           interruptSleep()
         }
       })
