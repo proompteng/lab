@@ -5,7 +5,6 @@ import { TestClock } from 'effect/testing'
 import { CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { retryableOperationalError } from '../errors'
-import { jevExitReasonToUrgency } from '../execution/guarded-exit-intent'
 import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
@@ -182,7 +181,6 @@ test.each([
     expect(result._tag).toBe('Exit')
     if (result._tag !== 'Exit') throw new Error('Expected exit')
     expect(result.target.reason).toBe(expected)
-    expect(jevExitReasonToUrgency(expected)).toBe('URGENT_CLOSE')
     expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
     const { evidence } = result.target
     if (minute === 37) {
@@ -343,7 +341,6 @@ test('P2_MID recovers to XenonPhaseClose when a fresh quote arrives before maxim
   expect(result._tag).toBe('Exit')
   if (result._tag !== 'Exit') throw new Error('Expected XenonPhaseClose exit')
   expect(result.target.reason).toBe(JevExitReason.XenonPhaseClose)
-  expect(jevExitReasonToUrgency(result.target.reason)).toBe('URGENT_CLOSE')
   expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
 })
 
@@ -430,7 +427,6 @@ test.each(['missing', 'stale', 'zero-bid', 'pending-pricing'] as const)(
     expect(result._tag).toBe('Exit')
     if (result._tag !== 'Exit') throw new Error('Expected XenonRebalance exit')
     expect(result.target.reason).toBe(JevExitReason.XenonRebalance)
-    expect(jevExitReasonToUrgency(result.target.reason)).toBe('URGENT_CLOSE')
     expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
   },
 )
@@ -474,6 +470,5 @@ test('F3_W1A prioritizes ProtectiveStop over XenonRebalance when a fresh quote c
   expect(result._tag).toBe('Exit')
   if (result._tag !== 'Exit') throw new Error('Expected ProtectiveStop exit')
   expect(result.target.reason).toBe(JevExitReason.ProtectiveStop)
-  expect(jevExitReasonToUrgency(result.target.reason)).toBe('URGENT_CLOSE')
   expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
 })

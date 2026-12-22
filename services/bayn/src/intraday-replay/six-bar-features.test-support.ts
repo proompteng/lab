@@ -1,6 +1,7 @@
-import { equityMarketProfile, currentEquityMarketProfile } from '../jev/markets'
+import { gzipSync } from 'node:zlib'
 import { Result } from 'effect'
 
+import { equityMarketProfile, currentEquityMarketProfile } from '../jev/markets'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { defaultJevProtocolDocument, decodeJevProtocol } from '../jev/protocol'
@@ -14,6 +15,7 @@ import {
 import { kafkaCaptureDisposition } from '../market-data/streaming/kafka'
 import { emptyStreamingProjection, incorporateSimulatedMarketRecord } from '../market-data/streaming/projection'
 import { captureKafkaTransport } from '../market-data/streaming/transport-evidence'
+import { validateBacktestSourceReceipt, type BacktestSourceManifest } from './source'
 
 export const sixBarOpenMs = Date.parse('2026-09-04T13:30:00.000Z')
 export const sixBarEndMs = sixBarOpenMs + 360_000
@@ -198,4 +200,112 @@ export const replaySixBarFixture = (fixture: ReturnType<typeof sixBarFixture>, o
     cursor = Result.getOrThrow(advanceHistoricalMarketCursor(cursor, event))
   }
   return cursor
+}
+
+const gapTodayOpenMs = Date.parse('2026-09-04T13:30:00.000Z')
+const gapTodayDecisionMs = gapTodayOpenMs + 1_830_000
+const gapTodaySymbols = [
+  'AAPL',
+  'AMD',
+  'AMZN',
+  'AVGO',
+  'COHR',
+  'CRDO',
+  'IWM',
+  'LITE',
+  'MRVL',
+  'MU',
+  'NVDA',
+  'QQQ',
+  'SMH',
+  'SNDK',
+  'SPY',
+  'WDC',
+] as const
+
+export const gapTodayFixture = () => {
+  const current: SixBarFixtureInput[] = []
+  for (const symbol of gapTodaySymbols) {
+    const [o, d] = symbol === 'SPY' ? [200, 200.2] : symbol === 'AAPL' ? [99, 99.3] : [100, 100.1]
+    const quote = (at: number, price: number): SixBarFixtureInput => ({
+      availableAtMs: at,
+      channel: 'quotes',
+      symbol,
+      eventAtMs: at,
+      bid: price,
+      ask: price,
+      bidSize: 100,
+      askSize: 100,
+    })
+    current.push(quote(gapTodayOpenMs + 25_000, o))
+    for (let i = 0; i < 6; i++) {
+      const t = gapTodayOpenMs + (24 + i) * 60_000
+      current.push({ availableAtMs: t + 61_000, eventAtMs: t, channel: 'bars', symbol, close: d })
+    }
+    current.push(quote(gapTodayDecisionMs - 5_000, d), {
+      availableAtMs: gapTodayDecisionMs - 5_000,
+      eventAtMs: gapTodayDecisionMs - 5_000,
+      channel: 'trades',
+      symbol,
+      close: d,
+    })
+  }
+  return sixBarFixture(current)
+}
+
+export const gapSourceFixture = (
+  fixture: ReturnType<typeof sixBarFixture>,
+  coverageStartMs: number,
+  coverageEndMs: number,
+) => {
+  const body = fixture.events.map((e) => JSON.stringify(e)).join('\n') + '\n'
+  const bytes = gzipSync(body)
+  const partitions = Object.values(fixture.universe.topics)
+    .sort()
+    .map((topic) => ({ topic, partition: 0 }))
+  const positions = partitions.map(({ topic, partition }) => {
+    const events = fixture.events.filter((e) => e.record.topic === topic)
+    return {
+      topic,
+      partition,
+      startOffset: events[0]?.record.offset ?? '0',
+      endOffsetExclusive: events.length === 0 ? '0' : String(BigInt(events.at(-1)?.record.offset ?? '0') + 1n),
+    }
+  })
+  const manifest: BacktestSourceManifest = {
+    schemaVersion: 'bayn.backtest-source.v2',
+    encoding: 'ndjson-gzip',
+    transport: 'original-capture',
+    dataSha256: sha256(bytes),
+    recordCount: fixture.events.length,
+    coverageStartMs,
+    coverageEndMs,
+    firstAvailableAtMs: fixture.events[0]?.availableAtMs ?? coverageStartMs,
+    lastAvailableAtMs: fixture.events.at(-1)?.availableAtMs ?? coverageEndMs,
+    origin: 'SYNTHETIC original-capture source fixture, not a captured market session',
+    positions,
+    nativeVisiblePartitions: partitions,
+    marketSources: [fixture.universe] as const,
+    deliveryModel: fixture.source.deliveryModel,
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+    recordedAt: new Date(coverageEndMs + 1).toISOString(),
+    origin: manifest.origin,
+    coverageStartMs,
+    coverageEndMs,
+    marketSources: [fixture.universe] as const,
+    positions,
+    nativeVisiblePartitions: partitions,
+    deliveryModel: fixture.source.deliveryModel,
+    sourceDataSha256: manifest.dataSha256,
+  })
+  const receiptHash = sha256(receiptText)
+  return {
+    bytes,
+    manifest,
+    receiptText,
+    receiptHash,
+    receipt: Result.getOrThrow(validateBacktestSourceReceipt(receiptText, receiptHash)),
+  }
 }

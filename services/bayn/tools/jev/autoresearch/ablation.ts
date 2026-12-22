@@ -19,9 +19,10 @@ import {
 import { retainedJevProtocolV44Document } from '@/src/jev/protocol'
 import { quantityScale } from '@/src/quantity'
 import { NonNegativeIntegerSchema, strictParseOptions, UnitIntervalSchema, UtcInstantSchema } from '@/src/schemas'
-import { calibrationInventoryDevelopmentCutoffDate } from '../calibration-inventory'
 import { labelTargetObstruction } from '../target-obstruction-reference'
 import { lintRequest } from './jaggedness'
+
+export const calibrationInventoryDevelopmentCutoffDate = '2026-12-07' as const
 
 const { affirmativeAtLeast, negativeAtMost } = entryJudgmentThresholds
 

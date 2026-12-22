@@ -4,8 +4,16 @@ import { NodeRuntime } from '@effect/platform-node'
 import { Data, Effect, Schema } from 'effect'
 
 import { loadDevelopment, sources, withArchive } from '@/tools/noise-area-study-data'
-import { baskets, capital, createReplay, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
-import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
+import {
+  base,
+  baskets,
+  capital,
+  createReplay,
+  netAt,
+  prepare,
+  splits,
+  verifyBaseline,
+} from '@/tools/noise-area-study-replay'
 import { normalizeResearchCalendar, requireAlignedSessions } from '@/tools/research-lib/calendar'
 import { type ArchiveReader, countArchiveLines, type GzipReceipt, withS3Archive } from '@/tools/research-lib/s3-archive'
 import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'

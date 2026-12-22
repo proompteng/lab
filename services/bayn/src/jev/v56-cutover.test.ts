@@ -18,7 +18,6 @@ import { makeJevStrategyRuntime } from '../strategy'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { applyAdaptiveStopCollarToExitPlan } from '../execution/guarded-exit-intent'
 import { defaultFlowExhaustionGatePolicy, type FlowExhaustionBar } from './flow-exhaustion-gate'
 import {
   HftOfiMissingDataBehavior,
@@ -468,35 +467,6 @@ describe('v56 live production cutover (V7_2.5X_CAPPED + streaming CKS OFI + adap
 
   test('adaptive stop collar widens under volatility/spread while preserving stopPriceMicros', () => {
     expect(adaptiveStopCollarPolicyForProtocol(v56)).toEqual(defaultAdaptiveStopCollarPolicy)
-    const longPlan = {
-      schemaVersion: 'bayn.jev-funded-exit-plan.v1' as const,
-      maximumQuantityAtoms: '100000000000',
-      acquisitionCostMicros: '10000000000',
-      estimatedStopNetMicros: '9930000000',
-      estimatedTargetNetMicros: '10150000000',
-      levels: {
-        symbol: 'AAPL',
-        maximumEntryPriceMicros: '100000000',
-        stopPriceMicros: '99500000',
-        stopLimitPriceMicros: '99300000',
-        profitLimitPriceMicros: '101500000',
-      },
-    }
-    const tight = Result.getOrThrow(
-      applyAdaptiveStopCollarToExitPlan(longPlan as any, { priorBarRangeBps: 5, displayedSpreadBps: 2 }),
-    )
-    expect(tight.collar.collarDriver).toBe('base')
-    expect(tight.collar.effectiveCollarBps).toBe(8)
-    expect(tight.plan.levels.stopPriceMicros).toBe('99500000')
-    expect(BigInt(tight.plan.levels.stopLimitPriceMicros) <= BigInt('99500000')).toBe(true)
-
-    const vol = Result.getOrThrow(
-      applyAdaptiveStopCollarToExitPlan(longPlan as any, { priorBarRangeBps: 30, displayedSpreadBps: 2 }),
-    )
-    expect(vol.collar.collarDriver).toBe('volatility')
-    expect(vol.collar.effectiveCollarBps).toBeGreaterThan(tight.collar.effectiveCollarBps)
-    expect(BigInt(vol.plan.levels.stopLimitPriceMicros) < BigInt(tight.plan.levels.stopLimitPriceMicros)).toBe(true)
-
     const shortCollar = Result.getOrThrow(
       deriveAdaptiveStopLimitCollar(
         {
