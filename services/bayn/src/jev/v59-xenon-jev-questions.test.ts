@@ -22,11 +22,14 @@ import {
   computeV59RegimeQualityMicros,
   computeV59VwapQualityMicros,
   decodeV59JevResponse,
+  deriveCanonicalV59XenonJevPolicyHash,
   evaluateV59ChoiceOrderInvariance,
   evaluateV59XenonJevFilter,
   lintV59XenonJevRequest,
   reverseV59ChoiceOptions,
   shrinkV59ScoreToMicros,
+  v59XenonJevCompletePolicyHash,
+  v59XenonJevPolicy,
   v59XenonJevPolicyHash,
   type V59ConvictionTier,
   type V59NoulBand,
@@ -231,6 +234,19 @@ const makeDecision = (
 
 test('zero jaggedness violations across all 8 Xenon tags x both directions with full contract.ts compatibility', () => {
   expect(v59XenonJevPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(v59XenonJevCompletePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(v59XenonJevCompletePolicyHash).not.toBe(
+    deriveCanonicalV59XenonJevPolicyHash({
+      ...v59XenonJevPolicy,
+      erraticWhipsawRegimeWeightMicros: 400_000n,
+    }),
+  )
+  expect(v59XenonJevCompletePolicyHash).not.toBe(
+    deriveCanonicalV59XenonJevPolicyHash({
+      ...v59XenonJevPolicy,
+      pinnedNeutralVwapWeightMicros: 450_000n,
+    }),
+  )
   for (const tag of V59_XENON_ORDER_TAGS) {
     for (const side of ['LONG', 'SHORT'] as const) {
       const built = Result.getOrThrow(

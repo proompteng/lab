@@ -23,13 +23,15 @@ export const envProxyFetchLayer = Layer.effect(
       Effect.sync(() => new Wrapper(new Undici.EnvHttpProxyAgent())),
       (agent) => Effect.promise(() => agent.destroy()),
     )
-    return Object.assign(
-      (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        const options = { ...init, dispatcher }
+    const wrappedFetch: typeof fetch = Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const options: NonNullable<Parameters<typeof fetch>[1]> = { ...init }
+        Reflect.set(options, 'dispatcher', dispatcher)
         return fetch(input, options)
       },
-      { preconnect: fetch.preconnect },
+      fetch,
     )
+    return wrappedFetch
   }),
 )
 

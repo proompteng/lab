@@ -677,6 +677,34 @@ export const verifyBrokerStateVersion = (
           'cached broker reconciliation version changed before submit',
         )
       if (!requireCryptoEntryFeeBound) return null
+      const cryptoFeeTierJevProtocolVersions = [
+        'bayn.jev.protocol.v33',
+        'bayn.jev.protocol.v34',
+        'bayn.jev.protocol.v35',
+        'bayn.jev.protocol.v36',
+        'bayn.jev.protocol.v37',
+        'bayn.jev.protocol.v38',
+        'bayn.jev.protocol.v39',
+        'bayn.jev.protocol.v40',
+        'bayn.jev.protocol.v41',
+        'bayn.jev.protocol.v42',
+        'bayn.jev.protocol.v43',
+        'bayn.jev.protocol.v44',
+        'bayn.jev.protocol.v45',
+        'bayn.jev.protocol.v46',
+        'bayn.jev.protocol.v47',
+        'bayn.jev.protocol.v49',
+        'bayn.jev.protocol.v50',
+        'bayn.jev.protocol.v51',
+        'bayn.jev.protocol.v52',
+        'bayn.jev.protocol.v53',
+        'bayn.jev.protocol.v54',
+        'bayn.jev.protocol.v55',
+        'bayn.jev.protocol.v56',
+        'bayn.jev.protocol.v57',
+        'bayn.jev.protocol.v58',
+        'bayn.jev.protocol.v59',
+      ] as const
       const [fee] = yield* sql`
         SELECT
           (d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,cryptoFeeTier}')::integer AS tier,
@@ -688,21 +716,17 @@ export const verifyBrokerStateVersion = (
         WHERE i.intent_id = ${intentId} AND i.account_id = ${accountId} AND i.side = 'BUY'
           AND i.decision_hash = d.document #>> '{bindings,strategyDecisionHash}'
           AND d.document #>> '{bindings,accountId}' = ${accountId}
+          AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ${sql.in(cryptoFeeTierJevProtocolVersions)}
           AND (
-            (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54', 'bayn.jev.protocol.v55', 'bayn.jev.protocol.v56', 'bayn.jev.protocol.v57'))
+            d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.entry-ablation-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.entry-ablation-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54', 'bayn.jev.protocol.v55', 'bayn.jev.protocol.v56', 'bayn.jev.protocol.v57'))
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.entry-ablation-policy.v1')
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.repeated-momentum-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54', 'bayn.jev.protocol.v55', 'bayn.jev.protocol.v56', 'bayn.jev.protocol.v57'))
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.repeated-momentum-policy.v1')
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54', 'bayn.jev.protocol.v55', 'bayn.jev.protocol.v56', 'bayn.jev.protocol.v57'))
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1')
             OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4')
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54', 'bayn.jev.protocol.v55', 'bayn.jev.protocol.v56', 'bayn.jev.protocol.v57'))
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4'))
           )
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,accountId}' = ${accountId}
