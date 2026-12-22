@@ -112,6 +112,7 @@ describe('overnight fee refresh', () => {
   const start = (runScorecard: DailySleevesRuntime['runScorecard']) => {
     const handlers = makeBaynDailySleevesHandlers({
       sourceRevision,
+      readOpeningHistory: async () => null,
       runScorecard,
     })
     const mock = createMockContext(Date.parse(lastRunAt), {
@@ -642,6 +643,7 @@ describe('versioned schedule bootstrap', () => {
   }
   const handlers = makeBaynDailySleevesHandlers({
     sourceRevision,
+    readOpeningHistory: noWork,
     runScorecard: noWork,
   })
 
@@ -767,4 +769,54 @@ test('bundled restate-daily-sleeves-server executes only its own server startup 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('opening capture arms independently on rollout, isolates failure and passes it to the evening receipt', async () => {
+  const scheduledFor = '2026-12-22T14:15:00.000Z'
+  const evening = '2026-12-23T01:20:00.000Z'
+  const mock = createMockContext(Date.parse(scheduledFor) - 60_000, { nextScheduledFor: evening })
+  const ctx = mock.ctx as unknown as restate.ObjectContext
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    readOpeningHistory: async () => {
+      throw new Error('no market data')
+    },
+    runScorecard: async (receipts) => {
+      expect(receipts.openingCapture).toMatchObject({ sessionDate: '2026-12-22', status: 'READ_FAILED' })
+      return { ok: true, ranAt: evening }
+    },
+  })
+  await handlers.ensureScheduled(ctx)
+  await handlers.ensureScheduled(ctx)
+  expect(mock.sends.filter((s) => (s as { method: string }).method === 'captureOpeningHistory')).toEqual([
+    expect.objectContaining({ parameter: { scheduledFor }, delay: 60_000 }),
+  ])
+  mock.setNow(Date.parse(scheduledFor))
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  expect(mock.runCalls).toHaveLength(1)
+  expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'READ_FAILED' })
+  mock.setNow(Date.parse(evening))
+  expect((await handlers.runScheduled(ctx, { scheduledFor: evening })).skipped).toBe(false)
+  expect((await handlers.status(ctx)).latestScorecard?.ok).toBe(true)
+})
+
+test('opening capture refuses a delayed invocation at or after 09:30 ET', async () => {
+  const scheduledFor = '2026-07-06T13:15:00.000Z'
+  const mock = createMockContext(Date.parse(scheduledFor) - 60_000)
+  const ctx = mock.ctx as unknown as restate.ObjectContext
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    readOpeningHistory: async () => {
+      throw new Error('no post-open reads')
+    },
+    runScorecard: async () => {
+      throw new Error('unexpected scorecard')
+    },
+  })
+  await handlers.ensureScheduled(ctx)
+  mock.setNow(Date.parse('2026-07-06T13:30:00.000Z'))
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  expect(mock.runCalls).toHaveLength(0)
+  expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'LATE' })
 })

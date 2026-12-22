@@ -21,6 +21,7 @@ const nyTime = (date: string, time: string) =>
 import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
 import {
   ShadowMarketError,
+  openingHistory,
   paperSessionSipBars,
   shadowBars,
   shadowCalendar,
@@ -1253,4 +1254,38 @@ test('xenonParityPriorHistory builds exact 10-session history snapshot from raw 
     })
   })
   expect(Exit.isFailure(missingCloseMinute.exit)).toBe(true)
+})
+
+test('opening history uses raw IEX and the previous regular close across a shortened day and weekend', async () => {
+  const { exit, requests } = await runWithMock(openingHistory('2026-11-30'), (url) =>
+    url.pathname === '/v2/calendar'
+      ? Response.json([
+          { date: '2026-11-27', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' },
+          { date: '2026-11-30', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+        ])
+      : Response.json({
+          bars: { NVDA: [wireBar('2026-11-27T17:59:00Z', 100)] },
+          next_page_token: null,
+        }),
+  )
+  expect(requests).toHaveLength(2)
+  expect(Object.fromEntries(requests[1]!.url.searchParams)).toMatchObject({
+    feed: 'iex',
+    adjustment: 'raw',
+    timeframe: '1Min',
+    start: '2026-11-27T17:30:00.000Z',
+    end: '2026-11-27T17:59:00.000Z',
+  })
+  if (Exit.isFailure(exit)) throw new Error('opening history failed')
+  expect(exit.value?.prior).toEqual([
+    expect.objectContaining({ symbol: 'NVDA', minute: -1, eventAt: '2026-11-27T17:59:00.000Z' }),
+  ])
+})
+
+test('a holiday does not fetch opening bars for the previous trading day', async () => {
+  const { requests, exit } = await runWithMock(openingHistory('2026-12-25'), () =>
+    Response.json([{ date: '2026-12-24', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' }]),
+  )
+  expect(requests).toHaveLength(1)
+  expect(Exit.isSuccess(exit) && exit.value).toBeNull()
 })
