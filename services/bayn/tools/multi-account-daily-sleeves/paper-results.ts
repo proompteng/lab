@@ -24,7 +24,10 @@ import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
 import { paperFillQuotes } from './intraday-shadow/quotes'
 
+import type { OpeningCapture } from './opening-capture'
+
 export interface DailyReceipts {
+  readonly openingCapture?: OpeningCapture
   readonly sessionDate: string
   readonly v4Shadow?: V4ShadowSessionReceipt | null
   readonly sip?: unknown
