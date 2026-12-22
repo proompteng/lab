@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import type { ObjectContext, ObjectSharedContext } from '@restatedev/restate-sdk'
 import { NodeServices } from '@effect/platform-node'
-import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { PgClient } from '@effect/sql-pg'
 import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
@@ -72,13 +72,13 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
 import { postgresHealthCheck, PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
-import { migrationLoader } from './migrations'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { restrictAuthority } from './reconciliation'
 import { makeBaynBrokerActivities } from '../restate/restate-broker-activities'
 import { makeBaynBrokerObservations, makeBaynBrokerSourceProjector } from '../restate/restate-broker-observations'
 import { captureBrokerObservationWithActivity } from '../composition/broker-observation-runtime'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 let cacheFixture = valkeyFixture()
 const accountId = 'broker-observations-test-account'
@@ -2067,12 +2067,7 @@ describePostgres('Durable per-account broker observations', () => {
     runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 206))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 206)
         const event = sourceEvent('5'.repeat(64), '2026-11-01T00:00:00.000Z')
         yield* sql`INSERT INTO broker_notification_receipts(account_id,event_id,source_revision,received_at)
           VALUES (${accountId},${event.eventId},${revision},${event.receivedAt}::timestamptz)`

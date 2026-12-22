@@ -19,6 +19,7 @@ import { WriterFence, WriterFenceLive } from '../writer-fence'
 import { mutationIdResult } from './decisions'
 import { MutationStore, MutationEventType, type ExpiredEntryCancellationAdmission } from './model'
 import { MutationStoreLive } from './program'
+import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -50,8 +51,7 @@ const makeRuntime = (applicationName: string) =>
 const seed = (boundAccountId = accountId) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
+    yield* resetPublicSchema(sql)
     yield* sql`CREATE TABLE authority_generations (
     generation_hash text PRIMARY KEY, account_id text, maximum text, risk_policy_hash text, strategy_name text
   )`

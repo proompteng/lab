@@ -14,6 +14,7 @@ import { prepareAccounting, rebuildAccountingLedger } from '../accounting/domain
 import { planAccountingReceipt } from './execution-store/decisions'
 import { AccountingTransactionRowSchema, accountingTransactionFromRow } from './accounting-rows'
 import { OrderSide } from '../execution/contracts'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? test.skip : test
 const url = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55493/bayn_test'
@@ -23,15 +24,7 @@ if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pa
 const client = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 })
 const accountId = 'unit-cutover-paper'
 const ledger = 7001
-const beforeCutover = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
-  yield* PgMigrator.run({
-    loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 97))),
-    table: 'schema_migrations',
-  })
-})
+const beforeCutover = resetAndMigratePostgresSchemaWhere((id) => id < 97)
 const migrate = PgMigrator.run({ loader: migrationLoader, table: 'schema_migrations' })
 
 const retainFill = (side: OrderSide, previous: { quantityAtoms: string; costMicros: string }, complete = true) =>
