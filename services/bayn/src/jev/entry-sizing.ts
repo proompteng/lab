@@ -234,7 +234,7 @@ export const evaluateFundedSellSizing = (
     readonly minimumBidDepthCoverageBps?: number
     /** Optional buying-power base for 150% Reg-T short collateral (defaults to capitalMicros for pre-v56). */
     readonly collateralCapitalMicros?: string
-    /** Optional v57 short liquidity gate policy (defaults to WeakMap binding on `sizingMode`). */
+    /** Optional v57 short liquidity gate policy (defaults to `sizingMode.shortLiquidityGatePolicy`). */
     readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
     /** Optional prior 1m bar volume (whole shares) per symbol for direct callers enforcing 25% participation cap. */
     readonly prior1mVolumeShares?: Readonly<Record<string, bigint>>

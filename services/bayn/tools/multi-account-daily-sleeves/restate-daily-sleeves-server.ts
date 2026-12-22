@@ -1,12 +1,12 @@
 import { createServer } from 'node:http2'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
-import * as Undici from '@effect/platform-node/Undici'
 import * as restate from '@restatedev/restate-sdk'
 import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
-import { FetchHttpClient, HttpClient } from 'effect/http'
+import { type HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { initializeErrorTracking, reportTerminalFailure } from '@/src/error-tracking'
 import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
@@ -58,30 +58,7 @@ export const dailySleevesServerConfig = Config.all({
   ),
 })
 
-const proxyFetch = Layer.effect(
-  FetchHttpClient.Fetch,
-  Effect.acquireRelease(
-    Effect.sync(() => new Undici.Dispatcher1Wrapper(new Undici.EnvHttpProxyAgent())),
-    (dispatcher) => Effect.promise(() => dispatcher.destroy()),
-  ).pipe(
-    Effect.map((dispatcher) =>
-      Object.assign(
-        (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-          const options = { ...init, dispatcher }
-          return fetch(input, options)
-        },
-        { preconnect: fetch.preconnect },
-      ),
-    ),
-  ),
-)
-
-const runnerLayer = Layer.mergeAll(
-  NodeFileSystem.layer,
-  FetchHttpClient.layer,
-  proxyFetch,
-  Logger.layer([Logger.consoleJson]),
-)
+const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, envProxyHttpClientLayer, Logger.layer([Logger.consoleJson]))
 
 const formatError = (cause: unknown): string => {
   if (cause instanceof Error) return cause.message
