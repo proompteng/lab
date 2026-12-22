@@ -15,7 +15,8 @@ import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { BrokerPollFailureReason } from '../broker/alpaca/failures'
-import { OrderStatus, type BrokerReadShape } from '../broker/alpaca/model'
+import { type BrokerReadShape } from '../broker/alpaca/model'
+import { OrderStatus } from '../execution/contracts'
 import {
   FillActivityRelation,
   FillMismatchOrderRole,

@@ -1,14 +1,14 @@
 import { Result } from 'effect'
 
+import { OrderClass as BrokerOrderClass, type Order } from '../../broker/alpaca/model'
 import {
-  OrderClass as BrokerOrderClass,
-  OrderSide as BrokerOrderSide,
-  OrderType as BrokerOrderType,
-  type Order,
-} from '../../broker/alpaca/model'
+  alpacaOrderSideToContract,
+  alpacaOrderTypeToContract,
+  isUnboundedAlpacaOrderType,
+} from '../../broker/alpaca/wire-adapters'
 import { orderPriceBoundaryMicros } from '../../broker/alpaca-mutations/decisions'
 import { quantityScale } from '../../quantity'
-import { OrderSide as IntentOrderSide, type Intent } from '../contracts'
+import { OrderSide as IntentOrderSide, OrderType, type Intent } from '../contracts'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 const microsPerUnit = 1_000_000_000n
@@ -33,7 +33,7 @@ const orderHasUnboundedExecutionPrice = (order: Order): boolean =>
   order.notionalMicros === undefined &&
   order.quantityAtoms !== undefined &&
   order.limitPriceMicros === undefined &&
-  (order.orderType === BrokerOrderType.Stop || order.orderType === BrokerOrderType.TrailingStop)
+  isUnboundedAlpacaOrderType(order.orderType)
 
 const unfilledOrderQuantity = (
   order: Order,
@@ -59,6 +59,7 @@ const unfilledOrderQuantity = (
 const signedOrderNotional = (order: Order): Result.Result<bigint, ExecutionCapitalLimitFailure> => {
   const remainingQuantity = unfilledOrderQuantity(order)
   if (Result.isFailure(remainingQuantity)) return Result.fail(remainingQuantity.failure)
+  const side = alpacaOrderSideToContract(order.side)
   if (orderHasUnboundedExecutionPrice(order)) {
     return Result.fail({
       _tag: 'OpenOrderNotionalUnavailable',
@@ -69,7 +70,7 @@ const signedOrderNotional = (order: Order): Result.Result<bigint, ExecutionCapit
   if (remainingQuantity.success === undefined) {
     if (order.notionalMicros !== undefined) {
       const notional = absolute(BigInt(order.notionalMicros))
-      return Result.succeed(order.side === BrokerOrderSide.Buy ? notional : -notional)
+      return Result.succeed(side === IntentOrderSide.Buy ? notional : -notional)
     }
     return Result.fail({
       _tag: 'OpenOrderNotionalUnavailable',
@@ -81,17 +82,17 @@ const signedOrderNotional = (order: Order): Result.Result<bigint, ExecutionCapit
     const originalNotional = absolute(BigInt(order.notionalMicros))
     const originalQuantity = BigInt(order.quantityAtoms)
     const notional = (originalNotional * remainingQuantity.success + originalQuantity - 1n) / originalQuantity
-    return Result.succeed(order.side === BrokerOrderSide.Buy ? notional : -notional)
+    return Result.succeed(side === IntentOrderSide.Buy ? notional : -notional)
   }
   const quantityMarketRemainder =
-    order.orderType === BrokerOrderType.Market &&
+    alpacaOrderTypeToContract(order.orderType) === OrderType.Market &&
     order.notionalMicros === undefined &&
     order.limitPriceMicros === undefined &&
     order.stopPriceMicros === undefined
   if (quantityMarketRemainder) {
     // A quantity-based market sell cannot increase long-only exposure. Give it no exposure-reduction credit until
     // it fills; pending-sell quantity coverage is verified separately against the broker position snapshot.
-    if (order.side === BrokerOrderSide.Sell) return Result.succeed(0n)
+    if (side === IntentOrderSide.Sell) return Result.succeed(0n)
     return Result.fail({
       _tag: 'OpenOrderMarketPriceUnbounded',
       brokerOrderId: order.brokerOrderId,
@@ -109,12 +110,12 @@ const signedOrderNotional = (order: Order): Result.Result<bigint, ExecutionCapit
     })
   }
   const conservativePrice =
-    order.side === BrokerOrderSide.Buy
+    side === IntentOrderSide.Buy
       ? prices.reduce((maximum, price) => (price > maximum ? price : maximum))
       : prices.reduce((minimum, price) => (price < minimum ? price : minimum))
   const numerator = remainingQuantity.success * conservativePrice
   const notional = (numerator + microsPerUnit - 1n) / microsPerUnit
-  return Result.succeed(order.side === BrokerOrderSide.Buy ? notional : -notional)
+  return Result.succeed(side === IntentOrderSide.Buy ? notional : -notional)
 }
 
 export const priceOpenOrders = (
@@ -184,7 +185,7 @@ export const symbolQuantityEnvelopeAfterPendingOrders = (
       })
     }
     const entry = { group: ocoOrderGroupKey(order), amount: remaining.success }
-    if (order.side === BrokerOrderSide.Buy) pendingBuys.push(entry)
+    if (alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy) pendingBuys.push(entry)
     else pendingSells.push(entry)
   }
   const beforeIntentMinimumMicros = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
@@ -215,7 +216,9 @@ export const validatePendingSellCoverage = (
     currentBySymbol.set(position.symbol, (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.quantityAtoms))
   }
   const pendingSellsBySymbol = new Map<string, { readonly group: string | undefined; readonly amount: bigint }[]>()
-  for (const order of snapshot.openOrders.filter((candidate) => candidate.side === BrokerOrderSide.Sell)) {
+  for (const order of snapshot.openOrders.filter(
+    (candidate) => alpacaOrderSideToContract(candidate.side) === IntentOrderSide.Sell,
+  )) {
     const remaining = unfilledOrderQuantity(order)
     if (Result.isFailure(remaining)) return Result.fail(remaining.failure)
     if (remaining.success === undefined) {

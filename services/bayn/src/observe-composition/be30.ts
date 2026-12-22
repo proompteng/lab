@@ -1,8 +1,14 @@
 import { Duration, Effect, Option, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
-import { OrderStatus, OrderType, PositionSide } from '../broker/alpaca/model'
+import { PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import {
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  contractOrderStatusToAlpaca,
+  isAlpacaWorkingLegStatus,
+} from '../broker/alpaca/wire-adapters'
 import type { AutonomousCycle } from '../cycle/model'
 import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
@@ -10,7 +16,8 @@ import {
   isBracketProtection,
   isEquityShortProtection,
   isStopProtection,
-  OrderStatus as EntryStatus,
+  OrderStatus,
+  OrderType,
 } from '../execution/contracts'
 import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
@@ -144,9 +151,9 @@ export const advanceBe30 = (input: {
     }
     const short = isEquityShortProtection(protection)
     const profit = isBracketProtection(protection)
-      ? parent.legs?.find((leg) => leg.orderType === OrderType.Limit)
+      ? parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
       : parent
-    const stop = parent.legs?.find((leg) => leg.orderType === OrderType.StopLimit)
+    const stop = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
     const state = portfolio.brokerState
     const position = state.positions.find((p) => p.symbol === symbol)
     const fills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
@@ -157,7 +164,7 @@ export const advanceBe30 = (input: {
       last === undefined ||
       stop === undefined ||
       profit === undefined ||
-      ![stop, profit].every((leg) => [OrderStatus.New, OrderStatus.Held, OrderStatus.Accepted].includes(leg.status)) ||
+      ![stop, profit].every((leg) => isAlpacaWorkingLegStatus(leg.status)) ||
       profit.replaces !== undefined ||
       stop.replaces !== undefined ||
       stop.replacedBy !== undefined ||
@@ -166,12 +173,13 @@ export const advanceBe30 = (input: {
       profit.quantityAtoms !== group.quantityAtoms ||
       stop.filledQuantityAtoms !== '0' ||
       profit.filledQuantityAtoms !== '0' ||
-      entry?.status !== EntryStatus.Filled ||
+      entry?.status !== OrderStatus.Filled ||
       entry.filledQuantityAtoms !== group.quantityAtoms ||
       entry.quantityAtoms !== group.quantityAtoms ||
       fills.some((fill) => fill.brokerOrderId !== entry.brokerOrderId) ||
       (isBracketProtection(protection) &&
-        (entry.brokerOrderId !== parent.brokerOrderId || parent.status !== OrderStatus.Filled)) ||
+        (entry.brokerOrderId !== parent.brokerOrderId ||
+          alpacaOrderStatusToContract(parent.status) !== OrderStatus.Filled)) ||
       BigInt(position.quantityAtoms) !== (short ? -1n : 1n) * BigInt(group.quantityAtoms)
     ) {
       advancePhase({ type: 'PRECONDITIONS_EVALUATED', eligible: false })
@@ -309,7 +317,7 @@ export const advanceBe30 = (input: {
           entry: {
             filledAt: last.occurredAt,
             priceMicros: price,
-            status: OrderStatus.Filled,
+            status: contractOrderStatusToAlpaca(OrderStatus.Filled),
             orderedQuantityAtoms: quantity,
             filledQuantityAtoms: quantity,
           },

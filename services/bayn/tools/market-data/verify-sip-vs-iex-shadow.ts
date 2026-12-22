@@ -15,14 +15,13 @@ import {
   Stdio,
   Stream,
 } from 'effect'
-import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
+import { HttpClient, HttpClientRequest } from 'effect/http'
 
 import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { parseArgs } from 'node:util'
 
-import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { alpacaLiveBaseUrl, alpacaSandboxBaseUrl } from '@/src/broker/connection'
+import { fetchAlpacaCalendar, loadAlpacaRestCredentials, withAlpacaHttpRedaction } from '@/src/market-data/alpaca-rest'
 import { intradayInstantNanos } from '@/src/market-data/intraday/time'
 import { sipTopics } from '@/src/market-data/sip/provenance'
 import { IsoDateSchema, type IsoDate, strictParseOptions } from '@/src/schemas'
@@ -95,21 +94,21 @@ const readSession = (date: IsoDate) =>
     const origin = yield* Config.String('BAYN_ALPACA_BASE_URL').pipe(Config.withDefault(alpacaSandboxBaseUrl))
     if (origin !== alpacaSandboxBaseUrl && origin !== alpacaLiveBaseUrl)
       return yield* failure('BAYN_ALPACA_BASE_URL must be an approved Alpaca API origin')
-    const key = yield* Config.Redacted('BAYN_ALPACA_KEY_ID')
-    const secret = yield* Config.Redacted('BAYN_ALPACA_SECRET_KEY')
-    const request = HttpClientRequest.get(`${origin}/v2/calendar`).pipe(
-      HttpClientRequest.setUrlParams({ start: date, end: date, date_type: 'TRADING' }),
-      HttpClientRequest.setHeaders({
-        'APCA-API-KEY-ID': Redacted.value(key),
-        'APCA-API-SECRET-KEY': Redacted.value(secret),
-      }),
+    const credentials = yield* loadAlpacaRestCredentials.pipe(Effect.mapError((error) => failure(error.message)))
+    const calendar = yield* fetchAlpacaCalendar({
+      credentials,
+      start: date,
+      end: date,
+      origin,
+      allowedTradingOrigins: [alpacaSandboxBaseUrl, alpacaLiveBaseUrl],
+      requestTimeoutMs: 15_000,
+    }).pipe(
+      Effect.mapError((error) =>
+        error.reason === 'timeout'
+          ? failure('Alpaca calendar read exceeded 15 seconds')
+          : failure(error.message, error.detail),
+      ),
     )
-    const response = yield* readOnlyHttp(request, 'Alpaca calendar')
-    const json = yield* response.json.pipe(Effect.mapError(() => failure('Alpaca calendar: invalid JSON response')))
-    const raw = yield* Schema.decodeUnknownEffect(MarketCalendarResponseSchema)(json).pipe(
-      Effect.mapError(() => failure('Alpaca calendar: invalid calendar rows')),
-    )
-    const calendar = yield* Effect.fromResult(normalizeMarketCalendarResult(raw, { start: date, end: date }))
     const day = calendar.providerSessions[0]
     if (day === undefined) return yield* failure(`No Alpaca regular session for ${date}`)
     const session = yield* decodeSession({ date, openAt: day.regularOpenAt, closeAt: day.regularCloseAt })
@@ -117,11 +116,7 @@ const readSession = (date: IsoDate) =>
     if (intradayInstantNanos(session.closeAt) > BigInt(now) * 1_000_000n)
       return yield* failure(`Regular session ${date} has not closed`)
     return session
-  }).pipe(
-    Effect.scoped,
-    Effect.timeout('15 seconds'),
-    Effect.catchTag('TimeoutError', () => failure('Alpaca calendar read exceeded 15 seconds')),
-  )
+  })
 
 // Use HTTP GET and fixed parameterized SELECTs. The SQL client's interruption path sends KILL QUERY;
 // this verifier never sends command-mode SQL, including on cancellation.
@@ -222,18 +217,7 @@ const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration
   })
 
 const redactHttpHeaders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-    Effect.provideService(Headers.CurrentRedactedNames, [
-      'authorization',
-      'cookie',
-      'set-cookie',
-      'apca-api-key-id',
-      'apca-api-secret-key',
-      'x-clickhouse-user',
-      'x-clickhouse-key',
-    ]),
-  )
+  withAlpacaHttpRedaction(effect, ['x-clickhouse-user', 'x-clickhouse-key'])
 
 const hasClickhouseConfig = Effect.gen(function* () {
   const endpoint = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_URL'))

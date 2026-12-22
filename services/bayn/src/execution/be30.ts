@@ -1,7 +1,9 @@
 import { Result, Schema } from 'effect'
 
-import { OrderType, PositionSide, type Order } from '../broker/alpaca/model'
+import { PositionSide, type Order } from '../broker/alpaca/model'
 import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
+import { alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
+import { OrderType } from './contracts'
 import { canonicalHashV1Result } from '../hash'
 import { isJevProtocolV51, isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
@@ -189,4 +191,4 @@ export const be30ProtectionMatches = (
   snapshot.protection.identity?.currentClientOrderId === stop.clientOrderId &&
   snapshot.protection.stopPriceMicros.toString() === stop.stopPriceMicros &&
   snapshot.protection.stopLimitPriceMicros.toString() === stop.limitPriceMicros &&
-  stop.orderType === OrderType.StopLimit
+  alpacaOrderTypeToContract(stop.orderType) === OrderType.StopLimit

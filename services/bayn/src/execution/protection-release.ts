@@ -1,29 +1,29 @@
 import { Clock, Effect, Result, Schema } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
-import {
-  OrderCollection,
-  OrderSide as BrokerOrderSide,
-  OrderStatus as BrokerOrderStatus,
-  type BrokerReadShape,
-  type Order,
-} from '../broker/alpaca/model'
+import { OrderCollection, type BrokerReadShape, type Order } from '../broker/alpaca/model'
 import { BrokerOrderReadResultSchema, ObservedBrokerStateSchema } from '../broker/alpaca/observed-snapshot'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import {
+  alpacaOrderSideToContract,
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+} from '../broker/alpaca/wire-adapters'
 import type { JevExitTarget } from '../jev/exit'
 import { JevPurpose } from '../jev/portfolio'
 import { utcInstantFromEpochMillis } from '../time'
 import { UtcInstantSchema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
-import { OrderSide, OrderStatus, isStopProtection, type Intent } from './contracts'
+import { OrderStatus, isStopProtection, type Intent } from './contracts'
 import { NativeProtectionCancelCommandSchema, type NativeProtectionCancelCommand } from './intents/domain'
 import { validateStablePositionSnapshot } from './mutation-authority'
 
-const terminalBrokerStatuses = new Set([
-  BrokerOrderStatus.Filled,
-  BrokerOrderStatus.Canceled,
-  BrokerOrderStatus.Expired,
-  BrokerOrderStatus.Rejected,
+const terminalOrderStatuses = new Set([
+  OrderStatus.Filled,
+  OrderStatus.Canceled,
+  OrderStatus.Expired,
+  OrderStatus.Rejected,
 ])
 
 export interface ProtectionReleaseBasis {
@@ -56,9 +56,9 @@ const unchanged = (known: JevExitTarget['evidence']['portfolio']['brokerState'][
   known.parentBrokerOrderId === current.parentBrokerOrderId &&
   known.accountId === current.accountId &&
   known.symbol === current.symbol &&
-  known.side === (current.side === BrokerOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell) &&
-  known.orderType === current.orderType.toUpperCase() &&
-  known.timeInForce === current.timeInForce.toUpperCase() &&
+  known.side === alpacaOrderSideToContract(current.side) &&
+  known.orderType === alpacaOrderTypeToContract(current.orderType) &&
+  known.timeInForce === alpacaTimeInForceToContract(current.timeInForce) &&
   known.quantityAtoms === current.quantityAtoms &&
   known.limitPriceMicros === current.limitPriceMicros &&
   known.stopPriceMicros === current.stopPriceMicros &&
@@ -223,11 +223,13 @@ export const readProtectionRelease = (
       unchanged:
         known.length === group.length &&
         group.some(
-          (order) => order.brokerOrderId === command.brokerOrderId && order.status === BrokerOrderStatus.Canceled,
+          (order) =>
+            order.brokerOrderId === command.brokerOrderId &&
+            alpacaOrderStatusToContract(order.status) === OrderStatus.Canceled,
         ) &&
         group.every(
           (order) =>
-            terminalBrokerStatuses.has(order.status) &&
+            terminalOrderStatuses.has(alpacaOrderStatusToContract(order.status)) &&
             currentOrder(order, root.evidence.observedAt, command) &&
             order.replacedBy === undefined &&
             order.replaces === undefined &&

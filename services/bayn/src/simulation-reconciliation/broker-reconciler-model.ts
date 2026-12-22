@@ -2,8 +2,8 @@ import { Cause, Data, Result, pipe } from 'effect'
 
 import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
-import type { Observed, Order as BrokerOrder, OrderStatus, ReadEvidence } from '../broker/alpaca/model'
-import type { NativeProtection } from '../execution/contracts'
+import type { Observed, Order as BrokerOrder, ReadEvidence } from '../broker/alpaca/model'
+import type { NativeProtection, OrderStatus } from '../execution/contracts'
 import {
   renderBrokerObservationError,
   sourceTimestamp,

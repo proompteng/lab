@@ -2,7 +2,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { Effect, Result } from 'effect'
 
 import { reconcileBe30 } from '../execution/be30-reconciliation'
-import { OrderStatus as BrokerOrderStatus, type FillActivity, type Order as BrokerOrder } from '../broker/alpaca/model'
+import { type FillActivity, type Order as BrokerOrder } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract } from '../broker/alpaca/wire-adapters'
+import { OrderStatus } from '../execution/contracts'
 import { freezeMaterialization, isVerifiedImmutableBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import {
@@ -194,7 +196,7 @@ const normalizeOrders = (
     let event: OrderEventInput
     if (
       cached !== undefined &&
-      order.status !== BrokerOrderStatus.Replaced &&
+      alpacaOrderStatusToContract(order.status) !== OrderStatus.Replaced &&
       order.observedAt === observed.evidence.observedAt &&
       isValidUtcInstant(observed.evidence.observedAt) &&
       matchesCachedOrder(cached, order, intentId)
