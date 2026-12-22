@@ -15,6 +15,9 @@ const metrics = [
   'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
   'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
   'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
+  'kube_pod_info{namespace="bayn",created_by_kind="Job",created_by_name=~"bayn-jev-rehearsal-[0-9]+"}',
+  'kube_cronjob_status_last_schedule_time{namespace="bayn",cronjob="bayn-jev-rehearsal"}',
+  '{namespace="bayn",job_name=~"bayn-jev-rehearsal-[0-9]+",__name__=~"kube_job_(owner|status_start_time|status_succeeded)"}',
   'container_memory_working_set_bytes{namespace=~"torghut|bayn",pod=~"torghut-ta-.*|torghut-ws-.*|bayn-execution-controller-.*",image=~".*/lab/(bayn|torghut-ws|torghut-ta)@sha256:.*"}',
 ].join(' or ')
 
@@ -28,6 +31,30 @@ async function read(query, url, params) {
   const payload = await res.json()
   assert(payload.status === 'success' && !payload.warnings?.length, `incomplete evidence from ${url}`)
   return payload.data.result
+}
+
+function scheduledProbe(series, open) {
+  const scheduledAt = open - 50 * 60_000
+  const job = 'bayn-jev-rehearsal-' + scheduledAt / 60_000
+  const jobSample = (name) => series(name).find((row) => row.metric.job_name === job)
+  const owner = jobSample('kube_job_owner')
+  const startedAt = Number(jobSample('kube_job_status_start_time')?.value[1]) * 1000
+  const pod = series('kube_pod_info').find(
+    (row) => row.metric.created_by_kind === 'Job' && row.metric.created_by_name === job,
+  )?.metric.pod
+  assert(
+    series('kube_cronjob_status_last_schedule_time').some((row) => Number(row.value[1]) * 1000 === scheduledAt) &&
+      owner?.metric.owner_kind === 'CronJob' &&
+      owner.metric.owner_name === 'bayn-jev-rehearsal' &&
+      owner.metric.owner_is_controller === 'true' &&
+      Number(owner.value[1]) === 1 &&
+      startedAt >= scheduledAt &&
+      startedAt <= scheduledAt + 120_000 &&
+      Number(jobSample('kube_job_status_succeeded')?.value[1]) === 1 &&
+      pod?.startsWith(job + '-'),
+    'missing or unsuccessful scheduled Jev Job',
+  )
+  return { pod, startedAt }
 }
 
 export async function readiness({ manifests, revision, now = Date.now(), scheduled = false, query = fetch }) {
@@ -109,8 +136,26 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
         a.symbolCount === 17,
     )
   assert(warm, `missing complete history for ${session}`)
+  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
+  const execution = {
+    session,
+    revision: source,
+    images: expected,
+    executionReadiness: 'PASS',
+    historySymbolDays: warm.symbolCount * warm.sessionCount,
+  }
+  try {
+    const providerTransport = await verifyProbe({ series, open, scheduled, query, source, now })
+    return { status: 'READY', ...execution, providerTransport }
+  } catch (error) {
+    throw Object.assign(error, { evidence: { ...execution, providerTransport: { status: 'UNVERIFIED', scheduled } } })
+  }
+}
+
+async function verifyProbe({ series, open, scheduled, query, source, now }) {
+  const job = scheduled ? scheduledProbe(series, open) : null
   const probes = await read(query, logsUrl, {
-    query: '{namespace="bayn",pod=~"bayn-jev-rehearsal-.*"} |= "bayn-jev-rehearsal"',
+    query: `{namespace="bayn",pod=~"${job?.pod ?? 'bayn-jev-rehearsal-.*'}"} |= "bayn-jev-rehearsal"`,
     since: '45m',
     limit: '1',
     direction: 'backward',
@@ -118,7 +163,14 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
   const latest = probes[0]?.values[0]
   assert(latest, 'missing Jev rehearsal')
   const jev = JSON.parse(latest[1])
-  const age = now - Number(latest[0]) / 1e6
+  const completedAt = Number(latest[0]) / 1e6
+  if (job) {
+    assert(
+      probes[0].stream.pod === job.pod && completedAt >= job.startedAt && completedAt <= job.startedAt + 120_000,
+      'mismatched scheduled Jev receipt',
+    )
+  }
+  const age = now - completedAt
   assert(
     age >= 0 &&
       age < 45 * 60_000 &&
@@ -130,18 +182,79 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       jev.durationMs < 10_000,
     'stale or failed Jev rehearsal',
   )
-  if (scheduled) assert(now < Date.parse(warm.sessionOpenAt) - 300_000, 'missed the 09:25 readiness deadline')
-  return {
-    status: 'READY',
-    session,
-    revision: source,
-    images: expected,
-    jevDurationMs: jev.durationMs,
-    historySymbolDays: warm.symbolCount * warm.sessionCount,
-  }
+  return { status: 'PASS', scheduled, durationMs: jev.durationMs, ...job }
 }
 
-if (import.meta.main) {
+async function shadowRead(query, service, session) {
+  const path = session ? 'results' : 'status'
+  const response = await query(`http://restate.restate.svc.cluster.local:8080/${service}/iex/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(session ? { session } : {}),
+    signal: AbortSignal.timeout(10_000),
+    redirect: 'error',
+  })
+  assert(response.ok, 'unavailable shadow status')
+  return response.json()
+}
+
+export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
+  const session = ny.format(now)
+  // Both winter and summer sessions are still pre-open at 13:15 UTC.
+  const rows = await read(query, metricsUrl, {
+    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
+    time: Math.min(now, Date.parse(session + 'T13:15:00Z')) / 1000,
+  }).catch(() => [])
+  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
+  const open = Number(openings[0]?.value[1]) * 1000
+  const verified =
+    Number.isFinite(open) &&
+    new Set(openings.map((row) => row.metric.instance)).size === 2 &&
+    openings.every((row) => Number(row.value[1]) * 1000 === open) &&
+    ny.format(open) >= session
+  if (verified && ny.format(open) !== session) return { status: 'CLOSED', session }
+
+  const check = async (service) => {
+    const v4 = service === 'BaynV4Shadow'
+    const data = await shadowRead(query, service)
+    if (data.fault) return 'FAULT_' + data.fault.stage
+    if (!verified) return 'UNVERIFIED_SESSION'
+    if (now >= open + 10 * 3_600_000) {
+      if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
+      if (v4) return data.latestReceipt.auditComplete === true ? 'COMPLETE' : 'INCOMPLETE'
+      const result = await shadowRead(query, service, session)
+      return result?.session === session &&
+        result.complete === true &&
+        Number.isInteger(result.comparison?.eligible) &&
+        result.comparison.eligible === result.comparison.matched
+        ? 'COMPLETE'
+        : 'INCOMPLETE'
+    }
+    if (
+      (v4 ? data.session : data.day?.session) !== session ||
+      (v4 ? Date.parse(data.openAt) : data.day?.openMs) !== open
+    )
+      return 'STALE_SESSION'
+    const next = v4 ? Date.parse(data.nextTickAt) : data.next
+    if (!Number.isFinite(next) || next < now - 120_000) return 'OVERDUE'
+    if (now < open - (v4 ? 20 : 15) * 60_000) return 'NOT_DUE'
+    return (!v4 || data.warmedUpBeforeOpen === true) && /^[a-f0-9]{64}$/.test(v4 ? data.baselineHash : data.historyHash)
+      ? 'READY'
+      : 'LATE_WARMUP'
+  }
+  const [v4, intraday] = await Promise.all(
+    ['BaynV4Shadow', 'BaynIntradayShadow'].map((service) => check(service).catch(() => 'UNAVAILABLE')),
+  )
+  const ok = [v4, intraday].every((state) => ['NOT_DUE', 'READY', 'COMPLETE'].includes(state))
+  return { status: ok ? 'PASS' : 'WARNING', session, v4, intraday }
+}
+
+if (import.meta.main && process.argv[2] === '--shadows') {
+  const evidence = await shadowEvidence().catch(() => ({ status: 'WARNING', reason: 'cannot verify session' }))
+  console.log(JSON.stringify(evidence))
+  if (evidence.status === 'WARNING')
+    console.error('::warning::BAYN shadow evidence is incomplete. Check the workflow summary.')
+} else if (import.meta.main) {
   try {
     const paths = process.argv.slice(2, 4)
     const manifests = (
@@ -157,7 +270,7 @@ if (import.meta.main) {
       ),
     )
   } catch (error) {
-    console.error(JSON.stringify({ status: 'UNVERIFIED', reason: error.message }))
+    console.log(JSON.stringify({ status: 'UNVERIFIED', ...error.evidence, reason: error.message }))
     process.exitCode = 1
   }
 }
