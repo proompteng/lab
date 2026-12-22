@@ -2,7 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 import { SignedMicrosSchema } from '../execution/contracts'
 import { UtcInstantSchema, strictParseOptions } from '../schemas'
-import { ReconciliationStoreError } from './reconciliation'
+import { ReconciliationStoreError, type BrokerSnapshot } from './reconciliation/types'
 
 const OpeningCash = Schema.Tuple([Schema.Struct({ cash_micros: SignedMicrosSchema, observed_at: UtcInstantSchema })])
 export const readOpeningCash = (sql: PgClient.PgClient, accountId: string) =>
@@ -28,10 +28,7 @@ export const readOpeningCash = (sql: PgClient.PgClient, accountId: string) =>
 
 export const retainAccountCashReporting = (
   sql: PgClient.PgClient,
-  snapshot: Pick<
-    import('./reconciliation').BrokerSnapshot,
-    'account' | 'accountEventId' | 'cashReportingQuantumMicros'
-  >,
+  snapshot: Pick<BrokerSnapshot, 'account' | 'accountEventId' | 'cashReportingQuantumMicros'>,
 ) =>
   Effect.gen(function* () {
     const account = snapshot.account

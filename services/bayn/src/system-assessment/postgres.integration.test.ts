@@ -24,12 +24,11 @@ import { readSystemExecutionOrders } from './execution-capture'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { PgClient } from '@effect/sql-pg'
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, Result, Schema } from 'effect'
 
 import { PostgresClientLive } from '../db/postgres-client'
 import { postgresMigrations } from '../db/postgres-migrations'
-import { migrationLoader } from '../db/migrations'
 import { canonicalJsonV1Result, sha256 } from '../hash'
 import { IsoDateSchema, UtcInstantSchema } from '../schemas'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
@@ -74,7 +73,7 @@ import { makePersistenceDocumentFixture } from './decision-persistence.test-supp
 import { OrderSide, OrderStatus, Authority, makeResearchCapitalGrantGenerationResult } from '../execution/contracts'
 import { cashSettlementLedgerPlan, prepareAccounting } from '../accounting/domain'
 import { prepareCashSettlement } from '../accounting/cash-settlement'
-import { planAccountingReceipt } from '../db/execution-store/decisions'
+import { planAccountingReceipt } from '../execution/store-decisions'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import {
   makeResearchCapitalActivationRequest,
@@ -124,6 +123,10 @@ import {
   readSystemSourceRecord,
   SystemSourceRecordKind,
 } from './source-records'
+import {
+  resetAndMigratePostgresSchema,
+  resetAndMigratePostgresSchemaWhere,
+} from '../testing/postgres-schema.test-support'
 
 const postgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const history = {
@@ -252,12 +255,7 @@ postgres('PostgreSQL prospective system qualification', () => {
     runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= lastMigration))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= lastMigration)
         yield* sql`GRANT USAGE ON SCHEMA public TO ${sql(role)}`
         yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
         yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
@@ -805,13 +803,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   test('the streaming controller migration preserves retained polling registrations and their exact history', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= 195))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 195)
         yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
         databaseObservedAt = yield* databaseNow
       }),
@@ -1393,13 +1385,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   test('the window migration preserves existing registration bytes, hashes and attempt order', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= 167))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 167)
         yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
         databaseObservedAt = yield* databaseNow
       }),
@@ -1800,14 +1786,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   })
 
   test('history initialization rejects future audits and database columns that contradict the evidence', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
-      }),
-    )
+    await runtime.runPromise(resetAndMigratePostgresSchema)
     const future = { ...history, auditedAt: '2999-01-01T00:00:00.000Z' }
     expect(
       Exit.isFailure(
@@ -3836,13 +3815,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   test('migration queues existing active evaluation sources without inventing historical witness times', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= 156))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 156)
         yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
         databaseObservedAt = yield* databaseNow
       }),

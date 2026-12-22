@@ -19,7 +19,7 @@ import { jevObservationQuery } from '../jev/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeCandidateObservationStore, latestJevObservationWindowQuery } from './candidate-observation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const runtime = ManagedRuntime.make(
@@ -38,14 +38,7 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
     const url = new URL(baynTestPostgresUrl ?? '')
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test'))
       throw new Error('Consumed-window tests require an isolated local _test database')
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
-      }),
-    )
+    await runtime.runPromise(resetAndMigratePostgresSchema)
   }, 30_000)
   afterAll(() => runtime.dispose())
 

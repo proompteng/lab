@@ -11,7 +11,7 @@ import {
   defaultCohortLifetimeAlphaBudget,
   hashRegisteredCohort,
   type RegisteredCohort,
-} from '../src/system-assessment/sequential-confidence'
+} from '../src/stats/sequential-confidence'
 import { PositiveFiniteSchema, PositiveIntegerSchema, UtcInstantSchema } from '../src/schemas'
 import {
   CandidateBirthManifestSchema,

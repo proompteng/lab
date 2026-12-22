@@ -50,7 +50,7 @@ import {
   stageResponseIdentity,
   type ChartStageCodecs,
   type ChartCheckpointCodecs,
-} from './staged-checkpoint'
+} from './staged-checkpoint-schema'
 import * as chartStages from './staged-chart-questions'
 import { JevProviderDiagnosticsSchema } from './provider-diagnostics'
 

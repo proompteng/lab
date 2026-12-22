@@ -2,14 +2,14 @@ import { describe, expect, test } from 'bun:test'
 
 import { DateTime, Result } from 'effect'
 
-import { prepareAccounting } from '../../accounting/domain'
+import { prepareAccounting } from '../accounting/domain'
 import {
   orderSourceContentHashResult,
   type BrokerEventInput,
   type PositionEventInput,
   type PositionSnapshotInput,
-} from '../../broker/observations'
-import { canonicalHashV1Result } from '../../hash'
+} from '../broker/observations'
+import { canonicalHashV1Result } from '../hash'
 import {
   AccountStatus,
   Broker,
@@ -19,7 +19,7 @@ import {
   TimeInForce,
   type AccountingReceipt,
   type Fill,
-} from '../../execution/contracts'
+} from './contracts'
 import {
   brokerEventIdResult,
   decideAccountingReceiptReplay,
@@ -38,8 +38,8 @@ import {
   selectLatestOrderVersions,
   validateStoredPositionSnapshot,
   type ExecutionStoreDecisionFailure,
-} from './decisions'
-import type { CurrentOrderVersionRow, EventRow, PositionRow, PositionSnapshotRow } from './rows'
+} from './store-decisions'
+import type { CurrentOrderVersionRow, EventRow, PositionRow, PositionSnapshotRow } from './store-rows'
 
 const accountId = 'paper-account-1'
 const occurredAt = '2026-07-22T15:30:00.000Z'

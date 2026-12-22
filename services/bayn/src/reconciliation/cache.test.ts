@@ -21,7 +21,7 @@ import {
   isUtcInstant,
   isUtcOrderTimestamp,
   observedFeeMatchesStored,
-} from './reconciliation-cache'
+} from './cache'
 
 const validSha = 'a'.repeat(64)
 const otherSha = 'b'.repeat(64)

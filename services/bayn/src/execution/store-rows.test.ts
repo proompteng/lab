@@ -2,9 +2,9 @@ import { describe, expect, test } from 'bun:test'
 
 import { Result, Schema } from 'effect'
 
-import { Authority } from '../../execution/contracts'
-import { strictParseOptions } from '../../schemas'
-import { AuthorityGenerationRow } from './rows'
+import { Authority } from './contracts'
+import { strictParseOptions } from '../schemas'
+import { AuthorityGenerationRow } from './store-rows'
 
 describe('execution-store retained authority history', () => {
   test.each(['v8', 'v9', 'v10', 'v11', 'v23', 'v24'])(
