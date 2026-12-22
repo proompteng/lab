@@ -40,7 +40,7 @@ def v59FilterAdmitted
     (tier : V59ConvictionTier) : Bool :=
   if chartIdentifiable ≤ v59ChartUnreadableMax then false
   else if maxRedFlag ≥ v59RedFlagVetoMin then false
-  else if exhaustionProb ≥ v59ExhaustionRejectMin then false
+  else if chartIdentifiable ≥ v59NoulYesMin ∧ exhaustionProb ≥ v59ExhaustionRejectMin then false
   else if maxLowerTail ≥ v59BimodalTailRejectMin then false
   else decide (compositeScore ≥ v59TierFloor tier)
 
@@ -69,6 +69,7 @@ theorem v59_red_flag_always_rejects
 theorem v59_exhaustion_always_rejects
     (chartIdentifiable maxRedFlag exhaustionProb maxLowerTail compositeScore : Nat)
     (tier : V59ConvictionTier)
+    (hchart : chartIdentifiable ≥ v59NoulYesMin)
     (h : exhaustionProb ≥ v59ExhaustionRejectMin) :
     v59FilterAdmitted chartIdentifiable maxRedFlag exhaustionProb maxLowerTail compositeScore tier = false := by
   unfold v59FilterAdmitted
@@ -76,7 +77,7 @@ theorem v59_exhaustion_always_rejects
   · rfl
   · split
     · rfl
-    · simp
+    · simp [hchart, h]
 
 theorem v59_bimodal_tail_always_rejects
     (chartIdentifiable maxRedFlag exhaustionProb maxLowerTail compositeScore : Nat)

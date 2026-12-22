@@ -61,19 +61,36 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
             SMH: makeFilterDecision(admitEtf, 790_000n),
             AAPL: makeFilterDecision(admitHedge, 810_000n),
           }
-          const result = applyV59BasketHedgePolicy({
+          const strictResult = applyV59BasketHedgePolicy({
             orders,
             decisionsBySymbol,
             equityUsd,
             minOrderNotionalUsd: 3_000,
+            mode: 'STRICT_HEDGE_PRESERVING',
           })
-          const survivingDirs = result.admittedOrders.filter((o) => o.tag.startsWith('F1_DIR_'))
-          const survivingHedges = result.admittedOrders.filter((o) => o.tag === 'F1_MEGA_HEDGE')
-          if (survivingDirs.length === 0) {
-            expect(survivingHedges).toHaveLength(0)
+          const strictDirs = strictResult.admittedOrders.filter((o) => o.tag.startsWith('F1_DIR_'))
+          const strictHedges = strictResult.admittedOrders.filter((o) => o.tag === 'F1_MEGA_HEDGE')
+          if (strictDirs.length === 0) {
+            expect(strictHedges).toHaveLength(0)
           }
-          if (survivingHedges.length === 0 && survivingDirs.length > 0) {
-            const totalDir = survivingDirs.reduce((sum, o) => sum + o.notionalUsd, 0)
+          if (strictHedges.length === 0) {
+            expect(strictDirs).toHaveLength(0)
+          }
+
+          const netCappedResult = applyV59BasketHedgePolicy({
+            orders,
+            decisionsBySymbol,
+            equityUsd,
+            minOrderNotionalUsd: 3_000,
+            mode: 'NET_CAPPED_HEDGE_PRESERVING',
+          })
+          const netCappedDirs = netCappedResult.admittedOrders.filter((o) => o.tag.startsWith('F1_DIR_'))
+          const netCappedHedges = netCappedResult.admittedOrders.filter((o) => o.tag === 'F1_MEGA_HEDGE')
+          if (netCappedDirs.length === 0) {
+            expect(netCappedHedges).toHaveLength(0)
+          }
+          if (netCappedHedges.length === 0 && netCappedDirs.length > 0) {
+            const totalDir = netCappedDirs.reduce((sum, o) => sum + o.notionalUsd, 0)
             expect(totalDir).toBeLessThanOrEqual(equityUsd * 0.5 + 0.05)
           }
         },
