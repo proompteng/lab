@@ -429,20 +429,10 @@ export const evaluateShortLiquidityGateV2 = (
 }
 
 /**
- * WeakMap binding between a protocol's frozen execution sizingMode object and its
- * `ShortLiquidityGatePolicyV2` so `shadow-decision-contract.ts` reproduces exact `v57`
- * short sizing semantics without modifying `shadow-decision-contract.ts`.
+ * Reads an explicitly attached `ShortLiquidityGatePolicyV2` from a sizing mode value.
+ * Stored as a plain serializable property (never a WeakMap) so JSON/structuredClone round-trips
+ * preserve exact v57/v59 short sizing semantics.
  */
-const sizingModeShortLiquidityGates = new WeakMap<object, ShortLiquidityGatePolicyV2>()
-
-export const registerShortLiquidityGateForSizingMode = (
-  sizingMode: object,
-  policy: ShortLiquidityGatePolicyV2,
-): void => {
-  sizingModeShortLiquidityGates.set(sizingMode, policy)
-}
-
 export const shortLiquidityGateForSizingMode = (
-  sizingMode: object | undefined,
-): ShortLiquidityGatePolicyV2 | undefined =>
-  sizingMode !== undefined ? sizingModeShortLiquidityGates.get(sizingMode) : undefined
+  sizingMode: { readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2 } | undefined,
+): ShortLiquidityGatePolicyV2 | undefined => sizingMode?.shortLiquidityGatePolicy

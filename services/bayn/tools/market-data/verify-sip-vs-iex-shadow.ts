@@ -16,6 +16,8 @@ import {
   Stream,
 } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
+
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { parseArgs } from 'node:util'
 
 import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
@@ -345,7 +347,7 @@ if (import.meta.main)
       Effect.provide(
         Layer.mergeAll(
           NodeServices.layer,
-          FetchHttpClient.layer,
+          envProxyHttpClientLayer,
           Logger.layer([Logger.withConsoleError(Logger.formatJson)]),
         ),
       ),

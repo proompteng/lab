@@ -12,6 +12,7 @@ import {
   strictParseOptions,
 } from '../schemas'
 import { JevContractError } from './contract'
+import type { ShortLiquidityGatePolicyV2 } from './short-liquidity-gate'
 
 const BPS_SCALE = 10_000n
 const MAX_RISK_BUDGET_BPS = 1_000
@@ -130,11 +131,12 @@ export const defaultRiskParitySizingPolicy: RiskParitySizingPolicy = Object.free
  * enables inverse-stop-distance sizing with the >= 15 bps post-drift effective stop floor guard.
  */
 export type EntrySizingMode =
-  | { readonly mode: 'equal-notional' }
+  | { readonly mode: 'equal-notional'; readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2 }
   | {
       readonly mode: 'risk-parity'
       readonly policy?: RiskParitySizingPolicy
       readonly positionMultiplierBps?: number
+      readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
     }
 
 export const defaultEntrySizingMode: EntrySizingMode = Object.freeze({ mode: 'equal-notional' })
