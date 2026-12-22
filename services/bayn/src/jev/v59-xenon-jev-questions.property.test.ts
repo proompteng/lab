@@ -3,7 +3,7 @@ import { Result } from 'effect'
 import fc from 'fast-check'
 
 import { checkProperty } from '../testing/property-test-support'
-import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { usdToNotionalMicros, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import { prepareJevRequest } from './contract'
 import { v52CandidateSymbols } from './v47-equity-policy'
@@ -191,6 +191,7 @@ const makeEnterOrder = (
   symbol,
   side,
   notionalUsd,
+  notionalMicros: usdToNotionalMicros(notionalUsd),
   stopPrice: side === 'LONG' ? 98.5 : 101.5,
   maxHoldMinutes: 119,
   tag,
@@ -528,7 +529,7 @@ describe('v59 Xenon Jev property tests', () => {
             const cfg = legConfigs[i]!
             decisionsBySymbol[order.symbol] = makeFilterDecision(
               order.symbol,
-              order.tag as XenonOrderTag,
+              order.tag,
               order.side,
               cfg.admitted,
               cfg.qualityMicros,

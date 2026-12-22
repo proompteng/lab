@@ -30,33 +30,21 @@ import {
   jevUniverse,
 } from './markets'
 import {
-  hasCompositeEntryProtocol,
-  hasPostStopCooldownProtocol,
-  hasRiskSymmetryProtocol,
-  hasVerifiedStopProtocol,
-  isJevProtocolV51,
-  isJevProtocolV52,
-  isJevProtocolV52OrNewer,
-  isJevProtocolV53,
-  isJevProtocolV53OrNewer,
-  isJevProtocolV54,
-  isJevProtocolV55,
-  isJevProtocolV55OrNewer,
-  isJevProtocolV56,
-  isJevProtocolV56OrNewer,
-  isJevProtocolV57,
-  isJevProtocolV58,
-  isJevProtocolV59,
-  isXenonProtocol,
-  usesJev116,
-} from './protocol-features'
+  JEV_PROTOCOL_VERSIONS,
+  jevProtocolDescriptor,
+  jevProtocolRegistry,
+  type JevCandidateSymbolRule,
+  type JevEquityPolicyProfile,
+  type JevMarketProfileKind,
+  type JevProtocolDescriptor,
+  type JevQuestionPolicyKind,
+  type JevUniverseKind,
+} from './protocol-registry'
 import { retainedFilteredChartStages, retainedObservedChartStages } from './retained-chart-questions'
 import { retainedMarketEntryJudgmentPolicy } from './retained-entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
 import { stagedChartQuestionPolicy } from './staged-chart-questions'
 import {
-  XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
-  XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
   v47EquityPolicyHash,
   v51CandidateSymbols,
   v51EntryCutoffMinutesBeforeClose,
@@ -66,31 +54,19 @@ import {
   v52EntryCutoffMinutesBeforeClose,
   v52EquityPolicyHash,
   v52IntradayExecutionModel,
-  v52MaximumGrossWeight,
   v52MaximumPositions,
-  v52MaximumSymbolWeight,
-  v53EntryCutoffMinutesBeforeClose,
   v53EntryMaxMinutesFromOpen,
   v53EquityPolicyHash,
-  v53MaximumGrossWeight,
-  v53MaximumSymbolWeight,
   v54EquityPolicyHash,
-  v54MaximumGrossWeight,
-  v54MaximumSymbolWeight,
   v55EquityPolicyHash,
-  v55HorizonMinutes,
-  v55MaximumGrossWeight,
-  v55MaximumHoldingMinutes,
-  v55MaximumSymbolWeight,
   v56DecisionDelaySeconds,
   v56EquityPolicyHash,
-  v56MaximumGrossWeight,
-  v56MaximumSymbolWeight,
   v56PortfolioRiskPolicy,
   v57EquityPolicyHash,
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
+  XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
@@ -183,23 +159,85 @@ export const v59EquityPolicy = Object.freeze({
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
+const questionPolicyHashByKind: Readonly<Record<JevQuestionPolicyKind, string>> = Object.freeze({
+  entry: entryQuestionPolicyHash,
+  'long-short': longShortQuestionPolicyHash,
+  symmetric: symmetricQuestionPolicyHash,
+  composite: compositeQuestionPolicyHash,
+  'retained-verified-stop': retainedVerifiedStopQuestionPolicyHash,
+  'verified-stop': verifiedStopQuestionPolicyHash,
+})
+
+const equityPolicyHashByProfile: Readonly<Record<Exclude<JevEquityPolicyProfile, 'none' | 'v59'>, string>> =
+  Object.freeze({
+    v47: v47EquityPolicyHash,
+    v51: v51EquityPolicyHash,
+    v52: v52EquityPolicyHash,
+    v53: v53EquityPolicyHash,
+    v54: v54EquityPolicyHash,
+    v55: v55EquityPolicyHash,
+    v56: v56EquityPolicyHash,
+    v57: v57EquityPolicyHash,
+    v58: v58EquityPolicyHash,
+  })
+
+const expectedUniverseByKind: Readonly<Record<JevUniverseKind, readonly string[]>> = Object.freeze({
+  legacy: jevUniverse,
+  current: currentJevUniverse,
+  'equity-only': currentEquityMarketProfile.universe,
+})
+
+const matchesMarketProfileKind = (kind: JevMarketProfileKind, marketProfiles: unknown): boolean => {
+  switch (kind) {
+    case 'legacy':
+      return Schema.is(JevMarketProfilesSchema)(marketProfiles)
+    case 'current':
+      return Schema.is(CurrentJevMarketProfilesSchema)(marketProfiles)
+    case 'equity-only':
+      return Schema.is(EquityOnlyJevMarketProfilesSchema)(marketProfiles)
+    case 'v52-equity-only':
+      return Schema.is(V52EquityOnlyJevMarketProfilesSchema)(marketProfiles)
+  }
+}
+
+const matchesCandidateSymbolRule = (rule: JevCandidateSymbolRule, candidateSymbols: readonly string[]): boolean => {
+  switch (rule) {
+    case 'universe-subset':
+      return true
+    case 'current-subset':
+      return candidateSymbols.every((symbol) => currentJevCandidateSymbols.includes(symbol))
+    case 'equity-subset':
+      return candidateSymbols.every((symbol) =>
+        currentEquityMarketProfile.candidateSymbols.some((candidate) => candidate === symbol),
+      )
+    case 'v51-exact':
+      return candidateSymbols.join(',') === v51CandidateSymbols.join(',')
+    case 'v52-exact':
+      return candidateSymbols.join(',') === v52CandidateSymbols.join(',')
+  }
+}
+
 const equityPolicyHashForProtocol = (protocol: {
   readonly schemaVersion: string
   readonly entryMaxMinutesFromOpen?: number
-}) => {
-  if (!hasCompositeEntryProtocol(protocol)) return undefined
-  if (isJevProtocolV59(protocol))
+}): string | undefined => {
+  const profile = jevProtocolDescriptor(protocol)?.equityPolicyProfile ?? 'none'
+  if (profile === 'none') return undefined
+  if (profile === 'v59') {
     return protocol.entryMaxMinutesFromOpen === undefined ? v59EquityPolicyHash : morningV59EquityPolicyHash
-  if (isJevProtocolV58(protocol)) return v58EquityPolicyHash
-  if (isJevProtocolV57(protocol)) return v57EquityPolicyHash
-  if (isJevProtocolV56(protocol)) return v56EquityPolicyHash
-  if (isJevProtocolV55(protocol)) return v55EquityPolicyHash
-  if (isJevProtocolV54(protocol)) return v54EquityPolicyHash
-  if (isJevProtocolV53(protocol)) return v53EquityPolicyHash
-  if (isJevProtocolV52(protocol)) return v52EquityPolicyHash
-  if (isJevProtocolV51(protocol)) return v51EquityPolicyHash
-  return v47EquityPolicyHash
+  }
+  return equityPolicyHashByProfile[profile]
 }
+
+const expectedEntryMaxMinutesFromOpen = (
+  descriptor: JevProtocolDescriptor,
+  equityPolicyHash: string | undefined,
+): number | undefined =>
+  descriptor.equityPolicyProfile === 'v59'
+    ? equityPolicyHash === v59EquityPolicyHash
+      ? descriptor.defaultEntryMaxMinutesFromOpen
+      : descriptor.morningEntryMaxMinutesFromOpen
+    : descriptor.defaultEntryMaxMinutesFromOpen
 
 const Minutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60))
 const SessionMinutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390))
@@ -368,27 +406,7 @@ export const jevProtocolSchemaForQuestionPolicy = <
 // This chart protocol is embedded in funded observations. Never admit a challenger there.
 export const JevProtocolSchema = Schema.Struct({
   ...CurrentProtocol.fields,
-  schemaVersion: Schema.Literals([
-    'bayn.jev.protocol.v40',
-    'bayn.jev.protocol.v41',
-    'bayn.jev.protocol.v42',
-    'bayn.jev.protocol.v43',
-    'bayn.jev.protocol.v44',
-    'bayn.jev.protocol.v45',
-    'bayn.jev.protocol.v46',
-    'bayn.jev.protocol.v47',
-    'bayn.jev.protocol.v49',
-    'bayn.jev.protocol.v50',
-    'bayn.jev.protocol.v51',
-    'bayn.jev.protocol.v52',
-    'bayn.jev.protocol.v53',
-    'bayn.jev.protocol.v54',
-    'bayn.jev.protocol.v55',
-    'bayn.jev.protocol.v56',
-    'bayn.jev.protocol.v57',
-    'bayn.jev.protocol.v58',
-    'bayn.jev.protocol.v59',
-  ]),
+  schemaVersion: Schema.Literals(JEV_PROTOCOL_VERSIONS),
   horizonMinutes: SessionMinutes,
   maximumHoldingMinutes: SessionMinutes,
   model: Schema.Literals([retainedJevModelV49, jevModel]),
@@ -437,129 +455,57 @@ export const JevProtocolSchema = Schema.Struct({
     V52EquityOnlyJevMarketProfilesSchema,
   ]),
 }).check(
-  Schema.makeFilter((protocol) => [
-    ...validateProtocol(
-      protocol,
-      isJevProtocolV55OrNewer(protocol)
-        ? v55MaximumHoldingMinutes
-        : hasPostStopCooldownProtocol(protocol)
-          ? 60
-          : Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
-      IntradayCandidateEvidencePolicy.MarketQuotesV2,
-      true,
-      protocol.schemaVersion === 'bayn.jev.protocol.v40'
-        ? jevUniverse
-        : hasCompositeEntryProtocol(protocol)
-          ? currentEquityMarketProfile.universe
-          : currentJevUniverse,
-    ),
-    ...(protocol.decisionDelaySeconds ===
-    (isJevProtocolV56OrNewer(protocol) ? v56DecisionDelaySeconds : intradayDecisionDelaySeconds)
-      ? []
-      : [{ path: ['decisionDelaySeconds'], issue: 'decision delay must match the protocol version' }]),
-    ...(protocol.model === (usesJev116(protocol) ? jevModel : retainedJevModelV49)
-      ? []
-      : [{ path: ['model'], issue: 'Jev model must match the protocol version' }]),
-    ...(protocol.equityPolicyHash === equityPolicyHashForProtocol(protocol)
-      ? []
-      : [{ path: ['equityPolicyHash'], issue: 'only composite protocols bind the equity execution policy' }]),
-    ...(protocol.entryCutoffMinutesBeforeClose ===
-    (isJevProtocolV53OrNewer(protocol)
-      ? v53EntryCutoffMinutesBeforeClose
-      : isJevProtocolV52(protocol)
-        ? v52EntryCutoffMinutesBeforeClose
-        : isJevProtocolV51(protocol)
-          ? v51EntryCutoffMinutesBeforeClose
-          : 5)
-      ? []
-      : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
-    ...(protocol.entryMaxMinutesFromOpen ===
-    (isJevProtocolV59(protocol) && protocol.equityPolicyHash === v59EquityPolicyHash
-      ? undefined
-      : isXenonProtocol(protocol)
-        ? xenon.entryMaxMinutesFromOpen
-        : isJevProtocolV53OrNewer(protocol)
-          ? v53EntryMaxMinutesFromOpen
-          : undefined)
-      ? []
-      : [{ path: ['entryMaxMinutesFromOpen'], issue: 'entry max minutes from open must match the protocol version' }]),
-    ...(protocol.maximumPositions === (isJevProtocolV52OrNewer(protocol) ? v52MaximumPositions : 1)
-      ? []
-      : [{ path: ['maximumPositions'], issue: 'maximum positions must match the protocol version' }]),
-    ...(isJevProtocolV56OrNewer(protocol) || protocol.maximumSymbolWeight <= 1
-      ? []
-      : [{ path: ['maximumSymbolWeight'], issue: 'symbol weight above 1 requires v56 or newer' }]),
-    ...((
-      hasCompositeEntryProtocol(protocol)
-        ? protocol.positionPolicy === 'equity-long-short' &&
-          protocol.entryQuestionPolicyHash ===
-            (usesJev116(protocol)
-              ? verifiedStopQuestionPolicyHash
-              : hasVerifiedStopProtocol(protocol)
-                ? retainedVerifiedStopQuestionPolicyHash
-                : compositeQuestionPolicyHash) &&
-          protocol.maximumEntryQuoteDriftBps ===
-            (isJevProtocolV59(protocol) ? XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS : 5) &&
-          protocol.maximumEntryLimitSlippageBps ===
-            (isJevProtocolV59(protocol) ? XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS : 5) &&
-          (isJevProtocolV56OrNewer(protocol)
-            ? protocol.maximumGrossWeight === v56MaximumGrossWeight &&
-              protocol.maximumSymbolWeight === v56MaximumSymbolWeight
-            : isJevProtocolV55(protocol)
-              ? protocol.maximumGrossWeight === v55MaximumGrossWeight &&
-                protocol.maximumSymbolWeight === v55MaximumSymbolWeight
-              : isJevProtocolV54(protocol)
-                ? protocol.maximumGrossWeight === v54MaximumGrossWeight &&
-                  protocol.maximumSymbolWeight === v54MaximumSymbolWeight
-                : isJevProtocolV53(protocol)
-                  ? protocol.maximumGrossWeight === v53MaximumGrossWeight &&
-                    protocol.maximumSymbolWeight === v53MaximumSymbolWeight
-                  : isJevProtocolV52(protocol)
-                    ? protocol.maximumGrossWeight === v52MaximumGrossWeight &&
-                      protocol.maximumSymbolWeight === v52MaximumSymbolWeight
-                    : protocol.maximumGrossWeight <= 0.2) &&
-          protocol.horizonMinutes ===
-            (isXenonProtocol(protocol)
-              ? xenon.maximumHoldingMinutes
-              : isJevProtocolV55OrNewer(protocol)
-                ? v55HorizonMinutes
-                : 45) &&
-          (isJevProtocolV52OrNewer(protocol)
-            ? Schema.is(V52EquityOnlyJevMarketProfilesSchema)(protocol.marketProfiles)
-            : Schema.is(EquityOnlyJevMarketProfilesSchema)(protocol.marketProfiles)) &&
-          (isJevProtocolV52OrNewer(protocol)
-            ? protocol.candidateSymbols.join(',') === v52CandidateSymbols.join(',')
-            : isJevProtocolV51(protocol)
-              ? protocol.candidateSymbols.join(',') === v51CandidateSymbols.join(',')
-              : protocol.candidateSymbols.every((symbol) =>
-                  currentEquityMarketProfile.candidateSymbols.some((candidate) => candidate === symbol),
-                ))
-        : hasRiskSymmetryProtocol(protocol)
-          ? protocol.positionPolicy === 'equity-long-short' &&
-            protocol.entryQuestionPolicyHash === symmetricQuestionPolicyHash &&
-            protocol.maximumEntryQuoteDriftBps === 5 &&
-            protocol.maximumEntryLimitSlippageBps === 5 &&
-            protocol.maximumGrossWeight <= 1 &&
-            Schema.is(CurrentJevMarketProfilesSchema)(protocol.marketProfiles) &&
-            protocol.candidateSymbols.every((symbol) => currentJevCandidateSymbols.includes(symbol))
-          : protocol.schemaVersion === 'bayn.jev.protocol.v41'
-            ? protocol.positionPolicy === 'equity-long-short' &&
-              protocol.entryQuestionPolicyHash === longShortQuestionPolicyHash &&
-              protocol.maximumEntryQuoteDriftBps === 10 &&
-              protocol.maximumEntryLimitSlippageBps === 10 &&
-              protocol.maximumGrossWeight <= 1 &&
-              Schema.is(CurrentJevMarketProfilesSchema)(protocol.marketProfiles) &&
-              protocol.candidateSymbols.every((symbol) => currentJevCandidateSymbols.includes(symbol))
-            : protocol.positionPolicy === 'long-only' &&
-              protocol.entryQuestionPolicyHash === entryQuestionPolicyHash &&
-              protocol.maximumEntryQuoteDriftBps === 10 &&
-              protocol.maximumEntryLimitSlippageBps === 10 &&
-              protocol.maximumGrossWeight <= 1 &&
-              Schema.is(JevMarketProfilesSchema)(protocol.marketProfiles)
-    )
-      ? []
-      : [{ path: ['positionPolicy'], issue: 'direction and question policy must match the protocol version' }]),
-  ]),
+  Schema.makeFilter((protocol) => {
+    const descriptor = jevProtocolRegistry[protocol.schemaVersion]
+    const weightsMatch =
+      descriptor.exactGrossWeight !== null && descriptor.exactSymbolWeight !== null
+        ? protocol.maximumGrossWeight === descriptor.exactGrossWeight &&
+          protocol.maximumSymbolWeight === descriptor.exactSymbolWeight
+        : protocol.maximumGrossWeight <= descriptor.maxGrossWeight
+    return [
+      ...validateProtocol(
+        protocol,
+        descriptor.shortestLookbackOverrideMinutes ??
+          Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
+        IntradayCandidateEvidencePolicy.MarketQuotesV2,
+        true,
+        expectedUniverseByKind[descriptor.universeKind],
+      ),
+      ...(protocol.decisionDelaySeconds === descriptor.decisionDelaySeconds
+        ? []
+        : [{ path: ['decisionDelaySeconds'], issue: 'decision delay must match the protocol version' }]),
+      ...(protocol.model === (descriptor.modelGeneration === 'jev-1.16' ? jevModel : retainedJevModelV49)
+        ? []
+        : [{ path: ['model'], issue: 'Jev model must match the protocol version' }]),
+      ...(protocol.equityPolicyHash === equityPolicyHashForProtocol(protocol)
+        ? []
+        : [{ path: ['equityPolicyHash'], issue: 'only composite protocols bind the equity execution policy' }]),
+      ...(protocol.entryCutoffMinutesBeforeClose === descriptor.entryCutoffMinutesBeforeClose
+        ? []
+        : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
+      ...(protocol.entryMaxMinutesFromOpen === expectedEntryMaxMinutesFromOpen(descriptor, protocol.equityPolicyHash)
+        ? []
+        : [
+            { path: ['entryMaxMinutesFromOpen'], issue: 'entry max minutes from open must match the protocol version' },
+          ]),
+      ...(protocol.maximumPositions === descriptor.maximumPositions
+        ? []
+        : [{ path: ['maximumPositions'], issue: 'maximum positions must match the protocol version' }]),
+      ...(protocol.maximumSymbolWeight <= descriptor.maxSymbolWeight
+        ? []
+        : [{ path: ['maximumSymbolWeight'], issue: 'symbol weight above 1 requires v56 or newer' }]),
+      ...(protocol.positionPolicy === descriptor.positionPolicy &&
+      protocol.entryQuestionPolicyHash === questionPolicyHashByKind[descriptor.questionPolicyKind] &&
+      protocol.maximumEntryQuoteDriftBps === descriptor.maximumEntryQuoteDriftBps &&
+      protocol.maximumEntryLimitSlippageBps === descriptor.maximumEntryLimitSlippageBps &&
+      weightsMatch &&
+      (descriptor.exactHorizonMinutes === null || protocol.horizonMinutes === descriptor.exactHorizonMinutes) &&
+      matchesMarketProfileKind(descriptor.marketProfileKind, protocol.marketProfiles) &&
+      matchesCandidateSymbolRule(descriptor.candidateSymbolRule, protocol.candidateSymbols)
+        ? []
+        : [{ path: ['positionPolicy'], issue: 'direction and question policy must match the protocol version' }]),
+    ]
+  }),
 )
 
 export type JevProtocol = typeof JevProtocolSchema.Type
