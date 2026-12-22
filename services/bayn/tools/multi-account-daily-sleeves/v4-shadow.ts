@@ -1,6 +1,7 @@
 import * as restate from '@restatedev/restate-sdk'
 import { Result } from 'effect'
 
+import { decideV4TicketExitReason } from './shadow-machines'
 import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { AccountStatus, OrderSide, ReconciliationStatus, type Fill } from '@/src/execution/contracts'
 import type { EquityShortEligibility } from '@/src/execution/equity-short'
@@ -1064,20 +1065,15 @@ export const evaluateV4ShadowTick = (input: {
   // 1. Evaluate exits on all open/monitoring tickets across all variants
   for (const ticket of journal.tickets) {
     if (!ticket.open) continue
-    let reason: V4ShadowExitReason | null = null
-    if (elapsed >= ticket.flattenMinute) {
-      reason = 'TIMED_FLATTEN'
-    } else if (ticket.exitReason !== null) {
-      // Retrying a previously triggered exit that had no live IEX quote
-      reason = ticket.exitReason
-    } else {
+    let freshSignalReason: V4ShadowExitReason | null = null
+    if (ticket.exitReason === null && elapsed < ticket.flattenMinute) {
       if (ticket.sleeve === 'NOISE_AREA_TREND') {
         const opp = oppositeAlphaBandCrossed(snapshot, ticket.plan)
         if (Result.isSuccess(opp) && opp.success) {
-          reason = 'OPPOSITE_BAND'
+          freshSignalReason = 'OPPOSITE_BAND'
         }
       }
-      if (reason === null) {
+      if (freshSignalReason === null) {
         const stopMicros = BigInt(ticket.stopPriceMicros)
         const targetMicros = BigInt(ticket.profitLimitPriceMicros)
         const scanStart = Math.max(ticket.decidedMinute + 1, journal.lastMinute + 1)
@@ -1089,26 +1085,31 @@ export const evaluateV4ShadowTick = (input: {
           const barHighMicros = priceToMicros(bar.high, 'UP')
           if (ticket.direction === 'LONG') {
             if (barLowMicros <= stopMicros) {
-              reason = 'PROTECTIVE_STOP'
+              freshSignalReason = 'PROTECTIVE_STOP'
               break
             }
             if (barHighMicros >= targetMicros) {
-              reason = 'PROFIT_TARGET'
+              freshSignalReason = 'PROFIT_TARGET'
               break
             }
           } else {
             if (barHighMicros >= stopMicros) {
-              reason = 'PROTECTIVE_STOP'
+              freshSignalReason = 'PROTECTIVE_STOP'
               break
             }
             if (barLowMicros <= targetMicros) {
-              reason = 'PROFIT_TARGET'
+              freshSignalReason = 'PROFIT_TARGET'
               break
             }
           }
         }
       }
     }
+    const reason = decideV4TicketExitReason({
+      existingExitReason: ticket.exitReason,
+      flattenReached: elapsed >= ticket.flattenMinute,
+      freshSignalReason,
+    })
     if (reason !== null) {
       exitingTicketIds.add(ticket.ticketId)
       exits.push({
@@ -1117,7 +1118,7 @@ export const evaluateV4ShadowTick = (input: {
         symbol: ticket.symbol,
         direction: ticket.direction,
         reason,
-        decidedMinute: throughMinute,
+        decidedMinute: ticket.exitDecidedMinute ?? throughMinute,
       })
     }
   }
@@ -1131,9 +1132,11 @@ export const evaluateV4ShadowTick = (input: {
   const baseContext = Result.isSuccess(sessionContextResult) ? sessionContextResult.success : null
 
   for (const variant of variants) {
-    // Keep exposure reserved for all currently open tickets — including any proposing an exit
-    // on this same tick — until their forward exit quotes actually settle and close them.
-    const activeVariantTickets = journal.tickets.filter((t) => t.variantId === variant.id && t.open)
+    // Keep exposure reserved only for filled open tickets — collar-missed/quote-failed entries remain open
+    // solely for post-close SIP audit timing and must not lock live shadow exposure all day.
+    const activeVariantTickets = journal.tickets.filter(
+      (t) => t.variantId === variant.id && t.open && t.iexEntry.status === 'filled',
+    )
     const openBySymbol = new Map<string, bigint>()
     let openGrossMicros = 0n
     for (const t of activeVariantTickets) {
@@ -1484,9 +1487,9 @@ export const settleV4ShadowCut = (
     const stillWaiting = mark.status !== 'filled' && cut.minute < lastRetryMinute
     return {
       ...ticket,
-      exitReason: exit.reason,
-      exitDecidedMinute: cut.minute,
-      exitDecidedAt: cut.at,
+      exitReason: ticket.exitReason ?? exit.reason,
+      exitDecidedMinute: ticket.exitDecidedMinute ?? cut.minute,
+      exitDecidedAt: ticket.exitDecidedAt ?? cut.at,
       iexExit: mark,
       open: stillWaiting,
     }
@@ -2180,8 +2183,32 @@ export const v4ShadowHandlers = (
           await armTick(ctx, auditDue)
           return
         }
+        let journal = await ctx.get<V4ShadowJournal>(journalKey(day.session))
+        // Settle any close-boundary pending forward-quote cut BEFORE post-close audit so exits aren't dropped.
+        const pendingBeforeAudit = await ctx.get<V4ShadowCut>('pending')
+        if (pendingBeforeAudit !== null && journal !== null) {
+          stage = 'forward-quotes'
+          const names = v4CutQuoteSymbols(pendingBeforeAudit)
+          const end = Math.min(pendingBeforeAudit.at + quoteWindowMs, closeTime(day) - 1)
+          const quotes =
+            names.length > 0 && end > pendingBeforeAudit.at
+              ? await ctx.run(
+                  `v4-quotes-${pendingBeforeAudit.minute}`,
+                  async () => {
+                    try {
+                      return await market.quotes(names, pendingBeforeAudit.at, end, signal, 'forward')
+                    } catch {
+                      return null
+                    }
+                  },
+                  noRetry,
+                )
+              : {}
+          journal = settleV4ShadowCut(journal, pendingBeforeAudit, quotes)
+          ctx.set(journalKey(day.session), journal)
+          ctx.clear('pending')
+        }
         stage = 'audit'
-        const journal = await ctx.get<V4ShadowJournal>(journalKey(day.session))
         if (journal !== null && (await ctx.get<V4ShadowSessionReceipt>(receiptKey(day.session))) === null) {
           const auditPairs = new Map<string, { readonly symbol: string; readonly at: number }>()
           for (const ticket of journal.tickets) {

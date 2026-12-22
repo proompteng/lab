@@ -361,7 +361,19 @@ export const shadowHandlers = (market: Market) => {
           }
           const key = resultKey(day.session)
           const warm = await ctx.get<Warm>('warm')
-          const recorded = await ctx.get<Journal>(key)
+          let recorded = await ctx.get<Journal>(key)
+          const pendingBeforeAudit = await ctx.get<Cut>('pending')
+          if (
+            pendingBeforeAudit !== null &&
+            recorded !== null &&
+            warm?.key === key &&
+            recorded.historyHash === warm.hash
+          ) {
+            stage = 'settlement'
+            recorded = await settle(ctx, market, signal, recorded, pendingBeforeAudit, closeTime(day))
+            ctx.set(key, recorded)
+            ctx.set('latest', day.session)
+          }
           const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
             const prices = await auditPrices(result, async (at, names) => {
@@ -406,12 +418,19 @@ export const shadowHandlers = (market: Market) => {
         const key = resultKey(day.session)
         const savedJournal = await ctx.get<Journal>(key)
         const warm = current === null && savedJournal === null ? await prepare(ctx, market, window, signal) : current
-        const journal = savedJournal ?? (await ctx.get<Journal>(key))
+        let journal = savedJournal ?? (await ctx.get<Journal>(key))
         if (warm?.key !== key || journal === null || journal.historyHash !== warm.hash) {
           // A retry cannot restore a different frozen history. Never overwrite its journal.
           ctx.set('fault', { at: now, stage: 'history' } satisfies Fault)
           await arm(ctx, closeTime(day))
           return
+        }
+        const pendingCut = await ctx.get<Cut>('pending')
+        if (pendingCut !== null) {
+          stage = 'settlement'
+          journal = await settle(ctx, market, signal, journal, pendingCut, closeTime(day))
+          ctx.set(key, journal)
+          ctx.set('latest', day.session)
         }
         const after = journal.cuts.at(-1)?.through ?? -1
         const through = cutAt(day, await ctx.date.now())
