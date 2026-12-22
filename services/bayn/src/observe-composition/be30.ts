@@ -1,4 +1,5 @@
 import { Duration, Effect, Option, Result } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import { OrderStatus, OrderType, PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
@@ -27,6 +28,85 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import type { PostMutationReconciliation } from './model'
 
+export type Be30EvaluationOutcome =
+  | {
+      readonly _tag: 'NotTriggered'
+      readonly reason: 'ineligible-group' | 'ineligible-orders' | 'window-not-ready' | 'below-threshold'
+    }
+  | {
+      readonly _tag: 'StaleQuote'
+      readonly reason: 'stale-protection-observation' | 'excursion-unavailable' | 'stale-quote'
+    }
+  | {
+      readonly _tag: 'Expired'
+      readonly reason: 'expired-before-plan' | 'expired-before-dispatch'
+    }
+  | {
+      readonly _tag: 'Aborted'
+      readonly intentId: string
+      readonly requestHash: string
+    }
+  | {
+      readonly _tag: 'Triggered'
+      readonly reconciliation: PostMutationReconciliation
+    }
+
+type Be30EvaluationEvent =
+  | { readonly type: 'PRECONDITIONS_EVALUATED'; readonly eligible: boolean }
+  | { readonly type: 'EXCURSION_EVALUATED'; readonly freshEvidence: boolean }
+  | { readonly type: 'COMMAND_EVALUATED'; readonly expired: boolean; readonly commandReady: boolean }
+  | { readonly type: 'DISPATCH_EVALUATED'; readonly expired: boolean; readonly aborted: boolean }
+
+export const be30EvaluationMachine = setup({
+  types: { events: {} as Be30EvaluationEvent },
+  guards: {
+    eligible: ({ event }) => event.type === 'PRECONDITIONS_EVALUATED' && event.eligible,
+    freshEvidence: ({ event }) => event.type === 'EXCURSION_EVALUATED' && event.freshEvidence,
+    expired: ({ event }) =>
+      (event.type === 'COMMAND_EVALUATED' || event.type === 'DISPATCH_EVALUATED') && event.expired,
+    commandReady: ({ event }) => event.type === 'COMMAND_EVALUATED' && event.commandReady,
+    aborted: ({ event }) => event.type === 'DISPATCH_EVALUATED' && event.aborted,
+  },
+}).createMachine({
+  id: 'be30Evaluation',
+  initial: 'CheckingPreconditions',
+  states: {
+    CheckingPreconditions: {
+      on: {
+        PRECONDITIONS_EVALUATED: [{ guard: 'eligible', target: 'CheckingExcursion' }, { target: 'NotTriggered' }],
+      },
+    },
+    CheckingExcursion: {
+      on: {
+        EXCURSION_EVALUATED: [{ guard: 'freshEvidence', target: 'CheckingCommand' }, { target: 'StaleQuote' }],
+      },
+    },
+    CheckingCommand: {
+      on: {
+        COMMAND_EVALUATED: [
+          { guard: 'expired', target: 'Expired' },
+          { guard: 'commandReady', target: 'Dispatching' },
+          { target: 'NotTriggered' },
+        ],
+      },
+    },
+    Dispatching: {
+      on: {
+        DISPATCH_EVALUATED: [
+          { guard: 'expired', target: 'Expired' },
+          { guard: 'aborted', target: 'Aborted' },
+          { target: 'Triggered' },
+        ],
+      },
+    },
+    NotTriggered: { type: 'final' },
+    StaleQuote: { type: 'final' },
+    Expired: { type: 'final' },
+    Aborted: { type: 'final' },
+    Triggered: { type: 'final' },
+  },
+})
+
 const minute = 60_000_000_000n
 export const firstFullMinute = (at: string) => Number((intradayInstantNanos(at) + minute - 1n) / minute) * 60_000
 
@@ -40,6 +120,11 @@ export const advanceBe30 = (input: {
   readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
 }) =>
   Effect.gen(function* () {
+    let phase = initialTransition(be30EvaluationMachine)[0]
+    const advancePhase = (event: Be30EvaluationEvent) => {
+      phase = getNextSnapshot(be30EvaluationMachine, phase, event)
+      return phase.value
+    }
     const { cycle, group, hold } = input
     const { portfolio, protocol, observedAt } = hold.evidence
     const { symbol, protection, intentId } = group
@@ -53,8 +138,10 @@ export const advanceBe30 = (input: {
       isStopProtection(protection) ||
       !portfolio.protectionIntentIds.includes(intentId) ||
       Result.isFailure(verifyProtectionGroup(parent, group))
-    )
-      return
+    ) {
+      advancePhase({ type: 'PRECONDITIONS_EVALUATED', eligible: false })
+      return { _tag: 'NotTriggered', reason: 'ineligible-group' } as const
+    }
     const short = isEquityShortProtection(protection)
     const profit = isBracketProtection(protection)
       ? parent.legs?.find((leg) => leg.orderType === OrderType.Limit)
@@ -86,12 +173,18 @@ export const advanceBe30 = (input: {
       (isBracketProtection(protection) &&
         (entry.brokerOrderId !== parent.brokerOrderId || parent.status !== OrderStatus.Filled)) ||
       BigInt(position.quantityAtoms) !== (short ? -1n : 1n) * BigInt(group.quantityAtoms)
-    )
-      return
+    ) {
+      advancePhase({ type: 'PRECONDITIONS_EVALUATED', eligible: false })
+      return { _tag: 'NotTriggered', reason: 'ineligible-orders' } as const
+    }
 
     const start = firstFullMinute(last.occurredAt)
     const end = Math.floor(Date.parse(observedAt) / 60_000) * 60_000
-    if (end <= start || end === Date.parse(observedAt)) return
+    if (end <= start || end === Date.parse(observedAt)) {
+      advancePhase({ type: 'PRECONDITIONS_EVALUATED', eligible: false })
+      return { _tag: 'NotTriggered', reason: 'window-not-ready' } as const
+    }
+    advancePhase({ type: 'PRECONDITIONS_EVALUATED', eligible: true })
     const query = yield* Effect.fromResult(
       jevPricingQuery(
         cycle,
@@ -105,7 +198,10 @@ export const advanceBe30 = (input: {
     const asOf = intradayInstantNanos(observedAt)
     const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
     const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
-    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
+    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) {
+      advancePhase({ type: 'EXCURSION_EVALUATED', freshEvidence: false })
+      return { _tag: 'StaleQuote', reason: 'stale-protection-observation' } as const
+    }
     const allowSparseBars = isJevProtocolV52OrNewer(protocol)
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
@@ -143,8 +239,10 @@ export const advanceBe30 = (input: {
       excursion.manifest.rangeStartAt !== utcInstantFromEpochMillis(start) ||
       excursion.manifest.feed !== 'iex' ||
       !barsValid
-    )
-      return
+    ) {
+      advancePhase({ type: 'EXCURSION_EVALUATED', freshEvidence: false })
+      return { _tag: 'StaleQuote', reason: 'excursion-unavailable' } as const
+    }
 
     const price = BigInt(position.averageEntryPriceMicros)
     const bars = yield* Effect.forEach(excursion.bars, (bar) =>
@@ -171,7 +269,11 @@ export const advanceBe30 = (input: {
         hold.evidence.source,
       ),
     )
-    if (!fresh(intradayInstantNanos(quote.eventAt))) return
+    if (!fresh(intradayInstantNanos(quote.eventAt))) {
+      advancePhase({ type: 'EXCURSION_EVALUATED', freshEvidence: false })
+      return { _tag: 'StaleQuote', reason: 'stale-quote' } as const
+    }
+    advancePhase({ type: 'EXCURSION_EVALUATED', freshEvidence: true })
     const quantity = BigInt(group.quantityAtoms)
     const validUntil = utcInstantFromEpochMillis(
       Math.min(
@@ -180,7 +282,10 @@ export const advanceBe30 = (input: {
         Date.parse(group.parent.evidence.observedAt) + be30Config.maxQuoteAgeMs,
       ),
     )
-    if ((yield* currentUtcInstant) >= validUntil) return
+    if ((yield* currentUtcInstant) >= validUntil) {
+      advancePhase({ type: 'COMMAND_EVALUATED', expired: true, commandReady: false })
+      return { _tag: 'Expired', reason: 'expired-before-plan' } as const
+    }
     const command = yield* Effect.fromResult(
       makeBe30Command(
         {
@@ -236,9 +341,16 @@ export const advanceBe30 = (input: {
         be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
       ),
     )
-    if (command === null) return
+    if (command === null) {
+      advancePhase({ type: 'COMMAND_EVALUATED', expired: false, commandReady: false })
+      return { _tag: 'NotTriggered', reason: 'below-threshold' } as const
+    }
+    advancePhase({ type: 'COMMAND_EVALUATED', expired: false, commandReady: true })
     const now = yield* currentUtcInstant
-    if (now >= validUntil) return
+    if (now >= validUntil) {
+      advancePhase({ type: 'DISPATCH_EVALUATED', expired: true, aborted: false })
+      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
+    }
     const outcome = yield* input.replace({
       config: be30ConfigForProtocol(protocol),
       be30: command,
@@ -264,12 +376,24 @@ export const advanceBe30 = (input: {
         outcome: outcome._tag,
       }),
     )
-    if (outcome._tag === 'Aborted') return
+    if (outcome._tag === 'Aborted') {
+      advancePhase({ type: 'DISPATCH_EVALUATED', expired: false, aborted: true })
+      return { _tag: 'Aborted', intentId, requestHash: command.requestHash } as const
+    }
+    advancePhase({ type: 'DISPATCH_EVALUATED', expired: false, aborted: false })
     return {
-      _tag: 'PostMutationReconciliation',
-      cycle,
-      observedAt: now,
-      delayMs: 0,
-      logContext: { cycleId: cycle.identity.cycleId, intentId, mutationAction: 'REPLACE_STOP', mutationPhase: 'CLOSE' },
-    } satisfies PostMutationReconciliation
+      _tag: 'Triggered',
+      reconciliation: {
+        _tag: 'PostMutationReconciliation',
+        cycle,
+        observedAt: now,
+        delayMs: 0,
+        logContext: {
+          cycleId: cycle.identity.cycleId,
+          intentId,
+          mutationAction: 'REPLACE_STOP',
+          mutationPhase: 'CLOSE',
+        },
+      } satisfies PostMutationReconciliation,
+    } as const
   })
