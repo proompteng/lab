@@ -354,6 +354,12 @@ esac
 
 test('market-data fixture runs for Bayn changes and participates in the existing release gate', () => {
   expect(replay.needs).toBe('changes')
+  expect(replay.steps.map((step) => step.run)).toEqual(
+    expect.arrayContaining([
+      'timeout 8m bash services/bayn/scripts/test-market-data-replay.sh',
+      'timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session',
+    ]),
+  )
   expect(replay['timeout-minutes']).toBeLessThanOrEqual(15)
   for (const [job, result, selector] of [
     ['gepa', 'GEPA_RESULT', 'gepa'],
