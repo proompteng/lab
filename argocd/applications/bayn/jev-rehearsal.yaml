@@ -30,7 +30,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           containers:
-            - name: jev
+            - name: bayn
               image: bayn-main
               command: ["node", "dist/jev-rehearsal-command.js"]
               env:

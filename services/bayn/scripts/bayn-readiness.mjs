@@ -6,9 +6,9 @@ const logsUrl = 'http://observability-loki-v3-gateway.observability.svc/loki/api
 const ny = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 const required = ['up', 'bayn_execution_session_ready', 'bayn_broker_execution_eligible', 'bayn_reconciliation_exact']
 const projection = 'bayn_runtime_projection_timestamp_seconds'
-const deadline = 'bayn_execution_missing_cycle_alert_start_timestamp_seconds'
+const submissionOpen = 'bayn_execution_session_submission_open_timestamp_seconds'
 const metrics = [
-  `{namespace="bayn",job="bayn",__name__=~"${[...required, projection, deadline, 'bayn_build_info', 'bayn_authority_kill_active'].join('|')}"}`,
+  `{namespace="bayn",job="bayn",__name__=~"${[...required, projection, submissionOpen, 'bayn_build_info', 'bayn_authority_kill_active'].join('|')}"}`,
   'bayn_execution_session_condition{namespace="bayn",job="bayn",condition="preopen"}',
   'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
   'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
@@ -54,9 +54,9 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     instances.every((instance) => fresh.some((row) => row.metric.instance === instance)),
     'stale BAYN projection',
   )
-  const decision = value(deadline) * 1000
-  assert(decision > now, 'missing or expired exchange session')
-  const session = ny.format(decision)
+  const open = value(submissionOpen) * 1000
+  assert(open > now, 'missing or expired exchange session')
+  const session = ny.format(open)
   if (scheduled && session !== ny.format(now)) return { status: 'CLOSED', nextSession: session }
   const expected = {}
   const images = series('container_memory_working_set_bytes').map((row) => row.metric.image)
@@ -97,7 +97,7 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     .find(
       (a) =>
         a?.sessionDate === session &&
-        Date.parse(a.sessionOpenAt) === decision - 122_000 &&
+        Date.parse(a.sessionOpenAt) === open &&
         a.sessionCount === 10 &&
         a.symbolCount === 17,
     )

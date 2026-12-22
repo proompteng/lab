@@ -28,6 +28,7 @@ const metrics = {
   activation: 'bayn_capital_activation_state{state="realized"}',
   open: 'bayn_cycle_submission_open_timestamp_seconds',
   lagging: 'bayn_execution_session_condition{condition="decision_lagging"}',
+  sessionOpen: 'bayn_execution_session_submission_open_timestamp_seconds',
   missingCycleAlertStart: 'bayn_execution_missing_cycle_alert_start_timestamp_seconds',
   missingCycleCutoff: 'bayn_execution_missing_cycle_cutoff_timestamp_seconds',
 } as const
@@ -46,6 +47,7 @@ const defaults: Record<Metric, string> = {
   activation: '1+0x10',
   open: '0+0x10',
   lagging: '0+0x10',
+  sessionOpen: '0+0x10',
   missingCycleAlertStart: '0+0x10',
   missingCycleCutoff: '0+0x10',
 }
@@ -254,7 +256,7 @@ test('evaluates input-window gates, replica identity, de-duplication and alert d
     ['failure', true],
     ['success', false],
   ] as const) {
-    const values = series({ missingCycleAlertStart: '482+0x12' })
+    const values = series({ sessionOpen: '360+0x12' })
     if (outcome !== 'missing')
       values.push({
         series: `ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="${outcome}"}`,

@@ -3734,13 +3734,13 @@ data:
           - alert: BaynPremarketReplayMissing
             expr: |
               (
-                max(bayn_execution_missing_cycle_alert_start_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
-                - time() <= 422
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() <= 300
               )
               and on()
               (
-                max(bayn_execution_missing_cycle_alert_start_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
-                - time() > 122
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() > 0
               )
               unless on()
               (

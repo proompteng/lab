@@ -23,7 +23,7 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
     series('bayn_authority_effective', 1, { instance, authority: 'execution' }),
     series('bayn_authority_kill_active', 0, { instance }),
     series('bayn_runtime_projection_timestamp_seconds', now / 1000 - 15, { instance }),
-    series('bayn_execution_missing_cycle_alert_start_timestamp_seconds', Date.parse(sessionOpen) / 1000 + 122, {
+    series('bayn_execution_session_submission_open_timestamp_seconds', Date.parse(sessionOpen) / 1000, {
       instance,
     }),
     series('bayn_build_info', 1, {
