@@ -1,6 +1,7 @@
 import { makeJevDispatch } from '../jev/evaluation'
 import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import { insertJevEvaluationReceipts, insertJevEvaluationResolutions } from './jev-evaluation-postgres'
+import { InferenceWorkPayloadPaths, ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 import { PgClient } from '@effect/sql-pg'
 import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
 import type { Statement } from 'effect/sql'
@@ -425,20 +426,20 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 SELECT observation.content_hash, observation.payload,
                   ARRAY(
                     SELECT candidate.symbol
-                    FROM jsonb_array_elements_text(observation.payload->'manifest'->'candidateSymbols') AS candidate(symbol)
+                    FROM jsonb_array_elements_text(${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)}) AS candidate(symbol)
                     WHERE candidate.symbol IN ${sql.in(requested.map((candidate) => candidate.symbol))}
                       AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(observation.payload->'manifest'->'candidateExclusions') AS excluded
+                        SELECT 1 FROM jsonb_array_elements(${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)}) AS excluded
                         WHERE excluded->>'symbol' = candidate.symbol
                       )
                   ) AS matching_symbols
                 FROM intraday_candidate_observations AS observation
                 WHERE observation.cycle_id = ${saved.plan.cycleId}
                   AND observation.observed_at = ${saved.plan.observedAt}::timestamptz
-                  AND observation.payload->>'authorityGenerationHash' = ${saved.plan.authorityGenerationHash}
-                  AND observation.payload->>'observedAt' = ${saved.plan.observedAt}
-                  AND observation.payload->'manifest'->>'observedAt' = ${saved.plan.observedAt}
-                  AND observation.payload->'manifest'->>'snapshotId' = ${saved.plan.snapshotId}
+                  AND ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)} = ${saved.plan.authorityGenerationHash}
+                  AND ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)} = ${saved.plan.observedAt}
+                  AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} = ${saved.plan.observedAt}
+                  AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} = ${saved.plan.snapshotId}
               `,
             )
             const matched = new Set<string>()
@@ -564,7 +565,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
           WHERE plan.cycle_id = ${cycleId}
             AND ${authorityGenerationHash === undefined ? sql`true` : sql`plan.authority_generation_hash = ${authorityGenerationHash}`}
             AND result.batch_id IS NULL
-          ORDER BY plan.payload->>'observedAt', plan.batch_id COLLATE "C"
+          ORDER BY ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)}, plan.batch_id COLLATE "C"
         `,
       )
       return rows.map((row) => row.batch_id)
@@ -630,15 +631,15 @@ export const makeJevBatchStore = Effect.gen(function* () {
                       AND sha256(convert_to(observation.payload::text, 'UTF8'))=work.source_sha256
                   )`
               }
-              AND observation.payload->>'authorityGenerationHash'=plan.authority_generation_hash
-              AND observation.payload->>'observedAt'=${plan.observedAt}
-              AND observation.payload#>>'{manifest,observedAt}'=${plan.observedAt}
-              AND observation.payload#>>'{manifest,snapshotId}'=${plan.snapshotId}
+              AND ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)}=plan.authority_generation_hash
+              AND ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)}=${plan.observedAt}
+              AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)}=${plan.observedAt}
+              AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)}=${plan.snapshotId}
             FOR UPDATE OF plan
           ), requested AS MATERIALIZED (
             SELECT candidate->>'symbol' AS symbol, candidate->'request' AS payload, plan.cycle_id,
-              plan.authority_generation_hash, plan.observation->'manifest' AS manifest
-            FROM locked_plan plan CROSS JOIN LATERAL jsonb_array_elements(plan.payload->'candidates') candidate
+              plan.authority_generation_hash, ${jsonbValue('plan.observation', ObservationPayloadPaths.manifest)} AS manifest
+            FROM locked_plan plan CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('plan.payload', InferenceWorkPayloadPaths.candidates)}) candidate
             WHERE candidate->>'status'=${JevCandidatePlanStatus.Requested}
           ), locked_requests AS MATERIALIZED (
             SELECT request.request_id FROM requested

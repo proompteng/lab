@@ -2,6 +2,7 @@ import type { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 import type { Fragment } from 'effect/sql/Statement'
 import { pendingPostedCashFeeCount } from '../accounting/broker-fees'
+import { FeeDataJsonbPaths, jsonbTimestamptz } from './jsonb-paths'
 import type { FeeActivity } from '../broker/alpaca/model'
 import { PositiveMicrosSchema, StrictNonEmptyStringSchema, strictParseOptions } from '../schemas'
 import type { BrokerSnapshot } from './reconciliation/types'
@@ -47,7 +48,7 @@ const unreconciledFeePostings = (sql: PgClient.PgClient, accountId: string) => s
   SELECT f.activity_id, f.first_observed_at, a.cash_micros AS previous_cash_micros,
     f.net_amount_micros < 0 AND NOT (f.data ? 'cryptoCashFee' OR f.data ? 'coinDebit') AS cash_debit,
     (f.posted_at IS NOT NULL AND ack.source_id IS NOT NULL
-      AND f.first_observed_at = (f.read_evidence->>'observedAt')::timestamptz
+      AND f.first_observed_at = ${jsonbTimestamptz('f.read_evidence', FeeDataJsonbPaths.observedAt)}
       AND NOT EXISTS (SELECT 1 FROM broker_fee_accrual_matches m
         WHERE m.account_id = f.account_id AND m.activity_id = f.activity_id)) AS confirmed
   FROM previous r
@@ -91,7 +92,7 @@ export const postedOpeningCashFees = (sql: PgClient.PgClient, accountId: string,
         f.fee_date < (cut.at AT TIME ZONE 'America/New_York')::date
         AND f.net_amount_micros < 0
         AND NOT (f.data ? 'cryptoCashFee' OR f.data ? 'coinDebit')
-        AND f.first_observed_at = (f.read_evidence->>'observedAt')::timestamptz
+        AND f.first_observed_at = ${jsonbTimestamptz('f.read_evidence', FeeDataJsonbPaths.observedAt)}
         AND f.posted_at BETWEEN f.first_observed_at AND cut.at
         AND ack.acknowledged_at BETWEEN f.posted_at AND cut.at
         AND NOT EXISTS (SELECT 1 FROM broker_fee_accrual_matches m

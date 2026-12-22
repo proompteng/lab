@@ -9,6 +9,7 @@ import { ReconciliationStoreError, type BrokerSnapshot } from './reconciliation/
 import { OrderSide } from '../execution/contracts'
 import { acknowledgeFeePosting, FeePostingKind, readAcknowledgedFeePostings } from './fee-posting'
 import { readOpeningCash } from './account-baseline'
+import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from './jsonb-paths'
 import {
   createBoundedLruMap,
   MAX_ACCOUNT_CACHE_ENTRIES,
@@ -442,11 +443,11 @@ export const prepareObservedCoinFeesTracked = (
               GROUP BY activity_id
             ), debits AS (
               SELECT
-                ((f.data->'coinDebit'->>'quantityAtoms')::numeric - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+                (${jsonbNumeric('f.data', FeeDataJsonbPaths.coinDebitQuantityAtoms)} - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
                 f.coin_cost_basis_micros AS cost_basis_micros
               FROM broker_fee_accounting f
               LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
-              WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND (f.data->'coinDebit'->>'symbol') = ${position.symbol}
+              WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND ${jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol)} = ${position.symbol}
               UNION ALL
               SELECT coin_quantity_atoms AS quantity_atoms, expense_micros AS cost_basis_micros
               FROM broker_fee_accruals
