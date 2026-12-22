@@ -102,6 +102,14 @@ import {
   type ExecutionCycleCloseWindow,
 } from './execution-window'
 import { protectedAccountAdmission } from './account-admission'
+import {
+  selectUnboundCycleCandidate,
+  startBoundCyclePhase,
+  startMultiCycleScheduler,
+  stepBoundCyclePhase,
+  stepMultiCycleScheduler,
+  waitingCandidateDescriptor,
+} from './cycle-scheduler-machines'
 import { withObservedStage } from '../telemetry'
 import { SubmissionDenialReason } from '../execution/submission-denial'
 
@@ -505,6 +513,7 @@ export const ensureExecutionCycleClosure = <R>({
   existing,
   exitTarget,
   forceLiquidate,
+  closeDue,
 }: {
   readonly input: ObserveAutonomousCycleInput
   readonly preparation: ObserveStartupPreparation
@@ -517,6 +526,7 @@ export const ensureExecutionCycleClosure = <R>({
   readonly existing: ExecutionCycleClosure | undefined
   readonly exitTarget?: JevExitTarget
   readonly forceLiquidate?: boolean
+  readonly closeDue?: boolean
 }): Effect.Effect<
   ExecutionCycleClosureResult,
   CycleRunnerError,
@@ -536,6 +546,7 @@ export const ensureExecutionCycleClosure = <R>({
       observedAt < closeWindow.startAt &&
       exitTarget === undefined &&
       forceLiquidate !== true &&
+      closeDue !== true &&
       existing?.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5'
     )
       return { _tag: 'Wait', observedAt, waitReason: 'AWAITING_CLOSE_WINDOW' } as const
@@ -610,6 +621,7 @@ export const ensureExecutionCycleClosure = <R>({
       (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
         (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
           entryDocument.strategyDecision.phase === 'NOISE_AREA_TREND')) &&
+      closeDue !== true &&
       observedAt < closeWindow.startAt &&
       activeTarget?.schemaVersion === 'bayn.jev-exit-target.v5'
         ? activeTarget
@@ -948,12 +960,18 @@ const executeBoundExecutionCycle = (
     let closeOnly = false
     let phaseInput = entryPhaseInput
     let step: PreparedMutationCycleStep | undefined
+    let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
+      type: 'START',
+      closeDue,
+      entryRequiresCloseOnlyContainment,
+      hasPerLegClosure: !closeDue && committedClosure !== undefined && isPerLegAlphaClosure,
+    })
 
-    if (entryRequiresCloseOnlyContainment && !closeDue) {
-      return { _tag: 'Wait', observedAt, waitReason: 'CLOSE_ONLY_UNTIL_CLOSE' }
+    if (phase.matches('ReturnWait')) {
+      return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'CLOSE_ONLY_UNTIL_CLOSE' }
     }
 
-    if (step === undefined && closeDue && !entryRequiresCloseOnlyContainment) {
+    if (phase.matches('EntryDraining')) {
       const entryDrain = yield* prepareNextMutationIntent({
         input: entryPhaseInput,
         preparation,
@@ -963,6 +981,11 @@ const executeBoundExecutionCycle = (
         reconcile,
         allowSubmit: false,
         drainOpenOrders: capability._tag !== 'RecoveryOnly',
+      })
+      phase = stepBoundCyclePhase(phase, {
+        type: 'ENTRY_DRAIN_RESULT',
+        outcome:
+          entryDrain._tag === 'Execute' ? 'Execute' : entryDrain._tag === 'Complete' ? 'Complete' : 'WaitOrBlock',
       })
       if (entryDrain._tag === 'Execute') {
         step = entryDrain
@@ -974,7 +997,7 @@ const executeBoundExecutionCycle = (
     if (step === undefined) {
       let closeDocument: ExecutionDecisionDocument | undefined
       let closeReconciliation: ReconciliationPassResult | undefined
-      if (!closeDue && committedClosure !== undefined && isPerLegAlphaClosure) {
+      if (phase.matches('ClosureReplanning')) {
         const ongoing = yield* ensureExecutionCycleClosure({
           input,
           preparation,
@@ -986,12 +1009,23 @@ const executeBoundExecutionCycle = (
           refreshReconciliation: reconciliation.refresh,
           existing: committedClosure,
         })
+        phase = stepBoundCyclePhase(phase, {
+          type: 'CLOSURE_RESULT',
+          outcome:
+            ongoing._tag === 'Close'
+              ? 'Close'
+              : ongoing._tag === 'LegSettled'
+                ? 'LegSettled'
+                : ongoing._tag === 'Wait'
+                  ? 'Wait'
+                  : 'CompleteOrBlock',
+        })
         if (ongoing._tag === 'Close') {
           closeDocument = ongoing.document
           closeReconciliation = ongoing.reconciliation
         } else if (ongoing._tag !== 'LegSettled') return ongoing
       }
-      if (closeDue) {
+      if (phase.matches('ProtectionChecking')) {
         const activeClosure =
           committedClosure === undefined || input.executionCycleClosureStore === undefined
             ? undefined
@@ -1011,16 +1045,30 @@ const executeBoundExecutionCycle = (
           closeExpiresAt: closeWindow.expiresAt,
           ...(activeClosure === undefined ? {} : { committedClosure: activeClosure }),
         })
+        phase = stepBoundCyclePhase(phase, {
+          type: 'PROTECTION_RESULT',
+          outcome:
+            protection._tag === 'PostMutationReconciliation'
+              ? 'WaitOrReconcile'
+              : protection._tag === 'Ready'
+                ? 'Ready'
+                : protection.step._tag === 'Execute'
+                  ? 'Execute'
+                  : protection.step._tag === 'Complete'
+                    ? 'Complete'
+                    : 'WaitOrReconcile',
+          hasCommittedClosure: committedClosure !== undefined,
+        })
         if (protection._tag === 'PostMutationReconciliation') return protection
         if (protection._tag === 'Step') {
           if (protection.step._tag === 'Execute') {
-            step = protection.step
+            step = { ...protection.step, observedAt: yield* currentUtcInstant }
             closeOnly = true
-          } else if (protection.step._tag !== 'Complete' || committedClosure === undefined) {
+          } else if (phase.matches('Terminalizing') || phase.matches('ReturnWait')) {
             return protection.step
           }
         }
-        if (step === undefined) {
+        if (phase.matches('ClosurePlanning') || phase.matches('ClosureReplanning')) {
           const closure = yield* ensureExecutionCycleClosure({
             input,
             preparation,
@@ -1031,8 +1079,26 @@ const executeBoundExecutionCycle = (
             reconcile,
             refreshReconciliation: reconciliation.refresh,
             existing: committedClosure,
+            closeDue: true,
           })
-          if (closure._tag === 'LegSettled') return { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' }
+          phase = stepBoundCyclePhase(phase, {
+            type: 'CLOSURE_RESULT',
+            outcome:
+              closure._tag === 'Close'
+                ? 'Close'
+                : closure._tag === 'LegSettled'
+                  ? 'LegSettled'
+                  : closure._tag === 'Wait'
+                    ? 'Wait'
+                    : 'CompleteOrBlock',
+          })
+          if (closure._tag === 'LegSettled' || phase.matches('AwaitingReconciliation')) {
+            return {
+              _tag: 'Wait',
+              observedAt: yield* currentUtcInstant,
+              waitReason: 'CLOSE_RECONCILIATION_PENDING',
+            }
+          }
           if (closure._tag !== 'Close') return closure
           closeDocument = closure.document
           closeReconciliation = closure.reconciliation
@@ -1050,6 +1116,7 @@ const executeBoundExecutionCycle = (
               executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
             }
           : entryPhaseInput
+        const submissionObservedAt = yield* currentUtcInstant
         step = yield* prepareNextMutationIntent({
           input: phaseInput,
           preparation,
@@ -1061,7 +1128,7 @@ const executeBoundExecutionCycle = (
             capability: capability._tag,
             phase: closeOnly ? 'CLOSE' : 'ENTRY',
             submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
-            observedAt,
+            observedAt: submissionObservedAt,
           }),
         })
       }
@@ -1076,15 +1143,17 @@ const executeBoundExecutionCycle = (
       if (entryIntentEvidence === 'MISSING') {
         return { _tag: 'Block', reason: CycleTerminalReason.MissedSubmission, observedAt: step.observedAt }
       }
+      const terminalObservedAt = yield* currentUtcInstant
       const terminalization = decideExecutionMandateCycleTerminalization({
         closeOnly,
-        observedAt,
+        observedAt: terminalObservedAt,
         entryCutoffAt,
         entryHasUnsuccessfulIntent: entryIntentEvidence === 'UNSUCCESSFUL',
         entrySettledWithoutFill: entryIntentEvidence === 'BENIGN_ZERO_FILL',
       })
       switch (terminalization._tag) {
         case 'WaitForClose': {
+          phase = stepBoundCyclePhase(phase, { type: 'ENTRY_STEP_RESULT', outcome: 'WaitForClose' })
           if (input.intradayMarketData === undefined || document.executionSession === undefined)
             return yield* mutationRunnerError({
               message: 'Jev position management requires its market reader and bound session',
@@ -1105,14 +1174,33 @@ const executeBoundExecutionCycle = (
             minimumProtectionQuantityAtoms: quantityScale,
             fractionalProtectionSupported: false,
           })
+          const needsLiquidation =
+            protection._tag === 'Ready'
+              ? protection.exitTarget !== undefined || protection.liquidationRequired === true
+              : undefined
+          phase = stepBoundCyclePhase(phase, {
+            type: 'PROTECTION_RESULT',
+            outcome:
+              protection._tag === 'PostMutationReconciliation'
+                ? 'WaitOrReconcile'
+                : protection._tag === 'Ready'
+                  ? 'Ready'
+                  : protection.step._tag === 'Execute'
+                    ? 'Execute'
+                    : protection.step._tag === 'Complete'
+                      ? 'Complete'
+                      : 'WaitOrReconcile',
+            hasCommittedClosure: committedClosure !== undefined,
+            ...(needsLiquidation === undefined ? {} : { needsLiquidation }),
+          })
           if (protection._tag === 'PostMutationReconciliation') return protection
           if (protection._tag === 'Step') {
             if (protection.step._tag !== 'Execute') return protection.step
-            step = protection.step
+            step = { ...protection.step, observedAt: yield* currentUtcInstant }
             closeOnly = true
             break
           }
-          if (protection.exitTarget === undefined && protection.liquidationRequired !== true)
+          if (phase.matches('ReturnHeld'))
             return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'JEV_POSITION_HELD' }
           const closure = yield* ensureExecutionCycleClosure({
             input,
@@ -1127,7 +1215,26 @@ const executeBoundExecutionCycle = (
             ...(protection.exitTarget === undefined ? {} : { exitTarget: protection.exitTarget }),
             ...(protection.liquidationRequired === true ? { forceLiquidate: true } : {}),
           })
-          if (closure._tag === 'LegSettled') return { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' }
+          phase = stepBoundCyclePhase(phase, {
+            type: 'CLOSURE_RESULT',
+            outcome:
+              closure._tag === 'Close'
+                ? 'Close'
+                : closure._tag === 'LegSettled'
+                  ? 'LegSettled'
+                  : closure._tag === 'Wait'
+                    ? 'Wait'
+                    : 'CompleteOrBlock',
+          })
+          if (closure._tag === 'LegSettled') {
+            return {
+              _tag: 'Wait',
+              observedAt: yield* currentUtcInstant,
+              waitReason: phase.matches('AwaitingReconciliation')
+                ? 'CLOSE_RECONCILIATION_PENDING'
+                : 'JEV_POSITION_HELD',
+            }
+          }
           if (closure._tag !== 'Close') return closure
           const boundCloseWindow = boundExecutionCycleCloseWindow(closeWindow, closure.document)
           closeOnly = true
@@ -1152,6 +1259,7 @@ const executeBoundExecutionCycle = (
             }),
           })
           if (step._tag !== 'Execute') return step
+          step = { ...step, observedAt: yield* currentUtcInstant }
           break
         }
         case 'Block':
@@ -1776,10 +1884,12 @@ export const runRecoveryFirstCyclePass = (
     const boundCycles = initialCycles.filter(mutationBound)
     const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
 
-    const heldResults: RecoveryFirstWaitingCycleResult[] = []
-    let priorityBoundResult: RecoveryFirstCyclePassResult | undefined
     const concurrentRecovery = supportsConcurrentDisjointPositions(input.strategy) && boundCycles.length > 1
-    for (const boundCycle of boundCycles) {
+    let scheduler = startMultiCycleScheduler()
+    const waitingById = new Map<string, RecoveryFirstWaitingCycleResult>()
+
+    for (const [index, boundCycle] of boundCycles.entries()) {
+      const resultId = `bound:${index}:${boundCycle.identity.cycleId}`
       const boundResult = yield* recoverBoundMutationCycle(
         input,
         policy,
@@ -1789,33 +1899,48 @@ export const runRecoveryFirstCyclePass = (
         capability,
       )
       if (!isPassiveHeldCycleResult(boundResult)) {
-        if (!concurrentRecovery) return boundResult
         if (
           isPostMutationReconciliation(boundResult) ||
           boundResult.outcome === 'ALREADY_TERMINAL' ||
           (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
         ) {
+          scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
           return boundResult
         }
-        if (priorityBoundResult === undefined) {
-          priorityBoundResult = boundResult
+        if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {
+          waitingById.set(resultId, boundResult)
+          scheduler = stepMultiCycleScheduler(scheduler, {
+            type: 'BOUND_WAITING',
+            concurrentRecovery,
+            candidate: waitingCandidateDescriptor(boundResult, resultId),
+          })
+          if (scheduler.matches('DispatchBoundWaiting')) return boundResult
+          continue
         }
-        continue
+        scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+        return boundResult
       }
-      heldResults.push(boundResult)
+      waitingById.set(resultId, boundResult)
+      const holdWakeAt = maximumHoldWakeAt(boundResult)
+      scheduler = stepMultiCycleScheduler(scheduler, {
+        type: 'BOUND_HELD',
+        candidate: { id: resultId, ...(holdWakeAt === undefined ? {} : { holdWakeAt }) },
+      })
     }
 
-    const earliestHeld = earliestHeldResult(heldResults)
-    if (priorityBoundResult !== undefined) {
-      if (
-        earliestHeld !== undefined &&
-        !isPostMutationReconciliation(priorityBoundResult) &&
-        priorityBoundResult.outcome === 'RECOVERED' &&
-        priorityBoundResult.action === 'WAITING'
-      ) {
-        return mergeEarliestHeldTiming(priorityBoundResult, earliestHeld)
+    scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_SCAN_DONE' })
+    const earliestWakeResult =
+      scheduler.context.earliestWake === undefined ? undefined : waitingById.get(scheduler.context.earliestWake.id)
+    const earliestHeld =
+      scheduler.context.earliestHeld === undefined ? undefined : waitingById.get(scheduler.context.earliestHeld.id)
+    if (scheduler.matches('DispatchBoundWaiting')) {
+      const selected =
+        scheduler.context.selectedWaiting === undefined
+          ? undefined
+          : waitingById.get(scheduler.context.selectedWaiting.id)
+      if (selected !== undefined) {
+        return earliestWakeResult === undefined ? selected : mergeEarliestHeldTiming(selected, earliestWakeResult)
       }
-      return priorityBoundResult
     }
     const maxConcurrentBound = isIntradayAlphaRuntime(input.strategy)
       ? Number.POSITIVE_INFINITY
@@ -1824,11 +1949,35 @@ export const runRecoveryFirstCyclePass = (
       boundCycles.length > 0 &&
       supportsConcurrentDisjointPositions(input.strategy) &&
       boundCycles.length < maxConcurrentBound
-    if (boundCycles.length > 0 && (!concurrentMode || capability._tag !== 'Mutation')) {
-      if (earliestHeld !== undefined) return earliestHeld
+    const selectionObservedAt = yield* currentUtcInstant
+    const unboundSelection = selectUnboundCycleCandidate({
+      unboundCycles,
+      capability: capability._tag,
+      observedAt: selectionObservedAt,
+      decideTerminalization: decideUnboundExecutionCycleTerminalization,
+    })
+    scheduler = stepMultiCycleScheduler(scheduler, {
+      type: 'SELECT_UNBOUND',
+      hasExpiredUnbound: unboundSelection._tag === 'Expired',
+      hasActiveUnbound: unboundSelection._tag === 'Active',
+      concurrentMode,
+      mutationCapable: capability._tag === 'Mutation',
+    })
+    if (scheduler.matches('TerminalizeExpiredUnbound') && unboundSelection._tag === 'Expired') {
+      return yield* terminalizeUnboundMutationCycle(
+        unboundSelection.cycle,
+        unboundSelection.reason,
+        selectionObservedAt,
+      )
+    }
+    if (scheduler.matches('HoldBound') && earliestHeld !== undefined) {
+      return earliestHeld
+    }
+    if (scheduler.matches('WindowClosed')) {
+      return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt: selectionObservedAt }
     }
 
-    let cycle = unboundCycles[0]
+    let cycle = unboundSelection._tag === 'Active' ? unboundSelection.cycle : undefined
     let pass = startCyclePass()
     while (true) {
       if (cycle !== undefined && mutationBound(cycle)) {

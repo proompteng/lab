@@ -104,9 +104,9 @@ export const resumeResidualClose = (request: {
       !document.dispatchable ||
       document.riskBlock !== undefined ||
       document.targetPlan.status !== TargetPlanStatus.Planned ||
-      document.orderedIntentIds.length !== 1 ||
-      document.targetPlan.intentTargets.length !== 1 ||
-      document.deltaRisk.length !== 1 ||
+      document.orderedIntentIds.length === 0 ||
+      document.targetPlan.intentTargets.length !== document.orderedIntentIds.length ||
+      document.deltaRisk.length !== document.orderedIntentIds.length ||
       state.account.accountId !== input.accountId ||
       state.reconciliation.accountId !== input.accountId ||
       facts.report.reconciliation.accountId !== input.accountId ||
@@ -143,7 +143,10 @@ export const resumeResidualClose = (request: {
     )
       return wait
 
-    const [prepared] = yield* readPreparedExecutionIntents(document)
+    const preparedIntents = yield* readPreparedExecutionIntents(document)
+    const symbolPrepared = preparedIntents.filter((candidate) => candidate.intent.symbol === exit.symbol)
+    if (symbolPrepared.length !== 1) return wait
+    const [prepared] = symbolPrepared
     if (prepared?.stored === undefined || prepared.target.targetQuantityAtoms !== '0') return wait
     const {
       stored: { intent, decision },
