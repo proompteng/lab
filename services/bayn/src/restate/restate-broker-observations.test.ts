@@ -821,7 +821,7 @@ describe('event-driven Restate broker observation owner', () => {
     expect(calls).toBeLessThanOrEqual(brokerProtectionWaitMaximumAttempts(shortTimeoutMs) + 1)
   })
 
-  test('rethrows TerminalError from poll and probeProtection while logging structured cause on recoverable errors', async () => {
+  test('rethrows 4xx TerminalError while recovering from exhausted-retry 500 TerminalError and transient errors', async () => {
     const warnings: unknown[][] = []
     const fatalPoll = new TerminalError('fatal broker credentials', { errorCode: 403 })
     const hPoll = harness({
@@ -835,7 +835,7 @@ describe('event-driven Restate broker observation owner', () => {
       fatalPoll,
     )
 
-    const fatalProbe = new TerminalError('fatal protection contract error', { errorCode: 500 })
+    const fatalProbe = new TerminalError('fatal protection contract error', { errorCode: 400 })
     const hProbe = harness({
       state: active(),
       runtime: {
@@ -849,6 +849,23 @@ describe('event-driven Restate broker observation owner', () => {
         .refresh(hProbe.context, { sourceRevision, cycleId: '2'.repeat(64) })
         .catch((e: unknown) => e),
     ).toBe(fatalProbe)
+
+    // Restate converts exhausted finite-retry ctx.run errors into a 500 TerminalError; recovery must still schedule.
+    const exhaustedPoll = harness({
+      runtime: {
+        poll: async () => {
+          throw new TerminalError('Broker observation dependency is temporarily unavailable', { errorCode: 500 })
+        },
+      },
+    })
+    exhaustedPoll.context.console = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args)
+      },
+    } as typeof exhaustedPoll.context.console
+    const exhaustedState = await exhaustedPoll.handlers.activate(exhaustedPoll.context, { sourceRevision })
+    expect(exhaustedState.lastSnapshotHash).toBeUndefined()
+    expect(exhaustedState.captureScheduled).toBe(true)
 
     const recoverable = harness({
       runtime: {
@@ -865,6 +882,14 @@ describe('event-driven Restate broker observation owner', () => {
     const state = await recoverable.handlers.activate(recoverable.context, { sourceRevision })
     expect(state.lastSnapshotHash).toBeUndefined()
     expect(warnings).toEqual([
+      [
+        'Broker observation capture failed before publication; the durable claim retains quota',
+        {
+          captureId: 'test-capture-0',
+          reason: 'handoff',
+          errorMessage: 'Broker observation dependency is temporarily unavailable',
+        },
+      ],
       [
         'Broker observation capture failed before publication; the durable claim retains quota',
         { captureId: 'test-capture-0', reason: 'handoff', errorMessage: 'transient socket reset' },

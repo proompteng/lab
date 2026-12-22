@@ -396,7 +396,10 @@ export const makeBaynBrokerObservations = (
           { maxRetryAttempts: 0 },
         )
       } catch (cause: unknown) {
-        if (cause instanceof restate.TerminalError) throw cause
+        // Restate converts exhausted finite-retry `ctx.run` failures into a 500 TerminalError.
+        // Preserve recovery/requeue for exhausted transient dependency failures; only rethrow
+        // explicit 4xx contract/authorization TerminalErrors.
+        if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
         const errorMessage = cause instanceof Error ? cause.message : String(cause)
         ctx.console.warn('Broker observation capture failed before publication; the durable claim retains quota', {
           captureId: request.id,
@@ -687,7 +690,9 @@ export const makeBaynBrokerObservations = (
                 { maxRetryAttempts: 2, initialRetryInterval: 75 },
               )
             } catch (cause: unknown) {
-              if (cause instanceof restate.TerminalError) throw cause
+              // Restate wraps exhausted finite-retry `ctx.run` errors in a 500 TerminalError;
+              // fall through to the next complete broker capture except on explicit 4xx errors.
+              if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
               const errorMessage = cause instanceof Error ? cause.message : String(cause)
               ctx.console.warn('Protective release read failed before the next complete broker capture', {
                 cycleId,
