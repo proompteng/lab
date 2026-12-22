@@ -21,6 +21,9 @@ import {
   scorecardError,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import type { OpeningCapture } from '@/tools/multi-account-daily-sleeves/opening-capture'
+import { readOpeningObserve } from './opening-observe'
+import { readP2CostShadow } from './p2-cost-shadow'
 
 enum OutputFormat {
   Markdown = 'markdown',
@@ -188,7 +191,11 @@ const readQuoteCuts = (sql: PgClient.PgClient, account: string, date: string) =>
   ORDER BY slot
   `.pipe(Effect.match({ onFailure: () => null, onSuccess: (rows): unknown => rows }))
 
-const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string, includeCuts: boolean) =>
+interface DailyShadows {
+  readonly openingCapture?: OpeningCapture
+}
+
+const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string, shadows?: DailyShadows) =>
   Effect.gen(function* () {
     const username = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_SCORECARD_POSTGRES_USERNAME')
     const password = yield* Config.Redacted('BAYN_SCORECARD_POSTGRES_PASSWORD')
@@ -202,8 +209,16 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const executionQuality = yield* readExecutionQuality(sql, date, account)
       const clock = clocks.get(date)
       const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
-      const cuts = includeCuts && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
-      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts }
+      const cuts =
+        shadows !== undefined && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
+      const diagnostics =
+        shadows === undefined
+          ? {}
+          : {
+              openingObserve: yield* readOpeningObserve(sql, account, date, shadows.openingCapture),
+              p2CostShadow: yield* readP2CostShadow(sql, account, date),
+            }
+      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts, ...diagnostics }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -233,7 +248,7 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
     ),
   )
 
-export const readPaperDay = (session?: string, includeCuts = false) =>
+export const readPaperDay = (session?: string, shadows?: DailyShadows) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
@@ -241,7 +256,7 @@ export const readPaperDay = (session?: string, includeCuts = false) =>
     )
     if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const audit = yield* readStandbyAudit(fs, intradayAccountId, date, includeCuts)
+    const audit = yield* readStandbyAudit(fs, intradayAccountId, date, shadows)
     return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }
   })
 

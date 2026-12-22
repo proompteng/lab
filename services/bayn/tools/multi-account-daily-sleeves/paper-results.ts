@@ -167,7 +167,16 @@ export const compareFills = (session: AuditSession) =>
 
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
-  { input, executionQuality, daily, overnightCash, clocks, quoteCuts }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  {
+    input,
+    executionQuality,
+    daily,
+    overnightCash,
+    clocks,
+    quoteCuts,
+    openingObserve,
+    p2CostShadow,
+  }: Effect.Success<ReturnType<typeof readPaperDay>>,
   options?: ScorePaperDayOptions,
 ) {
   const session = input.sessions[0]
@@ -262,6 +271,8 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     })),
     sip,
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
+    ...(openingObserve === undefined ? {} : { openingObserve }),
+    ...(p2CostShadow === undefined ? {} : { p2CostShadow }),
     ...(xenonShadowDay === null
       ? {}
       : {
@@ -292,4 +303,4 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
 
 export type IntradayResult = Effect.Success<ReturnType<typeof scorePaperDay>>['intraday']
 export const dailyScorecard = (receipts: DailyReceipts) =>
-  readPaperDay(receipts.sessionDate, true).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))
+  readPaperDay(receipts.sessionDate, receipts).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))
