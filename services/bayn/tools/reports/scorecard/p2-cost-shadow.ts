@@ -198,15 +198,16 @@ export const readP2CostShadow = (
 ): Effect.Effect<P2CostShadowReport> =>
   Effect.gen(function* () {
     const refs = yield* sql<Reference>`
-      WITH selected AS (
-        SELECT c.execution_session_date::text AS date, c.cycle_id AS cycle, d.decision_hash AS hash, d.created_at AS created,
-          row_number() OVER (PARTITION BY c.execution_session_date ORDER BY d.created_at, c.cycle_id) AS ordinal
+      WITH selected AS MATERIALIZED (
+        SELECT c.execution_session_date::text AS date, c.cycle_id AS cycle, d.decision_hash AS hash, d.created_at AS created, d.document
         FROM autonomous_cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
         WHERE c.account_id=${account} AND c.strategy_protocol_hash=${rolling.strategyProtocol}
           AND c.execution_session_date BETWEEN ${date}::date-45 AND ${date}::date
-          AND d.document @? '$.strategyDecision.exitPolicy.plans.*.levels.source.tag ? (@ == "P2_MID_SEMI" || @ == "P2_MID_ETF")'
+      ), matches AS (
+        SELECT date,cycle,hash,created,row_number() OVER (PARTITION BY date ORDER BY created,cycle) AS ordinal
+        FROM selected WHERE document @? '$.strategyDecision.exitPolicy.plans.*.levels.source.tag ? (@ == "P2_MID_SEMI" || @ == "P2_MID_ETF")'
       )
-      SELECT date,cycle,hash,created FROM selected
+      SELECT date,cycle,hash,created FROM matches
       WHERE date=${date} OR ordinal=1 ORDER BY date,created,cycle
     `
     const report: P2CostShadowReport = {
