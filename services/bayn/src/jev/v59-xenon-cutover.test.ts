@@ -54,7 +54,7 @@ import {
   type V59XenonJevResponse,
 } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard, XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS } from './xenon-orders'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 
@@ -379,6 +379,34 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isFailure(liveAttempt)).toBe(true)
     const sandboxPolicy = Result.getOrThrow(strategyExecutionRiskPolicy('acc-1', v59Runtime, BrokerEnvironment.Sandbox))
     expect(sandboxPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v7')
+  })
+
+  test.each([315, 330, 345])('rolling v59 respects phase close through grace and replay at m=%i', async (minute) => {
+    const fixture = makeV59Fixture({ minute, previousBucket: true, shortAllowed: false })
+    const batch = await runV59BatchWithStubClient(fixture, (_, request) => Effect.succeed(makeV59Response(request)))
+    const observation = fixture.observation.payload
+    const stored = JSON.parse(JSON.stringify(batch.plan)) as typeof batch.plan
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatch(observation, stored)).batchId).toBe(batch.plan.batchId)
+    const target = Result.getOrThrow(
+      decideJevEntry({
+        observation,
+        batchPlan: stored,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      }),
+    )
+    const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
+    for (const offset of [0, 1, 2]) {
+      expect(originatingXenonDecisionMinute(minute + offset, 2, fixture.protocol)).toBe(minute === 315 ? minute : null)
+    }
+    if (minute === 315) {
+      expect(target.selectedSymbols.length).toBeGreaterThan(0)
+      expect(Object.values(compiled.maximumBuyQuantityAtoms).some((quantity) => BigInt(quantity) > 0n)).toBe(true)
+    } else {
+      expect(batch.plan.candidates.every((leg) => leg.status === JevCandidatePlanStatus.Excluded)).toBe(true)
+      expect(target.selectedSymbols).toEqual([])
+      expect(compiled.maximumBuyQuantityAtoms).toEqual({})
+    }
   })
 
   test('prepares only Xenon candidate legs for Jev System One with zero jaggedness and causal VWAP at m=180', async () => {

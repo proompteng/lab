@@ -18,8 +18,6 @@ export const rollingXenonSchedule = Object.freeze({
   lookbackMinutes: 30,
   minimumMinutesBeforeFlatten: 30,
 })
-export const isRollingXenonMinute = (minute: number) =>
-  minute >= rollingXenonSchedule.firstMinute && minute % rollingXenonSchedule.intervalMinutes === 0
 export const xenonIntradayCoreSchemaVersion = 'bayn.xenon-intraday-core-policy.v1' as const
 export const xenonIntradayCoreBehaviorHash = sha256('bayn.xenon-intraday-core.behavior.v1')
 
@@ -73,6 +71,11 @@ const commonRules = {
   enforceShortBidDepth: false,
   perCycleLimit: 4,
 } as const
+
+export const isRollingXenonMinute = (minute: number) =>
+  minute >= rollingXenonSchedule.firstMinute &&
+  minute < commonRules.p2MidExitMinute &&
+  minute % rollingXenonSchedule.intervalMinutes === 0
 
 const expectedCandidateSymbols = v52EquityMarketProfile.candidateSymbols
 
