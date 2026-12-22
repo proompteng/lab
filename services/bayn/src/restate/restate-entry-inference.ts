@@ -129,13 +129,15 @@ export const makeBaynEntryInference = (
               throw new restate.TerminalError('inference completion does not match its durable admission')
             return decoded.success
           }
+          const maxPendingSleeps = 2
           let completion = await execute()
-          if (completion.status === 'Pending') {
+          for (let attempt = 0; completion.status === 'Pending' && attempt < maxPendingSleeps; attempt += 1) {
             // A claimed call may have reached the provider before a worker failed. Wait for its original expiry;
             // the one-way SQL claim prevents this replay from issuing another paid request.
             const deadline = Date.parse(completion.expiresAt)
             const now = await ctx.date.now()
-            if (now < deadline) await ctx.sleep({ milliseconds: deadline - now })
+            if (!Number.isFinite(deadline) || now >= deadline) break
+            await ctx.sleep({ milliseconds: deadline - now })
             completion = await execute()
           }
           ctx.genericSend({

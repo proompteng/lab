@@ -922,13 +922,13 @@ export class XenonIntradayCorePlanner {
     }
 
     if (m === 29 && !this.f1Fired && !this.w1bDone && this.flattenMin - m >= 45) {
-      this.w1bDone = true
       const o0 = this.projectNum(input.o0)
       const cs = this.projectMatrix(input.closes0to29)
       const vm = this.projectNum(input.vm)
       const val0 = this.projectBool(input.val0)
       const valM = this.projectBool(input.valM)
       if (o0.length !== nSym || cs.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
+      this.w1bDone = true
 
       const ers: number[] = []
       const cm29 = Array.from({ length: nSym }, (): number => Number.NaN)
@@ -1014,17 +1014,19 @@ export class XenonIntradayCorePlanner {
       (m === this.policy.p2MidEntryMinute ||
         (input.rollingEntry === true &&
           isRollingXenonMinute(m, this.flattenMin + this.policy.hardFlatBeforeCloseMinutes))) &&
-      !this.p2Done &&
+      (input.rollingEntry === true || !this.p2Done) &&
       m < this.flattenMin - rollingXenonSchedule.minimumMinutesBeforeFlatten &&
       positions.length === 0
     ) {
-      this.p2Done = true
       const cm = this.projectNum(input.cm)
       const vm = this.projectNum(input.vm)
       const c150 = this.projectNum(input.c150)
       const valM = this.projectBool(input.valM)
       const val150 = this.projectBool(input.val150)
       if (cm.length !== nSym || c150.length !== nSym || valM.length !== nSym || val150.length !== nSym) return orders
+      // Preserve the P2 exit latch even on rolling checkpoints so P2_EXIT fires at the phase cutoff;
+      // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
+      this.p2Done = true
 
       const atr = this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)

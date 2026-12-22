@@ -600,6 +600,26 @@ describe('overnight fee refresh', () => {
     }
   })
 
+  test('a manual same-session runSession preserves pending overnight refreshScorecard settlement', async () => {
+    const settled = {
+      ok: true,
+      ranAt: due,
+      intraday: emptyDay(sessionDate, due),
+    }
+    let call = 0
+    const { ctx, handlers, refresh, setNow, runCalls } = start(async () => {
+      call += 1
+      return call === 1 ? first : settled
+    })
+    await handlers.ensureScheduled(ctx)
+    // Manual operator runSession on the same evening (20:30 EST = 2026-12-15T01:30:00Z, trading date 2026-12-14)
+    setNow(Date.parse('2026-12-15T01:30:00.000Z'))
+    await handlers.runSession(ctx)
+    setNow(Date.parse(due))
+    expect(await refresh()).toMatchObject({ skipped: false, sessionDate, error: null })
+    expect(runCalls).toHaveLength(2)
+  })
+
   test('a failed or misdated refresh retains the original scorecard and reports the failure', async () => {
     for (const result of [
       { ok: false, ranAt: due, error: 'standby unavailable' },
