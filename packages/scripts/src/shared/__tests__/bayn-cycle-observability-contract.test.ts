@@ -60,6 +60,7 @@ describe('Bayn cycle operations alert contract', () => {
       'BaynExecutionWorkerUnavailable',
       'BaynExecutionWorkerReplicaTargetMissed',
       'BaynExecutionControllerOverdue',
+      'BaynPremarketReplayMissing',
       'BaynExecutionWindowUnready',
       'BaynInputWindowUnavailable',
       'BaynExecutionDecisionLagging',
@@ -77,6 +78,7 @@ describe('Bayn cycle operations alert contract', () => {
         .filter(
           (rule) =>
             ![
+              'BaynPremarketReplayMissing',
               'BaynInputWindowUnavailable',
               'BaynBrokerSourceProjectionFallbackHigh',
               'BaynBrokerSourceProjectionLatencyHigh',

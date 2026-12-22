@@ -153,6 +153,16 @@
       "pattern": "^Bayn release gate(?: \\(.*\\))?$"
     }
   ],
+  "bayn-premarket.yml": [
+    {
+      "id": "preflight",
+      "pattern": "^preflight(?: \\(.*\\))?$"
+    },
+    {
+      "id": "replay",
+      "pattern": "^replay(?: \\(.*\\))?$"
+    }
+  ],
   "bumba-ci.yml": [
     {
       "id": "changes",

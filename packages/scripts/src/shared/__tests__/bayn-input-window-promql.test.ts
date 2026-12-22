@@ -246,6 +246,35 @@ test('evaluates input-window gates, replica identity, de-duplication and alert d
       { alertname: input.alert, eval_time: '9m', exp_alerts: [] },
     ],
   })
+  const premarket = group.rules.find(({ alert }) => alert === 'BaynPremarketReplayMissing')
+  if (!premarket) throw new Error('Missing premarket alert')
+  selected.push(premarket)
+  for (const [outcome, fires] of [
+    ['missing', true],
+    ['failure', true],
+    ['success', false],
+  ] as const) {
+    const values = series({ missingCycleAlertStart: '482+0x12' })
+    if (outcome !== 'missing')
+      values.push({
+        series: `ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="${outcome}"}`,
+        values: '1+0x12',
+      })
+    cases.push({
+      name: `premarket run ${outcome}`,
+      interval: '30s',
+      input_series: values,
+      alert_rule_test: [
+        { alertname: premarket.alert, eval_time: '45s', exp_alerts: [] },
+        {
+          alertname: premarket.alert,
+          eval_time: '1m',
+          exp_alerts: fires ? [{ exp_labels: premarket.labels, exp_annotations: premarket.annotations }] : [],
+        },
+        { alertname: premarket.alert, eval_time: '6m', exp_alerts: [] },
+      ],
+    })
+  }
   const directory = mkdtempSync(join(tmpdir(), 'bayn-input-window-promql-'))
   try {
     writeFileSync(
