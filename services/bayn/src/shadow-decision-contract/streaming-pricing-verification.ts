@@ -1,11 +1,12 @@
 import { Result, type Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { canonicalHashV1Result } from '../hash'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
 import { jevEntryQuoteMaximumAgeMs } from '../jev/decision'
-import { usesTimedAlphaFilter, usesXenonExecutionParityV2 } from '../jev/protocol-features'
+import { usesTimedAlphaFilter, usesXenonExecutionParityV2, usesXenonJevSystemOneFilter } from '../jev/protocol-features'
 import { isMegaCapShortLiquidityTierSymbol } from '../jev/short-liquidity-gate'
 import { TradeAnchoredEntrySide, evaluateTradeAnchoredEntryPrice } from '../jev/trade-anchored-entry'
 import { jevEntryQuoteExclusion } from '../jev/trading-signals'
@@ -21,7 +22,7 @@ import { reconciledStateHash } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { isIntradayAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { planTargets } from '../target-planner/index'
+import { planTargets, TargetPlanStatus, TargetPlanReason } from '../target-planner/index'
 import { utcInstantFromEpochMillis } from '../time'
 import {
   isSnapshotExecutionMarketDataBinding,
@@ -425,6 +426,53 @@ export const streamingPricingEvidenceIssues = (
   return []
 }
 
+export const recordedPlanMatches = (
+  input: NonNullable<ReturnType<typeof executionDecisionPlannerInput>>,
+  decision: ExecutionDecisionValidationMaterial['strategyDecision'],
+  plan: ExecutionDecisionValidationMaterial['targetPlan'],
+): boolean => {
+  if (input.entryRestriction === undefined) {
+    const replay = planTargets(input)
+    return Result.isSuccess(replay) && replay.success.outputHash === plan.outputHash
+  }
+
+  // Audit the immutable no-trade receipt without accepting its retired field in any new plan.
+  if (
+    input.entryRestriction !== 'P2_SHADOW_ONLY' ||
+    plan.status !== TargetPlanStatus.NoTrade ||
+    decision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+    !usesXenonJevSystemOneFilter(decision.evidence.observation.protocol) ||
+    decision.selectedSymbols.length !== 1 ||
+    input.strategyName !== 'jev' ||
+    input.protectionClose !== undefined ||
+    (input.executionTerms.executionPurpose !== undefined && input.executionTerms.executionPurpose !== 'disjoint-entry')
+  )
+    return false
+  const symbol = decision.selectedSymbols[0]!
+  const source = decision.exitPolicy.plans[symbol]?.levels.source
+  if (source === undefined || !('setup' in source) || source.setup !== 'XENON_V2D' || !source.tag.startsWith('P2_'))
+    return false
+  const { entryRestriction: _, ...facts } = input
+  const replay = planTargets(facts)
+  const inputHash = canonicalHashV1Result(input)
+  if (Result.isFailure(replay) || Result.isFailure(inputHash) || replay.success.targets.length !== 1) return false
+  const target = replay.success.targets[0]!
+  if (target.symbol !== symbol || target.currentQuantityAtoms !== '0') return false
+  const expected = canonicalHashV1Result({
+    schemaVersion: replay.success.schemaVersion,
+    inputHash: inputHash.success,
+    executionTerms: replay.success.executionTerms,
+    targets: [{ ...target, targetQuantityAtoms: '0' }],
+    availableBuyingPowerMicros: replay.success.availableBuyingPowerMicros,
+    residualBuyingPowerMicros: replay.success.availableBuyingPowerMicros,
+    requiredReferenceBuyNotionalMicros: '0',
+    status: TargetPlanStatus.NoTrade,
+    reason: TargetPlanReason.TargetsSatisfied,
+    intentTargets: [],
+  })
+  return Result.isSuccess(expected) && expected.success === plan.outputHash
+}
+
 export const targetPlannerEvidenceIssues = (
   document: ExecutionDecisionValidationMaterial,
 ): readonly Schema.FilterIssue[] => {
@@ -488,7 +536,6 @@ export const targetPlannerEvidenceIssues = (
     })
   }
 
-  const reproducedPlan = planTargets(input)
   if (
     input.protectionClose !== undefined &&
     (document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5' ||
@@ -500,7 +547,7 @@ export const targetPlannerEvidenceIssues = (
       issue: 'a protection release must bind one Jev exit intent under the current authority generation',
     })
   }
-  if (Result.isFailure(reproducedPlan) || reproducedPlan.success.outputHash !== document.targetPlan.outputHash) {
+  if (!recordedPlanMatches(input, document.strategyDecision, document.targetPlan)) {
     issues.push({
       path: ['targetPlan'],
       issue: 'persisted target-planner evidence must reproduce the exact target plan',

@@ -47,6 +47,7 @@ export const ExecutionRiskBlockSchema = Schema.Struct({
 
 export const RecordedPlannerInputSchema = Schema.Struct({
   ...TargetPlannerInputSchema.fields,
+  entryRestriction: Schema.optionalKey(Schema.Literal('P2_SHADOW_ONLY')),
   brokerState: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState),
   refreshedReconciliation: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState.fields.reconciliation),
 })
@@ -89,7 +90,7 @@ export type ExecutionDecisionValidationMaterial = Omit<
 
 export const executionDecisionPlannerInput = (
   document: Pick<ExecutionDecisionValidationMaterial, 'plannerInput' | 'strategyDecision'>,
-): TargetPlannerInput | undefined => {
+): (TargetPlannerInput & Pick<typeof RecordedPlannerInputSchema.Type, 'entryRestriction'>) | undefined => {
   const input = document.plannerInput
   if (input === undefined) return undefined
   const { brokerState, refreshedReconciliation, ...facts } = input

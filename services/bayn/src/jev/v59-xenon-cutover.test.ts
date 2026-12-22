@@ -5,7 +5,8 @@ import { TestClock } from 'effect/testing'
 import { prepareOpeningHedge, replayOpeningHedge } from '../../tools/jev/opening-hedge'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { prepareObservePlanner } from '../observe-composition/decision-builder'
-import { planTargets, TargetPlanStatus } from '../target-planner'
+import { recordedPlanMatches } from '../shadow-decision-contract/streaming-pricing-verification'
+import { decodeTargetPlanResult, planTargets, TargetPlanReason, TargetPlanStatus } from '../target-planner'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
@@ -763,6 +764,32 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       expect(quantity).toBeGreaterThan(0n)
       expect(quantity).toBeLessThanOrEqual(BigInt(compiled.maximumBuyQuantityAtoms[symbol]!))
       expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(plannerInput))))).toEqual(plan)
+
+      const recorded = { ...plannerInput, entryRestriction: 'P2_SHADOW_ONLY' as const }
+      expect(Result.isFailure(planTargets(recorded))).toBe(true)
+      expect(recordedPlanMatches(recorded, target, plan)).toBe(false)
+      const { outputHash: _, ...original } = plan
+      const receipt = {
+        ...original,
+        inputHash: Result.getOrThrow(canonicalHashV1Result(recorded)),
+        status: TargetPlanStatus.NoTrade,
+        reason: TargetPlanReason.TargetsSatisfied,
+        targets: plan.targets.map((item) => ({ ...item, targetQuantityAtoms: '0' })),
+        requiredReferenceBuyNotionalMicros: '0',
+        residualBuyingPowerMicros: plan.availableBuyingPowerMicros,
+        intentTargets: [],
+      }
+      const archived = Result.getOrThrow(
+        decodeTargetPlanResult({
+          ...receipt,
+          outputHash: Result.getOrThrow(canonicalHashV1Result(receipt)),
+        }),
+      )
+      expect(recordedPlanMatches(recorded, target, archived)).toBe(true)
+      expect(recordedPlanMatches(plannerInput, target, archived)).toBe(false)
+      expect(
+        recordedPlanMatches({ ...recorded, maximumInputAgeMs: recorded.maximumInputAgeMs + 1 }, target, archived),
+      ).toBe(false)
     },
     15000,
   )
