@@ -123,8 +123,14 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         missing: minute + 1 - history.length,
       }
     })
-    const present = available.filter((b) => b.minute === minute).length
-    windows.push({ minute, present, signals })
+    const countAt = (m: number) =>
+      protocol.candidateSymbols.filter((symbol) => {
+        const bar = tape.get(symbol)?.get(m)
+        return bar !== undefined && bar.ingested <= end + protocol.decisionDelaySeconds * 1000
+      }).length
+    const present = countAt(minute)
+    const lookbackPresent = countAt(minute - rollingXenonSchedule.lookbackMinutes)
+    windows.push({ minute, present, lookbackPresent, signals })
   }
   const phaseClose = Math.min(policy.p2MidExitMinute, flatten - 5)
   return { sessionDate, equity: Number(equityMicros) / 1e6, windows, tape, book, at, phaseClose }
@@ -229,15 +235,17 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
   let turnover = 0
   let eligible = 0
   let incomplete = false
-  for (const { minute: origin, present, signals } of plan.windows) {
+  let incompleteSignals = 0
+  for (const { minute: origin, present, lookbackPresent, signals } of plan.windows) {
     if (schedule === 'off' || (schedule === 'fixed' && origin !== policy.p2MidEntryMinute)) continue
     if (schedule === 'before-close' && origin >= plan.phaseClose) continue
     if (origin < lastExit) {
       skip('held')
       continue
     }
-    if (present === 0) {
-      skip('missing-window')
+    if (Math.min(present, lookbackPresent) < protocol.candidateSymbols.length) incompleteSignals++
+    if (present === 0 || lookbackPresent === 0) {
+      skip(present === 0 ? 'missing-window' : 'missing-lookback')
       continue
     }
     eligible++
@@ -246,10 +254,15 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
       continue
     }
     const filled = new Set<string>()
+    let firstExit = Infinity
     const clusters = new Map<string, number>()
     let buyingPower = plan.equity
     let availableRisk = (plan.equity * risk.maxAggregateOpenRiskBps) / 10000
     for (let minute = origin; minute <= origin + (mode === 'bars' ? 0 : 2); minute++) {
+      if (firstExit <= minute) {
+        skip('grace-leg-exited')
+        break
+      }
       for (const signal of signals) {
         const { symbol, side, stop, stopLimit, notionalUsd } = signal
         const long = side === 'LONG'
@@ -316,6 +329,7 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
         buyingPower -= shares * collateral
         availableRisk -= shares * Math.abs(limit - stopLimit)
         lastExit = Math.max(lastExit, exit.exitMinute)
+        firstExit = Math.min(firstExit, exit.exitMinute)
         const pnl = (long ? 1 : -1) * (exit.exit - price) * shares
         gross += pnl
         turnover += (price + exit.exit) * shares
@@ -339,7 +353,7 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
         })
         if (mode !== 'bars') break
       }
-      if (incomplete || filled.size === signals.length || (filled.size > 0 && lastExit <= minute + 1)) break
+      if (incomplete || filled.size === signals.length) break
     }
     if (incomplete) break
   }
@@ -353,13 +367,15 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
   const gaps = trades.reduce((sum, t) => sum + t.gaps, 0)
   const missingCoverage =
     gaps > 0 ||
-    ['missing-window', 'missing-open', 'missing-quote', 'missing-execution-quote', 'late-bar', 'late-quote'].some(
+    incompleteSignals > 0 ||
+    ['missing-open', 'missing-quote', 'missing-execution-quote', 'late-bar', 'late-quote'].some(
       (reason) => skips[reason] !== undefined,
     )
   return {
     schedule,
     mode,
     eligible,
+    incompleteSignals,
     skips,
     trades,
     gross,

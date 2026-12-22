@@ -87,6 +87,54 @@ test('a held P2 basket blocks new windows, with no invented model replies or quo
   expect(replayP2(missingOpen, 'fixed', 'bars')).toMatchObject({ netUsd: null, stressNetUsd: null, observedNetUsd: 0 })
 })
 
+test('signal coverage requires timely final bars at both ends of the return', () => {
+  const absent = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 150) })
+  expect(replayP2(absent, 'fixed', 'bars')).toMatchObject({
+    netUsd: null,
+    stressNetUsd: null,
+    observedNetUsd: 0,
+    skips: { 'missing-lookback': 1 },
+  })
+  for (const minute of [150, 180]) {
+    const partial = planWindows({
+      ...session,
+      bars: session.bars.map((b) => (b.minute === minute && b.symbol === 'AAPL' ? { ...b, ingested: at(182) } : b)),
+    })
+    const result = replayP2(partial, 'fixed', 'bars')
+    expect(result.netUsd).toBeNull()
+    expect(result.observedNetUsd).toBeGreaterThan(0)
+  }
+})
+
+test('grace requires every filled leg to remain open even if another leg is held', () => {
+  const basket = planWindows(session).windows.find((w) => w.minute === 180)!.signals
+  const quotes = basket.map(({ symbol }, index) => {
+    const minute = 180 + index
+    const end = at(minute + 1)
+    return [
+      sessionDate,
+      minute,
+      symbol,
+      [end + 900, end + 950, 101.8, 101.81, 10, 10],
+      [end + 2300, end + 2400, 101.8, 101.81, 10, 10],
+    ] as const
+  })
+  expect(replayP2(planWindows(session, quotes), 'fixed', 'quotes').trades).toHaveLength(3)
+  const stopped = planWindows(
+    {
+      ...session,
+      bars: session.bars.map((b) => (b.minute === 182 && b.symbol === basket[0]!.symbol ? { ...b, low: 100 } : b)),
+    },
+    quotes,
+  )
+  const result = replayP2(stopped, 'fixed', 'quotes')
+  expect(result.trades.map((t) => [t.entryMinute, t.exitMinute])).toEqual([
+    [181, 182],
+    [182, 329],
+  ])
+  expect(result.skips['grace-leg-exited']).toBe(1)
+})
+
 test('late entries face an immediate phase close, including spread and costs', () => {
   const minute = 330
   const signals = planWindows(session).windows.find((w) => w.minute === 315)!.signals
@@ -95,7 +143,7 @@ test('late entries face an immediate phase close, including spread and costs', (
   const q = [end + 900, end + 950, 103.3, 103.31, 10, 5] as const
   const plan = {
     ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
-    windows: [{ minute, present: 17, signals }],
+    windows: [{ minute, present: 17, lookbackPresent: 17, signals }],
   }
   const result = replayP2(plan, 'rolling', 'quotes')
   expect(result.trades).toHaveLength(1)
