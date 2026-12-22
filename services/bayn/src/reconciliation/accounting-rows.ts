@@ -14,7 +14,7 @@ import {
   isUnsignedMicros,
   isUtcInstant,
   isValidDateInstance,
-} from './reconciliation-cache'
+} from './cache'
 
 export const AccountingTransactionRowSchema = Schema.Struct({
   schema_version: Schema.Literals(['bayn.accounting-transaction.v2', equityShortAccountingSchemaVersion]),

@@ -13,7 +13,7 @@ import { StoredCashSettlementSchema } from '../../accounting/cash-settlement'
 import { reportedCashMicros } from '../../broker/alpaca/cash-reporting'
 import { StoredFeeSchema, brokerFeeCashDeltaMicros } from '../../accounting/broker-fees'
 import { decodeAccountingReceipt } from '../../execution/contracts'
-import { accountingReceiptFromRow, accountingTransactionFromRow } from '../../db/accounting-rows'
+import { accountingReceiptFromRow, accountingTransactionFromRow } from '../../reconciliation/accounting-rows'
 import type {
   ForwardPerformanceCashYieldEvidence,
   ForwardPerformanceCycleEvidence,

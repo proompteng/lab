@@ -4,7 +4,7 @@ import type { Fragment } from 'effect/sql/Statement'
 import { pendingPostedCashFeeCount } from '../accounting/broker-fees'
 import type { FeeActivity } from '../broker/alpaca/model'
 import { PositiveMicrosSchema, StrictNonEmptyStringSchema, strictParseOptions } from '../schemas'
-import type { BrokerSnapshot } from './reconciliation'
+import type { BrokerSnapshot } from './reconciliation/types'
 
 export enum FeePostingKind {
   Accrual = 'ACCRUAL',

@@ -74,7 +74,7 @@ import { makePersistenceDocumentFixture } from './decision-persistence.test-supp
 import { OrderSide, OrderStatus, Authority, makeResearchCapitalGrantGenerationResult } from '../execution/contracts'
 import { cashSettlementLedgerPlan, prepareAccounting } from '../accounting/domain'
 import { prepareCashSettlement } from '../accounting/cash-settlement'
-import { planAccountingReceipt } from '../db/execution-store/decisions'
+import { planAccountingReceipt } from '../execution/store-decisions'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import {
   makeResearchCapitalActivationRequest,
