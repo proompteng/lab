@@ -1,7 +1,6 @@
-import { Result, type Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { canonicalHashV1Result } from '../hash'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
@@ -22,7 +21,10 @@ import { reconciledStateHash } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { isIntradayAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { planTargets, TargetPlanStatus, TargetPlanReason } from '../target-planner/index'
+import { strictParseOptions } from '../schemas'
+import { planTargets, TargetPlanStatus, TargetPlannerInputSchema } from '../target-planner/index'
+import { deriveTargetPlannerHashes, parseTargetPlannerFacts, derivePlannedTargetFacts } from '../target-planner/facts'
+import { preflightTargetPlan, assembleExecutableTargetPlan, finalizeTargetPlan } from '../target-planner/planning'
 import { utcInstantFromEpochMillis } from '../time'
 import {
   isSnapshotExecutionMarketDataBinding,
@@ -436,10 +438,10 @@ export const recordedPlanMatches = (
     return Result.isSuccess(replay) && replay.success.outputHash === plan.outputHash
   }
 
-  // Audit the immutable no-trade receipt without accepting its retired field in any new plan.
+  // Only archived receipts carry this field. Reproduce preflight and liquidity blocks before comparing hashes.
   if (
     input.entryRestriction !== 'P2_SHADOW_ONLY' ||
-    plan.status !== TargetPlanStatus.NoTrade ||
+    plan.status === TargetPlanStatus.Planned ||
     decision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
     !usesXenonJevSystemOneFilter(decision.evidence.observation.protocol) ||
     decision.selectedSymbols.length !== 1 ||
@@ -452,25 +454,34 @@ export const recordedPlanMatches = (
   const source = decision.exitPolicy.plans[symbol]?.levels.source
   if (source === undefined || !('setup' in source) || source.setup !== 'XENON_V2D' || !source.tag.startsWith('P2_'))
     return false
-  const { entryRestriction: _, ...facts } = input
-  const replay = planTargets(facts)
-  const inputHash = canonicalHashV1Result(input)
-  if (Result.isFailure(replay) || Result.isFailure(inputHash) || replay.success.targets.length !== 1) return false
-  const target = replay.success.targets[0]!
-  if (target.symbol !== symbol || target.currentQuantityAtoms !== '0') return false
-  const expected = canonicalHashV1Result({
-    schemaVersion: replay.success.schemaVersion,
-    inputHash: inputHash.success,
-    executionTerms: replay.success.executionTerms,
-    targets: [{ ...target, targetQuantityAtoms: '0' }],
-    availableBuyingPowerMicros: replay.success.availableBuyingPowerMicros,
-    residualBuyingPowerMicros: replay.success.availableBuyingPowerMicros,
-    requiredReferenceBuyNotionalMicros: '0',
-    status: TargetPlanStatus.NoTrade,
-    reason: TargetPlanReason.TargetsSatisfied,
-    intentTargets: [],
-  })
-  return Result.isSuccess(expected) && expected.success === plan.outputHash
+  if (
+    Object.keys(input.targetWeights).length !== 1 ||
+    !(symbol in input.targetWeights) ||
+    input.brokerState.positions.some((position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n)
+  )
+    return false
+  const { entryRestriction: _, ...current } = input
+  const decoded = Schema.decodeUnknownResult(TargetPlannerInputSchema, strictParseOptions)(current)
+  if (Result.isFailure(decoded)) return false
+  const hashes = deriveTargetPlannerHashes(input)
+  if (Result.isFailure(hashes)) return false
+  const facts = parseTargetPlannerFacts(decoded.success, hashes.success)
+  const block = preflightTargetPlan(facts)
+  const reproduced =
+    block === undefined
+      ? Result.map(derivePlannedTargetFacts(facts), (targets) =>
+          assembleExecutableTargetPlan(
+            facts,
+            targets.map((item) => ({
+              ...item,
+              delta: 0n,
+              target: { ...item.target, targetQuantityAtoms: item.target.currentQuantityAtoms },
+            })),
+          ),
+        )
+      : Result.succeed(block)
+  const verified = Result.flatMap(reproduced, finalizeTargetPlan)
+  return Result.isSuccess(verified) && verified.success.outputHash === plan.outputHash
 }
 
 export const targetPlannerEvidenceIssues = (

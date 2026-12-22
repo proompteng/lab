@@ -768,6 +768,20 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       const recorded = { ...plannerInput, entryRestriction: 'P2_SHADOW_ONLY' as const }
       expect(Result.isFailure(planTargets(recorded))).toBe(true)
       expect(recordedPlanMatches(recorded, target, plan)).toBe(false)
+      const late = { ...plannerInput, submissionCutoffAt: plannerInput.observedAt }
+      const { outputHash: _blockedHash, ...blocked } = Result.getOrThrow(planTargets(late))
+      expect(blocked.reason).toBe(TargetPlanReason.SubmissionCutoffReached)
+      const lateRecorded = { ...late, entryRestriction: 'P2_SHADOW_ONLY' as const }
+      const lateMaterial = { ...blocked, inputHash: Result.getOrThrow(canonicalHashV1Result(lateRecorded)) }
+      const lateReceipt = Result.getOrThrow(
+        decodeTargetPlanResult({
+          ...lateMaterial,
+          outputHash: Result.getOrThrow(canonicalHashV1Result(lateMaterial)),
+        }),
+      )
+      expect(recordedPlanMatches(lateRecorded, target, lateReceipt)).toBe(true)
+      expect(recordedPlanMatches(recorded, target, lateReceipt)).toBe(false)
+
       const { outputHash: _, ...original } = plan
       const receipt = {
         ...original,
