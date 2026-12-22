@@ -46,6 +46,26 @@ const openingLeg = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[]) 
   return null
 }
 
+const afterCosts = (fills: readonly FeeInput[], sessionDate: string, costBps: 3 | 6) => {
+  const fees = Result.getOrThrow(
+    calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, sessionDate),
+  )
+  const costPerSide = costBps / 10_000
+  const proceeds = fills.reduce((net, fill) => {
+    const notional = Number(fill.notionalMicros) / 1e6
+    return net + (fill.side === 'buy' ? -notional : notional) - notional * costPerSide
+  }, 0)
+  return proceeds - Number(fees.totalMicros) / 1e6
+}
+
+export const openingLegMark = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[], sessionDate: string) => {
+  const fills = openingLeg(order, bars)
+  if (fills === null) return null
+  const netUsd = afterCosts(fills, sessionDate, 3)
+  const entryUsd = Number(fills[order.side === 'LONG' ? 0 : 1].notionalMicros) / 1e6
+  return { netUsd, netBps: (netUsd * 10_000) / entryUsd }
+}
+
 export const openingOutcome = ({
   orders,
   decisionsBySymbol,
@@ -61,8 +81,6 @@ export const openingOutcome = ({
   const missing: string[] = []
   const symbols = admittedOrders.map((order) => order.symbol)
   const fills: FeeInput[] = []
-  let netUsd = 0
-  const costPerSide = 3 / 10_000
   for (const order of admittedOrders) {
     const leg = openingLeg(order, bars)
     if (leg === null) {
@@ -70,12 +88,41 @@ export const openingOutcome = ({
       continue
     }
     fills.push(...leg)
-    const [buy, sell] = leg.map((fill) => Number(fill.notionalMicros) / 1e6)
-    netUsd += sell - buy - (sell + buy) * costPerSide
   }
   if (missing.length > 0) return { netUsd: null, trades: 0, symbols, missing }
-  const fees = Result.getOrThrow(
-    calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, sessionDate),
-  )
-  return { netUsd: netUsd - Number(fees.totalMicros) / 1e6, trades: symbols.length, symbols, missing }
+  return { netUsd: afterCosts(fills, sessionDate, 3), trades: symbols.length, symbols, missing }
+}
+
+export function openingBasketStress(
+  orders: readonly XenonPlannedEnterOrder[],
+  bars: readonly OpeningBar[],
+  sessionDate: string,
+) {
+  if (orders.length === 0) return null
+  const fills: FeeInput[] = []
+  const directional: FeeInput[] = []
+  let plannedNetUsd = 0
+  let directionalNetUsd = 0
+  for (const order of orders) {
+    const leg = openingLeg(order, bars)
+    if (leg === null) return null
+    const signed = order.side === 'LONG' ? order.notionalUsd : -order.notionalUsd
+    plannedNetUsd += signed
+    fills.push(...leg)
+    if (order.tag !== 'F1_MEGA_HEDGE') {
+      directional.push(...leg)
+      directionalNetUsd += signed
+    }
+  }
+  return {
+    sixBpsNetUsd: afterCosts(fills, sessionDate, 6),
+    hedge:
+      directional.length === fills.length
+        ? null
+        : {
+            netExposureBeforeUsd: Math.abs(directionalNetUsd),
+            netExposureAfterUsd: Math.abs(plannedNetUsd),
+            directionalOnlyMarkUsd: afterCosts(directional, sessionDate, 3),
+          },
+  }
 }

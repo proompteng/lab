@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import type { V59XenonFilterDecision } from '../../src/jev/v59-xenon-jev-questions'
 import { planXenonProtectiveBracket } from '../../src/strategy/xenon-intraday-core/signals'
-import { openingOutcome } from './opening-outcomes'
+import { openingLegMark, openingOutcome, openingBasketStress } from './opening-outcomes'
 
 const pair = [
   { symbol: 'NVDA', side: 'LONG', tag: 'F3_W1A_L' },
@@ -52,6 +52,17 @@ const bars = pair.flatMap(({ symbol, side }) =>
 )
 const input = { sessionDate: '2026-12-21', orders, decisionsBySymbol, bars }
 
+test('measures each hypothetical leg from its entry notional, including the short side and a stop gap', () => {
+  const [long, short] = orders
+  const longMark = openingLegMark(long, bars, input.sessionDate)!
+  const shortMark = openingLegMark(short, bars, input.sessionDate)!
+  expect(longMark.netBps).toBeCloseTo(93.77, 1)
+  expect(shortMark.netBps).toBeCloseTo(93.8, 1)
+  expect(shortMark.netBps).toBe(shortMark.netUsd)
+  const gap = bars.map((b) => (b.symbol === 'AAPL' && b.minute === 4 ? { ...b, open: 105, high: 106 } : b))
+  expect(openingLegMark(short, gap, input.sessionDate)).toBeNull()
+})
+
 test('marks the pair before W1B reranks and charges 3 bp per side plus dated fees', () => {
   const result = openingOutcome(input)
   expect(result.symbols).toEqual(['NVDA', 'AAPL'])
@@ -82,6 +93,10 @@ test('F1 holds past minute 29 and requires the hedge', () => {
     },
   }
   expect(openingOutcome(f1).netUsd).toBeCloseTo(-12.43, 5)
+  const stress = openingBasketStress(f1.orders, bars, input.sessionDate)!
+  expect(stress.hedge).toMatchObject({ netExposureBeforeUsd: 10000, netExposureAfterUsd: 0 })
+  expect(stress.sixBpsNetUsd).toBeCloseTo(-24.43, 5)
+  expect(openingBasketStress(f1.orders, [], input.sessionDate)).toBeNull()
   expect(openingOutcome({ ...f1, decisionsBySymbol: { NVDA: f1.decisionsBySymbol.NVDA } }).trades).toBe(0)
 })
 
