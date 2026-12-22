@@ -37,6 +37,13 @@ import {
 } from '@/src/execution/position-protection'
 import { protectionReleaseMachine } from '@/src/execution/protection-release'
 import { submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { be30EvaluationMachine } from '@/src/observe-composition/be30'
+import { boundCyclePhaseMachine, multiCycleSchedulerMachine } from '@/src/observe-composition/cycle-scheduler-machines'
+import {
+  bracketLegStateMachine,
+  multiSymbolProtectionCoordinatorMachine,
+  type BracketLegObservation,
+} from '@/src/observe-composition/multi-symbol-protection-machine'
 import { preparedMutationMachine, type MutationAction } from '@/src/observe-composition/mutation-lifecycle'
 import { nativeJevFixture } from '@/src/jev/native.test-support'
 import { buildLongStopTarget } from '@/src/observe-composition/position-protection.test-support'
@@ -582,3 +589,204 @@ chart(mutationPermissionMachine, {
   },
 })
 chart(submitTransmissionMachine, { events: [{ type: 'AUTHORIZED' }, { type: 'FAILED' }] })
+
+const baseBracketFacts: BracketLegObservation = {
+  openLegCount: 2,
+  hasOpenStop: true,
+  hasOpenProfit: true,
+  parentNotFilled: false,
+  hasRawOpenLegs: true,
+  rawProfitHeld: false,
+  rawAllOpenLegsHeld: false,
+  rawLegPendingCancel: false,
+  rawLegPendingReplace: false,
+  rawLegNonActivePending: false,
+  normalizedProfitPending: false,
+}
+chart(bracketLegStateMachine, {
+  events: [
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, openLegCount: 0, hasOpenStop: false, hasOpenProfit: false } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, rawProfitHeld: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, parentNotFilled: true, rawAllOpenLegsHeld: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, parentNotFilled: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, rawLegPendingCancel: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, rawLegPendingReplace: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, rawLegNonActivePending: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, hasRawOpenLegs: false, normalizedProfitPending: true } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, hasOpenStop: false } },
+    { type: 'CLASSIFY', facts: { ...baseBracketFacts, hasOpenProfit: false } },
+    { type: 'CLASSIFY', facts: baseBracketFacts },
+  ],
+  check: (before, event, after) => {
+    if (before.status === 'done') return
+    if (after.matches('WorkingPair')) {
+      assert(event.facts.openLegCount > 0)
+      assert(event.facts.hasOpenStop && event.facts.hasOpenProfit)
+      assert(!event.facts.parentNotFilled && !event.facts.rawProfitHeld)
+      assert(
+        !event.facts.rawLegPendingCancel && !event.facts.rawLegPendingReplace && !event.facts.rawLegNonActivePending,
+      )
+    }
+  },
+})
+
+const tEarly = at
+const tLate = nextAt
+chart(multiSymbolProtectionCoordinatorMachine, {
+  events: [
+    { type: 'RECOVER_MUTATION', candidate: { id: 'r1', symbol: 'AAPL', subRank: 0 } },
+    { type: 'CANCEL_WORKING', candidate: { id: 'c1', symbol: 'AAPL', subRank: 0 } },
+    {
+      type: 'LIQUIDATE',
+      candidate: {
+        id: 'l1',
+        symbol: 'AAPL',
+        subRank: 0,
+        liquidationUrgency: 0,
+        deadlineAt: tEarly,
+        hasExitTarget: true,
+      },
+    },
+    {
+      type: 'LIQUIDATE',
+      candidate: {
+        id: 'l2',
+        symbol: 'MSFT',
+        subRank: 0,
+        liquidationUrgency: 8,
+        liquidationRequired: true,
+      },
+    },
+    {
+      type: 'ARM_OR_CANCEL_PROTECTION',
+      candidate: { id: 'p0', symbol: 'AAPL', subRank: 0 },
+    },
+    {
+      type: 'ARM_OR_CANCEL_PROTECTION',
+      candidate: { id: 'p2', symbol: 'MSFT', subRank: 2 },
+    },
+    {
+      type: 'WAIT',
+      candidate: { id: 'w0', symbol: 'AAPL', subRank: 0 },
+    },
+    {
+      type: 'WAIT',
+      candidate: { id: 'w1', symbol: 'MSFT', subRank: 1, deadlineAt: tEarly },
+    },
+    {
+      type: 'WAIT',
+      candidate: { id: 'w2', symbol: 'NVDA', subRank: 1, deadlineAt: tLate },
+    },
+    { type: 'FINALIZE' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Liquidate') && (event.type === 'WAIT' || event.type === 'ARM_OR_CANCEL_PROTECTION')) {
+      assert(after.matches('Liquidate'), 'Wait or Arm must never drop Liquidate')
+    }
+    if (before.matches('RecoverMutation') && event.type !== 'FINALIZE') {
+      assert(after.matches('RecoverMutation'), 'Nothing may preempt RecoverMutation')
+    }
+  },
+})
+
+chart(be30EvaluationMachine, {
+  events: [
+    ...bools.map((eligible) => ({ type: 'PRECONDITIONS_EVALUATED' as const, eligible })),
+    ...bools.map((freshEvidence) => ({ type: 'EXCURSION_EVALUATED' as const, freshEvidence })),
+    ...bools.flatMap((expired) =>
+      bools.map((commandReady) => ({ type: 'COMMAND_EVALUATED' as const, expired, commandReady })),
+    ),
+    ...bools.flatMap((expired) => bools.map((aborted) => ({ type: 'DISPATCH_EVALUATED' as const, expired, aborted }))),
+  ],
+  check: (before, event, after) => {
+    if (before.status !== 'done' && after.matches('Triggered')) {
+      assert(before.matches('Dispatching'))
+      assert(event.type === 'DISPATCH_EVALUATED' && !event.expired && !event.aborted)
+    }
+  },
+})
+
+chart(boundCyclePhaseMachine, {
+  events: [
+    ...bools.flatMap((closeDue) =>
+      bools.flatMap((entryRequiresCloseOnlyContainment) =>
+        bools.map((hasPerLegClosure) => ({
+          type: 'START' as const,
+          closeDue,
+          entryRequiresCloseOnlyContainment,
+          hasPerLegClosure,
+        })),
+      ),
+    ),
+    ...(['Execute', 'Complete', 'WaitOrBlock'] as const).map((outcome) => ({
+      type: 'ENTRY_DRAIN_RESULT' as const,
+      outcome,
+    })),
+    ...(['Execute', 'Ready', 'Complete', 'WaitOrReconcile'] as const).flatMap((outcome) =>
+      bools.flatMap((hasCommittedClosure) =>
+        [undefined, false, true].map((needsLiquidation) => ({
+          type: 'PROTECTION_RESULT' as const,
+          outcome,
+          hasCommittedClosure,
+          ...(needsLiquidation === undefined ? {} : { needsLiquidation }),
+        })),
+      ),
+    ),
+    ...(['Close', 'LegSettled', 'CompleteOrBlock', 'Wait'] as const).map((outcome) => ({
+      type: 'CLOSURE_RESULT' as const,
+      outcome,
+    })),
+    ...(['Execute', 'WaitForClose', 'Terminalize', 'Wait'] as const).map((outcome) => ({
+      type: 'ENTRY_STEP_RESULT' as const,
+      outcome,
+    })),
+    ...(['Execute', 'CompleteOrBlock', 'Wait'] as const).map((outcome) => ({
+      type: 'CLOSE_STEP_RESULT' as const,
+      outcome,
+    })),
+  ],
+  check: (before, _event, after) => {
+    if (before.context.closeDue) {
+      assert(!after.matches('ReturnHeld'), 'closeDue=true must never downgrade to ReturnHeld (JEV_POSITION_HELD)')
+    }
+  },
+})
+
+chart(multiCycleSchedulerMachine, {
+  events: [
+    { type: 'BOUND_ACTIONABLE', id: 'a1' },
+    ...bools.flatMap((concurrentRecovery) => [
+      {
+        type: 'BOUND_WAITING' as const,
+        concurrentRecovery,
+        candidate: { id: 'bw-low', urgencyTier: 3, deadlineAt: tLate, holdWakeAt: tEarly },
+      },
+      {
+        type: 'BOUND_WAITING' as const,
+        concurrentRecovery,
+        candidate: { id: 'bw-high', urgencyTier: 0, deadlineAt: tEarly },
+      },
+    ]),
+    { type: 'BOUND_HELD', candidate: { id: 'bh-early', holdWakeAt: tEarly } },
+    { type: 'BOUND_HELD', candidate: { id: 'bh-none' } },
+    { type: 'BOUND_SCAN_DONE' },
+    ...bools.flatMap((hasExpiredUnbound) =>
+      bools.flatMap((hasActiveUnbound) =>
+        bools.flatMap((concurrentMode) =>
+          bools.map((mutationCapable) => ({
+            type: 'SELECT_UNBOUND' as const,
+            hasExpiredUnbound,
+            hasActiveUnbound,
+            concurrentMode,
+            mutationCapable,
+          })),
+        ),
+      ),
+    ),
+  ],
+  check: (before, event, after) => {
+    if (before.matches('EvaluatingUnbound') && event.type === 'SELECT_UNBOUND' && event.hasExpiredUnbound) {
+      assert(after.matches('TerminalizeExpiredUnbound'), 'Expired unbound cycles must never be stranded')
+    }
+  },
+})
