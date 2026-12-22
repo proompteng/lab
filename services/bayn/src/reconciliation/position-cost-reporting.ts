@@ -3,7 +3,7 @@ import type { AccountingTransaction } from '../accounting/schema'
 import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { accountTradingDate } from '../time'
 import { OrderSide } from '../execution/contracts'
-import type { ProjectedPosition } from '../simulation-reconciliation/broker-model'
+import type { ProjectedPosition } from './broker-model'
 import { compareCodePoint } from '../compare'
 
 type CoinAccrual = Extract<FeeAccrual, { readonly kind: 'COIN' }>

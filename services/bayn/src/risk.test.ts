@@ -26,7 +26,7 @@ import {
   type Intent,
   type ReferenceIntent,
 } from './execution/contracts'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { utcInstantFromEpochMillis } from './time'
 import {
   accountLossMicros,

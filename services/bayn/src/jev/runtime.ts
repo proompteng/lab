@@ -70,7 +70,7 @@ import {
 } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { compareIntradayInstants } from '../market-data/intraday/time'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'

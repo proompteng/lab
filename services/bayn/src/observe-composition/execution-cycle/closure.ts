@@ -2,6 +2,7 @@ import { Effect, Option, Result } from 'effect'
 
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
+import { compareCodePoint } from '../../compare'
 import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
 import { makeExecutionCycleClosure, type ExecutionCycleClosure } from '../../db/execution-cycle-closure'
@@ -423,7 +424,7 @@ export const ensureExecutionCycleClosure = <R>({
           BigInt(position.quantityAtoms) !== 0n && (ownedSymbols === undefined || ownedSymbols.has(position.symbol)),
       )
       .map((position) => position.symbol)
-      .toSorted((left, right) => left.localeCompare(right))
+      .toSorted((left, right) => compareCodePoint(left, right))
     const reusableExitTarget =
       scopedTarget !== undefined
         ? scopedFlat

@@ -42,7 +42,7 @@ import {
 } from '../jev/v47-equity-policy'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus } from '../target-planner/model'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'

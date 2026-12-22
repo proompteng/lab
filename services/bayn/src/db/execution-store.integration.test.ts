@@ -74,8 +74,8 @@ import {
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import type { Observed, StableBrokerSnapshot } from '../simulation-reconciliation/broker-reconciler-model'
-import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-reconciler-model'
+import { persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,

@@ -42,8 +42,9 @@ import { capitalProjectionMachine, runtimeHealthMachine } from '@/src/runtime-st
 import { brokerObservationOwnerMachine } from '@/src/restate/restate-broker-observations'
 import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/restate/restate-execution-controller'
 import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
-import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
-import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
+import { brokerContainmentMachine } from '@/src/reconciliation/broker-containment'
+import { reconciliationPassMachine } from '@/src/reconciliation/broker-reconciler-program'
+import { jevEntryObservationMachine, jevPositionManagementMachine } from '@/src/jev/entry-observation-machine'
 import { stagedInferenceBatchMachine } from '@/src/jev/staged-inference-batch-machine'
 import { closingDecisionSourceMachine } from '@/src/observe-composition/closing-decision-source-machine'
 import { xenonPrewarmMachine } from '@/src/observe-composition/xenon-prewarm-machine'
@@ -89,8 +90,8 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Durable authority generation', 'execution/capital-grant-algebra.ts', authorityGenerationMachine],
   ['Runtime authority driver', 'composition/generation-cycle.ts', runtimeAuthorityDriverMachine],
   ['Broker connection', 'broker/connection.ts', brokerConnectionMachine],
-  ['Broker failure containment', 'simulation-reconciliation/broker-containment.ts', brokerContainmentMachine],
-  ['Reconciliation pass', 'simulation-reconciliation/broker-reconciler-program.ts', reconciliationPassMachine],
+  ['Broker failure containment', 'reconciliation/broker-containment.ts', brokerContainmentMachine],
+  ['Reconciliation pass', 'reconciliation/broker-reconciler-program.ts', reconciliationPassMachine],
   ['Deployment activation', 'restate/restate-execution-controller.ts', deploymentActivationMachine],
   ['Controller tick retry', 'restate/restate-execution-controller.ts', controllerTickRetryMachine],
   ['Broker observation owner', 'restate/restate-broker-observations.ts', brokerObservationOwnerMachine],
@@ -104,6 +105,8 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Broker capture lifecycle', 'composition/broker-observation-runtime.ts', brokerCaptureLifecycleMachine],
   ['Alpaca read attempt', 'broker/alpaca/http.ts', alpacaReadAttemptMachine],
   ['Alpaca HTTP pool health', 'broker/alpaca/http.ts', httpPoolHealthMachine],
+  ['Jev entry observation', 'jev/entry-observation-machine.ts', jevEntryObservationMachine],
+  ['Jev position management', 'jev/entry-observation-machine.ts', jevPositionManagementMachine],
   ['Staged inference batch', 'jev/staged-inference-batch-machine.ts', stagedInferenceBatchMachine],
   ['Closing decision source', 'observe-composition/closing-decision-source-machine.ts', closingDecisionSourceMachine],
   ['Xenon pre-open prewarm', 'observe-composition/xenon-prewarm-machine.ts', xenonPrewarmMachine],

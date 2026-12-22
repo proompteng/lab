@@ -7,7 +7,7 @@ import { Context, Effect, Result, Schema } from 'effect'
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
 import { createInternalFlag } from '../internal-brand'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 
 import {
   AccountSnapshotSchema,
@@ -21,7 +21,7 @@ import {
   ReconciliationSchema,
   ReconciliationStatus,
 } from '../execution/contracts'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { defaultXenonIntradayCorePolicy as xenon } from '../strategy/xenon-intraday-core/policy'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'

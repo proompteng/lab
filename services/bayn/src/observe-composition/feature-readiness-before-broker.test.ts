@@ -90,9 +90,9 @@ import { StreamingIntradayMarketDataLive } from '../market-data/streaming/servic
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { strictParseOptions } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { readReconciliationSnapshot } from '../simulation-reconciliation/broker-history'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { readReconciliationSnapshot } from '../reconciliation/broker-history'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import {
   cycleStoreFixture,

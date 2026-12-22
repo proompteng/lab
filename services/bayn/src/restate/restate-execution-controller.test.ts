@@ -25,7 +25,7 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { decisionBuildError, reconciliationRunnerError } from '../observe-composition/decision-builder'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { OperationalError } from '../errors'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,

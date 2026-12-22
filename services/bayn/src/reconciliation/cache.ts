@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import type { FeeActivity } from '../broker/alpaca/model'
 import type { Fill } from '../execution/contracts'
-import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
+import type { Observed } from './broker-reconciler-model'
 
 const U32_MAX = 4_294_967_295
 const U128_MAX = 340_282_366_920_938_463_463_374_607_431_768_211_455n

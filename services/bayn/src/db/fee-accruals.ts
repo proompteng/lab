@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 import { FeeAccrualSchema, prepareFeeAccrual } from '../accounting/fee-accrual'
+import { compareCodePoint } from '../compare'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { JournalService } from '../ledger'
 import { IsoDateSchema, Sha256Schema, strictParseOptions } from '../schemas'
@@ -148,7 +149,9 @@ export const feeAccrualCohortSettled = (
 export const cashAccrualReportingOffsetMicros = (records: readonly (typeof StoredAccrual.Type)[]): string => {
   const latest = records
     .filter((record) => record.posted && record.data.kind === 'CASH' && !feeAccrualCohortSettled(record, records))
-    .toSorted((a, b) => a.data.observedAt.localeCompare(b.data.observedAt) || a.accrual_id.localeCompare(b.accrual_id))
+    .toSorted(
+      (a, b) => compareCodePoint(a.data.observedAt, b.data.observedAt) || compareCodePoint(a.accrual_id, b.accrual_id),
+    )
     .at(-1)
   if (latest === undefined || latest.data.kind !== 'CASH') return '0'
   return (

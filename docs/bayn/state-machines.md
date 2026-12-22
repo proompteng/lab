@@ -16,7 +16,7 @@ lifetimes. Restate owns its invocation journal and delayed delivery. A statechar
 | Position protection and release        | [Protection](../../services/bayn/src/execution/position-protection.ts) distinguishes absent, armed BRACKET/OCO/STOP_LIMIT, orphaned, overlapping, unknown, and canceling evidence. Only bounded inventory without conflicting protection can arm or liquidate. An unconfirmed IEX stop cannot unarm healthy native coverage. A bracket can re-anchor only on bounded, fill-anchored exposure without an exit latch. [Release](../../services/bayn/src/execution/protection-release.ts) requires posted inventory, the exact canceled group, and fresh unchanged account evidence before returning a residual proof. A fresh observation, not a command result, proves the next protection state. |
 | Controller ownership, wake, and status | [Controller](../../services/bayn/src/execution/controller.ts) gates transitions on epoch, sequence, plan, and source. [Wake scheduling](../../services/bayn/src/execution/controller-wake.ts) permits one acceleration per sequence and retains the original market eligibility boundary. [Status readback](../../services/bayn/src/execution/controller-status.ts) distinguishes applied, exact replay, superseded, and conflicting commits. The PostgreSQL compare-and-set and Restate idempotency keys still apply.                                                                                                                                                                           |
 | Runtime and capital readiness          | [Runtime](../../services/bayn/src/runtime-state.ts) classifies health and tests serving readiness separately. A retained FAILED projection cannot be revived by a probe. Capital readback updates status and broker eligibility together; neither grants execution authority. [Durable authority](../../services/bayn/src/execution/capital-grant-algebra.ts) models initialization, OBSERVE rotation, and exact grant replay. Existing restrictions, grant bindings, and writer fences still govern mutations.                                                                                                                                                                                  |
-| Broker connection and containment      | [Connection](../../services/bayn/src/broker/connection.ts) distinguishes an unreadable broker, a readable wrong account, and a bound account without permission. [Containment](../../services/bayn/src/simulation-reconciliation/broker-containment.ts) preserves authority for interruption-only or retryable broker-read failures; other failures request a fenced restriction.                                                                                                                                                                                                                                                                                                                |
+| Broker connection and containment      | [Connection](../../services/bayn/src/broker/connection.ts) distinguishes an unreadable broker, a readable wrong account, and a bound account without permission. [Containment](../../services/bayn/src/reconciliation/broker-containment.ts) preserves authority for interruption-only or retryable broker-read failures; other failures request a fenced restriction.                                                                                                                                                                                                                                                                                                                |
 
 ### Other state-like flows reviewed
 
@@ -833,7 +833,7 @@ stateDiagram-v2
 
 ### Broker failure containment
 
-[Machine source](../../services/bayn/src/simulation-reconciliation/broker-containment.ts)
+[Machine source](../../services/bayn/src/reconciliation/broker-containment.ts)
 
 ```mermaid
 stateDiagram-v2
@@ -847,7 +847,7 @@ stateDiagram-v2
 
 ### Reconciliation pass
 
-[Machine source](../../services/bayn/src/simulation-reconciliation/broker-reconciler-program.ts)
+[Machine source](../../services/bayn/src/reconciliation/broker-reconciler-program.ts)
 
 ```mermaid
 stateDiagram-v2
@@ -1235,6 +1235,66 @@ stateDiagram-v2
     IsolatedPoisoned --> IsolatedActive: REBUILD_ISOLATED
     IsolatedPoisoned --> Closed: CLOSE
     Closed --> [*]
+```
+
+### Jev entry observation
+
+[Machine source](../../services/bayn/src/jev/entry-observation-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Observing
+    Observing --> DecisionReady: RESUMED_COMPLETED_BATCH / assignResumedCompleted
+    Observing --> Expired: RESUMED_BATCH_EXPIRED / assignExpired
+    Observing --> Expired: ADMISSION_WINDOW_EXPIRED / assignUnconsumedAdmissionExpired
+    Observing --> NoEntry: NO_ELIGIBLE_CANDIDATE
+    Observing --> BatchAdmitted: BATCH_ADMITTED / assignBatchAdmitted
+    BatchAdmitted --> AwaitingDeferredProvider: DISPATCH_DEFERRED [isDeferredAdmission]
+    BatchAdmitted --> Evaluating: DISPATCH_LOCAL_EVALUATION [isClaimedLocalAdmission]
+    BatchAdmitted --> DecisionReady: USE_ALREADY_COMPLETED [isAlreadyCompletedAdmission]
+    BatchAdmitted --> Expired: BATCH_EXPIRED / assignExpired
+    AwaitingDeferredProvider --> DecisionReady: DEFERRED_RESULT_READY
+    AwaitingDeferredProvider --> NoEntry: DEFERRED_RESULT_NO_ENTRY
+    AwaitingDeferredProvider --> Expired: BATCH_EXPIRED / assignExpired
+    Evaluating --> DecisionReady: EVALUATION_COMPLETED
+    Evaluating --> NoEntry: EVALUATION_NO_ENTRY
+    Evaluating --> Expired: BATCH_EXPIRED / assignExpired
+    Expired --> Observing: START_FRESH_OBSERVATION [canRestartFreshObservation] / resetForFreshObservation
+    Expired --> NoEntry: OBSERVATION_WINDOW_CLOSED
+    DecisionReady --> [*]
+    NoEntry --> [*]
+```
+
+### Jev position management
+
+[Machine source](../../services/bayn/src/jev/entry-observation-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Holding
+    Holding --> ExitRequired: PROTECTION_RELEASED / assignProtectionReleasedExit
+    Holding --> ExitRequired: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceFresh] / assignMaximumHoldExit
+    Holding --> WaitingReconciliation: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceStale] / assignMaximumHoldAwaitingReconciliation
+    Holding --> EvaluatingExit: BEGIN_EXIT_EVALUATION / assignBeginExitEvaluation
+    EvaluatingExit --> ExitRequired: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceFresh] / assignMaximumHoldExit
+    EvaluatingExit --> WaitingReconciliation: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceStale] / assignMaximumHoldAwaitingReconciliation
+    EvaluatingExit --> ExitRequired: PROTECTIVE_STOP_CROSSED / assignProtectiveStopExit
+    EvaluatingExit --> ExitRequired: PROFIT_TARGET_CROSSED / assignProfitTargetExit
+    EvaluatingExit --> ExitRequired: XENON_PHASE_CLOSE_DUE / assignXenonPhaseCloseExit
+    EvaluatingExit --> ExitRequired: XENON_REBALANCE_TRIGGERED / assignXenonRebalanceExit
+    EvaluatingExit --> ExitRequired: REGIME_FLIP_DETECTED [isFreshSnapshotForRegimeFlip] / assignRegimeFlipExit
+    EvaluatingExit --> WaitingSnapshotStale: REGIME_FLIP_DETECTED [isStaleSnapshotForRegimeFlip] / assignSnapshotStale
+    EvaluatingExit --> WaitingSnapshotStale: SNAPSHOT_STALE / assignSnapshotStale
+    EvaluatingExit --> ExitRequired: POSITION_HELD [isHeldWhileMaximumHoldDueAndFreshBroker] / assignMaximumHoldExit
+    EvaluatingExit --> WaitingReconciliation: POSITION_HELD [isHeldWhileMaximumHoldDueAndStaleBroker] / assignMaximumHoldAwaitingReconciliation
+    EvaluatingExit --> Held: POSITION_HELD [isHeldBeforeMaximumHold]
+    WaitingSnapshotStale --> ExitRequired: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceFresh] / assignMaximumHoldExit
+    WaitingSnapshotStale --> WaitingReconciliation: MAXIMUM_HOLD_DUE [isEventBrokerEvidenceStale] / assignMaximumHoldAwaitingReconciliation
+    WaitingSnapshotStale --> ExitRequired: XENON_REBALANCE_TRIGGERED / assignXenonRebalanceExit
+    WaitingSnapshotStale --> EvaluatingExit: SNAPSHOT_RECOVERED / assignSnapshotRecovered
+    WaitingReconciliation --> ExitRequired: BROKER_RECONCILED / assignMaximumHoldExit
+    Held --> [*]
+    ExitRequired --> [*]
 ```
 
 ### Staged inference batch

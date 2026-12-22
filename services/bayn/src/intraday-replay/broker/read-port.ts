@@ -14,7 +14,7 @@ import { alpacaOrderStatusToContract, contractAccountStatusToAlpaca } from '../.
 import { compareCodePoint } from '../../compare'
 import { AccountStatus, OrderStatus } from '../../execution/contracts'
 import { strictParseOptions } from '../../schemas'
-import { readStableBrokerSnapshot } from '../../simulation-reconciliation/broker-history'
+import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
 import { newYorkDateFromEpochMillis } from '../../time'
 import {
   ReplayBrokerFailure,
@@ -173,7 +173,7 @@ export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerVal
               (query?.after === undefined || order.createdAt > query.after) &&
               (query?.until === undefined || order.createdAt < query.until),
           )
-          .toSorted((a, b) => (query?.direction === 'asc' ? 1 : -1) * a.createdAt.localeCompare(b.createdAt))
+          .toSorted((a, b) => (query?.direction === 'asc' ? 1 : -1) * compareCodePoint(a.createdAt, b.createdAt))
         const selected = orders.slice(0, query?.limit ?? 500)
         return yield* evidence(
           query?.status === 'open'
@@ -195,7 +195,7 @@ export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerVal
           .toSorted(
             (a, b) =>
               (query?.direction === 'asc' ? 1 : -1) *
-              (a.transactionTime.localeCompare(b.transactionTime) || a.activityId.localeCompare(b.activityId)),
+              (compareCodePoint(a.transactionTime, b.transactionTime) || compareCodePoint(a.activityId, b.activityId)),
           )
         const start =
           query?.pageToken === undefined ? 0 : values.findIndex((fill) => fill.activityId === query.pageToken) + 1
@@ -219,7 +219,7 @@ export const makeBrokerReadPort = (env: ReplayBrokerEnv, valuationOps: BrokerVal
           .toSorted(
             (a, b) =>
               (query?.direction === 'asc' ? 1 : -1) *
-              (a.date.localeCompare(b.date) || a.activityId.localeCompare(b.activityId)),
+              (compareCodePoint(a.date, b.date) || compareCodePoint(a.activityId, b.activityId)),
           )
         const start =
           query?.pageToken === undefined ? 0 : values.findIndex((fee) => fee.activityId === query.pageToken) + 1

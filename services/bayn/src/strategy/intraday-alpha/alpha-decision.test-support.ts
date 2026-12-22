@@ -42,7 +42,7 @@ import { buildMutationShadowCycleDecision } from '../../observe-composition/deci
 import { prepareObserveStartup } from '../../observe-composition/startup'
 import { IsoDateSchema } from '../../schemas'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../../shadow-decision'
-import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { shortEntryBrokerReads } from '../../testing/entry-broker-reads.test-support'
 import { fixtureRuntime } from '../../testing/runtime-fixtures'
 import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy, makePureEtfPolicy } from './policy'

@@ -51,7 +51,7 @@ import {
   UtcInstantSchema as UtcInstant,
   strictParseOptions,
 } from '../../schemas'
-import type { IntentExpectation } from '../../simulation-reconciliation/broker-model'
+import type { IntentExpectation } from '../../reconciliation/broker-model'
 import { withObservedStage } from '../../telemetry'
 import type { BrokerFeeAccounting } from '../broker-fees'
 import type { CashSettlementAccounting } from '../cash-settlements'
