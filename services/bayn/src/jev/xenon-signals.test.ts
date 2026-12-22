@@ -75,6 +75,31 @@ describe('v58 Xenon completed-minute signals', () => {
     expect(Result.getOrThrow(xenonOrders(fixture(29)))).toEqual([])
   })
 
+  test('selects the next eligible F1 hedge without changing the directional legs or originating features', () => {
+    const original = fixture(1)
+    const baseline = Result.getOrThrow(xenonEntryOrdersWithFeatures(original))
+    const observation = {
+      ...original,
+      snapshot: { ...original.snapshot, bars: [...original.snapshot.bars].reverse() },
+    }
+    const ranked = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(observation, { eligibleF1Hedge: (order) => order.symbol !== 'AAPL' }),
+    )
+    expect(ranked[0]?.order).toMatchObject({ symbol: 'AMZN', side: 'SHORT', tag: 'F1_MEGA_HEDGE' })
+    expect(ranked[1]?.mac).toBe(baseline[1]?.mac)
+    expect(ranked.slice(1)).toEqual(baseline.slice(1))
+  })
+
+  test('withholds F1 without an eligible hedge through grace and leaves other sleeves alone', () => {
+    const options = { graceMinutes: 2, eligibleF1Hedge: () => false } as const
+    for (const minute of [1, 2, 3]) {
+      expect(Result.getOrThrow(xenonEntryOrders(fixture(minute), options))).toEqual([])
+    }
+    for (const other of [fixture(1, false), fixture(29), fixture(180)]) {
+      expect(Result.getOrThrow(xenonEntryOrders(other, options))).toEqual(Result.getOrThrow(xenonEntryOrders(other)))
+    }
+  })
+
   test('reranks W1A positions for W1B and keeps the exit separate from the ETF entry', () => {
     const opening = Result.getOrThrow(xenonEntryOrders(fixture(1, false)))
     expect(opening.map((o) => o.tag)).toEqual(['F3_W1A_L', 'F3_W1A_L', 'F3_W1A_S', 'F3_W1A_S'])

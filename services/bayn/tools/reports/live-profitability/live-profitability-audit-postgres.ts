@@ -7,7 +7,7 @@ import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
-import { verifyPerformanceDecisionJson } from '@/src/forward-performance/postgres/projection'
+import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
 import type { V53ExitPlan } from '@/src/forward-performance/v53-ct50-shadow'
 import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from '@/src/jev/alpha-gates'
@@ -27,6 +27,7 @@ import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
+import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { planXenonProtectiveBracket, usdToMicros } from '@/src/strategy/xenon-intraday-core/signals'
@@ -36,7 +37,7 @@ import {
   jevAuditSleeve,
   type AuditSkippedEntry,
 } from '@/tools/reports/live-profitability/evidence'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { morningV59, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 // A different deflate implementation changes chart bytes and leaves verified trades unattributed.
 export const auditRuntimeIssue =
@@ -70,6 +71,22 @@ const DecisionRef = Schema.Struct({
   created_at: Schema.Date,
 })
 const DecisionRow = Schema.Struct({ ...DecisionRef.fields, document_json: CycleDecisionJsonRow.fields.document_json })
+const decodeDecisionJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown))
+const isMorningV59 = Schema.is(
+  Schema.Struct({
+    bindings: Schema.Struct({ strategyProtocolHash: Schema.Literal(morningV59.strategyProtocol) }),
+  }),
+)
+
+const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_json }: typeof DecisionRow.Type) => {
+  const decoded = decodeDecisionJson(document_json)
+  if (Result.isFailure(decoded)) return undefined
+  const document = decoded.success
+  if (isMorningV59(document))
+    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, morningV59.protocol))
+  return verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]?.document
+}
+
 const ControllerRef = Schema.Struct({ id: Id, version: Id })
 const ControllerPass = Session.fields.controller.value
 const ControllerRow = Schema.Struct({
@@ -135,7 +152,7 @@ const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string,
       SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at,c.strategy_protocol_hash
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
-        AND c.strategy_protocol_hash IN (${jevPrograms.JEV_V58.strategyProtocol}, ${jevPrograms.JEV_V59.strategyProtocol})
+        AND c.strategy_protocol_hash=ANY(${xenonStrategyProtocols}::text[])
     ),
     no_trade_protocols AS (
       SELECT DISTINCT ON (c.strategy_protocol_hash)
@@ -527,9 +544,7 @@ const readDecisions = (
       for (const row of rows) {
         if (!pending.delete(decisionIdentity(row)))
           return yield* new AuditScopeError({ message: `Retained decision identity changed during audit for ${date}` })
-        const { cycle_id, decision_hash, document_json, created_at } = row
-        const document = verifyPerformanceDecisionJson({ cycle_id, decision_hash, document_json, created_at })
-          .verifiedRows[0]?.document
+        const document = verifyAuditDecision(row)
         if (
           document?.mode !== legacyExecutionAuthorityToken ||
           document.contentHash !== row.decision_hash ||

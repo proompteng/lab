@@ -79,6 +79,7 @@ export type XenonGraceMinutes = 0 | 2
 
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
+  readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
 }
 
 export interface XenonCandidateFeatureContext {
@@ -484,7 +485,14 @@ const evaluateXenonPlan = (
       val0: valid(0),
     }
     planner.onBar(0, { ...opening, totalMinutes, positions: [] })
-    const first = planner.onBar(1, { ...opening, ...current(1), positions: [] })
+    const first = planner.onBar(1, {
+      ...opening,
+      ...current(1),
+      positions: [],
+      ...(originatingMinute === 1 && options?.eligibleF1Hedge !== undefined
+        ? { eligibleF1Hedge: options.eligibleF1Hedge }
+        : {}),
+    })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
       fullOriginatingOrders = first

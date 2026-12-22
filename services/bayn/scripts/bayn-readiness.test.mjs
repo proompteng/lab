@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { readiness } from './bayn-readiness.mjs'
+import { readiness, shadowEvidence } from './bayn-readiness.mjs'
 
 const image = 'registry.ide-newton.ts.net/lab/'
 const digest = 'sha256:' + 'a'.repeat(64)
@@ -56,26 +56,86 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
     sessionCount: 10,
     symbolCount: 17,
   }
+  const scheduled = Date.parse(sessionOpen) - 50 * 60_000
+  const job = 'bayn-jev-rehearsal-' + scheduled / 60_000
+  const pod = job + '-abcde'
+  metrics.push(
+    series('kube_cronjob_status_last_schedule_time', scheduled / 1000),
+    series('kube_job_owner', 1, {
+      job_name: job,
+      owner_name: 'bayn-jev-rehearsal',
+      owner_kind: 'CronJob',
+      owner_is_controller: 'true',
+    }),
+    series('kube_job_status_start_time', scheduled / 1000 + 10, { job_name: job }),
+    series('kube_job_status_succeeded', 1, { job_name: job }),
+    series('kube_pod_info', 1, { pod, created_by_kind: 'Job', created_by_name: job }),
+  )
   const stream = { pod: 'bayn-execution-controller-1' }
   const probe = { check: 'bayn-jev-rehearsal', status: 'PASS', revision, durationMs: 620 }
+  const receipt = { pod, at: scheduled + 15_000 }
   const query = async (url) =>
     Response.json({
       status: 'success',
       data: {
-        result: String(url).includes('bayn-jev-rehearsal')
-          ? [{ values: [[String(BigInt(now - 60_000) * 1_000_000n), JSON.stringify(probe)]] }]
-          : String(url).includes('loki')
+        result:
+          String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')
             ? [
                 {
-                  stream,
-                  values: [['123', JSON.stringify({ annotations: history })]],
+                  stream: { pod: receipt.pod },
+                  values: [[String(BigInt(receipt.at) * 1_000_000n), JSON.stringify(probe)]],
                 },
               ]
-            : metrics,
+            : String(url).includes('loki')
+              ? [
+                  {
+                    stream,
+                    values: [['123', JSON.stringify({ annotations: history })]],
+                  },
+                ]
+              : metrics,
       },
     })
-  return { now, manifests, revision, metrics, history, stream, probe, query, scheduled: true }
+  return { now, manifests, revision, metrics, history, stream, probe, receipt, query, scheduled: true }
 }
+
+test('a manual Jev run cannot pass for the automatic rehearsal', async () => {
+  const s = sample()
+  s.receipt.pod = 'bayn-jev-rehearsal-manual-abcde'
+  await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
+  expect(await readiness({ ...s, scheduled: false })).toMatchObject({
+    status: 'READY',
+    providerTransport: { scheduled: false },
+  })
+})
+
+test('scheduled Jev requires the exact owner, successful job, start time and matching pod', async () => {
+  for (const name of [
+    'kube_job_owner',
+    'kube_job_status_start_time',
+    'kube_job_status_succeeded',
+    'kube_cronjob_status_last_schedule_time',
+  ]) {
+    const s = sample()
+    s.metrics.find((row) => row.metric.__name__ === name).value[1] = '0'
+    await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
+  }
+  const s = sample()
+  s.metrics.find((row) => row.metric.__name__ === 'kube_job_owner').metric.owner_name = 'another-probe'
+  await expect(readiness(s)).rejects.toThrow(/scheduled Jev/)
+  const early = sample()
+  early.receipt.at -= 10_000
+  await expect(readiness(early)).rejects.toThrow(/scheduled Jev/)
+  const late = sample()
+  late.receipt.at += 120_000
+  await expect(readiness(late)).rejects.toThrow(/scheduled Jev/)
+  const missingOwner = sample()
+  missingOwner.metrics.splice(
+    missingOwner.metrics.findIndex((row) => row.metric.__name__ === 'kube_job_owner'),
+    1,
+  )
+  await expect(readiness(missingOwner)).rejects.toThrow(/scheduled Jev/)
+})
 
 test('exchange session follows the broker calendar on both sides of DST and holidays', async () => {
   for (const open of ['2026-12-22T14:30:00Z', '2026-07-01T13:30:00Z']) {
@@ -148,4 +208,82 @@ test('draining Restate pods cannot supply warm history or replace a current work
     1,
   )
   await expect(readiness(missing)).rejects.toThrow(/current BAYN workers/)
+})
+
+function shadows() {
+  const open = Date.parse('2026-12-22T14:30:00Z')
+  const session = '2026-12-22'
+  const hash = 'a'.repeat(64)
+  const v4 = {
+    fault: null,
+    session,
+    openAt: new Date(open).toISOString(),
+    nextTickAt: new Date(open + 60_000).toISOString(),
+    warmedUpBeforeOpen: true,
+    baselineHash: hash,
+    latestReceipt: { date: session, auditComplete: true },
+  }
+  const intraday = {
+    fault: null,
+    day: { session, openMs: open },
+    next: open + 60_000,
+    historyHash: hash,
+    latest: session,
+  }
+  const results = { session, complete: true, comparison: { matched: 0, eligible: 0 } }
+  const v4Receipt = { date: session, evaluationComplete: true, auditComplete: true, warmedUpBeforeOpen: true }
+  const query = async (url) => {
+    if (url.includes('mimir')) return sample().query(url)
+    if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
+    if (url.includes('BaynV4Shadow')) return Response.json(v4)
+    if (url.endsWith('/results')) return Response.json(results)
+    return Response.json(intraday)
+  }
+  return { query, v4, v4Receipt, intraday, results, open, now: open - 9 * 60_000 }
+}
+
+test('shadow warnings stay separate from execution and respect both warmup times', async () => {
+  const s = shadows()
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'READY', intraday: 'READY' })
+  s.intraday.historyHash = null
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'READY', intraday: 'LATE_WARMUP' })
+  expect(await shadowEvidence({ ...s, now: s.open - 17 * 60_000 })).toMatchObject({ v4: 'READY', intraday: 'NOT_DUE' })
+  s.v4.fault = { stage: 'calendar' }
+  expect(await shadowEvidence({ ...s, now: s.open - 45 * 60_000 })).toMatchObject({
+    v4: 'FAULT_calendar',
+    intraday: 'NOT_DUE',
+  })
+  expect(await shadowEvidence({ ...s, now: s.open - 86400000 })).toMatchObject({ status: 'CLOSED' })
+})
+
+test('post-close checks accept complete zero-trade results and detect stale receipts and missing audits', async () => {
+  const s = shadows()
+  s.now = s.open + 11 * 3_600_000
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'COMPLETE', intraday: 'COMPLETE' })
+  s.v4.latestReceipt.date = '2026-12-18'
+  s.results.comparison = null
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'STALE_RECEIPT', intraday: 'INCOMPLETE' })
+  s.intraday.latest = null
+  expect(await shadowEvidence(s)).toMatchObject({ intraday: 'STALE_RECEIPT' })
+})
+
+test('a successful V4 audit cannot conceal a session without decision evaluations', async () => {
+  const s = shadows()
+  s.v4Receipt.evaluationComplete = false
+  expect(await shadowEvidence({ ...s, now: s.open + 11 * 3_600_000 })).toMatchObject({
+    status: 'WARNING',
+    v4: 'INCOMPLETE',
+    intraday: 'COMPLETE',
+  })
+})
+
+test('missing broker telemetry cannot hide a shadow calendar fault', async () => {
+  const s = shadows()
+  s.v4.fault = { stage: 'calendar' }
+  const query = (url) => (url.includes('mimir') ? Promise.reject(new Error('offline')) : s.query(url))
+  expect(await shadowEvidence({ ...s, query })).toMatchObject({
+    status: 'WARNING',
+    v4: 'FAULT_calendar',
+    intraday: 'UNVERIFIED_SESSION',
+  })
 })

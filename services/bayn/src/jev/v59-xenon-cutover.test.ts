@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Clock, Effect, Layer, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { prepareOpeningHedge, replayOpeningHedge } from '../../tools/jev/opening-hedge'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
@@ -54,11 +55,16 @@ import {
   type V59XenonJevResponse,
 } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard, XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS } from './xenon-orders'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 
 const makeV59Fixture = (options?: {
+  readonly blockedOpening?: boolean
+  readonly staleQuote?: string
+  readonly missingQuote?: string
+  readonly stoppedShort?: string
+  readonly quoteOverrides?: Record<string, { bidPrice?: number; askPrice?: number; bidSize?: number; askSize?: number }>
   readonly previousBucket?: boolean
   readonly minute?: number
   readonly shortAllowed?: boolean
@@ -143,6 +149,15 @@ const makeV59Fixture = (options?: {
   const { snapshot, query: signalQuery } = streamingFixtureFromRaw(
     {
       ...raw,
+      quotes: raw.quotes
+        .filter((q) => q.symbol !== options?.missingQuote)
+        .map((quote) => ({
+          ...quote,
+          ...options?.quoteOverrides?.[quote.symbol],
+          ...(quote.symbol === options?.staleQuote
+            ? { eventAt: new Date(Date.parse(observedAt) - 60_000).toISOString() }
+            : {}),
+        })),
       trades: options?.previousBucket
         ? [
             ...raw.trades.map((trade) => ({
@@ -155,10 +170,22 @@ const makeV59Fixture = (options?: {
               sourceOffset: String(Number(trade.sourceOffset) + raw.trades.length),
             })),
           ]
-        : raw.trades,
+        : raw.trades.map((trade) => {
+            if (!options?.blockedOpening) return trade
+            if (trade.symbol === 'NFLX') return { ...trade, price: 60.03 }
+            if (trade.symbol === 'TSLA') return { ...trade, price: 395.56 }
+            return trade
+          }),
       bars: raw.bars.map((bar) => ({
         ...bar,
         close: Date.parse(bar.eventAt) === openMs + (minute - 30) * 60_000 ? 100 : 100.2,
+        ...(options?.blockedOpening && bar.symbol === 'NFLX'
+          ? { open: 60.1, high: 60.3, low: 59.8, close: 60.03, vwap: 60.03 }
+          : {}),
+        ...(options?.blockedOpening && bar.symbol === 'TSLA'
+          ? { open: 395.56, high: 395.6, low: 395.1, close: 395.56, vwap: 395.56 }
+          : {}),
+        ...(options?.blockedOpening && bar.symbol === 'AMZN' ? { open: 100.1 } : {}),
         ...(options?.barVolume === undefined ? {} : { volume: options.barVolume }),
       })),
     },
@@ -173,6 +200,14 @@ const makeV59Fixture = (options?: {
     trending,
   )
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+  if (options?.stoppedShort !== undefined)
+    portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...portfolio,
+        sessionStoppedSides: [{ symbol: options.stoppedShort, side: 'SHORT', stoppedAt: observedAt }],
+      }),
+    )
+  if (options?.blockedOpening) for (const day of xenonHistory) day.symbols['SMH'].rangeBps = 150
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -207,7 +242,8 @@ const runV59BatchWithStubClient = async (
         evaluateCalls += 1
         const requestHash = Result.getOrThrow(canonicalHashV1Result(req))
         const match = requestByHash.get(requestHash)
-        const symbol = match?.symbol ?? String((req as { state?: Record<string, unknown> }).state?.['symbol'] ?? '')
+        const stateSymbol = (req as { state?: Record<string, unknown> }).state?.['symbol']
+        const symbol = match?.symbol ?? (typeof stateSymbol === 'string' ? stateSymbol : '')
         const response = yield* respond(symbol, req as V59XenonJevRequest)
         const responseHash = Result.getOrThrow(canonicalHashV1Result(response))
         const now = yield* Clock.currentTimeMillis
@@ -320,6 +356,148 @@ const runV59BatchWithStubClient = async (
   return { prepared, plan, batchResult, decidedAt }
 }
 
+describe('offline F1 hedge research', () => {
+  // Preserve the two failed quotes from 2026-12-21 with synthetic, ranked bars.
+  const blocked = () =>
+    makeV59Fixture({
+      barVolume: 5000,
+      blockedOpening: true,
+      quoteOverrides: {
+        NFLX: { bidPrice: 58.71, askPrice: 61.35 },
+        TSLA: { bidPrice: 381.13, askPrice: 410 },
+      },
+    })
+  test('reproduces the missing short and selects the first funded replacement before Jev', async () => {
+    const fixture = blocked()
+    const { observation } = fixture
+    const originalHashes = new Map<string, string>()
+    const original = await runV59BatchWithStubClient(fixture, (symbol, request) => {
+      originalHashes.set(symbol, Result.getOrThrow(canonicalHashV1Result(request)))
+      return Effect.succeed(makeV59Response(request))
+    })
+    expect(original.plan.candidates.find((c) => c.symbol === 'NFLX')).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.Spread,
+    })
+    expect([...originalHashes.keys()].sort()).toEqual(['NVDA', 'QQQ', 'SMH'])
+    expect(
+      Result.getOrThrow(
+        decideJevEntry({
+          observation: observation.payload,
+          batchPlan: original.plan,
+          batchResult: original.batchResult,
+          decidedAt: original.decidedAt,
+        }),
+      ).selectedSymbols,
+    ).toEqual([])
+    const run = replayOpeningHedge(observation)
+    expect(run.baseline.map((o) => o.symbol)).toEqual(['NFLX', 'NVDA', 'SMH', 'QQQ'])
+    expect(run.baseline[0]).toMatchObject({ side: 'SHORT', tag: 'F1_MEGA_HEDGE' })
+    expect(run.rejected).toEqual({ NFLX: 'spread', TSLA: 'spread' })
+    expect(run.coverage).toEqual({ baseline: false, ranked: true })
+    expect(run.requests.map((r) => r.symbol)).toEqual(['AMZN', 'NVDA', 'SMH', 'QQQ'])
+    for (const { symbol, requestHash } of run.requests.slice(1)) expect(originalHashes.get(symbol)).toBe(requestHash)
+    expect(run.selected).toBeNull()
+    expect(run).toEqual(replayOpeningHedge(JSON.parse(JSON.stringify(observation))))
+    expect(() => replayOpeningHedge({ ...observation, contentHash: '0'.repeat(64) })).toThrow(/hash/)
+  })
+  test('does not issue orphan requests if shorting or liquidity gates fail', () => {
+    for (const fixture of [
+      makeV59Fixture({ barVolume: 5000, shortAllowed: false }),
+      makeV59Fixture({ barVolume: 1000 }),
+    ]) {
+      expect(replayOpeningHedge(fixture.observation).requests).toEqual([])
+    }
+  })
+  test('keeps a recoverable wide quote and skips a missing, stale or empty quote', () => {
+    const wide = { bidPrice: 99.8, askPrice: 100.6 }
+    const recovered = makeV59Fixture({ barVolume: 5000, previousBucket: true, quoteOverrides: { AAPL: wide } })
+    expect(replayOpeningHedge(recovered.observation).coverage).toEqual({ baseline: true, ranked: true })
+    for (const options of [
+      { missingQuote: 'AAPL' },
+      { staleQuote: 'AAPL' },
+      { stoppedShort: 'AAPL' },
+      { quoteOverrides: { AAPL: { ...wide, askSize: 0 } } },
+    ]) {
+      const { observation } = makeV59Fixture({ barVolume: 5000, ...options })
+      const replay = replayOpeningHedge(observation)
+      expect(replay.hedge).toBe('AMZN')
+      expect(replay.requests.map((r) => r.symbol)).not.toContain('AAPL')
+    }
+  })
+  test('rejects stale, corrupt and duplicate receipts', () => {
+    const { observation, observedAt } = blocked()
+    const { request, requestHash } = prepareOpeningHedge(observation).requests[0]
+    const response = makeV59Response(request)
+    const receipt = {
+      requestHash,
+      response,
+      responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+      startedAt: observedAt,
+      completedAt: observedAt,
+    }
+    expect(() => replayOpeningHedge({ ...observation, inferences: [receipt, receipt] })).toThrow(/duplicate/)
+    expect(() =>
+      replayOpeningHedge({ ...observation, inferences: [{ ...receipt, responseHash: '0'.repeat(64) }] }),
+    ).toThrow(/corrupt/)
+    expect(() =>
+      replayOpeningHedge({
+        ...observation,
+        inferences: [{ ...receipt, completedAt: new Date(Date.parse(observedAt) + 600_000).toISOString() }],
+      }),
+    ).toThrow(/validity/)
+  })
+  test('pins the partially filled short through restart and refuses mismatched signs', () => {
+    for (const minute of [2, 3]) {
+      const held = { minute, barVolume: 5000, filledSymbol: 'AMZN' } as const
+      const { observation } = makeV59Fixture({ ...held, filledSide: 'SHORT' })
+      const resumed = replayOpeningHedge(JSON.parse(JSON.stringify(observation)))
+      expect(resumed.hedge).toBe('AMZN')
+      expect(resumed.requests.map((r) => r.symbol)).toEqual(['NVDA', 'INTC', 'QQQ'])
+      expect(replayOpeningHedge(makeV59Fixture({ ...held, filledSide: 'LONG' }).observation).requests).toEqual([])
+    }
+  })
+  test('resumes a partially filled direction without duplicating the position', () => {
+    const { observation } = makeV59Fixture({ minute: 2, barVolume: 5000, filledSymbol: 'NVDA', filledSide: 'LONG' })
+    expect(replayOpeningHedge(observation).requests.map((r) => r.symbol)).toEqual(['AAPL', 'INTC', 'QQQ'])
+  })
+  test('rechecks scaled hedge quantity after partner veto and never reranks on model veto', () => {
+    const { observation, observedAt } = blocked()
+    const prepared = prepareOpeningHedge(observation)
+    const run = (veto?: string) =>
+      replayOpeningHedge({
+        ...observation,
+        inferences: prepared.requests.map(({ symbol, request, requestHash }) => {
+          const response = makeV59Response(request, symbol === veto ? { chartIdentifiable: 0.05 } : undefined)
+          return {
+            requestHash,
+            response,
+            responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+            startedAt: observedAt,
+            completedAt: observedAt,
+          }
+        }),
+      })
+    const all = run()
+    const reduced = run('NVDA')
+    expect(all.selected?.symbol).toBe('AMZN')
+    expect(reduced.selected?.symbol).toBe('AMZN')
+    const [hedge, ...directions] = all.baseline
+    const total = directions.reduce((sum, o) => sum + o.notionalUsd, 0)
+    const ratio = (total - directions[0].notionalUsd) / total
+    // The short entry is clamped to the fixture's $100.19 displayed bid.
+    expect(BigInt(all.selected!.maximumQuantityAtoms)).toBe(
+      BigInt(Math.floor(hedge.notionalUsd / 100.19)) * 1_000_000_000n,
+    )
+    expect(BigInt(reduced.selected!.maximumQuantityAtoms)).toBe(
+      BigInt(Math.floor((hedge.notionalUsd * ratio) / 100.19)) * 1_000_000_000n,
+    )
+    const veto = run('AMZN')
+    expect(veto.selected).toBeNull()
+    expect(veto.requests).toEqual(all.requests)
+  })
+})
+
 describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', () => {
   test('replays the completed trade range after latest-trade compaction and JSON storage', () => {
     const fixture = makeV59Fixture({ previousBucket: true })
@@ -379,6 +557,34 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isFailure(liveAttempt)).toBe(true)
     const sandboxPolicy = Result.getOrThrow(strategyExecutionRiskPolicy('acc-1', v59Runtime, BrokerEnvironment.Sandbox))
     expect(sandboxPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v7')
+  })
+
+  test.each([315, 330, 345])('rolling v59 respects phase close through grace and replay at m=%i', async (minute) => {
+    const fixture = makeV59Fixture({ minute, previousBucket: true, shortAllowed: false })
+    const batch = await runV59BatchWithStubClient(fixture, (_, request) => Effect.succeed(makeV59Response(request)))
+    const observation = fixture.observation.payload
+    const stored = JSON.parse(JSON.stringify(batch.plan)) as typeof batch.plan
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatch(observation, stored)).batchId).toBe(batch.plan.batchId)
+    const target = Result.getOrThrow(
+      decideJevEntry({
+        observation,
+        batchPlan: stored,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      }),
+    )
+    const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
+    for (const offset of [0, 1, 2]) {
+      expect(originatingXenonDecisionMinute(minute + offset, 2, fixture.protocol)).toBe(minute === 315 ? minute : null)
+    }
+    if (minute === 315) {
+      expect(target.selectedSymbols.length).toBeGreaterThan(0)
+      expect(Object.values(compiled.maximumBuyQuantityAtoms).some((quantity) => BigInt(quantity) > 0n)).toBe(true)
+    } else {
+      expect(batch.plan.candidates.every((leg) => leg.status === JevCandidatePlanStatus.Excluded)).toBe(true)
+      expect(target.selectedSymbols).toEqual([])
+      expect(compiled.maximumBuyQuantityAtoms).toEqual({})
+    }
   })
 
   test('prepares only Xenon candidate legs for Jev System One with zero jaggedness and causal VWAP at m=180', async () => {

@@ -80,8 +80,11 @@ test('rejects a late commit that adds a decision before the original session cut
         expect(values.slice(2)).toEqual([
           endAt,
           endAt,
-          jevPrograms.JEV_V58.strategyProtocol,
-          jevPrograms.JEV_V59.strategyProtocol,
+          [
+            jevPrograms.JEV_V58.strategyProtocol,
+            jevPrograms.JEV_V59.strategyProtocol,
+            '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56',
+          ],
           endAt,
           endAt,
           endAt,

@@ -879,13 +879,13 @@ const requestFromSnapshot = (
 
 type SignalIndex = ReturnType<typeof signalIndexFor>
 
-const xenonV59RequestFromObservation = (
+export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
-  symbol: string,
-  index: SignalIndex,
   ctx: XenonCandidateFeatureContext,
+  index: SignalIndex = signalIndexFor(observation.snapshot),
 ) =>
   Result.gen(function* () {
+    const { symbol } = ctx.order
     const { snapshot } = observation
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return yield* unavailable('Xenon v59 requires a current quote for each candidate leg')
@@ -1012,7 +1012,7 @@ export const makeJevTradingSignalRequest = (input: unknown, symbol: string) =>
           Result.flatMap((contexts) => {
             const ctx = contexts.find((entry) => entry.order.symbol === symbol)
             if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-            return xenonV59RequestFromObservation(observation, symbol, signalIndexFor(observation.snapshot), ctx)
+            return xenonV59RequestFromObservation(observation, ctx)
           }),
         )
       }
@@ -1044,12 +1044,7 @@ export const reproduceJevRequestFromVerifiedObservation = (
             const contexts = yield* xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 })
             const ctx = contexts.find((entry) => entry.order.symbol === request.symbol)
             if (ctx === undefined) return yield* unavailable(`No Xenon v2d candidate leg for ${request.symbol}`)
-            return yield* xenonV59RequestFromObservation(
-              observation,
-              request.symbol,
-              signalIndexFor(observation.snapshot),
-              ctx,
-            )
+            return yield* xenonV59RequestFromObservation(observation, ctx)
           })
         : yield* requestFromSnapshot(
             observation.snapshot,
@@ -1237,7 +1232,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* xenonV59RequestFromObservation(observation, symbol, index, xenonV59Context)
+          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
