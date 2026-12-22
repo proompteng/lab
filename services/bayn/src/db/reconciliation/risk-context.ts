@@ -27,6 +27,14 @@ import type { ReconciliationRiskContext } from '../../simulation-reconciliation/
 import { brokerActivitySourceContentIsConsistent } from '../broker-activity-conflicts'
 import { databaseUtcInstant, type DatabaseClock } from '../clock'
 import { feeActivitiesCovered } from '../fee-posting'
+import {
+  DecisionDocumentPaths,
+  FeeDataJsonbPaths,
+  jsonbInteger,
+  jsonbText,
+  jsonbTimestamptz,
+  jsonbValue,
+} from '../jsonb-paths'
 import { firstSessionEquityQuery, peakEquityQuery, type ReplayOpeningEquity } from '../risk-valuation-query'
 import {
   fromDecision,
@@ -211,7 +219,7 @@ export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: st
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
-          OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))
+          OR ${jsonbTimestamptz('data', FeeDataJsonbPaths.readEvidenceObservedAt)} > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
         AND recorded_at > ${reconciledAt}::timestamptz)
       AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
@@ -292,31 +300,31 @@ export const verifyBrokerStateVersion = (
       if (!requireCryptoEntryFeeBound) return null
       const [fee] = yield* sql`
         SELECT
-          (d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,cryptoFeeTier}')::integer AS tier,
-          d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,observedAt}' AS account_observed_at,
-          d.document #>> '{strategyDecision,evidence,observation,observedAt}' AS priced_at
+          ${jsonbInteger('d.document', DecisionDocumentPaths.strategyObservationAccountCryptoFeeTier)} AS tier,
+          ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountObservedAt)} AS account_observed_at,
+          ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationObservedAt)} AS priced_at
         FROM intents i
         JOIN autonomous_cycles c ON c.cycle_id = i.cycle_id
         JOIN autonomous_cycle_shadow_decisions d ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
         WHERE i.intent_id = ${intentId} AND i.account_id = ${accountId} AND i.side = 'BUY'
-          AND i.decision_hash = d.document #>> '{bindings,strategyDecisionHash}'
-          AND d.document #>> '{bindings,accountId}' = ${accountId}
-          AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ${sql.in(cryptoFeeTierJevProtocolVersions)}
+          AND i.decision_hash = ${jsonbText('d.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
+          AND ${jsonbText('d.document', DecisionDocumentPaths.bindingsAccountId)} = ${accountId}
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} IN ${sql.in(cryptoFeeTierJevProtocolVersions)}
           AND (
-            d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-            OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.entry-ablation-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.entry-ablation-policy.v1')
-            OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.repeated-momentum-policy.v1')
-            OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1')
-            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4'))
+            ${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.entry-ablation-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.entry-ablation-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.repeated-momentum-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.repeated-momentum-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.intraday-alpha-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.intraday-alpha-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4'))
           )
-          AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
-          AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,accountId}' = ${accountId}
-          AND (d.document #> '{strategyDecision,evidence,observation,portfolio,brokerState,account}') ? 'cryptoFeeTier'
-          AND (d.document -> 'orderedIntentIds') @> ${JSON.stringify([intentId])}::jsonb
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountSchemaVersion)} = 'bayn.paper-account-snapshot.v2'
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountId)} = ${accountId}
+          AND (${jsonbValue('d.document', DecisionDocumentPaths.strategyObservationAccount)}) ? 'cryptoFeeTier'
+          AND (${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}) @> ${JSON.stringify([intentId])}::jsonb
       `.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(

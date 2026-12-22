@@ -6,6 +6,7 @@ import { OrderSchema } from '../../execution/contracts'
 import type { NativeProtectionCancelCommand } from '../../execution/intents/domain'
 import { strictParseOptions } from '../../schemas'
 import { quotaDeadline, runBrokerObservationStore, type BrokerObservationStoreContext } from './shared'
+import { ProtectionJsonbPaths, jsonbNumeric, jsonbText } from '../jsonb-paths'
 
 export const makeProtectionReadStore = (ctx: BrokerObservationStoreContext) => {
   const { sql, accountId, sourceRevision } = ctx
@@ -31,12 +32,12 @@ export const makeProtectionReadStore = (ctx: BrokerObservationStoreContext) => {
         AND child.client_order_id = ${clientOrderId} AND child.parent_broker_order_id IS NOT NULL
         AND child.symbol = intent.symbol AND child.quantity_atoms > 0 AND child.quantity_atoms <= intent.quantity_atoms
         AND child.time_in_force = 'DAY' AND child.notional_micros IS NULL
-        AND intent.protection->>'_tag' IN ('Bracket','EquityShortBracket','Oco','EquityShortOco')
-        AND child.side = CASE WHEN intent.protection->>'_tag' IN ('EquityShortBracket','EquityShortOco') THEN 'BUY' ELSE 'SELL' END
-        AND ((child.order_type = 'STOP_LIMIT' AND child.stop_price_micros = (intent.protection->>'stopPriceMicros')::numeric
-          AND child.limit_price_micros = (intent.protection->>'stopLimitPriceMicros')::numeric)
+        AND ${jsonbText('intent.protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket','Oco','EquityShortOco')
+        AND child.side = CASE WHEN ${jsonbText('intent.protection', ProtectionJsonbPaths.tag)} IN ('EquityShortBracket','EquityShortOco') THEN 'BUY' ELSE 'SELL' END
+        AND ((child.order_type = 'STOP_LIMIT' AND child.stop_price_micros = ${jsonbNumeric('intent.protection', ProtectionJsonbPaths.stopPriceMicros)}
+          AND child.limit_price_micros = ${jsonbNumeric('intent.protection', ProtectionJsonbPaths.stopLimitPriceMicros)})
           OR (child.order_type = 'LIMIT' AND child.stop_price_micros IS NULL
-            AND child.limit_price_micros = (intent.protection->>'profitLimitPriceMicros')::numeric))
+            AND child.limit_price_micros = ${jsonbNumeric('intent.protection', ProtectionJsonbPaths.profitLimitPriceMicros)}))
         AND EXISTS (
           SELECT 1 FROM orders AS parent WHERE parent.account_id = child.account_id
             AND parent.broker_order_id = child.parent_broker_order_id AND parent.intent_id = child.intent_id

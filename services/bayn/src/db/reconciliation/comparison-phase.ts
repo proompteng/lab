@@ -15,6 +15,7 @@ import {
   strictParseOptions,
 } from '../../schemas'
 import { readOpeningCash } from '../account-baseline'
+import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from '../jsonb-paths'
 import { openingCashFromFingerprints } from './fingerprints'
 import {
   fromDecision,
@@ -171,8 +172,8 @@ export const makeComparisonPhaseReader = (
               SELECT symbol, quantity_delta_atoms AS quantity_atoms, cost_basis_delta_micros AS cost_basis_micros
               FROM accounting_transactions WHERE account_id = ${accountId}
               UNION ALL
-              SELECT (f.data->'coinDebit'->>'symbol') AS symbol,
-                -(((f.data->'coinDebit'->>'quantityAtoms')::numeric) - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+              SELECT ${jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol)} AS symbol,
+                -(${jsonbNumeric('f.data', FeeDataJsonbPaths.coinDebitQuantityAtoms)} - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
                 -f.coin_cost_basis_micros AS cost_basis_micros
               FROM broker_fee_accounting f
               LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
