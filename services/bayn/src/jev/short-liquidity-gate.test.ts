@@ -282,11 +282,15 @@ describe('bayn.jev-short-liquidity-gate-policy.v2', () => {
     const amdPlan = makeShortPlan('AMD', 600n)
     const cohrPlan = makeShortPlan('COHR', 600n)
 
-    // v57 mega-cap AMD with only 50 shares displayed bid (<< 90%) PASSES without truncation!
+    // v57 mega-cap AMD with only 50 shares displayed bid (<< 90%) PASSES without truncation,
+    // including after structuredClone / JSON round-trip (no WeakMap identity coupling).
+    const clonedMode = JSON.parse(JSON.stringify(executionRiskParityMode(v57))) as ReturnType<
+      typeof executionRiskParityMode
+    >
     const v57Amd = Result.getOrThrow(
       evaluateFundedSellSizing({
         ...common,
-        sizingMode: executionRiskParityMode(v57),
+        sizingMode: clonedMode,
         plans: { AMD: amdPlan },
         bidPriceMicros: { AMD: '150000000' },
         bidSize: { AMD: 50 },
