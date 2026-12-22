@@ -78,6 +78,14 @@ export const openingOutcome = ({
   readonly sessionDate: string
 }) => {
   const { admittedOrders } = applyV59BasketHedgePolicy({ orders, decisionsBySymbol })
+  return openingBasketMark(admittedOrders, bars, sessionDate)
+}
+
+export function openingBasketMark(
+  admittedOrders: readonly XenonPlannedEnterOrder[],
+  bars: readonly OpeningBar[],
+  sessionDate: string,
+) {
   const missing: string[] = []
   const symbols = admittedOrders.map((order) => order.symbol)
   const fills: FeeInput[] = []
