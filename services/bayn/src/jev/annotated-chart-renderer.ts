@@ -79,6 +79,7 @@ export interface AnnotatedProposalOverlay {
 
 export interface AnnotatedXenonCandidateOverlay {
   readonly mode: 'XENON_CANDIDATE'
+  readonly sessionStartIndex?: number
   readonly direction: AnnotatedChartDirection
   readonly stopPrice: number
   readonly stopBps: number
@@ -106,6 +107,7 @@ export const computeXenonBoundedExcursionPrice = (
 
 export interface XenonCandidateChartInput {
   readonly referencePrice: number
+  readonly sessionStartIndex?: number
   readonly vwapSeries?: readonly number[]
   readonly direction: AnnotatedChartDirection
   readonly stopPrice: number
@@ -120,6 +122,7 @@ export const buildXenonCandidateChartOverlay = (input: XenonCandidateChartInput)
   ...(input.vwapSeries === undefined ? {} : { vwapSeries: input.vwapSeries }),
   xenonCandidate: {
     mode: 'XENON_CANDIDATE',
+    ...(input.sessionStartIndex === undefined ? {} : { sessionStartIndex: input.sessionStartIndex }),
     direction: input.direction,
     stopPrice: input.stopPrice,
     stopBps: input.stopBps,
@@ -342,7 +345,8 @@ export const computeAnnotatedChartProjection = (
   if (overlay !== undefined) {
     includePrice(overlay.referencePrice)
     if (overlay.vwapSeries !== undefined) {
-      for (let i = 0; i < overlay.vwapSeries.length; i++) includePrice(overlay.vwapSeries[i])
+      for (let i = xenonCandidate?.sessionStartIndex ?? 0; i < overlay.vwapSeries.length; i++)
+        includePrice(overlay.vwapSeries[i])
     }
     if (overlay.proposal !== undefined) {
       includePrice(overlay.proposal.stopPrice)
@@ -612,12 +616,17 @@ const renderProjectedPng = (
   }
 
   // 3. Intraday causal VWAP polyline (2px solid amber)
-  const vwapSeries = overlay?.vwapSeries ?? computeCausalSessionVwap(bars)
-  for (let i = 1; i < projection.bars.length; i++) {
+  const sessionStart = xenonCandidate?.sessionStartIndex ?? 0
+  if (sessionStart > 0) {
+    const x = Math.round((projection.bars[sessionStart - 1]!.x + projection.bars[sessionStart]!.x) / 2)
+    canvas.fillRect(x - 1, PLOT.top, x, VOLUME_PLOT.bottom, PaletteIndex.Divider)
+  }
+  const vwapSeries = overlay?.vwapSeries?.slice(sessionStart) ?? computeCausalSessionVwap(bars.slice(sessionStart))
+  for (let i = sessionStart + 1; i < projection.bars.length; i++) {
     const prevBar = projection.bars[i - 1]
     const currBar = projection.bars[i]
-    const prevVwap = vwapSeries[i - 1]
-    const currVwap = vwapSeries[i]
+    const prevVwap = vwapSeries[i - sessionStart - 1]
+    const currVwap = vwapSeries[i - sessionStart]
     if (
       prevBar === undefined ||
       currBar === undefined ||
@@ -826,7 +835,8 @@ export const renderAnnotatedChart = (
         xc.stopBps > XENON_CHART_MAX_STOP_BPS ||
         !Number.isInteger(xc.lookbackStartIndex) ||
         !Number.isInteger(xc.lookbackEndIndex) ||
-        xc.lookbackStartIndex < 0 ||
+        (xc.sessionStartIndex !== undefined && (!Number.isInteger(xc.sessionStartIndex) || xc.sessionStartIndex < 0)) ||
+        xc.lookbackStartIndex < (xc.sessionStartIndex ?? 0) ||
         xc.lookbackEndIndex < xc.lookbackStartIndex ||
         xc.lookbackEndIndex >= bars.length
       ) {

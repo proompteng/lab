@@ -1,0 +1,98 @@
+import { expect, test } from 'bun:test'
+import type { V59XenonFilterDecision } from '../../src/jev/v59-xenon-jev-questions'
+import { planXenonProtectiveBracket } from '../../src/strategy/xenon-intraday-core/signals'
+import { openingOutcome } from './opening-outcomes'
+
+const pair = [
+  { symbol: 'NVDA', side: 'LONG', tag: 'F3_W1A_L' },
+  { symbol: 'AAPL', side: 'SHORT', tag: 'F3_W1A_S' },
+] as const
+
+const orders = pair.map((leg) => ({
+  ...leg,
+  action: 'ENTER' as const,
+  notionalUsd: 10_000,
+  maxHoldMinutes: 119,
+  stopPrice: leg.side === 'LONG' ? 97 : 103,
+  bracketMicros: planXenonProtectiveBracket({
+    ...leg,
+    refPriceMicros: 100_000_000n,
+    stopBps: 300,
+    stopLimitSlippageBps: 20,
+    entryLimitSlippageBps: 10,
+  })!,
+}))
+const decisionsBySymbol = Object.fromEntries(
+  pair.map((leg) => [
+    leg.symbol,
+    {
+      ...leg,
+      admitted: true,
+      rejectionReason: null,
+      tier: 'HIGH_CONVICTION',
+      catalystBand: 'YES',
+      excursionBand: 'YES',
+      redFlagBand: 'NO',
+      maxRedFlagMicros: 100_000n,
+      maxScoreLowerTailMicros: 70_000n,
+      compositeQualityMicros: 750_000n,
+    } satisfies V59XenonFilterDecision,
+  ]),
+)
+const bars = pair.flatMap(({ symbol, side }) =>
+  Array.from({ length: 31 }, (_, minute) => ({
+    symbol,
+    minute,
+    open: 100,
+    high: 101,
+    low: 99,
+    close: minute === 29 ? (side === 'LONG' ? 101 : 99) : 100,
+    volume: 1000,
+  })),
+)
+const input = { sessionDate: '2026-12-21', orders, decisionsBySymbol, bars }
+
+test('marks the pair before W1B reranks and charges 3 bp per side plus dated fees', () => {
+  const result = openingOutcome(input)
+  expect(result.symbols).toEqual(['NVDA', 'AAPL'])
+  expect(result.trades).toBe(2)
+  expect(result.netUsd).toBeCloseTo(187.57, 5)
+})
+
+test('a missing partner decision blocks the entire pair', () => {
+  expect(openingOutcome({ ...input, decisionsBySymbol: { NVDA: decisionsBySymbol['NVDA']! } })).toEqual({
+    netUsd: 0,
+    trades: 0,
+    symbols: [],
+    missing: [],
+  })
+})
+
+test('F1 holds past minute 29 and requires the hedge', () => {
+  const f1 = {
+    ...input,
+    orders: orders.map((order) => ({
+      ...order,
+      tag: order.side === 'LONG' ? 'F1_DIR_SEMI' : 'F1_MEGA_HEDGE',
+      maxHoldMinutes: 28,
+    })),
+    decisionsBySymbol: {
+      NVDA: { ...decisionsBySymbol['NVDA']!, tag: 'F1_DIR_SEMI' as const },
+      AAPL: { ...decisionsBySymbol['AAPL']!, tag: 'F1_MEGA_HEDGE' as const },
+    },
+  }
+  expect(openingOutcome(f1).netUsd).toBeCloseTo(-12.43, 5)
+  expect(openingOutcome({ ...f1, decisionsBySymbol: { NVDA: f1.decisionsBySymbol.NVDA } }).trades).toBe(0)
+})
+
+test('a missing minute leaves the whole pair unpriced', () => {
+  const incomplete = bars.filter((b) => b.symbol !== 'AAPL' || b.minute !== 15)
+  expect(openingOutcome({ ...input, bars: incomplete })).toMatchObject({ netUsd: null, missing: ['AAPL'] })
+})
+
+test('charges the early stop and refuses to invent a fill through the stop limit', () => {
+  const stopped = bars.map((b) => (b.symbol === 'NVDA' && b.minute === 4 ? { ...b, low: 96 } : b))
+  expect(openingOutcome({ ...input, bars: stopped }).netUsd).toBeCloseTo(-212.3, 5)
+  const gap = stopped.map((b) => (b.low === 96 ? { ...b, open: 96, close: 96, high: 96 } : b))
+  expect(openingOutcome({ ...input, bars: gap }).netUsd).toBeNull()
+})
