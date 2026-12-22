@@ -1,6 +1,7 @@
 import { createServer } from 'node:http2'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
+import * as Undici from '@effect/platform-node/Undici'
 import * as restate from '@restatedev/restate-sdk'
 import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
 import { FetchHttpClient, HttpClient } from 'effect/http'
@@ -57,7 +58,30 @@ export const dailySleevesServerConfig = Config.all({
   ),
 })
 
-const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
+const proxyFetch = Layer.effect(
+  FetchHttpClient.Fetch,
+  Effect.acquireRelease(
+    Effect.sync(() => new Undici.Dispatcher1Wrapper(new Undici.EnvHttpProxyAgent())),
+    (dispatcher) => Effect.promise(() => dispatcher.destroy()),
+  ).pipe(
+    Effect.map((dispatcher) =>
+      Object.assign(
+        (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const options = { ...init, dispatcher }
+          return fetch(input, options)
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    ),
+  ),
+)
+
+const runnerLayer = Layer.mergeAll(
+  NodeFileSystem.layer,
+  FetchHttpClient.layer,
+  proxyFetch,
+  Logger.layer([Logger.consoleJson]),
+)
 
 const formatError = (cause: unknown): string => {
   if (cause instanceof Error) return cause.message
@@ -68,7 +92,7 @@ const formatError = (cause: unknown): string => {
   return String(cause)
 }
 
-const runWithLayer = <A, E>(
+export const runWithLayer = <A, E>(
   effect: Effect.Effect<A, E, FileSystem.FileSystem | HttpClient.HttpClient | Scope.Scope>,
   signal: AbortSignal,
 ): Promise<A> => {
