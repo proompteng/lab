@@ -29,6 +29,35 @@ spec:
             runAsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
+          # NetworkPolicy can briefly reject the first connection from a new pod.
+          # Wait without credentials before starting the single timed inference.
+          initContainers:
+            - name: wait-for-proxy
+              image: bayn-main
+              command:
+                - node
+                - -e
+                - |
+                  const { connect } = require('node:net')
+                  function check() {
+                    const socket = connect(3131, 'bayn-egress-proxy.bayn.svc.cluster.local')
+                    socket.setTimeout(2000, () => socket.destroy(new Error('timeout')))
+                    socket.once('connect', () => socket.destroy())
+                    socket.once('error', () => setTimeout(check, 500))
+                  }
+                  check()
+              securityContext: &restricted
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources: &resources
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
           containers:
             - name: bayn
               image: bayn-main
@@ -39,15 +68,5 @@ spec:
                     secretKeyRef:
                       name: bayn-jev-auth
                       key: api-key
-              securityContext:
-                allowPrivilegeEscalation: false
-                readOnlyRootFilesystem: true
-                capabilities:
-                  drop: ["ALL"]
-              resources:
-                requests:
-                  cpu: 100m
-                  memory: 128Mi
-                limits:
-                  cpu: "1"
-                  memory: 512Mi
+              securityContext: *restricted
+              resources: *resources
