@@ -22,7 +22,7 @@ import {
 } from '../execution/contracts'
 import { clientOrderIdForIntentId, planExecutionIntent } from '../execution/intents/domain'
 import { evaluate } from '../risk'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { canonicalHashV1Result, sha256 } from '../hash'

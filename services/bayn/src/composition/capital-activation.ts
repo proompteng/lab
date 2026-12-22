@@ -43,7 +43,7 @@ import { canonicalHashV1Result } from '../hash'
 import { strategyTradingProtocol } from '../strategy'
 import { makeBuildContractRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { type ReconciliationPassError, type ReconciliationPassResult } from '../reconciler'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { projectCapitalReadback, type RuntimeState } from '../runtime-state'
 
 export type ReadOnlyExecutionPolicy = Extract<ExecutionPolicy, { readonly brokerAccess: BrokerAccess.ReadOnly }>

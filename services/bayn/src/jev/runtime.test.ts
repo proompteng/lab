@@ -32,7 +32,7 @@ import {
 } from './runtime'
 import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
 
 const scenario = (

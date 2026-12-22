@@ -558,7 +558,7 @@ chain; a changed boundary discards the unused responses and continues from the c
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and
-[history verification](src/simulation-reconciliation/broker-history.ts).
+[history verification](src/reconciliation/broker-history.ts).
 
 For a bounded, read-only fill cohort, run `psql -X -At` against the owning account database with
 `-v source_revision=<verified-deployed-SHA> -v start_at=<UTC> -v end_at=<UTC>` and

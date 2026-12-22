@@ -25,7 +25,7 @@ import {
   legacyExecutionMandateFailureRestrictionPrefix,
   legacyV1CompletedRestrictionReason,
 } from '../../execution/mandate'
-import { incompletePassReason } from '../../simulation-reconciliation/broker-reconciler-model'
+import { incompletePassReason } from '../../reconciliation/broker-reconciler-model'
 import {
   decideObserveGeneration,
   validateAuthorityObservation,

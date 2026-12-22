@@ -21,7 +21,7 @@ import {
 import { decideMutationAuthority, mutationIdResult } from '../execution/mutations/decisions'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result } from '../hash'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import { SafetyViolationKind } from './assessment'
 import { cashSettlementMatches } from './cash-settlements'
 import { SystemAssessmentError } from './economics'

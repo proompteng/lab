@@ -31,7 +31,7 @@ import {
 import { executionObserveSuccessorGenerationHash } from '../blocked-generation-recovery'
 import { strategyProtocolCutoverRestrictionReason } from '../execution/mandate'
 import { CapitalActivationReconciliationNotExact, OperationalError } from '../errors'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
 import { makeBuildContractRiskPolicy, makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'

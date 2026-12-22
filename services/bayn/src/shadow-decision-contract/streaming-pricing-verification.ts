@@ -17,7 +17,7 @@ import { normalizeBar, normalizeTrade } from '../market-data/intraday/verificati
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { sameMarketHours } from '../market-hours'
 import { quantityFromNumber } from '../quantity'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { isIntradayAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'

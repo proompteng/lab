@@ -12,7 +12,7 @@ import {
 } from '../market-data/intraday/model'
 import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { regularEquitySessions } from '../market-hours'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { decideJevExit, JevExitReason, JevExitTargetSchema, jevMaximumHoldSchedule, xenonExitCheckpoint } from './exit'

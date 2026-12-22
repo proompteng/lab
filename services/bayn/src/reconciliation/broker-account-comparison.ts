@@ -1,7 +1,7 @@
 import { Result, pipe } from 'effect'
 
 import { AccountStatus, DiscrepancyKind, type Position } from '../execution/contracts'
-import { reportedPositionBasis } from '../reconciliation/position-cost-reporting'
+import { reportedPositionBasis } from './position-cost-reporting'
 import {
   absolute,
   compareValue,

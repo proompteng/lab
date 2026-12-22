@@ -4,7 +4,7 @@ import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/con
 import { CandidateObservationStore, type XenonWindowFill } from '../observe-composition/candidate-observation'
 import { nextEntryWindowReadiness } from '../observe-composition/entry-window'
 import { IsoDateSchema } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'

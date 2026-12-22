@@ -74,7 +74,7 @@ import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { OperationalError, retryableOperationalError } from '../errors'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { type ReconciliationPassResult } from '../reconciler'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeJevMarketTestSnapshot as makeIntradayMomentumTestSnapshot } from '../testing/jev-market-fixture'

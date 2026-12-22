@@ -69,7 +69,7 @@ import {
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import type { ReconciliationPassResult } from '../reconciler'
 import { strictParseOptions } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'

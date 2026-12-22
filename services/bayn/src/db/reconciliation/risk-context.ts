@@ -14,6 +14,7 @@ import {
   isExecutionMandateRecoveryRestriction,
   isRetiredOneShotMandateRestriction,
 } from '../../execution/mandate'
+import { JEV_PROTOCOL_VERSIONS } from '../../jev/protocol-registry'
 import { riskContextFromRow } from '../../reconciliation/algebra'
 import {
   IsoDateSchema,
@@ -23,7 +24,7 @@ import {
   UtcInstantSchema as UtcInstant,
   strictParseOptions,
 } from '../../schemas'
-import type { ReconciliationRiskContext } from '../../simulation-reconciliation/broker-model'
+import type { ReconciliationRiskContext } from '../../reconciliation/broker-model'
 import { brokerActivitySourceContentIsConsistent } from '../broker-activity-conflicts'
 import { databaseUtcInstant, type DatabaseClock } from '../clock'
 import { feeActivitiesCovered } from '../fee-posting'
@@ -86,7 +87,7 @@ const shouldPromoteRestrictionReason = (currentReason: string | null, nextReason
     !isTransientReconciliationRestriction(nextReason) &&
     isExecutionMandateFailureRestriction(nextReason))
 
-const cryptoFeeTierJevProtocolVersions = [
+const archivedCryptoFeeTierJevProtocolVersions = [
   'bayn.jev.protocol.v33',
   'bayn.jev.protocol.v34',
   'bayn.jev.protocol.v35',
@@ -94,25 +95,11 @@ const cryptoFeeTierJevProtocolVersions = [
   'bayn.jev.protocol.v37',
   'bayn.jev.protocol.v38',
   'bayn.jev.protocol.v39',
-  'bayn.jev.protocol.v40',
-  'bayn.jev.protocol.v41',
-  'bayn.jev.protocol.v42',
-  'bayn.jev.protocol.v43',
-  'bayn.jev.protocol.v44',
-  'bayn.jev.protocol.v45',
-  'bayn.jev.protocol.v46',
-  'bayn.jev.protocol.v47',
-  'bayn.jev.protocol.v49',
-  'bayn.jev.protocol.v50',
-  'bayn.jev.protocol.v51',
-  'bayn.jev.protocol.v52',
-  'bayn.jev.protocol.v53',
-  'bayn.jev.protocol.v54',
-  'bayn.jev.protocol.v55',
-  'bayn.jev.protocol.v56',
-  'bayn.jev.protocol.v57',
-  'bayn.jev.protocol.v58',
-  'bayn.jev.protocol.v59',
+] as const
+
+const cryptoFeeTierJevProtocolVersions = [
+  ...archivedCryptoFeeTierJevProtocolVersions,
+  ...JEV_PROTOCOL_VERSIONS,
 ] as const
 
 export const restrictAuthority = (

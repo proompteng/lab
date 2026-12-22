@@ -12,7 +12,7 @@ import {
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { canonicalHashV1Result } from '../hash'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import type { ReconciliationPassResult } from '../reconciler'
 import { be30Config, decodeBe30Command, makeBe30Command, reproduceBe30Plan, v51Be30Config, v52Be20Config } from './be30'
 import { be30Basis, be30Snapshot } from './be30.test-support'

@@ -49,7 +49,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { Authority, KillState, ReconciliationStatus } from '../execution/contracts'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { Journal } from '../ledger'
-import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import { persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import type { BrokerNotification } from '../broker/notifications'
 import {
