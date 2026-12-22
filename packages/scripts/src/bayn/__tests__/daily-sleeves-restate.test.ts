@@ -47,27 +47,21 @@ const secretRefs = (container: Container) =>
     ),
   )
 
-test('historical receipt claims stay protected and unmounted', () => {
-  const file = 'retained-daily-sleeve-receipts.yaml'
-  expect(kustomization.resources).toContain(file)
-  const claims = parseAllDocuments(readManifest(file)).map((doc) => doc.toJSON())
-  const claim = (name: string, storageClassName: string, accessMode: string) => ({
-    apiVersion: 'v1',
-    kind: 'PersistentVolumeClaim',
-    metadata: {
-      name,
-      annotations: { 'argocd.argoproj.io/sync-options': 'Prune=false,Delete=false' },
-      labels: { 'app.kubernetes.io/part-of': 'bayn' },
-    },
-    spec: { accessModes: [accessMode], storageClassName, resources: { requests: { storage: '1Gi' } } },
-  })
-  expect(claims).toEqual([
-    claim('bayn-macro-daily-sleeves-receipts', 'rook-cephfs', 'ReadWriteMany'),
-    claim('bayn-macro-daily-sleeves-receipts-rbd', 'rook-ceph-block', 'ReadWriteOncePod'),
-  ])
+test('retired legacy PVC manifests are removed after verified cold archival', () => {
+  const manifest = readFileSync(
+    resolve(baynDir, '../../../services/bayn/tools/operations/legacy-db-and-pvc-archive-2026-12-22.sha256'),
+    'utf8',
+  )
+  expect(manifest).toContain('1296f3363664ecaaaac3299624d0bc744f4a79b63fc6a7a5bc5890c8e7db296f')
+  for (const retired of ['retained-daily-sleeve-receipts.yaml', 'opencode-retained-state.yaml']) {
+    expect(kustomization.resources).not.toContain(retired)
+    expect(existsSync(resolve(baynDir, retired))).toBe(false)
+  }
   for (const resource of kustomization.resources) {
-    if (resource !== file && resource.endsWith('.yaml')) {
-      expect(readManifest(resource)).not.toContain('bayn-macro-daily-sleeves-receipts')
+    if (resource.endsWith('.yaml')) {
+      const content = readManifest(resource)
+      expect(content).not.toContain('bayn-macro-daily-sleeves-receipts')
+      expect(content).not.toContain('bayn-opencode-state')
     }
   }
 })
