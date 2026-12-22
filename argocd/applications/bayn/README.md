@@ -465,8 +465,11 @@ An endpoint without the identity header is rejected; research cannot fall back t
 OpenCode proposals use the independently released
 [`opencode-research` gateway](../../../services/opencode/README.md#retained-research-state).
 Its owning application defines the pinned binary, provider relay and state. Bayn retains the explicit policy,
-signed-run and receipt checks. Preserve `bayn-opencode-state` as unmounted recovery evidence; its old Bayn Deployment,
-Service and NetworkPolicy are retired. A healthy gateway or zero-cost response does not establish improvement.
+signed-run and receipt checks. The unmounted legacy PVCs (`bayn-opencode-state`,
+`bayn-macro-daily-sleeves-receipts`, and `bayn-macro-daily-sleeves-receipts-rbd`) were archived to private
+Ceph RGW with verified SHA-256 readback (see
+[`legacy-db-and-pvc-archive-2026-12-22.sha256`](../../../services/bayn/tools/operations/legacy-db-and-pvc-archive-2026-12-22.sha256))
+and their GitOps PVC manifests are retired. A healthy gateway or zero-cost response does not establish improvement.
 
 Original-session eligibility, preparation expenses and comparison requirements are described in the
 [research contract](../../../docs/bayn/jev-optimization.md). Invalidated or unsealed captures cannot establish
