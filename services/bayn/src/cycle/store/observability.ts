@@ -915,9 +915,6 @@ const makeCycleObservability = Effect.gen(function* () {
                   END,
                   'targetPlanReason', CASE
                     WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
-                      AND decision.document #>> '{plannerInput,entryRestriction}' = 'P2_SHADOW_ONLY'
-                    THEN 'P2_SHADOW_ONLY'
-                    WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
                       AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v6', 'bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
                       AND decision.document #> '{strategyDecision,entryPlanRejections}' <> '{}'::jsonb
                     THEN CASE

@@ -28,7 +28,7 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
-import { decideJevEntry, isP2ShadowEntry, selectJevEntryCandidates } from './decision'
+import { decideJevEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
@@ -692,7 +692,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
   })
 
   test.each([45, 46, 47, 180, 182, 300, 315, 317])(
-    'funded P2 at minute %i retains pricing and replays without an intent',
+    'funded P2 at minute %i plans a buy within the funded quantity and replays exactly',
     async (minute) => {
       const fixture = makeV59Fixture({ minute, shortAllowed: false, previousBucket: true })
       const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
@@ -755,9 +755,13 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
           { allocationCapitalMicros: broker.account.equityMicros },
         ),
       )
-      expect(plannerInput.entryRestriction).toBe('P2_SHADOW_ONLY')
       const plan = Result.getOrThrow(planTargets(plannerInput))
-      expect(plan).toMatchObject({ status: TargetPlanStatus.NoTrade, intentTargets: [] })
+      const symbol = target.selectedSymbols[0]!
+      expect(plan.status).toBe(TargetPlanStatus.Planned)
+      expect(plan.intentTargets).toMatchObject([{ symbol, side: OrderSide.Buy }])
+      const quantity = BigInt(plan.intentTargets[0]!.quantityAtoms)
+      expect(quantity).toBeGreaterThan(0n)
+      expect(quantity).toBeLessThanOrEqual(BigInt(compiled.maximumBuyQuantityAtoms[symbol]!))
       expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(plannerInput))))).toEqual(plan)
     },
     15000,
@@ -776,7 +780,6 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }),
     )
     expect(f1Target.selectedSymbols).toEqual(['AAPL'])
-    expect(isP2ShadowEntry(f1Target)).toBe(false)
     expect(f1Target.exitPolicy.plans['AAPL']!.levels.source.setup).toBe('XENON_V2D')
     const f1Compiled = Result.getOrThrow(compileJevEntry(f1Target, f1Fixture.snapshot, f1Fixture.snapshot))
     expect(BigInt(f1Compiled.maximumSellQuantityAtoms['AAPL']!)).toBeGreaterThan(0n)

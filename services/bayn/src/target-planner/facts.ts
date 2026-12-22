@@ -394,12 +394,11 @@ export const derivePlannedTargetFacts = (
               incumbentDelta !== 0n
             const lotIncrement =
               instrumentMarket(symbol) === MarketKind.Equity ? quantityScale : facts.quantityIncrement
-            const targetQuantity =
-              freshAnchorSkipped || facts.input.entryRestriction === 'P2_SHADOW_ONLY'
-                ? currentQuantity
-                : activeScalePpm === undefined
-                  ? incumbentTargetQuantity
-                  : currentQuantity + scaleReplayEntryQuantityAtoms(incumbentDelta, lotIncrement, activeScalePpm)
+            const targetQuantity = freshAnchorSkipped
+              ? currentQuantity
+              : activeScalePpm === undefined
+                ? incumbentTargetQuantity
+                : currentQuantity + scaleReplayEntryQuantityAtoms(incumbentDelta, lotIncrement, activeScalePpm)
             return Result.succeed([
               ...targetFacts,
               {
