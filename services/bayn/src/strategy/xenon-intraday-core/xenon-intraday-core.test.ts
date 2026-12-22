@@ -586,7 +586,7 @@ describe('bayn.xenon-intraday-core-policy.v1 — Authentic 182-Session Golden Pa
               const exp = expStep.orders[oi]!
               expect(act.action).toBe(exp.action)
               expect(act.symbol).toBe(exp.symbol)
-              expect(act.tag).toBe(exp.tag)
+              expect<string>(act.tag).toBe(exp.tag)
               if (act.action === 'ENTER') {
                 enterCount += 1
                 expect(exp.side).not.toBeNull()

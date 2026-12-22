@@ -2,14 +2,19 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 
 import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
-import { planXenonProtectiveBracket, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import {
+  planXenonProtectiveBracket,
+  usdToNotionalMicros,
+  type XenonOrderTag,
+  type XenonPlannedEnterOrder,
+} from '../strategy/xenon-intraday-core/signals'
 import { applyV59BasketHedgePolicy, type V59XenonFilterDecision } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard } from './xenon-orders'
 
 const makeOrder = (
   symbol: string,
   side: 'LONG' | 'SHORT',
-  tag: string,
+  tag: XenonOrderTag,
   notionalUsd: number,
 ): XenonPlannedEnterOrder => ({
   action: 'ENTER',
@@ -17,6 +22,7 @@ const makeOrder = (
   side,
   tag,
   notionalUsd,
+  notionalMicros: usdToNotionalMicros(notionalUsd),
   stopPrice: side === 'LONG' ? 98.5 : 101.5,
   maxHoldMinutes: 119,
   bracketMicros: planXenonProtectiveBracket({
@@ -91,7 +97,10 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
           }
           if (netCappedHedges.length === 0 && netCappedDirs.length > 0) {
             const totalDir = netCappedDirs.reduce((sum, o) => sum + o.notionalUsd, 0)
-            expect(totalDir).toBeLessThanOrEqual(equityUsd * 0.5 + 0.05)
+            const totalDirMicros = netCappedDirs.reduce((sum, o) => sum + o.notionalMicros, 0n)
+            const equityMicros = usdToNotionalMicros(equityUsd)
+            expect(totalDirMicros * 2n <= equityMicros).toBe(true)
+            expect(totalDir).toBeLessThanOrEqual(equityUsd * 0.5)
           }
         },
       ),

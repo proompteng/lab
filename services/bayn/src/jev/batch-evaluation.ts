@@ -10,6 +10,11 @@ import {
   type JevBatchResult,
 } from './batch'
 import { JevEvaluationStore, type JevDispatch, type JevEvaluationRecord } from './evaluation'
+import {
+  startJevEntryObservation,
+  stepJevEntryObservation,
+  type JevBatchAdmissionKind,
+} from './entry-observation-machine'
 import { evaluateClaimedEntryInferences, type EntryInferenceEvaluationOptions } from './entry-inference-batch'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
@@ -54,6 +59,42 @@ export const isVerifiedJevCompletion = (plan: JevBatchPlan, result: JevBatchResu
 export interface JevBatchAdmission extends JevBatchEvidence {
   /** Null means admitted for durable inference; an empty array retains claimed-work recovery. */
   readonly dispatches: readonly JevDispatch[] | null
+  readonly admissionKind?: JevBatchAdmissionKind
+}
+
+export type JevBatchAdmissionDisposition =
+  | {
+      readonly kind: 'AlreadyCompleted'
+      readonly plan: JevBatchPlan
+      readonly result: JevBatchResult
+    }
+  | {
+      readonly kind: 'DeferredToDurableWorker'
+      readonly plan: JevBatchPlan
+    }
+  | {
+      readonly kind: 'ClaimedForLocalEvaluation'
+      readonly plan: JevBatchPlan
+      readonly dispatches: readonly JevDispatch[]
+      readonly requiresFinishRecovery: boolean
+    }
+
+export const classifyJevBatchAdmission = (saved: JevBatchAdmission): JevBatchAdmissionDisposition => {
+  if (saved.result !== null) {
+    return { kind: 'AlreadyCompleted', plan: saved.plan, result: saved.result }
+  }
+  if (saved.dispatches === null) {
+    return { kind: 'DeferredToDurableWorker', plan: saved.plan }
+  }
+  const requestedCount = saved.plan.candidates.filter(
+    (candidate) => candidate.status === JevCandidatePlanStatus.Requested,
+  ).length
+  return {
+    kind: 'ClaimedForLocalEvaluation',
+    plan: saved.plan,
+    dispatches: saved.dispatches,
+    requiresFinishRecovery: saved.dispatches.length !== requestedCount,
+  }
 }
 
 export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions
@@ -97,7 +138,8 @@ export const evaluateJevBatch = (batch: PreparedJevBatch, options: JevBatchEvalu
   Effect.gen(function* () {
     const store = yield* JevBatchStore
     const saved = yield* store.begin(batch, options)
-    if (saved.result !== null) return { plan: saved.plan, result: saved.result }
+    const disposition = classifyJevBatchAdmission(saved)
+    if (disposition.kind === 'AlreadyCompleted') return { plan: disposition.plan, result: disposition.result }
     return yield* evaluateAdmittedJevBatch(saved, batch.source.payload, options)
   })
 
@@ -109,11 +151,27 @@ export const evaluateAdmittedJevBatch = (
 ) =>
   Effect.gen(function* () {
     const store = yield* JevBatchStore
-    if (saved.result !== null) return { plan: saved.plan, result: saved.result }
-    const dispatches = saved.dispatches
-    if (dispatches === null) return { plan: saved.plan, result: null }
-    const requested = saved.plan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
-    if (dispatches.length !== requested.length) return yield* store.finish(saved.plan.batchId)
+    const disposition = classifyJevBatchAdmission(saved)
+    let machineState = stepJevEntryObservation(startJevEntryObservation(), {
+      type: 'BATCH_ADMITTED',
+      admissionKind: disposition.kind,
+    })
+    switch (disposition.kind) {
+      case 'AlreadyCompleted': {
+        machineState = stepJevEntryObservation(machineState, { type: 'USE_ALREADY_COMPLETED' })
+        return { plan: disposition.plan, result: disposition.result }
+      }
+      case 'DeferredToDurableWorker': {
+        machineState = stepJevEntryObservation(machineState, { type: 'DISPATCH_DEFERRED' })
+        return { plan: disposition.plan, result: null }
+      }
+      case 'ClaimedForLocalEvaluation': {
+        machineState = stepJevEntryObservation(machineState, { type: 'DISPATCH_LOCAL_EVALUATION' })
+        break
+      }
+    }
+    const { dispatches, requiresFinishRecovery } = disposition
+    if (requiresFinishRecovery) return yield* store.finish(saved.plan.batchId)
     const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
@@ -169,7 +227,10 @@ export const evaluateAdmittedJevBatch = (
       )
       if (readClaimedJevSource(observation)?.plan === saved.plan)
         verifiedCompletions.set(freezeEvidence(result), saved.plan)
-      return yield* store.complete(saved.plan, observation, result)
+      const completed = yield* store.complete(saved.plan, observation, result)
+      machineState = stepJevEntryObservation(machineState, { type: 'EVALUATION_COMPLETED' })
+      void machineState
+      return completed
     }).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && records.length > 0

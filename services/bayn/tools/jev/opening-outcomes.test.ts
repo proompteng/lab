@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { V59XenonFilterDecision } from '../../src/jev/v59-xenon-jev-questions'
-import { planXenonProtectiveBracket } from '../../src/strategy/xenon-intraday-core/signals'
+import { planXenonProtectiveBracket, usdToNotionalMicros } from '../../src/strategy/xenon-intraday-core/signals'
 import { openingLegMark, openingOutcome, openingBasketStress } from './opening-outcomes'
 
 const pair = [
@@ -12,6 +12,7 @@ const orders = pair.map((leg) => ({
   ...leg,
   action: 'ENTER' as const,
   notionalUsd: 10_000,
+  notionalMicros: usdToNotionalMicros(10_000),
   maxHoldMinutes: 119,
   stopPrice: leg.side === 'LONG' ? 97 : 103,
   bracketMicros: planXenonProtectiveBracket({
@@ -84,7 +85,7 @@ test('F1 holds past minute 29 and requires the hedge', () => {
     ...input,
     orders: orders.map((order) => ({
       ...order,
-      tag: order.side === 'LONG' ? 'F1_DIR_SEMI' : 'F1_MEGA_HEDGE',
+      tag: order.side === 'LONG' ? ('F1_DIR_SEMI' as const) : ('F1_MEGA_HEDGE' as const),
       maxHoldMinutes: 28,
     })),
     decisionsBySymbol: {

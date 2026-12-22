@@ -5,6 +5,68 @@ import { isRollingXenonMinute, rollingXenonSchedule, type XenonIntradayCorePolic
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
 
+export const XENON_ORDER_TAGS = Object.freeze([
+  'F1_DIR_SEMI',
+  'F1_DIR_ETF',
+  'F1_MEGA_HEDGE',
+  'F3_W1A_L',
+  'F3_W1A_S',
+  'F3_W1B_ETF',
+  'P2_MID_SEMI',
+  'P2_MID_ETF',
+] as const)
+export type XenonOrderTag = (typeof XENON_ORDER_TAGS)[number]
+
+export const XENON_EXIT_TAGS = Object.freeze(['F3_W1B_DROP', 'P2_EXIT'] as const)
+export type XenonExitTag = (typeof XENON_EXIT_TAGS)[number]
+
+export const CENT_MICROS = 10_000n
+export const USD_MICROS = 1_000_000n
+
+/** Exact integer half-to-even division `round_half_to_even(numerator / denominator)` for bigint inputs. */
+export const divRoundHalfToEven = (numerator: bigint, denominator: bigint): bigint => {
+  if (denominator <= 0n) {
+    throw new RangeError(`divRoundHalfToEven requires a positive denominator; received ${denominator.toString()}`)
+  }
+  if (numerator === 0n) return 0n
+  const negative = numerator < 0n
+  const absNum = negative ? -numerator : numerator
+  let quotient = absNum / denominator
+  const remainder = absNum % denominator
+  const twiceRem = remainder * 2n
+  if (twiceRem > denominator || (twiceRem === denominator && (quotient & 1n) === 1n)) {
+    quotient += 1n
+  }
+  return negative ? -quotient : quotient
+}
+
+/** Scales a bigint micros notional by `numerator / denominator`, rounding half-to-even to exact cents (`10_000n` micros). */
+export const scaleNotionalMicrosHalfToEvenToCents = (
+  notionalMicros: bigint,
+  numerator: bigint,
+  denominator: bigint,
+): bigint => {
+  if (notionalMicros <= 0n || numerator <= 0n || denominator <= 0n) return 0n
+  return divRoundHalfToEven(notionalMicros * numerator, denominator * CENT_MICROS) * CENT_MICROS
+}
+
+/** Scales a bigint micros notional by `numerator / denominator`, flooring to exact cents so sums never overshoot a cap. */
+export const scaleNotionalMicrosFloorToCents = (
+  notionalMicros: bigint,
+  numerator: bigint,
+  denominator: bigint,
+): bigint => {
+  if (notionalMicros <= 0n || numerator <= 0n || denominator <= 0n) return 0n
+  return ((notionalMicros * numerator) / (denominator * CENT_MICROS)) * CENT_MICROS
+}
+
+export const usdToNotionalMicros = (notionalUsd: number): bigint => {
+  if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) return 0n
+  return BigInt(Math.round(notionalUsd * 1_000_000))
+}
+
+export const notionalMicrosToUsd = (notionalMicros: bigint): number => Number(notionalMicros) / 1_000_000
+
 export interface XenonSymbolMeta {
   readonly symbol: string
   readonly cluster: XenonCluster
@@ -34,16 +96,17 @@ export interface XenonPlannedEnterOrder {
   readonly symbol: string
   readonly side: XenonOrderSide
   readonly notionalUsd: number
+  readonly notionalMicros: bigint
   readonly stopPrice: number
   readonly maxHoldMinutes: number
-  readonly tag: string
+  readonly tag: XenonOrderTag
   readonly bracketMicros: XenonProtectiveBracketMicros
 }
 
 export interface XenonPlannedExitOrder {
   readonly action: 'EXIT'
   readonly symbol: string
-  readonly tag: string
+  readonly tag: XenonExitTag
 }
 
 export type XenonPlannedOrder = XenonPlannedEnterOrder | XenonPlannedExitOrder
@@ -558,7 +621,7 @@ export class XenonIntradayCorePlanner {
     notionalUsd: number,
     refPx: number,
     holdMinutes: number,
-    tag: string,
+    tag: XenonOrderTag,
     stopBps: number,
   ): XenonPlannedEnterOrder | null {
     if (!Number.isFinite(refPx) || refPx <= 0.0) return null
@@ -577,11 +640,14 @@ export class XenonIntradayCorePlanner {
       entryLimitSlippageBps: this.policy.maximumEntryLimitSlippageBps,
     })
     if (bracketMicros === null) return null
+    const roundedNotionalUsd = roundHalfToEven(capped, 2)
+    const notionalMicros = BigInt(Math.round(roundedNotionalUsd * 100)) * CENT_MICROS
     return {
       action: 'ENTER',
       symbol: sym,
       side,
-      notionalUsd: roundHalfToEven(capped, 2),
+      notionalUsd: roundedNotionalUsd,
+      notionalMicros,
       stopPrice,
       maxHoldMinutes: holdMinutes,
       tag,
@@ -892,7 +958,7 @@ export class XenonIntradayCorePlanner {
             if (shorts.length === 2) break
           }
           if (longs.length === 2 && shorts.length === 2) {
-            const groups: readonly (readonly [1 | -1, readonly number[], string])[] = [
+            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
               [1, longs, 'F3_W1A_L'],
               [-1, shorts, 'F3_W1A_S'],
             ]

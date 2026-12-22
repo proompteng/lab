@@ -6,6 +6,7 @@ import { protectedEntryBuyPriceCeilings, protectedEntrySellPriceFloors } from '.
 import {
   planXenonProtectiveBracket,
   usdToMicros,
+  usdToNotionalMicros,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
@@ -133,6 +134,7 @@ const makeSparseCohrShortOrder = (refPriceUsd = 100.2, notionalUsd = 20_000): Xe
     symbol: 'COHR',
     side: 'SHORT',
     notionalUsd,
+    notionalMicros: usdToNotionalMicros(notionalUsd),
     stopPrice: refPriceUsd * 1.015,
     maxHoldMinutes: 119,
     tag: 'F1_DIR_SEMI',
