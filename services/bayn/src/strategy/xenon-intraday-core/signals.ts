@@ -71,6 +71,7 @@ export interface XenonSessionEndInput {
 
 export interface XenonBarInput {
   readonly rollingEntry?: boolean
+  readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
   readonly o0?: readonly (number | null)[]
@@ -774,25 +775,24 @@ export class XenonIntradayCorePlanner {
             megas.push({ si, sym: meta.symbol, score: -dm * ob, px })
           }
         }
-        if (megas.length > 0) {
-          megas.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
-          const topMega = megas[0]
-          if (topMega !== undefined) {
-            const o = this.makeEnterOrder(
-              topMega.sym,
-              dm === 1 ? -1 : 1,
-              this.policy.f1EquityCapUsd * vsc,
-              topMega.px,
-              this.policy.preNoonHoldMinutes,
-              'F1_MEGA_HEDGE',
-              this.policy.f1StopBps,
-            )
-            if (o !== null) {
-              orders.push(o)
-              counter = o.notionalUsd
-            }
-          }
+        megas.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.si - b.si))
+        for (const mega of megas) {
+          const hedge = this.makeEnterOrder(
+            mega.sym,
+            dm === 1 ? -1 : 1,
+            this.policy.f1EquityCapUsd * vsc,
+            mega.px,
+            this.policy.preNoonHoldMinutes,
+            'F1_MEGA_HEDGE',
+            this.policy.f1StopBps,
+          )
+          if (input.eligibleF1Hedge !== undefined && (hedge === null || !input.eligibleF1Hedge(hedge))) continue
+          if (hedge === null) break
+          orders.push(hedge)
+          counter = hedge.notionalUsd
+          break
         }
+        if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
 
         const semis = this.rankSemis(cm, valM, atr)
         const etfs = this.rankEtfs(cm, vm, valM, dv)

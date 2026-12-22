@@ -35,6 +35,9 @@ removed. The worker hosts:
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
 handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
 
+The two retired daily sleeve receipt claims preserve historical evidence. Keep them unmounted with
+`Prune=false,Delete=false` and their original storage specifications. Restate owns current receipts.
+
 The recurring handler arms the following weekday before current-session work. Read an intraday result with
 `POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
 `latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
