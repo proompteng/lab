@@ -231,13 +231,15 @@ function shadows() {
     latest: session,
   }
   const results = { session, complete: true, comparison: { matched: 0, eligible: 0 } }
+  const v4Receipt = { date: session, evaluationComplete: true, auditComplete: true, warmedUpBeforeOpen: true }
   const query = async (url) => {
     if (url.includes('mimir')) return sample().query(url)
+    if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
     if (url.includes('BaynV4Shadow')) return Response.json(v4)
     if (url.endsWith('/results')) return Response.json(results)
     return Response.json(intraday)
   }
-  return { query, v4, intraday, results, open, now: open - 9 * 60_000 }
+  return { query, v4, v4Receipt, intraday, results, open, now: open - 9 * 60_000 }
 }
 
 test('shadow warnings stay separate from execution and respect both warmup times', async () => {
@@ -263,6 +265,16 @@ test('post-close checks accept complete zero-trade results and detect stale rece
   expect(await shadowEvidence(s)).toMatchObject({ v4: 'STALE_RECEIPT', intraday: 'INCOMPLETE' })
   s.intraday.latest = null
   expect(await shadowEvidence(s)).toMatchObject({ intraday: 'STALE_RECEIPT' })
+})
+
+test('a successful V4 audit cannot conceal a session without decision evaluations', async () => {
+  const s = shadows()
+  s.v4Receipt.evaluationComplete = false
+  expect(await shadowEvidence({ ...s, now: s.open + 11 * 3_600_000 })).toMatchObject({
+    status: 'WARNING',
+    v4: 'INCOMPLETE',
+    intraday: 'COMPLETE',
+  })
 })
 
 test('missing broker telemetry cannot hide a shadow calendar fault', async () => {

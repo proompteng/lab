@@ -186,7 +186,7 @@ async function verifyProbe({ series, open, scheduled, query, source, now }) {
 }
 
 async function shadowRead(query, service, session) {
-  const path = session ? 'results' : 'status'
+  const path = !session ? 'status' : service === 'BaynV4Shadow' ? 'dayReceipt' : 'results'
   const response = await query(`http://restate.restate.svc.cluster.local:8080/${service}/iex/${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -221,8 +221,15 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
     if (!verified) return 'UNVERIFIED_SESSION'
     if (now >= open + 10 * 3_600_000) {
       if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
-      if (v4) return data.latestReceipt.auditComplete === true ? 'COMPLETE' : 'INCOMPLETE'
       const result = await shadowRead(query, service, session)
+      if (v4) {
+        return result?.date === session &&
+          result.auditComplete === true &&
+          result.evaluationComplete === true &&
+          result.warmedUpBeforeOpen === true
+          ? 'COMPLETE'
+          : 'INCOMPLETE'
+      }
       return result?.session === session &&
         result.complete === true &&
         Number.isInteger(result.comparison?.eligible) &&
