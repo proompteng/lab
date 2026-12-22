@@ -371,9 +371,14 @@ Confirm the current Restate registration's label selector before comparing worke
   and do not infer a current outage from a resolved notification or a later healthy sample.
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
+- `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+  Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
+  Jev probe sends one synthetic request through the existing restricted proxy. Check `bayn-jev-rehearsal` logs
+  for the revision, outcome and duration. A valid veto passes. The deterministic replay uses a simulated broker.
+  A manual rerun requires a probe from the same build within 45 minutes and does not erase a missed schedule.
 - `BaynExecutionDecisionLagging`: the session preflight is healthy, but the ACTIVE cycle remains unbound after
-  `bayn_cycle_decision_deadline_timestamp_seconds`. For the current Jev protocol, the first full observation is 30
-  minutes and two seconds after the exchange opens, bounded below by submission opening. Continuous crypto uses
+  `bayn_cycle_decision_deadline_timestamp_seconds`. For v59, the first observation is one minute and two seconds
+  after the exchange opens. The first entry window follows the second completed bar. Continuous crypto uses
   completed rolling history immediately at submission opening. Both use the persisted `executionCalendarSchemaVersion`.
   The deadline adds the protocol's maximum decision lag to the later
   of that observation and the attempt's creation time. Follow the current Restate tick trace through decision construction,
