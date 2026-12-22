@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 import { quantizeInstrumentPriceMicros } from '../../src/broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
 import { computeCausalSessionVwapFromHistory } from '../../src/jev/annotated-chart-renderer'
+import { estimateP2Edge, evaluateP2CostShadow, type P2SessionReturn } from '../../src/jev/p2-cost-shadow'
 import { portfolioRiskClusterForSymbol, portfolioShortCollateralBps } from '../../src/jev/portfolio-risk-allocator'
 import { candidateJevProtocolV59Document as protocol } from '../../src/jev/protocol'
 import { evaluateShortLiquidityGateV2 } from '../../src/jev/short-liquidity-gate'
@@ -139,6 +140,8 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
 type Plan = ReturnType<typeof planWindows>
 type Signal = Plan['windows'][number]['signals'][number]
 type Mode = 'bars' | 'quotes' | 'long-only'
+type Schedule = 'off' | 'fixed' | 'rolling' | 'first' | 'strong' | 'morning' | 'afternoon'
+const noonMinute = 150
 
 const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode: Mode) => {
   const { side, symbol, reference } = signal
@@ -222,7 +225,7 @@ const mark = (plan: Plan, s: Signal, entryMinute: number, unwind: number, mode: 
   return null
 }
 
-export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'before-close', mode: Mode) => {
+export const replayP2 = (plan: Plan, schedule: Schedule, mode: Mode, feeDate = plan.sessionDate) => {
   const skips: Record<string, number> = {}
   const skip = (reason: string) => {
     skips[reason] = (skips[reason] ?? 0) + 1
@@ -236,9 +239,11 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
   let eligible = 0
   let incomplete = false
   let incompleteSignals = 0
-  for (const { minute: origin, present, lookbackPresent, signals } of plan.windows) {
+  for (const { minute: origin, present, lookbackPresent, signals: candidates } of plan.windows) {
     if (schedule === 'off' || (schedule === 'fixed' && origin !== policy.p2MidEntryMinute)) continue
-    if (schedule === 'before-close' && origin >= plan.phaseClose) continue
+    if (schedule === 'first' && trades.length > 0) break
+    if (schedule === 'morning' && origin >= noonMinute) break
+    if (schedule === 'afternoon' && origin < noonMinute) continue
     if (origin < lastExit) {
       skip('held')
       continue
@@ -249,10 +254,19 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
       continue
     }
     eligible++
-    if (signals.length === 0) {
+    if (candidates.length === 0) {
       skip('no-signal')
       continue
     }
+    const signals =
+      schedule === 'strong'
+        ? candidates.filter(({ rqBps, atr10Bps }) => {
+            if (rqBps !== null && Math.abs(rqBps) >= atr10Bps / 10) return true
+            skip('weak-signal')
+            return false
+          })
+        : candidates
+    if (signals.length === 0) continue
     const filled = new Set<string>()
     let firstExit = Infinity
     const clusters = new Map<string, number>()
@@ -360,7 +374,7 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
   const fees =
     Number(
       Result.getOrThrow(
-        calculateSessionFees(fills, intradayExecutionModel, 1000000n, cryptoMaximumTakerFeeBps, plan.sessionDate),
+        calculateSessionFees(fills, intradayExecutionModel, 1000000n, cryptoMaximumTakerFeeBps, feeDate),
       ).totalMicros,
     ) / 1e6
   const net = (bps: number) => (incomplete ? null : gross - fees - (turnover * bps) / 10000)
@@ -389,6 +403,48 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
   }
 }
 
+export const createP2Study = (mode: Mode, valuationDate?: Session['sessionDate']) => {
+  const history: P2SessionReturn[] = []
+  let previous = ''
+  return (plan: Plan) => {
+    const { sessionDate } = plan
+    if (sessionDate <= previous) throw new Error('Expected distinct ordered sessions')
+    const forecast = estimateP2Edge(history, sessionDate)
+    const costs = {
+      ...forecast,
+      delayCostBps: 0,
+      spreadBps: 6,
+      slippageBps: 6,
+    }
+    const cost = { ...costs, ...evaluateP2CostShadow(costs) }
+    const feeDate = valuationDate ?? sessionDate
+    const run = (schedule: Schedule) => replayP2(plan, schedule, mode, feeDate)
+    const off = run('off')
+    const rolling = run('rolling')
+    const selected = cost.status === 'ADMIT' ? rolling : cost.status === 'REJECT' ? off : null
+    const runs = {
+      off,
+      fixed: run('fixed'),
+      rolling,
+      first: run('first'),
+      strong: run('strong'),
+      morning: run('morning'),
+      afternoon: run('afternoon'),
+      cost: selected === null ? null : { ...selected, schedule: 'cost' },
+    }
+    const notional = rolling.trades.reduce((sum, t) => sum + t.shares * t.price, 0)
+    if (rolling.netUsd !== null && notional > 0) {
+      history.push({
+        sessionDate,
+        grossBps: (10000 * rolling.gross) / notional,
+        feeBps: (10000 * rolling.fees) / notional,
+      })
+    }
+    previous = sessionDate
+    return { sessionDate, mode, feeDate, runs, cost, jevFiltered: null }
+  }
+}
+
 if (import.meta.main) {
   const lines = (path: string) =>
     readFileSync(path, 'utf8')
@@ -396,14 +452,9 @@ if (import.meta.main) {
       .split('\n')
       .map((line) => JSON.parse(line) as unknown)
   const quotes = lines(process.argv[3]!).map((row) => Schema.decodeUnknownSync(quoteRow)(row))
-  let previous = ''
+  const studies = (['bars', 'quotes', 'long-only'] as const).map((mode) => createP2Study(mode))
   for (const data of lines(process.argv[2]!)) {
     const plan = planWindows(Schema.decodeUnknownSync(OpeningSessionSchema)(data), quotes)
-    if (plan.sessionDate <= previous) throw new Error('Expected distinct ordered sessions')
-    previous = plan.sessionDate
-    const runs = (['off', 'fixed', 'rolling', 'before-close'] as const).flatMap((schedule) =>
-      (['bars', 'quotes', 'long-only'] as const).map((mode) => replayP2(plan, schedule, mode)),
-    )
-    console.log(JSON.stringify({ sessionDate: plan.sessionDate, windows: plan.windows, runs }))
+    for (const study of studies) console.log(JSON.stringify(study(plan)))
   }
 }
