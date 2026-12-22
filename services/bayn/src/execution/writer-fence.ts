@@ -1,7 +1,78 @@
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Context, Data, Effect, Exit, Layer, Option, Schema, Semaphore } from 'effect'
 import type { Connection } from 'effect/sql/SqlConnection'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import { withObservedStage } from '../telemetry'
+
+type WriterFenceTransactionEvent =
+  | { readonly type: 'PERMIT_ACQUIRED' }
+  | { readonly type: 'CONNECTION_RESERVED' }
+  | { readonly type: 'BEGAN' }
+  | { readonly type: 'BEGIN_INTERRUPTED' }
+  | { readonly type: 'BEGIN_FAILED' }
+  | { readonly type: 'LOCK_ACQUIRED' }
+  | { readonly type: 'FINALIZE' }
+  | { readonly type: 'COMMIT' }
+  | { readonly type: 'FAILED' }
+  | { readonly type: 'DONE' }
+
+export const writerFenceTransactionMachine = setup({
+  types: { events: {} as WriterFenceTransactionEvent },
+}).createMachine({
+  id: 'writerFenceTransaction',
+  initial: 'AcquiringPermit',
+  states: {
+    AcquiringPermit: {
+      on: {
+        PERMIT_ACQUIRED: 'ReservingConnection',
+        FAILED: 'Closed',
+      },
+    },
+    ReservingConnection: {
+      on: {
+        CONNECTION_RESERVED: 'Beginning',
+        FAILED: 'Closed',
+      },
+    },
+    Beginning: {
+      on: {
+        BEGAN: 'AcquiringAdvisoryLock',
+        BEGIN_INTERRUPTED: 'RollingBack',
+        BEGIN_FAILED: 'Closed',
+      },
+    },
+    AcquiringAdvisoryLock: {
+      on: {
+        LOCK_ACQUIRED: 'Executing',
+        FAILED: 'RollingBack',
+      },
+    },
+    Executing: {
+      on: {
+        FINALIZE: 'SavepointFinalizing',
+        COMMIT: 'Committing',
+        FAILED: 'RollingBack',
+      },
+    },
+    SavepointFinalizing: {
+      on: {
+        COMMIT: 'Committing',
+        FAILED: 'RollingBack',
+      },
+    },
+    Committing: {
+      on: {
+        DONE: 'Closed',
+      },
+    },
+    RollingBack: {
+      on: {
+        DONE: 'Closed',
+      },
+    },
+    Closed: { type: 'final' },
+  },
+})
 
 const LOCK_NAMESPACE = 1_111_578_958 // ASCII "BAYN"
 const WRITER_LEASE = 1
@@ -175,106 +246,151 @@ const acquire = Effect.gen(function* () {
     effect: Effect.Effect<A, E, R>,
     finalize?: (prepared: A) => Effect.Effect<A, E, R> | undefined,
   ): Effect.Effect<A, E | WriterFenceError, R> =>
-    transactionPermit
-      .withPermit(
-        Effect.scoped(
-          Effect.uninterruptibleMask((restore) =>
-            Effect.gen(function* () {
-              const connection = yield* restore(
-                sql.reserve.pipe(
-                  Effect.mapError((cause) => unavailable('acquire', cause)),
-                  withObservedStage('bayn.postgres.connection-acquire', { dependency: 'postgresql' }),
-                ),
-              )
-              const transaction = [connection, 0] as const
-              const transactionSemaphore = Semaphore.makeUnsafe(1)
-              const inTransaction = <B, E3, R3>(work: Effect.Effect<B, E3, R3>) =>
-                work.pipe(
-                  Effect.provideService(sql.transactionService, transaction),
-                  Effect.provideService(sql.transactionSemaphoreService, transactionSemaphore),
-                )
-              let exit: Exit.Exit<A, E | WriterFenceError> = yield* Effect.exit(
-                restore(
-                  connection.executeUnprepared('BEGIN', [], undefined).pipe(
-                    Effect.mapError((cause) => unavailable('transaction', cause)),
-                    withObservedStage('bayn.postgres.begin', { dependency: 'postgresql' }),
-                    Effect.andThen(acquireTransactionLease(connection, operation)),
-                    Effect.andThen(checkHeld(connection, operation)),
-                    Effect.andThen(() => {
-                      ownedTransaction = transaction
-                      return inTransaction(effect)
-                    }),
+    Effect.suspend(() => {
+      let state = initialTransition(writerFenceTransactionMachine)[0]
+      const transition = (event: WriterFenceTransactionEvent) => {
+        state = getNextSnapshot(writerFenceTransactionMachine, state, event)
+      }
+      return transactionPermit
+        .withPermit(
+          Effect.scoped(
+            Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                transition({ type: 'PERMIT_ACQUIRED' })
+                const reserved = yield* Effect.exit(
+                  restore(
+                    sql.reserve.pipe(
+                      Effect.mapError((cause) => unavailable('acquire', cause)),
+                      withObservedStage('bayn.postgres.connection-acquire', { dependency: 'postgresql' }),
+                    ),
                   ),
-                ),
-              )
-              let commit = Exit.isSuccess(exit)
-              if (Exit.isSuccess(exit) && finalize !== undefined) {
-                const prepared = exit.value
-                const selected = yield* Effect.exit(Effect.sync(() => finalize(prepared)))
-                if (Exit.isFailure(selected)) exit = Exit.failCause(selected.cause)
-                else if (selected.value !== undefined) {
-                  const savepoint = yield* Effect.exit(
-                    connection
-                      .executeUnprepared('SAVEPOINT bayn_finalization', [], undefined)
-                      .pipe(Effect.mapError((cause) => unavailable('transaction', cause))),
+                )
+                if (Exit.isFailure(reserved)) {
+                  transition({ type: 'FAILED' })
+                  return yield* Effect.failCause(reserved.cause)
+                }
+                const connection = reserved.value
+                transition({ type: 'CONNECTION_RESERVED' })
+                const transaction = [connection, 0] as const
+                const transactionSemaphore = Semaphore.makeUnsafe(1)
+                const inTransaction = <B, E3, R3>(work: Effect.Effect<B, E3, R3>) =>
+                  work.pipe(
+                    Effect.provideService(sql.transactionService, transaction),
+                    Effect.provideService(sql.transactionSemaphoreService, transactionSemaphore),
                   )
-                  if (Exit.isFailure(savepoint)) {
-                    exit = Exit.failCause(savepoint.cause)
-                    commit = false
-                  } else {
-                    // The transaction owner captures cancellation before restoring interruptibility again.
-                    // A failed finalizer rolls back only its writes; the prepared evidence still commits.
-                    exit = yield* Effect.exit(restore(inTransaction(selected.value)))
-                    const restored = yield* Effect.exit(
-                      (Exit.isFailure(exit)
-                        ? connection.executeUnprepared('ROLLBACK TO SAVEPOINT bayn_finalization', [], undefined)
-                        : Effect.void
-                      ).pipe(
-                        Effect.andThen(
-                          connection.executeUnprepared('RELEASE SAVEPOINT bayn_finalization', [], undefined),
-                        ),
-                        Effect.mapError((cause) => unavailable('transaction', cause)),
+                const beginExit = yield* Effect.exit(
+                  restore(
+                    connection.executeUnprepared('BEGIN', [], undefined).pipe(
+                      Effect.mapError((cause) => unavailable('transaction', cause)),
+                      withObservedStage('bayn.postgres.begin', { dependency: 'postgresql' }),
+                    ),
+                  ),
+                )
+                let exit: Exit.Exit<A, E | WriterFenceError>
+                if (Exit.isFailure(beginExit)) {
+                  exit = Exit.failCause(beginExit.cause)
+                  // BEGIN can succeed on the server before an interrupted acknowledgment returns; roll back interrupted startup only.
+                  transition({ type: Cause.hasInterrupts(beginExit.cause) ? 'BEGIN_INTERRUPTED' : 'BEGIN_FAILED' })
+                } else {
+                  transition({ type: 'BEGAN' })
+                  const lockExit = yield* Effect.exit(
+                    restore(
+                      acquireTransactionLease(connection, operation).pipe(
+                        Effect.andThen(checkHeld(connection, operation)),
                       ),
-                    )
-                    if (Exit.isFailure(restored)) {
-                      exit = Exit.failCause(
-                        Exit.isFailure(exit) ? Cause.combine(exit.cause, restored.cause) : restored.cause,
-                      )
-                      commit = false
+                    ),
+                  )
+                  if (Exit.isFailure(lockExit)) {
+                    exit = Exit.failCause(lockExit.cause)
+                    transition({ type: 'FAILED' })
+                  } else {
+                    transition({ type: 'LOCK_ACQUIRED' })
+                    ownedTransaction = transaction
+                    exit = yield* Effect.exit(restore(inTransaction(effect)))
+                    if (Exit.isSuccess(exit) && finalize !== undefined) {
+                      const prepared = exit.value
+                      const selected = yield* Effect.exit(Effect.sync(() => finalize(prepared)))
+                      if (Exit.isFailure(selected)) {
+                        exit = Exit.failCause(selected.cause)
+                        transition({ type: 'COMMIT' })
+                      } else if (selected.value !== undefined) {
+                        transition({ type: 'FINALIZE' })
+                        const savepoint = yield* Effect.exit(
+                          connection
+                            .executeUnprepared('SAVEPOINT bayn_finalization', [], undefined)
+                            .pipe(Effect.mapError((cause) => unavailable('transaction', cause))),
+                        )
+                        if (Exit.isFailure(savepoint)) {
+                          exit = Exit.failCause(savepoint.cause)
+                          transition({ type: 'FAILED' })
+                        } else {
+                          // The transaction owner captures cancellation before restoring interruptibility again.
+                          // A failed finalizer rolls back only its writes; the prepared evidence still commits.
+                          exit = yield* Effect.exit(restore(inTransaction(selected.value)))
+                          const restored = yield* Effect.exit(
+                            (Exit.isFailure(exit)
+                              ? connection.executeUnprepared('ROLLBACK TO SAVEPOINT bayn_finalization', [], undefined)
+                              : Effect.void
+                            ).pipe(
+                              Effect.andThen(
+                                connection.executeUnprepared('RELEASE SAVEPOINT bayn_finalization', [], undefined),
+                              ),
+                              Effect.mapError((cause) => unavailable('transaction', cause)),
+                            ),
+                          )
+                          if (Exit.isFailure(restored)) {
+                            exit = Exit.failCause(
+                              Exit.isFailure(exit) ? Cause.combine(exit.cause, restored.cause) : restored.cause,
+                            )
+                            transition({ type: 'FAILED' })
+                          } else {
+                            transition({ type: 'COMMIT' })
+                          }
+                        }
+                      } else {
+                        transition({ type: 'COMMIT' })
+                      }
+                    } else if (Exit.isSuccess(exit)) {
+                      transition({ type: 'COMMIT' })
+                    } else {
+                      transition({ type: 'FAILED' })
                     }
                   }
                 }
-              }
-              ownedTransaction = undefined
-              // BEGIN can succeed before its acknowledgment is lost. Roll back interrupted startup too.
-              const finalized = yield* Effect.exit(
-                connection.executeUnprepared(commit ? 'COMMIT' : 'ROLLBACK', [], undefined).pipe(
-                  Effect.mapError((cause) => unavailable('transaction', cause)),
-                  withObservedStage(commit ? 'bayn.postgres.commit' : 'bayn.postgres.rollback', {
-                    dependency: 'postgresql',
-                  }),
-                ),
-              )
-              if (Exit.isFailure(finalized)) {
-                return yield* Effect.failCause(
-                  Exit.isFailure(exit) ? Cause.combine(exit.cause, finalized.cause) : finalized.cause,
-                )
-              }
-              return yield* exit
-            }),
-          ).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
                 ownedTransaction = undefined
+                if (state.matches('Committing') || state.matches('RollingBack')) {
+                  const commit = state.matches('Committing')
+                  const finalized = yield* Effect.exit(
+                    connection.executeUnprepared(commit ? 'COMMIT' : 'ROLLBACK', [], undefined).pipe(
+                      Effect.mapError((cause) => unavailable('transaction', cause)),
+                      withObservedStage(commit ? 'bayn.postgres.commit' : 'bayn.postgres.rollback', {
+                        dependency: 'postgresql',
+                      }),
+                    ),
+                  )
+                  transition({ type: 'DONE' })
+                  if (Exit.isFailure(finalized)) {
+                    return yield* Effect.failCause(
+                      Exit.isFailure(exit) ? Cause.combine(exit.cause, finalized.cause) : finalized.cause,
+                    )
+                  }
+                }
+                return yield* exit
               }),
+            ).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  ownedTransaction = undefined
+                }),
+              ),
             ),
           ),
-        ),
-      )
-      .pipe(
-        withObservedStage('bayn.postgres.writer-fence', { dependency: 'postgresql' }),
-        Effect.annotateLogs({ operation }),
-      )
+        )
+        .pipe(
+          withObservedStage('bayn.postgres.writer-fence', { dependency: 'postgresql' }),
+          Effect.annotateLogs({ operation }),
+        )
+    })
 
   const check = runTransaction('check', Effect.void)
   const transaction: WriterFenceTransaction = (effect, finalize) =>
@@ -292,11 +408,18 @@ const acquire = Effect.gen(function* () {
                 }),
               )
             // A transaction lock survives all nested work. Only the exact scope installed after
-            // checkHeld can reuse that proof; a pooled connection alone is not a transaction.
+            // checkHeld can reuse that proof; a foreign outer SQL transaction must fail closed to
+            // prevent double-connection advisory lock deadlocks.
             if (current === ownedTransaction) return effect
             return current[0] === ownedTransaction?.[0]
               ? checkHeld(current[0], 'transaction').pipe(Effect.andThen(effect))
-              : runTransaction('transaction', effect)
+              : Effect.fail(
+                  new WriterFenceError({
+                    failure: 'unavailable',
+                    operation: 'transaction',
+                    message: 'Foreign ambient SQL transaction cannot nest an execution writer fence transaction',
+                  }),
+                )
           },
         }),
       ),

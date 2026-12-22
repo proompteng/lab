@@ -5,7 +5,7 @@ import { Cause, Effect, Logger, References, Result } from 'effect'
 
 import { provideTestLayer } from '../effect-test-support'
 
-import { AccountStatus, type Account, type ReadEvidence } from '../broker/alpaca/model'
+import { AccountStatus, type Account, type BrokerReadShape, type ReadEvidence } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { freezeVerifiedBrokerObservation } from '../broker/alpaca/observed-snapshot'
 import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execution-store/contract'
@@ -13,7 +13,9 @@ import { readIntentBindings } from '../db/intent-bindings'
 import type { BrokerSnapshot, ReconciliationWriteResult } from '../db/reconciliation'
 import { canonicalHashV1Result } from '../hash'
 import { ReconciliationStatus, type Valuation } from '../execution/contracts'
+import { makeFeePageReader } from './broker-history'
 import { persistStableSnapshot } from './broker-persistence'
+import { runReconciliation } from './broker-reconciler-program'
 import { normalizeSnapshot, prepareNormalizedSnapshot } from './broker-normalization'
 import type { StableBrokerSnapshot } from './broker-reconciler-model'
 
@@ -284,4 +286,130 @@ test('reuses only current immutable normalization and still checks baseline and 
       })
     }),
   )
+})
+
+test.each(['stale-refresh', 'fresh-next-day'] as const)(
+  'post-commit midnight rollover (%s) never calls restrictAuthority after commit',
+  async (mode) => {
+    const beforeMidnight = '2026-10-27T03:59:59.000Z'
+    const afterMidnight = '2026-10-27T04:00:05.000Z'
+    const previousSnapshot: StableBrokerSnapshot = {
+      account: {
+        value: { ...account, observedAt: beforeMidnight },
+        evidence: { ...evidence('account'), observedAt: beforeMidnight },
+      },
+      positions: { value: [], evidence: { ...evidence('positions'), observedAt: beforeMidnight } },
+      history: { orders: { rows: [], observedAt: beforeMidnight }, fills: [], fees: [] },
+    }
+    const nextSnapshot: StableBrokerSnapshot = {
+      account: {
+        value: { ...account, observedAt: afterMidnight },
+        evidence: { ...evidence('account-next'), observedAt: afterMidnight },
+      },
+      positions: { value: [], evidence: { ...evidence('positions-next'), observedAt: afterMidnight } },
+      history: { orders: { rows: [], observedAt: afterMidnight }, fills: [], fees: [] },
+    }
+    let restricted = 0
+    let freshReads = 0
+    let clockReads = 0
+    const refreshSnapshot = mode === 'stale-refresh' ? previousSnapshot : nextSnapshot
+    const unexpected = Effect.die(new Error('unexpected broker read'))
+    const fresh: BrokerReadShape = {
+      account: Effect.sync(() => {
+        freshReads += 1
+        return refreshSnapshot.account
+      }),
+      positions: Effect.succeed(refreshSnapshot.positions),
+      accountConfiguration: unexpected,
+      assetBySymbol: () => unexpected,
+      orders: () => Effect.succeed({ value: [], evidence: refreshSnapshot.account.evidence }),
+      fillActivities: () => Effect.succeed({ value: { items: [] }, evidence: refreshSnapshot.account.evidence }),
+      feeActivities: () => Effect.succeed({ value: { items: [] }, evidence: refreshSnapshot.account.evidence }),
+      orderById: () => unexpected,
+      orderByClientId: () => unexpected,
+      marketCalendar: () => unexpected,
+    }
+    const read: BrokerReadShape = {
+      ...fresh,
+      projection: {
+        reconciliationSnapshot: Effect.succeed({ snapshot: previousSnapshot, complete: Effect.void }),
+        fresh,
+        invalidate: Effect.void,
+        submissionSnapshot: () => unexpected,
+        withMutation: (effect) => effect,
+      },
+    }
+    const trackingStore: ReconciliationPersistence = {
+      ...store,
+      valuation: {
+        ...store.valuation,
+        value: () =>
+          Effect.succeed({
+            ...valuation,
+            asOf: clockReads === 0 ? beforeMidnight : refreshSnapshot.account.value.observedAt,
+          }),
+      },
+      authorityRestriction: {
+        restrictAuthority: () =>
+          Effect.sync(() => {
+            restricted += 1
+          }),
+      },
+    }
+    const result = await Effect.runPromise(
+      runReconciliation({
+        read,
+        store: trackingStore,
+        fence: { check: Effect.void, transaction: (effect) => effect },
+        now: Effect.sync(() => (clockReads++ === 0 ? beforeMidnight : afterMidnight)),
+      }),
+    )
+    expect(restricted).toBe(0)
+    expect(freshReads).toBe(1)
+    expect(result.brokerState.reconciliation.reconciledAt).toBe(
+      mode === 'stale-refresh' ? beforeMidnight : afterMidnight,
+    )
+  },
+)
+
+test('makeFeePageReader synchronizes cursor hints via Ref across concurrent calls', async () => {
+  const fees = Array.from({ length: 120 }, (_, index) => ({
+    accountId,
+    activityId: `fee-${String(index).padStart(4, '0')}`,
+    date: '2026-07-30',
+    activityType: 'FEE',
+    netAmountMicros: '-1000',
+  }))
+  const unexpected = Effect.die(new Error('unexpected broker read'))
+  const read: BrokerReadShape = {
+    account: unexpected,
+    positions: unexpected,
+    accountConfiguration: unexpected,
+    assetBySymbol: () => unexpected,
+    orders: () => unexpected,
+    fillActivities: () => unexpected,
+    orderById: () => unexpected,
+    orderByClientId: () => unexpected,
+    marketCalendar: () => unexpected,
+    feeActivities: (query) =>
+      Effect.succeed(
+        (() => {
+          const cursor = query?.pageToken
+          const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+          const pageSize = query?.pageSize ?? 100
+          const items = fees.slice(start, start + pageSize)
+          const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+          return {
+            value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            evidence: evidence(`fee-${cursor ?? 'head'}`),
+          }
+        })(),
+      ),
+  }
+  const reader = makeFeePageReader()
+  const [first, second] = await Effect.runPromise(Effect.all([reader(read), reader(read)], { concurrency: 2 }))
+  expect(first).toHaveLength(120)
+  expect(second).toHaveLength(120)
+  expect(first.map((row) => row.value.activityId)).toEqual(fees.map((fee) => fee.activityId))
+  expect(second.map((row) => row.value.activityId)).toEqual(fees.map((fee) => fee.activityId))
 })

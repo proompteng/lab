@@ -75,10 +75,10 @@ export type RecoveryFirstCycleAdvance = {
   readonly nextWakeAt?: string
 }
 
-export type RecoveryFirstCycleDriver<R = RecoveryFirstRuntime> = {
-  readonly advance: Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R>
+export type RecoveryFirstCycleDriver<R = RecoveryFirstRuntime, E = CycleRunnerError> = {
+  readonly advance: Effect.Effect<RecoveryFirstCycleAdvance, E, R>
   readonly timeoutMs: number
-  readonly onTimeout: (error: CycleRunnerError) => Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R>
+  readonly onTimeout: (error: CycleRunnerError) => Effect.Effect<RecoveryFirstCycleAdvance, E, R>
   /** Retained receipt budget; only an explicit nextWakeAt schedules another command. */
   readonly nextDelayMs: number
 }
