@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
+import { compareCodePoint } from '../../compare'
 import type { AutonomousCycle } from '../../cycle/model'
 import { IntradaySnapshotPurpose } from '../../market-data/intraday/model'
 import type { MarketHours } from '../../market-hours'
@@ -69,7 +70,7 @@ export const reconciledPositionLiquidationBinding = (
   const selectedSymbols = new Set(symbols)
   const positions = brokerState.positions
     .filter(({ symbol, quantityAtoms }) => selectedSymbols.has(symbol) && BigInt(quantityAtoms) !== 0n)
-    .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+    .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
     .map(({ symbol, quantityAtoms, marketPriceMicros, observedAt }) => ({
       symbol,
       quantityAtoms,

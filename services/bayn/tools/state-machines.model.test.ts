@@ -76,8 +76,14 @@ import { MarketChangeReason, marketChangedEventId } from '@/src/execution/events
 import { brokerObservationOwnerMachine } from '@/src/restate/restate-broker-observations'
 import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/restate/restate-execution-controller'
 import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
-import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
-import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
+import { brokerContainmentMachine } from '@/src/reconciliation/broker-containment'
+import { reconciliationPassMachine } from '@/src/reconciliation/broker-reconciler-program'
+import {
+  jevEntryObservationMachine,
+  jevPositionManagementMachine,
+  type JevBatchAdmissionKind,
+  type JevEntryExpirationReason,
+} from '@/src/jev/entry-observation-machine'
 import { stagedInferenceBatchMachine } from '@/src/jev/staged-inference-batch-machine'
 import { closingDecisionSourceMachine } from '@/src/observe-composition/closing-decision-source-machine'
 import { xenonPrewarmMachine } from '@/src/observe-composition/xenon-prewarm-machine'
@@ -1681,6 +1687,100 @@ chart(scorecardRefreshMachine, {
   check: (before, event, after) => {
     if (before.matches('Exhausted') && event.type !== 'ARM') {
       assert(after.matches('Exhausted'))
+    }
+  },
+})
+
+const jevAdmissionKinds: readonly JevBatchAdmissionKind[] = [
+  'DeferredToDurableWorker',
+  'ClaimedForLocalEvaluation',
+  'AlreadyCompleted',
+]
+const jevExpirationReasons: readonly JevEntryExpirationReason[] = [
+  'AdmissionWindowExpired',
+  'BatchValidityExpired',
+  'ResumedBatchMismatch',
+]
+chart(jevEntryObservationMachine, {
+  events: [
+    { type: 'RESUMED_COMPLETED_BATCH' },
+    ...bools.flatMap((batchConsumed) =>
+      jevExpirationReasons.flatMap((reason) => [
+        { type: 'RESUMED_BATCH_EXPIRED' as const, batchConsumed, reason },
+        { type: 'BATCH_EXPIRED' as const, batchConsumed, reason },
+      ]),
+    ),
+    { type: 'ADMISSION_WINDOW_EXPIRED' },
+    { type: 'NO_ELIGIBLE_CANDIDATE' },
+    ...jevAdmissionKinds.map((admissionKind) => ({ type: 'BATCH_ADMITTED' as const, admissionKind })),
+    { type: 'DISPATCH_DEFERRED' },
+    { type: 'DISPATCH_LOCAL_EVALUATION' },
+    { type: 'USE_ALREADY_COMPLETED' },
+    { type: 'DEFERRED_RESULT_READY' },
+    { type: 'DEFERRED_RESULT_NO_ENTRY' },
+    { type: 'EVALUATION_COMPLETED' },
+    { type: 'EVALUATION_NO_ENTRY' },
+    ...bools.map((windowOpen) => ({ type: 'START_FRESH_OBSERVATION' as const, windowOpen })),
+    { type: 'OBSERVATION_WINDOW_CLOSED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Expired') && before.context.batchConsumed) {
+      assert(!after.matches('Observing'), 'Consumed expired batch must never restart fresh observation')
+    }
+    if (before.matches('BatchAdmitted')) {
+      if (after.matches('AwaitingDeferredProvider')) {
+        assert.equal(before.context.admissionKind, 'DeferredToDurableWorker')
+      }
+      if (after.matches('Evaluating')) {
+        assert.equal(before.context.admissionKind, 'ClaimedForLocalEvaluation')
+      }
+      if (after.matches('DecisionReady') && event.type === 'USE_ALREADY_COMPLETED') {
+        assert.equal(before.context.admissionKind, 'AlreadyCompleted')
+      }
+    }
+  },
+})
+
+chart(jevPositionManagementMachine, {
+  events: [
+    { type: 'PROTECTION_RELEASED' },
+    ...bools.map((brokerEvidenceFresh) => ({ type: 'MAXIMUM_HOLD_DUE' as const, brokerEvidenceFresh })),
+    { type: 'BEGIN_EXIT_EVALUATION' },
+    { type: 'PROTECTIVE_STOP_CROSSED' },
+    { type: 'PROFIT_TARGET_CROSSED' },
+    { type: 'XENON_PHASE_CLOSE_DUE' },
+    { type: 'XENON_REBALANCE_TRIGGERED' },
+    ...bools.map((snapshotStale) => ({ type: 'REGIME_FLIP_DETECTED' as const, snapshotStale })),
+    { type: 'SNAPSHOT_STALE' },
+    { type: 'SNAPSHOT_RECOVERED' },
+    ...bools.flatMap((maximumHoldDue) =>
+      bools.map((brokerEvidenceFresh) => ({ type: 'POSITION_HELD' as const, maximumHoldDue, brokerEvidenceFresh })),
+    ),
+    { type: 'BROKER_RECONCILED' },
+  ],
+  check: (before, event, after) => {
+    if (
+      (before.matches('Holding') || before.matches('EvaluatingExit') || before.matches('WaitingSnapshotStale')) &&
+      event.type === 'MAXIMUM_HOLD_DUE'
+    ) {
+      assert(
+        after.matches(event.brokerEvidenceFresh ? 'ExitRequired' : 'WaitingReconciliation'),
+        'MaximumHold due must preempt waiting/holding and route to ExitRequired or WaitingReconciliation',
+      )
+    }
+    if (
+      before.matches('EvaluatingExit') &&
+      event.type === 'REGIME_FLIP_DETECTED' &&
+      (before.context.snapshotStale || event.snapshotStale)
+    ) {
+      assert(after.matches('WaitingSnapshotStale'), 'Stale snapshot must never trigger RegimeFlipExit')
+    }
+    if (
+      before.matches('EvaluatingExit') &&
+      event.type === 'POSITION_HELD' &&
+      (before.context.maximumHoldDue || event.maximumHoldDue)
+    ) {
+      assert(!after.matches('Held'), 'MaximumHold due must never downgrade to Held')
     }
   },
 })

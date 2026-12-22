@@ -28,7 +28,7 @@ import {
 } from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
-import { reconciledStateHash } from '@/src/simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '@/src/reconciliation/broker-model'
 import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-decision.test-support'
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'

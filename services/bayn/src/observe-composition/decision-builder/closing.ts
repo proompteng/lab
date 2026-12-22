@@ -1,5 +1,6 @@
 import { Clock, Duration, Effect, Result, Schema } from 'effect'
 
+import { compareCodePoint } from '../../compare'
 import { makeStrategyProtocolHashResult } from '../../contracts'
 import type { AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
@@ -133,7 +134,7 @@ export const selectClosingSymbolPass = (
 ): ClosingSymbolPass => {
   const activePositions = positions
     .filter(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
-    .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+    .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
 
   const allowedSymbols = new Set(universe)
   const externalSymbols = activePositions

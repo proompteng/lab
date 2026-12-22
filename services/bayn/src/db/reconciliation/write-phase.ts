@@ -4,8 +4,8 @@ import { Effect, Schema } from 'effect'
 import { DiscrepancySchema, type Discrepancy, type Reconciliation } from '../../execution/contracts'
 import { decideReconciliation, validateReconciliationReadback } from '../../reconciliation/algebra'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
-import type { ReconciliationComparison } from '../../simulation-reconciliation/broker-model'
-import { compareText } from '../../simulation-reconciliation/broker-reconciler-model'
+import type { ReconciliationComparison } from '../../reconciliation/broker-model'
+import { compareText } from '../../reconciliation/broker-reconciler-model'
 import { restrictAuthority } from './risk-context'
 import {
   attempt,

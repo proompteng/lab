@@ -24,7 +24,7 @@ import {
   reconciledStateHash,
   registerFrozenOrderCanonicalJson,
   type ReconciledStateMaterial,
-} from '../../simulation-reconciliation/broker-model'
+} from '../../reconciliation/broker-model'
 import { checkProperty } from '../../testing/property-test-support'
 import {
   AccountStatus,

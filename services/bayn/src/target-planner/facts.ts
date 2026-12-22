@@ -7,7 +7,7 @@ import { Result, pipe } from 'effect'
 import { AccountStatus, OrderStatus, ReconciliationStatus } from '../execution/contracts'
 import { desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
 import { canonicalHashV1Result } from '../hash'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { activeReplayEntrySizingScalePpm, scaleReplayEntryQuantityAtoms } from './entry-sizing-control'
 import {
   TargetPlanReason,

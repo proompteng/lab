@@ -18,7 +18,7 @@ import {
 } from '../execution/legacy-wire'
 import { canonicalHashV1Result } from '../hash'
 import { strictParseOptions as StrictParseOptions } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import {
   deriveRiskExpiry,
   deriveRiskMetrics,

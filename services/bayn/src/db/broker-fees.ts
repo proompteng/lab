@@ -5,6 +5,7 @@ import { Effect, Result, Schema } from 'effect'
 
 import { brokerFeeLedgerPlan, coinFeeLedgerPlan } from '../accounting/domain'
 import type { FeeActivity } from '../broker/alpaca/model'
+import { compareCodePoint } from '../compare'
 import { canonicalHashV1Result } from '../hash'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { JournalService } from '../ledger'
@@ -18,7 +19,7 @@ import {
   prepareFeeMatchCorrection,
   type StoredBrokerFee,
 } from '../accounting/broker-fees'
-import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
+import type { Observed } from '../reconciliation/broker-reconciler-model'
 import { ReconciliationStoreError } from './reconciliation/types'
 import { readOpeningCash } from './account-baseline'
 import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from './jsonb-paths'
@@ -323,7 +324,7 @@ export const prepareFeeActivitiesTracked = (
     const seen = new Set<string>()
     const coinAdjustments = new Map<string, { quantity: bigint; cost: bigint }>()
     const prepared = yield* Effect.forEach(
-      [...observed].sort((a, b) => a.value.activityId.localeCompare(b.value.activityId)),
+      [...observed].sort((a, b) => compareCodePoint(a.value.activityId, b.value.activityId)),
       (observation) =>
         Effect.gen(function* () {
           const { sourceCreatedAt, ...fee } = yield* fromResult(

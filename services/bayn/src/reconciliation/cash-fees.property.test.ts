@@ -11,7 +11,7 @@ import { planAccountingReceipt } from '../execution/store-decisions'
 import { AccountStatus, DiscrepancyKind, OrderSide, ReconciliationStatus, type Fill } from '../execution/contracts'
 import { sha256 } from '../hash'
 import { quantityScale } from '../quantity'
-import { decideContainment } from '../simulation-reconciliation/broker-containment'
+import { decideContainment } from './broker-containment'
 import { checkProperty } from '../testing/property-test-support'
 import { compareOpeningCash, decideReconciliation } from './algebra'
 
