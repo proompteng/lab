@@ -464,15 +464,7 @@ export const makeNativeArrivalJournal = (
         yield* Fiber.interrupt(ticker)
         if (compressors.length > 0) yield* Fiber.interruptAll(compressors)
         yield* Fiber.interrupt(worker)
-        if (appendFailed) {
-          if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-          return
-        }
-        yield* drain
-        if (appendFailed) {
-          if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-          return
-        }
+        if (!appendFailed) yield* drain
         if (journalState.matches('DrainingForClose')) {
           if (failIncomplete) {
             yield* compressRemainingStaged
@@ -491,7 +483,6 @@ export const makeNativeArrivalJournal = (
         } else if (failure !== undefined && !reportedFailure) {
           yield* reportFailure(failure)
         }
-        if (appendFailed) return
         if (journalState.matches('DrainingForClose') && observedSequence !== durableSequence)
           yield* reportFailure(
             new NativeArrivalCaptureError({

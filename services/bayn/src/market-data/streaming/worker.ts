@@ -288,7 +288,7 @@ export const makeThreadedKafkaProjection = (
         const onError = (cause: Error) => fail(connection, unavailable('Kafka projection thread failed', cause))
         const onExit = (code: number) => {
           liveWorkers.delete(worker)
-          if (!supervisor.matches('Stopped') && !supervisor.matches('Stopping'))
+          if (!supervisor.matches('Stopped'))
             fail(connection, unavailable('Kafka projection thread exited before shutdown was acknowledged', { code }))
         }
         active = connection
