@@ -13,6 +13,7 @@ import {
   strategyTradingProtocol,
   type StrategyRuntime,
 } from '../strategy'
+import { classifyXenonPrewarmState } from './xenon-prewarm-machine'
 import { withObservedStage } from '../telemetry'
 import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 
@@ -153,6 +154,19 @@ const logPrewarmFailure = (
     Effect.as(result),
   )
 
+const maxRetainedVerifiedSessions = 16
+
+const rememberBoundedSession = (sessions: Set<string> | undefined, sessionDate: string): void => {
+  if (sessions === undefined) return
+  sessions.delete(sessionDate)
+  sessions.add(sessionDate)
+  while (sessions.size > maxRetainedVerifiedSessions) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
+}
+
 const logPreOpenReadinessVerified = (
   session: UpcomingXenonSession,
   nowMs: number,
@@ -161,7 +175,7 @@ const logPreOpenReadinessVerified = (
 ): Effect.Effect<void> => {
   const openMs = Date.parse(session.openAt)
   if (nowMs >= openMs || verifiedPreOpenSessions?.has(session.date) === true) return Effect.void
-  verifiedPreOpenSessions?.add(session.date)
+  rememberBoundedSession(verifiedPreOpenSessions, session.date)
   return Effect.logInfo('Xenon pre-open history readiness verified').pipe(
     Effect.annotateLogs({
       service: 'bayn',
@@ -236,9 +250,27 @@ export const runXenonHistoryPrewarmOnce = (
       }
     }
 
-    const forceRefresh =
-      alreadyCached && inPreOpenVerifyWindow && options.verifiedPreOpenSessions?.has(session.date) !== true
+    const verifiedForSession = options.verifiedPreOpenSessions?.has(session.date) === true
+    const phase = classifyXenonPrewarmState({
+      alreadyCached,
+      inPreOpenVerifyWindow,
+      openReached: nowMs >= openMs,
+      verifiedForSession,
+    })
+    const forceRefresh = phase === 'VerifyingPreOpen'
     if (alreadyCached && !forceRefresh) {
+      if (phase === 'DegradedStaleAtOpen') {
+        yield* Effect.logWarning('Xenon history entered market open with unverified cached snapshot').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            sessionDate: session.date,
+            sessionOpenAt: session.openAt,
+            msAfterOpen: Math.max(0, nowMs - openMs),
+            warm: true,
+            verified: false,
+          }),
+        )
+      }
       return {
         _tag: 'AlreadyWarm',
         sessionDate: session.date,
