@@ -1024,7 +1024,9 @@ export class XenonIntradayCorePlanner {
       const valM = this.projectBool(input.valM)
       const val150 = this.projectBool(input.val150)
       if (cm.length !== nSym || c150.length !== nSym || valM.length !== nSym || val150.length !== nSym) return orders
-      if (input.rollingEntry !== true) this.p2Done = true
+      // Preserve the P2 exit latch even on rolling checkpoints so P2_EXIT fires at the phase cutoff;
+      // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
+      this.p2Done = true
 
       const atr = this.atr10Bps(nSym)
       const dv = this.dvol10(nSym)

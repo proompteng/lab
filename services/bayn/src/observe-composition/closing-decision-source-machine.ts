@@ -53,16 +53,13 @@ export const closingDecisionSourceMachine = setup({
 })
 
 /**
- * Computes the archive-read timeout budget without collapsing to a 1ms cliff when
- * preparatory work exceeds one-third of `remainingMs`. Guarantees a fair floor up to
- * min(250ms, remainingMs / 3) while still reserving room for reconciled-mark fallback.
+ * Computes the archive-read timeout budget while reserving 2x elapsed prep time
+ * for fallback reconciliation within the pass budget.
  */
 export const computeClosingArchiveTimeoutMs = (remainingMs: number, elapsedPrepMs: number | undefined): number => {
   if (!Number.isFinite(remainingMs) || remainingMs <= 1) return 1
   const halfRemaining = remainingMs / 2
   if (elapsedPrepMs === undefined) return Math.max(1, Math.floor(halfRemaining))
   const fallbackReserveMs = 2 * Math.max(0, elapsedPrepMs)
-  const unfloored = Math.min(halfRemaining, remainingMs - fallbackReserveMs)
-  const minFairFloor = Math.min(250, remainingMs / 3)
-  return Math.max(1, Math.floor(Math.max(unfloored, minFairFloor)))
+  return Math.max(1, Math.floor(Math.min(halfRemaining, remainingMs - fallbackReserveMs)))
 }

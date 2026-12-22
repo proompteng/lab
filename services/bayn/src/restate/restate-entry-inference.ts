@@ -129,20 +129,16 @@ export const makeBaynEntryInference = (
               throw new restate.TerminalError('inference completion does not match its durable admission')
             return decoded.success
           }
-          const maxPendingPolls = 3
-          const postDeadlineLagSleepMs = 500
+          const maxPendingSleeps = 2
           let completion = await execute()
-          for (let attempt = 0; completion.status === 'Pending' && attempt < maxPendingPolls; attempt += 1) {
+          for (let attempt = 0; completion.status === 'Pending' && attempt < maxPendingSleeps; attempt += 1) {
             // A claimed call may have reached the provider before a worker failed. Wait for its original expiry;
             // the one-way SQL claim prevents this replay from issuing another paid request.
             const deadline = Date.parse(completion.expiresAt)
             const now = await ctx.date.now()
-            const delayMs = Number.isFinite(deadline) && now < deadline ? deadline - now : postDeadlineLagSleepMs
-            await ctx.sleep({ milliseconds: delayMs })
+            if (!Number.isFinite(deadline) || now >= deadline) break
+            await ctx.sleep({ milliseconds: deadline - now })
             completion = await execute()
-          }
-          if (completion.status === 'Pending') {
-            throw new Error(`Admitted inference ${command.jobId} remained pending past its deadline`)
           }
           ctx.genericSend({
             service: executionServiceName('controller', config.servicePrefix),
