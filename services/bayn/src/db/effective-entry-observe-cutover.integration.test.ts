@@ -58,6 +58,7 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { migrationLoader } from './migrations'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
@@ -520,12 +521,7 @@ for (const {
       await Effect.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
           yield* sql.withTransaction(effectiveEntryObserveCutover)
           const broker = Result.getOrThrow(
             makeBrokerIdentity({
@@ -727,15 +723,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
     Layer.provideMerge(NodeServices.layer),
   )
 
-  const migrateToPrevious = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-      table: 'schema_migrations',
-    })
-  })
+  const migrateToPrevious = resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
 
   const makeBroker = (accountId: string) =>
     Result.getOrThrow(
@@ -908,12 +896,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 240))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 240)
         const root = hash('cutover-live-root')
         const v44Paper = hash('cutover-live-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-blocked-live', root)

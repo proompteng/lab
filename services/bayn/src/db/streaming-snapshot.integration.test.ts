@@ -6,7 +6,6 @@ import { PgClient } from '@effect/sql-pg'
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted } from 'effect'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
 import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { recoverStreamingSnapshotReference, streamingSnapshotReference } from '../market-data/streaming/reference'
 import { StreamingIntradayMarketDataLive } from '../market-data/streaming/service'
@@ -19,6 +18,7 @@ import { loadIntradaySnapshot } from '../observe-composition/intraday-market-dat
 import originalSimulationTable from '../../migrations/0068_simulated_snapshot_references'
 import mixedMarketReplayMigration from '../../migrations/0120_mixed_market_replay'
 import { canonicalHashV1Result } from '../hash'
+import { resetAndMigratePostgresSchema, resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55439/bayn_streaming_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -44,12 +44,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
       throw new Error('Streaming integration tests require a local _test database')
     runtime = makeRuntime()
   })
-  const migrateSchema = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* postgresMigrations
-  })
+  const migrateSchema = resetAndMigratePostgresSchema
   afterAll(async () => {
     await runtime?.dispose()
   })
@@ -104,8 +99,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE TABLE authority_state (legacy_value text NOT NULL)`
         yield* sql`INSERT INTO authority_state VALUES ('preserve-existing-run')`
         const outcome = yield* Effect.exit(prepareFreshReplayDatabase())
@@ -125,8 +119,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE TABLE schema_migrations (migration_id integer, name text)`
         yield* sql`INSERT INTO schema_migrations VALUES (1, 'initial_schema')`
         yield* sql`CREATE TABLE evaluation_runs (run_id text)`
@@ -148,8 +141,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`CREATE SCHEMA replay_schema_guard_test`
@@ -177,8 +169,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE FUNCTION public.replay_guard_existing_function() RETURNS integer LANGUAGE sql AS 'SELECT 73'`
         yield* sql`CREATE DOMAIN public.replay_guard_existing_domain AS integer CHECK (VALUE > 0)`
         const outcome = yield* Effect.exit(prepareFreshReplayDatabase())
@@ -198,8 +189,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const live = yield* Clock.clockWith(Effect.succeed)
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         const locked = yield* Deferred.make<void>()
         const lockContext = yield* Layer.build(
           PgClient.layerFrom(PgClient.make({ url: Redacted.make(testUrl), maxConnections: 1 })),
@@ -233,8 +223,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* prepareFreshReplayDatabase()
         expect(yield* sql`SELECT count(*)::int AS count FROM authority_state`).toEqual([{ count: 0 }])
         const second = yield* Effect.exit(prepareFreshReplayDatabase())

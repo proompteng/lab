@@ -46,10 +46,10 @@ import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
 import { IntentStore } from '../execution/intents/domain'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { CycleObservability, CycleObservabilityLive } from '../cycle/store/observability'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const testUrl = baynTestPostgresUrl ?? 'postgresql://agent@127.0.0.1:55432/bayn_v41_test'
@@ -130,9 +130,7 @@ integration('native equity short PostgreSQL execution', () => {
         Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse(at))
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* postgresMigrations
+          yield* resetAndMigratePostgresSchema
           const initialAt = new Date(Date.parse(at) - 1000).toISOString()
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
           VALUES (${accountId},${'e'.repeat(64)},${at})`

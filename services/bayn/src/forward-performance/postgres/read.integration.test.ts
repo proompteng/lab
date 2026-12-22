@@ -18,7 +18,6 @@ import {
 import { runForwardPerformanceReport, type ForwardPerformanceReaders } from '../program'
 import type { ForwardPerformanceConfig } from '../config'
 import { coinRoundTrip } from '../coin-fee-episodes.test-support'
-import { postgresMigrations } from '../../db/postgres-migrations'
 import { makeAuthorityPostgres } from '../../db/execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from '../../db/execution-store/observe-authority'
 import { Authority, OrderStatus } from '../../execution/contracts'
@@ -31,6 +30,7 @@ import { planAccountingReceipt } from '../../execution/store-decisions'
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../../broker/identity'
 import { config as runtimeConfig } from '../../testing/runtime-fixtures'
 import { executionDecisionRows } from '../../db/execution-decision-query'
+import { resetAndMigratePostgresSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -276,9 +276,7 @@ describePostgres('Forward-performance PostgreSQL read boundary', () => {
         Effect.scoped(
           Effect.gen(function* () {
             const sql = yield* PgClient.PgClient
-            yield* sql`DROP SCHEMA public CASCADE`
-            yield* sql`CREATE SCHEMA public`
-            yield* postgresMigrations
+            yield* resetAndMigratePostgresSchema
             yield* makeObserveAuthorityInterpreter(
               sql,
               makeAuthorityPostgres(sql),
