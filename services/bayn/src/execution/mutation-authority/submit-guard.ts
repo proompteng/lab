@@ -13,6 +13,7 @@ import {
 import type { CryptoTakerFeeBps } from '../../broker/crypto-fees'
 import { equityClockSession } from '../../equity-hours'
 import { InstrumentError, MarketKind, instrumentMarket, validateInstrumentOrder } from '../../instruments'
+import { parseUtcMillis } from '../../time'
 import { quantityFromDecimal } from '../../quantity'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import type { CachedBrokerState } from '../broker-state-cache'
@@ -144,7 +145,10 @@ export const validateExecutionBrokerSubmitSnapshot = (
         asset.observedAt,
         snapshot.shortConfiguration?.observedAt ?? '',
       ].some((at) => {
-        const age = Date.parse(observedAt) - Date.parse(at)
+        const observedAtMs = parseUtcMillis(observedAt)
+        const atMs = parseUtcMillis(at)
+        if (observedAtMs === undefined || atMs === undefined) return true
+        const age = observedAtMs - atMs
         return !Number.isFinite(age) || age < 0 || age >= Math.min(15_000, context.maxBrokerStateAgeMs)
       }))
   )

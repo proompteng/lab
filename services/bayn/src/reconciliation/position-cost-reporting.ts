@@ -4,6 +4,7 @@ import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { accountTradingDate } from '../time'
 import { OrderSide } from '../execution/contracts'
 import type { ProjectedPosition } from '../simulation-reconciliation/broker-model'
+import { compareCodePoint } from '../compare'
 
 type CoinAccrual = Extract<FeeAccrual, { readonly kind: 'COIN' }>
 interface WeightedPosition {
@@ -117,7 +118,9 @@ export const positionCostAnchor = (
 ): ProjectedPosition['costBasisAnchor'] => {
   const native = transactions
     .filter((t) => t.accountId === accountId && t.symbol === position.symbol)
-    .toSorted((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.transactionId.localeCompare(b.transactionId))
+    .toSorted(
+      (a, b) => compareCodePoint(a.occurredAt, b.occurredAt) || compareCodePoint(a.transactionId, b.transactionId),
+    )
   if (!position.symbol.includes('/')) {
     let quantity = 0n
     let cost = 0n
@@ -138,14 +141,14 @@ export const positionCostAnchor = (
     }
     return equityPositionCostAnchor(
       position,
-      ordered.toSorted((a, b) => a.at.localeCompare(b.at)).map(({ trade }) => trade),
+      ordered.toSorted((a, b) => compareCodePoint(a.at, b.at)).map(({ trade }) => trade),
       observedAt,
     )
   }
   const byId = new Map(native.map((trade) => [trade.transactionId, trade]))
   const cohorts = accruals
     .filter((a): a is CoinAccrual => a.kind === 'COIN' && a.accountId === accountId && a.symbol === position.symbol)
-    .toSorted((a, b) => a.observedAt.localeCompare(b.observedAt))
+    .toSorted((a, b) => compareCodePoint(a.observedAt, b.observedAt))
   const initial = cohorts.findLast((cohort) => {
     const sources = cohortSources(cohort, byId)
     return (

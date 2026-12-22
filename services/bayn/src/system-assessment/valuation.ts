@@ -5,6 +5,7 @@ import type { ForwardPerformanceEvidenceInput } from '../forward-performance/mod
 import { measurePositionEpisodes } from '../forward-performance/position-episodes'
 import { quantityScale } from '../quantity'
 import { Sha256Schema, SignedMicrosSchema, SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema } from '../schemas'
+import { compareCodePoint } from '../compare'
 
 export const AccountValuationSchema = Schema.Struct({
   inventorySourceHash: Sha256Schema,
@@ -132,7 +133,7 @@ export const prepareValuationInventory = (forward: ForwardPerformanceEvidenceInp
         cost: -BigInt(accrual.expense_micros),
       })
     }
-    changes.sort((a, b) => a.at.localeCompare(b.at))
+    changes.sort((a, b) => compareCodePoint(a.at, b.at))
     const holdings = new Map<string, { quantity: bigint; cost: bigint }>()
     let cursor = 0
     let uncertain = 0
@@ -175,7 +176,7 @@ export const prepareValuationInventory = (forward: ForwardPerformanceEvidenceInp
           if (quantity !== 0n)
             positions.push({ symbol, quantityAtoms: quantity.toString(), costBasisMicros: cost.toString() })
         }
-        return positions.sort((a, b) => a.symbol.localeCompare(b.symbol))
+        return positions.sort((a, b) => compareCodePoint(a.symbol, b.symbol))
       },
     }
   })

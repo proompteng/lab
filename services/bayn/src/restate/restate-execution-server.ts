@@ -2,6 +2,7 @@ import { executionServiceName, restateServicePrefixConfig } from './execution-se
 import { decodeRestateRequestIdentityKeys } from './restate-identity'
 import { acquireBrokerObservationRuntime } from '../composition/broker-observation-runtime'
 import { ValkeyCacheLive } from '../valkey-cache'
+import { parseUtcMillis } from '../time'
 import {
   makeBaynBrokerObservations,
   makeBaynBrokerSourceProjector,
@@ -239,7 +240,9 @@ export const parseMarketChangedAck = (body: string): MarketChangedAck | undefine
 export const marketHintPacingDelayMs = (ack: MarketChangedAck | undefined, nowMs: number): number => {
   if (ack === undefined || ack.wake === 'forwarded') return 0
   if (ack.wake === 'suppressed') return marketHintSuppressedPaceMs
-  const remainingMs = Date.parse(ack.marketEligibleAt) - nowMs
+  const eligibleAtMs = parseUtcMillis(ack.marketEligibleAt)
+  if (eligibleAtMs === undefined) return 0
+  const remainingMs = eligibleAtMs - nowMs
   if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 0
   return Math.min(marketHintDeferredMaxPaceMs, remainingMs)
 }

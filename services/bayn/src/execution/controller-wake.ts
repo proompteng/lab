@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 import { getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import { strictParseOptions, UtcInstantSchema } from '../schemas'
+import { parseUtcMillis } from '../time'
 import type { ExecutionControllerState } from './controller'
 
 export const MarketChangedAckSchema = Schema.Union([
@@ -33,10 +34,16 @@ export const decideSharedMarketDataWake = (
 ): SharedMarketDataWakeDisposition => {
   if (state === null || !state.active) return { _tag: 'Forward' }
   if (state.wakeScheduledSequence !== undefined) return { _tag: 'Forward' }
-  if (state.nextDueAt !== undefined && nowMs >= Date.parse(state.nextDueAt)) return { _tag: 'Forward' }
+  if (state.nextDueAt !== undefined) {
+    const nextDueMs = parseUtcMillis(state.nextDueAt)
+    if (nextDueMs === undefined || nowMs >= nextDueMs) return { _tag: 'Forward' }
+  }
   if (state.marketDataWakeSuppressed === true) return { _tag: 'Suppressed' }
-  if (state.marketEligibleAt !== undefined && nowMs < Date.parse(state.marketEligibleAt)) {
-    return { _tag: 'Deferred', marketEligibleAt: state.marketEligibleAt }
+  if (state.marketEligibleAt !== undefined) {
+    const eligibleMs = parseUtcMillis(state.marketEligibleAt)
+    if (eligibleMs !== undefined && nowMs < eligibleMs) {
+      return { _tag: 'Deferred', marketEligibleAt: state.marketEligibleAt }
+    }
   }
   return { _tag: 'Forward' }
 }
@@ -57,10 +64,11 @@ export const controllerWakeMachine = setup({
       event.type === 'HINT' && event.marketData && event.state.marketDataWakeSuppressed === true,
     needsEligibilityClock: ({ event }) =>
       event.type === 'HINT' && event.marketData && event.state.marketEligibleAt !== undefined,
-    beforeEligibility: ({ event }) =>
-      event.type === 'CHECK_TIME' &&
-      event.state.marketEligibleAt !== undefined &&
-      event.nowMs < Date.parse(event.state.marketEligibleAt),
+    beforeEligibility: ({ event }) => {
+      if (event.type !== 'CHECK_TIME' || event.state.marketEligibleAt === undefined) return false
+      const eligibleMs = parseUtcMillis(event.state.marketEligibleAt)
+      return eligibleMs !== undefined && event.nowMs < eligibleMs
+    },
     alreadyScheduled: ({ event }) => event.state.wakeScheduledSequence === event.state.nextSequence,
   },
 }).createMachine({

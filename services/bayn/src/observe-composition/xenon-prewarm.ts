@@ -16,6 +16,7 @@ import {
 import { classifyXenonPrewarmState } from './xenon-prewarm-machine'
 import { withObservedStage } from '../telemetry'
 import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
+import { compareCodePoint } from '../compare'
 
 export const defaultXenonPrewarmAttemptTimeoutMs = 20_000
 export const defaultXenonPrewarmRetryDelayMs = 60_000
@@ -115,7 +116,7 @@ export const resolveUpcomingXenonSession = (
     const sessions = regularEquitySessions(value)
     const upcoming = sessions
       .filter((session) => Date.parse(session.closeAt) > nowMs)
-      .toSorted((left, right) => left.date.localeCompare(right.date))[0]
+      .toSorted((left, right) => compareCodePoint(left.date, right.date))[0]
     if (upcoming === undefined) {
       return yield* retryableOperationalError({
         component: 'market-data',
@@ -125,7 +126,7 @@ export const resolveUpcomingXenonSession = (
     }
     const recentClosed = sessions
       .filter((session) => Date.parse(session.closeAt) <= nowMs)
-      .toSorted((left, right) => right.date.localeCompare(left.date))[0]
+      .toSorted((left, right) => compareCodePoint(right.date, left.date))[0]
     return {
       date: upcoming.date,
       openAt: upcoming.openAt,

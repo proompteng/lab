@@ -16,6 +16,7 @@ import {
 import { verifyStagedCheckpointHandoff } from '../jev/staged-inference-cost-evidence'
 import * as chartStages from '../jev/staged-chart-questions'
 import { withObservedStage } from '../telemetry'
+import { compareCodePoint } from '../compare'
 
 const failed = (cause: unknown) =>
   operationalError({
@@ -253,7 +254,7 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
     recordVisualClaims: (inputs: readonly StagedDispatchClaim[]) =>
       commit(
         Effect.forEach(
-          inputs.toSorted((left, right) => left.requestId.localeCompare(right.requestId)),
+          inputs.toSorted((left, right) => compareCodePoint(left.requestId, right.requestId)),
           (input) =>
             Effect.gen(function* () {
               const loaded = (yield* load([input.requestId])).get(input.requestId)

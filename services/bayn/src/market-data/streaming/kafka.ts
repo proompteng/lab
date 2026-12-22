@@ -4,6 +4,7 @@ import { equitySessionHistoryMinutes, marketHistoryMinutes, marketQuoteMaximumAg
 import { marketFeatureClockSkewAllowanceMs } from '../features/feature-core'
 import { randomUUID } from 'node:crypto'
 import { sha256 } from '../../hash'
+import { parseUtcMillis } from '../../time'
 import { CaptureDisposition } from './transport-evidence'
 import {
   bootstrapKafkaPartitions,
@@ -1397,11 +1398,13 @@ export const makeKafkaMarketProjection = (
                 ),
             )
           const source = projection.sources.get(query.universeId)
+          const observedAtMs = parseUtcMillis(query.observedAt)
           if (
             source === undefined ||
             projection.availabilityMode !== 'observed' ||
             bootstrap.epoch !== projection.epoch ||
-            bootstrap.observedAtMs > Date.parse(query.observedAt)
+            observedAtMs === undefined ||
+            bootstrap.observedAtMs > observedAtMs
           )
             return Effect.succeed(false)
           return Effect.succeed(hasObservedEntryFeature(projection, query))

@@ -15,6 +15,7 @@ import {
   type IsoDate,
 } from '../schemas'
 import { resolveSessionRuleCutoffEpochMs } from './entry-sizing-control'
+import { compareCodePoint } from '../compare'
 
 export const replayFreshAnchorControlSchemaVersion = 'bayn.replay-fresh-anchor-control.v1' as const
 export const replayFreshAnchorStopWitnessSchemaVersion = 'bayn.replay-fresh-anchor-stop-witness.v1' as const
@@ -1024,7 +1025,7 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
         ? -1
         : intradayInstantNanos(left.reconciledAt) > intradayInstantNanos(right.reconciledAt)
           ? 1
-          : 0) || left.reconciliationId.localeCompare(right.reconciliationId),
+          : 0) || compareCodePoint(left.reconciliationId, right.reconciliationId),
   )
 
   const latestExactFlatReconciledNanos =
@@ -1231,11 +1232,13 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
       sessionDate: facts.sessionDate,
       cycleId,
       stopSource: combineStopSources(stopEntries.map((entry) => entry.kind)),
-      fillEventIds: stopEntries.map((entry) => entry.fill.eventId).toSorted((a, b) => a.localeCompare(b)),
+      fillEventIds: stopEntries.map((entry) => entry.fill.eventId).toSorted((a, b) => compareCodePoint(a, b)),
       accountingTransactionIds: stopEntries
         .map((entry) => entry.tx.transactionId)
-        .toSorted((a, b) => a.localeCompare(b)),
-      accountingReceiptIds: stopEntries.map((entry) => entry.receipt.receiptId).toSorted((a, b) => a.localeCompare(b)),
+        .toSorted((a, b) => compareCodePoint(a, b)),
+      accountingReceiptIds: stopEntries
+        .map((entry) => entry.receipt.receiptId)
+        .toSorted((a, b) => compareCodePoint(a, b)),
       lastStopFillAt,
       lastFillObservedAt,
       lastAccountingRecordedAt,
@@ -1261,7 +1264,7 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
         (candidateFillNanos === currentFillNanos && candidateRecNanos > currentRecNanos) ||
         (candidateFillNanos === currentFillNanos &&
           candidateRecNanos === currentRecNanos &&
-          witness.cycleId.localeCompare(latestWitness.cycleId) > 0)
+          compareCodePoint(witness.cycleId, latestWitness.cycleId) > 0)
       ) {
         latestWitness = witness
       }

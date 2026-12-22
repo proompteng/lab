@@ -1,5 +1,7 @@
 import { Result, Schema } from 'effect'
 
+import { parseUtcMillis } from '../time'
+
 import {
   equityAlphaFilterPolicyForProtocol,
   equityRiskParityMode,
@@ -131,8 +133,12 @@ export const ShortEntryProposalSchema = Schema.Struct({
   Schema.makeFilter((proposal) => {
     const { proposalId, ...material } = proposal
     const hash = canonicalHashV1Result(material)
+    const sourceStartMs = parseUtcMillis(proposal.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(proposal.sourceEndAt)
     return instrumentMarket(proposal.symbol) === MarketKind.Equity &&
-      Date.parse(proposal.sourceStartAt) < Date.parse(proposal.sourceEndAt) &&
+      sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs &&
       BigInt(proposal.profitLimitPriceMicros) < BigInt(proposal.minimumEntryPriceMicros) &&
       BigInt(proposal.minimumEntryPriceMicros) < BigInt(proposal.stopPriceMicros) &&
       BigInt(proposal.stopPriceMicros) <= BigInt(proposal.stopLimitPriceMicros) &&

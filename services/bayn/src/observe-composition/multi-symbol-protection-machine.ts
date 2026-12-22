@@ -12,6 +12,7 @@ import {
 import { OrderStatus, OrderType, type Order } from '../execution/contracts'
 import { JevExitReason, type JevExitTarget } from '../jev/exit'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
+import { compareCodePoint } from '../compare'
 
 export type BracketLegState =
   | 'ParentUnfilled'
@@ -239,7 +240,7 @@ export const prefersCandidateLiquidation = (
     if (incumbent.deadlineAt === undefined) return true
     return candidate.deadlineAt < incumbent.deadlineAt
   }
-  return candidate.symbol.localeCompare(incumbent.symbol) < 0
+  return compareCodePoint(candidate.symbol, incumbent.symbol) < 0
 }
 
 export const prefersCandidateWait = (
