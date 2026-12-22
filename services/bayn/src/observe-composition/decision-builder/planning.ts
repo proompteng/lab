@@ -15,7 +15,6 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
-import { isP2ShadowEntry } from '../../jev/decision'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
 import type {
   CycleDecisionDocument,
@@ -124,9 +123,6 @@ export const prepareObservePlanner = <R>(
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
             ...commonPlannerInput,
-            ...(compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7' && isP2ShadowEntry(compiled.decision)
-              ? { entryRestriction: 'P2_SHADOW_ONLY' as const }
-              : {}),
             ...(overrides.maximumSymbolWeight === undefined
               ? {}
               : { maximumSymbolWeight: overrides.maximumSymbolWeight }),
