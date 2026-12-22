@@ -311,7 +311,7 @@ const consolidated = async (
             ctx.console.warn('Consolidated quote read rejected', at, symbol, error.reason, error.status)
             return null
           }
-          throw new Error('Consolidated quote read failed')
+          throw new Error('Consolidated quote read failed', { cause: error })
         }
       },
       { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },

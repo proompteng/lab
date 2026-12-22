@@ -1179,7 +1179,7 @@ describe('execution program close-only query deduplication', () => {
         Effect.sync(() => {
           authorizeSubmitCalls += 1
         }),
-      submitDenied: (...args) => Effect.fail({ _tag: 'Denied', args } as any),
+      submitDenied: (...args) => Effect.die({ _tag: 'Denied', args }),
     })
     const deps: ExecutionProgramDependencies = {
       brokerStateCache: {
@@ -1193,7 +1193,7 @@ describe('execution program close-only query deduplication', () => {
         submit: () =>
           Effect.sync(() => {
             submitCalls += 1
-          }).pipe(Effect.andThen(Effect.fail({ _tag: 'ReachedBrokerSubmit' } as any))),
+          }).pipe(Effect.andThen(Effect.die({ _tag: 'ReachedBrokerSubmit' }))),
         cancel: () => Effect.die('unused'),
       },
       intentStore,
