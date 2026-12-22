@@ -184,7 +184,7 @@ const readConsolidatedSipQuote = async (
             ctx.console.warn('v4 consolidated SIP quote rejected', at, symbol, error.reason, error.status)
             return null
           }
-          throw new Error('v4 consolidated SIP quote read failed')
+          throw new Error('v4 consolidated SIP quote read failed', { cause: error })
         }
       },
       { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },

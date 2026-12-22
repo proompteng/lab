@@ -28,7 +28,7 @@
       }
     ]
   },
-  "include": ["src/**/*.ts"],
+  "include": ["src/**/*.ts", "migrations/**/*.ts"],
   "exclude": [
     "src/**/*.test.ts",
     "src/**/*.integration.test.ts",

@@ -185,7 +185,9 @@ const withRegistryFileLock = <T>(registryPath: string, fn: () => T): T => {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EEXIST' || Date.now() >= deadline) {
-        throw new Error(`Could not acquire exclusive cohort registry lock ${lockPath}: ${String(error)}`)
+        throw new Error(`Could not acquire exclusive cohort registry lock ${lockPath}: ${String(error)}`, {
+          cause: error,
+        })
       }
       sleepMs(10)
     }
