@@ -138,6 +138,61 @@ test('execution quotes must follow both the decision and the anchor snapshot', (
   }
 })
 
+test('quote fallback requires valid anchor and submitted limit before considering the fill', () => {
+  const end = at(181)
+  const symbol = planWindows(session).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const simulate = (ask: number, execution: number) => {
+    const plan = planWindows(session, [
+      [
+        sessionDate,
+        180,
+        symbol,
+        [end + 500, end + 800, ask - 0.01, ask, 1000, 1000],
+        [end + 2300, end + 2400, execution - 0.01, execution, 1000, 1000],
+      ],
+    ])
+    return replayP2(plan, 'fixed', 'quotes')
+  }
+  expect(simulate(100.4, 100.45).skips['invalid-bracket']).toBe(1)
+  expect(simulate(117.1, 117.1).skips['invalid-bracket']).toBe(1)
+  expect(simulate(101.8, 101.901).skips['missed-limit']).toBe(1)
+  expect(simulate(101.8, 101.8).trades[0]).toMatchObject({ limit: 101.9, price: 101.8, requested: 353 })
+})
+
+test('short limits round up to a tick and the safety buy covers a falling position', () => {
+  const end = at(181)
+  const falling = {
+    ...session,
+    bars: session.bars.map((b) => {
+      const price = 200 - b.open
+      return { ...b, open: price, high: price, low: b.minute === 183 ? 80 : price, close: price }
+    }),
+  }
+  const symbol = planWindows(falling).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const run = (bid: number) =>
+    replayP2(
+      planWindows(falling, [
+        [
+          sessionDate,
+          180,
+          symbol,
+          [end + 500, end + 800, 98.2, 98.21, 1000, 1000],
+          [end + 2300, end + 2400, bid, bid + 0.01, 1000, 1000],
+        ],
+      ]),
+      'fixed',
+      'quotes',
+    )
+  expect(run(98.105).skips['missed-limit']).toBe(1)
+  expect(run(98.2).trades[0]).toMatchObject({
+    side: 'SHORT',
+    limit: 98.11,
+    exitMinute: 183,
+    exit: 83.39,
+    stopped: false,
+  })
+})
+
 test('the funded profit limit exits before a reversal, and simultaneous stop and target are unresolved', () => {
   const run = (low: number) =>
     replayP2(

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
+import { quantizeInstrumentPriceMicros } from '../../src/broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
 import { computeCausalSessionVwapFromHistory } from '../../src/jev/annotated-chart-renderer'
 import { portfolioRiskClusterForSymbol, portfolioShortCollateralBps } from '../../src/jev/portfolio-risk-allocator'
@@ -15,6 +16,7 @@ import { evaluateXenonGraceAntiChaseGuard } from '../../src/jev/xenon-orders'
 import { xenonEntryOrdersWithFeatures } from '../../src/jev/xenon-signals'
 import { quantityScale } from '../../src/quantity'
 import { calculateSessionFees, type FeeInput } from '../../src/strategy/execution-model/fees'
+import { priceNumberToMicros } from '../../src/strategy/execution-model/fixed-point'
 import { intradayExecutionModel } from '../../src/strategy/intraday-market'
 import {
   defaultXenonIntradayCorePolicy as policy,
@@ -138,7 +140,7 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
   if (mode === 'bars') {
     const next = plan.tape.get(symbol)?.get(minute + 2)
     if (next === undefined || next.volume === 0) return 'missing-open'
-    return { price: next.open, unwind: next.open, entryMinute: minute + 2, depth: Infinity }
+    return { price: next.open, limit: next.open, unwind: next.open, entryMinute: minute + 2, depth: Infinity }
   }
   if (!long && mode === 'long-only') return 'short-unverified'
   const row = plan.book.get(minute + '/' + symbol)
@@ -150,25 +152,39 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
   const valid = ([event, ingest, bid, ask, bidSize, askSize]: QuoteRow[3], deadline: number) =>
     end <= event && event <= ingest && ingest <= deadline && bid > 0 && ask >= bid && bidSize > 0 && askSize > 0
   if (!valid(row[3], anchorAt)) return 'late-quote'
-  const [, , bid, ask] = row[3]
-  if ((ask - bid) * 20000 > 5 * (ask + bid)) return 'wide-quote'
+  const bid = Result.getOrThrow(priceNumberToMicros(row[3][2], 'bid', 'DOWN'))
+  const ask = Result.getOrThrow(priceNumberToMicros(row[3][3], 'ask', 'UP'))
+  if ((ask - bid) * 20000n > 5n * (ask + bid)) return 'wide-quote'
   const anchor = long ? ask : bid
+  const offset = BigInt(v59XenonTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps)
+  const limit = long
+    ? quantizeInstrumentPriceMicros(symbol, (ask * (10000n + offset)) / 10000n, 'DOWN')
+    : quantizeInstrumentPriceMicros(symbol, (bid * (10000n - offset) + 9999n) / 10000n, 'UP')
+  const stop = usdToMicros(signal.stop)
+  const target = usdToMicros(signal.target)
+  const minimum = BigInt(v59XenonTradeAnchoredEntryPolicy.minimumEffectiveStopDistanceBps)
+  for (const level of [anchor, limit]) {
+    const distance = long ? level - stop : stop - level
+    if (level <= 0n || distance * 10000n < minimum * level || (long ? level >= target : level <= target))
+      return 'invalid-bracket'
+  }
   if (
     !evaluateXenonGraceAntiChaseGuard({
       side,
       minute,
       originatingMinute: origin,
       originatingBarCloseMicros: usdToMicros(reference),
-      referencePriceMicros: usdToMicros(anchor),
+      referencePriceMicros: anchor,
     }).admitted
   )
     return 'adverse-grace'
   if (!valid(row[4], end + 3000) || row[4][0] <= anchorAt) return 'missing-execution-quote'
   const price = long ? row[4][3] : row[4][2]
-  if ((long ? price - anchor : anchor - price) * 10000 > anchor * protocol.maximumEntryLimitSlippageBps)
-    return 'missed-limit'
+  const limitUsd = Number(limit) / 1e6
+  if (long ? price > limitUsd : price < limitUsd) return 'missed-limit'
   return {
     price,
+    limit: limitUsd,
     unwind: long ? row[4][2] : row[4][3],
     entryMinute: minute + 1,
     depth: Math.floor(long ? row[4][5] : row[4][4]),
@@ -253,17 +269,18 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
           skip(fill)
           continue
         }
-        const { price, entryMinute, depth } = fill
+        const { price, limit, entryMinute, depth } = fill
         if (
-          (long ? price - stop : stop - price) * 10000 < 15 * price ||
+          (long ? price - stop : stop - price) * 10000 <
+            v59XenonTradeAnchoredEntryPolicy.minimumEffectiveStopDistanceBps * price ||
           (long ? price >= signal.target : price <= signal.target)
         ) {
           skip('invalid-bracket')
           continue
         }
-        const collateral = price * (long ? 1 : portfolioShortCollateralBps / 10000)
+        const collateral = limit * (long ? 1 : portfolioShortCollateralBps / 10000)
         const requested = Math.floor(
-          Math.min(notionalUsd / price, buyingPower / collateral, availableRisk / Math.abs(price - stopLimit)),
+          Math.min(notionalUsd / limit, buyingPower / collateral, availableRisk / Math.abs(limit - stopLimit)),
         )
         const shares = Math.min(requested, depth)
         if (shares < 1) {
@@ -277,9 +294,9 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
             symbol,
             side,
             plannedQuantityAtoms: BigInt(requested) * quantityScale,
-            plannedNotionalMicros: usdToMicros(requested * price),
+            plannedNotionalMicros: usdToMicros(requested * limit),
             prior1mVolumeShares: BigInt(Math.floor(plan.tape.get(symbol)!.get(minute)!.volume)),
-            displayedBidQuantityAtoms: BigInt(depth) * quantityScale,
+            displayedBidQuantityAtoms: BigInt(Math.floor(plan.book.get(minute + '/' + symbol)![3][4])) * quantityScale,
             tightFreshQuoteConfirmed: true,
             completedBarClosePriceMicros: usdToMicros(plan.tape.get(symbol)!.get(minute)!.close),
           }).admitted
@@ -297,7 +314,7 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
         filled.add(symbol)
         clusters.set(cluster, count + 1)
         buyingPower -= shares * collateral
-        availableRisk -= shares * Math.abs(price - stopLimit)
+        availableRisk -= shares * Math.abs(limit - stopLimit)
         lastExit = Math.max(lastExit, exit.exitMinute)
         const pnl = (long ? 1 : -1) * (exit.exit - price) * shares
         gross += pnl
@@ -313,6 +330,7 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
           minute: origin,
           entryMinute,
           price,
+          limit,
           requested,
           shares,
           ...exit,
