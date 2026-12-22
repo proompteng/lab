@@ -868,3 +868,158 @@ stateDiagram-v2
     Completed --> [*]
     Failed --> [*]
 ```
+
+### Deployment activation
+
+[Machine source](../../services/bayn/src/restate/restate-execution-controller.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Preflighting
+    Preflighting --> AwaitingBrokerReady: PREFLIGHT_DECIDED [validBounds] / recordPreflight
+    Preflighting --> Failed: PREFLIGHT_DECIDED / recordFailure({"reason":"invalid-bounds"})
+    Preflighting --> Failed: PREFLIGHT_FAILED / recordFailure({"reason":"preflight-failed"})
+    AwaitingBrokerReady --> ApplyingTransition: BROKER_READY
+    AwaitingBrokerReady --> CheckingPredecessor: BROKER_CYCLE_EXHAUSTED [hasRemainingBrokerCycles] / incrementBrokerCycle
+    AwaitingBrokerReady --> Failed: BROKER_CYCLE_EXHAUSTED / recordFailure({"reason":"broker-readiness-exhausted"})
+    AwaitingBrokerReady --> Failed: BROKER_OBSERVATION_FAILED / recordFailure({"reason":"broker-observation-invalid"})
+    CheckingPredecessor --> Superseded: PREDECESSOR_CHECKED [concurrentSuccessorActivated]
+    CheckingPredecessor --> Superseded: PREDECESSOR_CHECKED [predecessorChanged]
+    CheckingPredecessor --> AwaitingBrokerReady: PREDECESSOR_CHECKED
+    CheckingPredecessor --> Failed: PREDECESSOR_CHECK_FAILED / recordFailure({"reason":"preflight-failed"})
+    ApplyingTransition --> PollingSuccessorPass: TRANSITION_APPLIED / resetPollAttempt
+    ApplyingTransition --> Failed: TRANSITION_FAILED / recordFailure({"reason":"transition-failed"})
+    PollingSuccessorPass --> Completed: PASS_POLLED [progressCompleted]
+    PollingSuccessorPass --> Superseded: PASS_POLLED [progressSuperseded]
+    PollingSuccessorPass --> Failed: PASS_POLLED [progressInactive] / recordFailure({"reason":"inactive"})
+    PollingSuccessorPass --> Failed: PASS_POLLED [progressInconsistentSequence] / recordFailure({"reason":"inconsistent-sequence"})
+    PollingSuccessorPass --> PollingSuccessorPass: PASS_POLLED [hasRemainingPollAttempts] / incrementPollAttempt
+    PollingSuccessorPass --> Failed: PASS_POLLED / recordFailure({"reason":"pass-timeout"})
+    Completed --> [*]
+    Superseded --> [*]
+    Failed --> [*]
+```
+
+### Controller tick retry
+
+[Machine source](../../services/bayn/src/restate/restate-execution-controller.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Idle: ACTIVATE_FRESH / retireAll
+    Idle --> Idle: ROTATE_FRESH / retireAll
+    Idle --> Idle: DEACTIVATE / retireAll
+    Idle --> RecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    Idle --> Idle: TICK_DROPPED / recordNoop
+    Idle --> Idle: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    Idle --> Idle: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    Idle --> Idle: TICK_FAILED / recordScheduleRecoveryWindow
+    Idle --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    Idle --> Idle: TICK_COMPLETED / retireAll
+    DeadlineArmed --> Idle: ACTIVATE_FRESH / retireAll
+    DeadlineArmed --> Idle: ROTATE_FRESH / retireAll
+    DeadlineArmed --> Idle: DEACTIVATE / retireAll
+    DeadlineArmed --> DeadlineAndRecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    DeadlineArmed --> DeadlineArmed: TICK_DROPPED / recordNoop
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    DeadlineArmed --> DeadlineArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    DeadlineArmed --> Idle: TICK_COMPLETED / retireAll
+    RecoveryProbeArmed --> Idle: ACTIVATE_FRESH / retireAll
+    RecoveryProbeArmed --> Idle: ROTATE_FRESH / retireAll
+    RecoveryProbeArmed --> Idle: DEACTIVATE / retireAll
+    RecoveryProbeArmed --> RecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    RecoveryProbeArmed --> Idle: TICK_DROPPED [clearsRecoveryProbeOnDrop] / clearRecoveryProbe
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_DROPPED / recordNoop
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    RecoveryProbeArmed --> Idle: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    RecoveryProbeArmed --> Idle: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    RecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    RecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    RecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: ACTIVATE_FRESH / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: ROTATE_FRESH / retireAll
+    DeadlineAndRecoveryProbeArmed --> Idle: DEACTIVATE / retireAll
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: ARM_RECOVERY_PROBE / armRecoveryProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_DROPPED [clearsRecoveryProbeOnDrop] / clearRecoveryProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_DROPPED / recordNoop
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
+    DeadlineAndRecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
+```
+
+### Broker observation owner
+
+[Machine source](../../services/bayn/src/restate/restate-broker-observations.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> CaptureScheduled: RECONCILE / setPendingNotification
+    Idle --> CaptureScheduled: FRESHNESS_DUE / clearNotifications
+    Idle --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
+    Idle --> Capturing: START_ACTIVATE / resetQuotaRetries
+    CaptureScheduled --> CaptureScheduled: RECONCILE [hasNoPendingNotification] / setPendingNotification
+    CaptureScheduled --> CaptureScheduled: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    CaptureScheduled --> CaptureScheduled: RECONCILE
+    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH
+    CaptureScheduled --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> Capturing: START_CAPTURE / resetQuotaRetries
+    CaptureScheduled --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> Capturing: START_ACTIVATE / resetQuotaRetries
+    Capturing --> CapturingWithDirtyRequeue: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    Capturing --> Capturing: RECONCILE
+    Capturing --> Capturing: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
+    Capturing --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
+    Capturing --> Idle: POLL_PUBLISHED / clearNotifications
+    Capturing --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE [isNewerDirtyNotification] / recordDirtyNotification
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE
+    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
+    CapturingWithDirtyRequeue --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
+    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_PUBLISHED / promoteDirtyToPending
+    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
+    QuotaBackoff --> QuotaBackoff: RECONCILE [hasNoPendingNotification] / setPendingNotification
+    QuotaBackoff --> QuotaBackoff: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
+    QuotaBackoff --> QuotaBackoff: RECONCILE
+    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH
+    QuotaBackoff --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> Capturing: START_CAPTURE / resetQuotaRetries
+    QuotaBackoff --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> Capturing: START_ACTIVATE / resetQuotaRetries
+```
+
+### Market hint pacer
+
+[Machine source](../../services/bayn/src/restate/restate-execution-server.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Sending: SEND_CONTROL / beginControlSend
+    Idle --> Sending: SEND_DATA / beginDataSend
+    Sending --> Sending: SEND_CONTROL / beginControlSend
+    Sending --> Sending: SEND_DATA / beginDataSend
+    Sending --> Sending: CONTROL_SUCCEEDED [staleGeneration]
+    Sending --> Idle: CONTROL_SUCCEEDED / resetPacing
+    Sending --> Sending: CONTROL_FAILED [staleGeneration]
+    Sending --> Idle: CONTROL_FAILED / resetPacing
+    Sending --> Sending: DATA_ACK [staleGeneration]
+    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / armPacingFromAck
+    Sending --> Idle: DATA_ACK / resetPacing
+    Sending --> Sending: DATA_FAILED [staleGeneration]
+    Sending --> PacedWaiting: DATA_FAILED [isRetryableFailure] / armRetryBackoff
+    Sending --> Idle: DATA_FAILED / resetPacing
+    PacedWaiting --> Sending: SEND_CONTROL / beginControlSend
+    PacedWaiting --> PacedWaiting: SEND_DATA [isPaced] / queuePendingEvent
+    PacedWaiting --> Sending: SEND_DATA / beginDataSend
+    PacedWaiting --> Sending: FLUSH_WAKE [canFlushNow] / beginFlushSend
+    PacedWaiting --> PacedWaiting: FLUSH_WAKE
+```

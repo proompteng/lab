@@ -29,6 +29,7 @@ import { ReconciliationError } from '../simulation-reconciliation/broker-reconci
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,
+  executionControllerBrokerReadinessMaximumCycles,
   executionControllerDeploymentCompletionMaximumAttempts,
   executionControllerDeploymentCompletionPollIntervalMs,
   executionControllerDeploymentHandlerTimeouts,
@@ -138,6 +139,12 @@ const handlers = (controller: ReturnType<typeof makeBaynExecutionController>) =>
         else values.set(key, value)
       },
       clear: (key: string) => values.delete(key),
+      run: <A>(name: string, action: () => Promise<A>, options?: Parameters<TestContext['run']>[2]) =>
+        typeof context.run !== 'function'
+          ? action()
+          : options === undefined
+            ? context.run(name, action)
+            : context.run(name, action, options),
       genericSend: (delivery: Parameters<TestContext['genericSend']>[0]) => {
         const handle: unknown = context.genericSend(delivery)
         if (typeof handle === 'object' && handle !== null && 'invocationId' in handle) return handle
@@ -183,6 +190,12 @@ const handlers = (controller: ReturnType<typeof makeBaynExecutionController>) =>
       object.activateDeployment(
         {
           ...context,
+          run: <A>(name: string, action: () => Promise<A>, options?: Parameters<ObjectSharedContext['run']>[2]) =>
+            typeof context.run !== 'function'
+              ? action()
+              : options === undefined
+                ? context.run(name, action)
+                : context.run(name, action, options),
           date: {
             ...context.date,
             now: async () => (context.date?.now ? context.date.now() : fixtureTransportClock.currentTimeMillisUnsafe()),
@@ -3120,6 +3133,279 @@ describe('native Restate execution controller', () => {
     await object.tick(context, tick)
     expect(issuedAt).toHaveLength(completedAdvances)
     expect(deliveries).toHaveLength(0)
+  })
+
+  test('deployment activation bounds broker readiness cycles instead of looping indefinitely', async () => {
+    const token = Buffer.alloc(32, 7).toString('base64url')
+    const shortConfig = { ...config, operationTimeoutMs: 5_000 }
+    let preflights = 0
+    let activates = 0
+    let sleeps = 0
+    const controller = makeBaynExecutionController(shortConfig, {
+      advance: () => Promise.reject(new Error('must not advance')),
+    })
+    const context = {
+      key: controllerKey,
+      request: () => ({
+        id: 'deployment-broker-timeout',
+        headers: new Map([['authorization', `Bearer ${token}`]]),
+        attemptCompletedSignal: new AbortController().signal,
+      }),
+      objectClient: () => ({
+        prepareActivation: async () => {
+          preflights += 1
+          return null
+        },
+        status: async () => null,
+        activate: async () => {
+          activates += 1
+          throw new Error('must not activate when broker never becomes ready')
+        },
+      }),
+      genericCall: async () => ({
+        sourceRevision,
+        epoch: 1,
+        sequence: 1,
+        captureScheduled: true,
+        nextCaptureNotBeforeMs: 0,
+      }),
+      sleep: async () => {
+        sleeps += 1
+      },
+    } as unknown as ObjectSharedContext
+
+    const failure = await handlers(controller)
+      .activateDeployment(context, {
+        schemaVersion: 'bayn.execution-deployment-activation.v2',
+        controllerKey,
+        planHash,
+        sourceRevision,
+      })
+      .catch((cause: unknown) => cause)
+
+    expect(failure).toBeInstanceOf(TerminalError)
+    expect((failure as Error).message).toBe(
+      'execution controller deployment activation timed out awaiting broker readiness',
+    )
+    expect(preflights).toBe(executionControllerBrokerReadinessMaximumCycles)
+    expect(activates).toBe(0)
+    expect(sleeps).toBeGreaterThan(0)
+  })
+
+  test.each(['Rotate', 'Activate'] as const)(
+    'deployment activation exits immediately as Superseded if successorActivated becomes true during broker wait (%s)',
+    async (kind) => {
+      const token = Buffer.alloc(32, 7).toString('base64url')
+      const shortConfig = { ...config, operationTimeoutMs: 5_000 }
+      const initialState: ExecutionControllerState | null =
+        kind === 'Rotate'
+          ? controllerStateFixture({
+              epoch: 4,
+              sourceRevision: 'd'.repeat(40),
+              initialSequence: 7,
+              nextSequence: 12,
+            })
+          : null
+      const concurrentSuccessor: ExecutionControllerState = controllerStateFixture({
+        active: true,
+        epoch: kind === 'Rotate' ? 5 : 1,
+        sourceRevision,
+        initialSequence: kind === 'Rotate' ? 12 : 0,
+        nextSequence: kind === 'Rotate' ? 12 : 0,
+      })
+      let preflightCalls = 0
+      let transitions = 0
+      const controller = makeBaynExecutionController(shortConfig, {
+        advance: () => Promise.reject(new Error('must not advance')),
+      })
+      const context = {
+        key: controllerKey,
+        request: () => ({
+          id: `deployment-concurrent-${kind}`,
+          headers: new Map([['authorization', `Bearer ${token}`]]),
+          attemptCompletedSignal: new AbortController().signal,
+        }),
+        objectClient: () => ({
+          prepareActivation: async () => {
+            preflightCalls += 1
+            return preflightCalls === 1 ? initialState : concurrentSuccessor
+          },
+          status: async () => concurrentSuccessor,
+          rotate: async () => {
+            transitions += 1
+            return concurrentSuccessor
+          },
+          activate: async () => {
+            transitions += 1
+            return concurrentSuccessor
+          },
+        }),
+        genericCall: async () => ({
+          sourceRevision,
+          epoch: 1,
+          sequence: 1,
+          captureScheduled: true,
+          nextCaptureNotBeforeMs: 0,
+        }),
+        sleep: async () => undefined,
+      } as unknown as ObjectSharedContext
+
+      const failure = await handlers(controller)
+        .activateDeployment(context, {
+          schemaVersion: 'bayn.execution-deployment-activation.v2',
+          controllerKey,
+          planHash,
+          sourceRevision,
+        })
+        .catch((cause: unknown) => cause)
+
+      expect(failure).toBeInstanceOf(TerminalError)
+      expect((failure as Error).message).toBe(
+        'execution controller deployment activation was superseded while awaiting broker readiness',
+      )
+      expect(preflightCalls).toBe(2)
+      expect(transitions).toBe(0)
+    },
+  )
+
+  test('recoveryTick is cleared when a probe is dropped for foreign revision, foreign binding, ignored decision, or recovery window rollover', async () => {
+    const deliveries: Delivery[] = []
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: activation.epoch,
+      initialSequence: activation.firstSequence,
+      nextSequence: activation.firstSequence,
+      marketDataWakeSuppressed: true,
+    })
+    let invocationId = 'probe-1'
+    const object = controllerFixture(config, {
+      advance: async () => {
+        throw new Error('controlled advance failure')
+      },
+    })
+    const context = {
+      key: controllerKey,
+      get: async () => state,
+      set: (_key: string, value: ExecutionControllerState) => {
+        state = value
+      },
+      genericSend: (delivery: Delivery) => deliveries.push(delivery),
+      genericCall: async (delivery: Delivery) => deliveries.push(delivery),
+      run: async <A>(_name: string, action: () => Promise<A>) => action(),
+      date: { now: async () => Date.parse('2026-08-13T18:00:00.000Z') },
+      request: () => ({
+        ...invocationRequest(invocationId),
+        headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
+      }),
+    } as unknown as TestContext & ObjectSharedContext
+
+    // 1. Foreign sourceCatchUpRevision clears matching recoveryTick.
+    await object.activate(context, activation)
+    expect(await object.marketChanged(context, marketChange(1))).toEqual({ wake: 'forwarded' })
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence,
+      sourceCatchUpRevision: 'f'.repeat(40),
+      retryWindowHash: sha256('probe-1'),
+    })
+    expect(await object.marketChanged(context, marketChange(2))).toEqual({ wake: 'suppressed' })
+
+    // 2. Ignored stale sequence clears matching recoveryTick (while unmatched hash leaves it armed).
+    invocationId = 'probe-2'
+    await object.activate(context, activation)
+    expect(await object.marketChanged(context, marketChange(3))).toEqual({ wake: 'forwarded' })
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence + 5,
+      sourceCatchUpRevision: sourceRevision,
+      retryWindowHash: sha256('unrelated-probe'),
+    })
+    expect(await object.marketChanged(context, marketChange(4))).toEqual({ wake: 'forwarded' })
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence + 5,
+      sourceCatchUpRevision: sourceRevision,
+      retryWindowHash: sha256('probe-2'),
+    })
+    expect(await object.marketChanged(context, marketChange(5))).toEqual({ wake: 'suppressed' })
+
+    // 3. Recovery window rollover with matching retryWindowHash clears orphaned recoveryTick.
+    invocationId = 'probe-3'
+    await object.activate(context, activation)
+    expect(await object.marketChanged(context, marketChange(6))).toEqual({ wake: 'forwarded' })
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence,
+      attempt: executionControllerAdvanceMaximumAttempts(true) - 1,
+      retryWindowHash: sha256('probe-3'),
+    })
+    expect(await object.marketChanged(context, marketChange(7))).toEqual({ wake: 'suppressed' })
+  })
+
+  test('marketChanged logs through ctx.run for replay safety and emits structured console fallback on log failure', async () => {
+    const journal = new Map<string, unknown>()
+    const logs: Array<{ level: string; message: string }> = []
+    const fallbackWarnings: unknown[][] = []
+    let failLogs = false
+    const object = controllerFixture(config, {
+      advance: () => Promise.reject(new Error('must not advance')),
+      log: async (level, message) => {
+        logs.push({ level, message })
+        if (failLogs) throw new Error('structured logger down')
+      },
+    })
+    const context = {
+      key: controllerKey,
+      get: async () => null,
+      console: {
+        warn: (...args: unknown[]) => {
+          fallbackWarnings.push(args)
+        },
+      },
+      run: async <A>(name: string, action: () => Promise<A>) => {
+        if (journal.has(name)) return journal.get(name) as A
+        const value = await action()
+        journal.set(name, value)
+        return value
+      },
+      request: () => ({
+        id: 'market-log-replay',
+        headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
+        attemptCompletedSignal: new AbortController().signal,
+      }),
+      genericCall: async () => undefined,
+    } as unknown as ObjectSharedContext
+
+    const event = marketChange(1)
+    expect(await object.marketChanged(context, event)).toEqual({ wake: 'forwarded' })
+    expect(await object.marketChanged(context, event)).toEqual({ wake: 'forwarded' })
+    expect(logs).toEqual([{ level: 'info', message: 'Bayn completed a market wake' }])
+
+    // Foreign revision 412 path also journals its warning log and preserves structured fallback on logger error.
+    journal.clear()
+    logs.length = 0
+    failLogs = true
+    const foreignEvent = { ...event, sourceRevision: 'd'.repeat(40) }
+    expect(await object.marketChanged(context, foreignEvent).catch((cause: unknown) => cause)).toMatchObject({
+      code: 412,
+    })
+    expect(await object.marketChanged(context, foreignEvent).catch((cause: unknown) => cause)).toMatchObject({
+      code: 412,
+    })
+    expect(logs).toEqual([{ level: 'warning', message: 'Bayn market change awaits source registration' }])
+    expect(fallbackWarnings).toEqual([
+      [
+        'Bayn runtime log delivery failed',
+        {
+          level: 'warning',
+          message: 'Bayn market change awaits source registration',
+          errorMessage: 'structured logger down',
+        },
+      ],
+    ])
   })
 
   test('quiesces a foreign source before advancing and keeps the established owner free', async () => {
