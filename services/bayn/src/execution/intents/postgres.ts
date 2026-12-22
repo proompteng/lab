@@ -8,7 +8,7 @@ import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
 import type { JevExitTarget } from '../../jev/exit'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
+import { canonicalHashV1Result } from '../../hash'
 
 import { type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
@@ -73,13 +73,44 @@ type NativeProtectionCancelState = {
   readonly receipt?: NativeProtectionCancelReceipt
 }
 
+const extractExitTargetScope = (
+  value: unknown,
+): {
+  readonly cycleId: string
+  readonly entryDecisionHash: string
+  readonly sessionDate: string
+  readonly symbol: string
+} | null => {
+  if (typeof value !== 'object' || value === null) return null
+  const candidate = value as Record<string, unknown>
+  const { cycleId, entryDecisionHash, sessionDate, symbols } = candidate
+  if (
+    typeof cycleId !== 'string' ||
+    typeof entryDecisionHash !== 'string' ||
+    typeof sessionDate !== 'string' ||
+    !Array.isArray(symbols) ||
+    typeof symbols[0] !== 'string'
+  ) {
+    return null
+  }
+  return { cycleId, entryDecisionHash, sessionDate, symbol: symbols[0] }
+}
+
 export const protectionCancelCommandScopeMatches = (
   stored: { readonly exitTarget: unknown; readonly reanchor: boolean },
   requested: { readonly exitTarget: JevExitTarget | undefined; readonly reanchor: boolean },
 ): boolean => {
   if (stored.reanchor !== requested.reanchor) return false
-  if (requested.exitTarget === undefined) return stored.exitTarget === null
-  return stored.exitTarget !== null && canonicalJsonEqualV1(stored.exitTarget, requested.exitTarget)
+  if (requested.reanchor) return stored.exitTarget === null && requested.exitTarget === undefined
+  if (requested.exitTarget === undefined) return true
+  const storedScope = extractExitTargetScope(stored.exitTarget)
+  if (storedScope === null) return false
+  return (
+    storedScope.cycleId === requested.exitTarget.cycleId &&
+    storedScope.entryDecisionHash === requested.exitTarget.entryDecisionHash &&
+    storedScope.sessionDate === requested.exitTarget.sessionDate &&
+    storedScope.symbol === requested.exitTarget.symbols[0]
+  )
 }
 
 const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
@@ -862,7 +893,17 @@ const makeStore = Effect.gen(function* () {
                    AND prior_cmd.broker_order_id = eligible.broker_order_id
                    AND prior_cmd.requested_at = verify_after
                    AND prior_cmd.reanchor = ${reanchor}
-                   AND prior_cmd.exit_target IS NOT DISTINCT FROM ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb
+                   AND (
+                     CASE
+                       WHEN ${reanchor} THEN prior_cmd.exit_target IS NULL AND ${exitTarget === undefined}
+                       WHEN ${exitTarget === undefined} THEN true
+                       ELSE prior_cmd.exit_target IS NOT NULL
+                         AND prior_cmd.exit_target ->> 'cycleId' = ${exitTarget?.cycleId ?? null}
+                         AND prior_cmd.exit_target ->> 'entryDecisionHash' = ${exitTarget?.entryDecisionHash ?? null}
+                         AND prior_cmd.exit_target ->> 'sessionDate' = ${exitTarget?.sessionDate ?? null}
+                         AND prior_cmd.exit_target -> 'symbols' ->> 0 = ${exitTarget?.symbols[0] ?? null}
+                     END
+                   )
                )
                AND content_hash = ${working?.contentHash ?? null}
                AND ${working?.observedAt ?? null}::timestamptz >= greatest(verify_after + interval '5 seconds', observed_at, ${retry?.startedAt ?? observedAt}::timestamptz)

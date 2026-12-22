@@ -623,9 +623,34 @@ describe('same-code execution program composition', () => {
     expect(cancelCalls).toBe(0)
   })
 
-  test('protectionCancelCommandScopeMatches verifies reanchor and exitTarget equality', () => {
-    const exitA = { schemaVersion: 'bayn.jev-exit-target.v5', cycleId: 'a'.repeat(64) } as never
-    const exitB = { schemaVersion: 'bayn.jev-exit-target.v5', cycleId: 'b'.repeat(64) } as never
+  test('protectionCancelCommandScopeMatches matches immutable exit bindings and isolates reanchor scope', () => {
+    const exitA = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'a'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:00.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:00.000Z',
+    } as never
+    const exitARefreshed = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'a'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:06.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:06.000Z',
+    } as never
+    const exitB = {
+      schemaVersion: 'bayn.jev-exit-target.v5',
+      cycleId: 'b'.repeat(64),
+      entryDecisionHash: '1'.repeat(64),
+      sessionDate: '2026-12-21',
+      symbols: ['AAPL'],
+      observedAt: '2026-12-21T15:00:00.000Z',
+      commitDeadlineAt: '2026-12-21T15:01:00.000Z',
+    } as never
     expect(
       protectionCancelCommandScopeMatches(
         { exitTarget: null, reanchor: false },
@@ -647,7 +672,7 @@ describe('same-code execution program composition', () => {
     expect(
       protectionCancelCommandScopeMatches(
         { exitTarget: exitA, reanchor: false },
-        { exitTarget: exitA, reanchor: false },
+        { exitTarget: exitARefreshed, reanchor: false },
       ),
     ).toBe(true)
     expect(
@@ -660,6 +685,12 @@ describe('same-code execution program composition', () => {
       protectionCancelCommandScopeMatches(
         { exitTarget: exitA, reanchor: false },
         { exitTarget: undefined, reanchor: false },
+      ),
+    ).toBe(true)
+    expect(
+      protectionCancelCommandScopeMatches(
+        { exitTarget: exitA, reanchor: false },
+        { exitTarget: undefined, reanchor: true },
       ),
     ).toBe(false)
     expect(
