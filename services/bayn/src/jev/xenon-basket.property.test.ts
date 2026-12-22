@@ -1,0 +1,158 @@
+import { describe, expect, test } from 'bun:test'
+import fc from 'fast-check'
+
+import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
+import { planXenonProtectiveBracket, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import { applyV59BasketHedgePolicy, type V59XenonFilterDecision } from './v59-xenon-jev-questions'
+import { evaluateXenonGraceAntiChaseGuard } from './xenon-orders'
+
+const makeOrder = (
+  symbol: string,
+  side: 'LONG' | 'SHORT',
+  tag: string,
+  notionalUsd: number,
+): XenonPlannedEnterOrder => ({
+  action: 'ENTER',
+  symbol,
+  side,
+  tag,
+  notionalUsd,
+  stopPrice: side === 'LONG' ? 98.5 : 101.5,
+  maxHoldMinutes: 119,
+  bracketMicros: planXenonProtectiveBracket({
+    symbol,
+    side,
+    refPriceMicros: 100_000_000n,
+    stopBps: 150,
+    stopLimitSlippageBps: 25,
+    entryLimitSlippageBps: 10,
+    safetyTakeProfitBps: 450,
+  })!,
+})
+
+const makeFilterDecision = (
+  admitted: boolean,
+  compositeQualityMicros = 800_000n,
+): Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'> => ({
+  admitted,
+  rejectionReason: admitted ? null : 'RED_FLAG_VETO',
+  compositeQualityMicros,
+})
+
+describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
+  test('property: applyV59BasketHedgePolicy never emits an orphan F1 hedge and caps unhedged F1 notional at 50% equity', () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.integer({ min: 50_000, max: 250_000 }),
+        (admitSemi1, admitSemi2, admitEtf, admitHedge, equityUsd) => {
+          const orders = [
+            makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', 25_000),
+            makeOrder('AMD', 'LONG', 'F1_DIR_SEMI', 25_000),
+            makeOrder('SMH', 'LONG', 'F1_DIR_ETF', 35_000),
+            makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', 25_000),
+          ]
+          const decisionsBySymbol = {
+            NVDA: makeFilterDecision(admitSemi1, 860_000n),
+            AMD: makeFilterDecision(admitSemi2, 820_000n),
+            SMH: makeFilterDecision(admitEtf, 790_000n),
+            AAPL: makeFilterDecision(admitHedge, 810_000n),
+          }
+          const result = applyV59BasketHedgePolicy({
+            orders,
+            decisionsBySymbol,
+            equityUsd,
+            minOrderNotionalUsd: 3_000,
+          })
+          const survivingDirs = result.admittedOrders.filter((o) => o.tag.startsWith('F1_DIR_'))
+          const survivingHedges = result.admittedOrders.filter((o) => o.tag === 'F1_MEGA_HEDGE')
+          if (survivingDirs.length === 0) {
+            expect(survivingHedges).toHaveLength(0)
+          }
+          if (survivingHedges.length === 0 && survivingDirs.length > 0) {
+            const totalDir = survivingDirs.reduce((sum, o) => sum + o.notionalUsd, 0)
+            expect(totalDir).toBeLessThanOrEqual(equityUsd * 0.5 + 0.05)
+          }
+        },
+      ),
+    )
+  })
+
+  test('property: applyV59BasketHedgePolicy enforces exact F3_W1A long/short pair balance', () => {
+    fc.assert(
+      fc.property(fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), (l1, l2, s1, s2) => {
+        const orders = [
+          makeOrder('NVDA', 'LONG', 'F3_W1A_L', 20_000),
+          makeOrder('AVGO', 'LONG', 'F3_W1A_L', 20_000),
+          makeOrder('META', 'SHORT', 'F3_W1A_S', 20_000),
+          makeOrder('MSFT', 'SHORT', 'F3_W1A_S', 20_000),
+        ]
+        const decisionsBySymbol = {
+          NVDA: makeFilterDecision(l1, 860_000n),
+          AVGO: makeFilterDecision(l2, 810_000n),
+          META: makeFilterDecision(s1, 850_000n),
+          MSFT: makeFilterDecision(s2, 800_000n),
+        }
+        const result = applyV59BasketHedgePolicy({
+          orders,
+          decisionsBySymbol,
+          equityUsd: 100_000,
+          minOrderNotionalUsd: 3_000,
+        })
+        const longs = result.admittedOrders.filter((o) => o.tag === 'F3_W1A_L')
+        const shorts = result.admittedOrders.filter((o) => o.tag === 'F3_W1A_S')
+        expect(longs.length).toBe(shorts.length)
+        const expectedPairs = Math.min([l1, l2].filter(Boolean).length, [s1, s2].filter(Boolean).length)
+        expect(longs.length).toBe(expectedPairs)
+      }),
+    )
+  })
+
+  test('property: evaluateXenonGraceAntiChaseGuard always admits favorable moves and enforces exact drift boundary', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<'LONG' | 'SHORT'>('LONG', 'SHORT'),
+        fc.bigInt({ min: 1_000_000n, max: 500_000_000n }),
+        fc.bigInt({ min: 1_000_000n, max: 500_000_000n }),
+        fc.integer({ min: 1, max: 100 }),
+        (side, origMicros, curMicros, maxDriftBps) => {
+          const result = evaluateXenonGraceAntiChaseGuard({
+            side,
+            originatingMinute: 1,
+            minute: 2,
+            originatingBarCloseMicros: origMicros,
+            referencePriceMicros: curMicros,
+            maxDriftBps,
+          })
+          const adverse =
+            side === 'LONG'
+              ? curMicros > origMicros
+                ? curMicros - origMicros
+                : 0n
+              : origMicros > curMicros
+                ? origMicros - curMicros
+                : 0n
+          expect(result.admitted).toBe(adverse * 10_000n <= origMicros * BigInt(maxDriftBps))
+          if (adverse === 0n) expect(result.admitted).toBe(true)
+        },
+      ),
+    )
+  })
+
+  test('property: isRollingXenonMinute honors flatten margin across all regular and early-close session lengths', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 400 }), fc.constantFrom(210, 240, 300, 390), (minute, totalMinutes) => {
+        const admitted = isRollingXenonMinute(minute, totalMinutes)
+        if (admitted) {
+          expect(minute).toBeGreaterThanOrEqual(rollingXenonSchedule.firstMinute)
+          expect(minute % rollingXenonSchedule.intervalMinutes).toBe(0)
+          expect(minute + rollingXenonSchedule.minimumMinutesBeforeFlatten).toBeLessThan(totalMinutes - 5)
+          expect(minute).toBeLessThan(329)
+        }
+      }),
+    )
+  })
+})
