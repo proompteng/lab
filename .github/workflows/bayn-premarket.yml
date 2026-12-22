@@ -37,6 +37,9 @@ jobs:
             | tee "$RUNNER_TEMP/status.json" >> "$GITHUB_STEP_SUMMARY"
           jq -r 'select(.status == "READY") | "revision=\(.revision)\nsession=\(.session)"' \
             "$RUNNER_TEMP/status.json" >> "$GITHUB_OUTPUT"
+      - name: Report shadow calendar faults independently
+        if: always()
+        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows >> "$GITHUB_STEP_SUMMARY"
 
   replay:
     needs: preflight
@@ -71,6 +74,7 @@ jobs:
           set -euo pipefail
           bash services/bayn/scripts/test-market-data-replay.sh --session | tee "$RUNNER_TEMP/replay.log"
           grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" >> "$GITHUB_STEP_SUMMARY"
+          echo '{"strategyEvidence":"SIMULATED_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             [[ $(date +%s) -lt $(TZ=America/New_York date -d "$SESSION 09:25" +%s) ]]
           fi
