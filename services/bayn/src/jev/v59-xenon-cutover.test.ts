@@ -30,6 +30,7 @@ import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
 import { makeJevObservation, makeOwnedJevObservation, ownJevObservation } from './observation'
+import { fundObservedOpening, planObservedOpening } from './observed-opening'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
 import {
   candidateJevProtocolV58Document,
@@ -74,6 +75,7 @@ const makeV59Fixture = (options?: {
   readonly wideQuoteSymbol?: string
   readonly trending?: boolean
   readonly filledSymbol?: string
+  readonly filledShares?: bigint
   readonly filledSide?: 'LONG' | 'SHORT'
 }) => {
   const minute = options?.minute ?? 1
@@ -89,7 +91,10 @@ const makeV59Fixture = (options?: {
   let portfolio = basePortfolio
   if (options?.filledSymbol !== undefined) {
     const isShort = options.filledSide === 'SHORT'
-    const qty = isShort ? '-100000000000' : '100000000000'
+    const shares = options.filledShares ?? 100n
+    const signedShares = isShort ? -shares : shares
+    const qty = (signedShares * 1_000_000_000n).toString()
+    const value = (signedShares * 100_000_000n).toString()
     const stopId = 'f'.repeat(64)
     const state = {
       ...basePortfolio.brokerState,
@@ -100,9 +105,9 @@ const makeV59Fixture = (options?: {
           symbol: options.filledSymbol,
           quantityAtoms: qty,
           averageEntryPriceMicros: '100000000',
-          costBasisMicros: isShort ? '-10000000000' : '10000000000',
+          costBasisMicros: value,
           marketPriceMicros: '100000000',
-          marketValueMicros: isShort ? '-10000000000' : '10000000000',
+          marketValueMicros: value,
           unrealizedPnlMicros: '0',
           observedAt,
         },
@@ -112,7 +117,7 @@ const makeV59Fixture = (options?: {
           schemaVersion: 'bayn.order.v3' as const,
           accountId,
           symbol: options.filledSymbol,
-          quantityAtoms: '100000000000',
+          quantityAtoms: (shares * 1_000_000_000n).toString(),
           brokerOrderId: 'stop-1',
           clientOrderId: 'stop-1',
           intentId: stopId,
@@ -495,6 +500,65 @@ describe('offline F1 hedge research', () => {
     const veto = run('AMZN')
     expect(veto.selected).toBeNull()
     expect(veto.requests).toEqual(all.requests)
+  })
+})
+
+describe('observation-only opening candidates', () => {
+  const opening = (options: Parameters<typeof makeV59Fixture>[0] = {}) =>
+    Result.getOrThrow(planObservedOpening(makeV59Fixture({ barVolume: 5000, ...options }).owned.verified))
+
+  test('screens both sides before charts and rescales the funded short after partner veto', () => {
+    const plan = opening({ missingQuote: 'AAPL', staleQuote: 'INTC' })
+    expect(plan.hedge).toBe('AMZN')
+    expect(plan.contexts.map((c) => c.order.symbol)).toEqual(['AMZN', 'NVDA', 'QQQ'])
+    expect(plan.orders.map((o) => o.symbol)).toEqual(['AMZN', 'NVDA', 'QQQ'])
+    const funded = Result.getOrThrow(fundObservedOpening(plan, new Set(['AMZN', 'NVDA']))).funded
+    expect(funded.map((f) => f.order.symbol)).toEqual(['AMZN', 'NVDA'])
+    expect(funded[0].quantityAtoms).toBe('110000000000')
+    expect(Result.getOrThrow(fundObservedOpening(plan, new Set(['NVDA']))).funded).toEqual([])
+    expect(Result.isFailure(fundObservedOpening(plan, new Set(['AAPL', 'NVDA'])))).toBe(true)
+    expect(
+      opening({ quoteOverrides: { NVDA: { bidSize: 0 }, INTC: { bidSize: 0 }, QQQ: { bidSize: 0 } } }).contexts,
+    ).toEqual([])
+  })
+  test('refuses a basket that exceeds aggregate buying power even when each leg passes', () => {
+    const plan = opening()
+    expect(plan.contexts).toHaveLength(4)
+    const result = Result.getOrThrow(fundObservedOpening(plan, new Set(plan.orders.map((o) => o.symbol))))
+    expect(result.funded).toEqual([])
+    expect(result.rejected['AAPL']).toBe('basket_capacity')
+  })
+  test('pins an existing partial hedge through grace without another request or allocation', () => {
+    const plan = opening({ minute: 3, filledSymbol: 'AMZN', filledSide: 'SHORT' })
+    expect(plan.hedge).toBe('AMZN')
+    expect(plan.filledSymbols).toEqual(['AMZN'])
+    expect(Result.getOrThrow(fundObservedOpening(plan, new Set(['NVDA']))).funded.map((f) => f.order.symbol)).toEqual([
+      'NVDA',
+    ])
+    const wrong = opening({ minute: 3, filledSymbol: 'AMZN', filledSide: 'LONG' })
+    expect(wrong.contexts).toEqual([])
+    expect(wrong.orders).toEqual([])
+    const overweight = opening({ minute: 3, filledSymbol: 'AMZN', filledSide: 'SHORT', filledShares: 800n })
+    const blocked = Result.getOrThrow(fundObservedOpening(overweight, new Set(['NVDA'])))
+    expect(blocked.funded).toEqual([])
+    expect(blocked.rejected['NVDA']).toBe('hedge_does_not_reduce_net')
+  })
+  test('only funds paired F3 opening legs and keeps subsequent windows out of opening observation', () => {
+    const f3 = opening({ trending: false })
+    expect(f3.hedge).toBeNull()
+    expect(f3.contexts).toHaveLength(4)
+    const longs = f3.orders.filter((o) => o.side === 'LONG').map((o) => o.symbol)
+    const shorts = f3.orders.filter((o) => o.side === 'SHORT').map((o) => o.symbol)
+    expect(Result.getOrThrow(fundObservedOpening(f3, new Set(longs))).funded).toEqual([])
+    expect(
+      Result.getOrThrow(fundObservedOpening(f3, new Set([...longs, shorts[0]]))).funded.map((f) => f.order.side),
+    ).toEqual(['LONG', 'SHORT'])
+    expect(opening({ trending: false, shortAllowed: false }).contexts).toEqual([])
+    const pinned = opening({ minute: 2, trending: false, filledSymbol: longs[1], filledSide: 'LONG' })
+    expect(
+      Result.getOrThrow(fundObservedOpening(pinned, new Set([longs[0], shorts[0]]))).funded.map((f) => f.order.symbol),
+    ).toEqual([shorts[0]])
+    expect(Result.isFailure(planObservedOpening(makeV59Fixture({ minute: 29 }).owned.verified))).toBe(true)
   })
 })
 
