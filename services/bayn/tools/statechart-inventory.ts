@@ -44,6 +44,18 @@ import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/r
 import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
 import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
+import { stagedInferenceBatchMachine } from '@/src/jev/staged-inference-batch-machine'
+import { closingDecisionSourceMachine } from '@/src/observe-composition/closing-decision-source-machine'
+import { xenonPrewarmMachine } from '@/src/observe-composition/xenon-prewarm-machine'
+import { inferenceEvaluateMachine, inferenceWatchMachine } from '@/src/restate/inference-machines'
+import { xenonSessionPhaseMachine } from '@/src/strategy/xenon-intraday-core/session-phase-machine'
+import { valkeyConnectionCacheMachine } from '@/src/valkey-cache-machine'
+import {
+  intradayShadowSessionMachine,
+  scorecardRefreshMachine,
+  v4ShadowSessionMachine,
+  v4ShadowTicketMachine,
+} from '@/tools/multi-account-daily-sleeves/shadow-machines'
 
 export const documentedCharts: readonly (readonly [string, string, AnyStateMachine])[] = [
   ['Autonomous cycle', 'cycle/transitions.ts', cycleMachine],
@@ -92,6 +104,17 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Broker capture lifecycle', 'composition/broker-observation-runtime.ts', brokerCaptureLifecycleMachine],
   ['Alpaca read attempt', 'broker/alpaca/http.ts', alpacaReadAttemptMachine],
   ['Alpaca HTTP pool health', 'broker/alpaca/http.ts', httpPoolHealthMachine],
+  ['Staged inference batch', 'jev/staged-inference-batch-machine.ts', stagedInferenceBatchMachine],
+  ['Closing decision source', 'observe-composition/closing-decision-source-machine.ts', closingDecisionSourceMachine],
+  ['Xenon pre-open prewarm', 'observe-composition/xenon-prewarm-machine.ts', xenonPrewarmMachine],
+  ['Restate inference evaluation', 'restate/inference-machines.ts', inferenceEvaluateMachine],
+  ['Restate inference watch', 'restate/inference-machines.ts', inferenceWatchMachine],
+  ['Xenon intraday session phase', 'strategy/xenon-intraday-core/session-phase-machine.ts', xenonSessionPhaseMachine],
+  ['Valkey connection cache', 'valkey-cache-machine.ts', valkeyConnectionCacheMachine],
+  ['V4 shadow session', 'tools/multi-account-daily-sleeves/shadow-machines.ts', v4ShadowSessionMachine],
+  ['V4 shadow ticket', 'tools/multi-account-daily-sleeves/shadow-machines.ts', v4ShadowTicketMachine],
+  ['Intraday shadow session', 'tools/multi-account-daily-sleeves/shadow-machines.ts', intradayShadowSessionMachine],
+  ['Scorecard refresh', 'tools/multi-account-daily-sleeves/shadow-machines.ts', scorecardRefreshMachine],
 ]
 
 export const baynMachines: readonly AnyStateMachine[] = [
