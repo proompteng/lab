@@ -1,13 +1,32 @@
-import { expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { describe, expect, test } from 'bun:test'
+import { Result, Schema } from 'effect'
 
+import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
-import { selectEntryAblationProposal } from './entry-ablation'
+import { makeEntryAblationRuntime } from '../intraday-replay/strategy'
+import { prepareObserveStartup } from '../observe-composition/startup'
+import { fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
+import {
+  JevBatchPlanVersion,
+  JevCandidatePlanStatus,
+  jevBatchQuestionSetHash,
+  makeJevBatchPlan,
+  usableEntryBatchInferences,
+} from './batch'
+import { decideJevEntry, JevEntryTargetSchema } from './decision'
+import { decideEntryAblation, EntryAblationTargetSchema, selectEntryAblationProposal } from './entry-ablation'
+import {
+  decodeEntryAblationPolicy,
+  entryAblationStrategyIdentity,
+  makeEntryAblationPolicy,
+} from './entry-ablation-policy'
 import { EntryAblationSelection, prepareEntryInferenceInput } from './entry-inference-input'
 import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { EntrySetup } from './entry-proposals'
 import { JevOutcome, makeJevEvaluationReceipt, makeJevEvaluationRequest } from './evidence'
+import { nativeJevBatchResult, nativeJevFixture } from './native.test-support'
 import { retainedJevProtocolV41Document } from './protocol'
+import { makeJevTradingSignalBatch, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
 
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const fixture = () => {
@@ -140,4 +159,178 @@ test('ablation retains an evidenced zero-proposal abstention without manufacturi
     Result.getOrThrow(selectEntryAblationProposal({ request, receipt, decidedAt: Date.parse(request.observedAt) }))
       .proposal,
   ).toBeNull()
+})
+
+describe('entry ablation policy identity and startup', () => {
+  test('ablation identity commits its whole policy while retaining the exact shared execution protocol', () => {
+    const policy = makeEntryAblationPolicy(fixtureProtocol)
+    const identity = Result.getOrThrow(entryAblationStrategyIdentity(policy))
+    expect(policy.sharedProtocol).toEqual(fixtureProtocol)
+    expect(identity.strategy.parameterSchemaVersion).toBe('bayn.entry-ablation-policy.v1')
+    expect(identity.strategy.parameterHash).toBe(Result.getOrThrow(canonicalHashV1Result(policy)))
+    expect(identity.strategy.parameterHash).not.toBe(fixtureRuntime.provenance.strategy.parameterHash)
+    expect(identity.strategy.behaviorHash).not.toBe(fixtureRuntime.provenance.strategy.behaviorHash)
+    expect(identity.protocolHash).not.toBe(
+      Result.getOrThrow(makeStrategyProtocolHashResult(fixtureRuntime.provenance.strategy)),
+    )
+    for (const replacement of [
+      { selectionPolicy: 'HIGHEST_TARGET' },
+      { jevStage: 'RECEIVED' },
+      { questionPolicyHash: 'f'.repeat(64) },
+      { omittedProvider: 'openai' },
+    ])
+      expect(Result.isFailure(decodeEntryAblationPolicy({ ...policy, ...replacement }))).toBe(true)
+  })
+
+  test('native ablation startup preserves shared risk and timing and rejects a retuned or mislabeled policy', () => {
+    const policy = makeEntryAblationPolicy(fixtureProtocol)
+    const identity = Result.getOrThrow(entryAblationStrategyIdentity(policy))
+    const runtime = makeEntryAblationRuntime(policy, { ...fixtureRuntime.provenance, strategy: identity.strategy })
+    const input = {
+      accountId: 'ablation-policy-test',
+      authorityGenerationHash: 'a'.repeat(64),
+      pollIntervalMs: 30000,
+      reconciliationIntervalMs: 30000,
+      reconciliationPassTimeoutMs: 30000,
+      strategy: runtime,
+    }
+    const prepared = Result.getOrThrow(prepareObserveStartup(input))
+    expect(prepared.strategyProtocolHash).toBe(identity.protocolHash)
+    expect(prepared.executionModel).toEqual(fixtureProtocol.executionModel)
+    const retuned = makeEntryAblationPolicy({ ...fixtureProtocol, maximumGrossWeight: 0.1, maximumSymbolWeight: 0.1 })
+    const retunedIdentity = Result.getOrThrow(entryAblationStrategyIdentity(retuned))
+    expect(retunedIdentity.protocolHash).not.toBe(identity.protocolHash)
+    for (const strategy of [
+      makeEntryAblationRuntime(retuned, { ...fixtureRuntime.provenance, strategy: retunedIdentity.strategy }),
+      makeEntryAblationRuntime(policy, fixtureRuntime.provenance),
+    ])
+      expect(Result.isFailure(prepareObserveStartup({ ...input, strategy }))).toBe(true)
+  })
+})
+
+describe('entry ablation batch planning and decisions', () => {
+  const batchFixture = () => {
+    const native = nativeJevFixture()
+    const observation = native.observation.payload
+    const input = {
+      observation,
+      expiresAt: new Date(Date.parse(observation.observedAt) + native.protocol.inferenceValidityMs).toISOString(),
+    }
+    const candidate = Result.getOrThrow(makeJevTradingSignalBatch({ ...input, planVersion: JevBatchPlanVersion.V8 }))
+    const ablation = Result.getOrThrow(
+      makeJevTradingSignalBatch({ ...input, planVersion: JevBatchPlanVersion.Ablation }),
+    )
+    return { observation, candidate, ablation }
+  }
+
+  test('native ablation uses the same verified market, funding, exclusions and deadlines under a distinct policy identity', () => {
+    const { observation, candidate, ablation } = batchFixture()
+    expect(ablation.batchId).not.toBe(candidate.batchId)
+    expect(ablation.questionSetHash).not.toBe(candidate.questionSetHash)
+    expect(ablation.observationHash).toBe(candidate.observationHash)
+    expect(ablation.expiresAt).toBe(candidate.expiresAt)
+    expect(ablation.candidates.map(({ symbol, status }) => ({ symbol, status }))).toEqual(
+      candidate.candidates.map(({ symbol, status }) => ({ symbol, status })),
+    )
+    let compared = 0
+    for (const [index, entry] of ablation.candidates.entries()) {
+      const original = candidate.candidates[index]
+      if (entry.status !== JevCandidatePlanStatus.Requested || original?.status !== JevCandidatePlanStatus.Requested)
+        continue
+      compared++
+      expect(entry.request.request.schemaVersion).toBe('bayn.entry-ablation-input.v1')
+      expect(entry.request.requestId).not.toBe(original.request.requestId)
+      expect(entry.request.request.numericalState).toEqual(original.request.request.numericalState)
+      expect(entry.request.request.chartSource).toEqual(original.request.request.chartSource)
+      expect(entry.request.request.funding).toEqual(original.request.request.funding)
+    }
+    expect(compared).toBeGreaterThan(0)
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, ablation)).plan).toEqual(ablation)
+  })
+
+  test('complete ablation evidence is available only to the ablation consumer', () => {
+    const { ablation } = batchFixture()
+    const completedAt = new Date(Date.parse(ablation.observedAt) + 100).toISOString()
+    const result = nativeJevBatchResult(ablation, completedAt)
+    const inferences = Result.getOrThrow(
+      usableEntryBatchInferences(ablation, result, Date.parse(completedAt), JevBatchPlanVersion.Ablation),
+    )
+    expect(inferences.length).toBeGreaterThan(0)
+    expect(
+      inferences.every(
+        ({ inference }) => inference.jev.status === 'OMITTED_BY_POLICY' || inference.jev.status === 'NOT_REQUESTED',
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(usableEntryBatchInferences(ablation, result, Date.parse(completedAt), JevBatchPlanVersion.V8)),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        usableEntryBatchInferences(ablation, result, Date.parse(ablation.expiresAt), JevBatchPlanVersion.Ablation),
+      ),
+    ).toBe(true)
+  })
+
+  test('a resealed batch cannot mix candidate and ablation requests or relabel the policy', () => {
+    const { candidate, ablation } = batchFixture()
+    const { batchId: _, ...material } = ablation
+    const requestedIndex = candidate.candidates.findIndex((entry) => entry.status === JevCandidatePlanStatus.Requested)
+    expect(requestedIndex).toBeGreaterThanOrEqual(0)
+    const candidates = ablation.candidates.map((entry, index) =>
+      index === requestedIndex ? (candidate.candidates[index] ?? entry) : entry,
+    )
+    expect(
+      Result.isFailure(
+        makeJevBatchPlan({
+          ...material,
+          candidates,
+          questionSetHash: Result.getOrThrow(jevBatchQuestionSetHash(candidates)),
+        }),
+      ),
+    ).toBe(true)
+    expect(Result.isFailure(makeJevBatchPlan({ ...material, schemaVersion: JevBatchPlanVersion.V8 }))).toBe(true)
+  })
+
+  test('ablation produces one reproducible protected target and cannot supply a candidate target', () => {
+    const { observation, candidate, ablation } = batchFixture()
+    const decidedAt = new Date(Date.parse(ablation.observedAt) + 100).toISOString()
+    const evidence = {
+      observation,
+      batchPlan: ablation,
+      batchResult: nativeJevBatchResult(ablation, decidedAt),
+      decidedAt,
+    }
+    const target = Result.getOrThrow(decideEntryAblation(evidence))
+    expect(target.selectedSymbols).toHaveLength(1)
+    expect(Object.keys(target.exitPolicy.plans)).toEqual(target.selectedSymbols)
+    expect(Object.values(target.targetWeights).filter((weight) => weight > 0)).toHaveLength(1)
+    expect(Result.isSuccess(Schema.decodeUnknownResult(EntryAblationTargetSchema)(target))).toBe(true)
+    expect(Result.isFailure(decideJevEntry(evidence))).toBe(true)
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(JevEntryTargetSchema)({
+          ...target,
+          schemaVersion: 'bayn.jev-entry-target.v7',
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decideEntryAblation({
+          ...evidence,
+          batchPlan: candidate,
+          batchResult: nativeJevBatchResult(candidate, decidedAt),
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(EntryAblationTargetSchema)({
+          ...target,
+          targetWeights: Object.fromEntries(Object.keys(target.targetWeights).map((symbol) => [symbol, 1])),
+        }),
+      ),
+    ).toBe(true)
+    expect(Result.isFailure(decideEntryAblation({ ...evidence, decidedAt: ablation.expiresAt }))).toBe(true)
+  })
 })

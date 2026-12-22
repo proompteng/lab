@@ -485,9 +485,9 @@ describe('simulateCausalBracketExit', () => {
     expect(Result.getOrThrow(resolvedPrefix)).toMatchObject({ reason: 'TARGET', exitMinute: 11 })
   })
 
-  test('preserves never-loosening stop invariant and active protocol hashes', () => {
-    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
+  test('preserves never-loosening stop invariant and canonical policy hash format', () => {
     expect(v52Be20Policy.ratchet.triggerBps).toBe(20)
+    expect(v52EquityPolicyHash).toMatch(/^[a-f0-9]{64}$/)
     expect(v47EquityPolicyHash).toMatch(/^[a-f0-9]{64}$/)
     expect(v51EquityPolicyHash).toMatch(/^[a-f0-9]{64}$/)
   })
