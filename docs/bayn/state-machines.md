@@ -1023,3 +1023,216 @@ stateDiagram-v2
     PacedWaiting --> Sending: FLUSH_WAKE [canFlushNow] / beginFlushSend
     PacedWaiting --> PacedWaiting: FLUSH_WAKE
 ```
+
+### Kafka market projection epoch
+
+[Machine source](../../services/bayn/src/market-data/streaming/kafka.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Bootstrapping: START_EPOCH / resetEpoch
+    Idle --> Closed: OWNER_CLOSE / clearCloseReason
+    Bootstrapping --> Bootstrapping: BOOTSTRAP_DEADLINE_SET / recordBootstrapDeadline
+    Bootstrapping --> CatchingUp: BOOTSTRAPPED
+    Bootstrapping --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    Bootstrapping --> Invalidated: INVALIDATE / markFailure
+    Bootstrapping --> Closed: OWNER_CLOSE / clearCloseReason
+    CatchingUp --> Ready: CAUGHT_UP / clearBootstrapDeadline
+    CatchingUp --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    CatchingUp --> Invalidated: INVALIDATE / markFailure
+    CatchingUp --> Closed: OWNER_CLOSE / clearCloseReason
+    Ready --> RotatingCapture: ROTATE_CAPTURE / markRotate
+    Ready --> Invalidated: INVALIDATE / markFailure
+    Ready --> Closed: OWNER_CLOSE / clearCloseReason
+    RotatingCapture --> ClosingEpoch: CLOSE_EPOCH
+    RotatingCapture --> Closed: OWNER_CLOSE / clearCloseReason
+    Invalidated --> ClosingEpoch: CLOSE_EPOCH
+    Invalidated --> Closed: OWNER_CLOSE / clearCloseReason
+    ClosingEpoch --> Closed: EPOCH_CLOSED [isOwnerClosing] / clearCloseReason
+    ClosingEpoch --> Idle: EPOCH_CLOSED [isRotating] / clearCloseReason
+    ClosingEpoch --> BackoffRetry: EPOCH_CLOSED / clearCloseReason
+    ClosingEpoch --> Closed: OWNER_CLOSE / clearCloseReason
+    BackoffRetry --> Idle: RETRY_ELAPSED
+    BackoffRetry --> Closed: OWNER_CLOSE / clearCloseReason
+    Closed --> [*]
+```
+
+### Projection worker supervisor
+
+[Machine source](../../services/bayn/src/market-data/streaming/worker.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Ready: READY
+    Starting --> TerminalFailed: WORKER_FAILED
+    Starting --> Stopping: STOP
+    Ready --> Restarting: WORKER_FAILED
+    Ready --> Stopping: STOP
+    Restarting --> Ready: READY
+    Restarting --> Restarting: WORKER_FAILED
+    Restarting --> Stopping: STOP
+    Stopping --> Stopped: STOPPED
+    Stopping --> Stopped: WORKER_FAILED
+    Stopped --> [*]
+    TerminalFailed --> [*]
+```
+
+### Worker IPC hint acknowledgement
+
+[Machine source](../../services/bayn/src/market-data/streaming/market-projection-worker.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> AwaitingAck: SEND / recordPending
+    AwaitingAck --> Idle: ACK [matchesPendingEvent] / clearPending
+    AwaitingAck --> TimedOut: TIMEOUT / clearPending
+    AwaitingAck --> Idle: RESET / clearPending
+    TimedOut --> AwaitingAck: SEND / recordPending
+    TimedOut --> Idle: RESET / clearPending
+```
+
+### Native arrival journal
+
+[Machine source](../../services/bayn/src/market-data/streaming/native-arrival-journal.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Recording
+    Recording --> DrainingForClose: BEGIN_CLOSE
+    Recording --> Incomplete: FAIL
+    DrainingForClose --> Ending: DRAINED_FOR_END
+    DrainingForClose --> Incomplete: FAIL
+    Ending --> Stopped: END_CONFIRMED
+    Ending --> Incomplete: FAIL
+    Stopped --> [*]
+    Incomplete --> [*]
+```
+
+### Broker quota budget
+
+[Machine source](../../services/bayn/src/broker/alpaca/poll-budget.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> OpenWindow
+    OpenWindow --> OpenWindow: BEGIN_CAPTURE / openFreshCapture
+    OpenWindow --> CapturePaced: RESERVE / chargeRequest
+    OpenWindow --> OpenWindow: OBSERVE [isStaleWindow]
+    OpenWindow --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    OpenWindow --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    OpenWindow --> OpenWindow: OBSERVE / applyObservation
+    OpenWindow --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+    CapturePaced --> OpenWindow: BEGIN_CAPTURE [isNextPollReached] / openFreshCapture
+    CapturePaced --> CapturePaced: RESERVE / chargeRequest
+    CapturePaced --> CapturePaced: OBSERVE [isStaleWindow]
+    CapturePaced --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    CapturePaced --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    CapturePaced --> OpenWindow: OBSERVE / applyObservation
+    CapturePaced --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+    QuotaExhausted --> OpenWindow: BEGIN_CAPTURE [isNextPollReached] / openFreshCapture
+    QuotaExhausted --> CapturePaced: RESERVE [isQuotaResetReached] / reopenAfterQuotaReset
+    QuotaExhausted --> QuotaExhausted: OBSERVE [isStaleWindow]
+    QuotaExhausted --> QuotaExhausted: OBSERVE [isObservationExhausted] / applyObservation
+    QuotaExhausted --> CapturePaced: OBSERVE [isObservationPaced] / applyObservation
+    QuotaExhausted --> OpenWindow: OBSERVE / applyObservation
+    QuotaExhausted --> QuotaExhausted: EXTERNAL_BACKOFF [isExternalExhausted] / applyExternalBackoff
+```
+
+### Snapshot history cache
+
+[Machine source](../../services/bayn/src/broker/alpaca/snapshot-cache.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Cold
+    Cold --> CapturingFull: START_CAPTURE / clearVerifiedFees
+    Warm --> Validating: START_CAPTURE [isGenerationContinuous]
+    Warm --> CapturingFull: START_CAPTURE / clearVerifiedFees
+    Warm --> Cold: RESET / clearVerifiedFees
+    Validating --> CapturingIncremental: REUSE_VALIDATED
+    Validating --> CapturingFull: HISTORY_CHANGED [isFeeVersionChanged] / clearVerifiedFees
+    Validating --> CapturingFull: HISTORY_CHANGED
+    Validating --> Cold: CAPTURE_FAILED / clearVerifiedFees
+    CapturingFull --> CapturingFull: FEES_VERIFIED / markFeesVerified
+    CapturingFull --> Warm: CAPTURE_SETTLED
+    CapturingFull --> Cold: CAPTURE_FAILED / clearVerifiedFees
+    CapturingIncremental --> CapturingIncremental: FEES_VERIFIED / markFeesVerified
+    CapturingIncremental --> Warm: CAPTURE_SETTLED
+    CapturingIncremental --> Cold: CAPTURE_FAILED / clearVerifiedFees
+```
+
+### Broker capture lifecycle
+
+[Machine source](../../services/bayn/src/composition/broker-observation-runtime.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Claiming: BEGIN_CLAIM / clearPoolReset
+    Claiming --> Pacing: CLAIM_RESERVED
+    Claiming --> QuotaWait: CLAIM_QUOTA_WAIT
+    Claiming --> Unavailable: CLAIM_UNAVAILABLE
+    Pacing --> Capturing: PACE_READY
+    Pacing --> FailingTicket: TICKET_EXPIRED / clearPoolReset
+    Capturing --> Publishing: CAPTURE_SUCCEEDED
+    Capturing --> FailingTicket: CAPTURE_FAILED [shouldResetPool] / markPoolReset
+    Capturing --> FailingTicket: CAPTURE_FAILED / clearPoolReset
+    Capturing --> ResettingPool: CAPTURE_ABORTED / markPoolReset
+    Publishing --> Published: PUBLISH_SUCCEEDED
+    Publishing --> FailingTicket: PUBLISH_INVALIDATED / markInvalidated
+    Publishing --> FailingTicket: PUBLISH_FAILED / clearPoolReset
+    FailingTicket --> Invalidated: TICKET_FAILED [isInvalidated]
+    FailingTicket --> ResettingPool: TICKET_FAILED [needsPoolReset]
+    FailingTicket --> Unavailable: TICKET_FAILED
+    ResettingPool --> Unavailable: POOL_RESET_DONE
+    ResettingPool --> Unavailable: POOL_RESET_TIMED_OUT
+    Published --> [*]
+    Invalidated --> [*]
+    Unavailable --> [*]
+    QuotaWait --> [*]
+```
+
+### Alpaca read attempt
+
+[Machine source](../../services/bayn/src/broker/alpaca/http.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PrimaryAttempt
+    PrimaryAttempt --> PrimaryAttempt: RESPONSE [shouldRetryResponse] / incrementRetries
+    PrimaryAttempt --> Succeeded: RESPONSE
+    PrimaryAttempt --> IsolatedRetry: HEADER_STALL_SPLIT [canSplitStall] / recordStallSplit
+    PrimaryAttempt --> Failed: HEADER_STALL_SPLIT
+    PrimaryAttempt --> IsolatedRetry: TRANSPORT_ERROR [canRetryTransport] / incrementRetries
+    PrimaryAttempt --> Failed: TRANSPORT_ERROR
+    PrimaryAttempt --> Failed: DEADLINE_EXCEEDED
+    IsolatedRetry --> IsolatedRetry: RESPONSE [shouldRetryResponse] / incrementRetries
+    IsolatedRetry --> Succeeded: RESPONSE
+    IsolatedRetry --> IsolatedRetry: HEADER_STALL_SPLIT [canSplitStall] / recordStallSplit
+    IsolatedRetry --> Failed: HEADER_STALL_SPLIT
+    IsolatedRetry --> IsolatedRetry: TRANSPORT_ERROR [canRetryTransport] / incrementRetries
+    IsolatedRetry --> Failed: TRANSPORT_ERROR
+    IsolatedRetry --> Failed: DEADLINE_EXCEEDED
+    Succeeded --> [*]
+    Failed --> [*]
+```
+
+### Alpaca HTTP pool health
+
+[Machine source](../../services/bayn/src/broker/alpaca/http.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PrimaryHealthy
+    PrimaryHealthy --> IsolatedActive: ENSURE_ISOLATED
+    PrimaryHealthy --> Closed: CLOSE
+    IsolatedActive --> IsolatedActive: ISOLATED_SUCCEEDED
+    IsolatedActive --> IsolatedPoisoned: ISOLATED_STALLED
+    IsolatedActive --> Closed: CLOSE
+    IsolatedPoisoned --> IsolatedActive: REBUILD_ISOLATED
+    IsolatedPoisoned --> Closed: CLOSE
+    Closed --> [*]
+```

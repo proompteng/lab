@@ -2,6 +2,14 @@ import type { AnyStateMachine } from 'xstate'
 
 import { stopReplaceTransactionMachine } from '@/src/broker/alpaca/client'
 import { brokerConnectionMachine } from '@/src/broker/connection'
+import { alpacaReadAttemptMachine, httpPoolHealthMachine } from '@/src/broker/alpaca/http'
+import { brokerQuotaBudgetMachine } from '@/src/broker/alpaca/poll-budget'
+import { snapshotHistoryCacheMachine } from '@/src/broker/alpaca/snapshot-cache'
+import { brokerCaptureLifecycleMachine } from '@/src/composition/broker-observation-runtime'
+import { kafkaProjectionEpochMachine } from '@/src/market-data/streaming/kafka'
+import { workerIpcHintMachine } from '@/src/market-data/streaming/market-projection-worker'
+import { nativeArrivalJournalMachine } from '@/src/market-data/streaming/native-arrival-journal'
+import { projectionWorkerSupervisorMachine } from '@/src/market-data/streaming/worker'
 import { runtimeAuthorityDriverMachine } from '@/src/composition/generation-cycle'
 import { cyclePassMachine } from '@/src/cycle/runner/pass-continuation'
 import { cycleRecoveryMachine } from '@/src/cycle/runner/recovery-selection'
@@ -75,6 +83,15 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Controller tick retry', 'restate/restate-execution-controller.ts', controllerTickRetryMachine],
   ['Broker observation owner', 'restate/restate-broker-observations.ts', brokerObservationOwnerMachine],
   ['Market hint pacer', 'restate/restate-execution-server.ts', marketHintPacerMachine],
+  ['Kafka market projection epoch', 'market-data/streaming/kafka.ts', kafkaProjectionEpochMachine],
+  ['Projection worker supervisor', 'market-data/streaming/worker.ts', projectionWorkerSupervisorMachine],
+  ['Worker IPC hint acknowledgement', 'market-data/streaming/market-projection-worker.ts', workerIpcHintMachine],
+  ['Native arrival journal', 'market-data/streaming/native-arrival-journal.ts', nativeArrivalJournalMachine],
+  ['Broker quota budget', 'broker/alpaca/poll-budget.ts', brokerQuotaBudgetMachine],
+  ['Snapshot history cache', 'broker/alpaca/snapshot-cache.ts', snapshotHistoryCacheMachine],
+  ['Broker capture lifecycle', 'composition/broker-observation-runtime.ts', brokerCaptureLifecycleMachine],
+  ['Alpaca read attempt', 'broker/alpaca/http.ts', alpacaReadAttemptMachine],
+  ['Alpaca HTTP pool health', 'broker/alpaca/http.ts', httpPoolHealthMachine],
 ]
 
 export const baynMachines: readonly AnyStateMachine[] = [

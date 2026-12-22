@@ -4,8 +4,10 @@ import { PgClient } from '@effect/sql-pg'
 import {
   Cause,
   Clock,
+  Deferred,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Logger,
   ManagedRuntime,
@@ -15,10 +17,10 @@ import {
   References,
   Result,
   Scope,
-  ScopedRef,
   Tracer,
 } from 'effect'
 import { HttpClient } from 'effect/http'
+import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import type { ApplicationPlan } from '../app'
 import { layer as brokerSessionLayer, BrokerSession } from '../broker/alpaca/session'
@@ -298,6 +300,102 @@ export const settleCompletedBrokerObservationPoll = <R>(
     }),
   )
 
+type BrokerCaptureLifecycleContext = {
+  readonly needsPoolReset: boolean
+  readonly invalidated: boolean
+}
+
+type BrokerCaptureLifecycleEvent =
+  | { readonly type: 'BEGIN_CLAIM' }
+  | { readonly type: 'CLAIM_RESERVED' }
+  | { readonly type: 'CLAIM_QUOTA_WAIT' }
+  | { readonly type: 'CLAIM_UNAVAILABLE' }
+  | { readonly type: 'PACE_READY' }
+  | { readonly type: 'TICKET_EXPIRED' }
+  | { readonly type: 'CAPTURE_SUCCEEDED' }
+  | { readonly type: 'CAPTURE_FAILED'; readonly resetPool: boolean }
+  | { readonly type: 'CAPTURE_ABORTED' }
+  | { readonly type: 'PUBLISH_SUCCEEDED' }
+  | { readonly type: 'PUBLISH_INVALIDATED' }
+  | { readonly type: 'PUBLISH_FAILED' }
+  | { readonly type: 'TICKET_FAILED' }
+  | { readonly type: 'POOL_RESET_DONE' }
+  | { readonly type: 'POOL_RESET_TIMED_OUT' }
+
+export const brokerCaptureLifecycleMachine = setup({
+  types: { context: {} as BrokerCaptureLifecycleContext, events: {} as BrokerCaptureLifecycleEvent },
+  guards: {
+    shouldResetPool: ({ event }) => event.type === 'CAPTURE_FAILED' && event.resetPool,
+    isInvalidated: ({ context }) => context.invalidated,
+    needsPoolReset: ({ context }) => context.needsPoolReset,
+  },
+  actions: {
+    markPoolReset: assign({ needsPoolReset: () => true, invalidated: () => false }),
+    clearPoolReset: assign({ needsPoolReset: () => false, invalidated: () => false }),
+    markInvalidated: assign({ needsPoolReset: () => false, invalidated: () => true }),
+  },
+}).createMachine({
+  id: 'brokerCaptureLifecycle',
+  context: { needsPoolReset: false, invalidated: false },
+  initial: 'Idle',
+  states: {
+    Idle: {
+      on: {
+        BEGIN_CLAIM: { target: 'Claiming', actions: 'clearPoolReset' },
+      },
+    },
+    Claiming: {
+      on: {
+        CLAIM_RESERVED: { target: 'Pacing' },
+        CLAIM_QUOTA_WAIT: { target: 'QuotaWait' },
+        CLAIM_UNAVAILABLE: { target: 'Unavailable' },
+      },
+    },
+    Pacing: {
+      on: {
+        PACE_READY: { target: 'Capturing' },
+        TICKET_EXPIRED: { target: 'FailingTicket', actions: 'clearPoolReset' },
+      },
+    },
+    Capturing: {
+      on: {
+        CAPTURE_SUCCEEDED: { target: 'Publishing' },
+        CAPTURE_FAILED: [
+          { guard: 'shouldResetPool', target: 'FailingTicket', actions: 'markPoolReset' },
+          { target: 'FailingTicket', actions: 'clearPoolReset' },
+        ],
+        CAPTURE_ABORTED: { target: 'ResettingPool', actions: 'markPoolReset' },
+      },
+    },
+    Publishing: {
+      on: {
+        PUBLISH_SUCCEEDED: { target: 'Published' },
+        PUBLISH_INVALIDATED: { target: 'FailingTicket', actions: 'markInvalidated' },
+        PUBLISH_FAILED: { target: 'FailingTicket', actions: 'clearPoolReset' },
+      },
+    },
+    FailingTicket: {
+      on: {
+        TICKET_FAILED: [
+          { guard: 'isInvalidated', target: 'Invalidated' },
+          { guard: 'needsPoolReset', target: 'ResettingPool' },
+          { target: 'Unavailable' },
+        ],
+      },
+    },
+    ResettingPool: {
+      on: {
+        POOL_RESET_DONE: { target: 'Unavailable' },
+        POOL_RESET_TIMED_OUT: { target: 'Unavailable' },
+      },
+    },
+    Published: { type: 'final' },
+    Invalidated: { type: 'final' },
+    Unavailable: { type: 'final' },
+    QuotaWait: { type: 'final' },
+  },
+})
+
 export const acquireBrokerObservationRuntime = (
   plan: ApplicationPlan,
 ): Effect.Effect<
@@ -348,15 +446,50 @@ export const acquireBrokerObservationRuntime = (
       Layer.provideMerge(telemetry),
     )
     // Reopening the HTTP pool must discard evidence, but the same account can reuse pagination boundaries.
+    const runtimeScope = yield* Effect.scope
     const pages = makeBrokerPageHints()
-    const acquireBroker = Effect.gen(function* () {
-      const runtime = yield* Effect.acquireRelease(
-        Effect.sync(() => ManagedRuntime.make(brokerResources)),
-        (value) => value.disposeEffect,
-      )
-      return { runtime, capture: yield* makeBrokerObservationCapture(pages) }
+    const createBrokerEntry = Effect.gen(function* () {
+      const entryScope = yield* Scope.make()
+      const runtime = ManagedRuntime.make(brokerResources)
+      yield* Scope.addFinalizer(entryScope, runtime.disposeEffect)
+      const capture = yield* makeBrokerObservationCapture(pages).pipe(Effect.provideService(Scope.Scope, entryScope))
+      return { scope: entryScope, runtime, capture }
     })
-    const brokerRuntimes = yield* ScopedRef.fromAcquire(acquireBroker)
+    const brokerRuntimes = yield* Ref.make(yield* createBrokerEntry)
+    const poolDisposalTimeoutMs = Math.min(5_000, plan.config.operationTimeoutMs)
+    const closeBrokerScopeBounded = (targetScope: Scope.Closeable) =>
+      Effect.gen(function* () {
+        const settled = yield* Deferred.make<'done' | 'timed-out'>()
+        yield* Scope.close(targetScope, Exit.void).pipe(
+          Effect.ignoreCause,
+          Effect.ensuring(Deferred.succeed(settled, 'done')),
+          Effect.forkDetach({ startImmediately: true }),
+        )
+        const timer = yield* Effect.sleep(poolDisposalTimeoutMs).pipe(
+          Effect.andThen(Deferred.succeed(settled, 'timed-out')),
+          Effect.forkDetach,
+        )
+        const outcome = yield* Deferred.await(settled).pipe(Effect.ensuring(Fiber.interrupt(timer)))
+        if (outcome === 'timed-out') {
+          yield* Effect.logWarning(
+            'Broker observation pool disposal exceeded timeout; continuing with replacement pool',
+            { timeoutMs: poolDisposalTimeoutMs },
+          )
+        }
+        return outcome
+      })
+    yield* Scope.addFinalizer(
+      runtimeScope,
+      Ref.get(brokerRuntimes).pipe(
+        Effect.flatMap((entry) => closeBrokerScopeBounded(entry.scope)),
+        Effect.asVoid,
+      ),
+    )
+    const resetBrokerRuntime = Effect.gen(function* () {
+      const replacement = yield* createBrokerEntry
+      const previous = yield* Ref.getAndSet(brokerRuntimes, replacement)
+      return yield* closeBrokerScopeBounded(previous.scope)
+    })
     const protectionHttp = yield* Effect.acquireRelease(
       Effect.sync(() => ManagedRuntime.make(alpacaHttpLayer(plan.config.alpaca).pipe(Layer.provideMerge(telemetry)))),
       (value) => value.disposeEffect,
@@ -606,7 +739,8 @@ export const acquireBrokerObservationRuntime = (
                 const client = HttpClient.transform(http, (response) =>
                   response.pipe(
                     Effect.tap((value) =>
-                      Clock.currentTimeMillis.pipe(
+                      budget.observeExternal(value).pipe(
+                        Effect.andThen(Clock.currentTimeMillis),
                         Effect.flatMap((now) =>
                           Ref.update(brokerBackoff, (until) => Math.max(until, brokerReadBackoffUntil(value, now))),
                         ),
@@ -670,16 +804,28 @@ export const acquireBrokerObservationRuntime = (
                 (yield* Clock.currentTimeMillis) - started,
               )
             }
+            let lifecycle: SnapshotFrom<typeof brokerCaptureLifecycleMachine> =
+              initialTransition(brokerCaptureLifecycleMachine)[0]
+            const sendLifecycle = (event: BrokerCaptureLifecycleEvent) => {
+              lifecycle = getNextSnapshot(brokerCaptureLifecycleMachine, lifecycle, event)
+            }
+            sendLifecycle({ type: 'BEGIN_CLAIM' })
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
             const interruptedNotBeforeMs =
               captureStartDeadlineMs + plan.config.operationTimeoutMs * 3 + brokerObservationQuotaWindowMs
             const claim = yield* persistence.begin(reservation.captureId, interruptedNotBeforeMs)
-            if (claim.status !== BrokerObservationClaimStatus.Reserved)
+            if (claim.status !== BrokerObservationClaimStatus.Reserved) {
+              sendLifecycle({
+                type:
+                  claim.status === BrokerObservationClaimStatus.QuotaWait ? 'CLAIM_QUOTA_WAIT' : 'CLAIM_UNAVAILABLE',
+              })
               return {
                 _tag: claim.status === BrokerObservationClaimStatus.QuotaWait ? 'QuotaWait' : 'Unavailable',
                 nextPollNotBeforeMs: claim.nextPollNotBeforeMs,
               } as const
+            }
+            sendLifecycle({ type: 'CLAIM_RESERVED' })
             const ticket = claim.ticket
             const claimedAtMs = yield* Clock.currentTimeMillis
             if (claimedAtMs < requestedAtMs)
@@ -689,6 +835,7 @@ export const acquireBrokerObservationRuntime = (
             if (now < claimedAtMs)
               return yield* observationUnavailable('Broker observation clock regressed before HTTP')
             if (now > captureStartDeadlineMs) {
+              sendLifecycle({ type: 'TICKET_EXPIRED' })
               const expiredByMs = now - captureStartDeadlineMs
               yield* recordBrokerObservationCaptureOutcome({
                 window: classifyQuarterHourWindow(requestedAtMs),
@@ -698,6 +845,7 @@ export const acquireBrokerObservationRuntime = (
                 durationSeconds: Math.max(0, (now - requestedAtMs) / 1_000),
               })
               yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
+              sendLifecycle({ type: 'TICKET_FAILED' })
               yield* Effect.logWarning('Broker observation capture expired before starting').pipe(
                 Effect.annotateLogs({
                   'broker.capture_not_started_reason': 'expired_unused_ticket',
@@ -710,6 +858,7 @@ export const acquireBrokerObservationRuntime = (
                 nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs,
               } as const
             }
+            sendLifecycle({ type: 'PACE_READY' })
             return yield* settleCompletedBrokerObservationPoll(
               Effect.suspend(() => {
                 let captureOutcomeRecorded = false
@@ -753,7 +902,7 @@ export const acquireBrokerObservationRuntime = (
                   captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
-                    const broker = yield* ScopedRef.get(brokerRuntimes)
+                    const broker = yield* Ref.get(brokerRuntimes)
                     const parent = yield* Effect.currentSpan.pipe(Effect.orDie)
                     const annotations = yield* References.CurrentLogAnnotations
                     return yield* Effect.promise((captureSignal) =>
@@ -791,7 +940,27 @@ export const acquireBrokerObservationRuntime = (
                       ),
                     )
                   })
-                  const result = yield* capture.pipe(
+                  const isReusableSessionFailure = (cause: Cause.Cause<BrokerReadError>): boolean =>
+                    cause.reasons.length > 0 &&
+                    cause.reasons.every(
+                      (reason) =>
+                        reason._tag === 'Fail' &&
+                        reason.error.retryable &&
+                        reason.error.kind !== BrokerReadErrorKind.Transport &&
+                        (reason.error.kind !== BrokerReadErrorKind.Timeout ||
+                          reason.error.pollFailureReason === BrokerPollFailureReason.SnapshotRejected),
+                    )
+                  const runPoolReset = resetBrokerRuntime.pipe(
+                    Effect.tap((outcome) =>
+                      Effect.sync(() =>
+                        sendLifecycle({
+                          type: outcome === 'timed-out' ? 'POOL_RESET_TIMED_OUT' : 'POOL_RESET_DONE',
+                        }),
+                      ),
+                    ),
+                    Effect.asVoid,
+                  )
+                  const captureExit = yield* capture.pipe(
                     withObservedStage('bayn.broker.observation.capture', { dependency: 'alpaca' }),
                     Effect.timeoutOrElse({
                       duration: captureTimeoutMs,
@@ -810,49 +979,56 @@ export const acquireBrokerObservationRuntime = (
                     }),
                     Effect.onExit((exit) => {
                       if (Exit.isSuccess(exit)) return Effect.void
-                      const reusableSessionFailure =
-                        exit.cause.reasons.length > 0 &&
-                        exit.cause.reasons.every(
-                          (reason) =>
-                            reason._tag === 'Fail' &&
-                            reason.error.retryable &&
-                            reason.error.kind !== BrokerReadErrorKind.Transport &&
-                            (reason.error.kind !== BrokerReadErrorKind.Timeout ||
-                              reason.error.pollFailureReason === BrokerPollFailureReason.SnapshotRejected),
-                        )
-                      // A rejected snapshot can reuse its verified connection. Exhausted transport/timeouts
-                      // must dispose the old dispatcher so a stuck pool cannot stall the next capture too.
-                      // Reacquisition stays lazy and the next poll repeats account/permission verification.
-                      return sessionVerified && reusableSessionFailure
-                        ? Effect.void
-                        : ScopedRef.set(brokerRuntimes, acquireBroker)
+                      // Defects and interruptions bypass typed failure handling below; dispose the pool immediately.
+                      if (!Cause.hasDies(exit.cause) && !Cause.hasInterrupts(exit.cause)) return Effect.void
+                      sendLifecycle({ type: 'CAPTURE_ABORTED' })
+                      return runPoolReset
                     }),
-                    Effect.result,
+                    Effect.exit,
                   )
-                  if (Result.isFailure(result)) {
-                    const classified = classifyBrokerCaptureFailure(result.failure)
+                  if (Exit.isFailure(captureExit)) {
+                    const failure = Option.getOrUndefined(Cause.findErrorOption(captureExit.cause))
+                    if (
+                      failure === undefined ||
+                      Cause.hasDies(captureExit.cause) ||
+                      Cause.hasInterrupts(captureExit.cause)
+                    ) {
+                      return yield* Effect.failCause(captureExit.cause)
+                    }
+                    // A rejected snapshot can reuse its verified connection. Exhausted transport/timeouts
+                    // must dispose the old dispatcher AFTER durable failure settlement so hung sockets
+                    // cannot block persistence.failed past Restate's abortTimeout.
+                    const resetPool = !(sessionVerified && isReusableSessionFailure(captureExit.cause))
+                    sendLifecycle({ type: 'CAPTURE_FAILED', resetPool })
+                    const classified = classifyBrokerCaptureFailure(failure)
                     yield* recordCapture(
                       BrokerObservationCaptureOutcome.CaptureFailed,
                       classified.failureReason,
                       classified.operation,
                     )
-                    yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
-                    const diagnostics = brokerPollFailureAnnotations(result.failure)
+                    const failExit = yield* persistence
+                      .failed(ticket, yield* budget.nextPollNotBeforeMs)
+                      .pipe(Effect.exit)
+                    sendLifecycle({ type: 'TICKET_FAILED' })
+                    if (lifecycle.matches('ResettingPool')) yield* runPoolReset
+                    if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
+                    const diagnostics = brokerPollFailureAnnotations(failure)
                     yield* Effect.logWarning('Broker observation poll failed').pipe(
                       Effect.annotateLogs({
-                        'broker.operation': result.failure.operation,
+                        'broker.operation': failure.operation,
                         'broker.failure_kind':
                           diagnostics['broker.poll_failure_reason'] === BrokerPollFailureReason.SnapshotRejected
                             ? BrokerPollFailureReason.SnapshotRejected
-                            : result.failure.kind,
-                        'broker.retryable': result.failure.retryable,
+                            : failure.kind,
+                        'broker.retryable': failure.retryable,
                         ...diagnostics,
-                        ...(result.failure.status === undefined ? {} : { 'broker.http_status': result.failure.status }),
+                        ...(failure.status === undefined ? {} : { 'broker.http_status': failure.status }),
                       }),
                     )
                     return { _tag: 'Unavailable', nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs } as const
                   }
-                  const { snapshot, activityEvidence } = result.success
+                  sendLifecycle({ type: 'CAPTURE_SUCCEEDED' })
+                  const { snapshot, activityEvidence } = captureExit.value
                   const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
                   const publication = yield* persistence
                     .publish(ticket, snapshot, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
@@ -861,12 +1037,14 @@ export const acquireBrokerObservationRuntime = (
                       Effect.result,
                     )
                   if (Result.isFailure(publication)) {
+                    sendLifecycle({ type: 'PUBLISH_FAILED' })
                     yield* recordCapture(
                       BrokerObservationCaptureOutcome.PublicationFailed,
                       BrokerObservationCaptureFailureReason.Publication,
                       'none',
                     )
                     yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    sendLifecycle({ type: 'TICKET_FAILED' })
                     yield* Effect.logWarning('Broker observation publication failed').pipe(
                       Effect.annotateLogs(brokerPublicationFailureAnnotations(publication.failure)),
                     )
@@ -874,14 +1052,17 @@ export const acquireBrokerObservationRuntime = (
                   }
                   const snapshotHash = publication.success
                   if (snapshotHash === undefined) {
+                    sendLifecycle({ type: 'PUBLISH_INVALIDATED' })
                     yield* recordCapture(
                       BrokerObservationCaptureOutcome.Invalidated,
                       BrokerObservationCaptureFailureReason.None,
                       'none',
                     )
                     yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    sendLifecycle({ type: 'TICKET_FAILED' })
                     return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
                   }
+                  sendLifecycle({ type: 'PUBLISH_SUCCEEDED' })
                   yield* recordCapture(
                     BrokerObservationCaptureOutcome.Published,
                     BrokerObservationCaptureFailureReason.None,

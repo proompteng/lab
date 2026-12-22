@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads'
 import { Deferred, Effect, Exit, Match, Queue, Redacted, Result, Schema } from 'effect'
+import { getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 import { MarketChangedSchema, type MarketChangedWakeup } from '../../execution/events'
 import { strictParseOptions } from '../../schemas'
 import { marketHintRecoverySchedule } from './readiness'
@@ -111,6 +112,49 @@ export const projectionWorkerOptions = (
       }),
 })
 
+type ProjectionWorkerSupervisorEvent =
+  | { readonly type: 'READY' }
+  | { readonly type: 'WORKER_FAILED' }
+  | { readonly type: 'STOP' }
+  | { readonly type: 'STOPPED' }
+
+export const projectionWorkerSupervisorMachine = setup({
+  types: { events: {} as ProjectionWorkerSupervisorEvent },
+}).createMachine({
+  id: 'projectionWorkerSupervisor',
+  initial: 'Starting',
+  states: {
+    Starting: {
+      on: {
+        READY: { target: 'Ready' },
+        WORKER_FAILED: { target: 'TerminalFailed' },
+        STOP: { target: 'Stopping' },
+      },
+    },
+    Ready: {
+      on: {
+        WORKER_FAILED: { target: 'Restarting' },
+        STOP: { target: 'Stopping' },
+      },
+    },
+    Restarting: {
+      on: {
+        READY: { target: 'Ready' },
+        WORKER_FAILED: { target: 'Restarting' },
+        STOP: { target: 'Stopping' },
+      },
+    },
+    Stopping: {
+      on: {
+        STOPPED: { target: 'Stopped' },
+        WORKER_FAILED: { target: 'Stopped' },
+      },
+    },
+    Stopped: { type: 'final' },
+    TerminalFailed: { type: 'final' },
+  },
+})
+
 export const makeThreadedKafkaProjection = (
   options: ProjectionWorkerOptions,
   spawn = () =>
@@ -130,11 +174,17 @@ export const makeThreadedKafkaProjection = (
     const changed = yield* Queue.sliding<{ readonly event: MarketChangedWakeup; readonly worker: Worker }>(1)
     const restart = yield* Queue.dropping<void>(1)
     const pending = new Map<number, (reply: Effect.Effect<Reply, KafkaMarketFailure>) => void>()
+    const liveWorkers = new Set<Worker>()
+    let supervisor: SnapshotFrom<typeof projectionWorkerSupervisorMachine> = initialTransition(
+      projectionWorkerSupervisorMachine,
+    )[0]
+    const sendSupervisor = (event: ProjectionWorkerSupervisorEvent) => {
+      supervisor = getNextSnapshot(projectionWorkerSupervisorMachine, supervisor, event)
+    }
+    const isStoppingOrClosed = () =>
+      supervisor.matches('Stopping') || supervisor.matches('Stopped') || supervisor.matches('TerminalFailed')
     let publishing = false
     let sequence = 0
-    let stopped = false
-    let stopping = false
-    let established = false
     let lastStatus: ProjectionStatus | undefined
     let terminal: KafkaMarketFailure | undefined
     type Connection = {
@@ -157,89 +207,105 @@ export const makeThreadedKafkaProjection = (
       terminal = failure
       Deferred.doneUnsafe(connection.ready, Exit.fail(failure))
       failPending(failure)
-      if (established && !stopping) Queue.offerUnsafe(restart, undefined)
+      const wasEstablished = supervisor.matches('Ready') || supervisor.matches('Restarting')
+      sendSupervisor({ type: 'WORKER_FAILED' })
+      if (wasEstablished && supervisor.matches('Restarting')) Queue.offerUnsafe(restart, undefined)
     }
-    const open = Effect.gen(function* () {
-      const ready = yield* Deferred.make<void, KafkaMarketFailure>()
-      const worker = yield* Effect.try({
-        try: spawn,
-        catch: (cause) => unavailable('Kafka projection thread could not start', cause),
-      })
-      const connection: Connection = {
-        worker,
-        ready,
-        failed: false,
-        detach: () => {
-          worker.off('message', onMessage)
-          worker.off('error', onError)
-          worker.off('exit', onExit)
-        },
-      }
-      const onMessage = (reply: ProjectionWorkerResponse) => {
-        if (active !== connection || connection.failed) return
-        if (reply._tag === 'MarketChanged') {
-          const event = Schema.decodeUnknownResult(MarketChangedSchema, strictParseOptions)(reply.event)
-          if (Result.isFailure(event)) {
-            fail(connection, unavailable('Kafka projection returned an invalid market change hint'))
+    const open = Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (isStoppingOrClosed()) return yield* unavailable('Kafka projection thread is stopped')
+        const ready = yield* Deferred.make<void, KafkaMarketFailure>()
+        const worker = yield* Effect.try({
+          try: spawn,
+          catch: (cause) => unavailable('Kafka projection thread could not start', cause),
+        })
+        if (isStoppingOrClosed()) {
+          yield* Effect.promise(() => worker.terminate()).pipe(Effect.ignoreCause)
+          return yield* unavailable('Kafka projection thread is stopped')
+        }
+        liveWorkers.add(worker)
+        const connection: Connection = {
+          worker,
+          ready,
+          failed: false,
+          detach: () => {
+            worker.off('message', onMessage)
+            worker.off('error', onError)
+            worker.off('exit', onExit)
+          },
+        }
+        const onMessage = (reply: ProjectionWorkerResponse) => {
+          if (active !== connection || connection.failed) return
+          if (reply._tag === 'MarketChanged') {
+            const event = Schema.decodeUnknownResult(MarketChangedSchema, strictParseOptions)(reply.event)
+            if (Result.isFailure(event)) {
+              fail(connection, unavailable('Kafka projection returned an invalid market change hint'))
+              return
+            }
+            Queue.offerUnsafe(changed, { event: event.success, worker })
             return
           }
-          Queue.offerUnsafe(changed, { event: event.success, worker })
-          return
-        }
-        if (reply._tag === 'Memory') {
-          memory.receive(reply.memory)
-          try {
-            worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
-          } catch {
-            // Worker already terminated; ignore best-effort memory acknowledgement failure.
+          if (reply._tag === 'Memory') {
+            memory.receive(reply.memory)
+            try {
+              worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
+            } catch {
+              // Worker already terminated; ignore best-effort memory acknowledgement failure.
+            }
+            return
           }
-          return
+          if (reply._tag === 'Ready') {
+            if (isStoppingOrClosed()) return
+            lastStatus = reply.value
+            terminal = undefined
+            sendSupervisor({ type: 'READY' })
+            Deferred.doneUnsafe(ready, Exit.void)
+            return
+          }
+          const resume = pending.get(reply.id)
+          pending.delete(reply.id)
+          Match.value(reply).pipe(
+            Match.tag('Stopped', () => {
+              sendSupervisor({ type: 'STOPPED' })
+            }),
+            Match.tag('Status', ({ value }) => {
+              lastStatus = value
+            }),
+            Match.tag('Read', 'Checked', ({ status }) => {
+              lastStatus = status
+            }),
+            Match.orElse(() => {}),
+          )
+          if (resume === undefined) return
+          resume(
+            reply._tag === 'Failure'
+              ? Effect.fail(
+                  new KafkaMarketFailure({ operation: reply.operation, message: reply.message, cause: reply.cause }),
+                )
+              : Effect.succeed(reply),
+          )
         }
-        if (reply._tag === 'Ready') {
-          lastStatus = reply.value
-          terminal = undefined
-          Deferred.doneUnsafe(ready, Exit.void)
-          return
+        const onError = (cause: Error) => fail(connection, unavailable('Kafka projection thread failed', cause))
+        const onExit = (code: number) => {
+          liveWorkers.delete(worker)
+          if (!supervisor.matches('Stopped') && !supervisor.matches('Stopping'))
+            fail(connection, unavailable('Kafka projection thread exited before shutdown was acknowledged', { code }))
         }
-        const resume = pending.get(reply.id)
-        pending.delete(reply.id)
-        Match.value(reply).pipe(
-          Match.tag('Stopped', () => {
-            stopped = true
-          }),
-          Match.tag('Status', ({ value }) => {
-            lastStatus = value
-          }),
-          Match.tag('Read', 'Checked', ({ status }) => {
-            lastStatus = status
-          }),
-          Match.orElse(() => {}),
-        )
-        if (resume === undefined) return
-        resume(
-          reply._tag === 'Failure'
-            ? Effect.fail(
-                new KafkaMarketFailure({ operation: reply.operation, message: reply.message, cause: reply.cause }),
-              )
-            : Effect.succeed(reply),
-        )
-      }
-      const onError = (cause: Error) => fail(connection, unavailable('Kafka projection thread failed', cause))
-      const onExit = (code: number) => {
-        if (!stopped)
-          fail(connection, unavailable('Kafka projection thread exited before shutdown was acknowledged', { code }))
-      }
-      active = connection
-      worker.on('message', onMessage)
-      worker.on('error', onError)
-      worker.on('exit', onExit)
-      return connection
-    })
+        active = connection
+        worker.on('message', onMessage)
+        worker.on('error', onError)
+        worker.on('exit', onExit)
+        return connection
+      }),
+    )
     const close = (connection: Connection) =>
       Effect.gen(function* () {
         connection.detach()
         failPending(terminal ?? unavailable('Kafka projection thread is stopped'))
-        yield* Effect.promise(() => connection.worker.terminate())
+        yield* Effect.promise(() => connection.worker.terminate()).pipe(
+          Effect.ensuring(Effect.sync(() => liveWorkers.delete(connection.worker))),
+        )
+        if (active === connection) active = undefined
         memory.clear()
       })
     const awaitReady = (connection: Connection) =>
@@ -253,7 +319,13 @@ export const makeThreadedKafkaProjection = (
     const request = (message: Exclude<ProjectionWorkerOperation, { readonly operation: 'cancel' }>) =>
       Effect.callback<Reply, KafkaMarketFailure>((resume) => {
         const connection = active
-        if (connection === undefined || connection.failed || stopped || (stopping && message.operation !== 'stop')) {
+        if (
+          connection === undefined ||
+          connection.failed ||
+          supervisor.matches('Stopped') ||
+          supervisor.matches('TerminalFailed') ||
+          (supervisor.matches('Stopping') && message.operation !== 'stop')
+        ) {
           resume(Effect.fail(terminal ?? unavailable('Kafka projection thread is stopped')))
           return
         }
@@ -281,34 +353,55 @@ export const makeThreadedKafkaProjection = (
       )
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        stopping = true
+        sendSupervisor({ type: 'STOP' })
         failPending(terminal ?? unavailable('Kafka projection thread is stopped'))
         yield* request({ operation: 'stop' }).pipe(
           Effect.catchCause((cause) => Effect.logError('Kafka projection thread did not acknowledge shutdown', cause)),
-          Effect.ensuring(Effect.suspend(() => (active === undefined ? Effect.void : close(active)))),
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (active !== undefined) yield* close(active)
+              const stragglers = [...liveWorkers]
+              liveWorkers.clear()
+              for (const worker of stragglers) {
+                yield* Effect.promise(() => worker.terminate()).pipe(Effect.ignoreCause)
+              }
+            }),
+          ),
         )
-        stopped = true
+        sendSupervisor({ type: 'STOPPED' })
       }),
     )
     yield* awaitReady(yield* open)
-    established = true
     yield* Effect.forever(
       Queue.take(restart).pipe(
         Effect.andThen(
           Effect.suspend(() => {
-            if (active?.failed !== true) return Effect.void
+            if (!supervisor.matches('Restarting') || active?.failed !== true) return Effect.void
+            let candidate: Connection | undefined
             return Effect.gen(function* () {
+              if (!supervisor.matches('Restarting')) return
               if (active !== undefined) yield* close(active)
-              yield* awaitReady(yield* open)
+              if (!supervisor.matches('Restarting')) return
+              candidate = yield* open
+              yield* awaitReady(candidate)
+              candidate = undefined
               yield* Effect.logWarning('Kafka projection thread recovered with a new source epoch')
             }).pipe(
-              Effect.tapError((failure) =>
-                Effect.logWarning('Kafka projection thread restart failed', {
-                  operation: failure.operation,
-                  message: failure.message,
-                }),
+              Effect.onInterrupt(() =>
+                candidate === undefined ? Effect.void : close(candidate).pipe(Effect.ignoreCause),
               ),
-              Effect.retry({ schedule: marketHintRecoverySchedule }),
+              Effect.tapError((failure) =>
+                isStoppingOrClosed()
+                  ? Effect.void
+                  : Effect.logWarning('Kafka projection thread restart failed', {
+                      operation: failure.operation,
+                      message: failure.message,
+                    }),
+              ),
+              Effect.retry({
+                schedule: marketHintRecoverySchedule,
+                while: () => supervisor.matches('Restarting'),
+              }),
             )
           }),
         ),

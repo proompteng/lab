@@ -1,4 +1,5 @@
-import { Cause, Effect, Exit, Fiber, Queue, Result, Semaphore, type Scope } from 'effect'
+import { Cause, Effect, Exit, Fiber, Option, Queue, Result, Semaphore, type Scope } from 'effect'
+import { getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import type { KafkaBootstrapEvidence } from './bootstrap'
 import type { MarketSources } from './raw-events'
@@ -86,6 +87,41 @@ const defaultDrainMaxBytes = 8 * 1024 * 1024
 const failIncompleteDrainMaxChunks = 512
 const failIncompleteDrainMaxBytes = 16 * 1024 * 1024
 
+type NativeArrivalJournalEvent =
+  | { readonly type: 'BEGIN_CLOSE' }
+  | { readonly type: 'DRAINED_FOR_END' }
+  | { readonly type: 'END_CONFIRMED' }
+  | { readonly type: 'FAIL' }
+
+export const nativeArrivalJournalMachine = setup({
+  types: { events: {} as NativeArrivalJournalEvent },
+}).createMachine({
+  id: 'nativeArrivalJournal',
+  initial: 'Recording',
+  states: {
+    Recording: {
+      on: {
+        BEGIN_CLOSE: { target: 'DrainingForClose' },
+        FAIL: { target: 'Incomplete' },
+      },
+    },
+    DrainingForClose: {
+      on: {
+        DRAINED_FOR_END: { target: 'Ending' },
+        FAIL: { target: 'Incomplete' },
+      },
+    },
+    Ending: {
+      on: {
+        END_CONFIRMED: { target: 'Stopped' },
+        FAIL: { target: 'Incomplete' },
+      },
+    },
+    Stopped: { type: 'final' },
+    Incomplete: { type: 'final' },
+  },
+})
+
 export const makeNativeArrivalJournal = (
   epoch: NativeArrivalEpoch,
   store: NativeArrivalStore,
@@ -104,7 +140,17 @@ export const makeNativeArrivalJournal = (
     const compressWake = yield* Queue.dropping<void>(asyncCompressionConcurrency)
     const space = yield* Queue.dropping<void>(1)
     const buffer = yield* Semaphore.make(1)
-    let state: 'RECORDING' | 'INCOMPLETE' | 'STOPPED' = 'RECORDING'
+    let journalState: SnapshotFrom<typeof nativeArrivalJournalMachine> =
+      initialTransition(nativeArrivalJournalMachine)[0]
+    const sendJournal = (event: NativeArrivalJournalEvent) => {
+      journalState = getNextSnapshot(nativeArrivalJournalMachine, journalState, event)
+    }
+    const isRecording = () => journalState.matches('Recording')
+    const canDrain = () => journalState.matches('Recording') || journalState.matches('DrainingForClose')
+    const isStopped = () => journalState.matches('Stopped')
+    const isIncomplete = () => journalState.matches('Incomplete')
+    const publicStatus = (): 'RECORDING' | 'INCOMPLETE' | 'STOPPED' =>
+      isStopped() ? 'STOPPED' : isIncomplete() ? 'INCOMPLETE' : 'RECORDING'
     let failure: NativeArrivalCaptureError | undefined
     let failureSnapshot: NativeArrivalFailureSnapshot | null = null
     let records: NativeArrival[] = []
@@ -124,13 +170,20 @@ export const makeNativeArrivalJournal = (
     let durableSequence = 0
     let queuedBytes = 0
     let inFlightCount = 0
+    let uncertainInFlightCount = 0
+    let appendFailed = false
     let stagedBytes = 0
     let stagedCompressedBytes = 0
     let nextToCompress = 0
     const staged: StagedArrivalBatch[] = []
     const pending: NativeArrivalChunk[] = []
+    const dropPendingAfter = (keepCount: number) => {
+      if (pending.length <= keepCount) return
+      const dropped = pending.splice(keepCount)
+      for (const chunk of dropped) queuedBytes -= chunk.compressed.byteLength
+    }
     const fail = (cause: NativeArrivalCaptureError) => {
-      if (failure !== undefined) return
+      if (isStopped() || failure !== undefined) return
       // Preserve the first loss boundary before releasing buffers. Projection continues after failure,
       // and an already in-flight append may still advance the durable prefix.
       failureSnapshot = Object.freeze({
@@ -143,7 +196,7 @@ export const makeNativeArrivalJournal = (
         inFlightChunks: inFlightCount,
       })
       failure = cause
-      state = 'INCOMPLETE'
+      sendJournal({ type: 'FAIL' })
       records = []
       lines = []
       lineBounds = null
@@ -152,10 +205,7 @@ export const makeNativeArrivalJournal = (
       nextToCompress = 0
       stagedBytes = 0
       stagedCompressedBytes = 0
-      if (failIncomplete && pending.length > inFlightCount) {
-        const dropped = pending.splice(inFlightCount)
-        for (const chunk of dropped) queuedBytes -= chunk.compressed.byteLength
-      }
+      dropPendingAfter(appendFailed ? 0 : Math.max(inFlightCount, uncertainInFlightCount))
       Queue.offerUnsafe(wake, undefined)
       for (let i = 0; i < asyncCompressionConcurrency; i++) Queue.offerUnsafe(compressWake, undefined)
       Queue.offerUnsafe(space, undefined)
@@ -176,8 +226,8 @@ export const makeNativeArrivalJournal = (
           }),
         )
       })
-    const stageRecords = (): NativeArrivalCaptureError | undefined => {
-      if (state !== 'RECORDING' || lines.length === 0 || lineBounds === null) return undefined
+    const stageRecords = (draining = false): NativeArrivalCaptureError | undefined => {
+      if ((draining ? !canDrain() : !isRecording()) || lines.length === 0 || lineBounds === null) return undefined
       const batchLines = lines
       const batchBounds = lineBounds
       const batchBytes = recordBytes
@@ -203,13 +253,15 @@ export const makeNativeArrivalJournal = (
       Queue.offerUnsafe(compressWake, undefined)
       return undefined
     }
-    const flushStaged = Effect.suspend(() => {
-      const overflow = stageRecords()
-      return overflow === undefined ? Effect.void : reportFailure(overflow)
-    })
+    const flushStaged = (draining = false) =>
+      Effect.suspend(() => {
+        if (!draining && closing) return Effect.void
+        const overflow = stageRecords(draining)
+        return overflow === undefined ? Effect.void : reportFailure(overflow)
+      })
     const sealReadyStaged = (): NativeArrivalCaptureError | undefined => {
       let sealedAny = false
-      while (state === 'RECORDING') {
+      while (canDrain()) {
         const head = staged[0]
         if (head === undefined || head.compressedPayload === undefined) break
         const chunk = sealNativeArrivalChunk(epoch, ordinal, previousHash, head.compressedPayload)
@@ -242,7 +294,7 @@ export const makeNativeArrivalJournal = (
         const utf8 = item.utf8
         if (utf8 === null) return
         const payload = yield* compressEncodedNativeArrivalPayloadAsync(item.bounds, utf8).pipe(Effect.result)
-        if (state !== 'RECORDING') return
+        if (!canDrain()) return
         if (Result.isFailure(payload)) return yield* reportFailure(payload.failure)
         item.utf8 = null
         stagedBytes -= item.uncompressedBytes
@@ -263,14 +315,14 @@ export const makeNativeArrivalJournal = (
         if (sealError !== undefined) return yield* reportFailure(sealError)
       })
     const compressAvailableStaged = Effect.gen(function* () {
-      while (state === 'RECORDING') {
+      while (canDrain()) {
         const item = claimNextStaged()
         if (item === undefined) break
         yield* compressItem(item)
       }
     })
     const compressRemainingStaged = Effect.gen(function* () {
-      if (state !== 'RECORDING') return
+      if (!canDrain()) return
       const sealError = sealReadyStaged()
       if (sealError !== undefined) return yield* reportFailure(sealError)
       if (staged.length === 0) return
@@ -289,27 +341,23 @@ export const makeNativeArrivalJournal = (
         () => compressAvailableStaged,
         { concurrency, discard: true },
       )
-      if (state === 'RECORDING') {
+      if (canDrain()) {
         const finalSealError = sealReadyStaged()
         if (finalSealError !== undefined) return yield* reportFailure(finalSealError)
       }
     })
     const flushBackpressure = (draining = false) =>
       Effect.gen(function* () {
-        if ((!draining && closing) || state !== 'RECORDING' || records.length === 0) return
+        if ((!draining && closing) || (draining ? !canDrain() : !isRecording()) || records.length === 0) return
         const chunk = makeNativeArrivalChunk(epoch, ordinal, previousHash, records)
         if (Result.isFailure(chunk)) return fail(chunk.failure)
         if (chunk.success.compressed.byteLength > bounds.queueBytes)
           return fail(
             new NativeArrivalCaptureError({ message: 'Native arrival chunk exceeds the compressed queue byte bound' }),
           )
-        while (
-          !closing &&
-          state === 'RECORDING' &&
-          queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes
-        )
+        while (!closing && isRecording() && queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes)
           yield* Queue.take(space)
-        if ((!draining && closing) || state !== 'RECORDING') return
+        if ((!draining && closing) || (draining ? !canDrain() : !isRecording())) return
         records = []
         recordBytes = 0
         pending.push(chunk.success)
@@ -319,7 +367,7 @@ export const makeNativeArrivalJournal = (
         Queue.offerUnsafe(wake, undefined)
       })
     const drain = Effect.gen(function* () {
-      while (pending.length > 0) {
+      while (!appendFailed && pending.length > 0) {
         const batch: NativeArrivalChunk[] = []
         let bytes = 0
         for (const chunk of pending) {
@@ -338,11 +386,20 @@ export const makeNativeArrivalJournal = (
               ? Effect.void
               : Effect.sync(() => {
                   inFlightCount = 0
+                  if (Option.isSome(Cause.findErrorOption(exit.cause))) {
+                    appendFailed = true
+                    uncertainInFlightCount = 0
+                    dropPendingAfter(0)
+                  } else {
+                    uncertainInFlightCount = batch.length
+                    if (isIncomplete()) dropPendingAfter(batch.length)
+                  }
                 }),
           ),
         )
         pending.splice(0, batch.length)
         inFlightCount = 0
+        uncertainInFlightCount = 0
         for (const chunk of batch) {
           queuedBytes -= chunk.compressed.byteLength
           durableSequence = chunk.header.lastConsumerSequence
@@ -364,7 +421,7 @@ export const makeNativeArrivalJournal = (
     ).pipe(
       Effect.catchTag('NativeArrivalCaptureError', reportFailure),
       Effect.onExit((exit) =>
-        closing || state !== 'RECORDING'
+        closing || !isRecording()
           ? Effect.void
           : reportFailure(
               new NativeArrivalCaptureError({
@@ -381,7 +438,7 @@ export const makeNativeArrivalJournal = (
           () =>
             Effect.forever(Queue.take(compressWake).pipe(Effect.andThen(compressAvailableStaged))).pipe(
               Effect.onExit((exit) =>
-                closing || state !== 'RECORDING'
+                closing || !isRecording()
                   ? Effect.void
                   : reportFailure(
                       new NativeArrivalCaptureError({
@@ -396,45 +453,63 @@ export const makeNativeArrivalJournal = (
       : []
     const ticker = yield* Effect.forever(
       Effect.sleep('1 second').pipe(
-        Effect.andThen(failIncomplete ? flushStaged : buffer.withPermit(flushBackpressure())),
+        Effect.andThen(buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure())),
       ),
     ).pipe(Effect.forkScoped)
     yield* Effect.addFinalizer((exit) =>
       Effect.gen(function* () {
         closing = true
+        sendJournal({ type: 'BEGIN_CLOSE' })
         Queue.offerUnsafe(space, undefined)
         yield* Fiber.interrupt(ticker)
         if (compressors.length > 0) yield* Fiber.interruptAll(compressors)
         yield* Fiber.interrupt(worker)
-        yield* drain
-        if (failIncomplete) {
-          yield* compressRemainingStaged
-          yield* drain
-          yield* flushStaged
-          yield* compressRemainingStaged
+        if (appendFailed) {
           if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-          yield* drain
-        } else {
-          yield* flushBackpressure(true)
-          if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-          yield* drain
+          return
         }
-        if (state === 'RECORDING' && observedSequence !== durableSequence)
+        yield* drain
+        if (appendFailed) {
+          if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
+          return
+        }
+        if (journalState.matches('DrainingForClose')) {
+          if (failIncomplete) {
+            yield* compressRemainingStaged
+            if (!appendFailed) yield* drain
+            if (journalState.matches('DrainingForClose')) {
+              yield* buffer.withPermit(flushStaged(true))
+              yield* compressRemainingStaged
+            }
+            if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
+            if (!appendFailed) yield* drain
+          } else {
+            yield* buffer.withPermit(flushBackpressure(true))
+            if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
+            if (!appendFailed) yield* drain
+          }
+        } else if (failure !== undefined && !reportedFailure) {
+          yield* reportFailure(failure)
+        }
+        if (appendFailed) return
+        if (journalState.matches('DrainingForClose') && observedSequence !== durableSequence)
           yield* reportFailure(
             new NativeArrivalCaptureError({
               message: 'Native arrival shutdown did not retain every observed delivery',
             }),
           )
-        if (state === 'RECORDING') state = 'STOPPED'
+        if (journalState.matches('DrainingForClose')) sendJournal({ type: 'DRAINED_FOR_END' })
+        const endingCleanly = journalState.matches('Ending')
         yield* store.end({
           captureId: epoch.captureId,
-          status: state === 'STOPPED' ? 'STOPPED' : 'INCOMPLETE',
+          status: endingCleanly ? 'STOPPED' : 'INCOMPLETE',
           observedConsumerSequence: observedSequence,
           durableConsumerSequence: durableSequence,
           lastChunkHash: durableHash,
           reason: failure?.message ?? null,
           consumerScopeCompleted: Exit.isSuccess(exit),
         })
+        if (endingCleanly) sendJournal({ type: 'END_CONFIRMED' })
       }).pipe(
         Effect.timeout('5 seconds'),
         Effect.catchCause((cause) =>
@@ -472,62 +547,66 @@ export const makeNativeArrivalJournal = (
       return undefined
     }
     return {
-      flush: failIncomplete
-        ? Effect.suspend(() => (closing ? Effect.void : flushStaged))
-        : buffer.withPermit(flushBackpressure()),
+      flush: buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure()),
       observe: failIncomplete
         ? (input) =>
             Effect.suspend(() => {
-              if (closing || state === 'STOPPED') return Effect.void
+              if (closing || isStopped()) return Effect.void
               const previousObservedSequence = observedSequence
               observedSequence = input.consumerSequence
-              if (state !== 'RECORDING') return Effect.void
-              const invalid = validateObservation(input, previousObservedSequence)
-              if (invalid !== undefined) return reportFailure(invalid)
-              const record = nativeArrival(epoch, input)
-              const line = `${JSON.stringify(record)}\n`
-              const bytes = Buffer.byteLength(line)
-              if (bytes > maxChunkUncompressedBytes)
-                return reportFailure(
-                  new NativeArrivalCaptureError({ message: 'Native arrival exceeds the bounded record size' }),
+              return buffer
+                .withPermit(
+                  Effect.suspend(() => {
+                    if (closing || !isRecording()) return Effect.succeed(false)
+                    const invalid = validateObservation(input, previousObservedSequence)
+                    if (invalid !== undefined) return reportFailure(invalid).pipe(Effect.as(false))
+                    const record = nativeArrival(epoch, input)
+                    const line = `${JSON.stringify(record)}\n`
+                    const bytes = Buffer.byteLength(line)
+                    if (bytes > maxChunkUncompressedBytes)
+                      return reportFailure(
+                        new NativeArrivalCaptureError({ message: 'Native arrival exceeds the bounded record size' }),
+                      ).pipe(Effect.as(false))
+                    let stagedBatch = false
+                    if (recordBytes + bytes > maxChunkUncompressedBytes) {
+                      const overflow = stageRecords(false)
+                      if (overflow !== undefined) return reportFailure(overflow).pipe(Effect.as(false))
+                      stagedBatch = true
+                    }
+                    if (!isRecording()) return Effect.succeed(false)
+                    lastObservedAvailableAtMs = input.availableAtMs
+                    if (lineBounds === null) {
+                      lineBounds = {
+                        firstConsumerSequence: record.receipt.consumerSequence,
+                        lastConsumerSequence: record.receipt.consumerSequence,
+                        firstAvailableAtMs: record.availableAtMs,
+                        lastAvailableAtMs: record.availableAtMs,
+                      }
+                    } else {
+                      lineBounds.lastConsumerSequence = record.receipt.consumerSequence
+                      lineBounds.lastAvailableAtMs = record.availableAtMs
+                    }
+                    lines.push(line)
+                    recordBytes += bytes
+                    if (recordBytes >= bounds.chunkBytes) {
+                      const overflow = stageRecords(false)
+                      if (overflow !== undefined) return reportFailure(overflow).pipe(Effect.as(false))
+                      stagedBatch = true
+                    }
+                    return Effect.succeed(stagedBatch)
+                  }),
                 )
-              let stagedBatch = false
-              if (recordBytes + bytes > maxChunkUncompressedBytes) {
-                const overflow = stageRecords()
-                if (overflow !== undefined) return reportFailure(overflow)
-                stagedBatch = true
-              }
-              if (state !== 'RECORDING') return Effect.void
-              lastObservedAvailableAtMs = input.availableAtMs
-              if (lineBounds === null) {
-                lineBounds = {
-                  firstConsumerSequence: record.receipt.consumerSequence,
-                  lastConsumerSequence: record.receipt.consumerSequence,
-                  firstAvailableAtMs: record.availableAtMs,
-                  lastAvailableAtMs: record.availableAtMs,
-                }
-              } else {
-                lineBounds.lastConsumerSequence = record.receipt.consumerSequence
-                lineBounds.lastAvailableAtMs = record.availableAtMs
-              }
-              lines.push(line)
-              recordBytes += bytes
-              if (recordBytes >= bounds.chunkBytes) {
-                const overflow = stageRecords()
-                if (overflow !== undefined) return reportFailure(overflow)
-                stagedBatch = true
-              }
-              return stagedBatch ? Effect.yieldNow : Effect.void
+                .pipe(Effect.flatMap((stagedBatch) => (stagedBatch ? Effect.yieldNow : Effect.void)))
             })
         : (input) =>
             Effect.suspend(() => {
-              if (closing || state === 'STOPPED') return Effect.void
+              if (closing || isStopped()) return Effect.void
               const previousObservedSequence = observedSequence
               observedSequence = input.consumerSequence
               return buffer.withPermit(
                 Effect.gen(function* () {
                   const previousOrdinal = ordinal
-                  if (closing || state !== 'RECORDING') return
+                  if (closing || !isRecording()) return
                   const invalid = validateObservation(input, previousObservedSequence)
                   if (invalid !== undefined) return fail(invalid)
                   const record = nativeArrival(epoch, input)
@@ -537,7 +616,7 @@ export const makeNativeArrivalJournal = (
                       new NativeArrivalCaptureError({ message: 'Native arrival exceeds the bounded record size' }),
                     )
                   if (recordBytes + bytes > maxChunkUncompressedBytes) yield* flushBackpressure()
-                  if (closing || state !== 'RECORDING') return
+                  if (closing || !isRecording()) return
                   lastObservedAvailableAtMs = input.availableAtMs
                   records.push(record)
                   recordBytes += bytes
@@ -548,7 +627,7 @@ export const makeNativeArrivalJournal = (
             }),
       status: () => ({
         captureId: epoch.captureId,
-        status: state,
+        status: publicStatus(),
         observedConsumerSequence: observedSequence,
         durableConsumerSequence: durableSequence,
         queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
