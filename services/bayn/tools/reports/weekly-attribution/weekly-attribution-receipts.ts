@@ -10,7 +10,7 @@ import {
   UnsignedMicrosSchema,
 } from '@/src/schemas'
 import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/receipt'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { jevProgramForHash, jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AccountId,
@@ -197,7 +197,11 @@ const JevCohortSlippage = Schema.Struct({
   Schema.makeFilter(
     (row) => {
       const program = jevPrograms[row.cohort as keyof typeof jevPrograms]
-      return program === undefined || row.strategyProtocol === null || row.strategyProtocol === program.strategyProtocol
+      return (
+        program === undefined ||
+        row.strategyProtocol === null ||
+        jevProgramForHash(row.strategyProtocol)?.cohort === row.cohort
+      )
     },
     { expected: 'Jev scorecard cohort must match its pinned strategy protocol hash' },
   ),

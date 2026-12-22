@@ -11,7 +11,7 @@ import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
 import { decodeAuditInput } from './evidence'
 import { analyzeProfitability } from './live-profitability-audit-core'
-import { readProfitability } from './live-profitability-audit-postgres'
+import { readProfitability, readTimedProfitability } from './live-profitability-audit-postgres'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 const session = '2025-12-19'
@@ -40,6 +40,33 @@ const fixture = Effect.gen(function* () {
 
   return sql
 })
+
+const rejectedXenonDecisions = Effect.gen(function* () {
+  const sql = yield* fixture
+  const morning = '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56'
+  yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
+    VALUES ('paper','sandbox','paper-key')`
+  yield* sql`CREATE TEMP TABLE autonomous_cycles AS SELECT * FROM public.autonomous_cycles WITH NO DATA`
+  yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions AS
+    SELECT * FROM public.autonomous_cycle_shadow_decisions WITH NO DATA`
+  yield* sql`INSERT INTO autonomous_cycles(cycle_id,decision_hash,account_id,execution_session_date,
+      execution_calendar_source,state,strategy_protocol_hash)
+    VALUES ('first','one','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning}),
+           ('second','two','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning})`
+  yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,created_at,document)
+    SELECT cycle_id,decision_hash,'2025-12-19T14:32:00Z',
+      jsonb_build_object('bindings',jsonb_build_object('strategyProtocolHash',strategy_protocol_hash))
+    FROM autonomous_cycles`
+  const { input, clocks } = yield* readTimedProfitability(sql, 'paper', [session], BrokerEnvironment.Sandbox)
+  expect(input.sessions[0]?.unverifiedDecisions).toBe(2)
+  expect(clocks.get(session)?.strategyProtocol).toBeNull()
+})
+
+postgresTest(
+  'audits every historical Xenon no-trade decision and rejects protocol labels without supporting evidence',
+  () => Effect.runPromise(provideTestLayer(rejectedXenonDecisions, testLayer())),
+  60_000,
+)
 
 const lateReplacement = Effect.gen(function* () {
   const sql = yield* fixture

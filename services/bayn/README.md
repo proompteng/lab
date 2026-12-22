@@ -74,10 +74,14 @@ evidence. Historical recipes and measurements do not establish current deploymen
 
 ## Weekly attribution
 
-The Jev v49, v50, v52, and v53 daily scorecard binds the strategy protocol from verified decisions. It checks the candidate
-universe, 45-minute holding limit, controller coverage, filled trips and settled ledger. Weekly Jev slippage
+The daily Jev scorecard binds the strategy protocol from verified decisions, including sessions without fills.
+The morning and rolling v59 policies share a sleeve name. The audit reads every Xenon no-trade decision and
+checks each against its recorded protocol. A missing observation still blocks verification even when the
+corresponding inference request survives. Weekly Jev slippage
 uses the sample-weighted mean of daily summaries. Multiple daily medians cannot recover a pooled median.
-The B0 thresholds apply only to the historical ETF cohort. Jev still requires a registered forward assessment.
+The B0 thresholds and 20-session rule apply only to the historical ETF cohort. The daily scorecard rejects
+qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with
+prospective session boundaries, costs, risk, controls and statistical evidence.
 
 The evening scorecard refreshes after fees post. A late zero-fill replacement can use the following morning's
 latest exact flat reconciliation before 09:30 New York time. The original session bounds still determine orders

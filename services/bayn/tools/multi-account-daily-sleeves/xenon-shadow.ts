@@ -36,7 +36,7 @@ import type {
   analyzeProfitability,
   ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 type AnalyzedAuditSession = ReturnType<typeof analyzeProfitability>['sessions'][number]
 import {
@@ -196,8 +196,7 @@ export const isXenonV58Session = (
   strategyProtocol: string | null | undefined,
   session: Pick<AuditSession, 'entries' | 'skippedEntries'>,
 ): boolean =>
-  strategyProtocol === jevPrograms.JEV_V58.strategyProtocol ||
-  strategyProtocol === jevPrograms.JEV_V59.strategyProtocol ||
+  xenonStrategyProtocols.some((hash) => hash === strategyProtocol) ||
   session.entries.some((entry) => isXenonAuditSleeve(entry.sleeve)) ||
   (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
 

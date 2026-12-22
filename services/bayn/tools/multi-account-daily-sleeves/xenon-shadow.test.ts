@@ -433,6 +433,45 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect('shadowCompoundingSession' in result.intraday).toBe(false)
   })
 
+  test('keeps empty Xenon sessions on the exact morning or rolling v59 identity without qualifying missing evidence', async () => {
+    const monday = '2026-12-21'
+    const morning = '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56'
+    const audit = makeXenonAuditInput(monday, {
+      entries: [],
+      skippedEntries: [],
+      fills: [],
+      orders: [],
+      unverifiedDecisions: 1,
+      controller: [
+        {
+          id: 'reconcile',
+          at: at(monday, '14:35'),
+          noAdmissibleCut: true,
+          closeMarketDataUnavailable: false,
+          closeWindowExpired: false,
+        },
+      ],
+    })
+    expect(isXenonV58Session(null, audit.sessions[0]!)).toBe(false)
+    expect(isXenonV58Session('0'.repeat(64), audit.sessions[0]!)).toBe(false)
+    for (const strategyProtocol of [morning, jevPrograms.JEV_V59.strategyProtocol]) {
+      const result = await runScore(
+        monday,
+        audit,
+        {
+          readPriorHistory: () => Effect.succeed(makeHistory()),
+          readOneMinBars: () => Effect.succeed(makePanel(390)),
+        },
+        strategyProtocol,
+      )
+      expect(result.scorecard.intraday.slippage).toMatchObject({ cohort: 'JEV_V59', strategyProtocol, samples: 0 })
+      expect(result.scorecard.QUALIFICATION_GATE).toBe(Gate.Fail)
+      expect(result.scorecard.blockingReasons.join(' ')).toContain('Unverified decisions: 1')
+      expect(result.scorecard.registeredSessions).toBe(0)
+      expect(result.xenonShadowDay?.parity.status).toBe('ok')
+    }
+  })
+
   test('recognizes JEV_V59 protocol and sleeve for daily sleeves Xenon shadow', async () => {
     const monday = '2026-12-21'
     const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
