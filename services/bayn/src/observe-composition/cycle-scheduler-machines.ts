@@ -3,6 +3,7 @@ import { assign, getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { AutonomousCycle, CycleTerminalReason } from '../cycle/model'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
 import type { ExecutionCapability, RecoveryFirstWaitingCycleResult } from './model'
+import { compareCodePoint } from '../compare'
 
 export interface BoundCyclePhaseContext {
   readonly closeDue: boolean
@@ -433,7 +434,7 @@ const compareCyclePriority = (left: AutonomousCycle, right: AutonomousCycle): nu
   if (left.createdAt !== right.createdAt) {
     return left.createdAt < right.createdAt ? -1 : 1
   }
-  return left.identity.cycleId.localeCompare(right.identity.cycleId)
+  return compareCodePoint(left.identity.cycleId, right.identity.cycleId)
 }
 
 export type UnboundCycleSelection =

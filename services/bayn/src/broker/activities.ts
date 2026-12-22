@@ -9,6 +9,7 @@ import { AlpacaOrderSideWireSchema, AlpacaOrderStatusWireSchema } from './alpaca
 import type { BrokerConnection } from './connection'
 import { BrokerEnvironment } from './identity'
 import { sha256 } from '../hash'
+import { parseUtcMillis } from '../time'
 import {
   GitSourceRevisionSchema,
   NonNegativeIntegerSchema,
@@ -198,10 +199,18 @@ export const verifyBrokerActivity = (
     return reject(BrokerActivityRejection.Account)
   if (session.credentialHash !== sha256(Redacted.value(connection.key)))
     return reject(BrokerActivityRejection.Credential)
-  const verifiedAt = Date.parse(session.verifiedAt)
-  const connectedAt = Date.parse(session.connectedAt)
-  const receivedAt = Date.parse(activity.receivedAt)
-  if (verifiedAt > connectedAt || connectedAt > receivedAt || receivedAt > nowMs + 5_000)
+  const verifiedAt = parseUtcMillis(session.verifiedAt)
+  const connectedAt = parseUtcMillis(session.connectedAt)
+  const receivedAt = parseUtcMillis(activity.receivedAt)
+  if (
+    !Number.isFinite(nowMs) ||
+    verifiedAt === undefined ||
+    connectedAt === undefined ||
+    receivedAt === undefined ||
+    verifiedAt > connectedAt ||
+    connectedAt > receivedAt ||
+    receivedAt > nowMs + 5_000
+  )
     return reject(BrokerActivityRejection.Clock)
   if (activity._tag === 'Event') {
     const header = Schema.decodeUnknownResult(ActivityHeaderSchema)(activity.activityJson)

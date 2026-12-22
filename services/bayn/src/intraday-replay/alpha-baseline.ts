@@ -18,6 +18,7 @@ import {
 } from '../system-assessment/strategy-binding'
 import { AlphaBaselineSourceSchema, type AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import { ReplayBrokerFailure } from './broker'
+import { compareCodePoint } from '../compare'
 
 export const prepareReplayAlphaBaselineSources = (
   binding: ResearchStrategyBinding,
@@ -102,7 +103,7 @@ export const selectReplayAlphaBaselineSource = (
     )
     .toSorted(
       (a, b) =>
-        Date.parse(b.availableAt) - Date.parse(a.availableAt) || a.observationHash.localeCompare(b.observationHash),
+        Date.parse(b.availableAt) - Date.parse(a.availableAt) || compareCodePoint(a.observationHash, b.observationHash),
     )[0]
   return source === undefined
     ? Result.fail(

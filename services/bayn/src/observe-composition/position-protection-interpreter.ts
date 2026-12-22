@@ -81,6 +81,7 @@ import {
   waitReasonSubRank,
   type ProtectionCoordinatorEnvelope,
 } from './multi-symbol-protection-machine'
+import { compareCodePoint } from '../compare'
 
 // A broker may report an exit fill before it publishes the smaller position.
 // "Canceled" releases only the unfilled balance, including during mandatory close.
@@ -208,7 +209,7 @@ export const advancePositionProtection = (request: {
     const target = document.strategyDecision
     if (!isProtectedEntryTarget(target) || Object.keys(target.exitPolicy.plans).length === 0)
       return { _tag: 'Ready' } as const
-    const planEntries = Object.entries(target.exitPolicy.plans).toSorted(([a], [b]) => a.localeCompare(b))
+    const planEntries = Object.entries(target.exitPolicy.plans).toSorted(([a], [b]) => compareCodePoint(a, b))
     const observedAt = yield* currentUtcInstant
     const intents = yield* IntentStore
     const mutations = yield* MutationStore

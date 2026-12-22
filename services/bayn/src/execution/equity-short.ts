@@ -6,6 +6,7 @@ import { alpacaAccountStatusToContract } from '../broker/alpaca/wire-adapters'
 import { AccountStatus } from './contracts'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { parseUtcMillis } from '../time'
 
 export const EquityShortEligibilitySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.equity-short-eligibility.v1'),
@@ -36,7 +37,8 @@ export const equityShortIsEligible = (
   maximumAgeMs = 15_000,
 ): boolean => {
   if (observation === undefined || observation.accountId !== accountId || observation.symbol !== symbol) return false
-  const now = Date.parse(at)
+  const now = parseUtcMillis(at)
+  if (now === undefined) return false
   return (
     observation.accountActive &&
     observation.shortingEnabled === true &&
@@ -47,7 +49,9 @@ export const equityShortIsEligible = (
     observation.shortable === true &&
     observation.easyToBorrow === true &&
     [observation.accountObservedAt, observation.configurationObservedAt, observation.assetObservedAt].every((value) => {
-      const age = now - Date.parse(value)
+      const valueMs = parseUtcMillis(value)
+      if (valueMs === undefined) return false
+      const age = now - valueMs
       return age >= 0 && age < maximumAgeMs
     })
   )

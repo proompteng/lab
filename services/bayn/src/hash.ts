@@ -4,9 +4,15 @@ import { types } from 'node:util'
 import { Result } from 'effect'
 
 import { isFrozenEvidence } from './immutable-evidence'
+import {
+  hasOnlyInternalNonEnumerableDataSymbols,
+  isInternalBrandDescriptor,
+  isInternalBrandSymbol,
+} from './internal-brand'
 
 export const sha256 = (value: string | Uint8Array): string => hash('sha256', value, 'hex')
 
+// Pure memoization caches keyed by already-frozen object references (never carry hidden domain state).
 const frozenCanonicalHashes = new WeakMap<object, string>()
 const frozenCanonicalBytes = new WeakMap<object, Buffer>()
 const verifiedFrozenCanonical = new WeakSet<object>()
@@ -457,8 +463,19 @@ const canonicalObjectKeys = (value: object, path: CanonicalJsonPath): string[] =
   const prototype = inspect(path, 'object', 'prototype', () => Object.getPrototypeOf(value))
   if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
   const keys = inspect(path, 'object', 'own-keys', () => Reflect.ownKeys(value))
-  if (!keys.every((key) => typeof key === 'string')) return validationFailure(path, 'symbol-key', 'object')
-  return keys.sort()
+  const stringKeys: string[] = []
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]
+    if (typeof key === 'string') {
+      stringKeys.push(key)
+    } else if (typeof key === 'symbol' && isInternalBrandSymbol(key)) {
+      const valid = inspect(path, 'object', 'property-descriptor', () => isInternalBrandDescriptor(value, key))
+      if (!valid) return validationFailure(path, 'symbol-key', 'object')
+    } else {
+      return validationFailure(path, 'symbol-key', 'object')
+    }
+  }
+  return stringKeys.sort()
 }
 
 const assertDenseNonProxyArray = (value: readonly unknown[], path: CanonicalJsonPath): number => {
@@ -622,7 +639,7 @@ const serializeFrozenEvidenceObject = (value: object, context: CanonicalContext,
   if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
   const prototype: unknown = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
-  if (Object.getOwnPropertySymbols(value).length !== 0) return validationFailure(path, 'symbol-key', 'object')
+  if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
   const keys = Object.keys(value)
   if (Object.getOwnPropertyNames(value).length !== keys.length) {
     // Non-enumerable own property exists; delegate to full descriptor serializer for exact error path.
@@ -731,7 +748,7 @@ const serializeNonProxyObject = (value: object, context: CanonicalContext, write
 
   const prototype: unknown = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
-  if (Object.getOwnPropertySymbols(value).length !== 0) return validationFailure(path, 'symbol-key', 'object')
+  if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
   const keys = Object.getOwnPropertyNames(value)
   const shape = findKeyShape(context.shapeCache, keys)
   ancestors.add(value)

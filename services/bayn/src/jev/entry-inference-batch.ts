@@ -3,7 +3,7 @@ import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { utcInstantFromEpochMillis } from '../time'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { JevClient, type JevError } from './client'
 import { decodeJevResponse, JevFailure, JevResponseSchema } from './contract'
 import {
@@ -35,8 +35,11 @@ export interface EntryInferenceEvaluationOptions {
   readonly admissionDeadlineAt?: number
 }
 
-const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) =>
-  Math.min(Date.parse(requestExpiresAt), admissionDeadlineAt ?? Date.parse(requestExpiresAt))
+const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) => {
+  const expiresAtMs = parseUtcMillis(requestExpiresAt)
+  if (expiresAtMs === undefined) return Number.NaN
+  return Math.min(expiresAtMs, admissionDeadlineAt ?? expiresAtMs)
+}
 
 const decodeRejectedResponseUsage = Schema.decodeUnknownResult(
   Schema.Struct({ model: JevResponseSchema.fields.model, usage: JevResponseSchema.fields.usage }),
@@ -64,9 +67,10 @@ const visual = (
 ) =>
   Effect.gen(function* () {
     const checkedAt = yield* Clock.currentTimeMillis
-    const expires = Date.parse(work.claim.expiresAt)
+    const expires = parseUtcMillis(work.claim.expiresAt)
+    const claimedAtMs = parseUtcMillis(claim.claimedAt)
     const deadlineAt = effectiveDeadlineAt(work.claim.expiresAt, options.admissionDeadlineAt)
-    if (checkedAt < Date.parse(claim.claimedAt))
+    if (expires === undefined || !Number.isFinite(deadlineAt) || claimedAtMs === undefined || checkedAt < claimedAtMs)
       return yield* new EntryInferenceError({
         category: 'DEADLINE',
         message: 'Entry inference clock regressed after admission',
@@ -149,12 +153,16 @@ const visual = (
     } else {
       const received = response.success
       const responseHash = yield* Effect.fromResult(canonicalHashV1Result(received.response))
+      const receivedStartedAtMs = parseUtcMillis(received.startedAt)
+      const receivedCompletedAtMs = parseUtcMillis(received.completedAt)
       if (
         received.requestHash !== request.requestHash ||
         received.responseHash !== responseHash ||
-        Date.parse(received.startedAt) < dispatchAt ||
+        receivedStartedAtMs === undefined ||
+        receivedCompletedAtMs === undefined ||
+        receivedStartedAtMs < dispatchAt ||
         received.completedAt < received.startedAt ||
-        Date.parse(received.completedAt) > returnedAt
+        receivedCompletedAtMs > returnedAt
       )
         return yield* new EntryInferenceError({
           category: 'INPUT',
@@ -487,7 +495,7 @@ const evaluateHandedOffEntry = (
   options: EntryInferenceEvaluationOptions,
 ) =>
   Effect.gen(function* () {
-    const expires = Date.parse(claim.expiresAt)
+    const expires = parseUtcMillis(claim.expiresAt)
     const deadlineAt = effectiveDeadlineAt(claim.expiresAt, options.admissionDeadlineAt)
     const omitJev = claim.input.schemaVersion === 'bayn.entry-ablation-input.v1'
     const disposition = handoff.disposition
@@ -498,7 +506,8 @@ const evaluateHandedOffEntry = (
       )
     if (disposition.status !== 'READY') return yield* completed({ status: 'NOT_REQUESTED' })
     const jevNow = yield* Clock.currentTimeMillis
-    if (jevNow < Date.parse(handoff.recordedAt))
+    const recordedAtMs = parseUtcMillis(handoff.recordedAt)
+    if (expires === undefined || !Number.isFinite(deadlineAt) || recordedAtMs === undefined || jevNow < recordedAtMs)
       return yield* new EntryInferenceError({
         category: 'DEADLINE',
         message: 'Entry inference clock regressed after the committed provider handoff',
@@ -555,14 +564,18 @@ const evaluateHandedOffEntry = (
     const responseHash = canonicalHashV1Result(received.response)
     const returnedAt = yield* Clock.currentTimeMillis
     const bound = received.requestHash === disposition.jevRequestHash
+    const receivedStartedAtMs = parseUtcMillis(received.startedAt)
+    const receivedCompletedAtMs = parseUtcMillis(received.completedAt)
     if (
       !bound ||
       Result.isFailure(responseHash) ||
       responseHash.success !== received.responseHash ||
       Result.isFailure(decodeJevResponse(disposition.jevRequest, received.response)) ||
-      Date.parse(received.startedAt) < dispatchAt ||
+      receivedStartedAtMs === undefined ||
+      receivedCompletedAtMs === undefined ||
+      receivedStartedAtMs < dispatchAt ||
       received.completedAt < received.startedAt ||
-      Date.parse(received.completedAt) > returnedAt
+      receivedCompletedAtMs > returnedAt
     )
       return yield* completed({
         status: 'FAILED',

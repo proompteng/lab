@@ -15,6 +15,7 @@ import { nativeEntryProposalExitPlan, nativeModeledLossMicros, isShortEntryPropo
 import type { ShortFundedExitPlan } from './short-exit-plan'
 import type { JevFundedExitPlan } from './strategy-exit-plan'
 import { jevEntryQuoteExclusion } from './trading-signals'
+import { compareCodePoint } from '../compare'
 
 /** The candidate's loss and identity tie-breakers, with the Jev ranking removed. */
 export const selectFundedEntryAblationProposal = ({
@@ -35,7 +36,7 @@ export const selectFundedEntryAblationProposal = ({
     const proposals = handoff.disposition.evaluation.proposals.toSorted((left, right) => {
       const leftLoss = nativeModeledLossMicros(left)
       const rightLoss = nativeModeledLossMicros(right)
-      return leftLoss < rightLoss ? -1 : leftLoss > rightLoss ? 1 : left.proposalId.localeCompare(right.proposalId)
+      return leftLoss < rightLoss ? -1 : leftLoss > rightLoss ? 1 : compareCodePoint(left.proposalId, right.proposalId)
     })
     return proposals[0] ?? null
   })
@@ -112,7 +113,7 @@ export const decideEntryAblation = (input: unknown) =>
         ? -1
         : left.modeledLossMicros > right.modeledLossMicros
           ? 1
-          : left.symbol.localeCompare(right.symbol),
+          : compareCodePoint(left.symbol, right.symbol),
     )
     return {
       schemaVersion: 'bayn.entry-ablation-target.v1' as const,

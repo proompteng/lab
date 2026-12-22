@@ -40,6 +40,7 @@ import {
   resolveAlphaRegularSession,
   selectIntradayAlphaLegs,
 } from './signals'
+import { compareCodePoint } from '../../compare'
 
 /** Compare executable quantities using the same adverse quote prices that size the legs. */
 export const isBalancedMiddayBasket = (
@@ -313,7 +314,7 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
         relVwapDevBps: Number(candidate.relVwapDevBps.toFixed(4)),
         vetoed: vetoedSymbols.has(candidate.symbol),
       }))
-      .toSorted((a, b) => a.symbol.localeCompare(b.symbol) || a.direction.localeCompare(b.direction))
+      .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol) || compareCodePoint(a.direction, b.direction))
 
     const material = {
       strategy: 'jev' as const,

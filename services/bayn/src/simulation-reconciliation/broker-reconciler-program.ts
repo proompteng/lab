@@ -6,6 +6,7 @@ import type { BrokerReadShape, BrokerReconciliationCut } from '../broker/alpaca/
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { WriterFenceService } from '../execution/writer-fence'
 import { ReconciliationStatus } from '../execution/contracts'
+import { createInternalSlot } from '../internal-brand'
 import { withObservedSpan, withObservedStage } from '../telemetry'
 import { accountTradingDate } from '../time'
 import { containRuntimeFailure } from './broker-containment'
@@ -96,8 +97,8 @@ const snapshotCoversTradingDate = (result: ReconciliationPassResult, checkedAt: 
 }
 
 // Reconciliation results are also hashed into durable replay evidence.
-const reconciliationCuts = new WeakMap<ReconciliationPassResult, BrokerReconciliationCut>()
-export const reconciliationObservationCut = (result: ReconciliationPassResult) => reconciliationCuts.get(result)
+const reconciliationCutSlot = createInternalSlot<BrokerReconciliationCut>('bayn.reconciliation.observationCut')
+export const reconciliationObservationCut = (result: ReconciliationPassResult) => reconciliationCutSlot.get(result)
 
 const runAttempt = (
   dependencies: ReconciliationDependencies,
@@ -117,12 +118,12 @@ const runAttempt = (
             ? complete
             : Effect.void,
         ),
-        Effect.tap((result) =>
+        Effect.map((result) =>
           cut === undefined
-            ? Effect.void
-            : Effect.sync(() => {
-                reconciliationCuts.set(result, cut)
-              }),
+            ? result
+            : Object.isExtensible(result)
+              ? reconciliationCutSlot.attach(result, cut)
+              : Object.freeze(reconciliationCutSlot.attach({ ...result }, cut)),
         ),
       ),
     ),

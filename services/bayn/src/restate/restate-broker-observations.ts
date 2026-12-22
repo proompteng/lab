@@ -8,6 +8,7 @@ import type { BrokerNotification, BrokerNotificationError } from '../broker/noti
 import type { BrokerSourceProjectionAttempt } from '../broker/trade-update-projection'
 import type { ExecutionWakeup, ProtectionReleaseReference } from '../execution/events'
 import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 
 const key = 'observation'
 const previousKey = 'polling'
@@ -487,11 +488,14 @@ export const makeBaynBrokerObservations = (
       if (afterSample.matches('Idle')) {
         // Websocket order events do not cover cash, fees, or historical corrections.
         // Start their completeness refresh before the canonical observation expires.
+        const pollObservedAtMs = parseUtcMillis(poll.observedAt)
         await schedule(
           ctx,
           'freshness',
           state,
-          Math.max(now, Date.parse(poll.observedAt) + config.maxAgeMs - config.freshnessLeadMs),
+          pollObservedAtMs === undefined
+            ? now
+            : Math.max(now, pollObservedAtMs + config.maxAgeMs - config.freshnessLeadMs),
         )
       } else {
         // A newer notification arrived while the previous capture was pending; schedule its follow-up immediately.
@@ -872,11 +876,12 @@ export const makeBaynBrokerSourceProjector = (
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
             })
-            const parsedDeadlineMs = Date.parse(projection.deadlineAt)
+            const parsedDeadlineMs = parseUtcMillis(projection.deadlineAt)
             const waitStartedAtMs = await ctx.date.now()
-            const deadlineMs = Number.isFinite(parsedDeadlineMs)
-              ? Math.min(parsedDeadlineMs, waitStartedAtMs + config.operationTimeoutMs)
-              : waitStartedAtMs
+            const deadlineMs =
+              parsedDeadlineMs !== undefined
+                ? Math.min(parsedDeadlineMs, waitStartedAtMs + config.operationTimeoutMs)
+                : waitStartedAtMs
             const maximumAttempts = brokerProtectionWaitMaximumAttempts(config.operationTimeoutMs)
             let attempt = 0
             while (projection._tag === 'AwaitingProtection') {

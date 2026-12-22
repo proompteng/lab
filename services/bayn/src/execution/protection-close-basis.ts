@@ -8,6 +8,7 @@ import {
   SymbolSchema,
   UtcInstantSchema,
 } from '../schemas'
+import { parseUtcMillis } from '../time'
 
 export const ProtectionCloseBasisSchema = Schema.Struct({
   proofId: Sha256Schema,
@@ -47,7 +48,10 @@ export const matchesProtectionCloseBook = (
 ): boolean => {
   const [position] = book.positions
   const group = book.orders.filter(({ intentId }) => intentId === basis.protectionIntentId)
-  const age = Date.parse(observedAt) - Date.parse(basis.checkedAt)
+  const observedAtMs = parseUtcMillis(observedAt)
+  const checkedAtMs = parseUtcMillis(basis.checkedAt)
+  if (observedAtMs === undefined || checkedAtMs === undefined) return false
+  const age = observedAtMs - checkedAtMs
   return (
     basis.cycleId === cycleId &&
     basis.accountId === book.account.accountId &&
