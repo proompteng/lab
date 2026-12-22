@@ -172,6 +172,11 @@ test('projects a verified opening even when the controller never creates a cycle
     `bayn_execution_missing_cycle_alert_start_timestamp_seconds ${Date.parse('2026-10-01T13:20:00Z') / 1000}\n`,
   )
   const active = { ...opening, cycle: sessionState().cycle }
+  for (const state of [opening, active]) {
+    expect(renderPrometheusMetrics(state, config, provenance, config.build.verification)).toContain(
+      `bayn_execution_session_submission_open_timestamp_seconds ${Date.parse('2026-10-01T13:30:00Z') / 1000}\n`,
+    )
+  }
   expect(renderPrometheusMetrics(active, config, provenance, config.build.verification)).toContain(
     'bayn_execution_missing_cycle_cutoff_timestamp_seconds 0\n',
   )
