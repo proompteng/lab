@@ -12,6 +12,14 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
+import {
+  DecisionDocumentPaths,
+  ObservationPayloadPaths,
+  ProtectionJsonbPaths,
+  jsonbText,
+  jsonbTimestamptz,
+  jsonbValue,
+} from './jsonb-paths'
 import { candidateJevProtocolV58Identity, jevBehaviorHash } from '../jev/protocol'
 import {
   alphaObservationVersion,
@@ -165,22 +173,22 @@ export const latestJevObservationWindowQuery = (
             : sql`'bayn.jev-observation.v1'`
   return purpose !== JevPurpose.Entry
     ? sql`
-        SELECT max(payload #>> '{manifest,rangeEndAt}') AS at FROM intraday_candidate_observations
+        SELECT max(${jsonbText('payload', ObservationPayloadPaths.manifestRangeEndAt)}) AS at FROM intraday_candidate_observations
         WHERE cycle_id = ${cycleId}
-          AND payload ->> 'schemaVersion' = ${schema}
-          AND payload #>> '{portfolio,purpose}' = ${purpose}
+          AND ${jsonbText('payload', ObservationPayloadPaths.schemaVersion)} = ${schema}
+          AND ${jsonbText('payload', ObservationPayloadPaths.portfolioPurpose)} = ${purpose}
       `
     : sql`
         SELECT max(latest.at) AS at FROM (
-          SELECT observation.payload #>> '{manifest,rangeEndAt}' AS at
+          SELECT ${jsonbText('observation.payload', ObservationPayloadPaths.manifestRangeEndAt)} AS at
           FROM intraday_candidate_observations AS observation
-          WHERE observation.payload ->> 'schemaVersion' = ${schema}
-            AND observation.payload #>> '{portfolio,purpose}' = ${purpose}
-            AND observation.payload #>> '{manifest,rangeEndAt}' IS NOT NULL
+          WHERE ${jsonbText('observation.payload', ObservationPayloadPaths.schemaVersion)} = ${schema}
+            AND ${jsonbText('observation.payload', ObservationPayloadPaths.portfolioPurpose)} = ${purpose}
+            AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestRangeEndAt)} IS NOT NULL
             AND observation.cycle_id = ANY(ARRAY(
               ${entryWindowCycleIds(sql, cycleId)}
             ))
-          ORDER BY observation.payload #>> '{manifest,rangeEndAt}' DESC LIMIT 1
+          ORDER BY ${jsonbText('observation.payload', ObservationPayloadPaths.manifestRangeEndAt)} DESC LIMIT 1
         ) AS latest
       `
 }
@@ -207,50 +215,50 @@ export const readXenonWindowQuery = (sql: PgClient.PgClient, input: ReadXenonWin
       ? sql`
           AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) <= interval '2 minutes'
           AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) >= interval '0 seconds'
-          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz >= ${windowStartAt}::timestamptz
-          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz <= ${windowEndAt}::timestamptz
+          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} >= ${windowStartAt}::timestamptz
+          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} <= ${windowEndAt}::timestamptz
           AND ${windowStartAt}::timestamptz -
-              (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (
+              ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} IN (
                 interval '2 minutes',
                 interval '30 minutes',
                 interval '181 minutes'
               )
         `
       : sql`
-          AND o.payload #>> '{manifest,rangeEndAt}' = ${windowStartAt}
-          AND (o.payload #>> '{manifest,rangeEndAt}')::timestamptz -
-              (o.payload #>> '{manifest,rangeStartAt}')::timestamptz IN (
+          AND ${jsonbText('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} = ${windowStartAt}
+          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} -
+              ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} IN (
                 interval '2 minutes',
                 interval '30 minutes',
                 interval '181 minutes'
               )
         `
   return sql`
-    SELECT c.cycle_id AS "cycleId", o.payload->>'authorityGenerationHash' AS "authorityGenerationHash",
+    SELECT c.cycle_id AS "cycleId", ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)} AS "authorityGenerationHash",
       entry.symbol,
       ARRAY(
         SELECT i.intent_id FROM intents i
         WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
-          AND (i.protection->>'_tag' IN ('Bracket','EquityShortBracket')
-               OR i.protection->>'entryDecisionHash' = c.decision_hash)
+          AND (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket')
+               OR ${jsonbText('i.protection', ProtectionJsonbPaths.entryDecisionHash)} = c.decision_hash)
       ) AS "protectionIntentIds"
     FROM intraday_candidate_observations o
     JOIN autonomous_cycles c ON c.cycle_id = o.cycle_id
     LEFT JOIN autonomous_cycle_shadow_decisions d
       ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
-      AND c.state = 'ACTIVE' AND d.document->>'mode' = 'PAPER'
-      AND d.document #>> '{strategyDecision,evidence,batchPlan,observationHash}' = o.content_hash
+      AND c.state = 'ACTIVE' AND ${jsonbText('d.document', DecisionDocumentPaths.mode)} = 'PAPER'
+      AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationHash)} = o.content_hash
     LEFT JOIN intents entry
       ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
-      AND d.document->'orderedIntentIds' ? entry.intent_id
-      AND entry.symbol = d.document #>> '{strategyDecision,selectedSymbols,0}'
-      AND entry.authority_generation_hash = o.payload->>'authorityGenerationHash'
+      AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? entry.intent_id
+      AND entry.symbol = ${jsonbText('d.document', DecisionDocumentPaths.strategyFirstSelectedSymbol)}
+      AND entry.authority_generation_hash = ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)}
       AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
                    AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
     WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, input.cycleId)}))
       AND c.strategy_protocol_hash = ${protocolHash}
-      AND o.payload->>'schemaVersion' = 'bayn.jev-observation.v1'
-      AND o.payload #>> '{portfolio,purpose}' = 'ENTRY'
+      AND ${jsonbText('o.payload', ObservationPayloadPaths.schemaVersion)} = 'bayn.jev-observation.v1'
+      AND ${jsonbText('o.payload', ObservationPayloadPaths.portfolioPurpose)} = 'ENTRY'
       ${windowFilter}
     ORDER BY c.cycle_id
   `
@@ -328,15 +336,15 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
         )(
           yield* sql`
             SELECT
-              d.document #>> '{strategyDecision,phase}' AS phase,
-              COALESCE(d.document #> '{strategyDecision,selectedSymbols}', '[]'::jsonb) AS "selectedSymbols"
+              ${jsonbText('d.document', DecisionDocumentPaths.strategyPhase)} AS phase,
+              COALESCE(${jsonbValue('d.document', DecisionDocumentPaths.strategySelectedSymbols)}, '[]'::jsonb) AS "selectedSymbols"
             FROM autonomous_cycle_shadow_decisions AS d
             JOIN autonomous_cycles AS c ON c.cycle_id = d.cycle_id
             WHERE c.account_id = ${accountId}
               AND c.execution_session_date = ${sessionDate}
               AND c.strategy_protocol_hash = ${strategyProtocolHash}
-              AND d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
-              AND jsonb_array_length(COALESCE(d.document -> 'orderedIntentIds', '[]'::jsonb)) > 0
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+              AND jsonb_array_length(COALESCE(${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}, '[]'::jsonb)) > 0
           `,
         )
         const morningOrbTakenSymbols = [
@@ -413,9 +421,9 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
               yield* sql`SELECT cycle_id FROM autonomous_cycles WHERE cycle_id = ${reproduced.cycleId} FOR UPDATE`
               const prior = yield* sql`SELECT content_hash FROM intraday_candidate_observations
               WHERE cycle_id = ${reproduced.cycleId}
-                AND payload->>'schemaVersion' = ${reproduced.schemaVersion}
-                AND payload #>> '{portfolio,purpose}' = ${reproduced.portfolio.purpose}
-                AND payload #>> '{manifest,rangeEndAt}' >= ${reproduced.snapshot.manifest.rangeEndAt}
+                AND ${jsonbText('payload', ObservationPayloadPaths.schemaVersion)} = ${reproduced.schemaVersion}
+                AND ${jsonbText('payload', ObservationPayloadPaths.portfolioPurpose)} = ${reproduced.portfolio.purpose}
+                AND ${jsonbText('payload', ObservationPayloadPaths.manifestRangeEndAt)} >= ${reproduced.snapshot.manifest.rangeEndAt}
                 AND content_hash <> ${reproduced.contentHash}`
               if (prior.length !== 0)
                 return yield* operationalError({
@@ -459,9 +467,9 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             Effect.gen(function* () {
               yield* sql`SELECT cycle_id FROM autonomous_cycles WHERE cycle_id = ${reproduced.cycleId} FOR UPDATE`
               const prior = yield* sql`SELECT content_hash FROM intraday_candidate_observations
-              WHERE cycle_id = ${reproduced.cycleId} AND payload->>'schemaVersion' = 'bayn.jev-observation.v1'
-                AND payload #>> '{portfolio,purpose}' = ${reproduced.portfolio.purpose}
-                AND payload #>> '{manifest,rangeEndAt}' >= ${reproduced.snapshot.manifest.rangeEndAt}
+              WHERE cycle_id = ${reproduced.cycleId} AND ${jsonbText('payload', ObservationPayloadPaths.schemaVersion)} = 'bayn.jev-observation.v1'
+                AND ${jsonbText('payload', ObservationPayloadPaths.portfolioPurpose)} = ${reproduced.portfolio.purpose}
+                AND ${jsonbText('payload', ObservationPayloadPaths.manifestRangeEndAt)} >= ${reproduced.snapshot.manifest.rangeEndAt}
                 AND content_hash <> ${reproduced.contentHash}`
               if (prior.length !== 0)
                 return yield* operationalError({

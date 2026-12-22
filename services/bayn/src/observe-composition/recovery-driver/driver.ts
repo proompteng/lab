@@ -1,0 +1,501 @@
+import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
+import { getNextSnapshot, initialTransition, type SnapshotFrom } from 'xstate'
+
+import type { AutonomousCycleStartupInput } from '../../app'
+import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import { CycleState, type AutonomousCycle } from '../../cycle/model'
+import { CycleDecisionBuildError, CycleRunnerError, type CycleRunContext } from '../../cycle/runner/model'
+import { DecisionReadinessReason } from '../../cycle/runner/readiness'
+import { AuthorityGenerationStore } from '../../db/execution-store/contract'
+import { recover as recoverMutation } from '../../execution/coordinator'
+import { ExecutionProtectionRelease } from '../../execution/events'
+import type { IntradayMarketDataService } from '../../market-data/intraday/model'
+import type { ReconciliationPassResult } from '../../reconciler'
+import type { Policy } from '../../risk'
+import { isIntradayAlphaRuntime, strategyTradingProtocol } from '../../strategy'
+import { withObservedStage } from '../../telemetry'
+import { currentUtcInstant } from '../../time'
+import {
+  boundedReconciliationPass,
+  buildMutationShadowCycleDecision,
+  buildObserveCycleDecision,
+  decisionBuildError,
+  ReconciliationPassTimeoutError,
+  reconciliationRunnerError,
+  runMutationPassWithinTimeout,
+} from '../decision-builder'
+import { nextEntryWindowReadiness } from '../entry-window'
+import {
+  deferPostMutationReconciliation,
+  executeProtectionReleaseClose,
+  isPostMutationReconciliation,
+  mutationBound,
+  mutationDecisionInput,
+  readUnfinishedMutationCycles,
+  recoverExpiredEntryBeforeReconciliation,
+  runRecoveryFirstCyclePass,
+} from '../execution-cycle'
+import {
+  executionDecisionFinalizationHeadroomMs,
+  type ExecutionCapability,
+  type ObserveAutonomousCycleInput,
+  type ObserveDecisionRuntime,
+  type ObserveStartupPreparation,
+  type PostMutationReconciliation,
+  type RecoveryFirstCycleAdvance,
+  type RecoveryFirstCycleDriver,
+  type RecoveryFirstCyclePassResult,
+  type RecoveryFirstRuntime,
+} from '../model'
+import {
+  confirmAcceptedCancellation,
+  restrictMutationLoopFailure,
+  shouldRestrictMutationLoopFailure,
+} from '../mutation-interpreter'
+import {
+  computeExecutionAdvanceDeadline,
+  recoveryFirstCycleNextDelayMs,
+  runRestateAdvanceWithinTimeout,
+  type DecisionReadinessContinuationDelayFn,
+} from './deadlines'
+import { recoveryDriverPassMachine, type RecoveryDriverPassEvent } from './machines'
+import {
+  isBusyReconciliationPreparation,
+  isMissingBrokerObservation,
+  markMutationReconciliationCompleted,
+  observeMutationCycleResult,
+  observeMutationPass,
+  pendingBrokerReconciliation,
+  reconcileMutationBeforeExternallyDrivenAdvance,
+  reconciliationForPreparation,
+  reconciliationMissReason,
+  routeDecisionReconciliationFailure,
+  verifyDecisionBindingEvidence,
+  type MutationReconciliationCadenceState,
+  type RecoveryFirstDecisionBuilder,
+} from './reconciliation-cache'
+import { makeTimedExitTracker } from './timed-exit-tracker'
+
+/** Projection health is checked after the pass; a later failure owns its continuation timing. */
+export const checkAdvancedMarketProjection = <R>(
+  advanced: RecoveryFirstCycleAdvance,
+  check: IntradayMarketDataService['check'],
+  observeFailure: (cause: CycleRunnerError) => Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R>,
+): Effect.Effect<RecoveryFirstCycleAdvance, CycleRunnerError, R> =>
+  check.pipe(
+    Effect.matchEffect({
+      onFailure: (cause) =>
+        observeFailure(
+          new CycleRunnerError({
+            operation: 'build-decision',
+            failure: 'market-data',
+            message: 'Execution worker market projection is unavailable',
+            cause,
+          }),
+        ).pipe(
+          Effect.map((failed) => {
+            const { nextDelayMs: _nextDelayMs, nextWakeAt: _nextWakeAt, ...completed } = advanced
+            return { ...completed, ...failed }
+          }),
+        ),
+      onSuccess: () => Effect.succeed(advanced),
+    }),
+  )
+
+export const makeRecoveryFirstCycleDriverEffect = (
+  input: ObserveAutonomousCycleInput,
+  startup: AutonomousCycleStartupInput,
+  preparation: ObserveStartupPreparation,
+  policy: Policy,
+  capability: ExecutionCapability,
+  buildDecision: RecoveryFirstDecisionBuilder,
+  decisionReadinessDelayMs: DecisionReadinessContinuationDelayFn,
+): Effect.Effect<RecoveryFirstCycleDriver, never, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
+    const cadence = yield* Ref.make<MutationReconciliationCadenceState>({})
+    // A local continuation hint, not evidence or mutation authority. Restarting loses only acceleration.
+    const postExitCloseAt = yield* Ref.make<string | undefined>(undefined)
+    // This hint only accelerates lookup-only confirmation. A restart retains normal durable recovery.
+    const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
+    const timedExitTracker = yield* makeTimedExitTracker
+    // Explicit pass phase machine; reset unconditionally on pass exit so timeout routing cannot see stale state.
+    const passState = yield* Ref.make<SnapshotFrom<typeof recoveryDriverPassMachine>>(
+      initialTransition(recoveryDriverPassMachine)[0],
+    )
+    const transitionPass = (event: RecoveryDriverPassEvent) =>
+      Ref.update(passState, (current) => getNextSnapshot(recoveryDriverPassMachine, current, event))
+    const operationPermit = yield* Semaphore.make(1)
+    const cyclePassTimeoutMs = Math.min(input.reconciliationPassTimeoutMs, input.reconciliationIntervalMs)
+    const nextDelayMs = recoveryFirstCycleNextDelayMs(input)
+    const reconcile = boundedReconciliationPass(input.reconciliationPassTimeoutMs).pipe(
+      Effect.tap((result) =>
+        capability._tag === 'RecoveryOnly' ? Effect.void : capability.executionProgram.recordReconciliation(result),
+      ),
+      Effect.tap((result) => markMutationReconciliationCompleted(cadence, result)),
+      Effect.tap(() => Ref.set(postExitCloseAt, undefined)),
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit) && capability._tag !== 'RecoveryOnly'
+          ? capability.executionProgram.invalidateBrokerState
+          : Effect.void,
+      ),
+    )
+    const observeReconciliationFailure = (error: CycleRunnerError) => {
+      const pending = pendingBrokerReconciliation(error)
+      if (pending !== undefined)
+        return currentUtcInstant.pipe(
+          Effect.flatMap((observedAt) =>
+            timedExitTracker.logObservationMiss(observedAt, 'BROKER_OBSERVATION_PENDING').pipe(
+              Effect.andThen(
+                observeMutationPass(startup, {
+                  outcome: 'WAITING',
+                  observedAt,
+                  waitReason: 'BROKER_OBSERVATION_PENDING',
+                }),
+              ),
+            ),
+          ),
+          Effect.map((observation) => ({
+            observation,
+            nextDelayMs:
+              pending.observationFailure === 'CASH_FEES_PENDING'
+                ? nextDelayMs
+                : Math.min(mutationConsistencyDelayMs, nextDelayMs),
+          })),
+        )
+      return Effect.gen(function* () {
+        const observedAt = yield* currentUtcInstant
+        yield* timedExitTracker.logObservationMiss(observedAt, reconciliationMissReason(error))
+        const closeAt = yield* Ref.get(postExitCloseAt)
+        const remaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
+        const missingPostExitCut = remaining > 0 && isMissingBrokerObservation(error)
+        if (missingPostExitCut) yield* Ref.set(cadence, {})
+        else if (closeAt !== undefined && remaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
+        const observation = yield* observeMutationPass(startup, { outcome: 'FAILED', observedAt, error })
+        if (missingPostExitCut)
+          return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) }
+        // A busy lease failed before preparation began. Wake off the broker's polling cadence
+        // and run the full preflight again, preserving the failure until that pass succeeds.
+        if (isBusyReconciliationPreparation(error))
+          return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs) }
+        return { observation }
+      })
+    }
+    const observeCycleFailure = (failure: CycleRunnerError) => {
+      const error = routeDecisionReconciliationFailure(failure)
+      return (
+        capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
+          ? restrictMutationLoopFailure(error).pipe(
+              withObservedStage('bayn.execution.restriction-persistence', {
+                dependency: 'postgresql',
+                slowAfterMs: 1_000,
+                recordCompletion: true,
+              }),
+            )
+          : Effect.void
+      ).pipe(
+        Effect.catch((restrictionError: CycleRunnerError) =>
+          currentUtcInstant.pipe(
+            Effect.flatMap((observedAt) =>
+              observeMutationPass(startup, { outcome: 'FAILED', observedAt, error: restrictionError }),
+            ),
+            Effect.andThen(Effect.fail(restrictionError)),
+          ),
+        ),
+        Effect.andThen(observeReconciliationFailure(error)),
+      )
+    }
+    const selectDeadline = (advanced: RecoveryFirstCycleAdvance) =>
+      currentUtcInstant.pipe(
+        Effect.map((observedAt) => {
+          const deadline = computeExecutionAdvanceDeadline(
+            advanced,
+            observedAt,
+            {
+              recoveryDelayMs: input.reconciliationIntervalMs,
+              financialFreshnessMs: input.reconciliationIntervalMs,
+              sessionCloseStartLeadMs: strategyTradingProtocol(input.strategy).flattenBeforeCloseMinutes * 60_000,
+            },
+            decisionReadinessDelayMs,
+          )
+          if (deadline === undefined) return advanced
+          return {
+            ...advanced,
+            nextDelayMs: Math.max(1, Date.parse(deadline.at) - Date.parse(observedAt)),
+            nextWakeAt: deadline.at,
+          }
+        }),
+      )
+    const consumePreflightInterrupt = Ref.modify(passState, (current) => {
+      const preflight = current.context.interruptedInPreflight
+      const next = getNextSnapshot(recoveryDriverPassMachine, current, { type: 'CONSUME_TIMEOUT' })
+      return [preflight, next] as const
+    })
+    const observeTimeout = (error: CycleRunnerError) =>
+      consumePreflightInterrupt.pipe(
+        Effect.flatMap((preflight) =>
+          preflight
+            ? Ref.set(cadence, {}).pipe(
+                Effect.andThen(
+                  observeReconciliationFailure(
+                    reconciliationRunnerError(
+                      new ReconciliationPassTimeoutError({
+                        timeoutMs: cyclePassTimeoutMs,
+                        message: `broker reconciliation preflight interrupted: ${error.message}`,
+                      }),
+                    ),
+                  ),
+                ),
+              )
+            : observeCycleFailure(error),
+        ),
+        Effect.flatMap(selectDeadline),
+      )
+    const completeCycleAdvance = (result: RecoveryFirstCyclePassResult) =>
+      Effect.gen(function* () {
+        const observedAt = yield* currentUtcInstant
+        yield* timedExitTracker.observePassResult(result, observedAt)
+        if (isPostMutationReconciliation(result)) {
+          yield* Ref.set(
+            cancellationContinuation,
+            result.cancellationConfirmationIntentId !== undefined ? result : undefined,
+          )
+          // The broker mutation is already durably journaled. Do not hold this Restate command open while waiting for
+          // broker consistency. Reset the in-process cadence so the next command performs a reconciliation preflight;
+          // after a process restart cadence also starts empty and therefore reconciles. Restate persists the shorter
+          // one-shot due time in controller state, so the continuation survives worker replacement without duplicating I/O.
+          yield* Ref.set(cadence, {})
+          yield* Ref.set(
+            postExitCloseAt,
+            result.logContext.mutationPhase === 'CLOSE' ? result.cycle.window.executionCloseAt : undefined,
+          )
+          return {
+            result: deferPostMutationReconciliation(result),
+            nextDelayMs: recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
+          }
+        }
+        return { result }
+      }).pipe(
+        Effect.flatMap(({ result, nextDelayMs }) =>
+          observeMutationCycleResult(startup, cadence, result).pipe(
+            Effect.map((observation) => ({
+              observation,
+              result,
+              ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
+            })),
+          ),
+        ),
+      )
+    const advanceCycle = (
+      preflight: ReconciliationPassResult | undefined,
+      unfinished?: { readonly cycles: readonly AutonomousCycle[] },
+    ) =>
+      Effect.gen(function* () {
+        const authorityStore = yield* AuthorityGenerationStore
+        const {
+          read: reconcileForAdvance,
+          refresh: refreshForAdvance,
+          readForPricing,
+        } = yield* reconciliationForPreparation(
+          preflight,
+          reconcile,
+          authorityStore.readAuthorityState,
+          policy.maxBrokerStateAgeMs,
+        )
+        const context: CycleRunContext<ObserveDecisionRuntime> = {
+          cycleBindingId: startup.cycleBindingId,
+          strategyName: 'jev',
+          strategyProtocolHash: preparation.strategyProtocolHash,
+          accountId: input.accountId,
+          authorityGenerationHash: input.authorityGenerationHash,
+          executionPolicy: preparation.executionPolicy,
+          nextEntryWindowReadiness: (cycleId, context) =>
+            nextEntryWindowReadiness(
+              cycleId,
+              strategyTradingProtocol(input.strategy),
+              context,
+              isIntradayAlphaRuntime(input.strategy) ? input.strategy.definition.parameters : undefined,
+            ).pipe(
+              Effect.mapError((cause) =>
+                cause._tag === 'JevContractError'
+                  ? new CycleDecisionBuildError({ failure: 'contract', message: cause.message, cause })
+                  : decisionBuildError(cause),
+              ),
+            ),
+          buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
+          buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
+        }
+        const result = yield* runMutationPassWithinTimeout(
+          runRecoveryFirstCyclePass(
+            input,
+            policy,
+            context,
+            { read: reconcileForAdvance, refresh: refreshForAdvance },
+            capability,
+            preflight,
+            unfinished,
+          ),
+          cyclePassTimeoutMs,
+        )
+        return result
+      }).pipe(Effect.matchEffect({ onFailure: observeCycleFailure, onSuccess: completeCycleAdvance }))
+    const reconciliationPreflight = (requirePreflight: boolean) =>
+      reconcileMutationBeforeExternallyDrivenAdvance(
+        input,
+        policy.maxBrokerStateAgeMs,
+        cadence,
+        reconcile,
+        requirePreflight,
+      )
+    const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
+      transitionPass({ type: 'PREFLIGHT_STEP' }).pipe(
+        Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
+        Effect.matchEffect({
+          onFailure: observeReconciliationFailure,
+          onSuccess: (preflight) =>
+            transitionPass({ type: 'ADVANCE_CYCLES_STEP' }).pipe(
+              Effect.andThen(advanceCycle(preflight, unfinished)),
+              Effect.flatMap((advanced) =>
+                capability._tag !== 'Mutation' ||
+                input.intradayMarketData === undefined ||
+                advanced.observation.result === 'FAILURE'
+                  ? Effect.succeed(advanced)
+                  : checkAdvancedMarketProjection(advanced, input.intradayMarketData.check, observeCycleFailure),
+              ),
+            ),
+        }),
+      )
+    const runCycleAdvance = Effect.gen(function* () {
+      yield* transitionPass({ type: 'BEGIN_PASS' })
+      // Preserve cancellationContinuation until confirmation succeeds so failures/timeouts retain lookup confirmation.
+      const pending = yield* Ref.get(cancellationContinuation)
+      if (pending !== undefined && pending.cancellationConfirmationIntentId === undefined) {
+        yield* Ref.set(cancellationContinuation, undefined)
+      }
+      if (pending?.cancellationConfirmationIntentId !== undefined) {
+        const confirmation = yield* confirmAcceptedCancellation(pending.cancellationConfirmationIntentId, {
+          recover: capability._tag === 'RecoveryOnly' ? recoverMutation : capability.executionProgram.recover,
+        }).pipe(Effect.result)
+        if (Result.isFailure(confirmation)) return yield* observeCycleFailure(confirmation.failure)
+        if (confirmation.success.delayMs > 0) {
+          const result = deferPostMutationReconciliation(pending)
+          const observation = yield* observeMutationPass(startup, {
+            outcome: 'SUCCEEDED',
+            observedAt: yield* currentUtcInstant,
+            result,
+          })
+          return { observation, result, nextDelayMs: Math.min(nextDelayMs, confirmation.success.delayMs) }
+        }
+        yield* Ref.set(cancellationContinuation, undefined)
+        // Confirmation never replaces fresh, post-recovery reconciliation or grants submission authority.
+        yield* Ref.set(cadence, {})
+      }
+      yield* transitionPass({ type: 'UNFINISHED_STEP' })
+      const lookup =
+        capability._tag === 'RecoveryOnly'
+          ? Result.succeed<readonly AutonomousCycle[]>([])
+          : yield* readUnfinishedMutationCycles({
+              cycleBindingId: startup.cycleBindingId,
+              accountId: input.accountId,
+            }).pipe(Effect.result)
+      if (Result.isFailure(lookup)) return yield* observeCycleFailure(lookup.failure)
+      const unfinished = capability._tag === 'RecoveryOnly' ? undefined : { cycles: lookup.success }
+      if (unfinished !== undefined) {
+        yield* timedExitTracker.pruneToCycles(unfinished.cycles)
+      }
+      yield* transitionPass({ type: 'PROTECTION_RELEASE_STEP' })
+      const release = yield* ExecutionProtectionRelease
+      if (release !== undefined) {
+        const releaseCycle = unfinished?.cycles.find((candidate) => candidate.identity.cycleId === release.cycleId)
+        const accelerated = yield* runMutationPassWithinTimeout(
+          executeProtectionReleaseClose(input, releaseCycle, policy, capability, release),
+          cyclePassTimeoutMs,
+        ).pipe(Effect.result)
+        if (Result.isFailure(accelerated)) return yield* observeCycleFailure(accelerated.failure)
+        if (accelerated.success?._tag === 'PostMutationReconciliation')
+          return yield* completeCycleAdvance(accelerated.success)
+      }
+      yield* transitionPass({ type: 'EXPIRED_ENTRY_STEP' })
+      for (const candidate of unfinished?.cycles ?? []) {
+        const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(
+          Effect.result,
+        )
+        if (Result.isFailure(containment)) return yield* observeCycleFailure(containment.failure)
+        if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
+      }
+      return yield* reconcileAndAdvance(unfinished)
+    }).pipe(
+      Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
+      Effect.tap((advanced) => {
+        const result = 'result' in advanced ? advanced.result : undefined
+        // Only an unbound source wait may reuse a flat, exact preflight after its next stream event.
+        // Every mutation, terminal/bound cycle, failure or other recovery path discards it.
+        if (
+          advanced.observation.result !== 'FAILURE' &&
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          result.readiness !== undefined &&
+          [
+            DecisionReadinessReason.SnapshotUnavailable,
+            DecisionReadinessReason.SnapshotCoverage,
+            DecisionReadinessReason.SnapshotStale,
+            DecisionReadinessReason.ArchiveWatermark,
+            DecisionReadinessReason.LookbackWarmup,
+            DecisionReadinessReason.SignalWindowObserved,
+          ].includes(result.readiness.reason) &&
+          result.cycle.state === CycleState.Active &&
+          result.cycle.bindings.snapshotId === undefined &&
+          result.cycle.bindings.decisionHash === undefined
+        )
+          return Effect.void
+        return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
+      }),
+      Effect.flatMap((advanced) =>
+        transitionPass({ type: 'COMPUTE_DEADLINE' }).pipe(Effect.andThen(selectDeadline(advanced))),
+      ),
+      Effect.onExit((exit) =>
+        transitionPass({
+          type: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) ? 'INTERRUPT' : 'RESET',
+        }).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
+      ),
+      withObservedStage('bayn.execution.cycle-pass'),
+    )
+    const advance = runRestateAdvanceWithinTimeout(operationPermit, runCycleAdvance, cyclePassTimeoutMs, observeTimeout)
+    return {
+      advance,
+      timeoutMs: cyclePassTimeoutMs,
+      onTimeout: observeTimeout,
+      nextDelayMs,
+    }
+  })
+
+export const observeDecisionBuilder =
+  (
+    input: ObserveAutonomousCycleInput,
+    preparation: ObserveStartupPreparation,
+    policy: Policy,
+  ): RecoveryFirstDecisionBuilder =>
+  (cycle, reconcile, reconcileForPricing) =>
+    buildObserveCycleDecision({
+      authorityGenerationHash: input.authorityGenerationHash,
+      cycle,
+      executionModel: preparation.executionModel,
+      policy,
+      reconcile,
+      ...(reconcileForPricing === undefined ? {} : { reconcileForPricing }),
+      strategy: input.strategy,
+      decisionFinalizationHeadroomMs: executionDecisionFinalizationHeadroomMs(input),
+      ...(input.intradayMarketData === undefined ? {} : { intradayMarketData: input.intradayMarketData }),
+    }).pipe(Effect.mapError(decisionBuildError))
+
+export const mutationDecisionBuilder =
+  (
+    input: ObserveAutonomousCycleInput,
+    preparation: ObserveStartupPreparation,
+    policy: Policy,
+    buildDecision: typeof buildMutationShadowCycleDecision,
+  ): RecoveryFirstDecisionBuilder =>
+  (cycle, reconcile, reconcileForPricing) =>
+    buildDecision({
+      ...mutationDecisionInput(input, preparation, policy, cycle, reconcile),
+      ...(reconcileForPricing === undefined ? {} : { reconcileForPricing }),
+    }).pipe(Effect.mapError(decisionBuildError))

@@ -33,6 +33,7 @@ import {
   v4NextDueMinute,
   v4ShadowCanonicalPolicy,
   v4ShadowHandlers,
+  type V4ShadowObjectContext,
   v4ShadowKey,
   v4ShadowPolicy,
   v4ShadowService,
@@ -173,7 +174,7 @@ interface MockRestateHarness {
     readonly parameter: unknown
     readonly delay?: number
   }[]
-  readonly ctx: restate.ObjectContext
+  readonly ctx: V4ShadowObjectContext
   readonly getNow: () => number
   readonly setNow: (ms: number) => void
   readonly runAllScheduled: (untilMs: number, maxTicks?: number) => Promise<number>
@@ -194,7 +195,7 @@ const createV4RestateHarness = (
   }[] = []
   const queue: { readonly at: number; readonly parameter: number }[] = []
 
-  const ctx = {
+  const ctx: V4ShadowObjectContext = {
     key: v4ShadowKey,
     console: {
       log: () => {},
@@ -245,7 +246,7 @@ const createV4RestateHarness = (
         queue.push({ at: nowMs + (call.delay ?? 0), parameter: call.parameter })
       }
     },
-  } as unknown as restate.ObjectContext
+  }
 
   const runAllScheduled = async (untilMs: number, maxTicks = 600): Promise<number> => {
     let ticks = 0
