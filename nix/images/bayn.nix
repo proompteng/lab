@@ -22,10 +22,8 @@ let
     "src/jev-evaluation-command.ts"
     "src/native-arrival-export-command.ts"
     "src/jev-study-export-command.ts"
-    "src/webull-research-command.ts"
     "tools/research/equities/equity-edge-screen.ts"
     "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
-    "tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
@@ -60,9 +58,7 @@ let
     "native-arrival-export-command"
     "jev-study-export-command"
     "equity-edge-screen"
-    "run-equity-ktranche-shadow"
     "bayn-daily-scorecard"
-    "webull-research-command"
     "control-opening-command"
     "valkey-command"
   ];
@@ -130,11 +126,6 @@ let
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
     exec "$root/bin/node" "$root/app/services/bayn/dist/jev-study-export-command.js" "$@"
-  '';
-  webullResearchCommand = pkgs.writeShellScriptBin "bayn-webull-research" ''
-    set -eu
-    root="''${BAYN_IMAGE_ROOT:-}"
-    exec "$root/bin/node" "$root/app/services/bayn/dist/webull-research-command.js" "$@"
   '';
   equityEdgeScreenCommand = pkgs.writeShellScriptBin "bayn-equity-edge-screen" ''
     set -eu
@@ -394,7 +385,6 @@ import ./bun-workspace-service.nix {
     controlCommand
     nativeArrivalExportCommand
     studyExportCommand
-    webullResearchCommand
     equityEdgeScreenCommand
     gepaPython
     pkgs.go-containerregistry

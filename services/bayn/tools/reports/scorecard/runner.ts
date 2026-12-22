@@ -36,7 +36,6 @@ const Options = Schema.Struct({
   'intraday-dir': Schema.optionalKey(path),
   postgres: Schema.optionalKey(Schema.Boolean),
   session: Schema.optionalKey(IsoDateSchema),
-  'equity-ktranche-dir': Schema.optionalKey(path),
   'shadow-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
@@ -47,7 +46,7 @@ const Options = Schema.Struct({
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD])',
-  '  [--equity-ktranche-dir <dir>] [--shadow-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  [--shadow-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
@@ -61,7 +60,6 @@ const parseOptions = (args: readonly string[]) =>
             'intraday-dir': { type: 'string' },
             postgres: { type: 'boolean' },
             session: { type: 'string' },
-            'equity-ktranche-dir': { type: 'string' },
             'shadow-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
@@ -130,16 +128,6 @@ const readOptionalDirectory = Effect.fn('bayn.scorecard.readOptionalDirectory')(
   )
   return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
 })
-
-const readLatest = (fs: FileSystem.FileSystem, directory: string) =>
-  fs.readFileString(join(directory, 'latest.json')).pipe(
-    Effect.catchIf(
-      ({ reason }) => reason._tag === 'NotFound',
-      () => Effect.succeed(null),
-    ),
-    Effect.flatMap((text) => (text === null ? Effect.succeed([]) : parseJson(text).pipe(Effect.map((row) => [row])))),
-    Effect.mapError((cause) => scorecardError('Cannot read latest isolated shadow receipt', cause)),
-  )
 
 const transientConnectionCodes = new Set([
   'ECONNREFUSED',
@@ -262,23 +250,15 @@ export const readPaperDay = (session?: string, shadows?: DailyShadows) =>
 
 const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>
   Effect.gen(function* () {
-    const equityKTrancheDir = options['equity-ktranche-dir']
     if (options.source.kind === 'directory') {
-      const equityKTranche =
-        equityKTrancheDir === undefined
-          ? undefined
-          : yield* readOptionalDirectory(fs, equityKTrancheDir, 'equity K-tranche')
       return {
         intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
-        ...(equityKTranche === undefined ? {} : { equityKTranche }),
         daily: undefined,
       }
     }
     const { input, executionQuality, daily } = yield* readPaperDay(options.session)
-    const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)
     return {
       intraday: [analyzeProfitability(input)],
-      ...(equityKTranche === undefined ? {} : { equityKTranche }),
       executionQuality,
       daily,
     }

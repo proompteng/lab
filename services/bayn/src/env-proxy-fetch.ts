@@ -1,4 +1,4 @@
-import * as Undici from '@effect/platform-node/Undici'
+import Undici, { EnvHttpProxyAgent, type Dispatcher1Wrapper } from '@effect/platform-node/Undici'
 import { Effect, Layer } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
@@ -15,12 +15,10 @@ import { FetchHttpClient } from 'effect/http'
 export const envProxyFetchLayer = Layer.effect(
   FetchHttpClient.Fetch,
   Effect.gen(function* () {
-    const Wrapper = Undici.Dispatcher1Wrapper as
-      | (new (dispatcher: Undici.EnvHttpProxyAgent) => Undici.Dispatcher1Wrapper)
-      | undefined
+    const Wrapper = Undici.Dispatcher1Wrapper as (new (dispatcher: EnvHttpProxyAgent) => Dispatcher1Wrapper) | undefined
     if (typeof Wrapper !== 'function') return fetch
     const dispatcher = yield* Effect.acquireRelease(
-      Effect.sync(() => new Wrapper(new Undici.EnvHttpProxyAgent())),
+      Effect.sync(() => new Wrapper(new EnvHttpProxyAgent())),
       (agent) => Effect.promise(() => agent.destroy()),
     )
     const wrappedFetch: typeof fetch = Object.assign(
