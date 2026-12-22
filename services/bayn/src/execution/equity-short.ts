@@ -1,13 +1,9 @@
 import { Effect, Schema } from 'effect'
 
 import { entryAssetCooldownFor } from '../broker/alpaca/http'
-import {
-  BrokerRead,
-  AccountStatus as BrokerAccountStatus,
-  AssetClass,
-  AssetReadPurpose,
-  AssetStatus,
-} from '../broker/alpaca/model'
+import { BrokerRead, AssetClass, AssetReadPurpose, AssetStatus } from '../broker/alpaca/model'
+import { alpacaAccountStatusToContract } from '../broker/alpaca/wire-adapters'
+import { AccountStatus } from './contracts'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 
@@ -113,7 +109,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
               configurationObservedAt: common.configuration.value.observedAt,
               assetObservedAt: a.observedAt,
               accountActive:
-                common.account.value.status === BrokerAccountStatus.Active &&
+                alpacaAccountStatusToContract(common.account.value.status) === AccountStatus.Active &&
                 !common.account.value.accountBlocked &&
                 !common.account.value.tradingBlocked &&
                 !common.account.value.tradeSuspendedByUser,

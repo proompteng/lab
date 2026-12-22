@@ -1,8 +1,9 @@
 import { Effect, Option, Result, Schema, Stream } from 'effect'
 
 import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
-import { MarketCalendarObservationSchema, OrderSide as AlpacaOrderSide } from '../broker/alpaca/model'
+import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { alpacaOrderSideToContract } from '../broker/alpaca/wire-adapters'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { replayOrderReceipts } from './replay-order-receipts'
@@ -743,7 +744,7 @@ const verifyReplayOrderAuthority = (input: {
     // The validated ledger preserves execution order within a shared timestamp.
     for (const fill of fills) {
       const verified = verifiedOrdersById.get(fill.brokerOrderId)
-      const fillSide = fill.side === AlpacaOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell
+      const fillSide = alpacaOrderSideToContract(fill.side)
       if (
         verified === undefined ||
         fill.clientOrderId !== verified.entry.order.clientOrderId ||
@@ -952,7 +953,7 @@ const verifyReplayOrderAuthority = (input: {
             }),
         )
         const normalizedFill = normalizedFillEvent.fill
-        const fillSide = ledgerFill.side === AlpacaOrderSide.Buy ? 'BUY' : 'SELL'
+        const fillSide = alpacaOrderSideToContract(ledgerFill.side)
         const priceAtoms = (BigInt(ledgerFill.priceMicros) * 1000n).toString()
         if (
           normalizedFill.accountId !== prepared.identity.accountId ||

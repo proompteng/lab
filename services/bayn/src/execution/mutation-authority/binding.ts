@@ -1,6 +1,7 @@
 import { Result } from 'effect'
 
-import { AccountStatus, type Order, type Position } from '../../broker/alpaca/model'
+import type { Order, Position } from '../../broker/alpaca/model'
+import { alpacaAccountStatusToContract } from '../../broker/alpaca/wire-adapters'
 import { canonicalHashV1Result } from '../../hash'
 import type { Policy } from '../../risk'
 import {
@@ -11,7 +12,7 @@ import {
   type GrantedCapitalAuthority,
   type MutationExecutionAuthority,
 } from '../authority'
-import type { Intent } from '../contracts'
+import { AccountStatus, type Intent } from '../contracts'
 import type {
   ExecutionBrokerSubmitSnapshot,
   ExecutionCapitalLimitFailure,
@@ -181,15 +182,16 @@ export const validateSnapshotBindings = (
       observed: snapshot.account.id,
     })
   }
+  const accountStatus = alpacaAccountStatusToContract(snapshot.account.status)
   if (
-    snapshot.account.status !== AccountStatus.Active ||
+    accountStatus !== AccountStatus.Active ||
     snapshot.account.accountBlocked ||
     snapshot.account.tradingBlocked ||
     snapshot.account.tradeSuspendedByUser
   ) {
     return Result.fail({
       _tag: 'BrokerAccountUnavailable',
-      status: snapshot.account.status,
+      status: accountStatus,
       accountBlocked: snapshot.account.accountBlocked,
       tradingBlocked: snapshot.account.tradingBlocked,
       tradeSuspendedByUser: snapshot.account.tradeSuspendedByUser,

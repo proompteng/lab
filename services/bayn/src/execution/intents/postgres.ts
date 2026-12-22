@@ -1,4 +1,4 @@
-import { OrderStatus as BrokerOrderStatus } from '../../broker/alpaca/model'
+import { alpacaOrderStatusToContract } from '../../broker/alpaca/wire-adapters'
 import { orderObservation } from '../../broker/observations'
 import { checkBe30Command } from './be30-postgres'
 import { PgClient, PgTypes } from '@effect/sql-pg'
@@ -10,7 +10,7 @@ import type { JevExitTarget } from '../../jev/exit'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
-import { type Intent, type RiskDecision } from '../contracts'
+import { OrderStatus, type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
 import { protectionWrite, retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
@@ -819,7 +819,9 @@ const makeStore = Effect.gen(function* () {
             // Only raw partially_filled is affirmative. pending_cancel normalizes to the same inventory state.
             const read = retry?.read
             const decoded =
-              read?.value.status === BrokerOrderStatus.PartiallyFilled && read.evidence.status === 200
+              read !== undefined &&
+              alpacaOrderStatusToContract(read.value.status) === OrderStatus.PartiallyFilled &&
+              read.evidence.status === 200
                 ? orderObservation(read.value, read.evidence, intentId)
                 : undefined
             const working =

@@ -4,7 +4,8 @@ import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import { withObservedStage } from '../telemetry'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
-import { BrokerRead, OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
+import { BrokerRead } from '../broker/alpaca/model'
+import { isAlpacaHeldOrderStatus } from '../broker/alpaca/wire-adapters'
 import { decideRecoverySuccess, validateRecovery } from '../execution/coordinator-decisions'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
@@ -657,7 +658,7 @@ export const prepareExpiredEntryCancellation = (
         if (
           order.value.filledQuantityAtoms !== '0' ||
           (order.value.legs ?? []).some(
-            (leg) => leg.filledQuantityAtoms !== '0' || leg.status !== BrokerOrderStatus.Held,
+            (leg) => leg.filledQuantityAtoms !== '0' || !isAlpacaHeldOrderStatus(leg.status),
           )
         )
           continue

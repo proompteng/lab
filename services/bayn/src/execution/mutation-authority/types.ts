@@ -3,7 +3,6 @@ import type { Effect } from 'effect'
 import type {
   Account,
   AccountConfigurationObservation,
-  AccountStatus,
   AssetObservation,
   Order,
   Position,
@@ -17,7 +16,7 @@ import type {
   MutationExecutionAuthority,
   PersistedCapitalGrant,
 } from '../authority'
-import type { Intent, OrderSide as IntentOrderSide } from '../contracts'
+import type { AccountStatus, Intent, OrderSide as IntentOrderSide } from '../contracts'
 
 export type PersistedGrantExecutionAuthority = MutationExecutionAuthority & {
   readonly capitalAuthority: GrantedCapitalAuthority & { readonly persistedGrant: PersistedCapitalGrant }
