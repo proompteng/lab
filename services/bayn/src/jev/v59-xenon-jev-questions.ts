@@ -1780,10 +1780,12 @@ export interface V59BasketFilterResult {
   readonly unhedgedEmitted: boolean
 }
 
+type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+
 const compareF3LegPriority = (
   left: XenonPlannedEnterOrder,
   right: XenonPlannedEnterOrder,
-  decisionsBySymbol: Readonly<Record<string, V59XenonFilterDecision>>,
+  decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>,
 ): number => {
   const leftQ = decisionsBySymbol[left.symbol]?.compositeQualityMicros ?? 0n
   const rightQ = decisionsBySymbol[right.symbol]?.compositeQualityMicros ?? 0n
@@ -1797,7 +1799,7 @@ const compareF3LegPriority = (
  */
 export const applyV59BasketHedgePolicy = (input: {
   readonly orders: readonly XenonPlannedOrder[]
-  readonly decisionsBySymbol: Readonly<Record<string, V59XenonFilterDecision>>
+  readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
   readonly mode?: V59BasketHedgeMode
   readonly equityUsd?: number
   readonly minOrderNotionalUsd?: number
