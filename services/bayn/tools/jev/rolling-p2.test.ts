@@ -77,7 +77,14 @@ test('a held P2 basket blocks new windows, with no invented model replies or quo
   expect(rolling.netUsd).toBeGreaterThan(0)
   expect(rolling.stressNetUsd).toBeLessThan(rolling.netUsd!)
   expect(rolling.trades.every((t) => t.exitMinute < 385)).toBe(true)
-  expect(replayP2(plan, 'rolling', 'quotes').trades).toEqual([])
+  expect(replayP2(plan, 'rolling', 'quotes')).toMatchObject({
+    trades: [],
+    netUsd: null,
+    stressNetUsd: null,
+    observedNetUsd: 0,
+  })
+  const missingOpen = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 182) })
+  expect(replayP2(missingOpen, 'fixed', 'bars')).toMatchObject({ netUsd: null, stressNetUsd: null, observedNetUsd: 0 })
 })
 
 test('late entries face an immediate phase close, including spread and costs', () => {
@@ -87,7 +94,7 @@ test('late entries face an immediate phase close, including spread and costs', (
   const end = at(minute + 1)
   const q = [end + 900, end + 950, 103.3, 103.31, 10, 5] as const
   const plan = {
-    ...planWindows(session, [[sessionDate, minute, symbol, q, q]]),
+    ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
     windows: [{ minute, present: 17, signals }],
   }
   const result = replayP2(plan, 'rolling', 'quotes')
@@ -110,11 +117,40 @@ test('the grace window rejects adverse drift and late quotes, then permits one p
   const book = (minute: number, ask: number, delay: number) => {
     const end = at(minute + 1)
     const q = [end + 500, end + delay, ask - 0.01, ask, 10, 3] as const
-    return [sessionDate, minute, symbol, q, q] as const
+    return [sessionDate, minute, symbol, q, [end + 2300, end + 2400, ask - 0.01, ask, 10, 3]] as const
   }
   const plan = planWindows(session, [book(180, 101.8, 2500), book(181, 102.1, 1000), book(182, 101.83, 1000)])
   const result = replayP2(plan, 'fixed', 'quotes')
   expect(result.skips).toMatchObject({ 'late-quote': 1, 'adverse-grace': 1 })
   expect(result.trades).toHaveLength(1)
   expect(result.trades[0]).toMatchObject({ symbol, entryMinute: 183, shares: 3 })
+  expect(result.netUsd).toBeNull()
+  expect(result.observedNetUsd).not.toBeNull()
+})
+
+test('execution quotes must follow both the decision and the anchor snapshot', () => {
+  const end = at(181)
+  const symbol = planWindows(session).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
+  const quote = (event: number, arrival: number) => [end + event, end + arrival, 101.8, 101.81, 10, 5] as const
+  for (const when of [900, 1700, 2000]) {
+    const plan = planWindows(session, [[sessionDate, 180, symbol, quote(800, 1800), quote(when, 2500)]])
+    expect(replayP2(plan, 'fixed', 'quotes')).toMatchObject({ trades: [], netUsd: null, observedNetUsd: 0 })
+  }
+})
+
+test('the funded profit limit exits before a reversal, and simultaneous stop and target are unresolved', () => {
+  const run = (low: number) =>
+    replayP2(
+      planWindows({
+        ...session,
+        bars: session.bars.map((b) =>
+          b.minute === 183 ? { ...b, high: 119, low } : b.minute === 184 ? { ...b, low: 95 } : b,
+        ),
+      }),
+      'fixed',
+      'bars',
+    )
+  const winner = run(101)
+  expect(winner.trades[0]).toMatchObject({ exitMinute: 183, exit: 117.19, stopped: false })
+  expect(run(95)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { unpriced: 1 } })
 })

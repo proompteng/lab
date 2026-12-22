@@ -5,7 +5,12 @@ import { computeCausalSessionVwapFromHistory } from '../../src/jev/annotated-cha
 import { portfolioRiskClusterForSymbol, portfolioShortCollateralBps } from '../../src/jev/portfolio-risk-allocator'
 import { candidateJevProtocolV59Document as protocol } from '../../src/jev/protocol'
 import { evaluateShortLiquidityGateV2 } from '../../src/jev/short-liquidity-gate'
-import { portfolioRiskPolicyForProtocol } from '../../src/jev/v47-equity-policy'
+import {
+  portfolioRiskPolicyForProtocol,
+  protectiveStopLimitSlippageBps,
+  v58SafetyTakeProfitBps,
+  v59XenonTradeAnchoredEntryPolicy,
+} from '../../src/jev/v47-equity-policy'
 import { evaluateXenonGraceAntiChaseGuard } from '../../src/jev/xenon-orders'
 import { xenonEntryOrdersWithFeatures } from '../../src/jev/xenon-signals'
 import { quantityScale } from '../../src/quantity'
@@ -16,7 +21,7 @@ import {
   isRollingXenonMinute,
   rollingXenonSchedule,
 } from '../../src/strategy/xenon-intraday-core/policy'
-import { usdToMicros } from '../../src/strategy/xenon-intraday-core/signals'
+import { planXenonProtectiveBracket, usdToMicros } from '../../src/strategy/xenon-intraday-core/signals'
 import { OpeningSessionSchema } from './opening-chart-study'
 
 const risk = portfolioRiskPolicyForProtocol(protocol)
@@ -87,6 +92,17 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
     )
     const signals = contexts.map(({ order, atr10Bps, rqBps, originatingBarCloseMicros }) => {
       const { symbol, side, bracketMicros, notionalUsd, maxHoldMinutes } = order
+      const bracket = planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: originatingBarCloseMicros,
+        stopBps: bracketMicros.stopDistanceBps,
+        stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
+        entryLimitSlippageBps: v59XenonTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps,
+        safetyTakeProfitBps: v58SafetyTakeProfitBps,
+      })
+      if (bracket === null || bracket.safetyTakeProfitPriceMicros === null)
+        throw new Error('Invalid P2 bracket for ' + symbol)
       const history = available.filter((b) => b.symbol === symbol)
       const vwap = computeCausalSessionVwapFromHistory(history, 120)
       return {
@@ -96,8 +112,9 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         rqBps,
         notionalUsd,
         maxHoldMinutes,
-        stop: Number(bracketMicros.stopPriceMicros) / 1e6,
-        stopLimit: Number(bracketMicros.stopLimitPriceMicros) / 1e6,
+        stop: Number(bracket.stopPriceMicros) / 1e6,
+        stopLimit: Number(bracket.stopLimitPriceMicros) / 1e6,
+        target: Number(bracket.safetyTakeProfitPriceMicros) / 1e6,
         reference: Number(originatingBarCloseMicros) / 1e6,
         chartBars: vwap.length,
         sessionVwap: vwap.at(-1),
@@ -127,11 +144,12 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
   const row = plan.book.get(minute + '/' + symbol)
   const end = plan.at(minute + 1)
   const last = plan.tape.get(symbol)?.get(minute)
-  if (last === undefined || last.ingested > end + 2000) return 'late-bar'
+  const anchorAt = Math.max(end + 2000, end + protocol.decisionDelaySeconds * 1000)
+  if (last === undefined || last.ingested > anchorAt) return 'late-bar'
   if (row === undefined) return 'missing-quote'
   const valid = ([event, ingest, bid, ask, bidSize, askSize]: QuoteRow[3], deadline: number) =>
     end <= event && event <= ingest && ingest <= deadline && bid > 0 && ask >= bid && bidSize > 0 && askSize > 0
-  if (!valid(row[3], end + 2000) || !valid(row[4], end + 3000) || row[4][0] < row[3][0]) return 'late-quote'
+  if (!valid(row[3], anchorAt)) return 'late-quote'
   const [, , bid, ask] = row[3]
   if ((ask - bid) * 20000 > 5 * (ask + bid)) return 'wide-quote'
   const anchor = long ? ask : bid
@@ -145,6 +163,7 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
     }).admitted
   )
     return 'adverse-grace'
+  if (!valid(row[4], end + 3000) || row[4][0] <= anchorAt) return 'missing-execution-quote'
   const price = long ? row[4][3] : row[4][2]
   if ((long ? price - anchor : anchor - price) * 10000 > anchor * protocol.maximumEntryLimitSlippageBps)
     return 'missed-limit'
@@ -169,8 +188,11 @@ const mark = (plan: Plan, s: Signal, entryMinute: number, unwind: number, mode: 
       continue
     }
     const stopped = long ? b.low <= s.stop : b.high >= s.stop
+    const profit = long ? b.high >= s.target : b.low <= s.target
+    if ((stopped && profit) || ((stopped || profit) && mode !== 'bars' && i === entryMinute)) return null
+    if (profit) return { exitMinute: i, exit: s.target, stopped: false, gaps }
     if (stopped) {
-      if ((mode !== 'bars' && i === entryMinute) || (long ? b.open < s.stopLimit : b.open > s.stopLimit)) return null
+      if (long ? b.open < s.stopLimit : b.open > s.stopLimit) return null
       return { exitMinute: i, exit: long ? Math.min(s.stop, b.open) : Math.max(s.stop, b.open), stopped, gaps }
     }
     if (i === last) return { exitMinute: i, exit: b.close, stopped, gaps }
@@ -232,7 +254,10 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
           continue
         }
         const { price, entryMinute, depth } = fill
-        if ((long ? price - stop : stop - price) * 10000 < 15 * price) {
+        if (
+          (long ? price - stop : stop - price) * 10000 < 15 * price ||
+          (long ? price >= signal.target : price <= signal.target)
+        ) {
           skip('invalid-bracket')
           continue
         }
@@ -308,6 +333,11 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
     ) / 1e6
   const net = (bps: number) => (incomplete ? null : gross - fees - (turnover * bps) / 10000)
   const gaps = trades.reduce((sum, t) => sum + t.gaps, 0)
+  const missingCoverage =
+    gaps > 0 ||
+    ['missing-window', 'missing-open', 'missing-quote', 'missing-execution-quote', 'late-bar', 'late-quote'].some(
+      (reason) => skips[reason] !== undefined,
+    )
   return {
     schedule,
     mode,
@@ -318,8 +348,8 @@ export const replayP2 = (plan: Plan, schedule: 'off' | 'fixed' | 'rolling' | 'be
     fees,
     turnover,
     gaps,
-    netUsd: gaps > 0 || skips['missing-window'] !== undefined ? null : net(3),
-    stressNetUsd: gaps > 0 || skips['missing-window'] !== undefined ? null : net(6),
+    netUsd: missingCoverage ? null : net(3),
+    stressNetUsd: missingCoverage ? null : net(6),
     observedNetUsd: net(3),
     observedStressNetUsd: net(6),
   }
