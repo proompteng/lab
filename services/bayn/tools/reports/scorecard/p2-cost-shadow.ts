@@ -162,7 +162,11 @@ export const p2SessionMark = (
 }
 
 export const scoreP2Selection = (leg: Candidate, date: string, hash: string, history: readonly P2SessionReturn[]) => {
-  const { grossEdgeBps, uncertaintyBps, sampleSize } = estimateP2Edge(history, date)
+  const complete = history
+    .filter((row) => row.sessionDate < date)
+    .toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
+    .slice(-20)
+  const { grossEdgeBps, uncertaintyBps, sampleSize } = estimateP2Edge(complete, date)
   const costs = {
     grossEdgeBps,
     uncertaintyBps,
@@ -221,8 +225,7 @@ export const readP2CostShadow = (
     if (!refs.some((r) => r.date === date)) return report
     const selections: ReturnType<typeof scoreP2Selection>[] = []
     const history: P2SessionReturn[] = []
-    const prior = refs.filter((r) => r.date < date).slice(-20)
-    for (const ref of [...prior, ...refs.filter((r) => r.date === date)]) {
+    for (const ref of refs) {
       const [row] = yield* sql<{ document: unknown }>`SELECT document FROM autonomous_cycle_shadow_decisions
         WHERE cycle_id=${ref.cycle} AND decision_hash=${ref.hash}`
       const leg = selected(account, ref, row?.document)

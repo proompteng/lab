@@ -73,6 +73,23 @@ test('insufficient, incomplete or future history never produces an admission', (
   })
 })
 
+test('keeps the most recent 20 complete prior sessions when a recent mark is missing', () => {
+  const sessions = Array.from({ length: 22 }, (_, i) => ({
+    sessionDate: '2026-08-' + String(i + 1).padStart(2, '0'),
+    grossBps: i === 0 ? -1000 : 20,
+    feeBps: 1,
+  }))
+  const complete = sessions.filter((row) => row.sessionDate !== '2026-08-20')
+  const current = { sessionDate: date, grossBps: -1000, feeBps: 1 }
+  for (const history of [complete.slice(1), complete]) {
+    expect(scoreP2Selection(leg, date, 'hash', [...history, current])).toMatchObject({
+      status: 'ADMIT',
+      sampleSize: 20,
+      costs: { grossEdgeBps: 20, uncertaintyBps: 0 },
+    })
+  }
+})
+
 test('limits the report to read-only rolling v59 and distinguishes query failure, empty and invalid evidence', async () => {
   const read = (result: Effect.Effect<unknown[], string>) =>
     Effect.runPromise(
@@ -95,9 +112,14 @@ test('limits the report to read-only rolling v59 and distinguishes query failure
     )
   expect(await read(Effect.fail('standby unavailable'))).toMatchObject({ mode: 'OBSERVE_ONLY', status: 'UNAVAILABLE' })
   expect(await read(Effect.succeed([]))).toMatchObject({ status: 'NO_SELECTIONS', selections: [] })
-  expect(await read(Effect.succeed([{ date, cycle: 'c', hash: 'h' }]))).toMatchObject({
+  const prior = Array.from({ length: 21 }, (_, i) => ({
+    date: '2026-08-' + String(i + 1).padStart(2, '0'),
+    cycle: 'cycle-' + i,
+    hash: 'h',
+  }))
+  expect(await read(Effect.succeed([...prior, { date, cycle: 'c', hash: 'h' }]))).toMatchObject({
     status: 'INCOMPLETE',
-    missingDecisions: 1,
+    missingDecisions: 22,
     selections: [],
   })
 })
