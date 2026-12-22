@@ -1236,3 +1236,236 @@ stateDiagram-v2
     IsolatedPoisoned --> Closed: CLOSE
     Closed --> [*]
 ```
+
+### Staged inference batch
+
+[Machine source](../../services/bayn/src/jev/staged-inference-batch-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stage1Running
+    Stage1Running --> FlushingReady: READY_COMMIT_STARTED
+    Stage1Running --> FlushingNonReady: STAGE1_DRAINED
+    Stage1Running --> Aborted: BATCH_ABORTED
+    FlushingReady --> Stage1Running: READY_COMMIT_FINISHED
+    FlushingReady --> FlushingNonReady: STAGE1_DRAINED
+    FlushingReady --> Aborted: BATCH_ABORTED
+    FlushingNonReady --> FlushingNonReady: NON_READY_FLUSH_STARTED
+    FlushingNonReady --> Completed: BATCH_COMPLETED
+    FlushingNonReady --> Aborted: BATCH_ABORTED
+    Completed --> [*]
+    Aborted --> [*]
+```
+
+### Closing decision source
+
+[Machine source](../../services/bayn/src/observe-composition/closing-decision-source-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Budgeting
+    Budgeting --> ReadingArchive: BUDGET_COMPUTED
+    ReadingArchive --> Planned: ARCHIVE_PLANNED
+    ReadingArchive --> EvaluatingFallbackEligibility: ARCHIVE_AWAITING_DATA
+    EvaluatingFallbackEligibility --> ReadingReconciledMark: FALLBACK_ELIGIBLE
+    EvaluatingFallbackEligibility --> AwaitingMarketData: FALLBACK_INELIGIBLE
+    ReadingReconciledMark --> Planned: FALLBACK_PLANNED
+    ReadingReconciledMark --> AwaitingReconciliation: FALLBACK_AWAITING_RECONCILIATION
+    ReadingReconciledMark --> AwaitingMarketData: FALLBACK_AWAITING_DATA
+    Planned --> [*]
+    AwaitingMarketData --> [*]
+    AwaitingReconciliation --> [*]
+```
+
+### Xenon pre-open prewarm
+
+[Machine source](../../services/bayn/src/observe-composition/xenon-prewarm-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> DeferredSettling: PRIOR_SESSION_SETTLING
+    Idle --> WarmedUnverified: WARMED_BEFORE_WINDOW
+    Idle --> VerifyingPreOpen: ENTER_PREOPEN_VERIFY
+    Idle --> VerifiedForSession: VERIFIED_FOR_SESSION
+    DeferredSettling --> WarmedUnverified: WARMED_BEFORE_WINDOW
+    DeferredSettling --> VerifyingPreOpen: ENTER_PREOPEN_VERIFY
+    DeferredSettling --> Idle: SESSION_ROLLED
+    WarmedUnverified --> VerifyingPreOpen: ENTER_PREOPEN_VERIFY
+    WarmedUnverified --> DegradedStaleAtOpen: VERIFY_FAILED_AT_OPEN
+    WarmedUnverified --> Idle: SESSION_ROLLED
+    VerifyingPreOpen --> VerifiedForSession: VERIFIED_FOR_SESSION
+    VerifyingPreOpen --> DegradedStaleAtOpen: VERIFY_FAILED_AT_OPEN
+    VerifyingPreOpen --> Idle: SESSION_ROLLED
+    VerifiedForSession --> Idle: SESSION_ROLLED
+    DegradedStaleAtOpen --> VerifiedForSession: VERIFIED_FOR_SESSION
+    DegradedStaleAtOpen --> Idle: SESSION_ROLLED
+```
+
+### Restate inference evaluation
+
+[Machine source](../../services/bayn/src/restate/inference-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Executing
+    Executing --> WaitingDeadline: STATUS_PENDING
+    Executing --> Completed: STATUS_FINALIZED
+    Executing --> FailedRetryable: PENDING_RETRY_EXHAUSTED
+    Executing --> TerminalFailed: INVALID_DISPATCH
+    WaitingDeadline --> Executing: DEADLINE_ELAPSED
+    Completed --> [*]
+    FailedRetryable --> [*]
+    TerminalFailed --> [*]
+```
+
+### Restate inference watch
+
+[Machine source](../../services/bayn/src/restate/inference-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Watching
+    Watching --> Dispatching: WORK_OBSERVED
+    Watching --> Stopped: WATCH_INACTIVE
+    Watching --> Recovering: WATCH_FAILED
+    Dispatching --> Watching: DISPATCHED_AND_RESCHEDULED
+    Recovering --> Watching: DISPATCHED_AND_RESCHEDULED
+    Stopped --> [*]
+```
+
+### Xenon intraday session phase
+
+[Machine source](../../services/bayn/src/strategy/xenon-intraday-core/session-phase-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PreOpen
+    PreOpen --> Bar0Pending: SESSION_STARTED
+    Bar0Pending --> Bar0Scored: BAR0_SCORED
+    Bar0Pending --> SessionClosed: SESSION_ENDED
+    Bar0Scored --> OpeningF1Active: OPENING_F1_FIRED
+    Bar0Scored --> OpeningF3W1aActive: OPENING_F3_W1A_FIRED
+    Bar0Scored --> OpeningFlat: OPENING_FLAT
+    Bar0Scored --> SessionClosed: SESSION_ENDED
+    OpeningF1Active --> MiddayP2Completed: MIDDAY_P2_SINGLE_SHOT
+    OpeningF1Active --> MiddayRollingReady: MIDDAY_ROLLING_CHECKPOINT
+    OpeningF1Active --> SessionClosed: SESSION_ENDED
+    OpeningF3W1aActive --> W1bSettled: W1B_EVALUATED
+    OpeningF3W1aActive --> SessionClosed: SESSION_ENDED
+    OpeningFlat --> W1bSettled: W1B_EVALUATED
+    OpeningFlat --> MiddayP2Completed: MIDDAY_P2_SINGLE_SHOT
+    OpeningFlat --> MiddayRollingReady: MIDDAY_ROLLING_CHECKPOINT
+    OpeningFlat --> SessionClosed: SESSION_ENDED
+    W1bSettled --> MiddayP2Completed: MIDDAY_P2_SINGLE_SHOT
+    W1bSettled --> MiddayRollingReady: MIDDAY_ROLLING_CHECKPOINT
+    W1bSettled --> SessionClosed: SESSION_ENDED
+    MiddayRollingReady --> MiddayRollingReady: MIDDAY_ROLLING_CHECKPOINT
+    MiddayRollingReady --> SessionClosed: SESSION_ENDED
+    MiddayP2Completed --> SessionClosed: SESSION_ENDED
+    SessionClosed --> Bar0Pending: SESSION_STARTED
+```
+
+### Valkey connection cache
+
+[Machine source](../../services/bayn/src/valkey-cache-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disconnected
+    Disconnected --> Connecting: CONNECT_REQUESTED
+    Connecting --> Ready: CONNECTED
+    Connecting --> DegradedSocket: TRANSPORT_OR_WIRE_BROKEN
+    Ready --> ExecutingCommand: COMMAND_STARTED
+    Ready --> DegradedSocket: TRANSPORT_OR_WIRE_BROKEN
+    ExecutingCommand --> AwaitingReplicaAck: WAIT_REPLICA_ACK
+    ExecutingCommand --> Ready: COMMAND_SUCCEEDED
+    ExecutingCommand --> DegradedSocket: TRANSPORT_OR_WIRE_BROKEN
+    AwaitingReplicaAck --> Ready: COMMAND_SUCCEEDED
+    AwaitingReplicaAck --> Ready: REPLICA_ACK_TIMEOUT_IDLE_WIRE
+    AwaitingReplicaAck --> DegradedSocket: TRANSPORT_OR_WIRE_BROKEN
+    DegradedSocket --> Disconnected: SOCKET_DESTROYED
+```
+
+### V4 shadow session
+
+[Machine source](../../services/bayn/tools/multi-account-daily-sleeves/shadow-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> DiscoveringCalendar
+    DiscoveringCalendar --> WaitingWarmup: WINDOW_SELECTED
+    WaitingWarmup --> WarmingBaseline: WARMUP_DUE
+    WaitingWarmup --> PostCloseAudit: CLOSE_REACHED
+    WarmingBaseline --> WaitingMinute: BASELINE_WARMED
+    WaitingMinute --> DrainingPendingCut: PENDING_CUT_FOUND
+    WaitingMinute --> EvaluatingTick: TICK_DUE
+    WaitingMinute --> PostCloseAudit: NO_MORE_TICKS
+    WaitingMinute --> PostCloseAudit: CLOSE_REACHED
+    DrainingPendingCut --> WaitingMinute: PENDING_CUT_SETTLED
+    EvaluatingTick --> AwaitingForwardQuotes: TICK_PRODUCED_CUT
+    EvaluatingTick --> PostCloseAudit: NO_MORE_TICKS
+    AwaitingForwardQuotes --> WaitingMinute: PENDING_CUT_SETTLED
+    PostCloseAudit --> DrainingPendingCut: PENDING_CUT_FOUND
+    PostCloseAudit --> SessionSealed: AUDIT_COMPLETED
+    SessionSealed --> WaitingWarmup: WINDOW_SELECTED
+```
+
+### V4 shadow ticket
+
+[Machine source](../../services/bayn/tools/multi-account-daily-sleeves/shadow-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PendingEntry
+    PendingEntry --> OpenFilled: ENTRY_FILLED
+    PendingEntry --> OpenAuditOnly: ENTRY_UNFILLED_AUDIT_ONLY
+    OpenFilled --> ExitTriggeredAwaitingQuote: TRIGGER_EXIT
+    OpenAuditOnly --> ExitTriggeredAwaitingQuote: TRIGGER_EXIT
+    ExitTriggeredAwaitingQuote --> ExitTriggeredAwaitingQuote: TRIGGER_EXIT
+    ExitTriggeredAwaitingQuote --> Closed: EXIT_SETTLED
+    Closed --> [*]
+```
+
+### Intraday shadow session
+
+[Machine source](../../services/bayn/tools/multi-account-daily-sleeves/shadow-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> DiscoveringCalendar
+    DiscoveringCalendar --> PreOpenWarmup: WINDOW_SELECTED
+    PreOpenWarmup --> IntradayTick: WARMED
+    PreOpenWarmup --> PostCloseAudit: CLOSE_REACHED
+    IntradayTick --> DrainingPendingCut: PENDING_CUT_FOUND
+    IntradayTick --> PendingForwardSettlement: CUT_RECORDED
+    IntradayTick --> PostCloseAudit: CLOSE_REACHED
+    DrainingPendingCut --> IntradayTick: PENDING_SETTLED
+    PendingForwardSettlement --> IntradayTick: PENDING_SETTLED
+    PostCloseAudit --> DrainingPendingCut: PENDING_CUT_FOUND
+    PostCloseAudit --> Sealed: AUDIT_COMPLETED
+    Sealed --> PreOpenWarmup: WINDOW_SELECTED
+```
+
+### Scorecard refresh
+
+[Machine source](../../services/bayn/tools/multi-account-daily-sleeves/shadow-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Armed: ARM
+    Armed --> Armed: SAME_SESSION_MANUAL_REBIND
+    Armed --> Retrying: REFRESH_FAILED_RETRYABLE
+    Armed --> Settled: REFRESH_SUCCEEDED
+    Armed --> Exhausted: REFRESH_EXHAUSTED
+    Armed --> Displaced: DISPLACED
+    Retrying --> Retrying: SAME_SESSION_MANUAL_REBIND
+    Retrying --> Retrying: REFRESH_FAILED_RETRYABLE
+    Retrying --> Settled: REFRESH_SUCCEEDED
+    Retrying --> Exhausted: REFRESH_EXHAUSTED
+    Retrying --> Displaced: DISPLACED
+    Settled --> [*]
+    Exhausted --> Retrying: ARM
+    Displaced --> [*]
+```
