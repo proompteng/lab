@@ -3,6 +3,9 @@ import { Clock, Effect, Layer, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { prepareOpeningHedge, replayOpeningHedge } from '../../tools/jev/opening-hedge'
+import { makeInitialCycle } from '../cycle/store/decisions'
+import { prepareObservePlanner } from '../observe-composition/decision-builder'
+import { planTargets, TargetPlanStatus } from '../target-planner'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
@@ -25,7 +28,7 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
-import { decideJevEntry, selectJevEntryCandidates } from './decision'
+import { decideJevEntry, isP2ShadowEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
@@ -77,6 +80,7 @@ const makeV59Fixture = (options?: {
   readonly filledSide?: 'LONG' | 'SHORT'
 }) => {
   const minute = options?.minute ?? 1
+  const origin = originatingXenonDecisionMinute(minute, 2, candidateJevProtocolV59Document) ?? minute
   const shortAllowed = options?.shortAllowed ?? true
   const bidSize = options?.bidSize ?? 1_000
   const trending = options?.trending ?? true
@@ -178,7 +182,7 @@ const makeV59Fixture = (options?: {
           }),
       bars: raw.bars.map((bar) => ({
         ...bar,
-        close: Date.parse(bar.eventAt) === openMs + (minute - 30) * 60_000 ? 100 : 100.2,
+        close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
         ...(options?.blockedOpening && bar.symbol === 'NFLX'
           ? { open: 60.1, high: 60.3, low: 59.8, close: 60.03, vwap: 60.03 }
           : {}),
@@ -622,22 +626,77 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     }
   })
 
-  test('a fresh afternoon signal survives durable replay and compiles to a funded entry', async () => {
-    const fixture = makeV59Fixture({ minute: 300, shortAllowed: false, previousBucket: true })
-    const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
-    const evidence = JSON.parse(
-      JSON.stringify({
-        observation: fixture.observation.payload,
-        batchPlan: batch.plan,
-        batchResult: batch.batchResult,
-        decidedAt: batch.decidedAt,
-      }),
-    )
-    const target = Result.getOrThrow(decideJevEntry(evidence))
-    expect(target.selectedSymbols).toHaveLength(1)
-    const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
-    expect(BigInt(compiled.maximumBuyQuantityAtoms[target.selectedSymbols[0]!]!)).toBeGreaterThan(0n)
-  }, 15000)
+  test.each([45, 46, 47, 180, 182, 300, 315, 317])(
+    'funded P2 at minute %i retains pricing and replays without an intent',
+    async (minute) => {
+      const fixture = makeV59Fixture({ minute, shortAllowed: false, previousBucket: true })
+      const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+      const evidence = JSON.parse(
+        JSON.stringify({
+          observation: fixture.observation.payload,
+          batchPlan: batch.plan,
+          batchResult: batch.batchResult,
+          decidedAt: batch.decidedAt,
+        }),
+      )
+      const target = Result.getOrThrow(decideJevEntry(evidence))
+      expect(target.selectedSymbols).toHaveLength(1)
+      const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
+      expect(BigInt(compiled.maximumBuyQuantityAtoms[target.selectedSymbols[0]!]!)).toBeGreaterThan(0n)
+      const { protocol, draft, observedAt, portfolio } = fixture
+      const broker = portfolio.brokerState
+      const strategy = makeJevStrategyRuntime(protocol, provenance)
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(broker.account.accountId, strategy, BrokerEnvironment.Sandbox),
+      )
+      const { plannerInput } = Result.getOrThrow(
+        prepareObservePlanner(
+          {
+            authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+            cycle: makeInitialCycle(draft, observedAt),
+            executionModel: protocol.executionModel,
+            policy,
+            reconcile: Effect.die('unused'),
+            strategy,
+          },
+          {
+            evaluatedAt: observedAt,
+            reconciliation: {
+              report: {
+                reconciliation: broker.reconciliation,
+                metrics: {
+                  brokerPollAgeMs: 0,
+                  oldestUnknownMutationAgeMs: 0,
+                  cashDifferenceMicros: '0',
+                  positionDifferenceMicros: '0',
+                  equityDifferenceMicros: '0',
+                  accountingExact: true,
+                  discrepancyCount: 0,
+                },
+              },
+              brokerState: broker,
+              riskContext: {
+                tradingDate: target.sessionDate,
+                authority: null,
+                authorityObservedAt: null,
+                unknownMutationCount: 0,
+                dailyTradedNotionalMicros: '0',
+                dayStartEquityMicros: broker.account.equityMicros,
+                peakEquityMicros: broker.account.equityMicros,
+              },
+            },
+          },
+          { ...compiled, signalDate: target.sessionDate },
+          { allocationCapitalMicros: broker.account.equityMicros },
+        ),
+      )
+      expect(plannerInput.entryRestriction).toBe('P2_SHADOW_ONLY')
+      const plan = Result.getOrThrow(planTargets(plannerInput))
+      expect(plan).toMatchObject({ status: TargetPlanStatus.NoTrade, intentTargets: [] })
+      expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(plannerInput))))).toEqual(plan)
+    },
+    15000,
+  )
 
   test('admits strong v59 candidates with BUNDLE_L1_L2T10_L3_G2 and enforces 25bp grace anti-chase', async () => {
     // F1 opening basket with shortable hedge (AAPL) and liquid 1m bar admitted and compiled under ShortLiquidityGatePolicyV2
@@ -652,6 +711,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       }),
     )
     expect(f1Target.selectedSymbols).toEqual(['AAPL'])
+    expect(isP2ShadowEntry(f1Target)).toBe(false)
     expect(f1Target.exitPolicy.plans['AAPL']!.levels.source.setup).toBe('XENON_V2D')
     const f1Compiled = Result.getOrThrow(compileJevEntry(f1Target, f1Fixture.snapshot, f1Fixture.snapshot))
     expect(BigInt(f1Compiled.maximumSellQuantityAtoms['AAPL']!)).toBeGreaterThan(0n)
