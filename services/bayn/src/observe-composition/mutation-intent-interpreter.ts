@@ -1,5 +1,6 @@
 import { intentPlanSchemaVersion } from '../execution/contracts'
 import { Duration, Effect, Option, Result } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import { withObservedStage } from '../telemetry'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -455,6 +456,109 @@ type PreparedExpiredEntryRecoveryStep =
       { readonly action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL' } | { readonly _tag: 'Wait' }
     >
 
+type MutationIntentBatchEvent =
+  | {
+      readonly type: 'RECOVERY_SCAN'
+      readonly hasDueRecovery: boolean
+      readonly hasBackoffRecovery: boolean
+      readonly gateBlocked: boolean
+      readonly hasDuePending: boolean
+      readonly hasBackoffPending: boolean
+      readonly preCommitWait: boolean
+    }
+  | { readonly type: 'COMMITTED' }
+  | {
+      readonly type: 'INSPECT_PENDING'
+      readonly drainOpenOrders: boolean
+      readonly profitDeadlineReached: boolean
+      readonly entryBasketFailed: boolean
+      readonly entryPartialFill: boolean
+      readonly entryExpired: boolean
+      readonly boundaryCrossed: boolean
+    }
+  | { readonly type: 'RECOVER_DUE' }
+  | { readonly type: 'SUBMIT_ADMITTED' }
+  | {
+      readonly type: 'FINISH_BATCH'
+      readonly drainOpenOrders: boolean
+      readonly pendingIntentFound: boolean
+      readonly unsuccessfulIntentFound: boolean
+      readonly unsuccessfulAwaitingRecovery: boolean
+      readonly hasDeferredExpiration: boolean
+      readonly phaseCompleted: boolean
+    }
+
+export const mutationIntentBatchMachine = setup({
+  types: { events: {} as MutationIntentBatchEvent },
+  guards: {
+    hasDueRecovery: ({ event }) => event.type === 'RECOVERY_SCAN' && event.hasDueRecovery,
+    hasBackoffRecovery: ({ event }) => event.type === 'RECOVERY_SCAN' && event.hasBackoffRecovery,
+    blockedWithDuePending: ({ event }) => event.type === 'RECOVERY_SCAN' && event.gateBlocked && event.hasDuePending,
+    blockedWithBackoffPending: ({ event }) =>
+      event.type === 'RECOVERY_SCAN' && event.gateBlocked && event.hasBackoffPending,
+    blockedBeforeCommit: ({ event }) => event.type === 'RECOVERY_SCAN' && event.gateBlocked,
+    waitingBeforeCommit: ({ event }) => event.type === 'RECOVERY_SCAN' && event.preCommitWait,
+    shouldCancelPending: ({ event }) =>
+      event.type === 'INSPECT_PENDING' &&
+      (event.drainOpenOrders ||
+        event.profitDeadlineReached ||
+        event.entryBasketFailed ||
+        event.entryPartialFill ||
+        event.entryExpired ||
+        event.boundaryCrossed),
+    drainComplete: ({ event }) => event.type === 'FINISH_BATCH' && event.drainOpenOrders,
+    hasPendingIntents: ({ event }) => event.type === 'FINISH_BATCH' && event.pendingIntentFound,
+    hasUnsuccessfulWaiting: ({ event }) =>
+      event.type === 'FINISH_BATCH' && event.unsuccessfulIntentFound && event.unsuccessfulAwaitingRecovery,
+    hasUnsuccessfulBlock: ({ event }) => event.type === 'FINISH_BATCH' && event.unsuccessfulIntentFound,
+    hasDeferredExpiration: ({ event }) => event.type === 'FINISH_BATCH' && event.hasDeferredExpiration,
+    phaseCompleted: ({ event }) => event.type === 'FINISH_BATCH' && event.phaseCompleted,
+  },
+}).createMachine({
+  id: 'mutationIntentBatch',
+  initial: 'ScanningRecovery',
+  states: {
+    ScanningRecovery: {
+      on: {
+        RECOVERY_SCAN: [
+          { guard: 'hasDueRecovery', target: 'Executing' },
+          { guard: 'hasBackoffRecovery', target: 'Waiting' },
+          { guard: 'blockedWithDuePending', target: 'Executing' },
+          { guard: 'blockedWithBackoffPending', target: 'Waiting' },
+          { guard: 'blockedBeforeCommit', target: 'Blocked' },
+          { guard: 'waitingBeforeCommit', target: 'Waiting' },
+          { target: 'CommittingIntents' },
+        ],
+      },
+    },
+    CommittingIntents: {
+      on: {
+        COMMITTED: 'InspectingBatch',
+      },
+    },
+    InspectingBatch: {
+      on: {
+        INSPECT_PENDING: [{ guard: 'shouldCancelPending', target: 'Executing' }, { target: 'InspectingBatch' }],
+        RECOVER_DUE: 'Executing',
+        SUBMIT_ADMITTED: 'Executing',
+        FINISH_BATCH: [
+          { guard: 'drainComplete', target: 'Completed' },
+          { guard: 'hasPendingIntents', target: 'Waiting' },
+          { guard: 'hasUnsuccessfulWaiting', target: 'Waiting' },
+          { guard: 'hasUnsuccessfulBlock', target: 'Blocked' },
+          { guard: 'hasDeferredExpiration', target: 'Blocked' },
+          { guard: 'phaseCompleted', target: 'Completed' },
+          { target: 'Waiting' },
+        ],
+      },
+    },
+    Executing: { type: 'final' },
+    Waiting: { type: 'final' },
+    Blocked: { type: 'final' },
+    Completed: { type: 'final' },
+  },
+})
+
 export const prepareExpiredEntryCancellation = (
   input: MutationIntentInput,
   cycle: AutonomousCycle,
@@ -479,6 +583,7 @@ export const prepareExpiredEntryCancellation = (
     if (input.authorityGenerationHash !== document.bindings.authorityGenerationHash) return undefined
     const cutoff = yield* Effect.fromResult(boundExecutionSubmissionCutoff(input, cycle, document))
     const preparedIntents = yield* readPreparedExecutionIntents(document)
+    let backoffWait: PreparedExpiredEntryRecoveryStep | undefined
     for (const prepared of preparedIntents) {
       const stored = prepared.stored
       if (
@@ -508,8 +613,10 @@ export const prepareExpiredEntryCancellation = (
         decidePreparedMutationRecovery(stored.intent, prepared.latestSubmit, prepared.latestCancel),
       ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
       if (recovery._tag === 'NoRecovery') continue
-      if (!mutationRecoveryIsDue(recovery.event, observedAt))
-        return { _tag: 'Wait', observedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+      if (!mutationRecoveryIsDue(recovery.event, observedAt)) {
+        backoffWait ??= { _tag: 'Wait', observedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+        continue
+      }
       const action: 'RECOVER_CANCEL' | 'RECOVER_SUBMIT' =
         recovery._tag === 'Recover' && recovery.operation === MutationOperation.Cancel
           ? 'RECOVER_CANCEL'
@@ -583,7 +690,7 @@ export const prepareExpiredEntryCancellation = (
         observedAt,
       }
     }
-    return undefined
+    return backoffWait
   })
 
 export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P extends MutationPreparation>(
@@ -613,9 +720,17 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
     const intentStore = yield* IntentStore
     const mutationStore = yield* MutationStore
     const preparedIntents = yield* readPreparedExecutionIntents(document)
+    let batchState = initialTransition(mutationIntentBatchMachine)[0]
+    const advanceBatch = (event: MutationIntentBatchEvent) => {
+      batchState = getNextSnapshot(mutationIntentBatchMachine, batchState, event)
+      return batchState
+    }
 
     const recoveryObservedAt = yield* dependencies.now
-    let pendingRecovery: { readonly intentId: string; readonly event: MutationEvent } | undefined
+    let dueRecovery: { readonly intentId: string; readonly action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL' } | undefined
+    let hasBackoffRecovery = false
+    let duePendingRecovery: { readonly intentId: string; readonly event: MutationEvent } | undefined
+    let hasBackoffPendingRecovery = false
     for (const prepared of preparedIntents) {
       const existing = prepared.stored
       if (existing === undefined) continue
@@ -623,34 +738,79 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
         decidePreparedMutationRecovery(existing.intent, prepared.latestSubmit, prepared.latestCancel),
       ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
       if (recovery._tag === 'Recover') {
-        return mutationRecoveryIsDue(recovery.event, recoveryObservedAt)
-          ? {
-              _tag: 'Execute',
-              action:
-                recovery.operation === MutationOperation.Submit
-                  ? ('RECOVER_SUBMIT' as const)
-                  : ('RECOVER_CANCEL' as const),
-              intentId: prepared.intent.intentId,
-              observedAt: recoveryObservedAt,
-            }
-          : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+        if (mutationRecoveryIsDue(recovery.event, recoveryObservedAt)) {
+          dueRecovery ??= {
+            intentId: prepared.intent.intentId,
+            action: recovery.operation === MutationOperation.Submit ? 'RECOVER_SUBMIT' : 'RECOVER_CANCEL',
+          }
+        } else {
+          hasBackoffRecovery = true
+        }
+        continue
       }
-      if (recovery._tag === 'ObservePending' && pendingRecovery === undefined) {
-        pendingRecovery = { intentId: prepared.intent.intentId, event: recovery.event }
+      if (recovery._tag === 'ObservePending') {
+        if (mutationRecoveryIsDue(recovery.event, recoveryObservedAt)) {
+          duePendingRecovery ??= { intentId: prepared.intent.intentId, event: recovery.event }
+        } else {
+          hasBackoffPendingRecovery = true
+        }
       }
     }
 
-    if (!drainOpenOrders && generationIsSuperseded) {
-      if (pendingRecovery !== undefined) {
-        return mutationRecoveryIsDue(pendingRecovery.event, recoveryObservedAt)
-          ? {
-              _tag: 'Execute',
-              action: 'RECOVER_SUBMIT',
-              intentId: pendingRecovery.intentId,
-              observedAt: recoveryObservedAt,
-            }
-          : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+    if (dueRecovery !== undefined || hasBackoffRecovery) {
+      const scanned = advanceBatch({
+        type: 'RECOVERY_SCAN',
+        hasDueRecovery: dueRecovery !== undefined,
+        hasBackoffRecovery,
+        gateBlocked: false,
+        hasDuePending: duePendingRecovery !== undefined,
+        hasBackoffPending: hasBackoffPendingRecovery,
+        preCommitWait: false,
+      })
+      if (scanned.matches('Executing') && dueRecovery !== undefined) {
+        return {
+          _tag: 'Execute',
+          action: dueRecovery.action,
+          intentId: dueRecovery.intentId,
+          observedAt: recoveryObservedAt,
+        }
       }
+      return { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+    }
+
+    const resolvePendingRecoveryOnGate = (): PreparedMutationCycleStep | undefined => {
+      if (duePendingRecovery === undefined && !hasBackoffPendingRecovery) return undefined
+      const scanned = advanceBatch({
+        type: 'RECOVERY_SCAN',
+        hasDueRecovery: false,
+        hasBackoffRecovery: false,
+        gateBlocked: true,
+        hasDuePending: duePendingRecovery !== undefined,
+        hasBackoffPending: hasBackoffPendingRecovery,
+        preCommitWait: false,
+      })
+      return scanned.matches('Executing') && duePendingRecovery !== undefined
+        ? {
+            _tag: 'Execute',
+            action: 'RECOVER_SUBMIT',
+            intentId: duePendingRecovery.intentId,
+            observedAt: recoveryObservedAt,
+          }
+        : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+    }
+
+    if (!drainOpenOrders && generationIsSuperseded) {
+      const pendingStep = resolvePendingRecoveryOnGate()
+      if (pendingStep !== undefined) return pendingStep
+      advanceBatch({
+        type: 'RECOVERY_SCAN',
+        hasDueRecovery: false,
+        hasBackoffRecovery: false,
+        gateBlocked: true,
+        hasDuePending: false,
+        hasBackoffPending: false,
+        preCommitWait: false,
+      })
       return {
         _tag: 'Block',
         reason: CycleTerminalReason.ProvenanceMismatch,
@@ -660,30 +820,14 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
 
     const policyValidation = validateCurrentMutationPolicy(policy, document)
     if (!drainOpenOrders && Result.isFailure(policyValidation)) {
-      if (pendingRecovery !== undefined) {
-        return mutationRecoveryIsDue(pendingRecovery.event, recoveryObservedAt)
-          ? {
-              _tag: 'Execute',
-              action: 'RECOVER_SUBMIT',
-              intentId: pendingRecovery.intentId,
-              observedAt: recoveryObservedAt,
-            }
-          : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
-      }
+      const pendingStep = resolvePendingRecoveryOnGate()
+      if (pendingStep !== undefined) return pendingStep
       return yield* policyValidation.failure
     }
 
     if (preparedIntents.some(({ stored }) => stored?.intent.state === IntentState.Planned)) {
-      if (pendingRecovery !== undefined) {
-        return mutationRecoveryIsDue(pendingRecovery.event, recoveryObservedAt)
-          ? {
-              _tag: 'Execute',
-              action: 'RECOVER_SUBMIT',
-              intentId: pendingRecovery.intentId,
-              observedAt: recoveryObservedAt,
-            }
-          : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
-      }
+      const pendingStep = resolvePendingRecoveryOnGate()
+      if (pendingStep !== undefined) return pendingStep
       return yield* mutationRunnerError({
         message: 'durable planned execution intent violates atomic approval persistence',
         cause: undefined,
@@ -692,16 +836,8 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
     }
     const uncommittedIntents = preparedIntents.filter((prepared) => prepared.stored === undefined)
     if (!drainOpenOrders && uncommittedIntents.length > 0) {
-      if (pendingRecovery !== undefined) {
-        return mutationRecoveryIsDue(pendingRecovery.event, recoveryObservedAt)
-          ? {
-              _tag: 'Execute',
-              action: 'RECOVER_SUBMIT',
-              intentId: pendingRecovery.intentId,
-              observedAt: recoveryObservedAt,
-            }
-          : { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
-      }
+      const pendingStep = resolvePendingRecoveryOnGate()
+      if (pendingStep !== undefined) return pendingStep
       if (
         preparedIntents.some((prepared) => prepared.latestSubmit !== undefined || prepared.latestCancel !== undefined)
       ) {
@@ -769,8 +905,26 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       }
     }
     if (!allowSubmit && !drainOpenOrders && uncommittedIntents.length > 0) {
+      advanceBatch({
+        type: 'RECOVERY_SCAN',
+        hasDueRecovery: false,
+        hasBackoffRecovery: false,
+        gateBlocked: false,
+        hasDuePending: false,
+        hasBackoffPending: false,
+        preCommitWait: true,
+      })
       return { _tag: 'Wait', observedAt: recoveryObservedAt, waitReason: 'SUBMISSION_NOT_ALLOWED' }
     }
+    advanceBatch({
+      type: 'RECOVERY_SCAN',
+      hasDueRecovery: false,
+      hasBackoffRecovery: false,
+      gateBlocked: false,
+      hasDuePending: false,
+      hasBackoffPending: false,
+      preCommitWait: false,
+    })
     const profitTarget =
       document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? document.strategyDecision : undefined
     const profitHoldingDeadlineAt = yield* Effect.fromResult(jevProfitTargetHoldingDeadlineAt(profitTarget)).pipe(
@@ -845,6 +999,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
     const facts = yield* dependencies
       .readFacts({ input, preparation, policy, cycle, document, reconcile })
       .pipe(withObservedStage('bayn.execution.intent.reconcile'))
+    advanceBatch({ type: 'COMMITTED' })
     if (
       document.bindings.snapshotContentHash !== facts.snapshot.contentHash ||
       document.bindings.snapshotFinalizedAt !== facts.snapshot.finalizedAt
@@ -965,16 +1120,25 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
           if (observation._tag === 'StableOpen') {
             const partialFillObserved =
               symbolHasOpenPosition(record.intent.symbol) || BigInt(observation.order.filledQuantityAtoms) > 0n
-            if (
-              drainOpenOrders ||
-              (profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt) ||
-              (mutationPhase === 'ENTRY' &&
+            const entryBasketFailed =
+              entryHasTerminalUnsuccessfulIntent || (mutationPhase === 'ENTRY' && unsuccessfulIntentFound)
+            const immediateCancel = advanceBatch({
+              type: 'INSPECT_PENDING',
+              drainOpenOrders,
+              profitDeadlineReached:
+                profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt,
+              entryBasketFailed,
+              entryPartialFill:
+                mutationPhase === 'ENTRY' &&
                 (record.intent.side === OrderSide.Buy || record.intent.protection?._tag === 'EquityShortBracket') &&
-                partialFillObserved) ||
-              (allowSubmit &&
+                partialFillObserved,
+              entryExpired:
+                allowSubmit &&
                 facts.evaluatedAt >=
-                  executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt))
-            ) {
+                  executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt),
+              boundaryCrossed: false,
+            })
+            if (immediateCancel.matches('Executing')) {
               return {
                 _tag: 'Execute',
                 action: 'CANCEL',
@@ -1110,6 +1274,23 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               )
             ) {
               const observedAt = yield* dependencies.now
+              if (observedAt >= profitHoldingDeadlineAt) {
+                advanceBatch({
+                  type: 'INSPECT_PENDING',
+                  drainOpenOrders: false,
+                  profitDeadlineReached: true,
+                  entryBasketFailed: false,
+                  entryPartialFill: false,
+                  entryExpired: false,
+                  boundaryCrossed: false,
+                })
+                return {
+                  _tag: 'Execute',
+                  action: 'CANCEL',
+                  intentId: prepared.intent.intentId,
+                  observedAt,
+                }
+              }
               const freshUntil = jevBrokerEvidenceFreshUntilMs(state)
               const budgetMs = Math.max(
                 0,
@@ -1167,7 +1348,34 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                     }),
                   ),
                 )
+                const checkedAt = yield* dependencies.now
+                if (checkedAt >= profitHoldingDeadlineAt) {
+                  advanceBatch({
+                    type: 'INSPECT_PENDING',
+                    drainOpenOrders: false,
+                    profitDeadlineReached: true,
+                    entryBasketFailed: false,
+                    entryPartialFill: false,
+                    entryExpired: false,
+                    boundaryCrossed: false,
+                  })
+                  return {
+                    _tag: 'Execute',
+                    action: 'CANCEL',
+                    intentId: prepared.intent.intentId,
+                    observedAt: checkedAt,
+                  }
+                }
                 if (Option.isSome(stop) && stop.value !== undefined) {
+                  advanceBatch({
+                    type: 'INSPECT_PENDING',
+                    drainOpenOrders: false,
+                    profitDeadlineReached: false,
+                    entryBasketFailed: false,
+                    entryPartialFill: false,
+                    entryExpired: false,
+                    boundaryCrossed: true,
+                  })
                   return {
                     _tag: 'Execute',
                     action: 'CANCEL',
@@ -1208,7 +1416,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               }
         case 'Submit': {
           if (drainOpenOrders) continue
-          if (entryHasTerminalUnsuccessfulIntent) continue
+          if (entryHasTerminalUnsuccessfulIntent || (mutationPhase === 'ENTRY' && unsuccessfulIntentFound)) continue
           const submitExpiresAt = executionSubmitExpiresAt(
             submissionCutoffAt,
             prepared.riskBinding.evaluation.decision.expiresAt,
@@ -1256,6 +1464,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
           ).pipe(
             Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
           )
+          advanceBatch({ type: 'SUBMIT_ADMITTED' })
           return {
             _tag: 'Execute',
             action: 'SUBMIT',
@@ -1266,6 +1475,35 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
         }
       }
     }
+
+    const recoveryDeadline = input.mutationPhase === 'CLOSE' ? input.executionCycleCloseExpiresAt : submissionCutoffAt
+    const unsuccessfulAwaitingRecovery =
+      unsuccessfulIntentFound &&
+      (hasFilledIntent || (input.mutationPhase === 'CLOSE' && hasOpenPosition)) &&
+      recoveryDeadline !== undefined &&
+      facts.evaluatedAt < recoveryDeadline
+
+    const completion =
+      drainOpenOrders || pendingIntentFound || unsuccessfulIntentFound || deferredExpiration !== undefined
+        ? undefined
+        : decideExecutionPhaseCompletion(mutationPhase, document.createdAt, terminalEvidence, {
+            status: facts.reconciliation.brokerState.reconciliation.status,
+            reconciledAt: facts.reconciliation.brokerState.reconciliation.reconciledAt,
+            accountingExact: facts.reconciliation.report.metrics.accountingExact,
+            unknownMutationCount: facts.reconciliation.riskContext.unknownMutationCount,
+            unknownOrderCount: facts.reconciliation.brokerState.unknownOrderCount,
+            openPositionCount: countOpenPositions(scopedPositions),
+          })
+
+    advanceBatch({
+      type: 'FINISH_BATCH',
+      drainOpenOrders,
+      pendingIntentFound,
+      unsuccessfulIntentFound,
+      unsuccessfulAwaitingRecovery,
+      hasDeferredExpiration: deferredExpiration !== undefined,
+      phaseCompleted: completion?._tag === 'Complete',
+    })
 
     if (drainOpenOrders) return { _tag: 'Complete', observedAt: facts.evaluatedAt }
 
@@ -1286,12 +1524,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
     }
 
     if (unsuccessfulIntentFound) {
-      const recoveryDeadline = input.mutationPhase === 'CLOSE' ? input.executionCycleCloseExpiresAt : submissionCutoffAt
-      if (
-        (hasFilledIntent || (input.mutationPhase === 'CLOSE' && hasOpenPosition)) &&
-        recoveryDeadline !== undefined &&
-        facts.evaluatedAt < recoveryDeadline
-      ) {
+      if (unsuccessfulAwaitingRecovery) {
         return { _tag: 'Wait', observedAt: facts.evaluatedAt, waitReason: 'intent-unsuccessful' }
       }
       return {
@@ -1309,15 +1542,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       }
     }
 
-    const completion = decideExecutionPhaseCompletion(mutationPhase, document.createdAt, terminalEvidence, {
-      status: facts.reconciliation.brokerState.reconciliation.status,
-      reconciledAt: facts.reconciliation.brokerState.reconciliation.reconciledAt,
-      accountingExact: facts.reconciliation.report.metrics.accountingExact,
-      unknownMutationCount: facts.reconciliation.riskContext.unknownMutationCount,
-      unknownOrderCount: facts.reconciliation.brokerState.unknownOrderCount,
-      openPositionCount: countOpenPositions(scopedPositions),
-    })
-    return completion._tag === 'Complete'
+    return completion?._tag === 'Complete'
       ? { _tag: 'Complete', observedAt: facts.evaluatedAt }
-      : { _tag: 'Wait', observedAt: facts.evaluatedAt, waitReason: completion.reason }
+      : { _tag: 'Wait', observedAt: facts.evaluatedAt, waitReason: completion?.reason ?? 'COMPLETION_EVIDENCE_PENDING' }
   })

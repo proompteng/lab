@@ -139,7 +139,6 @@ const writeReconciliation = (
         return cut
       }),
     )
-    yield* Effect.fromResult(requireSnapshotTradingDate(snapshot, yield* now))
     const decision: ReconciliationWriteDecision = {
       snapshot,
       unknownOrderCount: snapshot.orders.filter((order) => order.intentId === undefined).length,

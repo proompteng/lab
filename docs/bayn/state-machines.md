@@ -125,6 +125,65 @@ stateDiagram-v2
     Finish --> [*]
 ```
 
+### Recovery driver pass phase
+
+[Machine source](../../services/bayn/src/observe-composition/recovery-driver.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> ConfirmingCancellation: BEGIN_PASS / clearInterrupt
+    Idle --> Idle: CONSUME_TIMEOUT / clearInterrupt
+    ConfirmingCancellation --> ReadingUnfinished: UNFINISHED_STEP
+    ConfirmingCancellation --> ComputingDeadline: COMPUTE_DEADLINE
+    ConfirmingCancellation --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ConfirmingCancellation --> Idle: RESET / clearInterrupt
+    ReadingUnfinished --> ExecutingProtectionRelease: PROTECTION_RELEASE_STEP
+    ReadingUnfinished --> ComputingDeadline: COMPUTE_DEADLINE
+    ReadingUnfinished --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ReadingUnfinished --> Idle: RESET / clearInterrupt
+    ExecutingProtectionRelease --> ContainingExpiredEntry: EXPIRED_ENTRY_STEP
+    ExecutingProtectionRelease --> ComputingDeadline: COMPUTE_DEADLINE
+    ExecutingProtectionRelease --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ExecutingProtectionRelease --> Idle: RESET / clearInterrupt
+    ContainingExpiredEntry --> PreflightReconciling: PREFLIGHT_STEP
+    ContainingExpiredEntry --> ComputingDeadline: COMPUTE_DEADLINE
+    ContainingExpiredEntry --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ContainingExpiredEntry --> Idle: RESET / clearInterrupt
+    PreflightReconciling --> AdvancingCycles: ADVANCE_CYCLES_STEP
+    PreflightReconciling --> ComputingDeadline: COMPUTE_DEADLINE
+    PreflightReconciling --> Idle: INTERRUPT / recordPreflightInterrupt
+    PreflightReconciling --> Idle: RESET / clearInterrupt
+    AdvancingCycles --> ComputingDeadline: COMPUTE_DEADLINE
+    AdvancingCycles --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    AdvancingCycles --> Idle: RESET / clearInterrupt
+    ComputingDeadline --> Idle: INTERRUPT / recordNonPreflightInterrupt
+    ComputingDeadline --> Idle: RESET / clearInterrupt
+```
+
+### Reconciliation preparation cache
+
+[Machine source](../../services/bayn/src/observe-composition/recovery-driver.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Empty
+    Empty --> PreflightFresh: SEED_PREFLIGHT / storeCached
+    Empty --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    Empty --> Invalidated: REFRESH_FAILED / clearCached
+    PreflightFresh --> ConfirmedFresh: CONSUME_PREFLIGHT [authorityMatches]
+    PreflightFresh --> Invalidated: CONSUME_PREFLIGHT / clearCached
+    PreflightFresh --> ConfirmedFresh: USE_FOR_PRICING
+    PreflightFresh --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    PreflightFresh --> Invalidated: REFRESH_FAILED / clearCached
+    PreflightFresh --> Invalidated: INVALIDATE / clearCached
+    ConfirmedFresh --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    ConfirmedFresh --> Invalidated: REFRESH_FAILED / clearCached
+    ConfirmedFresh --> Invalidated: INVALIDATE / clearCached
+    Invalidated --> ConfirmedFresh: REFRESH_SUCCEEDED / storeCached
+    Invalidated --> Invalidated: REFRESH_FAILED / clearCached
+```
+
 ### Execution intent
 
 [Machine source](../../services/bayn/src/execution/intents/lifecycle.ts)
@@ -234,6 +293,38 @@ stateDiagram-v2
     Rejected --> [*]
     Denied --> [*]
     Unresolved --> [*]
+```
+
+### Mutation intent batch
+
+[Machine source](../../services/bayn/src/observe-composition/mutation-intent-interpreter.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ScanningRecovery
+    ScanningRecovery --> Executing: RECOVERY_SCAN [hasDueRecovery]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [hasBackoffRecovery]
+    ScanningRecovery --> Executing: RECOVERY_SCAN [blockedWithDuePending]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [blockedWithBackoffPending]
+    ScanningRecovery --> Blocked: RECOVERY_SCAN [blockedBeforeCommit]
+    ScanningRecovery --> Waiting: RECOVERY_SCAN [waitingBeforeCommit]
+    ScanningRecovery --> CommittingIntents: RECOVERY_SCAN
+    CommittingIntents --> InspectingBatch: COMMITTED
+    InspectingBatch --> Executing: INSPECT_PENDING [shouldCancelPending]
+    InspectingBatch --> InspectingBatch: INSPECT_PENDING
+    InspectingBatch --> Executing: RECOVER_DUE
+    InspectingBatch --> Executing: SUBMIT_ADMITTED
+    InspectingBatch --> Completed: FINISH_BATCH [drainComplete]
+    InspectingBatch --> Waiting: FINISH_BATCH [hasPendingIntents]
+    InspectingBatch --> Waiting: FINISH_BATCH [hasUnsuccessfulWaiting]
+    InspectingBatch --> Blocked: FINISH_BATCH [hasUnsuccessfulBlock]
+    InspectingBatch --> Blocked: FINISH_BATCH [hasDeferredExpiration]
+    InspectingBatch --> Completed: FINISH_BATCH [phaseCompleted]
+    InspectingBatch --> Waiting: FINISH_BATCH
+    Executing --> [*]
+    Waiting --> [*]
+    Blocked --> [*]
+    Completed --> [*]
 ```
 
 ### Position protection
@@ -491,6 +582,81 @@ stateDiagram-v2
     readback_shape --> [*]
 ```
 
+### Protection cancel
+
+[Machine source](../../services/bayn/src/execution/runtime-program.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Admitting
+    Admitting --> NotEligible: NOT_ELIGIBLE
+    Admitting --> AcceptedDurable: ACCEPTED_DURABLE
+    Admitting --> CancelingBroker: NEW_COMMAND
+    Admitting --> VerifyingWorkingOrder: VERIFY_WORKING_ORDER
+    Admitting --> PendingUnknown: PENDING_UNKNOWN
+    VerifyingWorkingOrder --> Readmitting: READBACK_SUCCEEDED
+    VerifyingWorkingOrder --> PendingUnknown: READBACK_FAILED
+    Readmitting --> NotEligible: NOT_ELIGIBLE
+    Readmitting --> AcceptedDurable: ACCEPTED_DURABLE
+    Readmitting --> CancelingBroker: NEW_COMMAND
+    Readmitting --> PendingUnknown: PENDING_UNKNOWN
+    CancelingBroker --> RecordingReceipt: CANCEL_RETURNED
+    CancelingBroker --> Failed: CANCEL_FAILED
+    RecordingReceipt --> AcceptedFresh: RECEIPT_ACCEPTED
+    RecordingReceipt --> PendingUnknown: RECEIPT_PENDING_UNKNOWN
+    RecordingReceipt --> Failed: RECEIPT_FAILED
+    NotEligible --> [*]
+    AcceptedDurable --> [*]
+    AcceptedFresh --> [*]
+    PendingUnknown --> [*]
+    Failed --> [*]
+```
+
+### Stop replace transaction
+
+[Machine source](../../services/bayn/src/broker/alpaca/client.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ValidatingRequest
+    ValidatingRequest --> PatchingStop: REQUEST_VALID
+    ValidatingRequest --> Failed: FAILED
+    PatchingStop --> ReadingBackLineage: PATCH_ACCEPTED
+    PatchingStop --> Failed: FAILED
+    ReadingBackLineage --> VerifyingLineage: READBACK_COMPLETED
+    ReadingBackLineage --> Failed: FAILED
+    VerifyingLineage --> Replaced: LINEAGE_VERIFIED
+    VerifyingLineage --> Failed: FAILED
+    Replaced --> [*]
+    Failed --> [*]
+```
+
+### Writer fence transaction
+
+[Machine source](../../services/bayn/src/execution/writer-fence.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> AcquiringPermit
+    AcquiringPermit --> ReservingConnection: PERMIT_ACQUIRED
+    AcquiringPermit --> Closed: FAILED
+    ReservingConnection --> Beginning: CONNECTION_RESERVED
+    ReservingConnection --> Closed: FAILED
+    Beginning --> AcquiringAdvisoryLock: BEGAN
+    Beginning --> RollingBack: BEGIN_INTERRUPTED
+    Beginning --> Closed: BEGIN_FAILED
+    AcquiringAdvisoryLock --> Executing: LOCK_ACQUIRED
+    AcquiringAdvisoryLock --> RollingBack: FAILED
+    Executing --> SavepointFinalizing: FINALIZE
+    Executing --> Committing: COMMIT
+    Executing --> RollingBack: FAILED
+    SavepointFinalizing --> Committing: COMMIT
+    SavepointFinalizing --> RollingBack: FAILED
+    Committing --> Closed: DONE
+    RollingBack --> Closed: DONE
+    Closed --> [*]
+```
+
 ### Execution controller
 
 [Machine source](../../services/bayn/src/execution/controller.ts)
@@ -605,6 +771,37 @@ stateDiagram-v2
     ReplayGrant --> [*]
 ```
 
+### Runtime authority driver
+
+[Machine source](../../services/bayn/src/composition/generation-cycle.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Rebinding
+    ObserveHeld --> Rebinding: AUTHORITY_CHANGED
+    ObserveHeld --> ObserveHeld: HOLD_CONFIRMED
+    ObserveActive --> Rebinding: AUTHORITY_CHANGED
+    ObserveActive --> Rearming: REARM
+    ExecutionMutation --> Rebinding: RESTRICTED_OR_CHANGED
+    ExecutionMutation --> ExecutionMutation: HELD
+    ExecutionMutation --> ExecutionMutation: CONTINUE
+    ExecutionCloseOnly --> SettlingTerminalGeneration: BEGIN_SETTLEMENT
+    ExecutionCloseOnly --> Rebinding: AUTHORITY_CHANGED
+    ExecutionCloseOnly --> ExecutionCloseOnly: HELD
+    SettlingTerminalGeneration --> Rebinding: SETTLED_AND_ROLLED_OVER
+    SettlingTerminalGeneration --> ExecutionCloseOnly: SETTLEMENT_WAITING
+    SettlingTerminalGeneration --> ExecutionCloseOnly: HELD
+    Rebinding --> Rearming: REARM
+    Rebinding --> ObserveHeld: BOUND_OBSERVE_HELD
+    Rebinding --> ObserveActive: BOUND_OBSERVE_ACTIVE
+    Rebinding --> ExecutionMutation: BOUND_EXECUTION_MUTATION
+    Rebinding --> ExecutionCloseOnly: BOUND_EXECUTION_CLOSE_ONLY
+    Rebinding --> Rebinding: REBIND_FAILED
+    Rearming --> ExecutionMutation: REARMED_EXECUTION_MUTATION
+    Rearming --> ExecutionCloseOnly: DEFERRED_CLOSE_ONLY
+    Rearming --> Rebinding: REARM_FAILED
+```
+
 ### Broker connection
 
 [Machine source](../../services/bayn/src/broker/connection.ts)
@@ -646,4 +843,28 @@ stateDiagram-v2
     Reconciling --> RestrictAuthority: PASS_FAILED
     PreserveAuthority --> [*]
     RestrictAuthority --> [*]
+```
+
+### Reconciliation pass
+
+[Machine source](../../services/bayn/src/simulation-reconciliation/broker-reconciler-program.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ReadingSnapshot
+    ReadingSnapshot --> Persisting: SNAPSHOT_READ
+    ReadingSnapshot --> Failed: FAILED
+    Persisting --> CheckingRollover: COMMITTED
+    Persisting --> RetryingPreCommitRollover: TRADING_DAY_CHANGED
+    Persisting --> Failed: FAILED
+    CheckingRollover --> Completed: SAME_DAY
+    CheckingRollover --> RetryingPostCommitRollover: DAY_ROLLED_OVER
+    CheckingRollover --> Failed: FAILED
+    RetryingPreCommitRollover --> Completed: RETRY_SUCCEEDED
+    RetryingPreCommitRollover --> Failed: FAILED
+    RetryingPostCommitRollover --> Completed: RETRY_SUCCEEDED
+    RetryingPostCommitRollover --> Completed: RETRY_TRADING_DAY_CHANGED
+    RetryingPostCommitRollover --> Failed: FAILED
+    Completed --> [*]
+    Failed --> [*]
 ```

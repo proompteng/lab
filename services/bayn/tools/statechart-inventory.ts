@@ -1,12 +1,15 @@
 import type { AnyStateMachine } from 'xstate'
 
+import { stopReplaceTransactionMachine } from '@/src/broker/alpaca/client'
 import { brokerConnectionMachine } from '@/src/broker/connection'
+import { runtimeAuthorityDriverMachine } from '@/src/composition/generation-cycle'
 import { cyclePassMachine } from '@/src/cycle/runner/pass-continuation'
 import { cycleRecoveryMachine } from '@/src/cycle/runner/recovery-selection'
 import { cycleMachine } from '@/src/cycle/transitions'
 import { brokerStateCacheMachine } from '@/src/execution/broker-state-cache'
 import { mutationPermissionMachine } from '@/src/execution/mutations/decisions'
-import { submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { protectionCancelMachine, submitTransmissionMachine } from '@/src/execution/runtime-program'
+import { writerFenceTransactionMachine } from '@/src/execution/writer-fence'
 import { authorityGenerationMachine } from '@/src/execution/capital-grant-algebra'
 import { executionControllerMachine } from '@/src/execution/controller'
 import { controllerStatusMachine } from '@/src/execution/controller-status'
@@ -21,17 +24,26 @@ import {
   bracketLegStateMachine,
   multiSymbolProtectionCoordinatorMachine,
 } from '@/src/observe-composition/multi-symbol-protection-machine'
+import { mutationIntentBatchMachine } from '@/src/observe-composition/mutation-intent-interpreter'
 import { preparedMutationMachine } from '@/src/observe-composition/mutation-lifecycle'
+import {
+  reconciliationPreparationCacheMachine,
+  recoveryDriverPassMachine,
+} from '@/src/observe-composition/recovery-driver'
 import { capitalProjectionMachine, runtimeHealthMachine } from '@/src/runtime-state'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
+import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
 
 export const documentedCharts: readonly (readonly [string, string, AnyStateMachine])[] = [
   ['Autonomous cycle', 'cycle/transitions.ts', cycleMachine],
   ['Cycle pass progress', 'cycle/runner/pass-continuation.ts', cyclePassMachine],
   ['Cycle crash recovery', 'cycle/runner/recovery-selection.ts', cycleRecoveryMachine],
+  ['Recovery driver pass phase', 'observe-composition/recovery-driver.ts', recoveryDriverPassMachine],
+  ['Reconciliation preparation cache', 'observe-composition/recovery-driver.ts', reconciliationPreparationCacheMachine],
   ['Execution intent', 'execution/intents/lifecycle.ts', executionIntentMachine],
   ['Mutation ledger', 'execution/mutations/lifecycle.ts', mutationLedgerMachine],
   ['Prepared mutation recovery and dispatch', 'observe-composition/mutation-lifecycle.ts', preparedMutationMachine],
+  ['Mutation intent batch', 'observe-composition/mutation-intent-interpreter.ts', mutationIntentBatchMachine],
   ['Position protection', 'execution/position-protection.ts', positionProtectionMachine],
   [
     'Multi-symbol protection coordinator',
@@ -43,14 +55,19 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Bound execution cycle phase', 'observe-composition/cycle-scheduler-machines.ts', boundCyclePhaseMachine],
   ['Multi-cycle recovery scheduler', 'observe-composition/cycle-scheduler-machines.ts', multiCycleSchedulerMachine],
   ['Protection release proof', 'execution/protection-release.ts', protectionReleaseMachine],
+  ['Protection cancel', 'execution/runtime-program.ts', protectionCancelMachine],
+  ['Stop replace transaction', 'broker/alpaca/client.ts', stopReplaceTransactionMachine],
+  ['Writer fence transaction', 'execution/writer-fence.ts', writerFenceTransactionMachine],
   ['Execution controller', 'execution/controller.ts', executionControllerMachine],
   ['Controller wake scheduling', 'execution/controller-wake.ts', controllerWakeMachine],
   ['Controller status readback', 'execution/controller-status.ts', controllerStatusMachine],
   ['Runtime health', 'runtime-state.ts', runtimeHealthMachine],
   ['Capital readback projection', 'runtime-state.ts', capitalProjectionMachine],
   ['Durable authority generation', 'execution/capital-grant-algebra.ts', authorityGenerationMachine],
+  ['Runtime authority driver', 'composition/generation-cycle.ts', runtimeAuthorityDriverMachine],
   ['Broker connection', 'broker/connection.ts', brokerConnectionMachine],
   ['Broker failure containment', 'simulation-reconciliation/broker-containment.ts', brokerContainmentMachine],
+  ['Reconciliation pass', 'simulation-reconciliation/broker-reconciler-program.ts', reconciliationPassMachine],
 ]
 
 export const baynMachines: readonly AnyStateMachine[] = [

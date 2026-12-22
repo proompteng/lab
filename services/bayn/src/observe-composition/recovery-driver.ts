@@ -6,7 +6,8 @@ import { continuousExecutionPolicy } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../operation-timeout'
 import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } from '../telemetry'
-import { Clock, Duration, Effect, Exit, Ref, Result, Semaphore } from 'effect'
+import { Cause, Clock, Duration, Effect, Exit, Ref, Result, Semaphore } from 'effect'
+import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 import type { AutonomousCycleStartupInput } from '../app'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
 import { unusedEntryExpiresAt } from '../cycle/entry-admission'
@@ -152,6 +153,166 @@ export const sourceWaitReconciliationVersion = (
   }
 }
 
+type PreparationCacheContext = {
+  readonly cached: ReconciliationPassResult | undefined
+}
+
+type PreparationCacheEvent =
+  | { readonly type: 'SEED_PREFLIGHT'; readonly result: ReconciliationPassResult }
+  | { readonly type: 'CONSUME_PREFLIGHT'; readonly authority: AuthorityState }
+  | { readonly type: 'USE_FOR_PRICING' }
+  | { readonly type: 'REFRESH_SUCCEEDED'; readonly result: ReconciliationPassResult }
+  | { readonly type: 'REFRESH_FAILED' }
+  | { readonly type: 'INVALIDATE' }
+
+export const reconciliationPreparationCacheMachine = setup({
+  types: { context: {} as PreparationCacheContext, events: {} as PreparationCacheEvent },
+  guards: {
+    authorityMatches: ({ context, event }) =>
+      event.type === 'CONSUME_PREFLIGHT' &&
+      context.cached !== undefined &&
+      context.cached.riskContext.authority?.generationHash === event.authority.generationHash &&
+      context.cached.riskContext.authority.version === event.authority.version,
+  },
+  actions: {
+    storeCached: assign({
+      cached: ({ context, event }) =>
+        event.type === 'SEED_PREFLIGHT' || event.type === 'REFRESH_SUCCEEDED' ? event.result : context.cached,
+    }),
+    clearCached: assign({ cached: () => undefined }),
+  },
+}).createMachine({
+  id: 'reconciliationPreparationCache',
+  context: { cached: undefined },
+  initial: 'Empty',
+  states: {
+    Empty: {
+      on: {
+        SEED_PREFLIGHT: { target: 'PreflightFresh', actions: 'storeCached' },
+        REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
+        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
+      },
+    },
+    PreflightFresh: {
+      on: {
+        CONSUME_PREFLIGHT: [
+          { guard: 'authorityMatches', target: 'ConfirmedFresh' },
+          { target: 'Invalidated', actions: 'clearCached' },
+        ],
+        USE_FOR_PRICING: { target: 'ConfirmedFresh' },
+        REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
+        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
+        INVALIDATE: { target: 'Invalidated', actions: 'clearCached' },
+      },
+    },
+    ConfirmedFresh: {
+      on: {
+        REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
+        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
+        INVALIDATE: { target: 'Invalidated', actions: 'clearCached' },
+      },
+    },
+    Invalidated: {
+      on: {
+        REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
+        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
+      },
+    },
+  },
+})
+
+type RecoveryDriverPassContext = {
+  readonly interruptedInPreflight: boolean
+}
+
+type RecoveryDriverPassEvent =
+  | { readonly type: 'BEGIN_PASS' }
+  | { readonly type: 'UNFINISHED_STEP' }
+  | { readonly type: 'PROTECTION_RELEASE_STEP' }
+  | { readonly type: 'EXPIRED_ENTRY_STEP' }
+  | { readonly type: 'PREFLIGHT_STEP' }
+  | { readonly type: 'ADVANCE_CYCLES_STEP' }
+  | { readonly type: 'COMPUTE_DEADLINE' }
+  | { readonly type: 'INTERRUPT' }
+  | { readonly type: 'RESET' }
+  | { readonly type: 'CONSUME_TIMEOUT' }
+
+export const recoveryDriverPassMachine = setup({
+  types: { context: {} as RecoveryDriverPassContext, events: {} as RecoveryDriverPassEvent },
+  actions: {
+    clearInterrupt: assign({ interruptedInPreflight: () => false }),
+    recordPreflightInterrupt: assign({ interruptedInPreflight: () => true }),
+    recordNonPreflightInterrupt: assign({ interruptedInPreflight: () => false }),
+  },
+}).createMachine({
+  id: 'recoveryDriverPass',
+  context: { interruptedInPreflight: false },
+  initial: 'Idle',
+  states: {
+    Idle: {
+      on: {
+        BEGIN_PASS: { target: 'ConfirmingCancellation', actions: 'clearInterrupt' },
+        CONSUME_TIMEOUT: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    ConfirmingCancellation: {
+      on: {
+        UNFINISHED_STEP: { target: 'ReadingUnfinished' },
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    ReadingUnfinished: {
+      on: {
+        PROTECTION_RELEASE_STEP: { target: 'ExecutingProtectionRelease' },
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    ExecutingProtectionRelease: {
+      on: {
+        EXPIRED_ENTRY_STEP: { target: 'ContainingExpiredEntry' },
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    ContainingExpiredEntry: {
+      on: {
+        PREFLIGHT_STEP: { target: 'PreflightReconciling' },
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    PreflightReconciling: {
+      on: {
+        ADVANCE_CYCLES_STEP: { target: 'AdvancingCycles' },
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    AdvancingCycles: {
+      on: {
+        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+    ComputingDeadline: {
+      on: {
+        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
+        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+      },
+    },
+  },
+})
+
+const MAX_TIMED_EXIT_TRACKS = 64
+
 /** Owned by one serialized pass, discarded before its post-mutation continuation. */
 export const reconciliationForPreparation = <R>(
   initial: ReconciliationPassResult | undefined,
@@ -160,37 +321,52 @@ export const reconciliationForPreparation = <R>(
   maximumAgeMs: number,
 ) =>
   Effect.gen(function* () {
-    const previous = yield* Ref.make(initial)
-    const preflightAvailable = yield* Ref.make(initial !== undefined)
+    const baseSnapshot = initialTransition(reconciliationPreparationCacheMachine)[0]
+    const initialSnapshot =
+      initial === undefined
+        ? baseSnapshot
+        : getNextSnapshot(reconciliationPreparationCacheMachine, baseSnapshot, {
+            type: 'SEED_PREFLIGHT',
+            result: initial,
+          })
+    const state = yield* Ref.make<SnapshotFrom<typeof reconciliationPreparationCacheMachine>>(initialSnapshot)
+    const send = (event: PreparationCacheEvent) =>
+      Ref.updateAndGet(state, (current) => getNextSnapshot(reconciliationPreparationCacheMachine, current, event))
     const refreshAndRemember = refresh.pipe(
-      Effect.tap((facts) => Ref.set(previous, facts)),
-      Effect.tap(() => Ref.set(preflightAvailable, false)),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? send({ type: 'REFRESH_SUCCEEDED', result: exit.value })
+          : send({ type: 'REFRESH_FAILED' }),
+      ),
     )
     return {
       refresh: refreshAndRemember,
       read: Effect.gen(function* () {
-        const cached = yield* Ref.get(previous)
-        const firstUse = yield* Ref.getAndSet(preflightAvailable, false)
         const now = yield* Clock.currentTimeMillis
         const authority = yield* readAuthority
-        if (
-          cached !== undefined &&
-          firstUse &&
-          cached.riskContext.authority?.generationHash === authority.generationHash &&
-          cached.riskContext.authority.version === authority.version
-        )
-          return cached
+        const current = yield* Ref.get(state)
+        if (current.matches('PreflightFresh')) {
+          const next = yield* send({ type: 'CONSUME_PREFLIGHT', authority })
+          if (next.matches('ConfirmedFresh') && next.context.cached !== undefined) return next.context.cached
+          return yield* refreshAndRemember
+        }
+        const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
         if (cached !== undefined && now < (reconciliationReusableUntil(cached, now, maximumAgeMs, authority) ?? now))
           return cached
         return yield* refreshAndRemember
       }),
       readForPricing: (minimumRemainingMs: number) =>
         Effect.gen(function* () {
-          // Unlike the ordinary first use, pricing must prove prospective coverage even for preflight facts.
-          yield* Ref.set(preflightAvailable, false)
-          const cached = yield* Ref.get(previous)
+          // Verify authority before retiring the first-use preflight exemption; pricing always proves prospective coverage.
           const authority = yield* readAuthority
           const now = yield* Clock.currentTimeMillis
+          const current = yield* Ref.modify(state, (snapshot) => {
+            const next = snapshot.matches('PreflightFresh')
+              ? getNextSnapshot(reconciliationPreparationCacheMachine, snapshot, { type: 'USE_FOR_PRICING' })
+              : snapshot
+            return [next, next] as const
+          })
+          const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
           const freshUntil =
             cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
           if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
@@ -810,11 +986,33 @@ const makeRecoveryFirstCycleDriverEffect = (
     const postExitCloseAt = yield* Ref.make<string | undefined>(undefined)
     // This hint only accelerates lookup-only confirmation. A restart retains normal durable recovery.
     const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
-    // In-process observability state only: emit one warning/error per missed timed-exit boundary without changing authority.
-    const timedExitTrack = yield* Ref.make<TimedExitWindowTrack | undefined>(undefined)
-    // The generation deadline can interrupt reconciliation before its own timeout is reported.
-    // Clear this marker before entering any cycle work; only the serialized preflight may retry without restriction.
-    const preflightOnly = yield* Ref.make(false)
+    // In-process observability state only: emit one warning/error per missed timed-exit boundary per cycle without changing authority.
+    const timedExitTracks = yield* Ref.make<ReadonlyMap<string, TimedExitWindowTrack>>(new Map())
+    // Explicit pass phase machine; reset unconditionally on pass exit so timeout routing cannot see stale state.
+    const passState = yield* Ref.make<SnapshotFrom<typeof recoveryDriverPassMachine>>(
+      initialTransition(recoveryDriverPassMachine)[0],
+    )
+    const transitionPass = (event: RecoveryDriverPassEvent) =>
+      Ref.update(passState, (current) => getNextSnapshot(recoveryDriverPassMachine, current, event))
+    const upsertTimedExitTrack = (track: TimedExitWindowTrack) =>
+      Ref.update(timedExitTracks, (tracks) => {
+        const next = new Map(tracks)
+        next.delete(track.cycleId)
+        next.set(track.cycleId, track)
+        while (next.size > MAX_TIMED_EXIT_TRACKS) {
+          const oldestKey = next.keys().next().value
+          if (oldestKey === undefined) break
+          next.delete(oldestKey)
+        }
+        return next
+      })
+    const deleteTimedExitTrack = (cycleId: string) =>
+      Ref.update(timedExitTracks, (tracks) => {
+        if (!tracks.has(cycleId)) return tracks
+        const next = new Map(tracks)
+        next.delete(cycleId)
+        return next
+      })
     const operationPermit = yield* Semaphore.make(1)
     const cyclePassTimeoutMs = Math.min(input.reconciliationPassTimeoutMs, input.reconciliationIntervalMs)
     const nextDelayMs = recoveryFirstCycleNextDelayMs(input)
@@ -830,45 +1028,49 @@ const makeRecoveryFirstCycleDriverEffect = (
           : Effect.void,
       ),
     )
-    const logTimedExitObservationMiss = (observedAt: string, reason: string) =>
+    const logTimedExitObservationMiss = (observedAt: string, reason: string, cycleId?: string) =>
       Effect.gen(function* () {
-        const track = yield* Ref.get(timedExitTrack)
-        if (track === undefined || observedAt < track.maximumHoldExitAt) return
-        if (observedAt >= track.maximumHoldDueAt) {
-          if (track.deadlineMissLogged) return
-          yield* Effect.logError('Jev timed exit hard deadline missed due to unavailable broker observation').pipe(
+        const tracks = yield* Ref.get(timedExitTracks)
+        const targets =
+          cycleId !== undefined ? (tracks.has(cycleId) ? [tracks.get(cycleId)!] : []) : [...tracks.values()]
+        for (const track of targets) {
+          if (observedAt < track.maximumHoldExitAt) continue
+          if (observedAt >= track.maximumHoldDueAt) {
+            if (track.deadlineMissLogged) continue
+            yield* Effect.logError('Jev timed exit hard deadline missed due to unavailable broker observation').pipe(
+              Effect.annotateLogs({
+                service: 'bayn',
+                cycleId: track.cycleId,
+                maximumHoldExitAt: track.maximumHoldExitAt,
+                maximumHoldDueAt: track.maximumHoldDueAt,
+                observedAt,
+                deadlineOverrunMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldDueAt)),
+                reason,
+              }),
+            )
+            yield* upsertTimedExitTrack({
+              ...track,
+              windowMissLogged: true,
+              deadlineMissLogged: true,
+              recoveryLogged: false,
+            })
+            continue
+          }
+          if (track.windowMissLogged) continue
+          yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
             Effect.annotateLogs({
               service: 'bayn',
               cycleId: track.cycleId,
               maximumHoldExitAt: track.maximumHoldExitAt,
               maximumHoldDueAt: track.maximumHoldDueAt,
               observedAt,
-              deadlineOverrunMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldDueAt)),
+              windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
+              remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
               reason,
             }),
           )
-          yield* Ref.set(timedExitTrack, {
-            ...track,
-            windowMissLogged: true,
-            deadlineMissLogged: true,
-            recoveryLogged: false,
-          })
-          return
+          yield* upsertTimedExitTrack({ ...track, windowMissLogged: true, recoveryLogged: false })
         }
-        if (track.windowMissLogged) return
-        yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
-          Effect.annotateLogs({
-            service: 'bayn',
-            cycleId: track.cycleId,
-            maximumHoldExitAt: track.maximumHoldExitAt,
-            maximumHoldDueAt: track.maximumHoldDueAt,
-            observedAt,
-            windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
-            remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
-            reason,
-          }),
-        )
-        yield* Ref.set(timedExitTrack, { ...track, windowMissLogged: true, recoveryLogged: false })
       })
     const observeReconciliationFailure = (error: CycleRunnerError) => {
       const pending = pendingBrokerReconciliation(error)
@@ -900,7 +1102,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         const remaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
         const missingPostExitCut = remaining > 0 && isMissingBrokerObservation(error)
         if (missingPostExitCut) yield* Ref.set(cadence, {})
-        else yield* Ref.set(postExitCloseAt, undefined)
+        else if (closeAt !== undefined && remaining <= 0) yield* Ref.set(postExitCloseAt, undefined)
         const observation = yield* observeMutationPass(startup, { outcome: 'FAILED', observedAt, error })
         if (missingPostExitCut)
           return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) }
@@ -935,8 +1137,29 @@ const makeRecoveryFirstCycleDriverEffect = (
         Effect.andThen(observeReconciliationFailure(error)),
       )
     }
+    const selectDeadline = (advanced: RecoveryFirstCycleAdvance) =>
+      currentUtcInstant.pipe(
+        Effect.map((observedAt) => {
+          const deadline = executionAdvanceDeadline(advanced, observedAt, {
+            recoveryDelayMs: input.reconciliationIntervalMs,
+            financialFreshnessMs: input.reconciliationIntervalMs,
+            sessionCloseStartLeadMs: strategyTradingProtocol(input.strategy).flattenBeforeCloseMinutes * 60_000,
+          })
+          if (deadline === undefined) return advanced
+          return {
+            ...advanced,
+            nextDelayMs: Math.max(1, Date.parse(deadline.at) - Date.parse(observedAt)),
+            nextWakeAt: deadline.at,
+          }
+        }),
+      )
+    const consumePreflightInterrupt = Ref.modify(passState, (current) => {
+      const preflight = current.context.interruptedInPreflight
+      const next = getNextSnapshot(recoveryDriverPassMachine, current, { type: 'CONSUME_TIMEOUT' })
+      return [preflight, next] as const
+    })
     const observeTimeout = (error: CycleRunnerError) =>
-      Ref.get(preflightOnly).pipe(
+      consumePreflightInterrupt.pipe(
         Effect.flatMap((preflight) =>
           preflight
             ? Ref.set(cadence, {}).pipe(
@@ -953,10 +1176,11 @@ const makeRecoveryFirstCycleDriverEffect = (
               )
             : observeCycleFailure(error),
         ),
+        Effect.flatMap(selectDeadline),
       )
     const completeCycleAdvance = (result: RecoveryFirstCyclePassResult) =>
       Effect.gen(function* () {
-        const previousTrack = yield* Ref.get(timedExitTrack)
+        const tracks = yield* Ref.get(timedExitTracks)
         const observedAt = yield* currentUtcInstant
         const emitTimedExitRecovery = (track: TimedExitWindowTrack) =>
           Effect.logInfo('Jev timed exit observation recovered after missed window').pipe(
@@ -978,6 +1202,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         ) {
           const maximumHoldExitAt = result.maximumHoldExitAt ?? result.maximumHoldDueAt
           const maximumHoldCycleId = result.maximumHoldCycleId ?? result.cycle.identity.cycleId
+          const previousTrack = tracks.get(maximumHoldCycleId)
           const sameWindow =
             previousTrack?.cycleId === maximumHoldCycleId &&
             previousTrack.maximumHoldDueAt === result.maximumHoldDueAt &&
@@ -990,40 +1215,62 @@ const makeRecoveryFirstCycleDriverEffect = (
             deadlineMissLogged: sameWindow ? previousTrack.deadlineMissLogged : false,
             recoveryLogged: sameWindow ? previousTrack.recoveryLogged : false,
           }
-          yield* Ref.set(timedExitTrack, nextTrack)
+          yield* upsertTimedExitTrack(nextTrack)
           if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
-            yield* logTimedExitObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE')
+            yield* logTimedExitObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE', maximumHoldCycleId)
           } else if (
             sameWindow &&
             (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
             !previousTrack.recoveryLogged
           ) {
             yield* emitTimedExitRecovery(nextTrack)
-            yield* Ref.set(timedExitTrack, { ...nextTrack, recoveryLogged: true })
+            yield* upsertTimedExitTrack({ ...nextTrack, recoveryLogged: true })
           }
-        } else if (previousTrack !== undefined) {
-          const sameCycleInFlight = isPostMutationReconciliation(result)
-            ? result.cycle.identity.cycleId === previousTrack.cycleId
-            : result.outcome === 'RECOVERED' &&
-              result.action === 'WAITING' &&
-              result.cycle.identity.cycleId === previousTrack.cycleId
-          const trackedCycleTerminal =
-            !isPostMutationReconciliation(result) &&
-            (result.outcome === 'WINDOW_CLOSED' ||
-              (result.outcome === 'ALREADY_TERMINAL' && result.cycle.identity.cycleId === previousTrack.cycleId) ||
-              (result.outcome === 'RECOVERED' &&
-                result.cycle.identity.cycleId === previousTrack.cycleId &&
-                (result.action === 'COMPLETED' || result.action === 'BLOCKED' || result.action === 'NO_TRADE')))
-          if (sameCycleInFlight) {
-            if ((previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) && !previousTrack.recoveryLogged) {
-              yield* emitTimedExitRecovery(previousTrack)
-              yield* Ref.set(timedExitTrack, { ...previousTrack, recoveryLogged: true })
+        } else if (tracks.size > 0) {
+          if (!isPostMutationReconciliation(result) && result.outcome === 'WINDOW_CLOSED') {
+            for (const track of tracks.values()) {
+              if ((track.windowMissLogged || track.deadlineMissLogged) && !track.recoveryLogged) {
+                yield* emitTimedExitRecovery(track)
+              }
             }
-          } else if (trackedCycleTerminal) {
-            if ((previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) && !previousTrack.recoveryLogged) {
-              yield* emitTimedExitRecovery(previousTrack)
+            yield* Ref.set(timedExitTracks, new Map())
+          } else {
+            const resultCycleId = isPostMutationReconciliation(result)
+              ? result.cycle.identity.cycleId
+              : 'cycle' in result
+                ? result.cycle.identity.cycleId
+                : undefined
+            const previousTrack = resultCycleId === undefined ? undefined : tracks.get(resultCycleId)
+            if (previousTrack !== undefined) {
+              const sameCycleInFlight = isPostMutationReconciliation(result)
+                ? result.cycle.identity.cycleId === previousTrack.cycleId
+                : result.outcome === 'RECOVERED' &&
+                  result.action === 'WAITING' &&
+                  result.cycle.identity.cycleId === previousTrack.cycleId
+              const trackedCycleTerminal =
+                !isPostMutationReconciliation(result) &&
+                ((result.outcome === 'ALREADY_TERMINAL' && result.cycle.identity.cycleId === previousTrack.cycleId) ||
+                  (result.outcome === 'RECOVERED' &&
+                    result.cycle.identity.cycleId === previousTrack.cycleId &&
+                    (result.action === 'COMPLETED' || result.action === 'BLOCKED' || result.action === 'NO_TRADE')))
+              if (sameCycleInFlight) {
+                if (
+                  (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
+                  !previousTrack.recoveryLogged
+                ) {
+                  yield* emitTimedExitRecovery(previousTrack)
+                  yield* upsertTimedExitTrack({ ...previousTrack, recoveryLogged: true })
+                }
+              } else if (trackedCycleTerminal) {
+                if (
+                  (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
+                  !previousTrack.recoveryLogged
+                ) {
+                  yield* emitTimedExitRecovery(previousTrack)
+                }
+                yield* deleteTimedExitTrack(previousTrack.cycleId)
+              }
             }
-            yield* Ref.set(timedExitTrack, undefined)
           }
         }
         if (isPostMutationReconciliation(result)) {
@@ -1119,12 +1366,12 @@ const makeRecoveryFirstCycleDriverEffect = (
         requirePreflight,
       )
     const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
-      Ref.set(preflightOnly, true).pipe(
+      transitionPass({ type: 'PREFLIGHT_STEP' }).pipe(
         Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
         Effect.matchEffect({
           onFailure: observeReconciliationFailure,
           onSuccess: (preflight) =>
-            Ref.set(preflightOnly, false).pipe(
+            transitionPass({ type: 'ADVANCE_CYCLES_STEP' }).pipe(
               Effect.andThen(advanceCycle(preflight, unfinished)),
               Effect.flatMap((advanced) =>
                 capability._tag !== 'Mutation' ||
@@ -1137,16 +1384,18 @@ const makeRecoveryFirstCycleDriverEffect = (
         }),
       )
     const runCycleAdvance = Effect.gen(function* () {
-      // Confirmation can persist recovery evidence, so its failures keep the cycle-phase restriction policy.
-      yield* Ref.set(preflightOnly, false)
-      const pending = yield* Ref.getAndSet(cancellationContinuation, undefined)
+      yield* transitionPass({ type: 'BEGIN_PASS' })
+      // Preserve cancellationContinuation until confirmation succeeds so failures/timeouts retain lookup confirmation.
+      const pending = yield* Ref.get(cancellationContinuation)
+      if (pending !== undefined && pending.cancellationConfirmationIntentId === undefined) {
+        yield* Ref.set(cancellationContinuation, undefined)
+      }
       if (pending?.cancellationConfirmationIntentId !== undefined) {
         const confirmation = yield* confirmAcceptedCancellation(pending.cancellationConfirmationIntentId, {
           recover: capability._tag === 'RecoveryOnly' ? recoverMutation : capability.executionProgram.recover,
         }).pipe(Effect.result)
         if (Result.isFailure(confirmation)) return yield* observeCycleFailure(confirmation.failure)
         if (confirmation.success.delayMs > 0) {
-          yield* Ref.set(cancellationContinuation, pending)
           const result = deferPostMutationReconciliation(pending)
           const observation = yield* observeMutationPass(startup, {
             outcome: 'SUCCEEDED',
@@ -1155,9 +1404,11 @@ const makeRecoveryFirstCycleDriverEffect = (
           })
           return { observation, result, nextDelayMs: Math.min(nextDelayMs, confirmation.success.delayMs) }
         }
+        yield* Ref.set(cancellationContinuation, undefined)
         // Confirmation never replaces fresh, post-recovery reconciliation or grants submission authority.
         yield* Ref.set(cadence, {})
       }
+      yield* transitionPass({ type: 'UNFINISHED_STEP' })
       const lookup =
         capability._tag === 'RecoveryOnly'
           ? Result.succeed<readonly AutonomousCycle[]>([])
@@ -1168,10 +1419,20 @@ const makeRecoveryFirstCycleDriverEffect = (
       if (Result.isFailure(lookup)) return yield* observeCycleFailure(lookup.failure)
       const unfinished = capability._tag === 'RecoveryOnly' ? undefined : { cycles: lookup.success }
       if (unfinished !== undefined) {
-        const track = yield* Ref.get(timedExitTrack)
-        if (track !== undefined && !unfinished.cycles.some((candidate) => candidate.identity.cycleId === track.cycleId))
-          yield* Ref.set(timedExitTrack, undefined)
+        const unfinishedIds = new Set(unfinished.cycles.map((candidate) => candidate.identity.cycleId))
+        yield* Ref.update(timedExitTracks, (tracks) => {
+          let changed = false
+          const next = new Map(tracks)
+          for (const cycleId of next.keys()) {
+            if (!unfinishedIds.has(cycleId)) {
+              next.delete(cycleId)
+              changed = true
+            }
+          }
+          return changed ? next : tracks
+        })
       }
+      yield* transitionPass({ type: 'PROTECTION_RELEASE_STEP' })
       const release = yield* ExecutionProtectionRelease
       if (release !== undefined) {
         const releaseCycle = unfinished?.cycles.find((candidate) => candidate.identity.cycleId === release.cycleId)
@@ -1183,6 +1444,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         if (accelerated.success?._tag === 'PostMutationReconciliation')
           return yield* completeCycleAdvance(accelerated.success)
       }
+      yield* transitionPass({ type: 'EXPIRED_ENTRY_STEP' })
       for (const candidate of unfinished?.cycles ?? []) {
         const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(
           Effect.result,
@@ -1191,60 +1453,47 @@ const makeRecoveryFirstCycleDriverEffect = (
         if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
       }
       return yield* reconcileAndAdvance(unfinished)
-    }).pipe(Effect.map((advanced): RecoveryFirstCycleAdvance => advanced))
-    const selectDeadline = (advanced: RecoveryFirstCycleAdvance) =>
-      currentUtcInstant.pipe(
-        Effect.map((observedAt) => {
-          const deadline = executionAdvanceDeadline(advanced, observedAt, {
-            recoveryDelayMs: input.reconciliationIntervalMs,
-            financialFreshnessMs: input.reconciliationIntervalMs,
-            sessionCloseStartLeadMs: strategyTradingProtocol(input.strategy).flattenBeforeCloseMinutes * 60_000,
-          })
-          if (deadline === undefined) return advanced
-          return {
-            ...advanced,
-            nextDelayMs: Math.max(1, Date.parse(deadline.at) - Date.parse(observedAt)),
-            nextWakeAt: deadline.at,
-          }
-        }),
-      )
-    const advance = runRestateAdvanceWithinTimeout(
-      operationPermit,
-      runCycleAdvance.pipe(
-        Effect.tap((advanced) => {
-          const result = 'result' in advanced ? advanced.result : undefined
-          // Only an unbound source wait may reuse a flat, exact preflight after its next stream event.
-          // Every mutation, terminal/bound cycle, failure or other recovery path discards it.
-          if (
-            advanced.observation.result !== 'FAILURE' &&
-            result?.outcome === 'RECOVERED' &&
-            result.action === 'WAITING' &&
-            result.readiness !== undefined &&
-            [
-              DecisionReadinessReason.SnapshotUnavailable,
-              DecisionReadinessReason.SnapshotCoverage,
-              DecisionReadinessReason.SnapshotStale,
-              DecisionReadinessReason.ArchiveWatermark,
-              DecisionReadinessReason.LookbackWarmup,
-              DecisionReadinessReason.SignalWindowObserved,
-            ].includes(result.readiness.reason) &&
-            result.cycle.state === CycleState.Active &&
-            result.cycle.bindings.snapshotId === undefined &&
-            result.cycle.bindings.decisionHash === undefined
-          )
-            return Effect.void
-          return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
-        }),
-        Effect.onExit((exit) => (Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
-        withObservedStage('bayn.execution.cycle-pass'),
+    }).pipe(
+      Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
+      Effect.tap((advanced) => {
+        const result = 'result' in advanced ? advanced.result : undefined
+        // Only an unbound source wait may reuse a flat, exact preflight after its next stream event.
+        // Every mutation, terminal/bound cycle, failure or other recovery path discards it.
+        if (
+          advanced.observation.result !== 'FAILURE' &&
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          result.readiness !== undefined &&
+          [
+            DecisionReadinessReason.SnapshotUnavailable,
+            DecisionReadinessReason.SnapshotCoverage,
+            DecisionReadinessReason.SnapshotStale,
+            DecisionReadinessReason.ArchiveWatermark,
+            DecisionReadinessReason.LookbackWarmup,
+            DecisionReadinessReason.SignalWindowObserved,
+          ].includes(result.readiness.reason) &&
+          result.cycle.state === CycleState.Active &&
+          result.cycle.bindings.snapshotId === undefined &&
+          result.cycle.bindings.decisionHash === undefined
+        )
+          return Effect.void
+        return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
+      }),
+      Effect.flatMap((advanced) =>
+        transitionPass({ type: 'COMPUTE_DEADLINE' }).pipe(Effect.andThen(selectDeadline(advanced))),
       ),
-      cyclePassTimeoutMs,
-      observeTimeout,
-    ).pipe(Effect.flatMap(selectDeadline))
+      Effect.onExit((exit) =>
+        transitionPass({
+          type: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) ? 'INTERRUPT' : 'RESET',
+        }).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
+      ),
+      withObservedStage('bayn.execution.cycle-pass'),
+    )
+    const advance = runRestateAdvanceWithinTimeout(operationPermit, runCycleAdvance, cyclePassTimeoutMs, observeTimeout)
     return {
       advance,
       timeoutMs: cyclePassTimeoutMs,
-      onTimeout: (error) => observeTimeout(error).pipe(Effect.flatMap(selectDeadline)),
+      onTimeout: observeTimeout,
       nextDelayMs,
     }
   })
