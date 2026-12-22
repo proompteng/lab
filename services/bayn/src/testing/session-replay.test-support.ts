@@ -57,13 +57,15 @@ const source = {
 const now = () => new Date().toISOString()
 
 const fixedJev = HttpClient.make((request) =>
-  Effect.sync(() => {
+  Effect.gen(function* () {
     assert.ok(request.body._tag === 'Uint8Array')
     const bytes =
       request.headers['content-encoding'] === 'zstd'
         ? zstdDecompressSync(request.body.body)
         : Buffer.from(request.body.body)
-    const input = Schema.decodeUnknownSync(V59XenonJevRequestSchema)(JSON.parse(bytes.toString('utf8')))
+    const input = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(V59XenonJevRequestSchema))(
+      bytes.toString('utf8'),
+    ).pipe(Effect.orDie)
     const response = makeV59Response(input, scenario === 'veto' ? { brokenTape: 0.78 } : undefined)
     return HttpClientResponse.fromWeb(request, Response.json(response))
   }),
@@ -127,13 +129,14 @@ const replay = Effect.gen(function* () {
     },
     [source],
   )
+  const run = Effect.runPromiseWith(yield* Effect.context<never>())
   return yield* replayController(async (persist) => {
     const wait = end + 2_200 - Date.now()
     assert.ok(wait > 0, 'Replay started after the observation window')
-    await Effect.runPromise(Effect.sleep(wait))
+    await run(Effect.sleep(wait))
     const observedAt = now()
     const query = Result.getOrThrow(jevObservationQuery(draft, protocol, calendar, observedAt, JevPurpose.Entry))
-    const cut = await Effect.runPromise(market.read)
+    const cut = await run(market.read)
     assert.equal(cut.projection.rejections.size, 0, 'Kafka record rejection')
     const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, query))
     const { manifest } = snapshot
@@ -168,7 +171,7 @@ const replay = Effect.gen(function* () {
           (c) => c.status === JevCandidatePlanStatus.Excluded && c.reason === JevEntryExclusion.DeterministicSignal,
         ),
       )
-    const { requested, batchResult } = await Effect.runPromise(evaluate(batch))
+    const { requested, batchResult } = await run(evaluate(batch))
     const { trailing5sTradeBuckets, ...withoutBuckets } = observation.payload
     assert.equal(Object.keys(trailing5sTradeBuckets ?? {}).length, screened)
     const stored = await persist({
@@ -190,7 +193,7 @@ const replay = Effect.gen(function* () {
     if (selected.length === 0) return { ...summary, fills: 0 }
     assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired before pricing')
     const pricingQuery = Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, now(), selected))
-    const fresh = await Effect.runPromise(market.read)
+    const fresh = await run(market.read)
     const pricing = Result.getOrThrow(constructStreamingSnapshot(fresh, pricingQuery))
     const compiled = Result.getOrThrow(compileJevEntry(target, snapshot, pricing))
     const fills = await replayFill({
