@@ -9,7 +9,6 @@ import {
   SymbolSchema,
   UnsignedMicrosSchema,
 } from '@/src/schemas'
-import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/receipt'
 import { jevProgramForHash, jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
@@ -39,45 +38,6 @@ const Money = Schema.NullOr(Micros)
 const FiniteOrNull = Schema.NullOr(Schema.Finite)
 const Distribution = Schema.Struct({ samples: Count, meanBps: FiniteOrNull, medianBps: FiniteOrNull })
 
-const EquityKTrancheSessionSummary = Schema.Struct({
-  experimentId: EquityKTrancheShadowReceiptSchema.fields.experimentId,
-  profile: EquityKTrancheShadowReceiptSchema.fields.profile,
-  mode: EquityKTrancheShadowReceiptSchema.fields.mode,
-  authority: EquityKTrancheShadowReceiptSchema.fields.authority,
-  trancheState: EquityKTrancheShadowReceiptSchema.fields.trancheState,
-  priorTrancheCount: EquityKTrancheShadowReceiptSchema.fields.priorTrancheCount,
-  targetTrancheCount: EquityKTrancheShadowReceiptSchema.fields.targetTrancheCount,
-  policyHash: Sha256Schema,
-  planSha256: Sha256Schema,
-  sessionDate: Date,
-  sessionIndex: Schema.NullOr(Count),
-  timestamp: EquityKTrancheShadowReceiptSchema.fields.timestamp,
-  capitalBudgetCents: EquityKTrancheShadowReceiptSchema.fields.capitalBudgetCents,
-  grossNotionalMicros: EquityKTrancheShadowReceiptSchema.fields.grossNotionalMicros,
-  netNotionalMicros: EquityKTrancheShadowReceiptSchema.fields.netNotionalMicros,
-  longCount: EquityKTrancheShadowReceiptSchema.fields.longCount,
-  shortCount: EquityKTrancheShadowReceiptSchema.fields.shortCount,
-  targetCount: Count,
-  wholeShares: Schema.NullOr(
-    Schema.Struct({
-      longCount: Count,
-      shortCount: Count,
-      droppedCount: Count,
-      fractionalShortCount: Count,
-      grossNotionalMicros: UnsignedMicros,
-      netNotionalMicros: Micros,
-    }),
-  ),
-  audit: EquityKTrancheShadowReceiptSchema.fields.audit,
-})
-const EquityKTrancheScorecardSummary = Schema.Struct({
-  freshness: Schema.Literals(['fresh', 'stale', 'missing']),
-  freshSessions: Count,
-  staleReceipts: Count,
-  latestSessionDate: Schema.NullOr(Date),
-  latestTimestamp: Schema.NullOr(EquityKTrancheShadowReceiptSchema.fields.timestamp),
-  latest: Schema.NullOr(EquityKTrancheSessionSummary),
-})
 const ExecutionQualityMetrics = {
   fillCount: Count,
   totalNotionalMicros: UnsignedMicros,
@@ -231,7 +191,6 @@ export const ScorecardReceipt = Schema.Struct({
     noAdmissibleCutCount: Count,
     eodStrandedCount: Count,
   }),
-  equityKTranche: Schema.optionalKey(Schema.NullOr(EquityKTrancheScorecardSummary)),
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
   shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
@@ -247,7 +206,6 @@ export const ScorecardReceipt = Schema.Struct({
       gapThroughCount: Schema.NullOr(Count),
       noAdmissibleCutCount: Schema.NullOr(Count),
       eodStrandedCount: Schema.NullOr(Count),
-      equityKTranche: Schema.optionalKey(Schema.NullOr(EquityKTrancheSessionSummary)),
       sip: Schema.Struct({
         gate: Schema.Enum(Gate),
         blockingChecks: Schema.Array(Text),

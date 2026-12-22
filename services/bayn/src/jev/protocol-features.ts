@@ -39,9 +39,6 @@ export const hasCompositeEntryProtocol = (protocol: Version) =>
 export const hasBreakevenRatchetProtocol = (protocol: Version) =>
   hasCompositeEntryProtocol(protocol) && !isJevProtocolV55OrNewer(protocol)
 
-export const isJevProtocolV48 = (protocol: Version): protocol is { readonly schemaVersion: 'bayn.jev.protocol.v48' } =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v48'
-
 export const usesTimedAlphaFilter = (protocol: Version) =>
   !isJevProtocolV59(protocol) && (isJevProtocolV46(protocol) || hasCompositeEntryProtocol(protocol))
 
@@ -60,9 +57,8 @@ export const usesRetainedObstructionNoul = (protocol: Version) =>
   hasRiskSymmetryProtocol(protocol) && !hasCompositeEntryProtocol(protocol)
 
 export const hasEquityShortProtocol = (protocol: Version) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v41' || hasRiskSymmetryProtocol(protocol) || isJevProtocolV48(protocol)
+  protocol.schemaVersion === 'bayn.jev.protocol.v41' || hasRiskSymmetryProtocol(protocol)
 
 export const hasBoxChartProtocol = (protocol: Version) =>
-  !isJevProtocolV48(protocol) &&
   !isJevProtocolV59(protocol) &&
   (protocol.schemaVersion === 'bayn.jev.protocol.v40' || hasEquityShortProtocol(protocol))

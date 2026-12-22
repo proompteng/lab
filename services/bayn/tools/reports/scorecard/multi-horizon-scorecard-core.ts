@@ -1,17 +1,10 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
-import { compareIntradayInstants as compareAt, intradayInstantNanos } from '@/src/market-data/intraday/time'
+import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday/time'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { accountTradingDate } from '@/src/time'
-import {
-  type EquityKTrancheShadowReceipt,
-  EquityKTrancheShadowReceiptSchema,
-  verifyEquityKTrancheShadowReceipt,
-  wholeShareEstimate,
-} from '@/tools/equity-ktranche-runner/receipt'
 import {
   inJevScope,
   jevPrograms,
@@ -57,7 +50,6 @@ export const scorecardError = (message: string, cause: unknown) =>
 
 const Input = Schema.Struct({
   intraday: Schema.Array(AuditReceipt),
-  equityKTranche: Schema.optionalKey(Schema.Array(EquityKTrancheShadowReceiptSchema)),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
   shadowChallengers: Schema.optionalKey(Schema.Array(ShadowChallengerSessionReceipt)),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
@@ -298,65 +290,6 @@ export const summarizeSip = (sip: SipReceipt, calendar?: Session) => {
     pooledBarCoverage: sip.pooled.sip.barCoverage,
     pooledQuoteIngestP95Ms: sip.pooled.sip.quoteIngestLatencyMs.p95,
     medianSpreadCompressionBps: sip.commonSymbolSpreads.medianSpreadCompressionBps,
-  }
-}
-
-const summarizeEquityKTrancheReceipt = (receipt: EquityKTrancheShadowReceipt) => ({
-  experimentId: receipt.experimentId,
-  profile: receipt.profile,
-  mode: receipt.mode,
-  authority: receipt.authority,
-  trancheState: receipt.trancheState,
-  priorTrancheCount: receipt.priorTrancheCount,
-  targetTrancheCount: receipt.targetTrancheCount,
-  policyHash: receipt.policyHash,
-  planSha256: receipt.planSha256,
-  sessionDate: receipt.sessionDate,
-  sessionIndex: receipt.sessionIndex ?? null,
-  timestamp: receipt.timestamp,
-  capitalBudgetCents: receipt.capitalBudgetCents,
-  grossNotionalMicros: receipt.grossNotionalMicros,
-  netNotionalMicros: receipt.netNotionalMicros,
-  longCount: receipt.longCount,
-  shortCount: receipt.shortCount,
-  targetCount: receipt.targets.length,
-  wholeShares: wholeShareEstimate(receipt),
-  audit: receipt.audit,
-})
-
-const summarizeEquityKTranche = (
-  supplied: readonly EquityKTrancheShadowReceipt[] | undefined,
-  fresh: ReadonlyMap<string, EquityKTrancheShadowReceipt>,
-) => {
-  if (supplied === undefined) return null
-  const freshSorted = [...fresh.values()].toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
-  const latestFresh = freshSorted.at(-1)
-  if (latestFresh !== undefined)
-    return {
-      freshness: 'fresh' as const,
-      freshSessions: fresh.size,
-      staleReceipts: supplied.length - fresh.size,
-      latestSessionDate: latestFresh.sessionDate,
-      latestTimestamp: latestFresh.timestamp,
-      latest: summarizeEquityKTrancheReceipt(latestFresh),
-    }
-  const latestStale = supplied.toSorted((a, b) => compareAt(a.timestamp, b.timestamp)).at(-1)
-  if (latestStale !== undefined)
-    return {
-      freshness: 'stale' as const,
-      freshSessions: 0,
-      staleReceipts: supplied.length,
-      latestSessionDate: latestStale.sessionDate,
-      latestTimestamp: latestStale.timestamp,
-      latest: null,
-    }
-  return {
-    freshness: 'missing' as const,
-    freshSessions: 0,
-    staleReceipts: 0,
-    latestSessionDate: null,
-    latestTimestamp: null,
-    latest: null,
   }
 }
 
@@ -680,22 +613,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const receipts = yield* decode(input).pipe(
       Result.mapError((cause) => scorecardError('Invalid scorecard receipt or qualification schema', cause)),
     )
-    const equityKTrancheSupplied = receipts.equityKTranche
-    const verifiedEquityKTranche: EquityKTrancheShadowReceipt[] = []
-    for (const row of equityKTrancheSupplied ?? []) {
-      const verified = yield* verifyEquityKTrancheShadowReceipt(row, 'equity K-tranche shadow receipt').pipe(
-        Result.mapError((cause) => scorecardError(cause.message, cause)),
-      )
-      yield* Result.try({
-        try: () => intradayInstantNanos(verified.timestamp),
-        catch: (cause) => scorecardError(`Invalid equity K-tranche shadow timestamp: ${verified.sessionDate}`, cause),
-      })
-      verifiedEquityKTranche.push(verified)
-    }
-    const equityKTranche = verifiedEquityKTranche.filter(
-      (row) =>
-        daily === undefined || (accountTradingDate(row.timestamp) === daily.date && row.sessionDate === daily.date),
-    )
     if (daily !== undefined && receipts.qualification !== undefined)
       return yield* fail('Daily scorecard does not accept qualification inputs', { _tag: 'InvalidDailyScope' })
 
@@ -710,7 +627,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const boundJev = jev !== undefined && daily?.strategyProtocol === jev.strategyProtocol
     if (jev !== undefined && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
       return yield* fail(`${jev.label} protocol must bind one matching audit session`, { _tag: 'InvalidDailyScope' })
-    const ktranches = yield* index(equityKTranche, ({ sessionDate }) => sessionDate, 'equity K-tranche shadow')
     const sip = yield* index(receipts.sip ?? [], (receipt) => receipt.session.date, 'SIP shadow')
     const calendar = yield* index(receipts.qualification?.calendar ?? [], ({ date }) => date, 'registered calendar')
     const proofs = yield* index(receipts.qualification?.proofs ?? [], ({ date }) => date, 'PAPER proof')
@@ -742,7 +658,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         })
     }
 
-    const dates = [...new Set([...calendar.keys(), ...audits.keys(), ...ktranches.keys(), ...sip.keys()])].sort()
+    const dates = [...new Set([...calendar.keys(), ...audits.keys(), ...sip.keys()])].sort()
     const qualificationSha256 = receipts.qualification === undefined ? null : yield* hash(receipts.qualification)
 
     const sharedEtf = jev === undefined && daily === undefined
@@ -750,7 +666,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       const session = calendar.get(date)
       const proof = proofs.get(date)
       const audit = audits.get(date)
-      const ktranche = ktranches.get(date)
       const shadow = sip.get(date)
       const critical: string[] = []
       const missing: string[] = []
@@ -790,7 +705,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         gapThroughCount: intraday?.gap ?? null,
         noAdmissibleCutCount: audit?.controller.noAdmissibleCut ?? null,
         eodStrandedCount: intraday?.stranded ?? null,
-        equityKTranche: ktranche === undefined ? null : summarizeEquityKTrancheReceipt(ktranche),
         sip:
           shadow === undefined
             ? { gate: Gate.Incomplete, blockingChecks: ['Missing SIP shadow parity receipt'] }
@@ -873,10 +787,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         noAdmissibleCutCount: count('noAdmissibleCutCount'),
         eodStrandedCount: count('eodStrandedCount'),
       },
-      equityKTranche: summarizeEquityKTranche(
-        equityKTrancheSupplied === undefined ? undefined : verifiedEquityKTranche,
-        ktranches,
-      ),
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
       ...(shadowComparison === undefined ? {} : { shadowComparison }),
@@ -906,25 +816,10 @@ const breakeven = (below: boolean | null) => (below === null ? 'unmeasured' : be
 const bp = (value: number | null) => (value === null ? '—' : value.toFixed(4))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(2)}%`)
 const ratio = (value: number | null) => (value === null ? '—' : value.toFixed(2))
-const centsDollars = (value: number) => `$${(value / 100).toFixed(2)}`
 
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
-  const { intraday, sessions, equityKTranche, executionQuality } = scorecard
+  const { intraday, sessions, executionQuality } = scorecard
   const slips = intraday.slippage
-  const whole = equityKTranche?.latest?.wholeShares
-  const equityKTrancheLine =
-    equityKTranche === null
-      ? []
-      : equityKTranche.latest === null
-        ? [
-            `- Equity K-tranche shadow: ${equityKTranche.freshness} (fresh sessions: ${equityKTranche.freshSessions}, stale receipts: ${equityKTranche.staleReceipts}).`,
-          ]
-        : [
-            `- Equity K-tranche shadow (${equityKTranche.freshness}, ${equityKTranche.latest.experimentId}, ${equityKTranche.latest.sessionDate}, ${equityKTranche.latest.audit.trancheCount}/${equityKTranche.latest.targetTrancheCount} tranches) · ${centsDollars(equityKTranche.latest.capitalBudgetCents)} budget · ${equityKTranche.latest.longCount}L/${equityKTranche.latest.shortCount}S · ${dollars(equityKTranche.latest.grossNotionalMicros)} gross · ${dollars(equityKTranche.latest.netNotionalMicros)} net`,
-            whole !== null && whole !== undefined
-              ? `  Whole shares at the supplied marks would leave ${whole.longCount}L/${whole.shortCount}S, gross ${dollars(whole.grossNotionalMicros)}, net ${dollars(whole.netNotionalMicros)}.`
-              : '  Whole-share estimate unavailable.',
-          ]
   const eqLine =
     executionQuality === null
       ? []
@@ -978,7 +873,6 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
       ? `- ${jevPrograms[slips.cohort].label} round trips measured ${bp(slips.medianBps)} median and ${bp(slips.meanBps)} mean bp (n=${slips.samples}).`
       : `- B0 round-trip slippage: ${bp(slips.medianBps)} median / ${bp(slips.meanBps)} mean bp (n=${slips.samples}); median gate ≤ ${slips.promotionBps} bp, research breakeven ${slips.breakevenBps.toFixed(2)} bp (median / mean: ${breakeven(slips.medianBelowBreakeven)} / ${breakeven(slips.meanBelowBreakeven)}).`,
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
-    ...equityKTrancheLine,
     ...eqLine,
     ...xenonDiagLines,
     ...shadowLines,
