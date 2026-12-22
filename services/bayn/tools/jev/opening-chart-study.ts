@@ -3,39 +3,25 @@ import { Result, Schema } from 'effect'
 import { MarketCalendarObservationSchema } from '../../src/broker/alpaca/model'
 import { canonicalHashV1Result } from '../../src/hash'
 import { JevInferenceSchema } from '../../src/jev/contract'
-import { IsoDateSchema, UtcInstantSchema } from '../../src/schemas'
-import { computeXenonBoundedExcursionPrice, renderXenonCandidateChart } from '../../src/jev/annotated-chart-renderer'
+import { IsoDateSchema } from '../../src/schemas'
 import {
-  buildV59XenonJevRequest,
-  evaluateV59XenonJevFilter,
-  V59_XENON_ORDER_TAGS,
-} from '../../src/jev/v59-xenon-jev-questions'
+  OpeningChartBarSchema,
+  type OpeningChartBar,
+  selectOpeningPriorBars,
+  renderOpeningRequest,
+} from '../../src/jev/opening-chart'
+import { evaluateV59XenonJevFilter, V59_XENON_ORDER_TAGS } from '../../src/jev/v59-xenon-jev-questions'
 import { XenonHistorySchema } from '../../src/jev/xenon-history'
 import { xenonEntryOrdersWithFeatures } from '../../src/jev/xenon-signals'
 import { openingOutcome } from './opening-outcomes'
-
-const price = Schema.Finite.check(Schema.isGreaterThan(0))
-const recordedBar = Schema.Struct({
-  symbol: Schema.NonEmptyString,
-  minute: Schema.Int,
-  open: price,
-  high: price,
-  low: price,
-  close: price,
-  volume: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-  eventAt: UtcInstantSchema,
-  ingested: Schema.Int,
-  final: Schema.Boolean,
-})
-type RecordedBar = typeof recordedBar.Type
 
 export const OpeningSessionSchema = Schema.Struct({
   calendar: MarketCalendarObservationSchema,
   sessionDate: IsoDateSchema,
   equityMicros: Schema.NonEmptyString,
   observedAtMs: Schema.Int,
-  bars: Schema.Array(recordedBar),
-  prior: Schema.Array(recordedBar),
+  bars: Schema.Array(OpeningChartBarSchema),
+  prior: Schema.Array(OpeningChartBarSchema),
   xenonHistory: XenonHistorySchema,
   spreads: Schema.Record(Schema.String, Schema.Finite),
 })
@@ -61,7 +47,7 @@ export const prepareOpeningPair = (session: OpeningSession) => {
   }
   if (observedAtMs < end || observedAtMs >= end + 60_000)
     throw new Error('Expected the opening decision after two bars')
-  const available = (bar: RecordedBar) =>
+  const available = (bar: OpeningChartBar) =>
     bar.final && bar.ingested <= observedAtMs && bar.ingested >= Date.parse(bar.eventAt)
   const bars = session.bars.filter((b) => available(b) && b.minute >= 0 && b.minute < 2)
   const manifest = { calendar, sessionDate, rangeStartAt: today.regularOpenAt, rangeEndAt: new Date(end).toISOString() }
@@ -76,19 +62,10 @@ export const prepareOpeningPair = (session: OpeningSession) => {
     const { symbol, side, bracketMicros } = ctx.order
     const tag = V59_XENON_ORDER_TAGS.find((t) => t === ctx.order.tag)
     const spreadBps = session.spreads[symbol]
-    const ascending = (a: RecordedBar, b: RecordedBar) => a.minute - b.minute
+    const ascending = (a: OpeningChartBar, b: OpeningChartBar) => a.minute - b.minute
     const current = bars.filter((b) => b.symbol === symbol).sort(ascending)
-    const prior = session.prior
-      .filter(
-        (b) =>
-          b.symbol === symbol &&
-          available(b) &&
-          b.minute >= -30 &&
-          b.minute < 0 &&
-          Date.parse(b.eventAt) === close + b.minute * 60_000,
-      )
-      .sort(ascending)
-    if (tag === undefined || spreadBps === undefined || current.length !== 2 || prior.length === 0)
+    const prior = Result.getOrThrow(selectOpeningPriorBars(session.prior, symbol, close, observedAtMs))
+    if (tag === undefined || spreadBps === undefined || current.length !== 2)
       throw new Error('Incomplete opening pair for ' + symbol)
     const { rawSignalValue, atr10Bps, volScale, dvol10Usd, tobUsd, stopBps } = ctx
     const features = {
@@ -104,27 +81,17 @@ export const prepareOpeningPair = (session: OpeningSession) => {
       tobUsd,
       stopBps,
     }
-    const referencePrice = Number(ctx.originatingBarCloseMicros) / 1e6
-    const render = (history: readonly RecordedBar[]) => {
+    const barsForChart = current.map((b) => ({ ...b, minuteBeforeWindowEnd: 2 - b.minute }))
+    const render = (history: readonly OpeningChartBar[]) => {
       const start = performance.now()
-      const visible = [...history, ...current].map((b) => ({
-        ...b,
-        minuteBeforeWindowEnd: 2 - b.minute + (b.minute < 0 ? 1 : 0),
-      }))
-      const chart = Result.getOrThrow(
-        renderXenonCandidateChart(visible, {
-          referencePrice,
-          direction: side,
-          stopBps,
-          stopPrice: Number(bracketMicros.stopPriceMicros) / 1e6,
-          ...(history.length > 0 ? { sessionStartIndex: history.length } : {}),
-          lookbackStartIndex: history.length,
-          lookbackEndIndex: visible.length - 1,
-          favorableExcursionPrice: computeXenonBoundedExcursionPrice(referencePrice, side, stopBps),
-        }),
-      )
       const { request, requestHash } = Result.getOrThrow(
-        buildV59XenonJevRequest({ features, pngBase64: chart.dataBase64, pngHash: chart.pngHash }),
+        renderOpeningRequest(
+          barsForChart,
+          history,
+          features,
+          Number(ctx.originatingBarCloseMicros) / 1e6,
+          Number(bracketMicros.stopPriceMicros) / 1e6,
+        ),
       )
       return { request, requestHash, renderMs: performance.now() - start }
     }

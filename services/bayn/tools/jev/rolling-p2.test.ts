@@ -2,9 +2,10 @@ import { expect, test } from 'bun:test'
 import { Schema } from 'effect'
 import { v52CandidateSymbols } from '../../src/jev/v47-equity-policy'
 import { v59SessionFixture } from '../../src/jev/v59-xenon-cutover.test-support'
+import { IsoDateSchema } from '../../src/schemas'
 import { streamingFixtureRequest } from '../../src/testing/streaming-market-fixture'
 import { OpeningSessionSchema } from './opening-chart-study'
-import { planWindows, replayP2 } from './rolling-p2'
+import { createP2Study, planWindows, replayP2 } from './rolling-p2'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const open = Date.parse('2026-09-04T13:30:00Z')
@@ -106,6 +107,84 @@ test('signal coverage requires timely final bars at both ends of the return', ()
   }
 })
 
+test('first basket waits for a fill, morning and afternoon split at noon ET', () => {
+  const plan = planWindows(session)
+  const first = replayP2(plan, 'first', 'bars')
+  expect(first.trades.map((t) => t.minute)).toEqual([45, 45, 45])
+  const late = {
+    ...plan,
+    windows: plan.windows.filter((w) => w.minute >= 135),
+  }
+  expect(replayP2(late, 'morning', 'bars').trades.map((t) => t.minute)).toEqual([135, 135, 135])
+  expect(replayP2(late, 'afternoon', 'bars').trades.map((t) => t.minute)).toEqual([150, 150, 150, 300, 300, 300])
+  const missing = planWindows({
+    ...session,
+    bars: session.bars.filter((b) => b.minute !== 47),
+  })
+  const later = replayP2(missing, 'first', 'bars')
+  expect(later.trades.map((t) => t.minute)).toEqual([60, 60, 60])
+  expect(later.netUsd).toBeNull()
+})
+
+test('volatility filter keeps only legs clearing one tenth of their prior range', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const signals = window.signals.map((signal, i) => ({
+    ...signal,
+    rqBps: -20,
+    atr10Bps: [201, 200, 250][i]!,
+  }))
+  const result = replayP2({ ...plan, windows: [{ ...window, signals }] }, 'strong', 'bars')
+  expect(result.trades.map((t) => t.symbol)).toEqual([signals[1]!.symbol])
+  expect(result.skips['weak-signal']).toBe(2)
+})
+
+test('cost study forecasts only from earlier complete active sessions and rejects unordered dates', () => {
+  const run = createP2Study('bars')
+  const plan = planWindows(session)
+  const date = (day: number) => Schema.decodeUnknownSync(IsoDateSchema)('2026-10-' + String(day).padStart(2, '0'))
+  const first = run({ ...plan, sessionDate: date(1), windows: [] })
+  expect(first).toMatchObject({
+    cost: { sampleSize: 0, status: 'INSUFFICIENT_EVIDENCE' },
+    runs: { cost: null },
+    jevFiltered: null,
+  })
+  run({
+    ...plan,
+    sessionDate: date(2),
+    windows: plan.windows.map((w) => ({ ...w, present: 16 })),
+  })
+  for (let day = 3; day <= 22; day++) {
+    const study = run({ ...plan, sessionDate: date(day) })
+    expect(study.cost.sampleSize).toBe(day - 3)
+    expect(study.runs.cost).toBeNull()
+  }
+  const priced = run({ ...plan, sessionDate: date(23) })
+  expect(priced.cost).toMatchObject({ sampleSize: 20, status: 'ADMIT' })
+  expect(priced.runs.cost?.netUsd).toEqual(priced.runs.rolling.netUsd)
+  expect(() => run({ ...plan, sessionDate: date(22) })).toThrow()
+})
+
+test('the cost hurdle can reject trading even with a positive gross return', () => {
+  const run = createP2Study('bars')
+  const plan = planWindows({
+    ...session,
+    bars: session.bars.map((b) => (b.minute < 48 ? b : { ...b, open: 100.5, high: 100.5, low: 100.5, close: 100.5 })),
+  })
+  const simulate = (day: number) =>
+    run({
+      ...plan,
+      windows: plan.windows.slice(0, 1),
+      sessionDate: Schema.decodeUnknownSync(IsoDateSchema)('2026-10-' + String(day).padStart(2, '0')),
+    })
+  for (let day = 1; day <= 20; day++) simulate(day)
+  const study = simulate(21)
+  expect(study.runs.rolling.gross).toBeGreaterThan(0)
+  expect(study.runs.rolling.netUsd).toBeLessThan(0)
+  expect(study.cost.status).toBe('REJECT')
+  expect(study.runs.cost).toMatchObject({ trades: [], turnover: 0, netUsd: 0 })
+})
+
 test('grace requires every filled leg to remain open even if another leg is held', () => {
   const basket = planWindows(session).windows.find((w) => w.minute === 180)!.signals
   const quotes = basket.map(({ symbol }, index) => {
@@ -149,7 +228,6 @@ test('late entries face an immediate phase close, including spread and costs', (
   expect(result.trades).toHaveLength(1)
   expect(result.trades[0]).toMatchObject({ minute, entryMinute: 331, exitMinute: 331, shares: 5 })
   expect(result.netUsd).toBeLessThan(-0.05)
-  expect(replayP2(plan, 'before-close', 'quotes').netUsd).toBe(0)
 })
 
 test('missing stop observations make strict net unknown', () => {

@@ -1,7 +1,8 @@
 import { Clock, Config, Data, DateTime, Effect, Redacted, Result, Schedule, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
-import { redactedHeaders } from '@/src/broker/alpaca/model'
+import { MarketCalendarResponseSchema, redactedHeaders } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { canonicalHashV1Result } from '@/src/hash'
 import { jevExitEconomicsCandidates } from '@/src/jev/exit-economics'
 import { candidateJevProtocolV53Document } from '@/src/jev/protocol'
@@ -33,7 +34,7 @@ import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeve
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
 import type { XenonHistorySnapshot } from '@/src/strategy/xenon-intraday-core/signals'
-import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
+import { accountTradingDate, utcDateFromEpochMillis, utcInstantFromEpochMillis } from '@/src/time'
 import { v4AllowedSymbols } from './quotes'
 
 const nyTime = (date: string, time: string) =>
@@ -722,6 +723,65 @@ export const xenonParityOneMinBars = Effect.fn('intraday-shadow.xenonParityOneMi
     startIndex: 0,
     endExclusive: day.minutes,
   }).pipe(Effect.retry(transientShadowRetry))
+})
+
+// Capture once before the opening observation. A later historical GET cannot establish availability at the cut.
+export const openingHistory = Effect.fn('intraday-shadow.openingHistory')(function* (date: string) {
+  if (!isIsoDate(date)) return yield* failure('calendar', 'Invalid opening session date')
+  const start = utcDateFromEpochMillis(Date.parse(date) - 14 * 86_400_000)
+  if (!isIsoDate(start)) return yield* failure('calendar', 'Invalid opening calendar range')
+  const credentials = yield* loadCredentials
+  const url = new URL('/v2/calendar', paperOrigin)
+  url.search = new URLSearchParams({ start, end: date, date_type: 'TRADING' }).toString()
+  const rows = yield* getJson('calendar', credentials, url, MarketCalendarResponseSchema)
+  const normalized = normalizeMarketCalendarResult(rows, { start, end: date })
+  if (Result.isFailure(normalized)) return yield* failure('calendar', 'Invalid opening calendar')
+  const calendar = normalized.success
+  const today = calendar.providerSessions.at(-1)
+  if (today === undefined) return yield* failure('calendar', 'Empty opening calendar')
+  if (today.date !== date) return null
+  const previous = calendar.providerSessions.at(-2)
+  if (previous === undefined) return yield* failure('calendar', 'Missing previous trading session')
+  const openMs = Date.parse(previous.regularOpenAt)
+  const closeMs = Date.parse(previous.regularCloseAt)
+  const minutes = (closeMs - openMs) / minuteMs
+  if (minutes !== 210 && minutes !== 390) return yield* failure('calendar', 'Unexpected previous session length')
+  const panel = yield* readIncrementalPanel(
+    credentials,
+    { session: previous.date, openMs, minutes },
+    {
+      symbols: v52CandidateSymbols,
+      timeframe: '1Min',
+      adjustment: 'raw',
+      stepMinutes: 1,
+      startIndex: minutes - 30,
+      endExclusive: minutes,
+    },
+  )
+  const ingested = yield* Clock.currentTimeMillis
+  const prior = Object.entries(panel).flatMap(([symbol, bars]) =>
+    (bars ?? []).flatMap((bar, slot) => {
+      if (bar == null) return []
+      const minute = slot - 30
+      const { open, high, low, close, volume } = bar
+      return [
+        {
+          symbol,
+          minute,
+          open,
+          high,
+          low,
+          close,
+          volume,
+          eventAt: utcInstantFromEpochMillis(closeMs + minute * minuteMs),
+          ingested,
+          final: true,
+        },
+      ]
+    }),
+  )
+  if (prior.length === 0) return yield* failure('bars', 'Empty prior opening history')
+  return { calendar, prior }
 })
 
 const xenonHistoryChunkSessions = 5

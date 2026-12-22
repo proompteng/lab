@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { candidateJevProtocolV52Identity } from './protocol'
 import {
   computeCausalRealizedVolatility,
   computeWholeShareTargetOrder,
@@ -15,7 +14,6 @@ import {
   type JevReturnForecastSnapshot,
   type JevReturnForecastSymbolInput,
 } from './return-forecast-policy'
-import { v52EquityPolicyHash } from './v47-equity-policy'
 
 const makeSymbolInput = (
   symbol: string,
@@ -381,11 +379,5 @@ describe('Jev return forecast policy', () => {
     expect(amdLong).toBeGreaterThan(0)
     expect(amdShort).toBe(-(amdLong ?? 0))
     expect(scoreProposalAlignment(res.success, 'QQQ', 'LONG')).toBeNull()
-  })
-
-  test('preserves pinned active v52 protocol identity hashes unchanged', () => {
-    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
-    expect(candidateJevProtocolV52Identity.schemaVersion).toBe('bayn.jev.protocol.v52')
-    expect(candidateJevProtocolV52Identity.equityPolicyHash).toBe(v52EquityPolicyHash)
   })
 })

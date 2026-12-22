@@ -12,7 +12,7 @@ import { scoreOpeningConviction, summarizeOpeningConviction } from './opening-co
 const sent = Schema.Struct({ requestHash: Sha256Schema, request: Schema.Unknown })
 const failed = Schema.Struct({ requestHash: Sha256Schema, error: Schema.NonEmptyString })
 
-export function replayOpeningArchive(archive: Buffer, expectedDigest: string) {
+export function readOpeningArchive(archive: Buffer, expectedDigest: string) {
   const digest = createHash('sha256').update(archive).digest('hex')
   if (digest !== expectedDigest) throw new Error('Opening archive SHA-256 mismatch')
   const rows = (name: string) =>
@@ -28,6 +28,7 @@ export function replayOpeningArchive(archive: Buffer, expectedDigest: string) {
     requests.add(requestHash)
   }
   const responses = new Map<string, unknown>()
+  const receipts: (typeof JevInferenceSchema.Type)[] = []
   const errors = new Map<string, string>()
   for (const row of rows('responses')) {
     const receipt = Schema.decodeUnknownSync(Schema.Union([JevInferenceSchema, failed]))(row)
@@ -39,10 +40,10 @@ export function replayOpeningArchive(archive: Buffer, expectedDigest: string) {
       if (Result.getOrThrow(canonicalHashV1Result(receipt.response)) !== receipt.responseHash)
         throw new Error('Corrupt response ' + requestHash)
       responses.set(requestHash, receipt.response)
+      receipts.push(receipt)
     }
   }
-  const paired: ReturnType<typeof scoreOpeningConviction>[] = []
-  const diagnostic: ReturnType<typeof scoreOpeningConviction>[] = []
+  const sample = []
   const exclusions = []
   let last = ''
   for (const row of rows('sessions')) {
@@ -72,12 +73,21 @@ export function replayOpeningArchive(archive: Buffer, expectedDigest: string) {
         } else if (!responses.has(requestHash)) throw new Error('Missing response ' + requestHash)
       }
     if (invalid) continue
-    for (const arm of arms)
-      (isDiagnostic ? diagnostic : paired).push(scoreOpeningConviction(session, pairs, arm, responses))
+    sample.push({ session, pairs, isDiagnostic })
   }
-  if (requests.size > 0 || responses.size + errors.size !== 102 || paired.length !== 22 || diagnostic.length !== 2)
+  if (
+    requests.size > 0 ||
+    responses.size + errors.size !== 102 ||
+    sample.length !== 12 ||
+    sample.filter((s) => s.isDiagnostic).length !== 1
+  )
     throw new Error('Unexpected frozen opening sample')
-  return {
+  const paired: ReturnType<typeof scoreOpeningConviction>[] = []
+  const diagnostic: ReturnType<typeof scoreOpeningConviction>[] = []
+  for (const { session, pairs, isDiagnostic } of sample)
+    for (const arm of ['control', 'candidate'] as const)
+      (isDiagnostic ? diagnostic : paired).push(scoreOpeningConviction(session, pairs, arm, responses))
+  const baseline = {
     digest,
     evidence: 'INSPECTED_ARCHIVE',
     comparison:
@@ -92,7 +102,11 @@ export function replayOpeningArchive(archive: Buffer, expectedDigest: string) {
     paired,
     diagnostic,
   }
+  return { baseline, receipts, sample }
 }
+
+export const replayOpeningArchive = (archive: Buffer, expectedDigest: string) =>
+  readOpeningArchive(archive, expectedDigest).baseline
 
 if (import.meta.main) {
   const path = process.argv[2]

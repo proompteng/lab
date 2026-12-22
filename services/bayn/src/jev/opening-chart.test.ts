@@ -1,0 +1,168 @@
+import { expect, test } from 'bun:test'
+import { Result, Schema } from 'effect'
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
+import { makeJevObservation, ownJevObservation } from './observation'
+import { buildOpeningChartRequest, OpeningChartHistorySchema, type OpeningChartHistory } from './opening-chart'
+import { JevPurpose } from './portfolio'
+import { candidateJevProtocolV59Document } from './protocol'
+import { xenonV59RequestFromObservation } from './trading-signals'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { v59SessionFixture } from './v59-xenon-cutover.test-support'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+
+const historyCalendar = Result.getOrThrow(
+  normalizeMarketCalendarResult(
+    [
+      { session_open: '0930', session_close: '1300', date: '2026-09-03', open: '09:30', close: '13:00' },
+      { session_open: '0930', session_close: '1600', date: '2026-09-04', open: '09:30', close: '16:00' },
+    ],
+    { start: '2026-09-03', end: '2026-09-04' },
+  ),
+)
+
+const opening = (minute = 1, trending = true, firstOpen = 100) => {
+  const { calendar } = streamingFixtureRequest()
+  const open = Date.parse('2026-09-04T13:30:00.000Z')
+  const observedAt = new Date(open + (minute + 1) * 60000 + 1000).toISOString()
+  const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
+  const accountId = portfolio.brokerState.account.accountId
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+  const constant = (value: number) => Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, value]))
+  const raw = makeIntradayMomentumTestSnapshot(protocol, query, constant(0.002), 100, constant(1000))
+  const { snapshot } = streamingFixtureFromRaw(
+    {
+      ...raw,
+      bars: raw.bars.map((bar) => ({
+        ...bar,
+        close: 100.2,
+        ...(Date.parse(bar.eventAt) === open ? { open: firstOpen, high: Math.max(bar.high, firstOpen) } : {}),
+      })),
+    },
+    query,
+  )
+  const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+  const payload = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      protocol,
+      snapshot,
+      ...v59SessionFixture(query.candidateSymbols, accountId, observedAt, open, true, trending),
+    }),
+  ).payload
+  const observation = Result.getOrThrow(ownJevObservation(payload)).verified
+  const [ctx] = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 }))
+  if (ctx === undefined) throw new Error('Missing opening context')
+  const symbol = ctx.order.symbol
+  const close = Date.parse('2026-09-03T17:00:00.000Z')
+  const history = Schema.decodeUnknownSync(OpeningChartHistorySchema)({
+    calendar: historyCalendar,
+    prior: Array.from({ length: 30 }, (_, i) => ({
+      symbol,
+      minute: i - 30,
+      eventAt: new Date(close + (i - 30) * 60000).toISOString(),
+      ingested: close,
+      final: true,
+      open: 99,
+      high: 100,
+      low: 98,
+      close: trending ? 99 : 100,
+      volume: 1000,
+    })),
+  })
+  const build = (override: Partial<OpeningChartHistory> = {}) =>
+    buildOpeningChartRequest(observation, ctx, { ...history, ...override })
+  return { observation, ctx, build, history, symbol }
+}
+
+test.each([1, 2, 3])('augments only the chart at opening minute %i', (minute) => {
+  const { observation, ctx, build, history } = opening(minute)
+  const control = () =>
+    Result.getOrThrow(
+      buildV59XenonJevRequestFromEntryInput(Result.getOrThrow(xenonV59RequestFromObservation(observation, ctx)).input),
+    )
+  const original = control()
+  const result = Result.getOrThrow(build())
+  expect(result.controlRequestHash).toBe(original.jevRequestHash)
+  expect(result.requestHash).not.toBe(original.jevRequestHash)
+  expect(result.priorCount).toBe(30)
+  expect(result.corporateActionCoverage).toBe('UNAVAILABLE')
+  expect(Result.getOrThrow(build({ prior: history.prior.toReversed() })).requestHash).toBe(result.requestHash)
+  expect(control().jevRequestHash).toBe(original.jevRequestHash)
+})
+
+test('accepts F3 opening contexts and rejects mismatched minutes and non-opening tags', () => {
+  const { ctx, build, observation, history } = opening(1, false)
+  expect(ctx.order.tag.startsWith('F3_W1A_')).toBeTrue()
+  expect(Result.isSuccess(build())).toBeTrue()
+  expect(Result.isFailure(buildOpeningChartRequest(observation, { ...ctx, signalMinute: 2 }, history))).toBeTrue()
+  expect(
+    Result.isFailure(
+      buildOpeningChartRequest(observation, { ...ctx, order: { ...ctx.order, tag: 'F3_W1B_ETF' } }, history),
+    ),
+  ).toBeTrue()
+})
+
+test('quarantines large opening gaps without corporate action evidence', () => {
+  const { build } = opening(1, true, 130)
+  const result = build()
+  if (Result.isSuccess(result)) throw new Error('Expected a discontinuity')
+  expect(result.failure.message).toContain('discontinuity')
+})
+
+test('requires the preceding session close and ignores unavailable bars without padding', () => {
+  const {
+    history: { calendar, prior },
+    build,
+    observation,
+  } = opening()
+  const close = prior.at(-1)!
+  const late = Date.parse(observation.snapshot.manifest.observedAt) + 1
+  const sparse = [prior[0]!, close]
+  expect(
+    Result.getOrThrow(build({ prior: [...sparse, { ...prior[1]!, final: false }, { ...prior[2]!, ingested: late }] }))
+      .priorCount,
+  ).toBe(2)
+  expect(Result.isFailure(build({ calendar: { ...calendar, normalizedResponseHash: '0'.repeat(64) } }))).toBeTrue()
+  for (const invalid of [
+    [],
+    [...prior, close],
+    prior.slice(0, -1),
+    [{ ...close, ingested: late }],
+    [{ ...close, close: 98 }],
+    [{ ...close, eventAt: '2026-09-03T19:59:00.000Z' }],
+  ]) {
+    expect(Result.isFailure(build({ prior: invalid }))).toBeTrue()
+  }
+})
+
+test('requires causal coverage when supplied and rejects a split across the opening', () => {
+  const { build, symbol, observation } = opening()
+  const session = observation.snapshot.manifest.sessionDate
+  const asOf = observation.snapshot.manifest.observedAt
+  const corporateActions = Schema.decodeUnknownSync(OpeningChartHistorySchema.fields.corporateActions)({
+    schemaVersion: 'bayn.v48-corporate-actions.v1',
+    asOf,
+    calendar: [session],
+    coverage: { [symbol]: { from: session, through: session } },
+    events: [],
+  })
+  expect(Result.getOrThrow(build({ corporateActions })).corporateActionCoverage).toBe('VERIFIED')
+  expect(
+    Result.isFailure(build({ corporateActions: { ...corporateActions, asOf: '2026-09-05T10:00:00.000Z' } })),
+  ).toBeTrue()
+  expect(
+    Result.isFailure(
+      build({
+        corporateActions: {
+          ...corporateActions,
+          events: [{ symbol, session, knownAt: asOf, kind: 'split', split: { fromShares: 1, toShares: 3 } }],
+        },
+      }),
+    ),
+  ).toBeTrue()
+})
