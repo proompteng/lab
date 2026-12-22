@@ -256,6 +256,3 @@ export const JevClientForModelLive = (
 
 export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
   pinnedJevClient(key, timeoutMs, jevModel)
-
-export const V48ShadowJevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
-  pinnedJevClient(key, timeoutMs, retainedJevModelV49)

@@ -92,7 +92,6 @@ import {
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
 } from './v47-equity-policy'
-import { V48DeterministicCoreProtocolSchema } from './v48-deterministic-core-policy'
 import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
@@ -564,5 +563,5 @@ export const JevProtocolSchema = Schema.Struct({
 )
 
 export type JevProtocol = typeof JevProtocolSchema.Type
-export const RegisteredJevProtocolSchema = Schema.Union([JevProtocolSchema, V48DeterministicCoreProtocolSchema])
-export type RegisteredJevProtocol = typeof RegisteredJevProtocolSchema.Type
+export const RegisteredJevProtocolSchema = JevProtocolSchema
+export type RegisteredJevProtocol = JevProtocol

@@ -6,12 +6,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import {
-  candidateJevProtocolV53Identity,
-  jevBehaviorHash,
-  jevDocumentsByVersion,
-  v48DeterministicCoreIdentity,
-} from '../jev/protocol'
+import { candidateJevProtocolV53Identity, jevBehaviorHash, jevDocumentsByVersion } from '../jev/protocol'
 import type { IntradayBar, Panel } from '../strategy/deterministic-intraday-core/model'
 import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
 import { makeBaynDailySleevesHandlers } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
@@ -545,26 +540,29 @@ test('the scheduled daily refresh retains CT50 by session without changing the P
 
 test('v44 through v53 keep their pinned strategy hashes after CT50 evaluation', async () => {
   expect((await fixture().replay()).status).toBe('MEASURED')
-  // Compiled from 9e0a7570c0c2bd0dc61ba2ec95d21f59449480b0. v48 has its own deterministic behavior.
+  // Compiled from 9e0a7570c0c2bd0dc61ba2ec95d21f59449480b0.
   const pins = [
     'a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1',
     '462f3486a769f1cc5bfe17f8bde9f81c61213aee24ff4bf0230c56160ccf6dde',
     'd066459dba810cb630f2dc5047a2130775a44662a1f8c989ac7edad60a3f6adb',
     '97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6',
-    'ae63fab8fe201e1d46558505faed97cd00e13bcc380ed7c28e414fd8fbf0bf7a',
     '25b8842766f47968a77b9780804f9510c7c7ff6d68fde885d990a862806897cd',
     '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a',
     'e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b',
     'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40',
     'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1',
   ]
-  for (const [index, version] of ([44, 45, 46, 47, 48, 49, 50, 51, 52, 53] as const).entries()) {
+  for (const [index, version] of ([44, 45, 46, 47, 49, 50, 51, 52, 53] as const).entries()) {
     const parameterSchemaVersion = `bayn.jev.protocol.v${version}` as const
     const parameterHash = Result.getOrThrow(canonicalHashV1Result(jevDocumentsByVersion[parameterSchemaVersion]))
-    const behaviorHash = version === 48 ? v48DeterministicCoreIdentity.behaviorHash : jevBehaviorHash
     expect(
       Result.getOrThrow(
-        makeStrategyProtocolHashResult({ name: 'jev', parameterHash, behaviorHash, parameterSchemaVersion }),
+        makeStrategyProtocolHashResult({
+          name: 'jev',
+          parameterHash,
+          behaviorHash: jevBehaviorHash,
+          parameterSchemaVersion,
+        }),
       ),
     ).toBe(pins[index])
   }
