@@ -22,7 +22,7 @@ import {
   FillMismatchOrderRole,
   ReconciliationError,
   snapshotFailure,
-} from '../simulation-reconciliation/broker-reconciler-model'
+} from '../reconciliation/broker-reconciler-model'
 import {
   brokerPollFailureAnnotations,
   brokerPublicationFailureAnnotations,

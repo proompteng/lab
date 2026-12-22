@@ -40,7 +40,7 @@ import {
   type ReferenceIntent,
 } from './execution/contracts'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { evaluate, isAuthorityNotGrantedReason, PolicySchema, StateSchema, type Policy, type State } from './risk'
 import {
   ExecutionMarketDataBindingSchema,

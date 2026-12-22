@@ -39,7 +39,7 @@ import {
   legacyReconciliationIdSchemaVersion,
   legacyReconciliationSchemaVersion,
 } from '../execution/legacy-wire'
-import { compareReconciliation } from '../simulation-reconciliation/broker-compare'
+import { compareReconciliation } from './broker-compare'
 import {
   reconciledStateHash,
   renderReconciliationDecisionError,
@@ -49,7 +49,7 @@ import {
   type ReconciliationComparison,
   type ReconciliationDecisionError,
   type ReconciliationRiskContext,
-} from '../simulation-reconciliation/broker-model'
+} from './broker-model'
 import { strictParseOptions, type IsoDate } from '../schemas'
 
 import { reportedCashMicros, type CashReportingQuantum } from '../broker/alpaca/cash-reporting'

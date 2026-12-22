@@ -26,8 +26,8 @@ import {
   reconstructBoundIntradaySnapshot,
   type CycleDecisionDocument,
 } from '../../shadow-decision-contract'
-import { isReconciliationPreparationContention } from '../../simulation-reconciliation/broker-containment'
-import { reconciliationObservationCut } from '../../simulation-reconciliation/broker-reconciler-program'
+import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
+import { reconciliationObservationCut } from '../../reconciliation/broker-reconciler-program'
 import { currentUtcInstant } from '../../time'
 import {
   ReconciliationPassTimeoutError,

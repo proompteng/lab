@@ -25,7 +25,7 @@ import {
   type Position,
   type Reconciliation,
 } from './execution/contracts'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import {
   TargetPlanReason,
   TargetPlanStatus,

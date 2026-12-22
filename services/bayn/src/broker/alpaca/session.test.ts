@@ -6,7 +6,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 
 import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../connection'
 import { BrokerEnvironment, BrokerProvider } from '../identity'
-import { readStableBrokerSnapshot } from '../../simulation-reconciliation/broker-history'
+import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
 import { BrokerObservations, observationUnavailable } from './observed-snapshot'
 import { observedBrokerSnapshotFixture } from './observed-snapshot.fixture'
 import { filledOrderResponse } from './order-response.fixture'

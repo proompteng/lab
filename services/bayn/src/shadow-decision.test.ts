@@ -83,7 +83,7 @@ import { canonicalHashV1Result, sha256 } from './hash'
 import { CycleDecisionRow } from './forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from './forward-performance/postgres/projection'
 import { IntradaySnapshotPurpose } from './market-data/intraday/model'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { BrokerMode, Gate, PolicySchema, Reason, evaluate, type Policy, StateSchema } from './risk'
 import { strictParseOptions } from './schemas'
 import {

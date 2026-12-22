@@ -84,7 +84,7 @@ import {
   FillActivityRelation,
   FillMismatchOrderRole,
   ReconciliationError,
-} from '../simulation-reconciliation/broker-reconciler-model'
+} from '../reconciliation/broker-reconciler-model'
 import type { BrokerActivityRuntime } from '../restate/restate-broker-activities'
 
 const brokerSourceProjectionTotal = Metric.counter('bayn_broker_source_projection_total', { incremental: true })

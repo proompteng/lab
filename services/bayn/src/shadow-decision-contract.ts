@@ -26,7 +26,7 @@ import { MarketSourcesSchema } from './market-data/streaming/raw-events'
 import { exchangeSessions, executionCloseRecoveryExpiry, isContinuousMarket, sameMarketHours } from './market-hours'
 import { Reason, evaluate, isAuthorityNotGrantedReason } from './risk'
 import { Sha256Schema, strictParseOptions } from './schemas'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { ceilDiv } from './strategy/execution-model/fixed-point'
 import {
   defaultIntradayMomentumProtocolDocument,

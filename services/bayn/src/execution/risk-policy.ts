@@ -6,6 +6,7 @@ import { BrokerEnvironment } from '../broker/identity'
 import { BrokerMode, PolicySchema, executionRiskPolicySchemaVersion } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { OrderType, TimeInForce } from './contracts'
+import { jevProtocolDescriptor } from '../jev/protocol-registry'
 import { OperationalError, operationalError } from '../errors'
 import { strategyTradingProtocol, type StrategyRuntime } from '../strategy'
 
@@ -194,10 +195,8 @@ export const strategyExecutionRiskPolicy = (
   riskPolicyHash?: string,
 ) => {
   const schemaVersion = strategy.definition.parameters.schemaVersion
-  if (
-    (schemaVersion === 'bayn.jev.protocol.v58' || schemaVersion === 'bayn.jev.protocol.v59') &&
-    brokerEnvironment !== BrokerEnvironment.Sandbox
-  )
+  const descriptor = jevProtocolDescriptor({ schemaVersion })
+  if (descriptor?.capabilities.xenon === true && brokerEnvironment !== BrokerEnvironment.Sandbox)
     return Result.fail(
       operationalError({
         component: 'strategy',
@@ -211,15 +210,7 @@ export const strategyExecutionRiskPolicy = (
     brokerEnvironment,
     riskPolicyHash,
     schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
-      schemaVersion === 'bayn.jev.protocol.v52' ||
-      schemaVersion === 'bayn.jev.protocol.v53' ||
-      schemaVersion === 'bayn.jev.protocol.v54' ||
-      schemaVersion === 'bayn.jev.protocol.v55' ||
-      schemaVersion === 'bayn.jev.protocol.v56' ||
-      schemaVersion === 'bayn.jev.protocol.v57',
-    schemaVersion === 'bayn.jev.protocol.v56' ||
-      schemaVersion === 'bayn.jev.protocol.v57' ||
-      schemaVersion === 'bayn.jev.protocol.v58' ||
-      schemaVersion === 'bayn.jev.protocol.v59',
+      (descriptor !== undefined && descriptor.maximumPositions === 4 && !descriptor.capabilities.xenon),
+    descriptor?.sandboxOnly === true,
   )
 }

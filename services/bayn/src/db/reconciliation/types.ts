@@ -22,8 +22,8 @@ import type {
   ReconciliationComparison,
   ReconciliationMetrics,
   ReconciliationRiskContext,
-} from '../../simulation-reconciliation/broker-model'
-import type { Observed } from '../../simulation-reconciliation/broker-reconciler-model'
+} from '../../reconciliation/broker-model'
+import type { Observed } from '../../reconciliation/broker-reconciler-model'
 
 export interface BrokerSnapshot {
   readonly account: AccountSnapshot

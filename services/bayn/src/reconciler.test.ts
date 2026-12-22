@@ -48,8 +48,8 @@ import {
 import type { BrokerSnapshot, ReconciliationWriteResult } from './db/reconciliation'
 import { WriterFence, type WriterFenceService } from './execution/writer-fence'
 import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
-import { decideContainment } from './simulation-reconciliation/broker-containment'
+import { reconciledStateHash } from './reconciliation/broker-model'
+import { decideContainment } from './reconciliation/broker-containment'
 import {
   decideFillPage,
   decideOrderPage,
@@ -57,10 +57,10 @@ import {
   makeFeePageReader,
   readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
-} from './simulation-reconciliation/broker-history'
-import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
-import { normalizeTimestamp } from './simulation-reconciliation/broker-reconciler-model'
-import { reconciliationObservationCut } from './simulation-reconciliation/broker-reconciler-program'
+} from './reconciliation/broker-history'
+import { decideAccountBaseline } from './reconciliation/broker-normalization'
+import { normalizeTimestamp } from './reconciliation/broker-reconciler-model'
+import { reconciliationObservationCut } from './reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'

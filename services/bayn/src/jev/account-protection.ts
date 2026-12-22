@@ -11,7 +11,7 @@ import {
 } from '../schemas'
 import { accountTradingDate, parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { decodeJevPortfolio, JevPortfolioSchema, JevPurpose } from './portfolio'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 
 /** The same retained inputs reproduce the admission decision in the runtime and the offline assessment. */
 const accountProtectionFields = {
