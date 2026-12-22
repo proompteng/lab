@@ -327,6 +327,36 @@ test('XENON_CANDIDATE renders deterministic 4-bit indexed LONG and SHORT overlay
   expect(shortDecoded.colorCounts[PaletteIndex.PivotRing] ?? 0).toBe(0)
 })
 
+test('XENON_CANDIDATE separates the previous close and resets VWAP at the opening candle', () => {
+  const bars = makeIntradayBars(32)
+  const input = {
+    referencePrice: bars.at(-1)!.close,
+    direction: 'LONG' as const,
+    stopPrice: 102,
+    stopBps: 150,
+    lookbackStartIndex: 30,
+    lookbackEndIndex: 31,
+  }
+  const control = Result.getOrThrow(renderXenonCandidateChart(bars, input))
+  const opening = Result.getOrThrow(renderXenonCandidateChart(bars, { ...input, sessionStartIndex: 30 }))
+  const explicit = Result.getOrThrow(
+    renderXenonCandidateChart(bars, {
+      ...input,
+      sessionStartIndex: 30,
+      vwapSeries: [...Array<number>(30).fill(1000), ...computeCausalSessionVwap(bars.slice(30))],
+    }),
+  )
+  const before = Result.getOrThrow(inspectIndexedPng(control.png)).colorCounts
+  const after = Result.getOrThrow(inspectIndexedPng(opening.png)).colorCounts
+  expect(after[PaletteIndex.Divider]!).toBeGreaterThan(before[PaletteIndex.Divider]! + 300)
+  expect(after[PaletteIndex.VwapAmber]!).toBeGreaterThan(0)
+  expect(after[PaletteIndex.VwapAmber]!).toBeLessThan(before[PaletteIndex.VwapAmber]!)
+  expect(opening.pngHash).toBe(explicit.pngHash)
+  for (const sessionStartIndex of [-1, 1.5, 31, 32]) {
+    expect(Result.isFailure(renderXenonCandidateChart(bars, { ...input, sessionStartIndex }))).toBe(true)
+  }
+})
+
 test('XENON_CANDIDATE uses bounded 1.0x stopBps excursion so candles are NOT compressed by 15% safety TP ceiling', () => {
   const bars = makeIntradayBars(60, 100)
   const latest = bars.at(-1)!
