@@ -15,6 +15,12 @@ import { executionIntentMachine } from '@/src/execution/intents/lifecycle'
 import { mutationLedgerMachine } from '@/src/execution/mutations/lifecycle'
 import { positionProtectionMachine } from '@/src/execution/position-protection'
 import { protectionReleaseMachine } from '@/src/execution/protection-release'
+import { be30EvaluationMachine } from '@/src/observe-composition/be30'
+import { boundCyclePhaseMachine, multiCycleSchedulerMachine } from '@/src/observe-composition/cycle-scheduler-machines'
+import {
+  bracketLegStateMachine,
+  multiSymbolProtectionCoordinatorMachine,
+} from '@/src/observe-composition/multi-symbol-protection-machine'
 import { preparedMutationMachine } from '@/src/observe-composition/mutation-lifecycle'
 import { capitalProjectionMachine, runtimeHealthMachine } from '@/src/runtime-state'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
@@ -27,6 +33,15 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Mutation ledger', 'execution/mutations/lifecycle.ts', mutationLedgerMachine],
   ['Prepared mutation recovery and dispatch', 'observe-composition/mutation-lifecycle.ts', preparedMutationMachine],
   ['Position protection', 'execution/position-protection.ts', positionProtectionMachine],
+  [
+    'Multi-symbol protection coordinator',
+    'observe-composition/multi-symbol-protection-machine.ts',
+    multiSymbolProtectionCoordinatorMachine,
+  ],
+  ['Bracket leg classification', 'observe-composition/multi-symbol-protection-machine.ts', bracketLegStateMachine],
+  ['BE30 stop ratchet evaluation', 'observe-composition/be30.ts', be30EvaluationMachine],
+  ['Bound execution cycle phase', 'observe-composition/cycle-scheduler-machines.ts', boundCyclePhaseMachine],
+  ['Multi-cycle recovery scheduler', 'observe-composition/cycle-scheduler-machines.ts', multiCycleSchedulerMachine],
   ['Protection release proof', 'execution/protection-release.ts', protectionReleaseMachine],
   ['Execution controller', 'execution/controller.ts', executionControllerMachine],
   ['Controller wake scheduling', 'execution/controller-wake.ts', controllerWakeMachine],

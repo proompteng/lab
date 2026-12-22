@@ -289,6 +289,170 @@ stateDiagram-v2
     Complete --> [*]
 ```
 
+### Multi-symbol protection coordinator
+
+[Machine source](../../services/bayn/src/observe-composition/multi-symbol-protection-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> RecoverMutation: RECOVER_MUTATION / selectCandidate
+    Idle --> CancelWorking: CANCEL_WORKING / selectCandidate
+    Idle --> Liquidate: LIQUIDATE / selectLiquidate
+    Idle --> ArmOrCancelProtection: ARM_OR_CANCEL_PROTECTION / selectCandidate
+    Idle --> Wait: WAIT / selectWait
+    Idle --> Complete: FINALIZE
+    Wait --> RecoverMutation: RECOVER_MUTATION / selectCandidate
+    Wait --> CancelWorking: CANCEL_WORKING / selectCandidate
+    Wait --> Liquidate: LIQUIDATE / selectLiquidate
+    Wait --> ArmOrCancelProtection: ARM_OR_CANCEL_PROTECTION / selectCandidate
+    Wait --> Wait: WAIT [prefersCandidateWait] / selectWait
+    Wait --> Wait: WAIT [earlierWaitWake] / recordWaitWake
+    Wait --> WaitSelected: FINALIZE
+    ArmOrCancelProtection --> RecoverMutation: RECOVER_MUTATION / selectCandidate
+    ArmOrCancelProtection --> CancelWorking: CANCEL_WORKING / selectCandidate
+    ArmOrCancelProtection --> Liquidate: LIQUIDATE / selectLiquidate
+    ArmOrCancelProtection --> ArmOrCancelProtection: ARM_OR_CANCEL_PROTECTION [prefersCandidateProtection] / selectCandidate
+    ArmOrCancelProtection --> ProtectionSelected: FINALIZE
+    Liquidate --> RecoverMutation: RECOVER_MUTATION / selectCandidate
+    Liquidate --> CancelWorking: CANCEL_WORKING / selectCandidate
+    Liquidate --> Liquidate: LIQUIDATE [prefersCandidateLiquidation] / selectLiquidate
+    Liquidate --> Liquidate: LIQUIDATE [addsLiquidationRequired] / markLiquidationRequired
+    Liquidate --> LiquidateSelected: FINALIZE
+    CancelWorking --> RecoverMutation: RECOVER_MUTATION / selectCandidate
+    CancelWorking --> CancelWorkingSelected: FINALIZE
+    RecoverMutation --> RecoverMutationSelected: FINALIZE
+    RecoverMutationSelected --> [*]
+    CancelWorkingSelected --> [*]
+    LiquidateSelected --> [*]
+    ProtectionSelected --> [*]
+    WaitSelected --> [*]
+    Complete --> [*]
+```
+
+### Bracket leg classification
+
+[Machine source](../../services/bayn/src/observe-composition/multi-symbol-protection-machine.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> Settled: CLASSIFY [noOpenLegs]
+    Inspect --> HeldPair: CLASSIFY [heldPair]
+    Inspect --> ParentUnfilled: CLASSIFY [parentUnfilled]
+    Inspect --> PendingCancel: CLASSIFY [pendingCancel]
+    Inspect --> PendingReplace: CLASSIFY [pendingReplace]
+    Inspect --> OrphanLeg: CLASSIFY [orphanLeg]
+    Inspect --> WorkingPair: CLASSIFY
+    Settled --> [*]
+    HeldPair --> [*]
+    ParentUnfilled --> [*]
+    PendingCancel --> [*]
+    PendingReplace --> [*]
+    OrphanLeg --> [*]
+    WorkingPair --> [*]
+```
+
+### BE30 stop ratchet evaluation
+
+[Machine source](../../services/bayn/src/observe-composition/be30.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> CheckingPreconditions
+    CheckingPreconditions --> CheckingExcursion: PRECONDITIONS_EVALUATED [eligible]
+    CheckingPreconditions --> NotTriggered: PRECONDITIONS_EVALUATED
+    CheckingExcursion --> CheckingCommand: EXCURSION_EVALUATED [freshEvidence]
+    CheckingExcursion --> StaleQuote: EXCURSION_EVALUATED
+    CheckingCommand --> Expired: COMMAND_EVALUATED [expired]
+    CheckingCommand --> Dispatching: COMMAND_EVALUATED [commandReady]
+    CheckingCommand --> NotTriggered: COMMAND_EVALUATED
+    Dispatching --> Expired: DISPATCH_EVALUATED [expired]
+    Dispatching --> Aborted: DISPATCH_EVALUATED [aborted]
+    Dispatching --> Triggered: DISPATCH_EVALUATED
+    NotTriggered --> [*]
+    StaleQuote --> [*]
+    Expired --> [*]
+    Aborted --> [*]
+    Triggered --> [*]
+```
+
+### Bound execution cycle phase
+
+[Machine source](../../services/bayn/src/observe-composition/cycle-scheduler-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> ReturnWait: START [closeOnlyContainmentBeforeClose] / bindCloseDue
+    Inspect --> EntryDraining: START [closeDueNeedsEntryDrain] / bindCloseDue
+    Inspect --> ProtectionChecking: START [closeDueContainment] / bindCloseDue
+    Inspect --> ClosureReplanning: START [perLegClosureActive] / bindCloseDue
+    Inspect --> EntrySubmitting: START / bindCloseDue
+    EntryDraining --> DispatchMutation: ENTRY_DRAIN_RESULT [drainExecute]
+    EntryDraining --> ProtectionChecking: ENTRY_DRAIN_RESULT [drainComplete]
+    EntryDraining --> ReturnWait: ENTRY_DRAIN_RESULT
+    ProtectionChecking --> CloseSubmitting: PROTECTION_RESULT [protectionExecute]
+    ProtectionChecking --> Terminalizing: PROTECTION_RESULT [protectionCompleteWithoutClosure]
+    ProtectionChecking --> ClosurePlanning: PROTECTION_RESULT [protectionNeedsClosurePlan]
+    ProtectionChecking --> ClosureReplanning: PROTECTION_RESULT [protectionNeedsClosureReplan]
+    ProtectionChecking --> ReturnWait: PROTECTION_RESULT
+    ClosurePlanning --> CloseSubmitting: CLOSURE_RESULT [closureClose]
+    ClosurePlanning --> Terminalizing: CLOSURE_RESULT [closureTerminal]
+    ClosurePlanning --> ReturnWait: CLOSURE_RESULT
+    ClosureReplanning --> CloseSubmitting: CLOSURE_RESULT [closureClose]
+    ClosureReplanning --> AwaitingReconciliation: CLOSURE_RESULT [closureLegSettledWhileCloseDue]
+    ClosureReplanning --> ReturnHeld: CLOSURE_RESULT [closureLegSettledFromWaitForClose]
+    ClosureReplanning --> EntrySubmitting: CLOSURE_RESULT [closureLegSettledBeforeClose]
+    ClosureReplanning --> Terminalizing: CLOSURE_RESULT [closureTerminal]
+    ClosureReplanning --> ReturnWait: CLOSURE_RESULT
+    EntrySubmitting --> DispatchMutation: ENTRY_STEP_RESULT [entryExecute]
+    EntrySubmitting --> WaitingForClose: ENTRY_STEP_RESULT [entryWaitForClose] / markFromWaitForClose
+    EntrySubmitting --> Terminalizing: ENTRY_STEP_RESULT [entryTerminalize]
+    EntrySubmitting --> ReturnWait: ENTRY_STEP_RESULT
+    CloseSubmitting --> DispatchMutation: CLOSE_STEP_RESULT [closeExecute]
+    CloseSubmitting --> Terminalizing: CLOSE_STEP_RESULT [closeTerminalize]
+    CloseSubmitting --> ReturnWait: CLOSE_STEP_RESULT
+    WaitingForClose --> CloseSubmitting: PROTECTION_RESULT [protectionExecute]
+    WaitingForClose --> ReturnHeld: PROTECTION_RESULT [protectionHeldInWaitForClose]
+    WaitingForClose --> ClosurePlanning: PROTECTION_RESULT [protectionNeedsClosurePlan]
+    WaitingForClose --> ClosureReplanning: PROTECTION_RESULT [protectionNeedsClosureReplan]
+    WaitingForClose --> ReturnWait: PROTECTION_RESULT
+    DispatchMutation --> [*]
+    AwaitingReconciliation --> [*]
+    ReturnHeld --> [*]
+    ReturnWait --> [*]
+    Terminalizing --> [*]
+```
+
+### Multi-cycle recovery scheduler
+
+[Machine source](../../services/bayn/src/observe-composition/cycle-scheduler-machines.ts)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ScanningBound
+    ScanningBound --> DispatchBoundActionable: BOUND_ACTIONABLE / recordActionable
+    ScanningBound --> DispatchBoundWaiting: BOUND_WAITING [nonConcurrentWaiting] / recordSelectedWaiting
+    ScanningBound --> ScanningBound: BOUND_WAITING [prefersCandidateWaiting] / recordSelectedWaiting
+    ScanningBound --> ScanningBound: BOUND_WAITING / recordWaitingWakeOnly
+    ScanningBound --> ScanningBound: BOUND_HELD / recordBoundHeld
+    ScanningBound --> DispatchBoundWaiting: BOUND_SCAN_DONE [hasBoundWaiting]
+    ScanningBound --> EvaluatingUnbound: BOUND_SCAN_DONE
+    EvaluatingUnbound --> TerminalizeExpiredUnbound: SELECT_UNBOUND [hasExpiredUnbound]
+    EvaluatingUnbound --> HoldBound: SELECT_UNBOUND [holdBlocksAdmission]
+    EvaluatingUnbound --> WindowClosed: SELECT_UNBOUND [notMutationCapable]
+    EvaluatingUnbound --> AdvanceActiveUnbound: SELECT_UNBOUND [hasActiveUnbound]
+    EvaluatingUnbound --> AdmitNewCycle: SELECT_UNBOUND
+    DispatchBoundActionable --> [*]
+    DispatchBoundWaiting --> [*]
+    TerminalizeExpiredUnbound --> [*]
+    HoldBound --> [*]
+    AdvanceActiveUnbound --> [*]
+    AdmitNewCycle --> [*]
+    WindowClosed --> [*]
+```
+
 ### Protection release proof
 
 [Machine source](../../services/bayn/src/execution/protection-release.ts)
