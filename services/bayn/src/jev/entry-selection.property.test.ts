@@ -36,7 +36,7 @@ const previousTwoStageSelection = (candidates: readonly Candidate[], maximumPosi
   return winners.slice(0, maximumPositions)
 }
 
-test('one global selector is behaviorally equivalent to the retired per-symbol preselector', () => {
+test('property: one global selector is behaviorally equivalent to the retired per-symbol preselector', () => {
   fc.assert(
     fc.property(
       fc.array(

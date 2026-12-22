@@ -7,6 +7,7 @@ import { equityShortIsEligible, type EquityShortEligibility } from '../execution
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityFromNumber, quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -252,8 +253,13 @@ export const fundXenonEntry = (
       if (!Number.isFinite(lastBar.close) || lastBar.close <= 0) return null
       const derivedMinute = (Date.parse(rangeEndAt) - Date.parse(rangeStartAt)) / 60_000 - 1
       const effectiveMinute = options?.minute ?? derivedMinute
+      const session = isContinuousMarket(snapshot.manifest.calendar)
+        ? undefined
+        : regularEquitySessions(snapshot.manifest.calendar).find((day) => day.date === snapshot.manifest.sessionDate)
+      const totalMinutes =
+        session === undefined ? undefined : (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000
       const effectiveOriginatingMinute =
-        options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2, protocol)
+        options?.originatingMinute ?? originatingXenonDecisionMinute(effectiveMinute, 2, protocol, totalMinutes)
       if (
         !Number.isInteger(effectiveMinute) ||
         effectiveOriginatingMinute === null ||
