@@ -1055,6 +1055,57 @@ describe('market-calendar single-stall header recovery', () => {
     expect(freshCalls).toBe(1)
   })
 
+  test('alpacaHttpLayer acquires a replacement isolated pool immediately even when stale pool destroy hangs forever', async () => {
+    const primaryDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('primary reset'), { code: 'ECONNRESET' })
+    })
+    const hungIsolatedDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('isolated pool stalled'), { code: 'ECONNRESET' })
+    })
+    const freshIsolatedDispatcher = fakeDispatcher(async () => ({
+      statusCode: 200,
+      headers: { 'x-request-id': 'replacement-past-hung-destroy', 'content-type': 'application/json' },
+      body: '{"fractional_trading":true,"no_shorting":false}',
+    }))
+
+    let created = 0
+    let hungDestroyCalls = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 1 })
+          const first = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(first)).toBe(true)
+          const second = yield* broker.accountConfiguration
+          expect(second.evidence.requestId).toBe('replacement-past-hung-destroy')
+          expect(created).toBe(3)
+          expect(hungDestroyCalls).toBe(1)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 1 },
+              {
+                create: () => {
+                  created += 1
+                  if (created === 1) return primaryDispatcher
+                  if (created === 2) return hungIsolatedDispatcher
+                  return freshIsolatedDispatcher
+                },
+                destroy: async (dispatcher) => {
+                  if (dispatcher === hungIsolatedDispatcher) {
+                    hungDestroyCalls += 1
+                    await new Promise<void>(() => {})
+                  }
+                },
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+  })
+
   test('executeMarketCalendarHeaders retries a fast client TransportError(TimeoutError) when budget remains even below split threshold', async () => {
     let calls = 0
     const client = HttpClient.make((request) => {
