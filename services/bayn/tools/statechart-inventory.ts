@@ -31,6 +31,9 @@ import {
   recoveryDriverPassMachine,
 } from '@/src/observe-composition/recovery-driver'
 import { capitalProjectionMachine, runtimeHealthMachine } from '@/src/runtime-state'
+import { brokerObservationOwnerMachine } from '@/src/restate/restate-broker-observations'
+import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/restate/restate-execution-controller'
+import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
 import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
 
@@ -68,6 +71,10 @@ export const documentedCharts: readonly (readonly [string, string, AnyStateMachi
   ['Broker connection', 'broker/connection.ts', brokerConnectionMachine],
   ['Broker failure containment', 'simulation-reconciliation/broker-containment.ts', brokerContainmentMachine],
   ['Reconciliation pass', 'simulation-reconciliation/broker-reconciler-program.ts', reconciliationPassMachine],
+  ['Deployment activation', 'restate/restate-execution-controller.ts', deploymentActivationMachine],
+  ['Controller tick retry', 'restate/restate-execution-controller.ts', controllerTickRetryMachine],
+  ['Broker observation owner', 'restate/restate-broker-observations.ts', brokerObservationOwnerMachine],
+  ['Market hint pacer', 'restate/restate-execution-server.ts', marketHintPacerMachine],
 ]
 
 export const baynMachines: readonly AnyStateMachine[] = [
