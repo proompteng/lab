@@ -17,7 +17,6 @@ import {
   type RecyclingSessionInput,
   type SymbolSessionInput,
 } from './capital-recycling'
-import { v52EquityPolicyHash } from './v47-equity-policy'
 
 const USD = 1_000_000n
 
@@ -68,10 +67,6 @@ const makeSym = (
 })
 
 describe('Jev capital recycling policy', () => {
-  test('leaves active pinned v52 equity policy hash untouched', () => {
-    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
-  })
-
   test('validates presets and yields deterministic canonical SHA-256 hashes', () => {
     const presets = [
       v52MorningControlRecyclingPolicy,

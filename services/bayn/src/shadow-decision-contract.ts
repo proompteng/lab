@@ -56,7 +56,12 @@ import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
 import { defaultMinimumShortBidDepthCoverageBps } from './jev/alpha-gates'
 import { JevEntryExclusion } from './jev/batch'
-import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights, verifiedJevEntryTargetHash } from './jev/decision'
+import {
+  isP2ShadowEntry,
+  jevEntryQuoteMaximumAgeMs,
+  jevPlanningTargetWeights,
+  verifiedJevEntryTargetHash,
+} from './jev/decision'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
@@ -2024,6 +2029,17 @@ const executionMaterialIssues = (
       })
   }
   const isClosePlan = isFlatExecutionTarget(strategyDecision) || usesExtendedCloseLease
+  const shadowP2 = strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' && isP2ShadowEntry(strategyDecision)
+  if (
+    shadowP2 !== (document.plannerInput?.entryRestriction === 'P2_SHADOW_ONLY') ||
+    (shadowP2 &&
+      (document.targetPlan.status === TargetPlanStatus.Planned || document.targetPlan.intentTargets.length !== 0))
+  ) {
+    issues.push({
+      path: ['plannerInput', 'entryRestriction'],
+      issue: 'P2 shadow decisions must retain the execution restriction and never emit intents',
+    })
+  }
   if (
     document.entryLimitSlippageBps !== undefined &&
     (isClosePlan ||
