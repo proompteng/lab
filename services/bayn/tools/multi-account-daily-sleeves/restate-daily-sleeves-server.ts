@@ -21,6 +21,7 @@ import {
   type ScorecardRecord,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import {
+  openingHistory,
   shadowBars,
   shadowCloses,
   shadowCalendar,
@@ -107,6 +108,8 @@ export const runWithLayer = <A, E>(
 
 const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntime => ({
   sourceRevision,
+  readOpeningHistory: (date, signal) =>
+    runWithLayer(openingHistory(date), AbortSignal.any([signal, AbortSignal.timeout(20_000)])),
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const ranAt = new Date().toISOString()
     try {

@@ -508,6 +508,7 @@ test('the scheduled daily refresh retains CT50 by session without changing the P
     run: async <T>(_name: string, action: () => Promise<T>) => action(),
   } as unknown as ObjectContext
   const handlers = makeBaynDailySleevesHandlers({
+    readOpeningHistory: async () => null,
     sourceRevision: 'a'.repeat(40),
     runScorecard: async (receipts) => {
       expect(receipts.sessionDate).toBe(date)

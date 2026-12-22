@@ -2,6 +2,7 @@ import * as restate from '@restatedev/restate-sdk'
 
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 
+import { historyDigest, summarizeCapture, type OpeningHistory, type OpeningCapture } from './opening-capture'
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
@@ -122,6 +123,8 @@ export interface ScorecardRecord {
 }
 
 export interface DailySleevesStatus {
+  readonly openingDueAt: string | null
+  readonly openingCapture: ReturnType<typeof summarizeCapture> | null
   readonly nextScheduledFor: string | null
   readonly lastRunAt: string | null
   readonly latestScorecard: ScorecardRecord | null
@@ -137,11 +140,14 @@ export interface RunScheduledInput {
 }
 
 export interface DailySleevesRuntime {
+  readonly readOpeningHistory: (date: string, signal: AbortSignal) => Promise<OpeningHistory | null>
   readonly sourceRevision: string
   readonly runScorecard: (receipts: DailyReceipts, signal: AbortSignal) => Promise<ScorecardRecord>
 }
 
 const stateKeys = {
+  openingDueAt: 'openingDueAt',
+  openingCapture: 'openingCapture',
   latestScorecard: 'latestScorecard',
   scorecardRefresh: 'scorecardRefresh',
   nextScheduledFor: 'nextScheduledFor',
@@ -189,15 +195,15 @@ const readV4ShadowReceipt = async (
   }
 }
 
-const scorecardReceipts = (
-  sessionDate: string,
-  v4Shadow: V4ShadowSessionReceipt | null = null,
-  sip?: unknown,
-): DailyReceipts => ({
-  sessionDate,
-  ...(v4Shadow === null ? {} : { v4Shadow }),
-  ...(sip === undefined ? {} : { sip }),
-})
+const scorecardReceipts = async (ctx: restate.ObjectContext, sessionDate: string): Promise<DailyReceipts> => {
+  const v4Shadow = await readV4ShadowReceipt(ctx, sessionDate)
+  const openingCapture = await ctx.get<OpeningCapture>('opening:' + sessionDate)
+  return {
+    sessionDate,
+    ...(v4Shadow === null ? {} : { v4Shadow }),
+    ...(openingCapture === null ? {} : { openingCapture }),
+  }
+}
 
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
   ctx.set(stateKeys.latestScorecard, record)
@@ -209,12 +215,10 @@ const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record:
 
 const executeDailySession = async (ctx: restate.ObjectContext, runtime: DailySleevesRuntime, sessionDate: string) => {
   const signal = ctx.request().attemptCompletedSignal
-  const v4ShadowReceipt = await readV4ShadowReceipt(ctx, sessionDate)
-  const latestScorecard = await ctx.run(
-    'daily-scorecard',
-    () => runtime.runScorecard(scorecardReceipts(sessionDate, v4ShadowReceipt), signal),
-    { maxRetryAttempts: 1 },
-  )
+  const receipts = await scorecardReceipts(ctx, sessionDate)
+  const latestScorecard = await ctx.run('daily-scorecard', () => runtime.runScorecard(receipts, signal), {
+    maxRetryAttempts: 1,
+  })
   storeScorecard(ctx, sessionDate, latestScorecard)
 
   const lastRunAt = new Date(await ctx.date.now()).toISOString()
@@ -474,6 +478,22 @@ const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
   const next = nextWeekdayEveningRunMs(nowMs)
+  // An evening timer can already be armed when a new revision adds the opening capture.
+  const day = readNewYorkParts(Date.parse(next.scheduledFor))
+  const at = newYorkWallClockToUtcMs(day.year, day.month, day.day, 9, 15)
+  const scheduledFor = new Date(at).toISOString()
+  if (nowMs < at + 15 * 60_000 && (await ctx.get<string>(stateKeys.openingDueAt)) !== scheduledFor) {
+    ctx.set(stateKeys.openingDueAt, scheduledFor)
+    ctx.genericSend({
+      service: baynDailySleevesName,
+      method: 'captureOpeningHistory',
+      key: dailyOwner,
+      parameter: { scheduledFor },
+      inputSerde: scheduledInputSerde,
+      delay: Math.max(0, at - nowMs),
+      idempotencyKey: 'opening-history-' + scheduledFor,
+    })
+  }
   const current = (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null
   if (current === next.scheduledFor) {
     return { scheduledFor: next.scheduledFor, delayMs: next.delayMs, alreadyArmed: true }
@@ -492,6 +512,43 @@ const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
 }
 
 export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
+  captureOpeningHistory: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
+    if (
+      ctx.key !== dailyOwner ||
+      typeof input?.scheduledFor !== 'string' ||
+      (await ctx.get(stateKeys.openingDueAt)) !== input.scheduledFor
+    )
+      return
+    const sessionDate = accountTradingDate(input.scheduledFor)
+    const key = 'opening:' + sessionDate
+    if ((await ctx.get(key)) !== null) return
+    const at = Date.parse(input.scheduledFor)
+    const open = at + 15 * 60_000
+    const delay = at - (await ctx.date.now())
+    if (delay > 0) await ctx.sleep(delay)
+    const source = { sessionDate, sourceRevision: runtime.sourceRevision }
+    const signal = ctx.request().attemptCompletedSignal
+    const capture: OpeningCapture =
+      (await ctx.date.now()) >= open
+        ? { ...source, status: 'LATE' }
+        : await ctx.run(
+            'opening-history',
+            async (): Promise<OpeningCapture> => {
+              try {
+                const history = await runtime.readOpeningHistory(sessionDate, signal)
+                if (history === null) return { ...source, status: 'CLOSED' }
+                if (history.prior.some((bar) => bar.ingested < at || bar.ingested >= open))
+                  return { ...source, status: 'LATE' }
+                return { ...source, status: 'READY', history, historyHash: historyDigest(history) }
+              } catch {
+                return { ...source, status: 'READ_FAILED' }
+              }
+            },
+            { maxRetryAttempts: 1 },
+          )
+    ctx.set(key, capture)
+    ctx.set(stateKeys.openingCapture, summarizeCapture(capture))
+  },
   runSession: async (ctx: restate.ObjectContext) => {
     const next = await armNextWeekdayRun(ctx)
     const sessionDate = accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
@@ -587,8 +644,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const { retry, weekend, cutoff } = refreshWindow(start)
     if (now >= (Date.parse(refresh.dueAt) === weekend ? cutoff : start + 11 * hourMs)) return { skipped: true }
     const sessionDate = accountTradingDate(refresh.scheduledFor)
-    const v4ShadowReceipt = await readV4ShadowReceipt(ctx, sessionDate)
-    const receipts = scorecardReceipts(sessionDate, v4ShadowReceipt)
+    const receipts = await scorecardReceipts(ctx, sessionDate)
     const signal = ctx.request().attemptCompletedSignal
     const record = await ctx.run('refresh-scorecard', () => runtime.runScorecard(receipts, signal), {
       maxRetryAttempts: 1,
@@ -628,6 +684,8 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   },
   status: restate.handlers.object.shared(
     async (ctx: restate.ObjectSharedContext): Promise<DailySleevesStatus> => ({
+      openingDueAt: await ctx.get<string>(stateKeys.openingDueAt),
+      openingCapture: await ctx.get<ReturnType<typeof summarizeCapture>>(stateKeys.openingCapture),
       nextScheduledFor: (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null,
       lastRunAt: (await ctx.get<string>(stateKeys.lastRunAt)) ?? null,
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
