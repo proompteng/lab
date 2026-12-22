@@ -83,4 +83,43 @@ describe('internal-brand non-enumerable slots and flags', () => {
     const proxy = new Proxy({ x: 1 }, {})
     expect(() => fnSlot.attach(proxy, 'nope')).toThrow(TypeError)
   })
+
+  test('blocks reflective constructor access, prototype spoofing, and public envelope method sabotage', () => {
+    const slot = createInternalSlot<{ readonly token: string }>('bayn.test.unforgeable')
+    const flag = createInternalFlag('bayn.test.unforgeableFlag')
+    const legit = { id: 'real' }
+    slot.attach(legit, { token: 'secret' })
+    flag.mark(legit)
+
+    const [slotSym, flagSym] = Object.getOwnPropertySymbols(legit)
+    expect(slotSym).toBeDefined()
+    expect(flagSym).toBeDefined()
+
+    const slotEnv = Object.getOwnPropertyDescriptor(legit, slotSym!)!.value as Record<string, unknown>
+    const flagEnv = Object.getOwnPropertyDescriptor(legit, flagSym!)!.value as Record<string, unknown>
+
+    // Neither constructor nor prototype methods are exposed on the attached envelope.
+    expect(slotEnv.constructor).toBeUndefined()
+    expect(flagEnv.constructor).toBeUndefined()
+    expect(Object.getOwnPropertyNames(slotEnv)).toEqual([])
+    expect(Object.getOwnPropertyNames(Object.getPrototypeOf(slotEnv))).toEqual(['constructor'])
+    expect(Object.isFrozen(slotEnv)).toBe(true)
+    expect(Object.isFrozen(Object.getPrototypeOf(slotEnv))).toBe(true)
+    expect(Object.isFrozen(Object.getPrototypeOf(Object.getPrototypeOf(slotEnv)))).toBe(true)
+    expect('read' in slotEnv).toBe(false)
+    expect('clear' in slotEnv).toBe(false)
+    expect('has' in slotEnv).toBe(false)
+
+    // Object.create(proto) spoofing cannot forge either slot membership or canonical envelope check.
+    const forgedObj = { id: 'forged' }
+    const spoofedEnv = Object.create(Object.getPrototypeOf(flagEnv))
+    Object.defineProperty(forgedObj, flagSym!, { value: spoofedEnv, enumerable: false })
+    expect(flag.has(forgedObj)).toBe(false)
+    expect(hasOnlyInternalNonEnumerableDataSymbols(forgedObj)).toBe(false)
+    expect(Result.isFailure(canonicalJsonV1Result(forgedObj))).toBe(true)
+
+    // Legitimate owner remains intact.
+    expect(slot.get(legit)).toEqual({ token: 'secret' })
+    expect(flag.has(legit)).toBe(true)
+  })
 })

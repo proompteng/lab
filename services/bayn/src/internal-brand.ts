@@ -1,8 +1,35 @@
 import { types } from 'node:util'
 
 const registeredBrandSymbols = new Set<symbol>()
+const envelopeSecret = Symbol('bayn.internalBrandEnvelopeSecret')
 
-abstract class InternalBrandEnvelope {}
+abstract class InternalBrandEnvelope {
+  readonly #isInternalEnvelope = true
+
+  constructor(secret: symbol) {
+    if (secret !== envelopeSecret) {
+      throw new TypeError('InternalBrandEnvelope cannot be constructed reflectively')
+    }
+  }
+
+  static isEnvelope(value: unknown): value is InternalBrandEnvelope {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      !types.isProxy(value) &&
+      #isInternalEnvelope in value &&
+      value.#isInternalEnvelope
+    )
+  }
+}
+
+Object.defineProperty(InternalBrandEnvelope.prototype, 'constructor', {
+  value: undefined,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+})
+Object.freeze(InternalBrandEnvelope.prototype)
 
 type BrandTarget = object | ((...args: never[]) => unknown)
 
@@ -19,7 +46,7 @@ export const isInternalBrandDescriptor = (value: object, sym: symbol): boolean =
     descriptor !== undefined &&
     descriptor.enumerable === false &&
     'value' in descriptor &&
-    descriptor.value instanceof InternalBrandEnvelope
+    InternalBrandEnvelope.isEnvelope(descriptor.value)
   )
 }
 
@@ -46,10 +73,12 @@ export interface InternalSlot<T> {
  *
  * - Not copied by `{ ...target }`, `Object.assign`, `structuredClone`, or `JSON.stringify`.
  * - Not inherited via `Object.create(target)` and rejected on `Proxy` wrappers.
- * - Cannot be forged or transplanted even if the symbol is discovered via `Object.getOwnPropertySymbols`.
+ * - Cannot be forged, transplanted, cleared, read, or reflectively constructed via
+ *   `Object.getOwnPropertySymbols` / `envelope.constructor` / `Object.create(proto)`.
  */
 export const createInternalSlot = <T>(description: string): InternalSlot<T> => {
   const sym = Symbol(description)
+  const mintSecret = Symbol(`${description}.mint`)
   registeredBrandSymbols.add(sym)
 
   class SlotEnvelope extends InternalBrandEnvelope {
@@ -57,49 +86,69 @@ export const createInternalSlot = <T>(description: string): InternalSlot<T> => {
     #value: T | undefined
     #active = true
 
-    constructor(owner: BrandTarget, value: T) {
-      super()
+    constructor(secret: symbol, owner: BrandTarget, value: T) {
+      if (secret !== mintSecret) {
+        throw new TypeError(`Internal slot ${description} cannot be constructed reflectively`)
+      }
+      super(envelopeSecret)
       this.#owner = owner
       this.#value = value
       Object.freeze(this)
     }
 
-    read(target: BrandTarget): T | undefined {
-      return this.#active && this.#owner === target ? this.#value : undefined
+    static read(candidate: unknown, target: BrandTarget): T | undefined {
+      if (typeof candidate !== 'object' || candidate === null || types.isProxy(candidate) || !(#owner in candidate)) {
+        return undefined
+      }
+      return candidate.#active && candidate.#owner === target ? candidate.#value : undefined
     }
 
-    has(target: BrandTarget): boolean {
-      return this.#active && this.#owner === target
+    static has(candidate: unknown, target: BrandTarget): boolean {
+      if (typeof candidate !== 'object' || candidate === null || types.isProxy(candidate) || !(#owner in candidate)) {
+        return false
+      }
+      return candidate.#active && candidate.#owner === target
     }
 
-    clear(target: BrandTarget): void {
-      if (this.#owner === target) {
-        this.#active = false
-        this.#value = undefined
+    static clear(candidate: unknown, target: BrandTarget): void {
+      if (typeof candidate !== 'object' || candidate === null || types.isProxy(candidate) || !(#owner in candidate)) {
+        return
+      }
+      if (candidate.#owner === target) {
+        candidate.#active = false
+        candidate.#value = undefined
       }
     }
   }
 
-  const readEnvelope = (target: unknown): SlotEnvelope | undefined => {
+  Object.defineProperty(SlotEnvelope.prototype, 'constructor', {
+    value: undefined,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  })
+  Object.freeze(SlotEnvelope.prototype)
+
+  const readDescriptorValue = (target: unknown): unknown => {
     if (!isBrandableTarget(target) || types.isProxy(target)) return undefined
     const descriptor = Object.getOwnPropertyDescriptor(target, sym)
     if (descriptor === undefined || descriptor.enumerable !== false || !('value' in descriptor)) return undefined
-    return descriptor.value instanceof SlotEnvelope ? descriptor.value : undefined
+    return descriptor.value
   }
 
   const attach = <O extends BrandTarget>(target: O, value: T): O => {
     if (types.isProxy(target)) {
       throw new TypeError(`Cannot attach internal slot ${description} to a Proxy target`)
     }
-    const existing = readEnvelope(target)
-    if (existing !== undefined && existing.has(target)) {
-      if (Object.is(existing.read(target), value)) return target
+    const existing = readDescriptorValue(target)
+    if (SlotEnvelope.has(existing, target)) {
+      if (Object.is(SlotEnvelope.read(existing, target), value)) return target
       throw new TypeError(`Internal slot ${description} is already attached to target with a different value`)
     }
     if (Object.isFrozen(target) || !Object.isExtensible(target)) {
       throw new TypeError(`Cannot attach internal slot ${description} to a non-extensible target`)
     }
-    const envelope = new SlotEnvelope(target, value)
+    const envelope = new SlotEnvelope(mintSecret, target, value)
     Object.defineProperty(target, sym, {
       value: envelope,
       enumerable: false,
@@ -111,17 +160,17 @@ export const createInternalSlot = <T>(description: string): InternalSlot<T> => {
 
   const get = (target: unknown): T | undefined => {
     if (!isBrandableTarget(target)) return undefined
-    return readEnvelope(target)?.read(target)
+    return SlotEnvelope.read(readDescriptorValue(target), target)
   }
 
   const has = (target: unknown): boolean => {
     if (!isBrandableTarget(target)) return false
-    return readEnvelope(target)?.has(target) === true
+    return SlotEnvelope.has(readDescriptorValue(target), target)
   }
 
   const clear = (target: unknown): void => {
     if (!isBrandableTarget(target)) return
-    readEnvelope(target)?.clear(target)
+    SlotEnvelope.clear(readDescriptorValue(target), target)
   }
 
   return { attach, get, has, clear }
