@@ -24,6 +24,7 @@ import { isP2ShadowEntry, type JevEntryTarget } from '../jev/decision'
 import { continuousMarketHours, executionCloseRecoveryExpiry, type MarketHours } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { CandidateObservationStore } from './candidate-observation'
+import { computeClosingArchiveTimeoutMs } from './closing-decision-source-machine'
 import { executionCycleCloseSchedule } from './execution-window'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
@@ -2138,14 +2139,14 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         Date.parse(closeExpiresAt) - archiveMarketAt,
         (passBudget?.deadlineAt ?? Infinity) - archiveStartedAt,
       )
-      // Reserve twice the observed preparatory work for a fresh reconciliation and close construction.
-      const fallbackReserveMs =
-        passBudget === undefined ? remainingMs / 2 : 2 * (archiveStartedAt - passBudget.startedAt)
+      // Reserve room for fallback reconciliation while preventing a 1ms archive timeout cliff.
+      const archiveTimeoutMs = computeClosingArchiveTimeoutMs(
+        remainingMs,
+        passBudget === undefined ? undefined : archiveStartedAt - passBudget.startedAt,
+      )
       const snapshot = yield* loadIntradaySnapshot(input.intradayMarketData, query).pipe(
         operationTimeoutOrElse({
-          duration: Duration.millis(
-            Math.max(1, Math.floor(Math.min(remainingMs / 2, remainingMs - fallbackReserveMs))),
-          ),
+          duration: Duration.millis(archiveTimeoutMs),
           orElse: () =>
             Effect.fail(
               new ExecutionCloseAwaitingMarketData({

@@ -1,6 +1,6 @@
 import { JevEvaluationStore, type JevDispatch } from './evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
-import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from 'effect'
+import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema, Semaphore } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { utcInstantFromEpochMillis } from '../time'
@@ -249,34 +249,41 @@ export const evaluateClaimedEntryInferences = (
       })),
     )
     const workByRequestId = new Map(work.map((entry) => [entry.claim.requestId, entry]))
+    const journalWritePermit = yield* Semaphore.make(1)
     const commit = (transitions: readonly EntryStageTransition[]) =>
-      Effect.gen(function* () {
-        if (transitions.length === 0) return
-        const admissions = yield* journal.recordTransitions(transitions)
-        const admissionsByRequestId = new Map(admissions.map((entry) => [entry.requestId, entry]))
-        for (const transition of transitions) {
-          const requestId =
-            transition.terminal === null ? transition.successor.handoff.requestId : transition.terminal.requestId
-          if (transition.terminal !== null) {
-            const owner = workByRequestId.get(requestId)
-            if (owner !== undefined) owner.terminalCommitted = true
+      journalWritePermit.withPermits(1)(
+        Effect.gen(function* () {
+          if (transitions.length === 0) return
+          const admissions = yield* journal.recordTransitions(transitions)
+          const admissionsByRequestId = new Map(admissions.map((entry) => [entry.requestId, entry]))
+          // Record every durably committed terminal BEFORE checking dispatchAllowed so onExit
+          // never attempts to double-commit terminals from an already-committed batch.
+          for (const transition of transitions) {
+            if (transition.terminal !== null) {
+              const owner = workByRequestId.get(transition.terminal.requestId)
+              if (owner !== undefined) owner.terminalCommitted = true
+            }
           }
-          if (admissionsByRequestId.get(requestId)?.dispatchAllowed !== true)
-            return yield* new EntryInferenceError({
-              category: 'EXISTING_HANDOFF',
-              message: 'An existing stage admission cannot be dispatched again',
-            })
-        }
-        // Only newly admitted, durably committed handoffs are logged. Replays retain
-        // the existing refusal above; handoffHash permits downstream deduplication.
-        for (const transition of transitions) {
-          if (transition.successor.kind !== 'HANDOFF') continue
-          const committed = transition.successor.handoff
-          const owner = workByRequestId.get(committed.requestId)
-          if (owner !== undefined)
-            yield* logCommittedEntryHandoff(owner.request.cycleId, committed, owner.sourceFeasibility)
-        }
-      })
+          for (const transition of transitions) {
+            const requestId =
+              transition.terminal === null ? transition.successor.handoff.requestId : transition.terminal.requestId
+            if (admissionsByRequestId.get(requestId)?.dispatchAllowed !== true)
+              return yield* new EntryInferenceError({
+                category: 'EXISTING_HANDOFF',
+                message: 'An existing stage admission cannot be dispatched again',
+              })
+          }
+          // Only newly admitted, durably committed handoffs are logged. Replays retain
+          // the existing refusal above; handoffHash permits downstream deduplication.
+          for (const transition of transitions) {
+            if (transition.successor.kind !== 'HANDOFF') continue
+            const committed = transition.successor.handoff
+            const owner = workByRequestId.get(committed.requestId)
+            if (owner !== undefined)
+              yield* logCommittedEntryHandoff(owner.request.cycleId, committed, owner.sourceFeasibility)
+          }
+        }),
+      )
     const pending: {
       readonly transition: EntryStageTransition
       readonly completed: Deferred.Deferred<void, Effect.Error<ReturnType<typeof commit>>>
@@ -375,15 +382,17 @@ export const evaluateClaimedEntryInferences = (
             successor: { kind: 'HANDOFF', handoff: ready.handoff },
           }
           if (ready.handoff.disposition.status === 'READY') {
-            activeReadyCommits++
-            markStage1Done()
-            yield* commitReady(transition).pipe(
-              Effect.ensuring(
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => {
+                activeReadyCommits++
+                markStage1Done()
+              }),
+              () => commitReady(transition),
+              () =>
                 Effect.sync(() => {
                   activeReadyCommits--
                   maybeOpenFlushGate()
                 }),
-              ),
             )
           } else {
             yield* commitDeferredNonReady(transition, markStage1Done)
