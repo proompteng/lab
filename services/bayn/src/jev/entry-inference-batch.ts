@@ -254,13 +254,17 @@ export const evaluateClaimedEntryInferences = (
         if (transitions.length === 0) return
         const admissions = yield* journal.recordTransitions(transitions)
         const admissionsByRequestId = new Map(admissions.map((entry) => [entry.requestId, entry]))
+        // Record every durably committed terminal BEFORE checking dispatchAllowed so onExit
+        // never attempts to double-commit terminals from an already-committed batch.
+        for (const transition of transitions) {
+          if (transition.terminal !== null) {
+            const owner = workByRequestId.get(transition.terminal.requestId)
+            if (owner !== undefined) owner.terminalCommitted = true
+          }
+        }
         for (const transition of transitions) {
           const requestId =
             transition.terminal === null ? transition.successor.handoff.requestId : transition.terminal.requestId
-          if (transition.terminal !== null) {
-            const owner = workByRequestId.get(requestId)
-            if (owner !== undefined) owner.terminalCommitted = true
-          }
           if (admissionsByRequestId.get(requestId)?.dispatchAllowed !== true)
             return yield* new EntryInferenceError({
               category: 'EXISTING_HANDOFF',
@@ -375,15 +379,17 @@ export const evaluateClaimedEntryInferences = (
             successor: { kind: 'HANDOFF', handoff: ready.handoff },
           }
           if (ready.handoff.disposition.status === 'READY') {
-            activeReadyCommits++
-            markStage1Done()
-            yield* commitReady(transition).pipe(
-              Effect.ensuring(
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => {
+                activeReadyCommits++
+                markStage1Done()
+              }),
+              () => commitReady(transition),
+              () =>
                 Effect.sync(() => {
                   activeReadyCommits--
                   maybeOpenFlushGate()
                 }),
-              ),
             )
           } else {
             yield* commitDeferredNonReady(transition, markStage1Done)
