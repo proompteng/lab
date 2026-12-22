@@ -8,7 +8,8 @@ import {
   type ReplaceOrderReceipt,
   type ReplaceStopOrderInput,
 } from '../broker/alpaca/client'
-import { OrderStatus, OrderType, PositionSide, U128_MAX, type Order } from '../broker/alpaca/model'
+import { PositionSide, U128_MAX, type Order } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract, alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
 import {
   verifyProtectionGroup,
   verifyRatchetedProtectionGroup,
@@ -35,7 +36,7 @@ import {
 } from '../jev/profitability-policy'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../schemas'
-import { isBracketProtection, isEquityShortProtection, isStopProtection } from './contracts'
+import { isBracketProtection, isEquityShortProtection, isStopProtection, OrderStatus, OrderType } from './contracts'
 import {
   defaultAdaptiveStopCollarPolicy,
   deriveAdaptiveStopLimitCollar,
@@ -902,12 +903,14 @@ export const executeProtectionGroupBreakevenRatchet = (
     }
 
     const legs = parent.legs ?? []
-    const observedStopLegs = legs.filter((leg) => leg.orderType === OrderType.StopLimit)
+    const observedStopLegs = legs.filter((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
     const observedStopLeg = observedStopLegs[0]
-    const observedProfitLeg = bracket ? legs.find((leg) => leg.orderType === OrderType.Limit) : parent
+    const observedProfitLeg = bracket
+      ? legs.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
+      : parent
     const alreadyReplacedStop = observedStopLegs.find(
       (leg) =>
-        leg.status === OrderStatus.Replaced ||
+        alpacaOrderStatusToContract(leg.status) === OrderStatus.Replaced ||
         leg.replacedBy !== undefined ||
         leg.replacedAt !== undefined ||
         replacedStopBrokerOrderIds?.has(leg.brokerOrderId) === true ||
@@ -946,7 +949,8 @@ export const executeProtectionGroupBreakevenRatchet = (
     const absPositionQty = input.positionQuantityAtoms < 0n ? -input.positionQuantityAtoms : input.positionQuantityAtoms
     if (
       (bracket &&
-        (parent.status !== OrderStatus.Filled || parent.filledQuantityAtoms !== expectedGroup.quantityAtoms)) ||
+        (alpacaOrderStatusToContract(parent.status) !== OrderStatus.Filled ||
+          parent.filledQuantityAtoms !== expectedGroup.quantityAtoms)) ||
       absPositionQty !== expectedQty ||
       activeStopLeg.quantityAtoms !== expectedGroup.quantityAtoms ||
       activeStopLeg.filledQuantityAtoms !== '0' ||

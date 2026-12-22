@@ -4,14 +4,8 @@ import { Data, Redacted, Result, Schema } from 'effect'
 
 import { decodeFeeActivityEffect } from './alpaca/activity-fees'
 import { decodeTradeActivityEffect } from './alpaca/activity-fills'
-import {
-  OrderSide,
-  OrderStatus,
-  TradeActivityType,
-  type FillActivity,
-  type Observed,
-  type ReadEvidence,
-} from './alpaca/model'
+import { TradeActivityType, type FillActivity, type Observed, type ReadEvidence } from './alpaca/model'
+import { AlpacaOrderSideWireSchema, AlpacaOrderStatusWireSchema } from './alpaca/wire-adapters'
 import type { BrokerConnection } from './connection'
 import { BrokerEnvironment } from './identity'
 import { sha256 } from '../hash'
@@ -264,12 +258,12 @@ export const FillActivitySchema = Schema.Struct({
   leavesQuantityAtoms: Schema.String,
   priceAtoms: Schema.String,
   quantityAtoms: Schema.String,
-  side: Schema.Enum(OrderSide),
+  side: AlpacaOrderSideWireSchema,
   symbol: SymbolSchema,
   transactionTime: UtcOrderTimestampSchema,
   brokerOrderId: ActivityReferenceSchema,
   type: Schema.Enum(TradeActivityType),
-  orderStatus: Schema.optionalKey(Schema.Enum(OrderStatus)),
+  orderStatus: Schema.optionalKey(AlpacaOrderStatusWireSchema),
 })
 
 export type BrokerActivityProjection =

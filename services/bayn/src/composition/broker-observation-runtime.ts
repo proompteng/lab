@@ -76,7 +76,8 @@ import {
 import { withObservedStage } from '../telemetry'
 import { ValkeyCache, ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
-import { OrderStatus, type BrokerReadShape } from '../broker/alpaca/model'
+import { type BrokerReadShape } from '../broker/alpaca/model'
+import { OrderStatus } from '../execution/contracts'
 import {
   FillActivityRelation,
   FillMismatchOrderRole,
