@@ -48,7 +48,7 @@ WindowOpens == /\ ~openDelivered /\ admissionOpen <= now /\ now < Deadline
 Wake == /\ scheduled /\ now >= wake /\ state = "ACTIVE"
         /\ scheduled' = FALSE /\ eventPending' = TRUE
         /\ UNCHANGED <<now, state, snapshotBound, decisionBound, mode, inputReady,
-                      wake, lastDelay, scheduled, lastShort, decisionAt, sawInput, admissionOpen, openDelivered,
+                      wake, lastDelay, lastShort, decisionAt, sawInput, admissionOpen, openDelivered,
                       secondUnboundActive>>
 React == /\ state = "ACTIVE" /\ ~snapshotBound /\ ~decisionBound
          /\ eventPending /\ now < Deadline
