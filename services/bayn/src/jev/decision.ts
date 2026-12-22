@@ -1,6 +1,5 @@
 import {
   isJevProtocolV48,
-  isJevProtocolV52OrNewer,
   isJevProtocolV55OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV57,
@@ -9,13 +8,8 @@ import {
   usesRetainedObstructionNoul,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import {
-  applyV59BasketHedgePolicy,
-  evaluateV59XenonJevFilter,
-  type V59XenonFilterDecision,
-  type V59XenonJevRequest,
-  type XenonOrderTag,
-} from './v59-xenon-jev-questions'
+import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { selectFundedXenonBasket } from './xenon-basket'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
@@ -28,7 +22,7 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
-import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
@@ -61,8 +55,7 @@ import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import type { XenonHistory } from './xenon-history'
 import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from './xenon-signals'
-import { fundXenonEntry, type FundedXenonEntry } from './xenon-orders'
-import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
+import { fundXenonEntry } from './xenon-orders'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
@@ -97,7 +90,6 @@ import {
   flowExhaustionGatePolicyForProtocol,
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
-  portfolioRiskPolicyForProtocol,
   shortLiquidityGatePolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
@@ -787,311 +779,35 @@ export const selectJevEntryCandidates = (
         })
       }
     }
-    const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-    const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
-    const heldPositions =
-      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-        ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
-        : []
-    const heldSymbols = new Set(heldPositions.map((position) => position.symbol))
-    const openPositions = heldSymbols.size
-    if (v52Concurrent && openPositions >= observation.protocol.maximumPositions) {
-      return { entryPlanRejections, selected: [] }
-    }
+    const capacity = entryCapacity(observation)
+    if (capacity === null) return { entryPlanRejections, selected: [] }
+    const {
+      v52Concurrent,
+      portfolioRiskPolicy,
+      heldSymbols,
+      equityMicros,
+      buyingPowerMicros,
+      heldNetMicros,
+      heldClusterDirectionCounts,
+      remainingOpenRiskMicros,
+      maxPortfolioNetMicros,
+      remainingGrossMicros,
+      availableSharesFor,
+    } = capacity
     const WEIGHT_SCALE = 1_000_000_000n
-    const equityMicros =
-      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-        ? BigInt(observation.portfolio.brokerState.account.equityMicros)
-        : 0n
-    const buyingPowerMicros =
-      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-        ? BigInt(observation.portfolio.brokerState.account.buyingPowerMicros)
-        : 0n
-    let heldGrossMicros = 0n
-    let heldNetMicros = 0n
-    let heldOpenRiskMicros = 0n
-    const heldClusterDirectionCounts = new Map<string, number>()
-    if (v52Concurrent && equityMicros > 0n) {
-      const openOrders = observation.portfolio?.brokerState.orders ?? []
-      for (const position of heldPositions) {
-        const mv = BigInt(position.marketValueMicros)
-        const absMv = mv < 0n ? -mv : mv
-        const qtyAtoms = BigInt(position.quantityAtoms)
-        const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
-        const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
-        const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
-        heldGrossMicros += absMv
-        heldNetMicros += direction === 'SHORT' ? -absMv : absMv
-        const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
-        const matchingStops = openOrders
-          .filter(
-            (order) =>
-              order.symbol === position.symbol &&
-              order.side === expectedExitSide &&
-              order.orderType === OrderType.StopLimit &&
-              (order.status === OrderStatus.New ||
-                order.status === OrderStatus.Pending ||
-                order.status === OrderStatus.PartiallyFilled),
-          )
-          .map((order) => {
-            const stopMarkStr = order.stopPriceMicros ?? order.limitPriceMicros
-            const remainingAtoms =
-              order.quantityAtoms === undefined
-                ? absQty
-                : BigInt(order.quantityAtoms) > BigInt(order.filledQuantityAtoms)
-                  ? BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
-                  : 0n
-            if (stopMarkStr === undefined || stopMarkStr === null || remainingAtoms <= 0n || avgEntryMicros <= 0n)
-              return null
-            const stopMarkMicros = BigInt(stopMarkStr)
-            const perShareRisk =
-              direction === 'SHORT'
-                ? stopMarkMicros > avgEntryMicros
-                  ? stopMarkMicros - avgEntryMicros
-                  : 0n
-                : avgEntryMicros > stopMarkMicros
-                  ? avgEntryMicros - stopMarkMicros
-                  : 0n
-            return { remainingAtoms, perShareRisk }
-          })
-          .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
-          .sort((left, right) =>
-            right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
-          )
-        const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
-        const underwaterLossMicros = unrealizedPnlMicros < 0n ? -unrealizedPnlMicros : 0n
-        let coveredAtoms = 0n
-        let remainingCoveredRiskMicros = 0n
-        for (const stop of matchingStops) {
-          if (coveredAtoms >= absQty) break
-          const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
-          coveredAtoms += allocAtoms
-          const allocEntryRiskMicros = (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
-          // Clamp underwater offset per stop allocation so a triggered/above-mark stop cannot offset risk on a lower stop.
-          const allocUnderwaterLossMicros =
-            underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
-          if (allocEntryRiskMicros > allocUnderwaterLossMicros) {
-            remainingCoveredRiskMicros += allocEntryRiskMicros - allocUnderwaterLossMicros
-          }
-        }
-        const uncoveredAtoms = absQty - coveredAtoms
-        const fallbackPositionRiskMicros = (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps)) / 10_000n
-        const uncoveredRiskMicros =
-          uncoveredAtoms > 0n ? (fallbackPositionRiskMicros * uncoveredAtoms + absQty - 1n) / absQty : 0n
-        heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
-        const cluster = portfolioRiskClusterForSymbol(position.symbol)
-        if (cluster !== undefined) {
-          const key = `${cluster}:${direction}`
-          heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
-        }
-      }
-    }
-    const maxAggregateOpenRiskMicros =
-      v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(portfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
-        : 0n
-    const remainingOpenRiskMicros =
-      v52Concurrent && equityMicros > 0n
-        ? maxAggregateOpenRiskMicros > heldOpenRiskMicros
-          ? maxAggregateOpenRiskMicros - heldOpenRiskMicros
-          : 0n
-        : 0n
-    if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
-      return { entryPlanRejections, selected: [] }
-    }
-    const maxPortfolioGrossMicros =
-      v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-        : 0n
-    const maxPortfolioNetMicros =
-      v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
-        : 0n
-    const remainingGrossMicros =
-      v52Concurrent && equityMicros > 0n
-        ? maxPortfolioGrossMicros > heldGrossMicros
-          ? maxPortfolioGrossMicros - heldGrossMicros
-          : 0n
-        : 0n
-    const availableSharesFor = (
-      direction: 'LONG' | 'SHORT',
-      entryPriceMicros: bigint,
-      stopPriceMicros: bigint,
-    ): bigint => {
-      const netHeadroomMicros =
-        direction === 'LONG'
-          ? maxPortfolioNetMicros > heldNetMicros
-            ? maxPortfolioNetMicros - heldNetMicros
-            : 0n
-          : maxPortfolioNetMicros + heldNetMicros > 0n
-            ? maxPortfolioNetMicros + heldNetMicros
-            : 0n
-      const bpNotionalHeadroomMicros =
-        buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
-      const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
-      const exposureHeadroomMicros =
-        grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
-      if (exposureHeadroomMicros <= 0n) return 0n
-      const perShareRiskMicros =
-        direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
-      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
-      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
-      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
-      return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
-    }
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
-      const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
-      const filledSet = new Set(observation.xenonFilledSymbols ?? [])
-      const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
-      for (const position of observation.portfolio?.brokerState.positions ?? []) {
-        const qty = BigInt(position.quantityAtoms)
-        if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
-      }
-      const decisionsBySymbol: Record<string, V59XenonFilterDecision> = {}
-
-      for (const order of plan.fullOriginatingOrders) {
-        if (order.action !== 'ENTER') continue
-        const tag = order.tag as XenonOrderTag
-        if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) {
-          decisionsBySymbol[order.symbol] = {
-            symbol: order.symbol,
-            tag,
-            side: order.side,
-            admitted: true,
-            rejectionReason: null,
-            tier: 'STANDARD_CONVICTION',
-            catalystBand: 'YES',
-            excursionBand: 'YES',
-            redFlagBand: 'NO',
-            maxRedFlagMicros: 0n,
-            maxScoreLowerTailMicros: 0n,
-            compositeQualityMicros: 1_000_000n,
-          }
-          continue
-        }
-        const failClosed = (): V59XenonFilterDecision => ({
-          symbol: order.symbol,
-          tag,
-          side: order.side,
-          admitted: false,
-          rejectionReason: 'FAIL_CLOSED_API_ERROR',
-          tier: null,
-          catalystBand: 'NO',
-          excursionBand: 'NO',
-          redFlagBand: 'YES',
-          maxRedFlagMicros: 1_000_000n,
-          maxScoreLowerTailMicros: 1_000_000n,
-          compositeQualityMicros: 0n,
-        })
-        const inf = inferenceBySymbol.get(order.symbol)
-        if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
-          decisionsBySymbol[order.symbol] = failClosed()
-          entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
-          continue
-        }
-        const req = inf.handoff.disposition.jevRequest as V59XenonJevRequest
-        const filterDecision = evaluateV59XenonJevFilter({
-          request: req,
-          rawResponse: inf.jev.inference.response,
-          symbol: order.symbol,
-          tag,
-          side: order.side,
-        })
-        decisionsBySymbol[order.symbol] = filterDecision
-        if (!filterDecision.admitted) entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
-      }
-
-      const basket = applyV59BasketHedgePolicy({
-        orders: plan.fullOriginatingOrders,
-        decisionsBySymbol,
-        mode: 'STRICT_HEDGE_PRESERVING',
-        equityUsd: Number(equityMicros) / 1_000_000,
-      })
-      for (const symbol of Object.keys(basket.droppedReasons)) {
-        entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
-      }
-
-      const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-      const fundV59Order = (
-        order: (typeof basket.admittedOrders)[number],
-        ctx: NonNullable<ReturnType<typeof contextBySymbol.get>>,
-      ) =>
-        fundXenonEntry(observation, order, availableSharesFor, {
-          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
-          minute: ctx.signalMinute,
-          originatingMinute: ctx.originatingMinute,
-          originatingBarCloseMicros: ctx.originatingBarCloseMicros,
-          ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
-          ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy)
-            ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy }
-            : {}),
-        })
-
-      // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
-      // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
-      // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
-      const postFundingDecisions: Record<string, V59XenonFilterDecision> = { ...decisionsBySymbol }
-      const fundedBySymbol = new Map<string, { readonly notionalUsd: number; readonly funded: FundedXenonEntry }>()
-      let finalBasket = basket
-      for (let iteration = 0; iteration <= plan.fullOriginatingOrders.length; iteration++) {
-        let changed = false
-        for (const order of finalBasket.admittedOrders) {
-          if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
-          const prior = fundedBySymbol.get(order.symbol)
-          if (prior !== undefined && prior.notionalUsd === order.notionalUsd) continue
-          const ctx = contextBySymbol.get(order.symbol)
-          const cluster = portfolioRiskClusterForSymbol(order.symbol)
-          const clusterBlocked =
-            cluster !== undefined &&
-            (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >=
-              portfolioRiskPolicy.maxSameDirectionPerCluster
-          const funded = ctx === undefined || clusterBlocked ? null : yield* fundV59Order(order, ctx)
-          if (funded === null) {
-            changed = true
-            fundedBySymbol.delete(order.symbol)
-            entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
-            const prev = postFundingDecisions[order.symbol]
-            if (prev !== undefined) {
-              postFundingDecisions[order.symbol] = {
-                ...prev,
-                admitted: false,
-                rejectionReason: 'THESIS_UNSUPPORTED',
-                tier: null,
-              }
-            }
-          } else {
-            fundedBySymbol.set(order.symbol, { notionalUsd: order.notionalUsd, funded })
-          }
-        }
-        if (!changed) break
-        finalBasket = applyV59BasketHedgePolicy({
-          orders: plan.fullOriginatingOrders,
-          decisionsBySymbol: postFundingDecisions,
-          mode: 'STRICT_HEDGE_PRESERVING',
-          equityUsd: Number(equityMicros) / 1_000_000,
-        })
-      }
-      for (const symbol of Object.keys(finalBasket.droppedReasons)) {
-        entryPlanRejections[symbol] ??= 'NO_FUNDED_CANDIDATES'
-      }
-
-      for (const order of finalBasket.admittedOrders) {
-        if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
-        const verified = fundedBySymbol.get(order.symbol)
-        if (verified === undefined || verified.notionalUsd !== order.notionalUsd) continue
-        const { funded } = verified
+      return yield* selectFundedXenonBasket(observation, capacity, plan, (symbol) => {
+        const inf = inferenceBySymbol.get(symbol)
+        if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED')
+          return undefined
         return {
-          entryPlanRejections,
-          selected: [{ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan }],
-          ...(funded.shortLiquidityGateDecision === undefined
-            ? {}
-            : { shortLiquidityGateDecisions: [funded.shortLiquidityGateDecision] }),
+          request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+          rawResponse: inf.jev.inference.response,
         }
-      }
-      return { entryPlanRejections, selected: [] }
+      })
     }
     if (xenon) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
