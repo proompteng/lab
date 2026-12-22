@@ -78,6 +78,19 @@ import { controllerTickRetryMachine, deploymentActivationMachine } from '@/src/r
 import { marketHintPacerMachine } from '@/src/restate/restate-execution-server'
 import { brokerContainmentMachine } from '@/src/simulation-reconciliation/broker-containment'
 import { reconciliationPassMachine } from '@/src/simulation-reconciliation/broker-reconciler-program'
+import { stagedInferenceBatchMachine } from '@/src/jev/staged-inference-batch-machine'
+import { closingDecisionSourceMachine } from '@/src/observe-composition/closing-decision-source-machine'
+import { xenonPrewarmMachine } from '@/src/observe-composition/xenon-prewarm-machine'
+import { inferenceEvaluateMachine, inferenceWatchMachine } from '@/src/restate/inference-machines'
+import { xenonSessionPhaseMachine } from '@/src/strategy/xenon-intraday-core/session-phase-machine'
+import { valkeyConnectionCacheMachine } from '@/src/valkey-cache-machine'
+import {
+  intradayShadowSessionMachine,
+  scorecardRefreshMachine,
+  v4ShadowSessionMachine,
+  v4ShadowTicketMachine,
+  type V4ShadowExitReasonKind,
+} from '@/tools/multi-account-daily-sleeves/shadow-machines'
 import { persistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { TargetPlanStatus, TargetPlanReason, blockedTargetPlanReasons } from '@/src/target-planner/model'
 
@@ -1467,4 +1480,207 @@ chart(httpPoolHealthMachine, {
     { type: 'REBUILD_ISOLATED' },
     { type: 'CLOSE' },
   ],
+})
+
+chart(stagedInferenceBatchMachine, {
+  events: [
+    { type: 'READY_COMMIT_STARTED' },
+    { type: 'READY_COMMIT_FINISHED' },
+    { type: 'STAGE1_DRAINED' },
+    { type: 'NON_READY_FLUSH_STARTED' },
+    { type: 'BATCH_COMPLETED' },
+    { type: 'BATCH_ABORTED' },
+  ],
+  check: (before, event, after) => {
+    if (before.status !== 'done' && after.matches('Completed')) {
+      assert(before.matches('FlushingNonReady') && event.type === 'BATCH_COMPLETED')
+    }
+  },
+})
+
+chart(closingDecisionSourceMachine, {
+  events: [
+    { type: 'BUDGET_COMPUTED' },
+    { type: 'ARCHIVE_PLANNED' },
+    { type: 'ARCHIVE_AWAITING_DATA' },
+    { type: 'FALLBACK_ELIGIBLE' },
+    { type: 'FALLBACK_INELIGIBLE' },
+    { type: 'FALLBACK_PLANNED' },
+    { type: 'FALLBACK_AWAITING_RECONCILIATION' },
+    { type: 'FALLBACK_AWAITING_DATA' },
+  ],
+  check: (before, event, after) => {
+    if (before.status !== 'done' && after.matches('AwaitingReconciliation')) {
+      assert(before.matches('ReadingReconciledMark') && event.type === 'FALLBACK_AWAITING_RECONCILIATION')
+    }
+  },
+})
+
+chart(xenonPrewarmMachine, {
+  recovered: ['Idle', 'VerifiedForSession'],
+  events: [
+    { type: 'PRIOR_SESSION_SETTLING' },
+    { type: 'WARMED_BEFORE_WINDOW' },
+    { type: 'ENTER_PREOPEN_VERIFY' },
+    { type: 'VERIFIED_FOR_SESSION' },
+    { type: 'VERIFY_FAILED_AT_OPEN' },
+    { type: 'SESSION_ROLLED' },
+  ],
+  check: (before, event, after) => {
+    if (event.type === 'SESSION_ROLLED' && !before.matches('Idle')) {
+      assert(after.matches('Idle'))
+    }
+  },
+})
+
+chart(inferenceEvaluateMachine, {
+  events: [
+    { type: 'STATUS_PENDING' },
+    { type: 'DEADLINE_ELAPSED' },
+    { type: 'STATUS_FINALIZED' },
+    { type: 'PENDING_RETRY_EXHAUSTED' },
+    { type: 'INVALID_DISPATCH' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('WaitingDeadline') && event.type !== 'DEADLINE_ELAPSED') {
+      assert(after.matches('WaitingDeadline'))
+    }
+  },
+})
+
+chart(inferenceWatchMachine, {
+  events: [
+    { type: 'WORK_OBSERVED' },
+    { type: 'WATCH_INACTIVE' },
+    { type: 'DISPATCHED_AND_RESCHEDULED' },
+    { type: 'WATCH_FAILED' },
+  ],
+  check: (before, event, after) => {
+    if (before.status !== 'done' && after.matches('Stopped')) {
+      assert(before.matches('Watching') && event.type === 'WATCH_INACTIVE')
+    }
+  },
+})
+
+chart(xenonSessionPhaseMachine, {
+  recovered: ['SessionClosed'],
+  events: [
+    { type: 'SESSION_STARTED' },
+    { type: 'BAR0_SCORED' },
+    { type: 'OPENING_F1_FIRED' },
+    { type: 'OPENING_F3_W1A_FIRED' },
+    { type: 'OPENING_FLAT' },
+    { type: 'W1B_EVALUATED' },
+    { type: 'MIDDAY_P2_SINGLE_SHOT' },
+    { type: 'MIDDAY_ROLLING_CHECKPOINT' },
+    { type: 'SESSION_ENDED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('OpeningF3W1aActive')) {
+      assert(!after.matches('MiddayP2Completed') && !after.matches('MiddayRollingReady'))
+    }
+    if (before.matches('MiddayP2Completed') && event.type !== 'SESSION_ENDED') {
+      assert(after.matches('MiddayP2Completed'))
+    }
+  },
+})
+
+chart(valkeyConnectionCacheMachine, {
+  recovered: ['Ready', 'Disconnected'],
+  events: [
+    { type: 'CONNECT_REQUESTED' },
+    { type: 'CONNECTED' },
+    { type: 'COMMAND_STARTED' },
+    { type: 'WAIT_REPLICA_ACK' },
+    { type: 'COMMAND_SUCCEEDED' },
+    { type: 'REPLICA_ACK_TIMEOUT_IDLE_WIRE' },
+    { type: 'TRANSPORT_OR_WIRE_BROKEN' },
+    { type: 'SOCKET_DESTROYED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('AwaitingReplicaAck') && event.type === 'REPLICA_ACK_TIMEOUT_IDLE_WIRE') {
+      assert(after.matches('Ready'))
+    }
+    if (before.matches('DegradedSocket') && event.type !== 'SOCKET_DESTROYED') {
+      assert(after.matches('DegradedSocket'))
+    }
+  },
+})
+
+chart(v4ShadowSessionMachine, {
+  recovered: ['SessionSealed'],
+  events: [
+    { type: 'WINDOW_SELECTED' },
+    { type: 'WARMUP_DUE' },
+    { type: 'BASELINE_WARMED' },
+    { type: 'PENDING_CUT_FOUND' },
+    { type: 'PENDING_CUT_SETTLED' },
+    { type: 'TICK_DUE' },
+    { type: 'TICK_PRODUCED_CUT' },
+    { type: 'NO_MORE_TICKS' },
+    { type: 'CLOSE_REACHED' },
+    { type: 'AUDIT_COMPLETED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('SessionSealed') && event.type !== 'WINDOW_SELECTED') {
+      assert(after.matches('SessionSealed'))
+    }
+  },
+})
+
+const v4ExitReasons: readonly V4ShadowExitReasonKind[] = [
+  'PROFIT_TARGET',
+  'PROTECTIVE_STOP',
+  'OPPOSITE_BAND',
+  'TIMED_FLATTEN',
+]
+chart(v4ShadowTicketMachine, {
+  events: [
+    { type: 'ENTRY_FILLED' },
+    { type: 'ENTRY_UNFILLED_AUDIT_ONLY' },
+    ...v4ExitReasons.map((reason) => ({ type: 'TRIGGER_EXIT' as const, reason })),
+    { type: 'EXIT_SETTLED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('PendingEntry')) {
+      assert(!after.matches('ExitTriggeredAwaitingQuote') && !after.matches('Closed'))
+    }
+    if (before.matches('ExitTriggeredAwaitingQuote') && event.type === 'TRIGGER_EXIT') {
+      assert(after.matches('ExitTriggeredAwaitingQuote'))
+    }
+  },
+})
+
+chart(intradayShadowSessionMachine, {
+  recovered: ['Sealed'],
+  events: [
+    { type: 'WINDOW_SELECTED' },
+    { type: 'WARMED' },
+    { type: 'PENDING_CUT_FOUND' },
+    { type: 'PENDING_SETTLED' },
+    { type: 'CUT_RECORDED' },
+    { type: 'CLOSE_REACHED' },
+    { type: 'AUDIT_COMPLETED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Sealed') && event.type !== 'WINDOW_SELECTED') {
+      assert(after.matches('Sealed'))
+    }
+  },
+})
+
+chart(scorecardRefreshMachine, {
+  events: [
+    { type: 'ARM' },
+    { type: 'SAME_SESSION_MANUAL_REBIND' },
+    { type: 'REFRESH_FAILED_RETRYABLE' },
+    { type: 'REFRESH_SUCCEEDED' },
+    { type: 'REFRESH_EXHAUSTED' },
+    { type: 'DISPLACED' },
+  ],
+  check: (before, event, after) => {
+    if (before.matches('Exhausted') && event.type !== 'ARM') {
+      assert(after.matches('Exhausted'))
+    }
+  },
 })
