@@ -332,6 +332,17 @@ jobs:
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - name: Replay equities through Dorvud, Flink and BAYN to a simulated fill
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session
 
   streaming-integration:
     needs: changes
@@ -359,7 +370,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bayn-streaming-integration
-          path: .artifacts/bayn-streaming-integration/
+          path: ${{ runner.temp }}/bayn-streaming-integration/
 
   postgres-integration:
     needs: changes

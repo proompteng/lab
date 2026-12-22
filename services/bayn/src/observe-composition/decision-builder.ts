@@ -1455,7 +1455,7 @@ export const buildObserveCycleDecision = <R>(
     observeEntry: observeNativeEntry,
   })
 
-type CycleDecisionRequirements = { readonly observeEntry: EntryObservation } & (
+type PlanningRequirements =
   | { readonly authorityRequirement: Authority.Observe; readonly documentMode: Authority.Observe }
   | {
       readonly authorityRequirement: Authority.Execution
@@ -1463,7 +1463,8 @@ type CycleDecisionRequirements = { readonly observeEntry: EntryObservation } & (
       readonly entrySizingControl?: ReplayEntrySizingControl
       readonly freshAnchorCandidate?: FreshAnchorCandidateEvaluator
     }
-)
+
+type CycleDecisionRequirements = PlanningRequirements & { readonly observeEntry: EntryObservation }
 
 export function buildStrategyCycleDecision<R>(
   input: ObserveDecisionInput<R>,
@@ -1515,6 +1516,17 @@ export function buildStrategyCycleDecision<R>(
       portfolio,
       requirements.observeEntry,
     )
+    return yield* buildCompiledCycleDecision(input, requirements, compiled, facts)
+  })
+}
+
+export function buildCompiledCycleDecision<R>(
+  input: ObserveDecisionInput<R>,
+  requirements: PlanningRequirements,
+  compiled: CompiledObserveStrategyDecision,
+  facts: ObserveDecisionFacts,
+): Effect.Effect<CycleDecisionDocument, ObserveDecisionFailure, DecisionConstruction> {
+  return Effect.gen(function* () {
     const executionAuthority = yield* Effect.fromResult(
       requireDecisionAuthority(
         facts.reconciliation,

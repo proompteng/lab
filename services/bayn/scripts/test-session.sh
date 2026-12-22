@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+dir=${BAYN_REPLAY_DIR:?}
+feed=services/bayn/scripts/replay-market-feed.sh
+export BAYN_REPLAY_REVISION
+BAYN_REPLAY_REVISION=$(git rev-parse HEAD)
+
+bash "$feed" build
+cc -O2 -shared -fPIC services/bayn/src/testing/replay-clock.c -o "$dir/clock.so"
+bun build services/bayn/src/testing/session-replay.test-support.ts --target=node \
+  --external @platformatic/kafka --external tigerbeetle-node --outfile "$dir/session.mjs"
+
+scenario() (
+  export BAYN_REPLAY_CASE=$1 BAYN_REPLAY_MINUTE=$2
+  echo "Replaying $1 at minute $2"
+  node services/bayn/src/testing/replay-topics.mjs
+  export BAYN_REPLAY_END_MS BAYN_REPLAY_OFFSET_SECONDS
+  BAYN_REPLAY_END_MS=$(( ($(date -u -d '2026-12-22 14:30:00' +%s) + ($2 + 1)*60)*1000 ))
+  BAYN_REPLAY_OFFSET_SECONDS=$(( BAYN_REPLAY_END_MS / 1000 - $(date +%s) - $3 ))
+  export LD_PRELOAD="$dir/clock.so"
+  bash "$feed" >"$dir/feed.log" 2>&1 &
+  producer=$!
+  trap '
+    if (( $? != 0 )); then tail -80 "$dir/feed.log" >&2; fi
+    kill "$producer" 2>/dev/null || true
+    wait "$producer" || true
+  ' EXIT
+  trap 'exit 143' TERM INT
+  timeout 125s node "$dir/session.mjs"
+  kill -0 "$producer"
+)
+scenario late 300 90
+scenario first 0 30
+scenario open 1 30
+scenario veto 1 30
+scenario missing 1 30
