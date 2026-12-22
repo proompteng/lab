@@ -1011,7 +1011,9 @@ export class XenonIntradayCorePlanner {
 
     if (
       this.policy.enableP2Mid &&
-      (m === this.policy.p2MidEntryMinute || (input.rollingEntry === true && isRollingXenonMinute(m))) &&
+      (m === this.policy.p2MidEntryMinute ||
+        (input.rollingEntry === true &&
+          isRollingXenonMinute(m, this.flattenMin + this.policy.hardFlatBeforeCloseMinutes))) &&
       !this.p2Done &&
       m < this.flattenMin - rollingXenonSchedule.minimumMinutesBeforeFlatten &&
       positions.length === 0

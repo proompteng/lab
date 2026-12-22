@@ -72,9 +72,17 @@ const commonRules = {
   perCycleLimit: 4,
 } as const
 
-export const isRollingXenonMinute = (minute: number) =>
+export const maxRollingXenonMinuteExclusive = (totalMinutes?: number): number =>
+  totalMinutes === undefined
+    ? commonRules.p2MidExitMinute
+    : Math.min(
+        commonRules.p2MidExitMinute,
+        totalMinutes - commonRules.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten,
+      )
+
+export const isRollingXenonMinute = (minute: number, totalMinutes?: number) =>
   minute >= rollingXenonSchedule.firstMinute &&
-  minute < commonRules.p2MidExitMinute &&
+  minute < maxRollingXenonMinuteExclusive(totalMinutes) &&
   minute % rollingXenonSchedule.intervalMinutes === 0
 
 const expectedCandidateSymbols = v52EquityMarketProfile.candidateSymbols

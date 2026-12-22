@@ -1,6 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "lib": ["esnext"],
+    "types": ["node"],
     "noUncheckedIndexedAccess": true,
     "plugins": [
       {
@@ -27,5 +29,12 @@
     ]
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/**/*.test.ts", "src/**/*.integration.test.ts", "src/**/*test-support.ts", "src/test-fixtures.ts"]
+  "exclude": [
+    "src/**/*.test.ts",
+    "src/**/*.integration.test.ts",
+    "src/**/*.fixture.ts",
+    "src/**/*test-support.ts",
+    "src/test-fixtures.ts",
+    "src/testing/**"
+  ]
 }

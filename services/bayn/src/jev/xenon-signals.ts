@@ -106,13 +106,25 @@ export const originatingXenonDecisionMinute = (
   minute: number,
   graceMinutes: XenonGraceMinutes = 0,
   protocol?: XenonObservation['protocol'],
+  totalMinutes?: number,
 ): number | null => {
   if (!Number.isInteger(minute) || minute < 0) return null
+  if (totalMinutes !== undefined && minute >= totalMinutes) return null
   if (protocol !== undefined && usesRollingXenon(protocol)) {
     const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
-    if (isRollingXenonMinute(start) && minute - start <= graceMinutes) return start
+    if (isRollingXenonMinute(start, totalMinutes) && minute - start <= graceMinutes) return start
   }
+  const latestP2EntryExclusive =
+    totalMinutes === undefined
+      ? undefined
+      : totalMinutes - policy.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten
   for (const decisionMinute of xenonDecisionMinutes) {
+    if (
+      decisionMinute === policy.p2MidEntryMinute &&
+      latestP2EntryExclusive !== undefined &&
+      decisionMinute >= latestP2EntryExclusive
+    )
+      continue
     if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
   }
   return null
@@ -122,7 +134,8 @@ export const isXenonDecisionOrGraceMinute = (
   minute: number,
   graceMinutes: XenonGraceMinutes = 0,
   protocol?: XenonObservation['protocol'],
-): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol) !== null
+  totalMinutes?: number,
+): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes) !== null
 
 const medianFinite = (values: readonly number[]): number => {
   const finite: number[] = []
@@ -371,7 +384,7 @@ const evaluateXenonPlan = (
   const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
-  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol)
+  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
   if (originatingMinute === null) return Result.succeed({ orders: [], fullOriginatingOrders: [], featureContexts: [] })
   if (portfolio === undefined) return invalid('Xenon requires a reconciled broker state')
   const equityUsd = Number(portfolio.brokerState.account.equityMicros) / 1_000_000
