@@ -31,9 +31,11 @@ import type { ReconciliationPassResult } from '../reconciler'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { makeJevStrategyRuntime } from '../strategy'
+import { TargetPlanStatus } from '../target-planner'
 import { provenance } from './runtime-fixtures'
 
 export const replayFill = async (input: {
+  scenario: 'late' | 'open'
   draft: ReturnType<typeof nativeJevCycleDraft>
   portfolio: Result.Result.Success<ReturnType<typeof flatJevPortfolioAt>>
   pricing: StreamingVerifiedMarketSnapshot
@@ -104,6 +106,16 @@ export const replayFill = async (input: {
   )
   const document = Result.getOrThrow(decodeExecutionDecisionDocument(await persist(decision)))
   assert.ok(document.dispatchable, JSON.stringify(document.riskBlock))
+  if (input.scenario === 'late') {
+    assert.ok(BigInt(compiled.maximumBuyQuantityAtoms['NVDA']!) > 0n)
+    assert.equal(document.plannerInput?.entryRestriction, 'P2_SHADOW_ONLY')
+    assert.equal(document.targetPlan.status, TargetPlanStatus.NoTrade)
+    assert.deepEqual(document.targetPlan.intentTargets, [])
+    assert.deepEqual(document.orderedIntentIds, [])
+    assert.deepEqual(document.deltaRisk, [])
+    return 0
+  }
+  assert.equal(document.plannerInput?.entryRestriction, undefined)
   assert.equal(document.orderedIntentIds.length, 1)
   const [target] = document.targetPlan.intentTargets
   const [risk] = document.deltaRisk
@@ -129,7 +141,8 @@ export const replayFill = async (input: {
   const state = nextIntentState(approved.state, { type: 'START_SUBMIT' })
   assert.equal(state, IntentState.IoStarted)
   const { symbol } = intent
-  assert.equal(intent.side, symbol === 'AAPL' ? OrderSide.Sell : OrderSide.Buy)
+  assert.equal(symbol, 'AAPL')
+  assert.equal(intent.side, OrderSide.Sell)
   assert.equal(intent.quantityAtoms, '359000000000')
   const asset = Result.getOrThrow(
     normalizeAssetResult(

@@ -83,6 +83,14 @@ The B0 thresholds and 20-session rule apply only to the historical ETF cohort. T
 qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with
 prospective session boundaries, costs, risk, controls and statistical evidence.
 
+The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
+Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
+expose `openingObserve` and `p2CostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+A missing or late capture stays missing for that session. Opening evidence binds the observed basket, prior
+data, chart hashes and proposed questions. The daily reader never invokes a model or submits orders. An
+unanswered question remains `UNKNOWN`. For an offline study, `replayOpeningCut` returns the prepared inputs
+and checks any supplied response digests before computing admission and funding. Daily receipts omit the inputs.
+
 The evening scorecard refreshes after fees post. A late zero-fill replacement can use the following morning's
 latest exact flat reconciliation before 09:30 New York time. The original session bounds still determine orders
 and fills. A failed Friday refresh gets one weekend retry before 07:20 Monday, with fresh matching cash,

@@ -41,11 +41,7 @@ import {
   isXenonProtocol,
 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
-import {
-  defaultShortLiquidityGatePolicyV2,
-  registerShortLiquidityGateForSizingMode,
-  type ShortLiquidityGatePolicyV2,
-} from './short-liquidity-gate'
+import { defaultShortLiquidityGatePolicyV2, type ShortLiquidityGatePolicyV2 } from './short-liquidity-gate'
 import {
   defaultTradeAnchoredEntryPolicy,
   defaultTradeAnchoredEntryPolicyV2,
@@ -203,8 +199,8 @@ export const v57ShortLiquidityGatePolicy: ShortLiquidityGatePolicyV2 = defaultSh
 const v57ExecutionRiskParityMode: EntrySizingMode = Object.freeze({
   mode: 'risk-parity' as const,
   policy: v56ExecutionRiskParityPolicy,
+  shortLiquidityGatePolicy: v57ShortLiquidityGatePolicy,
 })
-registerShortLiquidityGateForSizingMode(v57ExecutionRiskParityMode, v57ShortLiquidityGatePolicy)
 
 export const XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS = 25 as const
 export const XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS = 10 as const

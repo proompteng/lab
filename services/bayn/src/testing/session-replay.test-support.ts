@@ -196,7 +196,9 @@ const replay = Effect.gen(function* () {
     const fresh = await run(market.read)
     const pricing = Result.getOrThrow(constructStreamingSnapshot(fresh, pricingQuery))
     const compiled = Result.getOrThrow(compileJevEntry(target, snapshot, pricing))
+    assert.ok(scenario === 'open' || scenario === 'late')
     const fills = await replayFill({
+      scenario,
       draft,
       portfolio,
       pricing,
@@ -205,7 +207,7 @@ const replay = Effect.gen(function* () {
       projection: fresh.projection,
       persist,
     })
-    assert.equal(fills, 1)
+    assert.equal(fills, scenario === 'late' ? 0 : 1)
     return { ...summary, fills }
   })
 })
