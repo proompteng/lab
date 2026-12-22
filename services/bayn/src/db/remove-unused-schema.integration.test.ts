@@ -7,7 +7,7 @@ import removeUnusedSchema from '../../migrations/0134_remove_unused_schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
-import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
@@ -63,7 +63,7 @@ describePostgres('unused schema hard cutover', () => {
         const evidence = sql`SELECT to_jsonb(event) AS event, to_jsonb(snapshot) - 'crypto_fee_tier' AS snapshot
           FROM broker_events AS event JOIN account_snapshots AS snapshot USING (event_id)`
         const before = yield* evidence
-        yield* postgresMigrations
+        yield* migratePostgresSchemaWhere((id) => id <= 134)
         expect(yield* evidence).toEqual(before)
         expect(yield* sql`SELECT migration_id::integer AS id FROM schema_migrations WHERE migration_id = 134`).toEqual([
           { id: 134 },

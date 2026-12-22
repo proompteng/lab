@@ -78,7 +78,7 @@ import { restrictAuthority } from './reconciliation'
 import { makeBaynBrokerActivities } from '../restate/restate-broker-activities'
 import { makeBaynBrokerObservations, makeBaynBrokerSourceProjector } from '../restate/restate-broker-observations'
 import { captureBrokerObservationWithActivity } from '../composition/broker-observation-runtime'
-import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 let cacheFixture = valkeyFixture()
 const accountId = 'broker-observations-test-account'
@@ -2106,7 +2106,7 @@ describePostgres('Durable per-account broker observations', () => {
               [],
               undefined,
             )
-            yield* postgresMigrations
+            yield* migratePostgresSchemaWhere((id) => id <= 206)
 
             const predecessorInsert = (
               eventId: string,
@@ -2180,6 +2180,7 @@ describePostgres('Durable per-account broker observations', () => {
               WHERE account_id = ${accountId} AND event_id = ${drainingEventId}`.pipe(Effect.result),
           ),
         ).toBe(true)
+        yield* postgresMigrations
         expect(yield* store.recordNotification(event)).toEqual({ covered: false })
         expect(yield* store.readSourceProjection(event.eventId)).toEqual({
           _tag: 'ReconcileRequired',

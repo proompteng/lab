@@ -20,12 +20,16 @@ export const resetAndMigratePostgresSchema = Effect.gen(function* () {
   yield* postgresMigrations
 })
 
+/** Apply PostgreSQL migrations matching `predicate` on the current schema without resetting. */
+export const migratePostgresSchemaWhere = (predicate: (migrationId: number) => boolean) =>
+  PgMigrator.run({
+    loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => predicate(id)))),
+    table: 'schema_migrations',
+  })
+
 /** Drop and recreate the `public` schema, then apply migrations matching `predicate`. */
 export const resetAndMigratePostgresSchemaWhere = (predicate: (migrationId: number) => boolean) =>
   Effect.gen(function* () {
     yield* resetPostgresPublicSchema
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => predicate(id)))),
-      table: 'schema_migrations',
-    })
+    yield* migratePostgresSchemaWhere(predicate)
   })
