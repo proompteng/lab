@@ -11,6 +11,7 @@ import {
 } from '@/src/strategy/etf-noise-area/v4/signals'
 
 import {
+  base,
   baskets,
   budgetedShares,
   capital,
@@ -21,7 +22,6 @@ import {
   prepare,
 } from '@/tools/noise-area-study-replay'
 import type { Day, Ledger, Prepared } from '@/tools/noise-area-study-replay'
-import { base } from '@/tools/research-10yr-qqq-smh-conditioning'
 
 export const armId = (enhancements: readonly Enhancement[]) => enhancements.join('+') || 'B0'
 export const arms = Object.values(EnhancementSchema.enums).reduce<readonly (readonly Enhancement[])[]>(

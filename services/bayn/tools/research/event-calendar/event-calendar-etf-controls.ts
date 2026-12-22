@@ -1,5 +1,4 @@
-import { baskets, capital, createReplay, type Day, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
-import { base } from '@/tools/research-10yr-qqq-smh-conditioning'
+import { base, baskets, capital, createReplay, type Day, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
 import { foldBounds, requireAlignedSessions } from '@/tools/research-lib/calendar'
 import { sum } from '@/tools/research-lib/statistics'
 import { assets, type Session } from '@/tools/vol-regime-carry-data'

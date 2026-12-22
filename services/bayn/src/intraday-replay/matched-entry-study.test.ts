@@ -5,8 +5,7 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { retainedReplayFixture } from '../testing/retained-replay-fixture'
-import { gapSourceFixture } from './gap-recovery.test-support'
-import { sixBarFixture, sixBarOpenMs, sixBarObservedMs } from './six-bar-features.test-support'
+import { gapSourceFixture, sixBarFixture, sixBarOpenMs, sixBarObservedMs } from './six-bar-features.test-support'
 import { openBacktestSource, validateBacktestSourceCuts, validateBacktestSourceReceipt } from './source'
 import {
   matchedEntryDefinition,
