@@ -9,12 +9,12 @@ import {
   expectedMaximumSharpe,
   maxDrawdown,
   mean,
+  pearson,
   sharpe,
   stationaryBootstrap,
   stationaryMeanP,
   wealth,
 } from '@/tools/research-lib/statistics'
-import { pearson } from '@/tools/research-orb-zab-statistics'
 
 type Arm = readonly Enhancement[]
 type Tape = readonly SessionReplay[]

@@ -2,11 +2,10 @@ import { NodeRuntime } from '@effect/platform-node'
 import { Console, Data, Effect, Redacted, Result, Schema } from 'effect'
 
 import { loadDevelopment, loadHoldout, withArchive } from '@/tools/noise-area-study-data'
-import { netAt, splits, type Ledger } from '@/tools/noise-area-study-replay'
+import { netAt, splits, verifyBaseline, type Ledger } from '@/tools/noise-area-study-replay'
 import { armId, replaySessions } from '@/tools/research/etf/noise-area-v4-replay'
 import { ledgerOf, lockDevelopment, purgeSessions, scoreHoldout } from '@/tools/research/etf/noise-area-v4-walk-forward'
 import { prepareControls } from '@/tools/research/event-calendar/event-calendar-etf-controls'
-import { verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
 import { S3ArchiveError } from '@/tools/research-lib/s3-archive'
 import { end, loadSessions, sources } from '@/tools/vol-regime-carry-data'
 

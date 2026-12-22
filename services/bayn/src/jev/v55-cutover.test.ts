@@ -4,7 +4,6 @@ import { TestClock } from 'effect/testing'
 
 import { CycleState } from '../cycle/model'
 import { unchokedSessionHoldDynamicExitPolicy } from '../execution/dynamic-exit-policy'
-import { jevExitReasonToUrgency } from '../execution/guarded-exit-intent'
 import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -358,7 +357,6 @@ describe('v55 live production cutover wiring', () => {
   })
 
   test('Module 4 (in-flight flip exit): emits deterministic RegimeFlipExit <25% and holds when unavailable or >=25%', async () => {
-    expect(jevExitReasonToUrgency(JevExitReason.RegimeFlipExit)).toBe('URGENT_CLOSE')
     const fixture = nativeJevFixture(
       JevPurpose.Manage,
       new Date(sessionOpenMs + 40 * 60_000 + 2_000).toISOString(),

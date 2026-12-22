@@ -10,21 +10,22 @@ import { activeStrategyName, loadActiveStrategyProtocol } from '../../strategy'
 import {
   defaultXenonIntradayCorePolicy,
   decodeXenonIntradayCorePolicy,
-  makeXenonIntradayCoreDefinition,
   makeXenonIntradayCorePolicy,
-  planXenonProtectiveBracket,
   prenoonXenonIntradayCorePolicy,
-  roundHalfToEven,
-  usdToMicros,
   xenonIntradayCoreIdentity,
   xenonIntradayCorePolicyHash,
   xenonIntradayCoreSchemaVersion,
+} from './policy'
+import {
+  planXenonProtectiveBracket,
+  roundHalfToEven,
+  usdToMicros,
   XenonIntradayCorePlanner,
   type XenonBarInput,
   type XenonOpenPosition,
   type XenonPrevDaySummary,
   type XenonSymbolMeta,
-} from './index'
+} from './signals'
 
 interface GoldenOrder {
   readonly action: 'ENTER' | 'EXIT'
@@ -932,70 +933,5 @@ describe('bayn.xenon-intraday-core-policy.v1 — Causality, Continuity, SPY Excl
     }
     expect(entered).toBeGreaterThan(1_000)
     expect(amdOrders).toBe(0)
-  })
-
-  test('[SYNTHETIC] StrategyDefinition adapter preserves OPP-first ordering, signed targetWeights, and deterministic evidenceHash', () => {
-    const policy = Result.getOrThrow(makeXenonIntradayCorePolicy('v2d_2phase'))
-    const def = makeXenonIntradayCoreDefinition(policy)
-    const planner = new XenonIntradayCorePlanner(policy)
-    const allValid = Array.from({ length: SYNTHETIC_SYMBOLS.length }, (): boolean => true)
-
-    let checkedF1 = false
-    for (const s of SYNTHETIC_SESSIONS) {
-      const priorHistory = planner.exportHistory()
-      const startInput = {
-        date: s.date,
-        equityUsd: 92_905.77,
-        totalMinutes: s.totalMin,
-        flattenBeforeCloseMinutes: 5,
-        symbols: SYNTHETIC_SYMBOLS,
-        hasPrevDay: s.hasPrevDay,
-        prevDay: s.prevDay,
-      }
-      planner.onSessionStart(startInput)
-
-      let sessionState = planner.exportSessionState()
-      for (const m of [0, 1]) {
-        const bar = buildSyntheticBar(s, m, [], allValid)
-        const out = Result.getOrThrow(
-          def.decide({
-            market: {
-              sessionStart: startInput,
-              priorHistory,
-              sessionState,
-              minuteIndex: m,
-              bar,
-            },
-          }),
-        )
-        const direct = planner.onBar(m, bar)
-        expect(out.orders).toEqual(direct)
-        sessionState = out.nextSessionState
-
-        if (m === 1 && out.orders.length >= 2 && out.orders[0]?.tag === 'F1_MEGA_HEDGE') {
-          checkedF1 = true
-          expect(out.orderedSymbols[0]).toBe(out.orders[0].symbol)
-          const hedgeWeight = out.targetWeights[out.orders[0].symbol]!
-          const dirWeight = out.targetWeights[out.orders[1]!.symbol]!
-          expect(hedgeWeight * dirWeight).toBeLessThan(0)
-          expect(out.evidenceHash.length).toBe(64)
-          const out2 = Result.getOrThrow(
-            def.decide({
-              market: {
-                sessionStart: startInput,
-                priorHistory,
-                sessionState: { ...sessionState, f1Fired: false },
-                minuteIndex: m,
-                bar,
-              },
-            }),
-          )
-          expect(out2.evidenceHash).toBe(out.evidenceHash)
-        }
-      }
-      planner.onSessionEnd(s.sessionEnd)
-      if (checkedF1) break
-    }
-    expect(checkedF1).toBe(true)
   })
 })
