@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict'
+import { zstdDecompressSync } from 'node:zlib'
+import { Effect, Layer, Redacted, References, Result, Schema } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, JevEntryExclusion } from '../jev/batch'
+import { evaluateAdmittedJevBatch, JevBatchStore } from '../jev/batch-evaluation'
+import { JevClientLive } from '../jev/client'
+import { decideJevEntry } from '../jev/decision'
+import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
+import { JevEvaluationStore, makeJevDispatch } from '../jev/evaluation'
+import { JevOutcome } from '../jev/evidence'
+import { flatJevPortfolioAt, nativeJevCycleDraft } from '../jev/native.test-support'
+import { makeOwnedJevObservation } from '../jev/observation'
+import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV59Document, decodeChartJevProtocol } from '../jev/protocol'
+import { compileJevEntry, jevObservationQuery, jevPricingQuery } from '../jev/runtime'
+import {
+  prepareJevTradingSignalBatch,
+  reproduceJevTradingSignalBatch,
+  type PreparedJevBatch,
+} from '../jev/trading-signals'
+import { makeV59Response, v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
+import { V59XenonJevRequestSchema } from '../jev/v59-xenon-jev-questions'
+import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
+import { makeKafkaMarketProjection } from '../market-data/streaming/kafka'
+import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
+import { currentEquityUniverse, intradaySourceTopics } from '../strategy/intraday-market'
+import { replayController } from './replay-controller.test-support'
+import { replayFill } from './replay-fill.test-support'
+
+const scenario = Schema.decodeUnknownSync(Schema.Literals(['first', 'open', 'late', 'veto', 'missing']))(
+  process.env['BAYN_REPLAY_CASE'],
+)
+const end = Number(process.env['BAYN_REPLAY_END_MS'])
+const sessionDate = '2026-12-22'
+const calendar = Result.getOrThrow(
+  normalizeMarketCalendarResult(
+    [{ session_open: '0930', session_close: '1600', date: sessionDate, open: '09:30', close: '16:00' }],
+    { start: sessionDate, end: sessionDate },
+  ),
+)
+const protocol = Result.getOrThrow(decodeChartJevProtocol(candidateJevProtocolV59Document))
+const accountId = 'replay-' + 'a'.repeat(64)
+const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+const source = {
+  universeId: currentEquityUniverse.id,
+  universeSymbolHash: currentEquityUniverse.symbolHash,
+  symbols: currentEquityUniverse.symbols,
+  topics: {
+    ...intradaySourceTopics,
+    features: 'torghut.market-features.v1',
+    technicalFeatures: 'torghut.technical-features.v1',
+  },
+}
+const now = () => new Date().toISOString()
+
+const fixedJev = HttpClient.make((request) =>
+  Effect.sync(() => {
+    assert.ok(request.body._tag === 'Uint8Array')
+    const bytes =
+      request.headers['content-encoding'] === 'zstd'
+        ? zstdDecompressSync(request.body.body)
+        : Buffer.from(request.body.body)
+    const input = Schema.decodeUnknownSync(V59XenonJevRequestSchema)(JSON.parse(bytes.toString('utf8')))
+    const response = makeV59Response(input, scenario === 'veto' ? { brokenTape: 0.78 } : undefined)
+    return HttpClientResponse.fromWeb(request, Response.json(response))
+  }),
+)
+
+const inference = Layer.mergeAll(
+  JevClientLive(Redacted.make('replay'), protocol.inferenceValidityMs).pipe(
+    Layer.provide(Layer.succeed(HttpClient.HttpClient, fixedJev)),
+  ),
+  entryInferenceFixtureLayer,
+  Layer.succeed(JevBatchStore, {
+    read: () => Effect.succeed(null),
+    pending: () => Effect.succeed([]),
+    begin: () => Effect.die('Batch was already admitted'),
+    finish: () => Effect.die('Incomplete Jev replay batch'),
+    complete: (plan, _observation, result) => Effect.succeed({ plan, result }),
+  }),
+  Layer.succeed(JevEvaluationStore, {
+    read: () => Effect.succeed(null),
+    abandon: () => Effect.die('Unexpected Jev abandonment'),
+    recordAll: () => Effect.succeed(new Map()),
+  }),
+)
+
+const evaluate = ({ plan, source }: PreparedJevBatch) =>
+  Effect.gen(function* () {
+    const dispatches = plan.candidates.flatMap((entry) =>
+      entry.status === JevCandidatePlanStatus.Requested
+        ? [Result.getOrThrow(makeJevDispatch({ request: entry.request, claimedAt: now() }))]
+        : [],
+    )
+    assert.equal(dispatches.length, scenario === 'first' ? 0 : scenario === 'late' ? 3 : 4, 'Jev requests')
+    const { result } = yield* evaluateAdmittedJevBatch({ plan, dispatches, result: null }, source.payload).pipe(
+      Effect.provide(inference),
+    )
+    assert.ok(result)
+    const resolved = result.candidates.filter((c) => c.status === JevCandidateResultStatus.Resolved)
+    assert.equal(resolved.length, dispatches.length)
+    for (const entry of resolved) {
+      const outcome = entry.receipt?.outcome
+      assert.ok(outcome?.status === JevOutcome.Completed)
+      assert.equal(outcome.completion.jev.status, 'RECEIVED')
+    }
+    return { requested: dispatches.length, batchResult: result }
+  })
+
+const replay = Effect.gen(function* () {
+  const username = process.env['BAYN_TEST_KAFKA_USERNAME']
+  const password = process.env['BAYN_TEST_KAFKA_PASSWORD']
+  assert.ok(username && password)
+  const market = yield* makeKafkaMarketProjection(
+    {
+      brokers: ['127.0.0.1:19092'],
+      username,
+      password: Redacted.make(password),
+      groupPrefix: 'bayn-session-replay-' + scenario,
+      bootstrapTimeoutMs: 30_000,
+      operationTimeoutMs: 10_000,
+      timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+      technicalFeaturesTopic: source.topics.technicalFeatures,
+    },
+    [source],
+  )
+  return yield* replayController(async (persist) => {
+    const wait = end + 2_200 - Date.now()
+    assert.ok(wait > 0, 'Replay started after the observation window')
+    await Effect.runPromise(Effect.sleep(wait))
+    const observedAt = now()
+    const query = Result.getOrThrow(jevObservationQuery(draft, protocol, calendar, observedAt, JevPurpose.Entry))
+    const cut = await Effect.runPromise(market.read)
+    assert.equal(cut.projection.rejections.size, 0, 'Kafka record rejection')
+    const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, query))
+    const { manifest } = snapshot
+    const screened = 17
+    assert.equal(manifest.tradeCount, screened)
+    assert.equal(manifest.quoteCount, screened)
+    assert.equal(manifest.streaming.features.length, screened)
+    assert.equal(manifest.streaming.technical?.features.length, screened)
+    const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
+    const observation = Result.getOrThrow(
+      makeOwnedJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        ...v59SessionFixture(
+          protocol.candidateSymbols,
+          accountId,
+          observedAt,
+          Date.parse(draft.window.executionOpenAt),
+          scenario !== 'late',
+        ),
+      }),
+    )
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(observation, expiresAt, JevBatchPlanVersion.V8))
+    assert.equal(batch.plan.candidates.length, screened)
+    if (scenario === 'first')
+      assert.ok(
+        batch.plan.candidates.every(
+          (c) => c.status === JevCandidatePlanStatus.Excluded && c.reason === JevEntryExclusion.DeterministicSignal,
+        ),
+      )
+    const { requested, batchResult } = await Effect.runPromise(evaluate(batch))
+    const { trailing5sTradeBuckets, ...withoutBuckets } = observation.payload
+    assert.equal(Object.keys(trailing5sTradeBuckets ?? {}).length, screened)
+    const stored = await persist({
+      observation: scenario === 'missing' ? withoutBuckets : observation.payload,
+      batchPlan: batch.plan,
+      batchResult,
+      decidedAt: now(),
+    })
+    const restored = reproduceJevTradingSignalBatch(stored.observation, stored.batchPlan)
+    if (scenario === 'missing') {
+      assert.ok(Result.isFailure(restored), 'Lost completed trade buckets must invalidate persisted decisions')
+      return { scenario, screened, requested, selected: [], fills: 0, rejectedAt: 'batch-reproduction' }
+    }
+    assert.equal(Result.getOrThrow(restored).batchId, batch.plan.batchId)
+    const target = Result.getOrThrow(decideJevEntry(stored))
+    const selected = target.selectedSymbols
+    assert.deepEqual(selected, scenario === 'late' ? ['NVDA'] : scenario === 'open' ? ['AAPL'] : [])
+    const summary = { scenario, screened, requested, selected }
+    if (selected.length === 0) return { ...summary, fills: 0 }
+    assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired before pricing')
+    const pricingQuery = Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, now(), selected))
+    const fresh = await Effect.runPromise(market.read)
+    const pricing = Result.getOrThrow(constructStreamingSnapshot(fresh, pricingQuery))
+    const compiled = Result.getOrThrow(compileJevEntry(target, snapshot, pricing))
+    const fills = await replayFill({
+      draft,
+      portfolio,
+      pricing,
+      compiled,
+      protocol,
+      projection: fresh.projection,
+      persist,
+    })
+    assert.equal(fills, 1)
+    return { ...summary, fills }
+  })
+})
+
+const result = await Effect.runPromise(
+  Effect.scoped(replay).pipe(Effect.provideService(References.MinimumLogLevel, 'Warn')),
+)
+console.log(JSON.stringify(result))
