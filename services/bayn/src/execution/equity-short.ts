@@ -82,7 +82,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
                   account: fresh.account,
                   configuration: fresh.accountConfiguration,
                 },
-                { concurrency: 'unbounded' },
+                { concurrency: 3 },
               ),
             ),
           )

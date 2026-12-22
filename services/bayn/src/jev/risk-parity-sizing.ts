@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { floorDivSigned } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { quantityScale } from '../quantity'
 import {
@@ -258,12 +259,6 @@ export const riskParitySizingPolicyHash = (policy: RiskParitySizingPolicy): Resu
 
 const isValidPositiveBps = (value: number, max: number): boolean =>
   Number.isSafeInteger(value) && value > 0 && value <= max
-
-const floorDivSigned = (numerator: bigint, denominator: bigint): bigint => {
-  const quotient = numerator / denominator
-  const remainder = numerator % denominator
-  return remainder < 0n ? quotient - 1n : quotient
-}
 
 const minBigInt = (left: bigint, right: bigint): bigint => (left < right ? left : right)
 const maxBigInt = (left: bigint, right: bigint): bigint => (left > right ? left : right)
