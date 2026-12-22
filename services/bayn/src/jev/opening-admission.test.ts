@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { canonicalHashV1Result } from '../hash'
-import { planXenonProtectiveBracket } from '../strategy/xenon-intraday-core/signals'
+import { planXenonProtectiveBracket, usdToNotionalMicros } from '../strategy/xenon-intraday-core/signals'
 import {
   buildOpeningAdmissionRequest,
   evaluateOpeningAdmission,
@@ -37,6 +37,7 @@ function leg(symbol: string, tag: XenonOrderTag, side: 'LONG' | 'SHORT') {
     side,
     action: 'ENTER' as const,
     notionalUsd: 10_000,
+    notionalMicros: usdToNotionalMicros(10_000),
     maxHoldMinutes: 119,
     stopPrice: side === 'LONG' ? 97 : 103,
     bracketMicros: planXenonProtectiveBracket({
@@ -102,7 +103,10 @@ test('hedges must reduce exposure and stay clear of the hard vetoes even with a 
   })
   expect(evaluateOpeningAdmission([dir], [valid], [hedge.order]).symbols).toEqual(['NVDA'])
   expect(evaluateOpeningAdmission([dir], [valid]).symbols).toEqual([])
-  const oversized = { ...hedge, order: { ...hedge.order, notionalUsd: 20_000 } }
+  const oversized = {
+    ...hedge,
+    order: { ...hedge.order, notionalUsd: 20_000, notionalMicros: usdToNotionalMicros(20_000) },
+  }
   expect(evaluateOpeningAdmission([dir, oversized], [valid, carry]).symbols).toEqual([])
   expect(evaluateOpeningAdmission([dir, hedge], [receipt(dir, {}, true), carry]).symbols).toEqual([])
   for (const options of [{ chartIdentifiable: 0.3 }, { brokenTape: 0.7 }, { catalyst: 0.69 }]) {

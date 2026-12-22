@@ -232,7 +232,7 @@ export const fundXenonEntry = (
       stopLimitPriceMicros = bracket.stopLimitPriceMicros
       target = bracket.safetyTakeProfitPriceMicros
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
-      const requestedShares = usdToMicros(order.notionalUsd) / entry
+      const requestedShares = order.notionalMicros / entry
       shares = requestedShares < availableShares ? requestedShares : availableShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale
@@ -427,7 +427,7 @@ export const fundXenonEntry = (
       if (!antiChase.admitted) return null
 
       const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
-      const requestedShares = usdToMicros(order.notionalUsd) / entry
+      const requestedShares = order.notionalMicros / entry
       shares = requestedShares < availableShares ? requestedShares : availableShares
       if (shares <= 0n || equity <= 0n) return null
       quantityAtoms = shares * quantityScale

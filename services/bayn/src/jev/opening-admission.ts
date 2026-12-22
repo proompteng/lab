@@ -1,6 +1,10 @@
 import { Result } from 'effect'
 import { canonicalHashV1Result } from '../hash'
-import { roundHalfToEven, type XenonPlannedEnterOrder as Order } from '../strategy/xenon-intraday-core/signals'
+import {
+  notionalMicrosToUsd,
+  scaleNotionalMicrosHalfToEvenToCents,
+  type XenonPlannedEnterOrder as Order,
+} from '../strategy/xenon-intraday-core/signals'
 import { JevContractError, prepareJevRequest } from './contract'
 import {
   decodeV59JevResponse,
@@ -151,14 +155,19 @@ function select(orders: readonly Order[], decisions: Decision[]) {
     reject('NO_OPPOSING_HEDGE_BASKET')
     return null
   }
-  const planned = orders.reduce((sum, o) => sum + (o.tag === 'F1_MEGA_HEDGE' ? 0 : o.notionalUsd), 0)
-  const before = directions.reduce((sum, o) => sum + o.notionalUsd, 0)
-  const scaled = reasons.has(hedge.symbol)
-    ? roundHalfToEven(hedge.notionalUsd * (before / planned), 2)
-    : hedge.notionalUsd
-  const after = Math.abs(before - scaled)
-  if (!(after < before)) reject('NO_NET_RISK_REDUCTION')
-  return { beforeUsd: before, afterUsd: after, hedgeUsd: scaled }
+  const plannedMicros = orders.reduce((sum, o) => sum + (o.tag === 'F1_MEGA_HEDGE' ? 0n : o.notionalMicros), 0n)
+  const beforeMicros = directions.reduce((sum, o) => sum + o.notionalMicros, 0n)
+  const scaledMicros =
+    reasons.has(hedge.symbol) && plannedMicros > 0n
+      ? scaleNotionalMicrosHalfToEvenToCents(hedge.notionalMicros, beforeMicros, plannedMicros)
+      : hedge.notionalMicros
+  const afterMicros = beforeMicros >= scaledMicros ? beforeMicros - scaledMicros : scaledMicros - beforeMicros
+  if (!(afterMicros < beforeMicros)) reject('NO_NET_RISK_REDUCTION')
+  return {
+    beforeUsd: notionalMicrosToUsd(beforeMicros),
+    afterUsd: notionalMicrosToUsd(afterMicros),
+    hedgeUsd: notionalMicrosToUsd(scaledMicros),
+  }
 }
 
 function evaluate(legs: readonly Leg[], receipts: readonly Receipt[], filled: readonly Order[], variant: Variant) {
@@ -168,6 +177,7 @@ function evaluate(legs: readonly Leg[], receipts: readonly Receipt[], filled: re
     new Set(orders.map((o) => o.symbol)).size === orders.length &&
     orders.every(
       (o) =>
+        o.notionalMicros > 0n &&
         Number.isFinite(o.notionalUsd) &&
         o.notionalUsd > 0 &&
         (orders[0]!.tag.startsWith('F1_')

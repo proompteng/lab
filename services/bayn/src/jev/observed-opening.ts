@@ -127,7 +127,7 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       orders: basket.fullOriginatingOrders,
       decisionsBySymbol,
       mode: 'STRICT_HEDGE_PRESERVING',
-      equityUsd: Number(capacity.equityMicros) / 1e6,
+      equityMicros: capacity.equityMicros,
     })
     for (const [symbol, reason] of Object.entries(final.droppedReasons)) rejected[symbol] ??= reason
     const rejectBasket = (reason: string): { funded: ObservedOpeningLeg[]; rejected: Record<string, string> } => {
