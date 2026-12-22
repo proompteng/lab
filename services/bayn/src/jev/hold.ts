@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { JevContractError } from './contract'
 import {
   JevPositionEvidenceSchema,
@@ -36,7 +37,8 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
     )
       return yield* Result.fail(new JevContractError({ message: 'BE30 protection belongs to a different generation' }))
-    if (portfolio.exitRequestedAt !== null || now >= Date.parse(exitAt))
+    const exitAtMs = parseUtcMillis(exitAt)
+    if (portfolio.exitRequestedAt !== null || exitAtMs === undefined || now >= exitAtMs)
       return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
     const short = isShortExitPlan(entryPlan)
     const { bid, ask, quote } = yield* verifiedPositionQuote(
@@ -49,14 +51,17 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))
+    const quoteEventMs = parseUtcMillis(quote.eventAt)
+    if (quoteEventMs === undefined)
+      return yield* Result.fail(new JevContractError({ message: 'Position quote has an invalid timestamp' }))
     return {
       schemaVersion: 'bayn.jev-position-hold.v1' as const,
       entryDecisionHash: portfolio.entryDecisionHash,
       validUntil: new Date(
         Math.min(
-          Date.parse(exitAt),
+          exitAtMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
-          Date.parse(quote.eventAt) + evidence.protocol.maximumQuoteAgeMs,
+          quoteEventMs + evidence.protocol.maximumQuoteAgeMs,
         ),
       ).toISOString(),
       evidence,

@@ -74,6 +74,7 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from './schemas'
+import { compareCodePoint } from './compare'
 
 export interface ShadowSnapshotBinding {
   readonly snapshotId: string
@@ -352,7 +353,7 @@ const validateBindings = (
         ({ symbol, quantityAtoms }) =>
           isFlatExecutionTarget(decision) && decision.symbols.includes(symbol) && BigInt(quantityAtoms) !== 0n,
       )
-      .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+      .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
     const bindingMatchesReconciliation =
       executionMarketData.reconciliationId === plannerInput.brokerState.reconciliation.reconciliationId &&
       executionMarketData.reconciliationHash === plannerInput.brokerState.reconciliation.contentHash &&

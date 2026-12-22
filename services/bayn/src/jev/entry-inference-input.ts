@@ -13,6 +13,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
@@ -252,33 +253,35 @@ export interface PreparedEntryInferenceInput {
 export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'body'>
 
 // Authenticate prepared values at runtime so callers cannot forge skipped input verification.
-const preparedEntryInferenceInputs = new WeakSet<object>()
-const preparedEntryInferenceSources = new WeakSet<object>()
-const preparedEntryInferenceByInput = new WeakMap<EntryInferenceInput, PreparedEntryInferenceInput>()
+const preparedEntryInferenceInputFlag = createInternalFlag('bayn.jev.preparedEntryInferenceInput')
+const preparedEntryInferenceSourceFlag = createInternalFlag('bayn.jev.preparedEntryInferenceSource')
+const preparedEntryInferenceByInputSlot = createInternalSlot<PreparedEntryInferenceInput>(
+  'bayn.jev.preparedEntryInferenceByInput',
+)
 
 export const isPreparedEntryInferenceInput = (value: unknown): value is PreparedEntryInferenceInput =>
-  typeof value === 'object' && value !== null && preparedEntryInferenceInputs.has(value)
+  preparedEntryInferenceInputFlag.has(value)
 
 export const isPreparedEntryInferenceSource = (value: unknown): value is PreparedEntryInferenceSource =>
-  typeof value === 'object' && value !== null && preparedEntryInferenceSources.has(value)
+  preparedEntryInferenceSourceFlag.has(value)
 
 export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInput) => {
   if (!isPreparedEntryInferenceInput(prepared))
     return Result.fail(new JevContractError({ message: 'Entry inference source requires a prepared input' }))
-  const source = Object.freeze({
+  const source: PreparedEntryInferenceSource = {
     [PreparedEntryInferenceInputTypeId]: true,
     input: prepared.input,
     requestHash: prepared.requestHash,
-  } satisfies PreparedEntryInferenceSource)
-  preparedEntryInferenceSources.add(source)
-  return Result.succeed(source)
+  }
+  preparedEntryInferenceSourceFlag.mark(source)
+  return Result.succeed(Object.freeze(source))
 }
 
 const decodeEntryInferenceInput = Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)
 
 export const prepareEntryInferenceInput = (input: unknown) => {
-  if (typeof input === 'object' && input !== null) {
-    const existing = preparedEntryInferenceByInput.get(input as EntryInferenceInput)
+  if (isFrozenEvidence(input)) {
+    const existing = preparedEntryInferenceByInputSlot.get(input)
     if (existing !== undefined && existing.input === input) return Result.succeed(existing)
   }
   return Result.gen(function* () {
@@ -292,15 +295,15 @@ export const prepareEntryInferenceInput = (input: unknown) => {
       try: () => JSON.parse(prepared.body) as EntryInferenceInput,
       catch: (cause) => new JevContractError({ message: 'Entry inference input cannot be detached', cause }),
     })
-    const sealed = freezeEvidence({
+    const sealed: PreparedEntryInferenceInput = {
       [PreparedEntryInferenceInputTypeId]: true,
       input: detached,
       ...prepared,
-    } satisfies PreparedEntryInferenceInput)
-    preparedEntryInferenceInputs.add(sealed)
-    preparedEntryInferenceSources.add(sealed)
-    if (isFrozenEvidence(sealed.input)) preparedEntryInferenceByInput.set(sealed.input, sealed)
-    return sealed
+    }
+    preparedEntryInferenceInputFlag.mark(sealed)
+    preparedEntryInferenceSourceFlag.mark(sealed)
+    preparedEntryInferenceByInputSlot.attach(detached, sealed)
+    return freezeEvidence(sealed)
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference input violates its source-bound contract', cause }),

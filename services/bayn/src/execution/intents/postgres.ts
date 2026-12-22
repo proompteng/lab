@@ -12,6 +12,7 @@ import { canonicalHashV1Result } from '../../hash'
 
 import { OrderStatus, type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
+import { parseUtcMillis } from '../../time'
 import { protectionWrite, retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
 import {
@@ -385,7 +386,9 @@ const decodeProtectionCancelState = (
     )
   if (receiptResult.success.evidence.contentHash !== expectedContentHash.success)
     return Result.fail(storeError('conflict', 'protection-cancel', 'native protection cancel response hash mismatch'))
-  if (Date.parse(receiptResult.success.evidence.observedAt) < Date.parse(command.requestedAt))
+  const observedMs = parseUtcMillis(receiptResult.success.evidence.observedAt)
+  const requestedMs = parseUtcMillis(command.requestedAt)
+  if (observedMs === undefined || requestedMs === undefined || observedMs < requestedMs)
     return Result.fail(
       storeError('conflict', 'protection-cancel', 'native protection cancel receipt predates its command'),
     )
@@ -450,7 +453,9 @@ const validateProtectionCancelReceipt = (
     )
   if (receipt.evidence.contentHash !== expectedContentHash.success)
     return Effect.fail(storeError('conflict', 'protection-cancel', 'native protection cancel response hash mismatch'))
-  if (Date.parse(receipt.evidence.observedAt) < Date.parse(command.requestedAt))
+  const observedMs = parseUtcMillis(receipt.evidence.observedAt)
+  const requestedMs = parseUtcMillis(command.requestedAt)
+  if (observedMs === undefined || requestedMs === undefined || observedMs < requestedMs)
     return Effect.fail(
       storeError('conflict', 'protection-cancel', 'native protection cancel receipt predates its command'),
     )

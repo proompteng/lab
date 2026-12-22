@@ -3,6 +3,7 @@ import { Context, Data, type Effect, Option, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { parseUtcMillis } from '../time'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import type { PreparedChartRequest } from './chart-questions'
 import {
@@ -160,14 +161,19 @@ export interface EntryInferenceClaim {
 export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
   Result.gen(function* () {
     const prepared = yield* prepareEntryInferenceInput(claim.input)
-    const observed = Date.parse(claim.observedAt)
-    const expires = Date.parse(claim.expiresAt)
-    const started = Date.parse(claim.claimedAt)
+    const observed = parseUtcMillis(claim.observedAt)
+    const expires = parseUtcMillis(claim.expiresAt)
+    const started = parseUtcMillis(claim.claimedAt)
+    const windowEnd = parseUtcMillis(prepared.input.chartSource.windowEndAt)
     if (
-      ![observed, expires, started].every(Number.isSafeInteger) ||
+      observed === undefined ||
+      expires === undefined ||
+      started === undefined ||
+      windowEnd === undefined ||
+      ![observed, expires, started, windowEnd].every(Number.isSafeInteger) ||
       started < observed ||
       started >= expires ||
-      Date.parse(prepared.input.chartSource.windowEndAt) > observed ||
+      windowEnd > observed ||
       expires - observed !== prepared.input.protocol.inferenceValidityMs
     )
       return yield* Result.fail(

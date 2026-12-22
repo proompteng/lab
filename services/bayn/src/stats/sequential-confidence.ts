@@ -10,6 +10,7 @@ import {
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
+import { compareCodePoint } from '../compare'
 export class SequentialConfidenceError extends Data.TaggedError('SequentialConfidenceError')<{
   readonly message: string
   readonly cause?: unknown
@@ -648,7 +649,7 @@ export const selectEBhStrategies = (
     const lhs = left.wealth * right.initialWealth
     const rhs = right.wealth * left.initialWealth
     if (lhs !== rhs) return lhs > rhs ? -1 : 1
-    return left.strategyId.localeCompare(right.strategyId)
+    return compareCodePoint(left.strategyId, right.strategyId)
   })
   const selectedIds = sorted.slice(0, selectedCount).map((row) => row.strategyId)
   const rejectedIds = sorted.slice(selectedCount).map((row) => row.strategyId)

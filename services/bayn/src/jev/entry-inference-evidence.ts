@@ -10,6 +10,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-assessments'
@@ -492,10 +493,9 @@ type EntryCompletionBinding = {
   readonly inputHash: string
 }
 
-const authenticatedCompletions = new WeakMap<
-  EntryInferenceCompletion,
+const authenticatedCompletionSlot = createInternalSlot<
   EntryCompletionBinding & { readonly completion: EntryInferenceCompletion }
->()
+>('bayn.jev.authenticatedCompletion')
 
 /**
  * Registers a verified in-process completion bound to its exact request identity,
@@ -505,25 +505,24 @@ export const authenticateEntryInferenceCompletion = (
   source: EntryCompletionBinding,
   completion: EntryInferenceCompletion,
 ): EntryInferenceCompletion => {
-  const frozen = freezeEvidence(completion)
-  if (isFrozenEvidence(frozen)) {
-    authenticatedCompletions.set(frozen, {
-      requestId: source.requestId,
-      observedAt: source.observedAt,
-      expiresAt: source.expiresAt,
-      inputHash: source.inputHash,
-      completion: frozen,
-    })
-  }
-  return frozen
+  if (isAuthenticatedEntryInferenceCompletion(source, completion)) return completion
+  const target = Object.isExtensible(completion) ? completion : Object.assign({}, completion)
+  authenticatedCompletionSlot.attach(target, {
+    requestId: source.requestId,
+    observedAt: source.observedAt,
+    expiresAt: source.expiresAt,
+    inputHash: source.inputHash,
+    completion: target,
+  })
+  return freezeEvidence(target)
 }
 
 export const isAuthenticatedEntryInferenceCompletion = (
   source: EntryCompletionBinding,
   value: unknown,
 ): value is EntryInferenceCompletion => {
-  if (typeof value !== 'object' || value === null) return false
-  const record = authenticatedCompletions.get(value as EntryInferenceCompletion)
+  if (!isFrozenEvidence(value)) return false
+  const record = authenticatedCompletionSlot.get(value)
   return (
     record !== undefined &&
     record.completion === value &&

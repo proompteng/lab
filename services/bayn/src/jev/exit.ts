@@ -13,6 +13,7 @@ import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-basel
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -317,7 +318,8 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
     if (position === undefined || firstFill === undefined)
       return yield* invalid('Exit requires a long position with cost basis and its first fill')
     const market = jevMarketForSymbol(position.symbol)
-    const now = Date.parse(evidence.observedAt)
+    const now = parseUtcMillis(evidence.observedAt)
+    if (now === undefined) return yield* invalid('Exit requires current position evidence for its strategy session')
     const symbolAllowed = alphaPlan
       ? intradayAlphaCandidateSymbols.some((candidate) => candidate === position.symbol)
       : protocol.candidateSymbols.includes(position.symbol)
@@ -331,7 +333,10 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
         state.positionsObservedAt,
         state.ordersObservedAt,
         state.reconciliation.reconciledAt,
-      ].some((at) => Date.parse(at) > now) ||
+      ].some((at) => {
+        const atMs = parseUtcMillis(at)
+        return atMs === undefined || atMs > now
+      }) ||
       now >= jevBrokerEvidenceFreshUntilMs(state)
     )
       return yield* invalid('Exit requires current position evidence for its strategy session')
@@ -391,9 +396,11 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         if (portfolio.exitRequestedAt === null || portfolio.exitRequestedAt > evidence.observedAt)
           return yield* invalid('Protection release requires a durable exit request or an accounted protective fill')
         break
-      case JevExitReason.MaximumHold:
-        if (now < Date.parse(exitAt)) return yield* invalid('The entry-bound timed exit is not due')
+      case JevExitReason.MaximumHold: {
+        const exitAtMs = parseUtcMillis(exitAt)
+        if (exitAtMs === undefined || now < exitAtMs) return yield* invalid('The entry-bound timed exit is not due')
         break
+      }
       case JevExitReason.XenonRebalance:
       case JevExitReason.RegimeFlipExit: {
         const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
@@ -409,6 +416,8 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const expectedSymbols = [...protocol.candidateSymbols].sort()
         const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
         const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        const rangeEndMs = parseUtcMillis(m.rangeEndAt)
+        const firstFillOccurredMs = firstFill === undefined ? undefined : parseUtcMillis(firstFill.occurredAt)
         if (
           firstFill === undefined ||
           regularSession === undefined ||
@@ -423,8 +432,10 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           !equal(m.sourceTopics, market.sourceTopics) ||
           !equal(m.symbols, expectedSymbols) ||
           m.rangeStartAt !== regularSession.openAt ||
-          Date.parse(m.rangeEndAt) !== minuteEnd ||
-          Date.parse(m.rangeEndAt) <= Date.parse(firstFill.occurredAt) ||
+          rangeEndMs === undefined ||
+          firstFillOccurredMs === undefined ||
+          rangeEndMs !== minuteEnd ||
+          rangeEndMs <= firstFillOccurredMs ||
           evidence.observedAt >= regularSession.closeAt
         )
           return yield* invalid('Basket exit requires a fresh post-fill full-session IEX breadth snapshot')

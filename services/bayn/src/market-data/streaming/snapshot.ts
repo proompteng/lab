@@ -13,6 +13,7 @@ import type { HistoricalMarketCursor } from './historical'
 
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../../hash'
 import { freezeEvidence } from '../../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../../internal-brand'
 import type {
   IntradayMarketSnapshot,
   IntradayRecordIdentity,
@@ -43,6 +44,7 @@ import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
 import { isContinuousMarket } from '../../market-hours'
 import { StrategySnapshotManifestSchema } from './manifest-schema'
+import { compareCodePoint } from '../../compare'
 
 export interface StreamingRecordReceipt {
   readonly sourceTopic: string
@@ -101,23 +103,21 @@ export type SimulatedVerifiedMarketSnapshot = SimulatedMarketSnapshot & {
 export type StrategyMarketSnapshot = StreamingMarketSnapshot | SimulatedMarketSnapshot
 export type VerifiedStrategyMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 
-const ownedSnapshots = new WeakSet<StrategyMarketSnapshot>()
-const streamingSnapshotHftOfiBuckets = new WeakMap<
-  StrategyMarketSnapshot,
-  Readonly<Record<string, HftOfiSymbolBuckets>>
->()
-const streamingSnapshotTrailing5sTradeBuckets = new WeakMap<
-  StrategyMarketSnapshot,
-  Readonly<Record<string, Trailing5sTradeBucket>>
->()
+const ownedSnapshotFlag = createInternalFlag('bayn.marketData.ownedSnapshot')
+const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<string, HftOfiSymbolBuckets>>>(
+  'bayn.marketData.streamingSnapshotHftOfiBuckets',
+)
+const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
+  'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
-  ownedSnapshots.has(snapshot)
+  ownedSnapshotFlag.has(snapshot)
 
 /** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
 export const hftOfiBucketsForSnapshot = (
   snapshot: StrategyMarketSnapshot,
-): Readonly<Record<string, HftOfiSymbolBuckets>> | undefined => streamingSnapshotHftOfiBuckets.get(snapshot)
+): Readonly<Record<string, HftOfiSymbolBuckets>> | undefined => streamingSnapshotHftOfiBucketsSlot.get(snapshot)
 
 /**
  * Read side-channel completed 5s trade OHLC range buckets captured before streaming latest-trade
@@ -125,26 +125,26 @@ export const hftOfiBucketsForSnapshot = (
  */
 export const trailing5sTradeBucketsForSnapshot = (
   snapshot: StrategyMarketSnapshot,
-): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => streamingSnapshotTrailing5sTradeBuckets.get(snapshot)
+): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
+  streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
 
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
   snapshot: StrategyMarketSnapshot,
   buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
 ): StrategyMarketSnapshot => {
-  const replay = Object.freeze({ ...snapshot })
-  streamingSnapshotTrailing5sTradeBuckets.set(replay, buckets)
-  return replay
+  const replay = { ...snapshot }
+  streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, buckets)
+  return Object.freeze(replay)
 }
 
-const attachTrailing5sTradeBuckets = (
-  owned: StrategyMarketSnapshot,
+const computeTrailing5sTradeBuckets = (
   state: Pick<StreamingProjection, 'hftOfi'>,
   request: IntradaySnapshotQuery,
-): void => {
-  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return
+): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => {
+  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return undefined
   const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
-  if (targetSymbols.length === 0) return
+  if (targetSymbols.length === 0) return undefined
   const observedAtMs = Date.parse(request.observedAt)
   const rangeBySymbol: Record<string, Trailing5sTradeBucket> = {}
   let hasAny = false
@@ -159,15 +159,19 @@ const attachTrailing5sTradeBuckets = (
       hasAny = true
     }
   }
-  if (hasAny) {
-    streamingSnapshotTrailing5sTradeBuckets.set(owned, Object.freeze(rangeBySymbol))
-  }
+  return hasAny ? Object.freeze(rangeBySymbol) : undefined
 }
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
 const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
 
-const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
+const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
+  snapshot: A,
+  attachments?: {
+    readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
+    readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+  },
+) =>
   Result.gen(function* () {
     // The manifest has already passed canonical hashing and been cloned. An unchanged
     // decode proves no fields were stripped; use the strict decoder for mismatch diagnostics.
@@ -179,9 +183,14 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
       if (!canonicalJsonEqualV1(strict, snapshot.manifest))
         return yield* Result.fail(failure('watermark', 'Market snapshot manifest differs from its retained encoding'))
     }
-    const owned = freezeEvidence(snapshot)
-    ownedSnapshots.add(owned)
-    return owned
+    ownedSnapshotFlag.mark(snapshot)
+    if (attachments?.hftOfiBuckets !== undefined) {
+      streamingSnapshotHftOfiBucketsSlot.attach(snapshot, attachments.hftOfiBuckets)
+    }
+    if (attachments?.trailing5sTradeBuckets !== undefined) {
+      streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    return freezeEvidence(snapshot)
   })
 
 const failure = (reason: IntradaySnapshotFailure['reason'], message: string, cause?: unknown) =>
@@ -304,7 +313,7 @@ export const constructStreamingSnapshot = (
       schemaVersion: 'bayn.streaming-market-snapshot.v1',
       streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: sourceBootstrap },
     })
-    const owned = yield* ownSnapshot({ ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const })
+    let hftOfiBuckets: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     if (
       request.purpose === undefined &&
       request.candidateSymbols !== undefined &&
@@ -327,11 +336,14 @@ export const constructStreamingSnapshot = (
         }
       }
       if (hasAnyBucket) {
-        streamingSnapshotHftOfiBuckets.set(owned, Object.freeze(bucketsBySymbol))
+        hftOfiBuckets = Object.freeze(bucketsBySymbol)
       }
     }
-    attachTrailing5sTradeBuckets(owned, state, request)
-    return owned
+    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    return yield* ownSnapshot(
+      { ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const },
+      { hftOfiBuckets, trailing5sTradeBuckets },
+    )
   })
 
 type SnapshotProvenance =
@@ -458,7 +470,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
         ? {}
         : {
             candidateSymbols: request.candidateSymbols,
-            candidateExclusions: [...exclusions.values()].toSorted((a, b) => a.symbol.localeCompare(b.symbol)),
+            candidateExclusions: [...exclusions.values()].toSorted((a, b) => compareCodePoint(a.symbol, b.symbol)),
           }),
       ...(request.purpose === undefined ? {} : { purpose: request.purpose }),
       feed: request.feed,
@@ -559,14 +571,16 @@ export const constructSimulatedSnapshot = (
         partition: Number(key.slice(key.lastIndexOf(':') + 1)),
         offset: String(BigInt(offset) + 1n),
       }))
-      .toSorted((a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition)
+      .toSorted((a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition)
     const snapshot = yield* constructSnapshotMaterial(state, request, positions, {
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...provenance },
     })
-    const owned = yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
-    attachTrailing5sTradeBuckets(owned, state, request)
-    return owned
+    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    return yield* ownSnapshot(
+      { ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const },
+      { trailing5sTradeBuckets },
+    )
   })
 
 /** Read strictly completed streaming 5s CKS OFI & signed trade buckets without altering snapshot hashes. */

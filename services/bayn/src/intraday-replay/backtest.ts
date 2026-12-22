@@ -135,6 +135,7 @@ import {
   prepareSystemLatencyReplay,
   SystemLatencyReplaySchema,
 } from '../system-assessment/latency-replay'
+import { compareCodePoint } from '../compare'
 
 export enum BacktestIssue {
   CycleFailure = 'cycle-failure',
@@ -1241,7 +1242,7 @@ export const runBacktest = (
     const brokerState = yield* broker.passSnapshot
     const decisionLatencyEvidence = yield* runtime.decisionLatencyEvidence
     const alphaBaselineGaps = [...baselineGaps.values()].sort(
-      (a, b) => a.observedAt.localeCompare(b.observedAt) || a.sessionDate.localeCompare(b.sessionDate),
+      (a, b) => compareCodePoint(a.observedAt, b.observedAt) || compareCodePoint(a.sessionDate, b.sessionDate),
     )
     const modelCosts = calculateReplayInferenceCosts(inferenceCalls, prepared.input.inference.costs)
     const dataCostMicros =

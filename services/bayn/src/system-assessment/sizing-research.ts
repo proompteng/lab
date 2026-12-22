@@ -107,6 +107,7 @@ import {
   validateResearchStrategyBinding,
   type ResearchStrategyBinding,
 } from './strategy-binding'
+import { compareCodePoint } from '../compare'
 
 const { Candidate, Incumbent } = JevResearchPolicy
 const SizeOnly = 'SIZE_ONLY_JEV'
@@ -1131,13 +1132,13 @@ const verifyReplayOrderAuthority = (input: {
         const expectedPositions = obsBroker.positions
           .filter((position) => BigInt(position.quantityAtoms) !== 0n)
           .map((position) => ({ symbol: position.symbol, quantityAtoms: position.quantityAtoms }))
-          .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+          .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
         const observedPositions =
           observedRec === undefined
             ? []
             : observedRec.positions
                 .filter((position) => BigInt(position.quantityAtoms) !== 0n)
-                .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+                .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
         if (
           observedRec === undefined ||
           observedRec.contentHash !== obsBroker.reconciliation.contentHash ||

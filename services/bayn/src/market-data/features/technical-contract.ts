@@ -14,6 +14,7 @@ import {
   marketFeatureClockSkewAllowanceMs,
   marketFeatureHash,
 } from './contract'
+import { compareCodePoint } from '../../compare'
 
 export enum TechnicalFeatureContract {
   V1 = 'dorvud.technical-feature.v1',
@@ -194,7 +195,7 @@ export const decodeTechnicalMarketFeature = (
 export const technicalFeatureMatchesBars = (feature: TechnicalMarketFeature, bars: readonly IntradayBar[]) =>
   Result.gen(function* () {
     const { material } = feature
-    const ordered = bars.toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+    const ordered = bars.toSorted((left, right) => compareCodePoint(left.eventAt, right.eventAt))
     if (ordered.length === 0 || ordered.length > material.inputs.length) return false
     const references = material.inputs.slice(-ordered.length)
     for (const [index, bar] of ordered.entries()) {

@@ -3,6 +3,7 @@ import type { JevObservationCheck, JevObservationField } from './observation-dia
 
 import { canonicalJsonWithHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
@@ -136,11 +137,11 @@ export interface PreparedJevRequest {
 }
 
 const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
-const preparedJevRequestsByRequest = new WeakMap<JevRequest, PreparedJevRequest>()
+const preparedJevRequestByRequestSlot = createInternalSlot<PreparedJevRequest>('bayn.jev.preparedJevRequestByRequest')
 
 export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
-  if (typeof input === 'object' && input !== null) {
-    const existing = preparedJevRequestsByRequest.get(input as JevRequest)
+  if (isFrozenEvidence(input)) {
+    const existing = preparedJevRequestByRequestSlot.get(input)
     if (existing !== undefined && existing.request === input) return Result.succeed(existing)
   }
   return decodeJevRequest(input).pipe(
@@ -161,9 +162,10 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
             )
           // Detach with `structuredClone` rather than parsing canonical `body` so caller key insertion
           // order is preserved (e.g. permutation probes and retained serialized target snapshots).
-          const frozen = freezeEvidence(structuredClone(request))
-          const prepared: PreparedJevRequest = Object.freeze({ request: frozen, requestHash, body })
-          if (isFrozenEvidence(frozen)) preparedJevRequestsByRequest.set(frozen, prepared)
+          const detached = structuredClone(request)
+          const prepared: PreparedJevRequest = Object.freeze({ request: detached, requestHash, body })
+          preparedJevRequestByRequestSlot.attach(detached, prepared)
+          freezeEvidence(detached)
           return Result.succeed(prepared)
         }),
       ),

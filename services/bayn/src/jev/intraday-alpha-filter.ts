@@ -14,6 +14,7 @@ import {
 } from '../schemas'
 import { AlphaGateSide, ShortBidDepthGateEvaluationSchema, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
+import { compareCodePoint } from '../compare'
 
 const BPS_SCALE = 10_000n
 const MAX_COVERAGE_BPS = 10_000
@@ -63,7 +64,7 @@ const isCanonicalUniqueSetups = (entries: readonly IntradayAlphaSetup[]): boolea
     const previous = entries[index - 1]
     const current = entries[index]
     if (previous === undefined || current === undefined) return false
-    if (previous.localeCompare(current) >= 0) return false
+    if (compareCodePoint(previous, current) >= 0) return false
   }
   return true
 }

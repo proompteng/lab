@@ -14,6 +14,7 @@ import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-polic
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
@@ -89,6 +90,7 @@ import {
   targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
+import { compareCodePoint } from '../compare'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
   observation: JevObservationSchema,
@@ -159,8 +161,8 @@ const compareSupportedEntryCandidates = (
   if (supportOrder !== 0) return supportOrder
   if (left.modeledLossMicros < right.modeledLossMicros) return -1
   if (left.modeledLossMicros > right.modeledLossMicros) return 1
-  const symbolOrder = left.symbol.localeCompare(right.symbol)
-  return symbolOrder !== 0 ? symbolOrder : left.proposalId.localeCompare(right.proposalId)
+  const symbolOrder = compareCodePoint(left.symbol, right.symbol)
+  return symbolOrder !== 0 ? symbolOrder : compareCodePoint(left.proposalId, right.proposalId)
 }
 
 export const selectJevEntryCandidatesFromSupported = <Candidate extends SupportedEntryCandidate>(
@@ -180,8 +182,10 @@ export const selectJevEntryCandidatesFromSupported = <Candidate extends Supporte
   return selected
 }
 
-const decisionPreparations = new WeakMap<object, { evidence: JevDecisionEvidence; batch: PreparedJevBatch }>()
-const restoredDecisionEvidences = new WeakSet<object>()
+const decisionPreparationSlot = createInternalSlot<{ evidence: JevDecisionEvidence; batch: PreparedJevBatch }>(
+  'bayn.jev.decisionPreparation',
+)
+const restoredDecisionEvidenceFlag = createInternalFlag('bayn.jev.restoredDecisionEvidence')
 
 export const prepareJevDecisionEvidence = (
   batch: PreparedJevBatch,
@@ -206,14 +210,14 @@ export const prepareJevDecisionEvidence = (
           ),
         )
     const { snapshot: _snapshot, contentHash: _contentHash, ...observation } = batch.source.verified
-    const evidence: JevDecisionEvidence = freezeEvidence({
+    const evidence: JevDecisionEvidence = {
       observation,
       batchPlan: batch.plan,
       batchResult: detachedResult,
       decidedAt: clock,
-    })
-    if (isFrozenEvidence(evidence)) decisionPreparations.set(evidence, { evidence, batch })
-    return evidence
+    }
+    decisionPreparationSlot.attach(evidence, { evidence, batch })
+    return freezeEvidence(evidence)
   })
 
 export const prepareRestoredJevDecisionEvidence = (input: {
@@ -229,23 +233,23 @@ export const prepareRestoredJevDecisionEvidence = (input: {
       isVerifiedJevBatchResult(input.batchPlan, input.batchResult)
     ) {
       const decidedAt = yield* Schema.decodeUnknownResult(UtcInstantSchema, strictParseOptions)(input.decidedAt)
-      const evidence: JevDecisionEvidence = freezeEvidence({
+      const evidence: JevDecisionEvidence = {
         observation: input.observation,
         batchPlan: input.batchPlan,
         batchResult: input.batchResult,
         decidedAt,
-      })
-      if (isFrozenEvidence(evidence)) restoredDecisionEvidences.add(evidence)
-      return evidence
+      }
+      restoredDecisionEvidenceFlag.mark(evidence)
+      return freezeEvidence(evidence)
     }
     return yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input)
   })
 
 export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBatchPlanVersion) =>
   Result.gen(function* () {
-    const prepared = typeof input === 'object' && input !== null ? decisionPreparations.get(input) : undefined
+    const prepared = isFrozenEvidence(input) ? decisionPreparationSlot.get(input) : undefined
     const restored =
-      prepared === undefined && typeof input === 'object' && input !== null && restoredDecisionEvidences.has(input)
+      prepared === undefined && isFrozenEvidence(input) && restoredDecisionEvidenceFlag.has(input)
         ? (input as JevDecisionEvidence)
         : undefined
     const evidence =
@@ -1064,17 +1068,17 @@ export const selectJevEntryCandidates = (
     const hftOfiGateDecisions = v56Active
       ? [...hftOfiDecisionsByHash.values()].sort(
           (left, right) =>
-            left.symbol.localeCompare(right.symbol) ||
-            left.side.localeCompare(right.side) ||
-            left.decisionHash.localeCompare(right.decisionHash),
+            compareCodePoint(left.symbol, right.symbol) ||
+            compareCodePoint(left.side, right.side) ||
+            compareCodePoint(left.decisionHash, right.decisionHash),
         )
       : undefined
     const shortLiquidityGateDecisions = v57Active
       ? [...shortLiquidityDecisionsByHash.values()].sort(
           (left, right) =>
-            left.symbol.localeCompare(right.symbol) ||
-            left.side.localeCompare(right.side) ||
-            left.decisionHash.localeCompare(right.decisionHash),
+            compareCodePoint(left.symbol, right.symbol) ||
+            compareCodePoint(left.side, right.side) ||
+            compareCodePoint(left.decisionHash, right.decisionHash),
         )
       : undefined
     return {
@@ -1151,13 +1155,13 @@ export const decideJevEntry = (input: unknown) =>
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
     )
-    const target = freezeEvidence({
+    const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
-    })
-    if (isFrozenEvidence(target)) ownedEntryTargets.add(target)
-    return target
+    }
+    ownedEntryTargetFlag.mark(target)
+    return freezeEvidence(target)
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })))
 
 export const ChartEntryTargetFields = {
@@ -1196,8 +1200,8 @@ const decodeTargetBase = Schema.decodeUnknownResult(TargetBase, strictParseOptio
 // Retain only successful full-content fingerprints, never caller-owned evidence.
 // Interleaved active/recovery targets must not evict one another on every check.
 const verifiedEntryTargetHashes = new Set<string>()
-const ownedEntryTargets = new WeakSet<object>()
-const verifiedFrozenEntryTargetHashes = new WeakMap<object, string>()
+const ownedEntryTargetFlag = createInternalFlag('bayn.jev.ownedEntryTarget')
+const verifiedFrozenEntryTargetHashSlot = createInternalSlot<string>('bayn.jev.verifiedFrozenEntryTargetHash')
 
 const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
   verifiedEntryTargetHashes.delete(fingerprint)
@@ -1209,24 +1213,23 @@ const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
 }
 
 export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =>
-  typeof value === 'object' && value !== null && isFrozenEvidence(value) && ownedEntryTargets.has(value)
+  isFrozenEvidence(value) && ownedEntryTargetFlag.has(value)
 
 export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =>
-  typeof value === 'object' && value !== null && isFrozenEvidence(value)
-    ? verifiedFrozenEntryTargetHashes.get(value)
-    : undefined
+  isFrozenEvidence(value) ? verifiedFrozenEntryTargetHashSlot.get(value) : undefined
 
 // Only called by the private decision-construction worker transport after the parent
 // proved `isOwnedJevEntryTarget` on its immutable `decideJevEntry` output.
 export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | undefined => {
   const decoded = decodeTargetBase(input)
   if (Result.isFailure(decoded)) return undefined
-  const target = freezeEvidence(decoded.success)
-  if (!isFrozenEvidence(target)) return undefined
+  const target = decoded.success
   const fingerprint = canonicalHashV1Result(target)
   if (Result.isFailure(fingerprint)) return undefined
+  verifiedFrozenEntryTargetHashSlot.attach(target, fingerprint.success)
+  freezeEvidence(target)
+  if (!isFrozenEvidence(target)) return undefined
   recordVerifiedEntryTargetHash(fingerprint.success)
-  verifiedFrozenEntryTargetHashes.set(target, fingerprint.success)
   return target
 }
 

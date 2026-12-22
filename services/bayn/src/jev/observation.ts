@@ -12,6 +12,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { maximumBrokerObservationAgeMs } from '../broker/alpaca/observed-snapshot'
 import {
   compareIntradayInstants,
@@ -20,6 +21,7 @@ import {
   millisecondsAsNanos,
 } from '../market-data/intraday/time'
 import { strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 
 import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
@@ -140,7 +142,8 @@ const verifyObservation = <
       } else if (isXenonProtocol(protocol) && portfolio.purpose === JevPurpose.Entry) {
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'Xenon entry requires prior sessions'))
       }
-      const observed = Date.parse(observation.observedAt)
+      const observed = parseUtcMillis(observation.observedAt)
+      if (observed === undefined) return yield* Result.fail(invalidObservation(JevObservationCheck.Window))
       const end = jevSignalWindowEndMs(observed, protocol)
       const session = isContinuousMarket(manifest.calendar)
         ? undefined
@@ -182,35 +185,47 @@ const verifyObservation = <
         manifest.sourceTopics.trades !== market.sourceTopics.trades
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Topics))
+      const rangeStartMs = parseUtcMillis(manifest.rangeStartAt)
+      const rangeEndMs = parseUtcMillis(manifest.rangeEndAt)
       if (
-        Date.parse(manifest.rangeEndAt) !== end ||
+        rangeEndMs === undefined ||
+        rangeEndMs !== end ||
         (isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(manifest.calendar)
           ? regularSession === undefined || manifest.rangeStartAt !== regularSession.openAt
-          : Date.parse(manifest.rangeStartAt) !==
-            jevHistoryStartMs(
-              manifest.calendar,
-              manifest.sessionDate,
-              end,
-              isContinuousMarket(manifest.calendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
-            ))
+          : rangeStartMs === undefined ||
+            rangeStartMs !==
+              jevHistoryStartMs(
+                manifest.calendar,
+                manifest.sessionDate,
+                end,
+                isContinuousMarket(manifest.calendar)
+                  ? protocol.lookbackMinutes.crypto
+                  : protocol.lookbackMinutes.equity,
+              ))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Window))
       if (observed - end - protocol.decisionDelaySeconds * 1000 > protocol.maximumDecisionLagMs)
         return yield* Result.fail(invalidObservation(JevObservationCheck.DecisionLag))
-      if (
-        !isContinuousMarket(manifest.calendar) &&
-        (session === undefined ||
+      if (!isContinuousMarket(manifest.calendar)) {
+        const sessionOpenMs = session === undefined ? undefined : parseUtcMillis(session.openAt)
+        const sessionCloseMs = session === undefined ? undefined : parseUtcMillis(session.closeAt)
+        if (
+          session === undefined ||
           regularSession === undefined ||
-          Date.parse(manifest.rangeStartAt) < Date.parse(session.openAt) ||
+          rangeStartMs === undefined ||
+          sessionOpenMs === undefined ||
+          sessionCloseMs === undefined ||
+          rangeStartMs < sessionOpenMs ||
           observed >=
             (portfolio.purpose === JevPurpose.Entry
               ? Math.min(
-                  Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000,
+                  sessionCloseMs - protocol.entryCutoffMinutesBeforeClose * 60_000,
                   jevEquityEntryCutoffMs(protocol, regularSession),
                 )
-              : Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000))
-      )
-        return yield* Result.fail(invalidObservation(JevObservationCheck.Session))
+              : sessionCloseMs - protocol.entryCutoffMinutesBeforeClose * 60_000)
+        )
+          return yield* Result.fail(invalidObservation(JevObservationCheck.Session))
+      }
       const brokerTimes = [
         [JevObservationField.Account, state.account.observedAt],
         [JevObservationField.Positions, state.positionsObservedAt],
@@ -218,9 +233,10 @@ const verifyObservation = <
         [JevObservationField.Reconciliation, state.reconciliation.reconciledAt],
       ] as const
       for (const [field, at] of brokerTimes) {
-        if (Date.parse(at) > observed)
+        const atMs = parseUtcMillis(at)
+        if (atMs === undefined || atMs > observed)
           return yield* Result.fail(invalidObservation(JevObservationCheck.PortfolioPremature, undefined, field))
-        if (observed - Date.parse(at) >= maximumBrokerObservationAgeMs)
+        if (observed - atMs >= maximumBrokerObservationAgeMs)
           return yield* Result.fail(invalidObservation(JevObservationCheck.PortfolioStale, undefined, field))
       }
       if (
@@ -318,15 +334,17 @@ type VerifiedJevObservation = typeof JevObservationSchema.Type & {
   readonly contentHash: string
 }
 
-const verifiedRestoredObservations = new WeakMap<object, VerifiedJevObservation>()
+const verifiedRestoredObservationSlot = createInternalSlot<VerifiedJevObservation>(
+  'bayn.jev.verifiedRestoredObservation',
+)
 
 export const isVerifiedRestoredJevObservation = (value: unknown): value is typeof JevObservationSchema.Type =>
-  typeof value === 'object' && value !== null && verifiedRestoredObservations.has(value)
+  isFrozenEvidence(value) && verifiedRestoredObservationSlot.has(value)
 
 export const reproduceJevCandidateObservation = (
   input: unknown,
 ): Result.Result<VerifiedJevObservation, JevContractError> => {
-  const restored = typeof input === 'object' && input !== null ? verifiedRestoredObservations.get(input) : undefined
+  const restored = isFrozenEvidence(input) ? verifiedRestoredObservationSlot.get(input) : undefined
   if (restored !== undefined) return Result.succeed(restored)
   return Schema.decodeUnknownResult(
     JevObservationSchema,
@@ -355,20 +373,21 @@ export interface OwnedJevObservation {
   readonly verified: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>
 }
 
-const ownedObservations = new WeakSet<OwnedJevObservation>()
+const ownedObservationFlag = createInternalFlag('bayn.jev.ownedObservation')
 
 const sealObservation = (payload: JevObservation, verified: OwnedJevObservation['verified']) =>
   Result.gen(function* () {
     if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    const source: OwnedJevObservation = freezeEvidence({
+    const ownedPayload = Object.isExtensible(payload) ? payload : { ...payload }
+    verifiedRestoredObservationSlot.attach(ownedPayload, verified)
+    const source: OwnedJevObservation = {
       [OwnedObservationTypeId]: true,
-      payload,
+      payload: ownedPayload,
       verified,
-    })
-    ownedObservations.add(source)
-    if (isFrozenEvidence(source.payload)) verifiedRestoredObservations.set(source.payload, source.verified)
-    return source
+    }
+    ownedObservationFlag.mark(source)
+    return freezeEvidence(source)
   })
 
 const detachObservation = <A>(input: A) =>
@@ -384,7 +403,7 @@ export const ownJevObservation = (input: JevObservation) =>
     return yield* sealObservation(payload, verified)
   })
 
-export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservations.has(observation)
+export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservationFlag.has(observation)
 
 const jevObservationPayload = (input: {
   readonly cycleId: string
@@ -502,14 +521,15 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
 export const restoreVerifiedJevObservation = (verified: VerifiedJevObservation) =>
   Result.gen(function* () {
     const { snapshot, contentHash, ...source } = verified
-    const observation: JevObservation = freezeEvidence({
+    const observation: JevObservation = {
       ...source,
       manifest: snapshot.manifest,
       rows: yield* persistIntradayRecordRows(snapshot),
-    })
+    }
+    verifiedRestoredObservationSlot.attach(observation, freezeEvidence(verified))
+    freezeEvidence(observation)
     if ((yield* canonicalHashV1Result(observation)) !== contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    if (isFrozenEvidence(observation)) verifiedRestoredObservations.set(observation, freezeEvidence(verified))
     return { observation, snapshot, contentHash }
   })
 

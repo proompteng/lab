@@ -12,7 +12,7 @@ import {
 } from '../broker/alpaca/wire-adapters'
 import type { JevExitTarget } from '../jev/exit'
 import { JevPurpose } from '../jev/portfolio'
-import { utcInstantFromEpochMillis } from '../time'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { UtcInstantSchema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
 import { OrderStatus, isStopProtection, type Intent } from './contracts'
@@ -66,16 +66,21 @@ const unchanged = (known: JevExitTarget['evidence']['portfolio']['brokerState'][
 
 const currentOrder = (order: Order, observedAt: string, command: NativeProtectionCancelCommand) => {
   if (order.observedAt !== observedAt) return false
-  const asOf = Date.parse(observedAt)
+  const asOf = parseUtcMillis(observedAt)
+  if (asOf === undefined) return false
   for (const at of [order.createdAt, order.updatedAt, order.filledAt, order.canceledAt]) {
-    if (at !== undefined && !(Date.parse(at) <= asOf)) return false
+    if (at !== undefined) {
+      const atMs = parseUtcMillis(at)
+      if (atMs === undefined || atMs > asOf) return false
+    }
   }
   if (order.brokerOrderId !== command.brokerOrderId) return true
   const canceled = order.canceledAt ?? order.updatedAt
   // A partially consumed stop needs positive evidence of a post-request cancellation.
-  return canceled === undefined
-    ? order.filledQuantityAtoms === '0'
-    : Date.parse(canceled) >= Date.parse(command.requestedAt)
+  if (canceled === undefined) return order.filledQuantityAtoms === '0'
+  const canceledMs = parseUtcMillis(canceled)
+  const requestedMs = parseUtcMillis(command.requestedAt)
+  return canceledMs !== undefined && requestedMs !== undefined && canceledMs >= requestedMs
 }
 
 type ReleaseEvent =
@@ -252,7 +257,9 @@ export const readProtectionRelease = (
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
       fresh: [root, account, openOrders, positions].every(({ evidence: { observedAt } }) => {
-        const age = checkedAtMs - Date.parse(observedAt)
+        const observedAtMs = parseUtcMillis(observedAt)
+        if (observedAtMs === undefined) return false
+        const age = checkedAtMs - observedAtMs
         return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
       }),
       unchanged:

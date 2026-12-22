@@ -9,6 +9,7 @@ import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
 import { entryBracketProtection } from './execution/position-protection'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { isFrozenEvidence } from './immutable-evidence'
+import { createInternalSlot } from './internal-brand'
 import { isP2ShadowEntry, verifiedJevEntryTargetHash } from './jev/decision'
 import { makeEntryAblationPolicy } from './jev/entry-ablation-policy'
 import { jevProfitTargetLimitCeilings, jevProfitTargetLimitFloors } from './jev/exit'
@@ -918,8 +919,11 @@ export const decisionSourceRows = (document: CycleDecisionDocument | RecordedExe
 
 // The bundled constructor worker transfers a validated graph into this owner's heap.
 // Other copies and stored JSON still require full validation; a claimed hash earns no reuse.
-const verifiedCycleDocuments = new WeakMap<object, CycleDecisionDocument>()
+const verifiedCycleDocumentSlot = createInternalSlot<CycleDecisionDocument>('bayn.decision.verifiedCycleDocument')
 export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(owned: A): A => {
+  if (verifiedCycleDocumentSlot.get(owned) === owned) return owned
+  const target = Object.isExtensible(owned) ? owned : ({ ...owned } as A)
+  verifiedCycleDocumentSlot.attach(target, target)
   const freeze = (value: unknown): void => {
     if (typeof value !== 'object' || value === null || isFrozenEvidence(value) || Object.isFrozen(value)) return
     if (Array.isArray(value)) {
@@ -931,9 +935,8 @@ export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(own
     }
     Object.freeze(value)
   }
-  freeze(owned)
-  verifiedCycleDocuments.set(owned, owned)
-  return owned
+  freeze(target)
+  return target
 }
 
 const detachCanonicalValue = (value: unknown): unknown => {
@@ -954,7 +957,7 @@ const detachCanonicalValue = (value: unknown): unknown => {
 }
 
 export const decodeCycleDecisionDocument = (input: unknown) => {
-  const verified = typeof input === 'object' && input !== null ? verifiedCycleDocuments.get(input) : undefined
+  const verified = verifiedCycleDocumentSlot.get(input)
   return verified === undefined
     ? Result.map(Schema.decodeUnknownResult(CycleDecisionDocumentSchema, strictParseOptions)(input), (decoded) =>
         retainVerifiedCycleDocument(structuredClone(decoded)),
@@ -1096,7 +1099,7 @@ export const decodeExecutionDecisionDocument = (
   input: unknown,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> => {
   if (typeof input === 'object' && input !== null) {
-    const verified = verifiedCycleDocuments.get(input)
+    const verified = verifiedCycleDocumentSlot.get(input)
     if (verified !== undefined && verified.mode === legacyExecutionAuthorityToken) return Result.succeed(verified)
   }
   return Result.mapError(decodeExecutionDocumentResult(input), (cause) =>

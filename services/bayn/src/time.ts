@@ -1,5 +1,7 @@
 import { Clock, DateTime, Effect, Option, Result } from 'effect'
 
+import type { UtcInstant } from './schemas'
+
 export type UtcEpochMillisFailure =
   | {
       readonly _tag: 'UtcEpochMillisNotSafeInteger'
@@ -46,6 +48,15 @@ export const parseUtcMillis = (value: string): number | undefined => {
 export const parseUtcMillisResult = (value: string): Result.Result<number, UtcInstantParseFailure> => {
   const millis = parseUtcMillis(value)
   return millis === undefined ? Result.fail({ _tag: 'InvalidUtcInstant', value }) : Result.succeed(millis)
+}
+
+/** Parses a boundary-validated branded `UtcInstant` into finite epoch milliseconds, failing closed if forged. */
+export const parseUtcInstantMillis = (value: UtcInstant): number => {
+  const millis = parseUtcMillis(value)
+  if (millis === undefined) {
+    throw new RangeError(`Expected a valid canonical UtcInstant, received ${JSON.stringify(value)}`)
+  }
+  return millis
 }
 
 const accountDateFormatter = new Intl.DateTimeFormat('en-CA', {

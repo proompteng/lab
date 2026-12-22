@@ -26,6 +26,7 @@ import { Headers, HttpClient, HttpClientError, HttpClientRequest, HttpClientResp
 import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
+import { createInternalSlot } from '../../internal-brand'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { type BrokerConnection } from '../connection'
@@ -489,11 +490,13 @@ export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClie
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
 
-const entryAssetCooldowns = new WeakMap<BrokerReadShape, Effect.Effect<void, BrokerReadError>>()
+const entryAssetCooldownSlot = createInternalSlot<Effect.Effect<void, BrokerReadError>>(
+  'bayn.broker.entryAssetCooldown',
+)
 
 /** Returns the local entry-asset cooldown check for an Alpaca adapter without altering BrokerRead keys. */
 export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
-  entryAssetCooldowns.get(read.projection?.fresh ?? read)
+  entryAssetCooldownSlot.get(read.projection?.fresh ?? read)
 
 const decodeInput = <A>(
   operation: BrokerReadOperation,
@@ -1427,6 +1430,6 @@ export const make = (connection: BrokerConnection) =>
       marketCalendar,
       nonTradeActivityStatement,
     } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
-    entryAssetCooldowns.set(read, checkEntryAssetCooldown)
+    entryAssetCooldownSlot.attach(read, checkEntryAssetCooldown)
     return read
   })

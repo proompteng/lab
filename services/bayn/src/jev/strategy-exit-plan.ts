@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
 
 const Price = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
@@ -34,14 +35,18 @@ export const JevStrategyExitPlanSchema = Schema.Struct({
   stopLimitPriceMicros: Price,
   profitLimitPriceMicros: Price,
 }).check(
-  Schema.makeFilter((plan) =>
-    BigInt(plan.stopLimitPriceMicros) <= BigInt(plan.stopPriceMicros) &&
-    BigInt(plan.stopPriceMicros) < BigInt(plan.maximumEntryPriceMicros) &&
-    BigInt(plan.maximumEntryPriceMicros) < BigInt(plan.profitLimitPriceMicros) &&
-    Date.parse(plan.sourceStartAt) < Date.parse(plan.sourceEndAt)
+  Schema.makeFilter((plan) => {
+    const sourceStartMs = parseUtcMillis(plan.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(plan.sourceEndAt)
+    return BigInt(plan.stopLimitPriceMicros) <= BigInt(plan.stopPriceMicros) &&
+      BigInt(plan.stopPriceMicros) < BigInt(plan.maximumEntryPriceMicros) &&
+      BigInt(plan.maximumEntryPriceMicros) < BigInt(plan.profitLimitPriceMicros) &&
+      sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs
       ? []
-      : [{ path: [], issue: 'model exit prices and their pre-entry source window must be ordered' }],
-  ),
+      : [{ path: [], issue: 'model exit prices and their pre-entry source window must be ordered' }]
+  }),
 )
 export type JevStrategyExitPlan = typeof JevStrategyExitPlanSchema.Type
 

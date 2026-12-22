@@ -6,6 +6,7 @@ import { Context, Effect, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
+import { createInternalFlag } from '../internal-brand'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 
 import {
@@ -396,9 +397,9 @@ export class JevPositionStore extends Context.Service<JevPositionStore, JevPosit
   '@proompteng/bayn/jev/PositionStore',
 ) {}
 
-const ownedPortfolios = new WeakSet<JevPortfolio>()
+const ownedPortfolioFlag = createInternalFlag('bayn.jev.ownedPortfolio')
 
-export const isOwnedJevPortfolio = (portfolio: JevPortfolio) => ownedPortfolios.has(portfolio)
+export const isOwnedJevPortfolio = (portfolio: JevPortfolio) => ownedPortfolioFlag.has(portfolio)
 
 export const decodeJevPortfolio = (input: unknown) =>
   Schema.decodeUnknownResult(
@@ -407,9 +408,8 @@ export const decodeJevPortfolio = (input: unknown) =>
   )(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev position context is invalid', cause })),
     Result.map((portfolio) => {
-      freezeEvidence(portfolio)
-      ownedPortfolios.add(portfolio)
-      return portfolio
+      ownedPortfolioFlag.mark(portfolio)
+      return freezeEvidence(portfolio)
     }),
   )
 
