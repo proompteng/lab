@@ -20,7 +20,7 @@ import { MarketKind, instrumentMarket } from '../instruments'
 import type { ProtectionCloseBasis } from '../execution/protection-close-basis'
 import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import type { ReplayFreshAnchorControl, ReplayFreshAnchorEvaluation } from '../target-planner/fresh-anchor-control'
-import type { JevEntryTarget } from '../jev/decision'
+import { isP2ShadowEntry, type JevEntryTarget } from '../jev/decision'
 import { continuousMarketHours, executionCloseRecoveryExpiry, type MarketHours } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { CandidateObservationStore } from './candidate-observation'
@@ -1241,6 +1241,9 @@ export const prepareObservePlanner = <R>(
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
             ...commonPlannerInput,
+            ...(compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7' && isP2ShadowEntry(compiled.decision)
+              ? { entryRestriction: 'P2_SHADOW_ONLY' as const }
+              : {}),
             ...(overrides.maximumSymbolWeight === undefined
               ? {}
               : { maximumSymbolWeight: overrides.maximumSymbolWeight }),

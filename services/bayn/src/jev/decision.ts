@@ -1258,6 +1258,17 @@ export const JevEntryTargetSchema = TargetBase.check(
 )
 export type JevEntryTarget = typeof JevEntryTargetSchema.Type
 
+export const isP2ShadowEntry = (
+  target: Pick<JevEntryTarget, 'selectedSymbols' | 'exitPolicy'> & {
+    readonly evidence: { readonly observation: { readonly protocol: { readonly schemaVersion: string } } }
+  },
+): boolean =>
+  usesXenonJevSystemOneFilter(target.evidence.observation.protocol) &&
+  target.selectedSymbols.some((symbol) => {
+    const source = target.exitPolicy.plans[symbol]?.levels.source
+    return source !== undefined && 'setup' in source && source.setup === 'XENON_V2D' && source.tag.startsWith('P2_')
+  })
+
 export const jevPlanningTargetWeights = (
   target: Pick<ProtectedEntryTarget, 'targetWeights'>,
 ): Readonly<Record<string, number>> =>
