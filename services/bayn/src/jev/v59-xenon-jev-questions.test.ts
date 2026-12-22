@@ -4,6 +4,7 @@ import { Result } from 'effect'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
+  usdToNotionalMicros,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
@@ -205,6 +206,7 @@ const makeOrder = (
     tag,
     side,
     notionalUsd,
+    notionalMicros: usdToNotionalMicros(notionalUsd),
     stopPrice: side === 'LONG' ? 98.5 : 101.5,
     maxHoldMinutes: 119,
     bracketMicros,
@@ -715,13 +717,7 @@ test('exhaustive 16 F3_W1A subsets + 16 F1 subsets + W1B & P2 under STRICT_HEDGE
     for (let i = 0; i < 4; i++) {
       const o = f3Orders[i]!
       const admitted = ((mask >> i) & 1) === 1
-      decisionsBySymbol[o.symbol] = makeDecision(
-        o.symbol,
-        o.tag as XenonOrderTag,
-        o.side,
-        admitted,
-        i === 0 ? 800_000n : 700_000n,
-      )
+      decisionsBySymbol[o.symbol] = makeDecision(o.symbol, o.tag, o.side, admitted, i === 0 ? 800_000n : 700_000n)
     }
     const res = applyV59BasketHedgePolicy({ orders: f3Orders, decisionsBySymbol, mode: 'STRICT_HEDGE_PRESERVING' })
     const nL = res.admittedOrders.filter((o) => o.side === 'LONG').length
@@ -755,7 +751,7 @@ test('exhaustive 16 F3_W1A subsets + 16 F1 subsets + W1B & P2 under STRICT_HEDGE
     for (let i = 0; i < 4; i++) {
       const o = f1Orders[i]!
       const admitted = ((mask >> i) & 1) === 1
-      decisionsBySymbol[o.symbol] = makeDecision(o.symbol, o.tag as XenonOrderTag, o.side, admitted)
+      decisionsBySymbol[o.symbol] = makeDecision(o.symbol, o.tag, o.side, admitted)
     }
     const hedgeAdm = (mask & 1) === 1
     const dirCount = ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1)

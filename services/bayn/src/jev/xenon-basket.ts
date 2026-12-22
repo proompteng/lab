@@ -4,7 +4,6 @@ import {
   evaluateV59XenonJevFilter,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
-  type XenonOrderTag,
 } from './v59-xenon-jev-questions'
 import type { entryCapacity } from './entry-capacity'
 import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
@@ -64,7 +63,7 @@ export const selectFundedXenonBasket = (
 
     for (const order of plan.fullOriginatingOrders) {
       if (order.action !== 'ENTER') continue
-      const tag = order.tag as XenonOrderTag
+      const { tag } = order
       if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) {
         decisionsBySymbol[order.symbol] = {
           symbol: order.symbol,
@@ -117,7 +116,7 @@ export const selectFundedXenonBasket = (
       orders: plan.fullOriginatingOrders,
       decisionsBySymbol,
       mode: 'STRICT_HEDGE_PRESERVING',
-      equityUsd: Number(equityMicros) / 1_000_000,
+      equityMicros,
     })
     for (const symbol of Object.keys(basket.droppedReasons)) {
       entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
@@ -127,14 +126,14 @@ export const selectFundedXenonBasket = (
     // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
     // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
     const postFundingDecisions: Record<string, V59XenonFilterDecision> = { ...decisionsBySymbol }
-    const fundedBySymbol = new Map<string, { readonly notionalUsd: number; readonly funded: FundedXenonEntry }>()
+    const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
     let finalBasket = basket
     for (let iteration = 0; iteration <= plan.fullOriginatingOrders.length; iteration++) {
       let changed = false
       for (const order of finalBasket.admittedOrders) {
         if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
         const prior = fundedBySymbol.get(order.symbol)
-        if (prior !== undefined && prior.notionalUsd === order.notionalUsd) continue
+        if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
         const ctx = contextBySymbol.get(order.symbol)
         const funded = ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx)
         if (funded === null) {
@@ -151,7 +150,7 @@ export const selectFundedXenonBasket = (
             }
           }
         } else {
-          fundedBySymbol.set(order.symbol, { notionalUsd: order.notionalUsd, funded })
+          fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded })
         }
       }
       if (!changed) break
@@ -159,7 +158,7 @@ export const selectFundedXenonBasket = (
         orders: plan.fullOriginatingOrders,
         decisionsBySymbol: postFundingDecisions,
         mode: 'STRICT_HEDGE_PRESERVING',
-        equityUsd: Number(equityMicros) / 1_000_000,
+        equityMicros,
       })
     }
     for (const symbol of Object.keys(finalBasket.droppedReasons)) {
@@ -169,7 +168,7 @@ export const selectFundedXenonBasket = (
     for (const order of finalBasket.admittedOrders) {
       if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
       const verified = fundedBySymbol.get(order.symbol)
-      if (verified === undefined || verified.notionalUsd !== order.notionalUsd) continue
+      if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
       const { funded } = verified
       return {
         entryPlanRejections,

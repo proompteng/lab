@@ -22,6 +22,7 @@ import {
   v52EquityOnlyJevMarketProfiles,
 } from './markets'
 import { hasRiskSymmetryProtocol, isJevProtocolV59 } from './protocol-features'
+import { jevProtocolDescriptor } from './protocol-registry'
 import {
   JevProtocolSchema,
   RegisteredJevProtocolSchema,
@@ -393,18 +394,7 @@ export const jevDocumentsByVersion = {
  * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
  */
 export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
-  if (
-    protocol.schemaVersion !== 'bayn.jev.protocol.v59' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v58' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v57' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v55' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
-    protocol.schemaVersion !== 'bayn.jev.protocol.v50'
-  )
-    return false
+  if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return false
   const parameters = canonicalHashV1Result(protocol)
   const expected = canonicalHashV1Result(
     isJevProtocolV59(protocol) && protocol.equityPolicyHash === morningV59EquityPolicyHash
