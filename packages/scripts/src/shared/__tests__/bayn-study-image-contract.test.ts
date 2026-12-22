@@ -89,6 +89,7 @@ const archive = (
           'inference-cost-command',
           'streaming-diagnostics-command',
           'glitchtip-smoke-command',
+          'jev-rehearsal-command',
           'valkey-command',
           'backtest-command',
         ]
