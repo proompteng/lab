@@ -1795,108 +1795,143 @@ describeNativeJevPostgres((postgres) => {
     )
   })
 
-  test.each(['matching', 'wrong parent', 'wrong quantity', 'changed fill', 'duplicate', 'unprojected', 'fill event'])(
-    'matches a held stop and its broker-canceled profit sibling against the exact bracket (%s)',
-    async (kind) => {
-      await postgres.runtime.runPromise(
-        Effect.gen(function* () {
-          const {
-            sql,
-            readAt,
-            revision,
-            proof,
-            claimId,
-            levels,
-            intentId,
-            profitBrokerOrderId,
-            stopBrokerOrderId,
-            basis,
-          } = yield* seedProtectionReleaseReadback({ heldStop: true, earlyCancellation: true })
-          const parent = proof.root.value.brokerOrderId
-          const second = insertProtectionOrderEvent(
-            sql,
-            'b'.repeat(64),
-            102,
-            readAt,
-            intentId,
-            kind === 'duplicate' ? stopBrokerOrderId : profitBrokerOrderId,
-            kind === 'wrong quantity' ? '1000000000' : basis.protectionIntent.quantityAtoms!,
-            levels,
-            'CANCELED',
-            {
-              parent: kind === 'wrong parent' ? 'other' : parent,
-              filled: kind === 'changed fill' ? '1000000' : '0',
-              ...(kind === 'duplicate' ? {} : { profitPrice: levels.profitLimitPriceMicros }),
-            },
-          )
-          const project = (notification: string, event: string) =>
-            Effect.gen(function* () {
-              yield* sql`INSERT INTO broker_source_events (account_id,event_id,source_revision,received_at,recorded_at,event_kind,session_id,notification)
-              VALUES (${replayAccountId},${notification.repeat(64)},${revision},${readAt},${readAt},'TradeUpdate','session-1','{}'::jsonb)`
-              if (event === 'b' && kind === 'unprojected') return
-              yield* sql`INSERT INTO broker_source_event_projections(account_id,event_id,source_revision,outcome,order_event_id,fill_event_id,observed_at)
+  test.each([
+    'matching',
+    'before stream',
+    'early stop',
+    'wrong parent',
+    'wrong quantity',
+    'changed fill',
+    'duplicate',
+    'unprojected',
+    'fill event',
+  ])('matches a held stop and its broker-canceled profit sibling against the exact bracket (%s)', async (kind) => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const {
+          sql,
+          readMs,
+          revision,
+          proof,
+          claimId,
+          levels,
+          intentId,
+          profitBrokerOrderId,
+          stopBrokerOrderId,
+          basis,
+        } = yield* seedProtectionReleaseReadback({ heldStop: true, earlyCancellation: kind !== 'before stream' })
+        const early = kind === 'early stop' || kind === 'before stream'
+        const acceptedMs = Date.parse(basis.acceptedAt)
+        const readAt = utcInstantFromEpochMillis(early ? acceptedMs + 176 : readMs)
+        if (early) yield* TestClock.setTime(acceptedMs + (kind === 'early stop' ? 55 : 0))
+        const parent = proof.root.value.brokerOrderId
+        const second = insertProtectionOrderEvent(
+          sql,
+          'b'.repeat(64),
+          102,
+          readAt,
+          intentId,
+          kind === 'duplicate' ? stopBrokerOrderId : profitBrokerOrderId,
+          kind === 'wrong quantity' ? '1000000000' : basis.protectionIntent.quantityAtoms!,
+          levels,
+          'CANCELED',
+          {
+            parent: kind === 'wrong parent' ? 'other' : parent,
+            filled: kind === 'changed fill' ? '1000000' : '0',
+            ...(kind === 'duplicate' ? {} : { profitPrice: levels.profitLimitPriceMicros }),
+          },
+        )
+        const project = (notification: string, event: string, at = readAt) =>
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_source_events (account_id,event_id,source_revision,received_at,recorded_at,event_kind,session_id,notification)
+              VALUES (${replayAccountId},${notification.repeat(64)},${revision},${at},${at},'TradeUpdate','session-1','{}'::jsonb)`
+            if (event === 'b' && kind === 'unprojected') return
+            yield* sql`INSERT INTO broker_source_event_projections(account_id,event_id,source_revision,outcome,order_event_id,fill_event_id,observed_at)
               VALUES (${replayAccountId},${notification.repeat(64)},${revision},'PROJECTED',${event.repeat(64)},
-                ${event === 'b' && kind === 'fill event' ? '2'.repeat(64) : null},${readAt})`
-            })
-          yield* project('e', 'a')
-          const sibling = second.pipe(Effect.andThen(project('f', 'b')))
-          const clock = yield* Clock.clockWith(Effect.succeed)
-          let waits = 0
-          const probe = (maximumAgeMs: number) =>
-            readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId, {
-              coalescingDelayMs: 100,
-              maximumReadMs: 1800,
-              maximumAgeMs,
-            }).pipe(
-              Effect.provideService(Clock.Clock, {
-                ...clock,
-                sleep: (delay) =>
-                  Effect.gen(function* () {
-                    waits++
-                    yield* TestClock.adjust(delay)
-                    yield* sibling.pipe(Effect.orDie)
-                  }),
-              }),
-            )
-          if (kind === 'matching') {
-            yield* probe(1_900)
-            expect(waits).toBe(0)
-            expect((yield* probe(60_000))?.frontier.notifications).toBe('2')
-            expect(waits).toBe(1)
-          } else yield* sibling
-          const paired = yield* probe(60_000)
-          expect(waits).toBe(kind === 'matching' ? 1 : 0)
-          if (kind !== 'matching') {
-            expect(paired).toBeUndefined()
-            return
-          }
-          if (paired === undefined) throw new Error('Expected both exact projected cancels to allow a readback')
-          const proofId = yield* recordProtectionReleaseProof(paired, proof, 60_000, claimId)
-          if (proofId === undefined) throw new Error('Expected a current proof')
-          const reopen = withCurrentProtectionReleaseProof(
-            { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
-            60_000,
-            (stored) => Effect.succeed(stored.readback),
+                ${event === 'b' && kind === 'fill event' ? '2'.repeat(64) : null},${at})`
+          })
+        const firstAt = utcInstantFromEpochMillis(acceptedMs + 50)
+        if (kind !== 'before stream') yield* project('e', 'a', firstAt)
+        const sibling = second.pipe(Effect.andThen(project('f', 'b')))
+        const clock = yield* TestClock.testClockWith(Effect.succeed)
+        let waits = 0
+        const probe = (maximumAgeMs: number) =>
+          readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId, {
+            coalescingDelayMs: 100,
+            maximumReadMs: 1800,
+            maximumAgeMs,
+          }).pipe(
+            Effect.provideService(Clock.Clock, {
+              currentTimeMillis: clock.currentTimeMillis,
+              currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+              currentTimeNanos: clock.currentTimeNanos,
+              currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+              monotonicTimeNanos: clock.monotonicTimeNanos,
+              monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+              sleep: (delay) =>
+                Effect.gen(function* () {
+                  waits++
+                  yield* clock.adjust(delay)
+                  if (early && (yield* Clock.currentTimeMillis) < acceptedMs + 176) return
+                  if (kind === 'before stream') {
+                    yield* insertProtectionOrderEvent(
+                      sql,
+                      'a'.repeat(64),
+                      101,
+                      firstAt,
+                      intentId,
+                      stopBrokerOrderId,
+                      basis.protectionIntent.quantityAtoms!,
+                      levels,
+                      'CANCELED',
+                      { parent, filled: '0' },
+                    ).pipe(Effect.orDie)
+                    yield* project('e', 'a', firstAt).pipe(Effect.orDie)
+                  }
+                  yield* sibling.pipe(Effect.orDie)
+                }),
+            }),
           )
-          expect(yield* reopen).toEqual(proof)
-          yield* insertProtectionOrderEvent(
-            sql,
-            'c'.repeat(64),
-            103,
-            utcInstantFromEpochMillis(Date.parse(readAt) + 1),
-            intentId,
-            profitBrokerOrderId,
-            basis.protectionIntent.quantityAtoms!,
-            levels,
-            'CANCELED',
-            { parent, filled: '1000000', profitPrice: levels.profitLimitPriceMicros },
-          )
-          expect(yield* reopen).toBeUndefined()
-          expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
-        }).pipe(Effect.provide(TestClock.layer())),
-      )
-    },
-  )
+        const valid = kind === 'matching' || early
+        if (valid) {
+          yield* probe(1_900)
+          expect(waits).toBe(0)
+          expect((yield* probe(60_000))?.frontier.notifications).toBe('2')
+          expect(waits).toBe(1)
+        } else yield* sibling
+        const paired = yield* probe(60_000)
+        expect(waits).toBe(valid ? 1 : 0)
+        if (!valid) {
+          expect(paired).toBeUndefined()
+          return
+        }
+        if (paired === undefined) throw new Error('Expected both exact projected cancels to allow a readback')
+        if (early) yield* TestClock.setTime(readMs)
+        const proofId = yield* recordProtectionReleaseProof(paired, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected a current proof')
+        const reopen = withCurrentProtectionReleaseProof(
+          { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+          60_000,
+          (stored) => Effect.succeed(stored.readback),
+        )
+        expect(yield* reopen).toEqual(proof)
+        yield* insertProtectionOrderEvent(
+          sql,
+          'c'.repeat(64),
+          103,
+          utcInstantFromEpochMillis(Date.parse(readAt) + 1),
+          intentId,
+          profitBrokerOrderId,
+          basis.protectionIntent.quantityAtoms!,
+          levels,
+          'CANCELED',
+          { parent, filled: '1000000', profitPrice: levels.profitLimitPriceMicros },
+        )
+        expect(yield* reopen).toBeUndefined()
+        expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
 
   test('checks a stop cancellation that arrived before the release read and still fences any later event', async () => {
     await postgres.runtime.runPromise(

@@ -316,22 +316,22 @@ export const readProtectionReleaseBasis = (
     const reconciliation = latch.trigger.evidence.portfolio.brokerState.reconciliation
     const load = readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
     let frontier = yield* load
-    // The second TradeUpdate can trail the cancel receipt. Coalesce once, before claiming
-    // any HTTP quota, only when the pair is in flight and a fresh read can still finish.
+    // Both child updates can trail the receipt. Give the bracket two feed intervals
+    // from acceptance, or one interval for an already delayed partial projection.
     if (
       probe !== undefined &&
       frontier !== undefined &&
       isBracketProtection(stored.value.intent.protection) &&
-      (frontier.notifications === '1' || frontier.notifications === '2') &&
+      (frontier.notifications === '0' || frontier.notifications === '1' || frontier.notifications === '2') &&
       (frontier.brokerEvents === '0' || frontier.brokerEvents === '1')
     ) {
       const now = yield* Clock.currentTimeMillis
-      const deadline = Math.min(
-        Date.parse(latch.trigger.commitDeadlineAt),
-        Date.parse(latch.acceptedAt) + probe.maximumAgeMs,
-      )
-      if (now + probe.coalescingDelayMs + probe.maximumReadMs < deadline) {
-        yield* Effect.sleep(probe.coalescingDelayMs)
+      const accepted = Date.parse(latch.acceptedAt)
+      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const partial = frontier.notifications !== '0' || frontier.brokerEvents !== '0'
+      const waitMs = Math.max(partial ? probe.coalescingDelayMs : 0, accepted + 2 * probe.coalescingDelayMs - now)
+      if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
+        yield* Effect.sleep(waitMs)
         frontier = yield* load
       }
     }
