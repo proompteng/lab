@@ -135,6 +135,9 @@ const replay = Effect.gen(function* () {
     [source],
   )
   const run = Effect.runPromiseWith(yield* Effect.context<never>())
+  // Keep historical feed startup outside the controller invocation budget.
+  const preload = end - 90_000 - Date.now()
+  if (preload > 0) yield* Effect.sleep(preload)
   return yield* replayController(async (persist) => {
     const wait = end + 2_200 - Date.now()
     assert.ok(wait > 0, 'Replay started after the observation window')
@@ -149,6 +152,20 @@ const replay = Effect.gen(function* () {
     assert.equal(manifest.tradeCount, screened, 'trade coverage')
     assert.equal(manifest.quoteCount, screened, 'quote coverage')
     assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
+    if (manifest.streaming.technical?.features.length !== screened) {
+      const { technicalFeatures, technicalRejections } = cut.projection
+      console.error('Technical replay at decision cut', {
+        scenario,
+        observedAt,
+        lagMinutes: Object.fromEntries(
+          [...technicalFeatures].map(([symbol, rows]) => [
+            symbol,
+            rows.length ? (end - rows[0]!.value.material.windowEndMs) / 60_000 : null,
+          ]),
+        ),
+        lastRejection: technicalRejections.at(-1)?.reason,
+      })
+    }
     assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(

@@ -27,10 +27,12 @@ scenario() (
     wait "$producer" || true
   ' EXIT
   trap 'exit 143' TERM INT
-  timeout 125s node "$dir/session.mjs"
+  timeout "$(($3 + 35))s" node "$dir/session.mjs"
   kill -0 "$producer"
 )
-scenario late 300 90
+# The late feed first replays 300 minutes of bars through both Flink jobs.
+# Start the backlog earlier without moving the final bar or the decision cut.
+scenario late 300 150
 scenario first 0 30
 scenario open 1 30
 scenario veto 1 30
