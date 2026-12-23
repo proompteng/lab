@@ -31,6 +31,7 @@ import {
   hashCompositeQuestions,
   longShortQuestionPolicyHash,
   morningV59EquityPolicyHash,
+  retainedRollingV59EquityPolicyHash,
   retainedVerifiedStopQuestionPolicyHash,
   symmetricQuestionPolicyHash,
   v58EquityPolicyHash,
@@ -340,6 +341,10 @@ export const retainedMorningV59Document = Object.freeze({
 } as const)
 
 const { entryMaxMinutesFromOpen: _retainedMorningLimit, ...sessionV59 } = retainedMorningV59Document
+export const retainedRollingV59Document = Object.freeze({
+  ...sessionV59,
+  equityPolicyHash: retainedRollingV59EquityPolicyHash,
+} as const)
 export const candidateJevProtocolV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: v59EquityPolicyHash,
@@ -389,6 +394,17 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v59': candidateJevProtocolV59Document,
 } as const
 
+export const sourceJevProtocolDocument = (protocol: {
+  readonly schemaVersion: keyof typeof jevDocumentsByVersion
+  readonly equityPolicyHash?: string
+}) => {
+  if (isJevProtocolV59(protocol)) {
+    if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
+    if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
+  }
+  return jevDocumentsByVersion[protocol.schemaVersion]
+}
+
 /**
  * Qualification verifier for active and retained Jev protocols (v50, v52..v59).
  * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
@@ -396,11 +412,7 @@ export const jevDocumentsByVersion = {
 export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return false
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(
-    isJevProtocolV59(protocol) && protocol.equityPolicyHash === morningV59EquityPolicyHash
-      ? retainedMorningV59Document
-      : jevDocumentsByVersion[protocol.schemaVersion],
-  )
+  const expected = canonicalHashV1Result(sourceJevProtocolDocument(protocol))
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({

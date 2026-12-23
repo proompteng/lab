@@ -66,7 +66,12 @@ const fixedJev = HttpClient.make((request) =>
     const input = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(V59XenonJevRequestSchema))(
       bytes.toString('utf8'),
     ).pipe(Effect.orDie)
-    const response = makeV59Response(input, scenario === 'veto' ? { brokenTape: 0.78 } : undefined)
+    const response = makeV59Response(input, {
+      catalyst: 0.24,
+      excursion: 0.46,
+      scoreProbs: { '0': 0.08, '1': 0.32, '2': 0.42, '3': 0.14, '4': 0.04 },
+      ...(scenario === 'veto' ? { brokenTape: 0.78 } : {}),
+    })
     return HttpClientResponse.fromWeb(request, Response.json(response))
   }),
 )

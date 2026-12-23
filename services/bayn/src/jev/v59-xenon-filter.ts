@@ -116,15 +116,15 @@ const REQUIRED_VWAP_OPTIONS = Object.freeze({
   slicing_whipsaw: true,
 })
 
-/**
- * Fail-closed exact BigInt (`SCALE = 1_000_000n`) truth-table evaluator for `bayn.jev.protocol.v59`:
- * - Gate 0: API / schema / model / unit-mass / argmax / score-expectation errors -> `FAIL_CLOSED_API_ERROR`
- * - Gate 1: Red-flag `max` veto (`>= 700_000n`) -> `RED_FLAG_VETO`
- * - Gate 2: Companion-gated chart/regime guard (`UNREADABLE_CHART`, `REGIME_EXHAUSTION`)
- * - Gate 3: Bimodal Score lower-tail guard (`max(P('0')+P('1')) >= 350_000n`) -> `BIMODAL_SCORE_RISK`
- * - Gate 4: Exhaustive 27-cell 3-band truth table (`NO <= 300_000n`, `UNCERTAIN`, `YES >= 700_000n`)
- */
+export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, number>>): boolean => {
+  const mass = (level: string) => roundUnitToMicros(probabilities[level] ?? 0)
+  const [a, b, middle, c, d] = [mass('0'), mass('1'), mass('2'), mass('3'), mass('4')] as const
+  const limit = v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros
+  return a + b >= limit && c + d >= limit && middle < (a > b ? a : b) && middle < (c > d ? c : d)
+}
+
 export const evaluateV59XenonJevFilter = (input: {
+  readonly admission?: 'VETO_ONLY' | 'CONVICTION'
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
@@ -251,6 +251,25 @@ export const evaluateV59XenonJevFilter = (input: {
     exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros
   ) {
     return reject('REGIME_EXHAUSTION')
+  }
+  if (input.admission === 'VETO_ONLY') {
+    if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+      return reject('BIMODAL_SCORE_RISK')
+    }
+    return {
+      symbol: input.symbol,
+      tag: input.tag,
+      side: input.side,
+      admitted: true,
+      rejectionReason: null,
+      tier: null,
+      catalystBand,
+      excursionBand,
+      redFlagBand,
+      maxRedFlagMicros,
+      maxScoreLowerTailMicros,
+      compositeQualityMicros,
+    }
   }
   if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
     return reject('BIMODAL_SCORE_RISK')

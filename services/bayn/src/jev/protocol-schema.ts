@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
+import { maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
 import { ExecutionModelV6Schema } from '../execution-model-contract'
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
@@ -68,7 +69,7 @@ import {
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
-import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -153,9 +154,18 @@ const morningV59EquityPolicy = Object.freeze({
 
 export const morningV59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(morningV59EquityPolicy))
 const { entryMaxMinutesFromOpen: _morningLimit, ...sessionXenon } = xenon
-export const v59EquityPolicy = Object.freeze({
+const rollingV59EquityPolicy = Object.freeze({
   ...morningV59EquityPolicy,
   xenon: Object.freeze({ ...sessionXenon, rollingSchedule: rollingXenonSchedule }),
+})
+export const retainedRollingV59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(rollingV59EquityPolicy))
+export const v59EquityPolicy = Object.freeze({
+  ...rollingV59EquityPolicy,
+  admission: 'XENON_WITH_JEV_VETOES_V1',
+  vetoes: Object.freeze(['RED_FLAG_VETO', 'UNREADABLE_CHART', 'REGIME_EXHAUSTION', 'TWO_PEAKS']),
+  scoringPolicyHash: v59XenonJevCompletePolicyHash,
+  openingContextMinutes,
+  maximumUnverifiedGap,
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
 
@@ -220,11 +230,15 @@ const matchesCandidateSymbolRule = (rule: JevCandidateSymbolRule, candidateSymbo
 const equityPolicyHashForProtocol = (protocol: {
   readonly schemaVersion: string
   readonly entryMaxMinutesFromOpen?: number
+  readonly equityPolicyHash?: string
 }): string | undefined => {
   const profile = jevProtocolDescriptor(protocol)?.equityPolicyProfile ?? 'none'
   if (profile === 'none') return undefined
   if (profile === 'v59') {
-    return protocol.entryMaxMinutesFromOpen === undefined ? v59EquityPolicyHash : morningV59EquityPolicyHash
+    if (protocol.entryMaxMinutesFromOpen !== undefined) return morningV59EquityPolicyHash
+    return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
+      ? retainedRollingV59EquityPolicyHash
+      : v59EquityPolicyHash
   }
   return equityPolicyHashByProfile[profile]
 }
@@ -234,7 +248,7 @@ const expectedEntryMaxMinutesFromOpen = (
   equityPolicyHash: string | undefined,
 ): number | undefined =>
   descriptor.equityPolicyProfile === 'v59'
-    ? equityPolicyHash === v59EquityPolicyHash
+    ? equityPolicyHash === v59EquityPolicyHash || equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? descriptor.defaultEntryMaxMinutesFromOpen
       : descriptor.morningEntryMaxMinutesFromOpen
     : descriptor.defaultEntryMaxMinutesFromOpen
@@ -445,6 +459,7 @@ export const JevProtocolSchema = Schema.Struct({
       v57EquityPolicyHash,
       v58EquityPolicyHash,
       morningV59EquityPolicyHash,
+      retainedRollingV59EquityPolicyHash,
       v59EquityPolicyHash,
     ]),
   ),
