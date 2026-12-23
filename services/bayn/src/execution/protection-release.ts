@@ -1,10 +1,13 @@
 import { Clock, Effect, Result, Schema } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
-import { OrderCollection, type BrokerReadShape, type Order } from '../broker/alpaca/model'
+import { OrderCollection, type BrokerReadShape, type Order, type ReadResult } from '../broker/alpaca/model'
 import { BrokerOrderReadResultSchema, ObservedBrokerStateSchema } from '../broker/alpaca/observed-snapshot'
+import { completeOpenOrders } from '../broker/alpaca/snapshot-cache'
+import { ordersPageSize } from '../reconciliation/broker-reconciler-model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import {
+  isAlpacaHeldOrderStatus,
   alpacaOrderSideToContract,
   alpacaOrderStatusToContract,
   alpacaOrderTypeToContract,
@@ -13,9 +16,16 @@ import {
 import type { JevExitTarget } from '../jev/exit'
 import { JevPurpose } from '../jev/portfolio'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
-import { UtcInstantSchema, strictParseOptions } from '../schemas'
+import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
-import { OrderStatus, isStopProtection, type Intent } from './contracts'
+import {
+  OrderStatus,
+  OrderType,
+  isBracketProtection,
+  isEquityShortProtection,
+  isStopProtection,
+  type Intent,
+} from './contracts'
 import { NativeProtectionCancelCommandSchema, type NativeProtectionCancelCommand } from './intents/domain'
 import { validateStablePositionSnapshot } from './mutation-authority'
 
@@ -30,6 +40,7 @@ export interface ProtectionReleaseBasis {
   readonly command: NativeProtectionCancelCommand
   readonly acceptedAt: string
   readonly protectionIntent: Intent
+  readonly retainedIntent?: Intent
   readonly trigger: JevExitTarget
   readonly postedFills: readonly {
     readonly orderId: string
@@ -38,13 +49,22 @@ export interface ProtectionReleaseBasis {
   }[]
 }
 
-type ProtectionReleaseReadback = Pick<BrokerReadShape, 'orderByClientId' | 'orders' | 'positions' | 'account'>
+type ProtectionReleaseReadback = Pick<
+  BrokerReadShape,
+  'orderByClientId' | 'orderById' | 'orders' | 'positions' | 'account'
+>
 
 export const VerifiedProtectionReleaseSchema = Schema.TaggedStruct('VerifiedProtectionRelease', {
   command: NativeProtectionCancelCommandSchema,
   acceptedAt: UtcInstantSchema,
   checkedAt: UtcInstantSchema,
   root: BrokerOrderReadResultSchema,
+  retainedBracket: Schema.optionalKey(
+    Schema.Struct({
+      intentId: Sha256Schema,
+      root: BrokerOrderReadResultSchema,
+    }),
+  ),
   account: ObservedBrokerStateSchema.fields.snapshot.fields.account,
   openOrders: ObservedBrokerStateSchema.fields.openOrders,
   positions: ObservedBrokerStateSchema.fields.snapshot.fields.positions,
@@ -81,6 +101,53 @@ const currentOrder = (order: Order, observedAt: string, command: NativeProtectio
   const canceledMs = parseUtcMillis(canceled)
   const requestedMs = parseUtcMillis(command.requestedAt)
   return canceledMs !== undefined && requestedMs !== undefined && canceledMs >= requestedMs
+}
+
+const verifiedRetainedBracket = (basis: ProtectionReleaseBasis, read: ReadResult<Order>): boolean => {
+  const { retainedIntent: intent, command, trigger } = basis
+  if (intent === undefined || !isBracketProtection(intent.protection)) return false
+  const { value: parent } = read
+  const state = trigger.evidence.portfolio.brokerState
+  const known = state.orders.filter((order) => order.intentId === intent.intentId)
+  const signed = isEquityShortProtection(intent.protection) ? `-${intent.quantityAtoms}` : intent.quantityAtoms
+  const legs = verifyProtectionGroup(parent, {
+    symbol: intent.symbol,
+    quantityAtoms: intent.quantityAtoms,
+    protection: intent.protection,
+  })
+  return (
+    Result.isSuccess(legs) &&
+    intent.accountId === command.accountId &&
+    intent.symbol !== basis.protectionIntent.symbol &&
+    state.positions.some(
+      (position) =>
+        position.symbol === intent.symbol &&
+        position.accountId === command.accountId &&
+        position.quantityAtoms === signed,
+    ) &&
+    parent.clientOrderId === intent.clientOrderId &&
+    alpacaOrderStatusToContract(parent.status) === OrderStatus.Filled &&
+    parent.filledQuantityAtoms === intent.quantityAtoms &&
+    known.length === 3 &&
+    legs.success.every(
+      (leg) =>
+        leg.legs === undefined &&
+        leg.quantityAtoms === intent.quantityAtoms &&
+        leg.filledQuantityAtoms === '0' &&
+        (alpacaOrderStatusToContract(leg.status) === OrderStatus.New ||
+          (alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && isAlpacaHeldOrderStatus(leg.status))),
+    ) &&
+    [parent, ...legs.success].every(
+      (order) =>
+        currentOrder(order, read.evidence.observedAt, command) &&
+        order.accountId === command.accountId &&
+        order.symbol === intent.symbol &&
+        order.replaces === undefined &&
+        order.replacedBy === undefined &&
+        order.canceledAt === undefined &&
+        known.some((prior) => unchanged(prior, order) && prior.status === alpacaOrderStatusToContract(order.status)),
+    )
+  )
 }
 
 type ReleaseEvent =
@@ -160,7 +227,7 @@ export const readProtectionRelease = (
   maximumObservationAgeMs: number,
 ) =>
   Effect.gen(function* () {
-    const { protectionIntent, command, acceptedAt, trigger, postedFills } = basis
+    const { protectionIntent, retainedIntent, command, acceptedAt, trigger, postedFills } = basis
     const portfolio = trigger.evidence.portfolio
     const protection = protectionIntent.protection
     const state = portfolio.purpose === JevPurpose.Manage ? portfolio.brokerState : undefined
@@ -177,9 +244,10 @@ export const readProtectionRelease = (
       trigger.observedAt <= command.requestedAt &&
       command.requestedAt < trigger.commitDeadlineAt &&
       acceptedAt >= command.requestedAt
-    const position = state?.positions.length === 1 ? state.positions[0] : undefined
+    const position = state?.positions.find((p) => p.symbol === protectionIntent.symbol)
     const postedInventory =
-      position?.symbol === protectionIntent.symbol &&
+      state?.positions.length === (retainedIntent === undefined ? 1 : 2) &&
+      position?.accountId === command.accountId &&
       BigInt(position.quantityAtoms) !== 0n &&
       postedFills.reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n) === BigInt(position.quantityAtoms)
     const known = state?.orders.filter(({ intentId }) => intentId === command.intentId) ?? []
@@ -188,6 +256,7 @@ export const readProtectionRelease = (
       !state.orders.some(
         (order) =>
           order.intentId !== command.intentId &&
+          (retainedIntent === undefined || order.intentId !== retainedIntent.intentId) &&
           ![
             OrderStatus.Filled,
             OrderStatus.Canceled,
@@ -211,7 +280,13 @@ export const readProtectionRelease = (
     )
       return { _tag: 'Unproven', reason: basisChecked.value } as const
 
-    const root = yield* read.orderByClientId(protectionIntent.clientOrderId)
+    const [root, retained] = yield* Effect.all(
+      [
+        read.orderByClientId(protectionIntent.clientOrderId),
+        retainedIntent === undefined ? Effect.void : read.orderByClientId(retainedIntent.clientOrderId),
+      ],
+      { concurrency: 2 },
+    )
     const legs = verifyProtectionGroup(root.value, {
       symbol: protectionIntent.symbol,
       quantityAtoms: protectionIntent.quantityAtoms,
@@ -220,7 +295,9 @@ export const readProtectionRelease = (
     const brokerGroup =
       Result.isSuccess(legs) &&
       root.value.clientOrderId === protectionIntent.clientOrderId &&
-      root.evidence.observedAt >= acceptedAt
+      root.evidence.observedAt >= acceptedAt &&
+      (retained === undefined ||
+        (retained.evidence.observedAt >= acceptedAt && verifiedRetainedBracket(basis, retained)))
     const group = Result.isSuccess(legs) ? [root.value, ...legs.success] : []
     const groupChecked = getNextSnapshot(protectionReleaseMachine, basisChecked, {
       type: 'CHECK_GROUP',
@@ -245,32 +322,55 @@ export const readProtectionRelease = (
     })
     if (!groupChecked.matches('ReadAccount')) return { _tag: 'Unproven', reason: groupChecked.value } as const
 
-    const { account, openOrders, positions } = yield* Effect.all(
+    const {
+      account,
+      openOrders: listed,
+      positions,
+    } = yield* Effect.all(
       {
         account: read.account,
-        openOrders: read.orders({ status: OrderCollection.Open, limit: 1 }),
+        openOrders: read.orders({ status: OrderCollection.Open, limit: retained === undefined ? 1 : ordersPageSize }),
         positions: read.positions,
       },
       { concurrency: 3 },
     )
+    // Reuse normal reconciliation's exact nested/list comparison, including an
+    // independent direct read for a held stop omitted from Alpaca's open filter.
+    const openOrders =
+      retained === undefined
+        ? listed
+        : yield* completeOpenOrders(
+            listed,
+            { rows: [retained], observedAt: retained.evidence.observedAt },
+            read.orderById,
+          )
     const checkedAtMs = yield* Clock.currentTimeMillis
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
-      fresh: [root, account, openOrders, positions].every(({ evidence: { observedAt } }) => {
-        const observedAtMs = parseUtcMillis(observedAt)
-        if (observedAtMs === undefined) return false
-        const age = checkedAtMs - observedAtMs
-        return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
-      }),
+      fresh: [root, ...(retained === undefined ? [] : [retained]), account, openOrders, positions].every(
+        ({ evidence: { observedAt } }) => {
+          const observedAtMs = parseUtcMillis(observedAt)
+          if (observedAtMs === undefined) return false
+          const age = checkedAtMs - observedAtMs
+          return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
+        },
+      ),
       unchanged:
-        [account, openOrders, positions].every(({ evidence }) => evidence.observedAt >= root.evidence.observedAt) &&
+        [account, openOrders, positions].every(
+          ({ evidence }) =>
+            evidence.observedAt >= root.evidence.observedAt &&
+            (retained === undefined || evidence.observedAt >= retained.evidence.observedAt),
+        ) &&
         account.value.observedAt === account.evidence.observedAt &&
         positions.value.every(
           (p) => p.observedAt === positions.evidence.observedAt && p.accountId === command.accountId,
         ) &&
         account.value.id === command.accountId &&
         account.value.cashMicros === state.account.cashMicros &&
-        openOrders.value.length === 0 &&
+        openOrders.value.length === (retained === undefined ? 0 : 2) &&
+        openOrders.value.every(
+          (order) => order.observedAt >= listed.evidence.observedAt && Date.parse(order.observedAt) <= checkedAtMs,
+        ) &&
         Result.isSuccess(validateStablePositionSnapshot(state.positions, positions.value)),
     })
     if (!accountChecked.matches('DecodeReadback')) return { _tag: 'Unproven', reason: accountChecked.value } as const
@@ -284,6 +384,11 @@ export const readProtectionRelease = (
       acceptedAt,
       checkedAt: utcInstantFromEpochMillis(checkedAtMs),
       root,
+      ...(retained === undefined || retainedIntent === undefined
+        ? {}
+        : {
+            retainedBracket: { intentId: retainedIntent.intentId, root: retained },
+          }),
       account,
       openOrders,
       positions,

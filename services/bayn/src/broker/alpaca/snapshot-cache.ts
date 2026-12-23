@@ -413,7 +413,7 @@ const inspectDormantPartialBracketLeg = (
 }
 
 /** The full history supplies lineage. Each held leg omitted by the open filter requires an individual readback. */
-const completeOpenOrders = (
+export const completeOpenOrders = (
   read: ReadResult<readonly Order[]>,
   history: BrokerHistory['orders'],
   orderById: BrokerReadShape['orderById'],

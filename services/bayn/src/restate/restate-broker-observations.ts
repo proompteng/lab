@@ -16,7 +16,7 @@ const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
 const dirtyRequeueKey = 'dirty-requeue'
 const recoveryDelayMs = 1_000
-const coalescingDelayMs = 100
+export const coalescingDelayMs = 100
 export const brokerObservationMaximumQuotaWaitRetries = 2
 export const brokerProtectionWaitMaximumAttempts = (operationTimeoutMs: number): number =>
   Math.max(1, Math.ceil(operationTimeoutMs / recoveryDelayMs) + 2)

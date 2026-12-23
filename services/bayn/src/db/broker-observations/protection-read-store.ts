@@ -62,13 +62,14 @@ export const makeProtectionReadStore = (ctx: BrokerObservationStoreContext) => {
     command: NativeProtectionCancelCommand,
     claimId: string,
     maximumReadMs: number,
+    concurrent: boolean,
   ): Effect.Effect<number | undefined, BrokerReadError> =>
     runBrokerObservationStore(
       sql`
         WITH eligible AS MATERIALIZED (
           SELECT account_id,
             GREATEST(next_poll_not_before, clock_timestamp())
-              + protection_read_cost_ms * ${protectionReleaseReadCount}::integer * interval '1 millisecond' AS paid_at
+              + protection_read_cost_ms * ${protectionReleaseReadCount(concurrent)}::integer * interval '1 millisecond' AS paid_at
           FROM broker_observations
           WHERE account_id = ${accountId} AND account_id = ${command.accountId} AND source_revision = ${sourceRevision}
             AND protection_read_expires_at > clock_timestamp() + ${maximumReadMs}::integer * interval '1 millisecond'
