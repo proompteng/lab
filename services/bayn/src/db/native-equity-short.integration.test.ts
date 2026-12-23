@@ -82,7 +82,7 @@ integration('native equity short PostgreSQL execution', () => {
         EntryInferenceJournalLive,
         CycleStoreLive,
         IntentStoreLive,
-        CycleObservabilityLive,
+        CycleObservabilityLive(null),
       ).pipe(
         Layer.provideMerge(JevEvaluationStoreLive),
         Layer.provideMerge(WriterFenceLive),

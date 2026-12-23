@@ -80,3 +80,8 @@ export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol =
 
 export const supportsConcurrentDisjointPositions = (runtime: StrategyRuntime): boolean =>
   isIntradayAlphaRuntime(runtime) || isJevProtocolV52OrNewer(strategyTradingProtocol(runtime))
+
+export const maximumConcurrentCycles = (runtime: StrategyRuntime): number => {
+  if (!supportsConcurrentDisjointPositions(runtime)) return 1
+  return isIntradayAlphaRuntime(runtime) ? Number.POSITIVE_INFINITY : strategyTradingProtocol(runtime).maximumPositions
+}
