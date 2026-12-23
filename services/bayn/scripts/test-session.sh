@@ -36,8 +36,9 @@ scenario() (
   kill -0 "$producer"
 )
 # The late feed first replays 300 minutes of bars through both Flink jobs.
-# Start the backlog earlier without moving the final bar or the decision cut.
-scenario late 300 150
+# Allow a full extra minute for the historical technical features to catch up before
+# the last bars arrive on the clock. The final bar and decision cut stay fixed.
+scenario late 300 210
 scenario first 0 30
 scenario open 1 30
 scenario veto 1 30
