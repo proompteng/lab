@@ -144,6 +144,7 @@ const replay = Effect.gen(function* () {
     assert.ok(wait > 0, 'Replay started after the observation window')
     await run(Effect.sleep(wait))
     const observedAt = now()
+    const cpuStart = process.cpuUsage()
     const query = Result.getOrThrow(jevObservationQuery(draft, protocol, calendar, observedAt, JevPurpose.Entry))
     const cut = await run(market.read)
     assert.equal(cut.projection.rejections.size, 0, 'Kafka record rejection')
@@ -195,6 +196,7 @@ const replay = Effect.gen(function* () {
         ),
       )
     const { requested, batchResult } = await run(evaluate(batch))
+    const inferredAt = now()
     const { trailing5sTradeBuckets, ...withoutBuckets } = observation.payload
     assert.equal(Object.keys(trailing5sTradeBuckets ?? {}).length, screened)
     const stored = await persist({
@@ -217,6 +219,14 @@ const replay = Effect.gen(function* () {
     // Verification and Kafka consumption share this process. Require a new tick after
     // selection so pricing cannot silently reuse the pre-inference projection.
     const selectedAt = Date.now()
+    console.log('Replay selection', {
+      scenario,
+      observedAt,
+      inferredAt,
+      selectedAt: now(),
+      expiresAt,
+      cpu: process.cpuUsage(cpuStart),
+    })
     let fresh = await run(market.read)
     while (
       !selected.every((symbol) => {

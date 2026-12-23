@@ -22,7 +22,7 @@ const ws = settings(
 )
 const ta = settings(
   'ta',
-  /^TA_(TRADES_TOPIC|QUOTES_TOPIC|BARS1M_TOPIC|MARKET_FEATURES_TOPIC|TECHNICAL_FEATURES_TOPIC|FEATURE_RESTORE_TOPOLOGY|QUOTE_STALE_AFTER_MS)$/,
+  /^TA_(TRADES_TOPIC|QUOTES_TOPIC|BARS1M_TOPIC|MARKET_FEATURES_TOPIC|TECHNICAL_FEATURES_TOPIC|FEATURE_RESTORE_TOPOLOGY|QUOTE_STALE_AFTER_MS|CHECKPOINT_INTERVAL_MS)$/,
 )
 const archive = settings('market-data-archive', /^ARCHIVE_CORE_(FEED|BARS_TOPIC|UNIVERSE_\w+)$/)
 const tick = (symbol, time, trades) => ({
@@ -122,7 +122,7 @@ function start(module, main, memory, env) {
 }
 
 function stop() {
-  provider.stop(true)
+  void provider.stop(true)
   for (const child of children) child.kill()
 }
 process.once('SIGTERM', stop)
