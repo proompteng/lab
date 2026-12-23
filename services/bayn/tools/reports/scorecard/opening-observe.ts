@@ -19,9 +19,8 @@ import {
   summarizeCapture,
   type OpeningCapture,
 } from '@/tools/multi-account-daily-sleeves/opening-capture'
-import { jevPrograms, morningV59 } from './jev-cohort'
+import { xenonV59Protocols } from './jev-cohort'
 
-const openingProtocols = [morningV59.strategyProtocol, jevPrograms.JEV_V59.strategyProtocol]
 const digest = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 
 export interface OpeningRow {
@@ -59,7 +58,7 @@ export const replayOpeningCut = (
     observation.observedAt !== source.observedAt ||
     observation.portfolio.purpose !== JevPurpose.Entry ||
     observation.portfolio.brokerState.account.accountId !== account ||
-    !openingProtocols.includes(row.strategyProtocol) ||
+    !xenonV59Protocols.includes(row.strategyProtocol) ||
     !matchesQualifyingJevProtocolIdentity(observation.protocol, row.strategyProtocol) ||
     manifest.sessionDate !== date ||
     !Number.isInteger(minute) ||
@@ -183,7 +182,7 @@ export const readOpeningObserve = (sql: PgClient.PgClient, account: string, date
              c.strategy_protocol_hash AS "strategyProtocol",o.payload
       FROM autonomous_cycles c JOIN intraday_candidate_observations o USING(cycle_id)
       WHERE c.account_id=${account} AND c.execution_session_date=${date}::date AND c.strategy_name='jev'
-        AND c.execution_calendar_source='alpaca-v2-calendar' AND c.strategy_protocol_hash=ANY(${openingProtocols}::text[])
+        AND c.execution_calendar_source='alpaca-v2-calendar' AND c.strategy_protocol_hash=ANY(${xenonV59Protocols}::text[])
         AND o.observed_at>=c.execution_open_at+interval '2 minutes'
         AND o.observed_at<c.execution_open_at+interval '5 minutes'
         AND o.payload#>>'{portfolio,purpose}'='ENTRY'
