@@ -135,7 +135,7 @@ const value = <A, E>(result: Result.Result<A, E>): A => {
   return result.success
 }
 
-const draft = () => {
+const draft = (entryAttemptOrdinal = 1) => {
   const calendar = value(
     makeExecutionCalendarObservation({
       schemaVersion: 'bayn.alpaca-market-calendar-observation.v2',
@@ -149,7 +149,7 @@ const draft = () => {
   const identity = value(
     makeCycleIdentity({
       schemaVersion: 'bayn.autonomous-cycle-identity.v4',
-      entryAttemptOrdinal: 1,
+      entryAttemptOrdinal,
       strategyName: 'jev',
       qualificationRunId,
       strategyProtocolHash: Result.getOrThrow(canonicalHashV1Result({ strategy: 'jev', version: 1 })),
@@ -167,7 +167,10 @@ const draft = () => {
 
 const makeRuntime = (url: string) =>
   ManagedRuntime.make(
-    Layer.mergeAll(CycleStoreLive, CycleObservabilityLive).pipe(
+    Layer.mergeAll(
+      CycleStoreLive,
+      CycleObservabilityLive({ strategyProtocolHash: draft().identity.strategyProtocolHash, maximumCycles: 2 }),
+    ).pipe(
       Layer.provideMerge(
         PostgresClientLive({
           ...fixtureConfig,
@@ -361,6 +364,70 @@ describePostgres('PostgreSQL intraday observability projection', () => {
       executionCalendarSchemaVersion: 'bayn.continuous-market-hours.v1',
       submissionOpenAt: activatedAt,
     })
+  })
+
+  test('recognizes one fresh attempt alongside disjoint protected cycles only within the active protocol', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        const observer = yield* CycleObservability
+        yield* seedSafetyState
+        yield* store.acquire(draft(), activatedAt)
+        yield* store.acquire(draft(2), '2026-08-28T14:32:00.000Z')
+        yield* store.acquire(draft(3), '2026-08-28T14:33:00.000Z')
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Exercise contradictory projections without mutating the append-only execution tables.
+            yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS
+              SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal <= 2`
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            const read = observer.read(qualificationRunId, accountId)
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            const hold = (ordinal: number, symbol: string) =>
+              Effect.gen(function* () {
+                yield* sql`UPDATE autonomous_cycles SET decision_hash = ${'a'.repeat(64)} WHERE entry_attempt_ordinal = ${ordinal}`
+                yield* sql`
+                  INSERT INTO intents (intent_id, cycle_id, account_id, authority_generation_hash, symbol, side, client_order_id, quantity_atoms, protection, state, terminal_outcome)
+                  SELECT cycle_id, cycle_id, account_id, ${authorityGenerationHash}, ${symbol}, 'BUY', cycle_id, 1000000000,
+                    '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}', 'TERMINAL', 'FILLED'
+                  FROM autonomous_cycles WHERE entry_attempt_ordinal = ${ordinal}
+                `
+              })
+            yield* hold(1, 'NVDA')
+            expect((yield* read).concurrentHoldings?.[0]?.parentOrderId).toBeNull()
+            yield* sql`
+              INSERT INTO orders (account_id, intent_id, client_order_id, broker_order_id, side, symbol, status, filled_quantity_atoms)
+              SELECT account_id, intent_id, client_order_id, 'nvda-parent', side, symbol, 'FILLED', quantity_atoms FROM intents
+            `
+            expect(yield* read).toMatchObject({
+              unfinishedCycleCount: 2,
+              concurrentHoldings: [{ symbol: 'NVDA', parentOrderId: 'nvda-parent' }],
+            })
+            yield* sql`UPDATE intents SET terminal_outcome = 'CANCELED'`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET terminal_outcome = 'FILLED'`
+            yield* hold(2, 'NVDA')
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET symbol = 'NFLX' WHERE cycle_id = ${draft(2).identity.cycleId}`
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
+            yield* sql`UPDATE intents SET protection = NULL`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET protection = '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}'`
+            yield* sql`UPDATE intents SET authority_generation_hash = ${'e'.repeat(64)}`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET authority_generation_hash = ${authorityGenerationHash}`
+            yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${'b'.repeat(64)}`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${draft().identity.strategyProtocolHash}`
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
+            yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal = 3`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+          }),
+        )
+      }),
+    )
   })
 
   test('projects the active intraday cycle with exact safety and zero execution facts', async () => {

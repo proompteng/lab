@@ -12,6 +12,71 @@ import type { RuntimeState } from './runtime-state'
 import { config, provenance, readyState } from './testing/runtime-fixtures'
 import { streamingFixture } from './testing/streaming-market-fixture'
 import { constructStreamingSnapshot } from './market-data/streaming/snapshot'
+import { AssetExchange, OrderStatus, PositionSide } from './broker/alpaca/model'
+import { observedBrokerSnapshotFixture } from './broker/alpaca/observed-snapshot.fixture'
+import { normalizationFixture } from './reconciliation/broker-normalization.test-support'
+import { verifyConcurrentCycles } from './health/concurrent-cycles'
+
+test('concurrent readiness requires matching inventory and two working bracket legs from the current snapshot', () => {
+  const { snapshot, bindings } = normalizationFixture(1)
+  const parent = snapshot.history.orders.rows[0]?.value
+  const protection = bindings[0]?.protection
+  const state = sessionState().cycle
+  if (parent?.legs?.length !== 2 || protection === undefined || state.current === null)
+    throw new Error('missing bracket')
+  const { accountId, assetId, symbol, assetClass, observedAt } = parent
+  const [stop, profit] = parent.legs
+  if (stop === undefined || profit === undefined) throw new Error('missing legs')
+  const quantityAtoms = '1000000000'
+  const cycle = {
+    ...state,
+    current: { ...state.current, accountId },
+    unfinishedCycleCount: 2,
+    concurrentHoldings: [{ symbol, parentOrderId: parent.brokerOrderId, quantityAtoms, protection }],
+  }
+  const position = {
+    accountId,
+    assetId,
+    symbol,
+    assetClass,
+    observedAt,
+    quantityAtoms,
+    exchange: AssetExchange.Nasdaq,
+    side: PositionSide.Long,
+    averageEntryPriceMicros: '200000000',
+    costBasisMicros: '200000000',
+    marketPriceMicros: '200000000',
+    marketValueMicros: '200000000',
+    unrealizedPnlMicros: '0',
+  }
+  const source = observedBrokerSnapshotFixture(accountId, observedAt)
+  const held = { ...stop, status: OrderStatus.Held }
+  const working = { ...profit, status: OrderStatus.New }
+  const verify = (orders: readonly (typeof stop)[], quantity = quantityAtoms) =>
+    verifyConcurrentCycles(cycle, {
+      ...source,
+      snapshot: {
+        ...snapshot,
+        positions: { ...snapshot.positions, value: [{ ...position, quantityAtoms: quantity }] },
+      },
+      openOrders: { ...source.openOrders, value: orders },
+    })
+  expect(verify([held, working]).concurrentCyclesVerified).toBe(true)
+  expect(verify([held, working])).not.toHaveProperty('concurrentHoldings')
+  expect(verifyConcurrentCycles(cycle, undefined).concurrentCyclesVerified).toBeUndefined()
+  expect(verify([working]).concurrentCyclesVerified).toBeUndefined()
+  expect(verify([held, working], '2000000000').concurrentCyclesVerified).toBeUndefined()
+  expect(verify([held, { ...working, status: OrderStatus.Held }]).concurrentCyclesVerified).toBeUndefined()
+  expect(verify([held, { ...working, parentBrokerOrderId: 'other' }]).concurrentCyclesVerified).toBeUndefined()
+  expect(verify([{ ...held, stopPriceMicros: '1' }, working]).concurrentCyclesVerified).toBeUndefined()
+  for (const status of [
+    OrderStatus.PendingCancel,
+    OrderStatus.PendingReplace,
+    OrderStatus.Canceled,
+    OrderStatus.Expired,
+  ])
+    expect(verify([{ ...held, status }, working]).concurrentCyclesVerified).toBeUndefined()
+})
 
 const sessionState = (checkedAt = '2026-10-01T13:20:00.000Z'): RuntimeState => {
   const initial = readyState()
