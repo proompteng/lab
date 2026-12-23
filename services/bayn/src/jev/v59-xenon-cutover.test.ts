@@ -9,7 +9,7 @@ import { recordedPlanMatches } from '../shadow-decision-contract/streaming-prici
 import { decodeTargetPlanResult, planTargets, TargetPlanReason, TargetPlanStatus } from '../target-planner'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
-import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { equityShortIsEligible } from '../execution/equity-short'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
@@ -32,7 +32,7 @@ import { JevFailure } from './contract'
 import { decideJevEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
-import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
+import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, makeOwnedJevObservation, ownJevObservation } from './observation'
 import { fundObservedOpening, planObservedOpening } from './observed-opening'
 import { JevPurpose, decodeJevPortfolio } from './portfolio'
@@ -95,61 +95,8 @@ const makeV59Fixture = (options?: {
   const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
   const openMs = Date.parse(open)
   const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
-  const basePortfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
-  const accountId = basePortfolio.brokerState.account.accountId
-  let portfolio = basePortfolio
-  if (options?.filledSymbol !== undefined) {
-    const isShort = options.filledSide === 'SHORT'
-    const shares = options.filledShares ?? 100n
-    const signedShares = isShort ? -shares : shares
-    const qty = (signedShares * 1_000_000_000n).toString()
-    const value = (signedShares * 100_000_000n).toString()
-    const stopId = 'f'.repeat(64)
-    const state = {
-      ...basePortfolio.brokerState,
-      positions: [
-        {
-          schemaVersion: 'bayn.position.v2' as const,
-          accountId,
-          symbol: options.filledSymbol,
-          quantityAtoms: qty,
-          averageEntryPriceMicros: '100000000',
-          costBasisMicros: value,
-          marketPriceMicros: '100000000',
-          marketValueMicros: value,
-          unrealizedPnlMicros: '0',
-          observedAt,
-        },
-      ],
-      orders: [
-        {
-          schemaVersion: 'bayn.order.v3' as const,
-          accountId,
-          symbol: options.filledSymbol,
-          quantityAtoms: (shares * 1_000_000_000n).toString(),
-          brokerOrderId: 'stop-1',
-          clientOrderId: 'stop-1',
-          intentId: stopId,
-          side: isShort ? OrderSide.Buy : OrderSide.Sell,
-          orderType: OrderType.StopLimit,
-          timeInForce: TimeInForce.Day,
-          filledQuantityAtoms: '0',
-          limitPriceMicros: isShort ? '102000000' : '98000000',
-          stopPriceMicros: isShort ? '101800000' : '98200000',
-          status: OrderStatus.New,
-          observedAt,
-        },
-      ],
-    }
-    const hash = Result.getOrThrow(reconciledStateHash(state))
-    portfolio = Result.getOrThrow(
-      decodeJevPortfolio({
-        purpose: JevPurpose.Entry,
-        concurrentDisjointPositions: true,
-        brokerState: { ...state, reconciliation: { ...state.reconciliation, expectedHash: hash, observedHash: hash } },
-      }),
-    )
-  }
+  let portfolio = xenonOpeningPortfolioAt(observedAt, options)
+  const accountId = portfolio.brokerState.account.accountId
   const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
@@ -700,7 +647,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
   })
 
   test.each([45, 46, 47, 180, 182, 300, 315, 317])(
-    'funded P2 at minute %i plans a buy within the funded quantity and replays exactly',
+    'funded Rolling Xenon at minute %i plans a buy within the funded quantity and replays exactly',
     async (minute) => {
       const fixture = makeV59Fixture({ minute, shortAllowed: false, previousBucket: true })
       const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) =>
@@ -840,7 +787,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     const f1Compiled = Result.getOrThrow(compileJevEntry(f1Target, f1Fixture.snapshot, f1Fixture.snapshot))
     expect(BigInt(f1Compiled.maximumSellQuantityAtoms['AAPL']!)).toBeGreaterThan(0n)
 
-    // P2 afternoon long admitted and compiled cleanly
+    // Rolling Xenon long admitted and compiled cleanly
     const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false })
     const p2Run = await runV59BatchWithStubClient(p2Fixture, (_sym, req) => Effect.succeed(makeV59Response(req)))
     const p2Target = Result.getOrThrow(
@@ -1260,7 +1207,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(loaded.observation.payload.xenonFilledSymbols).toEqual(['AAPL'])
   })
 
-  test('rolling v59 and P2 entry minutes respect 210-minute NYSE early-close half-days', () => {
+  test('Rolling Xenon entry minutes respect 210-minute NYSE early-close half-days', () => {
     expect(isRollingXenonMinute(165, 210)).toBe(true)
     expect(isRollingXenonMinute(180, 210)).toBe(false)
     expect(isRollingXenonMinute(315, 210)).toBe(false)
