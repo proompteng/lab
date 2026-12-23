@@ -5,7 +5,9 @@ import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } 
 const accountLimit = 200
 const minimumRequestCostMs = 600
 export const brokerObservationQuotaWindowMs = 60_000
-export const protectionReleaseReadCount = 4
+// The account, positions, open orders and canceled root always cost four requests.
+// A second protected position needs its root and possibly an omitted held stop.
+export const protectionReleaseReadCount = (concurrent: boolean) => (concurrent ? 6 : 4)
 
 export interface ProtectionReadAllowance {
   readonly expiresAtMs: number
@@ -417,7 +419,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
         headroom === undefined ||
         quotaResetAtMs > now ||
         headroom.expiresAtMs <= now ||
-        headroom.remaining - (current.requests - current.quotaResponses) - protectionReleaseReadCount <
+        headroom.remaining - (current.requests - current.quotaResponses) - protectionReleaseReadCount(true) <
           Math.ceil(headroom.limit / 4)
       )
         return undefined

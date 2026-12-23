@@ -46,6 +46,38 @@ const makeFilterDecision = (
 })
 
 describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
+  test('F1 rejects a hedge on the same side as the directional leg', () => {
+    const result = applyV59BasketHedgePolicy({
+      orders: [makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', 25_000), makeOrder('AAPL', 'LONG', 'F1_MEGA_HEDGE', 25_000)],
+      decisionsBySymbol: { NVDA: makeFilterDecision(true), AAPL: makeFilterDecision(true) },
+      reconciledFills: new Set(),
+    })
+    expect(result.admittedOrders).toEqual([])
+  })
+
+  test('an existing F3 leg occupies its pair even if a higher-ranked replacement is available', () => {
+    const orders = [
+      makeOrder('NVDA', 'LONG', 'F3_W1A_L', 20_000),
+      makeOrder('AVGO', 'LONG', 'F3_W1A_L', 20_000),
+      makeOrder('MSFT', 'SHORT', 'F3_W1A_S', 20_000),
+    ]
+    const input = {
+      orders,
+      decisionsBySymbol: { AVGO: makeFilterDecision(true, 1_000_000n), MSFT: makeFilterDecision(true) },
+      reconciledFills: new Set(['NVDA']),
+    }
+    const result = applyV59BasketHedgePolicy(input)
+    expect(result.admittedOrders.map((order) => order.symbol)).toEqual(['NVDA', 'MSFT'])
+    expect(result.droppedReasons).toEqual({ AVGO: 'VETO_UNPAIRED_F3_EXCESS_LONG' })
+
+    const twoPairs = applyV59BasketHedgePolicy({
+      ...input,
+      orders: [...orders, makeOrder('GOOGL', 'SHORT', 'F3_W1A_S', 20_000)],
+      decisionsBySymbol: { ...input.decisionsBySymbol, GOOGL: makeFilterDecision(true, 900_000n) },
+    })
+    expect(twoPairs.admittedOrders.map((order) => order.symbol)).toEqual(['NVDA', 'GOOGL', 'AVGO', 'MSFT'])
+  })
+
   test('property: applyV59BasketHedgePolicy never emits an orphan F1 hedge and caps unhedged F1 notional at 50% equity', () => {
     fc.assert(
       fc.property(

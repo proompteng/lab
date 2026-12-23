@@ -11,6 +11,7 @@ import {
   isRollingXenonMinute,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
+import { usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
   type XenonOpenPosition,
@@ -32,7 +33,7 @@ const symbols = v52CandidateSymbols.map((symbol) => {
 type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
 
 interface XenonObservation {
-  readonly protocol?: Parameters<typeof usesRollingXenon>[0]
+  readonly protocol?: Parameters<typeof usesRollingXenon>[0] & Parameters<typeof usesReconciledXenonBaskets>[0]
   readonly snapshot: {
     readonly manifest: Pick<
       StrategyMarketSnapshot['manifest'],
@@ -491,6 +492,17 @@ const evaluateXenonPlan = (
     if (originatingMinute === 1) {
       fullOriginatingOrders = first
       orders = remainingReconciledBasketOrders(first)
+      if (protocol !== undefined && usesReconciledXenonBaskets(protocol) && graceMinutes > 0) {
+        // Only one order can be submitted per decision. The last tick can complete a pair but cannot start one.
+        const lastTick = minute === originatingMinute + graceMinutes
+        if (first.some((order) => order.tag.startsWith('F3_W1A_'))) {
+          const imbalance = positions.reduce((net, position) => net + (position.side === 'LONG' ? 1 : -1), 0)
+          if (imbalance !== 0) {
+            const missingSide = imbalance > 0 ? 'SHORT' : 'LONG'
+            orders = orders.filter((order) => order.action === 'ENTER' && order.side === missingSide)
+          } else if (lastTick) orders = []
+        } else if (positions.length === 0 && lastTick) orders = []
+      }
     } else {
       const closes0to29 = rows.map((row) => {
         let previous: number | null = null

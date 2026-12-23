@@ -186,9 +186,10 @@ export const deriveRiskMetrics = (facts: RiskFacts): Result.Result<DerivedRiskMe
       facts.policy.maxBrokerStateAgeMs,
     ) &&
     protectionCloseReducesPosition(protectionClose, facts.intent)
-  const unresolvedOrderCount = validProtectionClose
-    ? 0
-    : facts.state.orders.filter((order) => isUnresolved(order.status)).length
+  const unresolvedOrderCount = facts.state.orders.filter(
+    (order) =>
+      isUnresolved(order.status) && (!validProtectionClose || order.intentId !== protectionClose.protectionIntentId),
+  ).length
   const oldestBrokerStateAt = Math.min(
     instant(facts.state.account.observedAt),
     instant(facts.state.positionsObservedAt),

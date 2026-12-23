@@ -16,8 +16,7 @@ import {
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
 } from './protocol-features'
-import { candidateJevProtocolV59Identity } from './protocol'
-import { originatingXenonDecisionMinute } from './xenon-signals'
+import { xenonEntryWindow } from './xenon-window'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
@@ -74,7 +73,11 @@ import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { CandidateObservationStore, candidateObservationLog } from '../observe-composition/candidate-observation'
+import {
+  CandidateObservationStore,
+  candidateObservationLog,
+  type XenonWindowFill,
+} from '../observe-composition/candidate-observation'
 import { makeOwnedJevObservation } from './observation'
 import { canonicalHashV1Result } from '../hash'
 import { JevInferenceWorkStore } from './inference-work'
@@ -319,19 +322,9 @@ export const loadNativeEntryObservation = <E, R>(
       purpose: input.portfolio.purpose,
     })
     let xenonFilledSymbols: readonly string[] | undefined
-    const validateXenonFills = (
-      fills:
-        | readonly {
-            readonly cycleId: string
-            readonly authorityGenerationHash: string
-            readonly symbol: string
-            readonly protectionIntentIds: readonly string[]
-          }[]
-        | null,
-    ) => {
+    const validateXenonFills = (fills: readonly XenonWindowFill[]) => {
       const { positions, orders } = input.portfolio.brokerState
       return (
-        fills !== null &&
         fills.length > 0 &&
         fills.length < input.protocol.maximumPositions &&
         fills.every((fill) => {
@@ -352,84 +345,56 @@ export const loadNativeEntryObservation = <E, R>(
         })
       )
     }
-    const computeV59GraceRange = (snapshot: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']) => {
-      if (
-        !usesXenonExecutionParityV2(input.protocol) ||
-        input.portfolio.purpose !== JevPurpose.Entry ||
-        isContinuousMarket(snapshot.manifest.calendar)
-      )
-        return undefined
-      const session = regularEquitySessions(snapshot.manifest.calendar).find(
-        (entry) => entry.date === snapshot.manifest.sessionDate,
-      )
-      if (session === undefined) return undefined
-      const openMs = Date.parse(session.openAt)
-      const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
-      const minute = (Date.parse(rangeEndAt) - openMs) / 60_000 - 1
-      if (!Number.isInteger(minute) || minute < 0) return undefined
-      const originatingMinute = originatingXenonDecisionMinute(minute, 2, input.protocol, totalMinutes)
-      if (originatingMinute === null) return undefined
-      return {
-        minute,
-        originatingMinute,
-        originatingRangeEndAt: utcInstantFromEpochMillis(openMs + (originatingMinute + 1) * 60_000),
-      }
-    }
     let preloadedSnapshot: Parameters<typeof makeOwnedJevObservation>[0]['snapshot'] | undefined
-    if (Option.isSome(latest) && latest.value >= rangeEndAt) {
-      if (
-        latest.value === rangeEndAt &&
-        isXenonProtocol(input.protocol) &&
-        input.portfolio.purpose === JevPurpose.Entry &&
-        input.portfolio.concurrentDisjointPositions === true &&
-        store.readXenonWindow !== undefined
-      ) {
-        let windowInput: {
-          readonly cycleId: string
-          readonly rangeEndAt: string
-          readonly strategyProtocolHash?: string
-          readonly rangeEndAtWindow?: { readonly startAt: string; readonly endAt: string }
-        } = { cycleId: input.cycleId, rangeEndAt }
-        if (usesXenonExecutionParityV2(input.protocol)) {
-          preloadedSnapshot = yield* loadSnapshot
-          const v59GraceRange = computeV59GraceRange(preloadedSnapshot)
-          if (v59GraceRange !== undefined) {
-            windowInput = {
-              cycleId: input.cycleId,
-              rangeEndAt: v59GraceRange.originatingRangeEndAt,
-              strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
-              rangeEndAtWindow: { startAt: v59GraceRange.originatingRangeEndAt, endAt: rangeEndAt },
-            }
-          }
-        }
-        const fills = yield* store.readXenonWindow(windowInput)
-        if (validateXenonFills(fills)) xenonFilledSymbols = fills!.map(({ symbol }) => symbol).sort()
-      }
-      if (xenonFilledSymbols === undefined)
-        return yield* new JevAwaitingFreshWindow({
-          message: 'Jev already committed an observation for this completed signal window',
-          availableAt: utcInstantFromEpochMillis(
-            jevSignalDueAtMs(Date.parse(latest.value) + jevSignalIntervalMs, input.protocol),
-          ),
-        })
-    } else if (
-      usesXenonExecutionParityV2(input.protocol) &&
+    const sameWindow = Option.isSome(latest) && latest.value === rangeEndAt
+    let unresolvedPredecessor = false
+    if (
+      isXenonProtocol(input.protocol) &&
       input.portfolio.purpose === JevPurpose.Entry &&
       input.portfolio.concurrentDisjointPositions === true &&
-      store.readXenonWindow !== undefined
+      store.readXenonWindow !== undefined &&
+      (sameWindow ||
+        (usesXenonExecutionParityV2(input.protocol) && (Option.isNone(latest) || latest.value < rangeEndAt)))
     ) {
       preloadedSnapshot = yield* loadSnapshot
-      const v59GraceRange = computeV59GraceRange(preloadedSnapshot)
-      if (v59GraceRange !== undefined && v59GraceRange.originatingMinute < v59GraceRange.minute) {
-        const fills = yield* store.readXenonWindow({
-          cycleId: input.cycleId,
-          rangeEndAt: v59GraceRange.originatingRangeEndAt,
-          strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
-          rangeEndAtWindow: { startAt: v59GraceRange.originatingRangeEndAt, endAt: rangeEndAt },
-        })
-        if (validateXenonFills(fills)) xenonFilledSymbols = fills!.map(({ symbol }) => symbol).sort()
+      const { calendar, sessionDate } = preloadedSnapshot.manifest
+      const session = isContinuousMarket(calendar)
+        ? undefined
+        : regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)
+      if (session !== undefined) {
+        const window = xenonEntryWindow(session, input.protocol, rangeEndAt)
+        if (window !== null && (sameWindow || window.startAt !== rangeEndAt)) {
+          const fills = yield* store.readXenonWindow({
+            cycleId: input.cycleId,
+            authorityGenerationHash: input.authorityGenerationHash,
+            session,
+            protocol: input.protocol,
+            rangeEndAt,
+          })
+          if (fills !== null && validateXenonFills(fills)) {
+            xenonFilledSymbols = fills.map(({ symbol }) => symbol).sort()
+          } else if (Option.isSome(latest) && latest.value >= window.startAt && fills?.length !== 0) {
+            unresolvedPredecessor = true
+          }
+        }
       }
     }
+    if (
+      Option.isSome(latest) &&
+      (latest.value >= rangeEndAt || unresolvedPredecessor) &&
+      xenonFilledSymbols === undefined
+    )
+      return yield* new JevAwaitingFreshWindow({
+        message: unresolvedPredecessor
+          ? 'Xenon cannot verify prior entry outcomes and protection in this basket'
+          : 'Jev already committed an observation for this completed signal window',
+        availableAt: utcInstantFromEpochMillis(
+          jevSignalDueAtMs(
+            Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
+            input.protocol,
+          ),
+        ),
+      })
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
@@ -1415,7 +1380,14 @@ export const evaluateJevPositionManagement = (input: {
       | { readonly kind: 'SnapshotStale'; readonly readiness: DecisionReadiness }
 
     const evaluation: EvaluationOutcome = yield* Effect.gen(function* () {
-      const checkpoint = xenonExitCheckpoint(input.protocol, exitPlan, input.calendar, evidence.sessionDate, observedAt)
+      const checkpoint = xenonExitCheckpoint(
+        input.protocol,
+        exitPlan,
+        input.calendar,
+        evidence.sessionDate,
+        observedAt,
+        portfolio,
+      )
       const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
       const tryBasketExit = (allowRegimeFlip: boolean) =>
         Effect.gen(function* () {
@@ -1519,7 +1491,7 @@ export const evaluateJevPositionManagement = (input: {
         ? JevExitReason.ProtectiveStop
         : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol)))
           ? JevExitReason.ProfitTarget
-          : checkpoint === JevExitReason.XenonPhaseClose
+          : checkpoint === JevExitReason.XenonPhaseClose || checkpoint === JevExitReason.XenonUnmatchedOpening
             ? checkpoint
             : undefined
       if (reason === undefined) {
@@ -1622,7 +1594,9 @@ export const evaluateJevPositionManagement = (input: {
                 ? { type: 'REGIME_FLIP_DETECTED', snapshotStale: false }
                 : evaluation.target.reason === JevExitReason.XenonRebalance
                   ? { type: 'XENON_REBALANCE_TRIGGERED' }
-                  : { type: 'XENON_PHASE_CLOSE_DUE' },
+                  : evaluation.target.reason === JevExitReason.XenonUnmatchedOpening
+                    ? { type: 'XENON_UNMATCHED_OPENING' }
+                    : { type: 'XENON_PHASE_CLOSE_DUE' },
         )
         return positionExitResult(evaluation.target)
       }

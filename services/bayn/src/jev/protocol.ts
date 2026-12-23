@@ -32,6 +32,7 @@ import {
   longShortQuestionPolicyHash,
   morningV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
+  retainedVetoV59EquityPolicyHash,
   retainedVerifiedStopQuestionPolicyHash,
   symmetricQuestionPolicyHash,
   v58EquityPolicyHash,
@@ -345,6 +346,10 @@ export const retainedRollingV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: retainedRollingV59EquityPolicyHash,
 } as const)
+export const retainedVetoV59Document = Object.freeze({
+  ...sessionV59,
+  equityPolicyHash: retainedVetoV59EquityPolicyHash,
+})
 export const candidateJevProtocolV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: v59EquityPolicyHash,
@@ -401,6 +406,7 @@ export const sourceJevProtocolDocument = (protocol: {
   if (isJevProtocolV59(protocol)) {
     if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
+    if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }

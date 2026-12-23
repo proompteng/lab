@@ -6,7 +6,10 @@ import { Effect, Layer, Option, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
-import type { JevExitTarget } from '../../jev/exit'
+import { JevExitReason, type JevExitTarget } from '../../jev/exit'
+import { onlyOpeningEntryFills } from '../../db/xenon-opening'
+import { DecisionDocumentPaths, jsonbText } from '../../db/jsonb-paths'
+import { v59EquityPolicyHash } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
@@ -821,6 +824,11 @@ const makeStore = Effect.gen(function* () {
           fence,
           Effect.gen(function* () {
             const portfolio = exitTarget?.evidence.portfolio
+            const unmatched = exitTarget?.reason === JevExitReason.XenonUnmatchedOpening
+            const openingGuard =
+              unmatched && portfolio?.purpose === JevPurpose.Manage && portfolio.xenonOpeningEntryOnly === true
+                ? onlyOpeningEntryFills(sql, portfolio)
+                : undefined
             // Only raw partially_filled is affirmative. pending_cancel normalizes to the same inventory state.
             const read = retry?.read
             const decoded =
@@ -857,6 +865,7 @@ const makeStore = Effect.gen(function* () {
           WHERE c.broker_order_id = latest.broker_order_id
         ) prior ON true
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
+          AND ${openingGuard ?? sql`${!unmatched}`}
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
           AND latest.side = CASE
@@ -866,6 +875,7 @@ const makeStore = Effect.gen(function* () {
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
             AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
               AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
               AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb)
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}

@@ -6,7 +6,7 @@ import { computeXenonBoundedExcursionPrice, renderXenonCandidateChart } from './
 import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
-import { v59EquityPolicyHash } from './protocol-schema'
+import { usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import {
   V59_XENON_ORDER_TAGS,
@@ -122,9 +122,7 @@ export const buildV59XenonJevRequestFromEntryInput = (
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
     const history = context.openingHistory
     if (
-      ('equityPolicyHash' in input.protocol &&
-        input.protocol.equityPolicyHash === v59EquityPolicyHash &&
-        context.originatingMinute === 1) !==
+      ('equityPolicyHash' in input.protocol && usesXenonVetoes(input.protocol) && context.originatingMinute === 1) !==
       (history !== undefined)
     )
       return yield* Result.fail(

@@ -175,7 +175,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     clocks,
     quoteCuts,
     openingObserve,
-    p2CostShadow,
+    rollingXenonCostShadow,
   }: Effect.Success<ReturnType<typeof readPaperDay>>,
   options?: ScorePaperDayOptions,
 ) {
@@ -272,7 +272,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     sip,
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
     ...(openingObserve === undefined ? {} : { openingObserve }),
-    ...(p2CostShadow === undefined ? {} : { p2CostShadow }),
+    ...(rollingXenonCostShadow === undefined ? {} : { rollingXenonCostShadow }),
     ...(xenonShadowDay === null
       ? {}
       : {

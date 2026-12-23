@@ -6,11 +6,13 @@ import { parseUtcMillis } from '../time'
 import { JevContractError } from './contract'
 import {
   JevPositionEvidenceSchema,
+  JevExitReason,
   type JevExitEvidenceMaterial,
   jevBrokerEvidenceFreshUntilMs,
   jevProtectiveStopCrossed,
   validateJevPositionEvidence,
   verifiedPositionQuote,
+  xenonExitCheckpoint,
 } from './exit'
 import { JevObservationSchema } from './observation-contract'
 import { jevProfitTargetCrossed } from './profit-target'
@@ -41,13 +43,21 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
     if (portfolio.exitRequestedAt !== null || exitAtMs === undefined || now >= exitAtMs)
       return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
     const short = isShortExitPlan(entryPlan)
-    const { bid, ask, quote } = yield* verifiedPositionQuote(
+    const { bid, ask, quote, snapshot } = yield* verifiedPositionQuote(
       { ...evidence, symbol: position.symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) },
       evidence.source,
     )
     const exitPrice = short ? ask : bid
     if (
       jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio) ||
+      xenonExitCheckpoint(
+        evidence.protocol,
+        entryPlan,
+        snapshot.manifest.calendar,
+        evidence.sessionDate,
+        evidence.observedAt,
+        portfolio,
+      ) === JevExitReason.XenonUnmatchedOpening ||
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))

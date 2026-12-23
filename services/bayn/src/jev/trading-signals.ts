@@ -9,7 +9,7 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
-import { v59EquityPolicyHash } from './protocol-schema'
+import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap } from './xenon-history'
 import { xenonEntryOrdersWithFeatures, type XenonCandidateFeatureContext } from './xenon-signals'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
@@ -889,7 +889,7 @@ const openingHistoryFor = (
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
 ) => {
-  if (observation.protocol.equityPolicyHash !== v59EquityPolicyHash || ctx.originatingMinute !== 1) return undefined
+  if (!usesXenonVetoes(observation.protocol) || ctx.originatingMinute !== 1) return undefined
   const { symbol } = ctx.order
   const prior = observation.xenonHistory?.at(-1)?.symbols[symbol]
   const bars = prior?.closingBars
