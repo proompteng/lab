@@ -7,7 +7,7 @@ import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from '
 import { makeJevObservation, ownJevObservation } from './observation'
 import { buildOpeningChartRequest, OpeningChartHistorySchema, type OpeningChartHistory } from './opening-chart'
 import { JevPurpose } from './portfolio'
-import { candidateJevProtocolV59Document } from './protocol'
+import { candidateJevProtocolV59Document, retainedRollingV59Document } from './protocol'
 import { xenonV59RequestFromObservation } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
@@ -23,13 +23,13 @@ const historyCalendar = Result.getOrThrow(
   ),
 )
 
-const opening = (minute = 1, trending = true, firstOpen = 100) => {
+const opening = (minute = 1, trending = true, firstOpen = 100, document = retainedRollingV59Document) => {
   const { calendar } = streamingFixtureRequest()
   const open = Date.parse('2026-09-04T13:30:00.000Z')
   const observedAt = new Date(open + (minute + 1) * 60000 + 1000).toISOString()
   const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
   const accountId = portfolio.brokerState.account.accountId
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
   const constant = (value: number) => Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, value]))
   const raw = makeIntradayMomentumTestSnapshot(protocol, query, constant(0.002), 100, constant(1000))
   const { snapshot } = streamingFixtureFromRaw(
@@ -89,6 +89,10 @@ test.each([1, 2, 3])('augments only the chart at opening minute %i', (minute) =>
   const result = Result.getOrThrow(build())
   expect(result.controlRequestHash).toBe(original.jevRequestHash)
   expect(result.requestHash).not.toBe(original.jevRequestHash)
+  const live = opening(minute, true, 100, candidateJevProtocolV59Document)
+  const prepared = Result.getOrThrow(xenonV59RequestFromObservation(live.observation, live.ctx)).input
+  const rendered = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared))
+  expect(rendered.jevRequestHash).toBe(result.requestHash)
   expect(result.priorCount).toBe(30)
   expect(result.corporateActionCoverage).toBe('UNAVAILABLE')
   expect(Result.getOrThrow(build({ prior: history.prior.toReversed() })).requestHash).toBe(result.requestHash)
@@ -108,10 +112,22 @@ test('accepts F3 opening contexts and rejects mismatched minutes and non-opening
 })
 
 test('quarantines large opening gaps without corporate action evidence', () => {
+  const live = opening(1, true, 130, candidateJevProtocolV59Document)
+  expect(Result.isFailure(xenonV59RequestFromObservation(live.observation, live.ctx))).toBeTrue()
   const { build } = opening(1, true, 130)
   const result = build()
   if (Result.isSuccess(result)) throw new Error('Expected a discontinuity')
   expect(result.failure.message).toContain('discontinuity')
+})
+
+test('rejects missing closing history and never renders a two-bar substitute for the active opening', () => {
+  const { observation, ctx } = opening(1, true, 100, candidateJevProtocolV59Document)
+  const missing = { ...observation, xenonHistory: [] }
+  expect(Result.isFailure(xenonV59RequestFromObservation(missing, ctx))).toBeTrue()
+  const request = Result.getOrThrow(xenonV59RequestFromObservation(observation, ctx)).input
+  const tampered = JSON.parse(JSON.stringify(request))
+  delete tampered.numericalState.xenonCandidate.openingHistory
+  expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tampered))).toBeTrue()
 })
 
 test('requires the preceding session close and ignores unavailable bars without padding', () => {

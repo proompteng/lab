@@ -1,4 +1,5 @@
 import { Result } from 'effect'
+import { hasOpposingScorePeaks } from '../../src/jev/v59-xenon-filter'
 import {
   applyV59BasketHedgePolicy,
   decodeV59JevResponse,
@@ -22,9 +23,9 @@ const scale = Number(policy.scale)
 const tailLimit = Number(policy.bimodalLowerTailP0P1RejectAtLeastMicros)
 
 export function tailShape(probabilities: Readonly<Record<string, number>>) {
-  const [a, b, middle, c, d] = ['0', '1', '2', '3', '4'].map((key) => Math.round(probabilities[key]! * scale))
+  const [a, b] = ['0', '1'].map((key) => Math.round(probabilities[key]! * scale))
   const blocked = a + b >= tailLimit
-  const twoPeaks = blocked && c + d >= tailLimit && middle < Math.min(Math.max(a, b), Math.max(c, d))
+  const twoPeaks = hasOpposingScorePeaks(probabilities)
   return { tail: (a + b) / scale, blocked, twoPeaks }
 }
 
@@ -74,9 +75,13 @@ export function replayOpeningGate(base: Decision, variant: Variant, twoPeaks: bo
   }
 }
 
-export const scoreOpeningConviction = (...input: Parameters<typeof scoreOpeningBasket>) => {
-  const [session, pairs, arm, responses] = input
-  const { decisions, outcome } = scoreOpeningBasket(...input)
+export const scoreOpeningConviction = (
+  session: Parameters<typeof scoreOpeningBasket>[0],
+  pairs: Parameters<typeof scoreOpeningBasket>[1],
+  arm: 'control' | 'candidate',
+  responses: ReadonlyMap<string, unknown>,
+) => {
+  const { decisions, outcome } = scoreOpeningBasket(session, pairs, arm, responses)
   const bars = session.bars.filter((b) => b.final)
   const { sessionDate } = session
   const legs = decisions.map((base, index) => {

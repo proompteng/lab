@@ -102,15 +102,22 @@ export const prepareOpeningPair = (session: OpeningSession) => {
 export const scoreOpeningBasket = (
   session: OpeningSession,
   pairs: ReturnType<typeof prepareOpeningPair>,
-  arm: 'control' | 'candidate',
+  arm: 'control' | 'candidate' | 'vetoOnly',
   responses: ReadonlyMap<string, unknown>,
 ) => {
   if (pairs.length === 0) throw new Error('No opening candidates')
   const decisions = pairs.map((pair) => {
     const { symbol, tag, side } = pair.features
-    const { request, requestHash } = pair[arm]
+    const { request, requestHash } = pair[arm === 'vetoOnly' ? 'candidate' : arm]
     if (!responses.has(requestHash)) throw new Error('Missing Jev response for ' + symbol)
-    const decision = evaluateV59XenonJevFilter({ symbol, tag, side, request, rawResponse: responses.get(requestHash) })
+    const decision = evaluateV59XenonJevFilter({
+      symbol,
+      tag,
+      side,
+      request,
+      rawResponse: responses.get(requestHash),
+      admission: arm === 'vetoOnly' ? 'VETO_ONLY' : 'CONVICTION',
+    })
     if (decision.rejectionReason === 'FAIL_CLOSED_API_ERROR') throw new Error('Invalid Jev response for ' + symbol)
     return decision
   })
@@ -156,8 +163,9 @@ if (import.meta.main) {
     }
     const control = scoreOpeningBasket(session, pairs, 'control', responses)
     const candidate = scoreOpeningBasket(session, pairs, 'candidate', responses)
+    const vetoOnly = scoreOpeningBasket(session, pairs, 'vetoOnly', responses)
     console.log(
-      JSON.stringify({ sessionDate, control, candidate }, (_, value) =>
+      JSON.stringify({ sessionDate, control, candidate, vetoOnly }, (_, value) =>
         typeof value === 'bigint' ? String(value) : value,
       ),
     )

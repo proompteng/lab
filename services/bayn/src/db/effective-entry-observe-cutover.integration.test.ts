@@ -25,6 +25,7 @@ import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
 import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import {
   candidateJevProtocolV52Document,
@@ -36,6 +37,7 @@ import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
   retainedMorningV59Document,
+  retainedRollingV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -682,8 +684,14 @@ const protocolCutovers = [
   {
     migrationId: 261,
     predecessor: retainedMorningV59Document,
-    successor: candidateJevProtocolV59Document,
+    successor: retainedRollingV59Document,
     cutover: v59SessionSchedule,
+  },
+  {
+    migrationId: 264,
+    predecessor: retainedRollingV59Document,
+    successor: candidateJevProtocolV59Document,
+    cutover: xenonPaperVetoes,
   },
 ] as const
 

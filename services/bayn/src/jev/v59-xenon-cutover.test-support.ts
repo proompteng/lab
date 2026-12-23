@@ -95,7 +95,19 @@ export const v59SessionFixture = (
     sessionDate: Schema.decodeUnknownSync(IsoDateSchema)(
       new Date(openMs - (10 - i) * 86_400_000).toISOString().slice(0, 10),
     ),
-    symbols: perSymbol(() => ({ close: trending ? 90 + i : 100, volume: 100_000, rangeBps: 180 })),
+    symbols: perSymbol(() => ({
+      close: trending ? 90 + i : 100,
+      volume: 100_000,
+      rangeBps: 180,
+      ...(i === 9
+        ? {
+            closingBars: Array.from(
+              { length: 30 },
+              (_, j) => [30 - j, 99, 100, 98, trending ? 99 : 100, 1000] as const,
+            ),
+          }
+        : {}),
+    })),
   }))
   const equityShortEligibility = perSymbol((symbol) => ({
     schemaVersion: 'bayn.equity-short-eligibility.v1' as const,
