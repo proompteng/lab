@@ -25,6 +25,7 @@ import { makeV59Response, v59SessionFixture } from '../jev/v59-xenon-cutover.tes
 import { V59XenonJevRequestSchema } from '../jev/v59-xenon-jev-questions'
 import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
 import { makeKafkaMarketProjection } from '../market-data/streaming/kafka'
+import { observedQuoteAt } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { currentEquityUniverse, intradaySourceTopics } from '../strategy/intraday-market'
 import { replayController } from './replay-controller.test-support'
@@ -213,11 +214,25 @@ const replay = Effect.gen(function* () {
     assert.deepEqual(selected, scenario === 'late' ? ['NVDA'] : scenario === 'open' ? ['AAPL'] : [])
     const summary = { scenario, screened, requested, selected }
     if (selected.length === 0) return { ...summary, fills: 0 }
+    // Verification and Kafka consumption share this process. Require a new tick after
+    // selection so pricing cannot silently reuse the pre-inference projection.
+    const selectedAt = Date.now()
+    let fresh = await run(market.read)
+    while (
+      !selected.every((symbol) => {
+        const quote = observedQuoteAt(fresh.projection, symbol, Date.now())
+        return quote !== undefined && Date.parse(quote.value.eventAt) > selectedAt
+      })
+    ) {
+      assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired waiting for a post-selection quote')
+      await run(Effect.sleep(25))
+      fresh = await run(market.read)
+    }
     assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired before pricing')
     const pricingQuery = Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, now(), selected))
-    const fresh = await run(market.read)
     const pricing = Result.getOrThrow(constructStreamingSnapshot(fresh, pricingQuery))
     const compiled = Result.getOrThrow(compileJevEntry(target, snapshot, pricing))
+    assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired during pricing')
     assert.ok(scenario === 'open' || scenario === 'late')
     const fills = await replayFill({
       scenario,
