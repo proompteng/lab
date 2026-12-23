@@ -16,7 +16,7 @@ import {
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
 import { lastEntryAllocationQuery } from './entry-allocation-query'
-import { Authority, KillState, ReconciliationStatus } from '../../execution/contracts'
+import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -36,11 +36,22 @@ export class CycleObservabilityError extends Data.TaggedError('CycleObservabilit
   readonly cause?: unknown
 }> {}
 
+const ConcurrentHolding = Schema.Struct({
+  symbol: StrictNonEmptyStringSchema,
+  parentOrderId: Schema.NullOr(StrictNonEmptyStringSchema),
+  quantityAtoms: StrictNonEmptyStringSchema,
+  protection: NativeProtectionSchema,
+})
+
+export interface CycleReadProjection extends CycleOperationsProjection {
+  readonly concurrentHoldings?: readonly (typeof ConcurrentHolding.Type)[]
+}
+
 export interface CycleObservabilityShape {
   readonly read: (
     qualificationRunId: string,
     accountId?: string,
-  ) => Effect.Effect<CycleOperationsProjection, CycleObservabilityError>
+  ) => Effect.Effect<CycleReadProjection, CycleObservabilityError>
 }
 
 export class CycleObservability extends Context.Service<CycleObservability, CycleObservabilityShape>()(
@@ -172,7 +183,7 @@ const ProjectionRowSchema = Schema.Struct({
   selected_account_id: Schema.NullOr(StrictNonEmptyStringSchema),
   account_mismatch: Schema.Boolean,
   unfinished_cycle_count: NonNegativeIntegerSchema,
-  concurrent_cycles_verified: Schema.Boolean,
+  concurrent_holdings: Schema.NullOr(Schema.Array(ConcurrentHolding)),
   authority_generation_hash: NullableSha256,
   authority_maximum: Schema.NullOr(Schema.Enum(Authority)),
   authority_effective: Schema.NullOr(Schema.Enum(Authority)),
@@ -433,7 +444,7 @@ const executionFromRow = (row: ProjectionRow): CycleExecutionFunnelObservation =
 
 export const projectCycleObservabilityRow = (
   row: CycleObservabilityProjectionRow,
-): Result.Result<CycleOperationsProjection, CycleObservabilityError> => {
+): Result.Result<CycleReadProjection, CycleObservabilityError> => {
   if (row.account_mismatch) {
     return Result.fail(
       readError(
@@ -454,7 +465,7 @@ export const projectCycleObservabilityRow = (
       current,
       last,
       unfinishedCycleCount: row.unfinished_cycle_count,
-      ...(row.concurrent_cycles_verified ? { concurrentCyclesVerified: true as const } : {}),
+      ...(row.concurrent_holdings === null ? {} : { concurrentHoldings: row.concurrent_holdings }),
       authority,
       reconciliation,
       mutations: {
@@ -484,7 +495,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
     const read = (
       qualificationRunId: string,
       accountId?: string,
-    ): Effect.Effect<CycleOperationsProjection, CycleObservabilityError> =>
+    ): Effect.Effect<CycleReadProjection, CycleObservabilityError> =>
       Effect.all([
         decodeRunId(qualificationRunId).pipe(
           Effect.mapError((cause) => readError('decode', 'invalid qualification run identity', cause)),
@@ -858,7 +869,20 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             CASE WHEN (SELECT count(*) FROM unfinished_cycles)
               BETWEEN 2 AND ${Math.min(concurrency?.maximumCycles ?? 1, Number.MAX_SAFE_INTEGER)}::bigint
             THEN (
-              SELECT bool_and((
+              SELECT jsonb_agg(jsonb_build_object(
+                'symbol', i.symbol, 'parentOrderId', (
+                  SELECT min(o.broker_order_id) FROM orders o
+                  WHERE o.account_id = i.account_id AND o.intent_id = i.intent_id
+                    AND o.client_order_id = i.client_order_id AND o.parent_broker_order_id IS NULL
+                    AND o.symbol = i.symbol AND o.side = i.side AND o.status = 'FILLED'
+                    AND o.filled_quantity_atoms = i.quantity_atoms
+                  HAVING count(DISTINCT o.broker_order_id) = 1
+                ),
+                'quantityAtoms', i.quantity_atoms::text, 'protection', i.protection
+              )) FILTER (WHERE i.intent_id IS NOT NULL)
+              FROM unfinished_cycles AS u
+              LEFT JOIN intents AS i ON i.cycle_id = u.cycle_id
+              HAVING bool_and((
                 u.state = 'ACTIVE'
                 AND u.strategy_protocol_hash = ${concurrency?.strategyProtocolHash ?? null}::text
                 AND u.account_id = (SELECT account_id FROM selected_account)
@@ -869,14 +893,11 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                   THEN u.cycle_id = current.cycle_id AND i.intent_id IS NULL
                   ELSE i.account_id = u.account_id AND i.authority_generation_hash = authority.generation_hash
                     AND i.protection IS NOT NULL
-                    AND (u.cycle_id = current.cycle_id OR (i.state = 'TERMINAL' AND i.terminal_outcome = 'FILLED'))
+                    AND i.state = 'TERMINAL' AND i.terminal_outcome = 'FILLED'
                 END
               ) IS TRUE)
-              AND count(DISTINCT i.symbol) =
-                count(DISTINCT (u.cycle_id, i.symbol)) FILTER (WHERE i.intent_id IS NOT NULL)
-              FROM unfinished_cycles AS u
-              LEFT JOIN intents AS i ON i.cycle_id = u.cycle_id
-            ) ELSE false END AS concurrent_cycles_verified,
+              AND count(DISTINCT i.symbol) = count(i.intent_id)
+            ) END AS concurrent_holdings,
             authority.generation_hash AS authority_generation_hash,
             authority.maximum AS authority_maximum,
             authority.effective AS authority_effective,

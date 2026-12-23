@@ -98,7 +98,7 @@ const emptyRow = (): CycleObservabilityProjectionRow => ({
   selected_account_id: null,
   account_mismatch: false,
   unfinished_cycle_count: 0,
-  concurrent_cycles_verified: false,
+  concurrent_holdings: null,
   authority_generation_hash: null,
   authority_maximum: null,
   authority_effective: null,

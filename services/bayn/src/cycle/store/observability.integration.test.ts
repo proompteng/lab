@@ -382,38 +382,48 @@ describePostgres('PostgreSQL intraday observability projection', () => {
             yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS
               SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal <= 2`
             yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
             const read = observer.read(qualificationRunId, accountId)
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
             const hold = (ordinal: number, symbol: string) =>
               Effect.gen(function* () {
                 yield* sql`UPDATE autonomous_cycles SET decision_hash = ${'a'.repeat(64)} WHERE entry_attempt_ordinal = ${ordinal}`
                 yield* sql`
-                  INSERT INTO intents (intent_id, cycle_id, account_id, authority_generation_hash, symbol, protection, state, terminal_outcome)
-                  SELECT cycle_id, cycle_id, account_id, ${authorityGenerationHash}, ${symbol}, '{"_tag":"Bracket"}', 'TERMINAL', 'FILLED'
+                  INSERT INTO intents (intent_id, cycle_id, account_id, authority_generation_hash, symbol, side, client_order_id, quantity_atoms, protection, state, terminal_outcome)
+                  SELECT cycle_id, cycle_id, account_id, ${authorityGenerationHash}, ${symbol}, 'BUY', cycle_id, 1000000000,
+                    '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}', 'TERMINAL', 'FILLED'
                   FROM autonomous_cycles WHERE entry_attempt_ordinal = ${ordinal}
                 `
               })
             yield* hold(1, 'NVDA')
-            expect(yield* read).toMatchObject({ unfinishedCycleCount: 2, concurrentCyclesVerified: true })
+            expect((yield* read).concurrentHoldings?.[0]?.parentOrderId).toBeNull()
+            yield* sql`
+              INSERT INTO orders (account_id, intent_id, client_order_id, broker_order_id, side, symbol, status, filled_quantity_atoms)
+              SELECT account_id, intent_id, client_order_id, 'nvda-parent', side, symbol, 'FILLED', quantity_atoms FROM intents
+            `
+            expect(yield* read).toMatchObject({
+              unfinishedCycleCount: 2,
+              concurrentHoldings: [{ symbol: 'NVDA', parentOrderId: 'nvda-parent' }],
+            })
             yield* sql`UPDATE intents SET terminal_outcome = 'CANCELED'`
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
             yield* sql`UPDATE intents SET terminal_outcome = 'FILLED'`
             yield* hold(2, 'NVDA')
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
             yield* sql`UPDATE intents SET symbol = 'NFLX' WHERE cycle_id = ${draft(2).identity.cycleId}`
-            expect((yield* read).concurrentCyclesVerified).toBe(true)
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
             yield* sql`UPDATE intents SET protection = NULL`
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
-            yield* sql`UPDATE intents SET protection = '{"_tag":"Bracket"}'`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET protection = '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}'`
             yield* sql`UPDATE intents SET authority_generation_hash = ${'e'.repeat(64)}`
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
             yield* sql`UPDATE intents SET authority_generation_hash = ${authorityGenerationHash}`
             yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${'b'.repeat(64)}`
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
             yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${draft().identity.strategyProtocolHash}`
-            expect((yield* read).concurrentCyclesVerified).toBe(true)
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
             yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal = 3`
-            expect((yield* read).concurrentCyclesVerified).toBeUndefined()
+            expect((yield* read).concurrentHoldings).toBeUndefined()
           }),
         )
       }),
