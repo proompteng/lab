@@ -6,6 +6,7 @@ import {
   isEquityShortProtection,
   type NativeProtection,
 } from '../../execution/contracts'
+import type { ObservedBrokerState } from './observed-snapshot'
 import { quantityScale } from '../../quantity'
 import { OrderClass, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, U128_MAX, type Order } from './model'
 import {
@@ -556,4 +557,50 @@ export const verifyProtectionGroup = (
   if (residual > 0n && (stopRemaining < residual || profitRemaining < residual))
     return Result.fail('broker protection does not cover the remaining position')
   return Result.succeed(legs)
+}
+
+// The snapshot owner resolves parent identities and individually confirms omitted held stops.
+// A stored bracket request alone cannot prove that either exit is still working.
+export const hasWorkingBracketCoverage = (
+  broker: ObservedBrokerState,
+  concurrentHoldings: readonly (ExpectedProtectionGroup & { readonly parentOrderId: string | null })[],
+): boolean => {
+  const account = broker.snapshot.account.value.id
+  const positions = broker.snapshot.positions.value
+  const orders = broker.openOrders.value
+  if (
+    concurrentHoldings.length === 0 ||
+    positions.length !== concurrentHoldings.length ||
+    orders.length !== 2 * positions.length
+  )
+    return false
+  for (const { symbol, parentOrderId, quantityAtoms, protection } of concurrentHoldings) {
+    if (parentOrderId === null || !isBracketProtection(protection)) return false
+    const short = isEquityShortProtection(protection)
+    const position = positions.find((p) => p.accountId === account && p.symbol === symbol)
+    if (position?.quantityAtoms !== (short ? `-${quantityAtoms}` : quantityAtoms)) return false
+    const pair = orders.filter(
+      (order) =>
+        order.parentBrokerOrderId === parentOrderId &&
+        order.accountId === account &&
+        order.symbol === symbol &&
+        order.side === (short ? OrderSide.Buy : OrderSide.Sell) &&
+        order.quantityAtoms === quantityAtoms &&
+        order.filledQuantityAtoms === '0' &&
+        order.timeInForce === TimeInForce.Day &&
+        !order.extendedHours,
+    )
+    const profit = pair.find((order) => order.orderType === OrderType.Limit)
+    const stop = pair.find((order) => order.orderType === OrderType.StopLimit)
+    if (
+      profit?.status !== OrderStatus.New ||
+      profit.limitPriceMicros !== protection.profitLimitPriceMicros ||
+      stop === undefined ||
+      (stop.status !== OrderStatus.New && stop.status !== OrderStatus.Held) ||
+      stop.stopPriceMicros !== protection.stopPriceMicros ||
+      stop.limitPriceMicros !== protection.stopLimitPriceMicros
+    )
+      return false
+  }
+  return true
 }

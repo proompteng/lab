@@ -184,6 +184,7 @@ export interface CycleOperationsProjection {
   readonly current: CycleOperationsSnapshot | null
   readonly last: CycleOperationsSnapshot | null
   readonly unfinishedCycleCount: number
+  readonly concurrentCyclesVerified?: true
   readonly authority: DurableAuthorityObservation | null
   readonly reconciliation: ReconciliationObservation | null
   readonly mutations: MutationObservation
@@ -404,7 +405,7 @@ const decideCycleOperationsCondition = (
   maximumAuthority: Authority,
   facts: CycleOperationsDecisionFacts,
 ): readonly [CycleOperationsCondition, CycleOperationsReason] => {
-  if (projection.unfinishedCycleCount > 1) {
+  if (projection.unfinishedCycleCount > 1 && projection.concurrentCyclesVerified !== true) {
     return [CycleOperationsCondition.Failed, CycleOperationsReason.MultipleUnfinishedCycles]
   }
   if (
