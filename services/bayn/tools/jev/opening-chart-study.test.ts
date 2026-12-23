@@ -69,6 +69,21 @@ test('uses the early close and excludes late, provisional and future candles', (
     expect(pair.control.request.questions).toEqual(pair.candidate.request.questions)
   }
 })
+test('the same contextual receipts isolate the policy change and missing prices stay unknown', () => {
+  const pairs = prepareOpeningPair(session)
+  const replies = new Map(
+    pairs.map(({ candidate }) => [
+      candidate.requestHash,
+      makeV59Response(candidate.request, { catalyst: 0.24, excursion: 0.45 }),
+    ]),
+  )
+  expect(scoreOpeningBasket(session, pairs, 'candidate', replies).outcome.symbols).toEqual([])
+  const replay = scoreOpeningBasket(session, pairs, 'vetoOnly', replies)
+  expect(replay.decisions.every((leg) => leg.admitted)).toBeTrue()
+  expect(replay.outcome.symbols.length).toBeGreaterThan(0)
+  expect(replay.outcome.netUsd).toBeNull()
+})
+
 test('a missing or invalid receipt cannot count as an abstention', () => {
   const pairs = prepareOpeningPair(session)
   const replies = new Map(

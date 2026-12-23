@@ -596,12 +596,12 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV58Document))).toBe(true)
 
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
-    expect(v59EquityPolicyHash).toBe('68d44dd4c3f38217fc4bd53dc9fef30493e2230242a890ce3018a070f955f33d')
+    expect(v59EquityPolicyHash).toBe('a1bd657e426ec3752d5575b1e3360bd29722c9c5c53278c4cdeb97eaf82f17a8')
     expect(candidateJevProtocolV59Identity.parameterHash).toBe(
-      '785c791dd6c346e02976760e076b7e7e6d2e2d46a8a96f78d674e79cc9174ee1',
+      'b1ad9962fdeb834d33ce8e1c05831d8e4fb3a4c48af1295d040170e761c5990a',
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c',
+      '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7',
     )
     expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV59Document))).toBe(true)
     expect(candidateJevProtocolV59Document.maximumEntryQuoteDriftBps).toBe(10)
@@ -680,6 +680,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
           true,
         )
         const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request.request))
+        expect(built.context.openingHistory?.length ?? 0).toBe(minute === 1 ? 30 : 0)
+        expect(built.context.visibleSessionVwap).toHaveLength(minute === 1 ? 2 : 120)
         expect(lintV59XenonJevRequest(built.jevRequest)).toEqual([])
         expect(Object.keys(built.jevRequest.questions)).toHaveLength(12)
         expect(Object.keys(built.jevRequest.assets ?? {})).toHaveLength(1)
@@ -696,7 +698,15 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     'funded P2 at minute %i plans a buy within the funded quantity and replays exactly',
     async (minute) => {
       const fixture = makeV59Fixture({ minute, shortAllowed: false, previousBucket: true })
-      const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+      const batch = await runV59BatchWithStubClient(fixture, (_symbol, req) =>
+        Effect.succeed(
+          makeV59Response(req, {
+            catalyst: 0.24,
+            excursion: 0.46,
+            scoreProbs: { '0': 0.08, '1': 0.32, '2': 0.42, '3': 0.14, '4': 0.04 },
+          }),
+        ),
+      )
       const evidence = JSON.parse(
         JSON.stringify({
           observation: fixture.observation.payload,

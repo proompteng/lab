@@ -25,6 +25,7 @@ import { makeV59Response, v59SessionFixture } from '../jev/v59-xenon-cutover.tes
 import { V59XenonJevRequestSchema } from '../jev/v59-xenon-jev-questions'
 import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
 import { makeKafkaMarketProjection } from '../market-data/streaming/kafka'
+import { observedQuoteAt } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { currentEquityUniverse, intradaySourceTopics } from '../strategy/intraday-market'
 import { replayController } from './replay-controller.test-support'
@@ -66,7 +67,12 @@ const fixedJev = HttpClient.make((request) =>
     const input = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(V59XenonJevRequestSchema))(
       bytes.toString('utf8'),
     ).pipe(Effect.orDie)
-    const response = makeV59Response(input, scenario === 'veto' ? { brokenTape: 0.78 } : undefined)
+    const response = makeV59Response(input, {
+      catalyst: 0.24,
+      excursion: 0.46,
+      scoreProbs: { '0': 0.08, '1': 0.32, '2': 0.42, '3': 0.14, '4': 0.04 },
+      ...(scenario === 'veto' ? { brokenTape: 0.78 } : {}),
+    })
     return HttpClientResponse.fromWeb(request, Response.json(response))
   }),
 )
@@ -130,11 +136,15 @@ const replay = Effect.gen(function* () {
     [source],
   )
   const run = Effect.runPromiseWith(yield* Effect.context<never>())
+  // Keep historical feed startup outside the controller invocation budget.
+  const preload = end - 90_000 - Date.now()
+  if (preload > 0) yield* Effect.sleep(preload)
   return yield* replayController(async (persist) => {
     const wait = end + 2_200 - Date.now()
     assert.ok(wait > 0, 'Replay started after the observation window')
     await run(Effect.sleep(wait))
     const observedAt = now()
+    const cpuStart = process.cpuUsage()
     const query = Result.getOrThrow(jevObservationQuery(draft, protocol, calendar, observedAt, JevPurpose.Entry))
     const cut = await run(market.read)
     assert.equal(cut.projection.rejections.size, 0, 'Kafka record rejection')
@@ -144,6 +154,20 @@ const replay = Effect.gen(function* () {
     assert.equal(manifest.tradeCount, screened, 'trade coverage')
     assert.equal(manifest.quoteCount, screened, 'quote coverage')
     assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
+    if (manifest.streaming.technical?.features.length !== screened) {
+      const { technicalFeatures, technicalRejections } = cut.projection
+      console.error('Technical replay at decision cut', {
+        scenario,
+        observedAt,
+        lagMinutes: Object.fromEntries(
+          [...technicalFeatures].map(([symbol, rows]) => [
+            symbol,
+            rows.length ? (end - rows[0]!.value.material.windowEndMs) / 60_000 : null,
+          ]),
+        ),
+        lastRejection: technicalRejections.at(-1)?.reason,
+      })
+    }
     assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(
@@ -172,6 +196,7 @@ const replay = Effect.gen(function* () {
         ),
       )
     const { requested, batchResult } = await run(evaluate(batch))
+    const inferredAt = now()
     const { trailing5sTradeBuckets, ...withoutBuckets } = observation.payload
     assert.equal(Object.keys(trailing5sTradeBuckets ?? {}).length, screened)
     const stored = await persist({
@@ -191,11 +216,33 @@ const replay = Effect.gen(function* () {
     assert.deepEqual(selected, scenario === 'late' ? ['NVDA'] : scenario === 'open' ? ['AAPL'] : [])
     const summary = { scenario, screened, requested, selected }
     if (selected.length === 0) return { ...summary, fills: 0 }
+    // Verification and Kafka consumption share this process. Require a new tick after
+    // selection so pricing cannot silently reuse the pre-inference projection.
+    const selectedAt = Date.now()
+    console.log('Replay selection', {
+      scenario,
+      observedAt,
+      inferredAt,
+      selectedAt: now(),
+      expiresAt,
+      cpu: process.cpuUsage(cpuStart),
+    })
+    let fresh = await run(market.read)
+    while (
+      !selected.every((symbol) => {
+        const quote = observedQuoteAt(fresh.projection, symbol, Date.now())
+        return quote !== undefined && Date.parse(quote.value.eventAt) > selectedAt
+      })
+    ) {
+      assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired waiting for a post-selection quote')
+      await run(Effect.sleep(25))
+      fresh = await run(market.read)
+    }
     assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired before pricing')
     const pricingQuery = Result.getOrThrow(jevPricingQuery(draft, protocol, calendar, now(), selected))
-    const fresh = await run(market.read)
     const pricing = Result.getOrThrow(constructStreamingSnapshot(fresh, pricingQuery))
     const compiled = Result.getOrThrow(compileJevEntry(target, snapshot, pricing))
+    assert.ok(Date.now() < Date.parse(expiresAt), 'Decision expired during pricing')
     assert.ok(scenario === 'open' || scenario === 'late')
     const fills = await replayFill({
       scenario,

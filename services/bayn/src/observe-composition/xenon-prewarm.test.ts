@@ -102,6 +102,7 @@ const makeSqlFixture = (options?: {
         close: 200.5,
         range_bps: 120,
         volume: 500_000,
+        closing_bars: session_date === prior.at(-1) ? [[1, 200, 201, 199, 200.5, 500]] : [],
       })),
     )
   }
@@ -128,8 +129,8 @@ const makeSqlFixture = (options?: {
     },
     {
       param: (type: string, value: unknown) => {
-        if (type === 'UInt32' && typeof value === 'number' && value > 1_700_000_000) {
-          lastRangeMax = value
+        if (type === 'Array(UInt32)' && Array.isArray(value)) {
+          lastRangeMax = Math.max(...value)
         }
         return { type, value }
       },
@@ -213,6 +214,7 @@ test('pre-open warming populates Xenon history and preserves makeSessionMarketCa
       const beforeHotPath = queriedRanges.length
       const loaded = yield* loadXenonHistory('2026-12-21').pipe(Effect.provide(env))
       expect(loaded).toHaveLength(10)
+      expect(loaded.at(-1)?.symbols['AAPL']?.closingBars).toEqual([[1, 200, 201, 199, 200.5, 500]])
       expect(f.reads()).toBe(1)
       expect(queriedRanges.length).toBe(beforeHotPath)
 

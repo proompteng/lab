@@ -172,6 +172,13 @@ export const replayFill = async (input: {
     quoteAt: (ticker, at, source) => Effect.succeed(observedQuoteAt(projection, ticker, at, source)),
   }
   const deadline = Math.min(Date.parse(approval.expiresAt), Date.parse(document.expiresAt))
+  console.log('Replay pricing', {
+    symbol,
+    quoteAt: compiled.entryQuotes[symbol]?.eventAt,
+    evaluatedAt,
+    verifiedAt: new Date().toISOString(),
+    expiresAt: approval.expiresAt,
+  })
   const checkpoint = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
