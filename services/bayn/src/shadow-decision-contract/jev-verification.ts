@@ -19,7 +19,7 @@ import {
   defaultJevProtocolDocument,
   hasShortBidDepthGateProtocol,
   jevBehaviorHash,
-  jevDocumentsByVersion,
+  sourceJevProtocolDocument,
   matchesQualifyingJevProtocolIdentity,
   type JevProtocol,
   type RetainedVisualJevProtocolSchema,
@@ -63,9 +63,6 @@ import { executionDecisionPlannerInput, type ExecutionDecisionValidationMaterial
 
 export const jevProtocolIdentityMatches = matchesQualifyingJevProtocolIdentity
 
-const retainedExpectedProtocolDocument = (protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type) =>
-  jevDocumentsByVersion[protocol.schemaVersion]
-
 // Recorded decisions reproduce the parameter document that governed their original admission.
 export const recordedJevProtocolIdentityMatches = (
   protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type,
@@ -73,7 +70,7 @@ export const recordedJevProtocolIdentityMatches = (
   expectedProtocol?: JevProtocol,
 ): boolean => {
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(expectedProtocol ?? retainedExpectedProtocolDocument(protocol))
+  const expected = canonicalHashV1Result(expectedProtocol ?? sourceJevProtocolDocument(protocol))
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({
@@ -93,7 +90,7 @@ export const ablationProtocolIdentityMatches = (
   strategyProtocolHash: string,
 ): boolean => {
   const parameters = canonicalHashV1Result(policy.sharedProtocol)
-  const expected = canonicalHashV1Result({ ...retainedExpectedProtocolDocument(policy.sharedProtocol) })
+  const expected = canonicalHashV1Result({ ...sourceJevProtocolDocument(policy.sharedProtocol) })
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = entryAblationStrategyIdentity(policy)
@@ -107,7 +104,7 @@ export const momentumProtocolIdentityMatches = (
   strategyProtocolHash: string,
 ): boolean => {
   const parameters = canonicalHashV1Result(policy.sharedProtocol)
-  const expected = canonicalHashV1Result({ ...retainedExpectedProtocolDocument(policy.sharedProtocol) })
+  const expected = canonicalHashV1Result({ ...sourceJevProtocolDocument(policy.sharedProtocol) })
   const identity = repeatedMomentumStrategyIdentity(policy)
   return (
     Result.isSuccess(parameters) &&

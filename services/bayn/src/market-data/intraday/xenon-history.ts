@@ -5,7 +5,12 @@ import { BrokerRead, type BrokerReadShape } from '../../broker/alpaca/model'
 import { OperationalError, operationalError, retryableOperationalError } from '../../errors'
 import { freezeEvidence } from '../../immutable-evidence'
 import { v52EquityMarketProfile as market } from '../../jev/markets'
-import { XenonHistorySchema, type XenonHistory } from '../../jev/xenon-history'
+import {
+  ClosingMinuteSchema,
+  openingContextMinutes,
+  XenonHistorySchema,
+  type XenonHistory,
+} from '../../jev/xenon-history'
 import { marketHoursAreCanonical, regularEquitySessions } from '../../market-hours'
 import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
@@ -19,6 +24,7 @@ const rowSchema = Schema.Struct({
   close: PositiveFiniteSchema,
   range_bps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   volume: PositiveFiniteSchema,
+  closing_bars: Schema.Array(ClosingMinuteSchema),
 })
 
 const unavailable = (message: string, cause?: unknown) =>
@@ -119,6 +125,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
 
             const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
             const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
+            const lastClose = Math.max(...closes)
             const windows = sql`arrayZip(${sql.param('Array(UInt32)', opens)}, ${sql.param('Array(UInt32)', closes)})`
             const raw = yield* sql`
               WITH minutes AS (
@@ -138,7 +145,11 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,
                 toFloat64(argMax(bar.4, ts)) AS close,
                 10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
-                toFloat64(sum(bar.5)) AS volume
+                toFloat64(sum(bar.5)) AS volume,
+                arrayReverseSort(b -> b.1, groupArrayIf(tuple(
+                  toInt32((${sql.param('UInt32', lastClose)} - toUnixTimestamp(ts)) / 60),
+                  toFloat64(bar.1), toFloat64(bar.2), toFloat64(bar.3), toFloat64(bar.4), toFloat64(bar.5)),
+                  ts >= toDateTime(${sql.param('UInt32', lastClose - openingContextMinutes * 60)}))) AS closing_bars
               FROM minutes GROUP BY symbol, session_date
               HAVING has(${windows}, tuple(toUnixTimestamp(min(ts)), toUnixTimestamp(max(ts)) + 60))
                 AND count() * 390 * 60 >= ${sql.param('UInt32', pureEtfFullSessionMinimumBars)} *
@@ -151,12 +162,17 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               return yield* unavailable('Incomplete or duplicated Xenon symbol-day history')
             const days = []
             for (const session of sessions) {
-              const symbols: Record<string, { close: number; rangeBps: number; volume: number }> = {}
+              const symbols: Record<string, XenonHistory[number]['symbols'][string]> = {}
               for (const symbol of market.candidateSymbols) {
                 const row = daily.get(`${session.date}/${symbol}`)
                 if (row === undefined)
                   return yield* unavailable(`Missing Xenon history for ${symbol} on ${session.date}`)
-                symbols[symbol] = { close: row.close, rangeBps: row.range_bps, volume: row.volume }
+                symbols[symbol] = {
+                  close: row.close,
+                  rangeBps: row.range_bps,
+                  volume: row.volume,
+                  ...(session === sessions.at(-1) ? { closingBars: row.closing_bars } : {}),
+                }
               }
               days.push({ sessionDate: session.date, symbols })
             }

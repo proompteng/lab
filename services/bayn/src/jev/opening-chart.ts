@@ -13,6 +13,7 @@ import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { OwnedJevObservation } from './observation'
 import { xenonV59RequestFromObservation } from './trading-signals'
+import { maximumUnverifiedGap } from './xenon-history'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { buildV59XenonJevRequest, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import type { XenonCandidateFeatureContext } from './xenon-signals'
@@ -79,7 +80,6 @@ export const OpeningChartHistorySchema = Schema.Struct({
 })
 export type OpeningChartHistory = typeof OpeningChartHistorySchema.Type
 
-const maximumUnverifiedGap = 0.2
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
 export const selectOpeningPriorBars = (

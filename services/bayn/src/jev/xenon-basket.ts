@@ -1,4 +1,5 @@
 import { Result } from 'effect'
+import { v59EquityPolicyHash } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -102,6 +103,10 @@ export const selectFundedXenonBasket = (
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
+        admission:
+          'equityPolicyHash' in observation.protocol && observation.protocol.equityPolicyHash === v59EquityPolicyHash
+            ? 'VETO_ONLY'
+            : 'CONVICTION',
         request: inf.request,
         rawResponse: inf.rawResponse,
         symbol: order.symbol,

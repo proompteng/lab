@@ -6,6 +6,8 @@ import { computeXenonBoundedExcursionPrice, renderXenonCandidateChart } from './
 import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { v59EquityPolicyHash } from './protocol-schema'
+import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import {
   V59_XENON_ORDER_TAGS,
   buildV59XenonJevRequest,
@@ -25,6 +27,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   originatingMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   signalMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  openingHistory: Schema.optionalKey(ClosingBarsSchema),
   visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(120),
@@ -117,14 +120,41 @@ export const buildV59XenonJevRequestFromEntryInput = (
     const referencePrice = Number(context.entryPriceMicros) / 1_000_000
     const stopPrice = Number(context.stopPriceMicros) / 1_000_000
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
-    const rendered = yield* renderXenonCandidateChart(bars, {
+    const history = context.openingHistory
+    if (
+      ('equityPolicyHash' in input.protocol &&
+        input.protocol.equityPolicyHash === v59EquityPolicyHash &&
+        context.originatingMinute === 1) !==
+      (history !== undefined)
+    )
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon opening history does not match the entry policy' }),
+      )
+    const prior =
+      history?.map(([minutes, open, high, low, close, volume]) => ({
+        minuteBeforeWindowEnd: bars.length + minutes + 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      })) ?? []
+    const lastClose = prior.at(-1)?.close
+    if (
+      lastClose !== undefined &&
+      (windowStartMinute !== 0 ||
+        context.signalMinute > 3 ||
+        Math.abs(bars[0]!.open - lastClose) >= maximumUnverifiedGap * lastClose)
+    )
+      return yield* Result.fail(new JevContractError({ message: 'Discontinuous Xenon opening chart' }))
+    const rendered = yield* renderXenonCandidateChart([...prior, ...bars], {
       referencePrice,
-      vwapSeries: context.visibleSessionVwap,
+      ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
       direction: context.side,
       stopPrice,
       stopBps: context.stopBps,
-      lookbackStartIndex,
-      lookbackEndIndex,
+      lookbackStartIndex: prior.length + lookbackStartIndex,
+      lookbackEndIndex: prior.length + lookbackEndIndex,
       favorableExcursionPrice,
     })
     const features: XenonFeatureInputs = context.featureInputs

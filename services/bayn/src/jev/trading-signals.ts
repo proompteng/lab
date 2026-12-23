@@ -9,6 +9,8 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
+import { v59EquityPolicyHash } from './protocol-schema'
+import { maximumUnverifiedGap } from './xenon-history'
 import { xenonEntryOrdersWithFeatures, type XenonCandidateFeatureContext } from './xenon-signals'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
@@ -882,6 +884,25 @@ const requestFromSnapshot = (
 
 type SignalIndex = ReturnType<typeof signalIndexFor>
 
+const openingHistoryFor = (
+  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  ctx: XenonCandidateFeatureContext,
+  index: SignalIndex,
+) => {
+  if (observation.protocol.equityPolicyHash !== v59EquityPolicyHash || ctx.originatingMinute !== 1) return undefined
+  const { symbol } = ctx.order
+  const prior = observation.xenonHistory?.at(-1)?.symbols[symbol]
+  const bars = prior?.closingBars
+  if (prior === undefined || bars === undefined || bars.at(-1)?.[4] !== prior.close) return null
+  const { snapshot } = observation
+  const start = Date.parse(snapshot.manifest.rangeStartAt)
+  const opening = indexedBarsBySymbol(snapshot, index)
+    .get(symbol)
+    ?.bars.find((bar) => bar.final && Date.parse(bar.eventAt) === start)
+  if (opening === undefined || Math.abs(opening.open - prior.close) >= prior.close * maximumUnverifiedGap) return null
+  return bars
+}
+
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
@@ -898,6 +919,9 @@ export const xenonV59RequestFromObservation = (
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
     const built = yield* buildXenonV59CandidateContext(snapshot, index, ctx, wideRecovered, spreadBps)
+    const openingHistory = openingHistoryFor(observation, ctx, index)
+    if (openingHistory === null)
+      return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
     const material = yield* jevTradingSignalRequestMaterial(snapshot, symbol, observation, null)
     const candidateState = material.numericalState['candidate']
     if (typeof candidateState !== 'object' || candidateState === null)
@@ -908,7 +932,7 @@ export const xenonV59RequestFromObservation = (
       numericalState: {
         ...material.numericalState,
         candidate: { ...(candidateState as Record<string, unknown>), bars1m: built.bars },
-        xenonCandidate: built.context,
+        xenonCandidate: openingHistory === undefined ? built.context : { ...built.context, openingHistory },
       },
     })
   })
@@ -1167,6 +1191,15 @@ const batchFromObservation = (
           })
           continue
         }
+      }
+      if (xenonV59Context !== undefined && openingHistoryFor(observation, xenonV59Context, index) === null) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.IncompleteObstructionWindow,
+          message: 'Missing or discontinuous prior closing bars for the opening chart',
+        })
+        continue
       }
       const prepared = deterministic
         ? undefined
