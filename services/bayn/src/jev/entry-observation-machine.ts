@@ -165,6 +165,7 @@ export type JevPositionExitReason =
   | 'OPPOSITE_BAND_EXIT'
   | 'REGIME_FLIP_EXIT'
   | 'F3_W1B_DROP'
+  | 'XENON_UNMATCHED_OPENING'
   | 'P2_EXIT'
 
 export interface JevPositionManagementContext {
@@ -181,6 +182,7 @@ export type JevPositionManagementEvent =
   | { readonly type: 'PROTECTIVE_STOP_CROSSED' }
   | { readonly type: 'PROFIT_TARGET_CROSSED' }
   | { readonly type: 'XENON_PHASE_CLOSE_DUE' }
+  | { readonly type: 'XENON_UNMATCHED_OPENING' }
   | { readonly type: 'XENON_REBALANCE_TRIGGERED' }
   | { readonly type: 'REGIME_FLIP_DETECTED'; readonly snapshotStale: boolean }
   | { readonly type: 'SNAPSHOT_STALE' }
@@ -248,6 +250,9 @@ export const jevPositionManagementMachine = setup({
     assignXenonPhaseCloseExit: assign({
       exitReason: 'P2_EXIT',
     }),
+    assignUnmatchedOpeningExit: assign({
+      exitReason: 'XENON_UNMATCHED_OPENING',
+    }),
     assignXenonRebalanceExit: assign({
       exitReason: 'F3_W1B_DROP',
     }),
@@ -294,6 +299,7 @@ export const jevPositionManagementMachine = setup({
         PROTECTIVE_STOP_CROSSED: { target: 'ExitRequired', actions: 'assignProtectiveStopExit' },
         PROFIT_TARGET_CROSSED: { target: 'ExitRequired', actions: 'assignProfitTargetExit' },
         XENON_PHASE_CLOSE_DUE: { target: 'ExitRequired', actions: 'assignXenonPhaseCloseExit' },
+        XENON_UNMATCHED_OPENING: { target: 'ExitRequired', actions: 'assignUnmatchedOpeningExit' },
         XENON_REBALANCE_TRIGGERED: { target: 'ExitRequired', actions: 'assignXenonRebalanceExit' },
         REGIME_FLIP_DETECTED: [
           { target: 'ExitRequired', guard: 'isFreshSnapshotForRegimeFlip', actions: 'assignRegimeFlipExit' },

@@ -12,6 +12,7 @@ import {
   matchesQualifyingJevProtocolIdentity,
   retainedMorningV59Document,
   retainedRollingV59Document,
+  retainedVetoV59Document,
 } from './protocol'
 import {
   hasBoxChartProtocol,
@@ -61,6 +62,8 @@ import {
   compositeQuestionPolicyHash,
   morningV59EquityPolicyHash,
   retainedVerifiedStopQuestionPolicyHash,
+  usesReconciledXenonBaskets,
+  usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
   verifiedStopQuestionPolicyHash,
@@ -109,7 +112,7 @@ describe('jevProtocolRegistry', () => {
     expect(v57EquityPolicyHash).toBe('f2428284d746b4f3459a99cbfc079b0ea387bbe44c4e72c8132af20304acfbf2')
     expect(v58EquityPolicyHash).toBe('206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c')
     expect(morningV59EquityPolicyHash).toBe('642be0d56a5c8a2080d7dc3482a95297c0c725b92270c21075a59bfcf67a9790')
-    expect(v59EquityPolicyHash).toBe('a1bd657e426ec3752d5575b1e3360bd29722c9c5c53278c4cdeb97eaf82f17a8')
+    expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
     expect(compositeQuestionPolicyHash).toBe('0b28051c29713ed9ede1e61fe5e58b981b66f130624c83c738dc2732e7ee484d')
     expect(retainedVerifiedStopQuestionPolicyHash).toBe(
       'f799695ed266bcd122cc8ef7a476bbc9a78c38ca62c8453781dbbbd68a1d8682',
@@ -122,7 +125,7 @@ describe('jevProtocolRegistry', () => {
       'f1ec5f74f0bb27bf231862177dd52d8977f8be0666668cbb739bb296cd929d40',
     )
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
-      '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7',
+      'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     )
   })
 
@@ -219,6 +222,16 @@ describe('jevProtocolRegistry', () => {
       matchesQualifyingJevProtocolIdentity(rolling, 'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c'),
     ).toBe(true)
     expect(matchesQualifyingJevProtocolIdentity(rolling, candidateJevProtocolV59Identity.protocolHash)).toBe(false)
+    const veto = Result.getOrThrow(decodeJevProtocol(retainedVetoV59Document))
+    expect(
+      recordedJevProtocolIdentityMatches(veto, '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7'),
+    ).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(veto, candidateJevProtocolV59Identity.protocolHash)).toBe(false)
+    expect(usesXenonVetoes(rolling)).toBe(false)
+    expect(usesXenonVetoes(veto)).toBe(true)
+    expect(usesReconciledXenonBaskets(veto)).toBe(false)
+    expect(usesXenonVetoes(candidateJevProtocolV59Document)).toBe(true)
+    expect(usesReconciledXenonBaskets(candidateJevProtocolV59Document)).toBe(true)
     const decodedV59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
     expect(matchesQualifyingJevProtocolIdentity(decodedV59, candidateJevProtocolV59Identity.protocolHash)).toBe(true)
 

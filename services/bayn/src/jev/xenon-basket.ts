@@ -1,5 +1,5 @@
 import { Result } from 'effect'
-import { v59EquityPolicyHash } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -14,6 +14,7 @@ import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
+type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
 
 export const fundV59Order = (
   observation: XenonFundingObservation,
@@ -60,80 +61,68 @@ export const selectFundedXenonBasket = (
       const qty = BigInt(position.quantityAtoms)
       if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
     }
-    const decisionsBySymbol: Record<string, V59XenonFilterDecision> = {}
+    const reconciled = usesReconciledXenonBaskets(observation.protocol)
+    const admission = usesXenonVetoes(observation.protocol) ? 'VETO_ONLY' : 'CONVICTION'
+    const decisionsBySymbol: Record<string, BasketLegDecision> = {}
+    // A leg excluded by the planner before inference has no Jev verdict to reject.
+    const orders = reconciled
+      ? plan.fullOriginatingOrders.filter(({ symbol }) => filledSet.has(symbol) || contextBySymbol.has(symbol))
+      : plan.fullOriginatingOrders
 
-    for (const order of plan.fullOriginatingOrders) {
+    for (const order of orders) {
       if (order.action !== 'ENTER') continue
-      const { tag } = order
-      if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) {
-        decisionsBySymbol[order.symbol] = {
-          symbol: order.symbol,
-          tag,
-          side: order.side,
-          admitted: true,
-          rejectionReason: null,
-          tier: 'STANDARD_CONVICTION',
-          catalystBand: 'YES',
-          excursionBand: 'YES',
-          redFlagBand: 'NO',
-          maxRedFlagMicros: 0n,
-          maxScoreLowerTailMicros: 0n,
-          compositeQualityMicros: 1_000_000n,
+      const { symbol, tag } = order
+      const held = heldDirectionBySymbol.get(symbol)
+      if (reconciled) {
+        // A broker position can only complete this basket with a matching fill from this window.
+        if (held !== undefined || filledSet.has(symbol)) {
+          if (held !== order.side || !filledSet.has(symbol)) return { entryPlanRejections, selected: [] }
+          continue
         }
+      } else if (filledSet.has(symbol) || held === order.side) {
+        // Retained protocols ranked held legs as perfect scores.
+        decisionsBySymbol[symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
         continue
       }
-      const failClosed = (): V59XenonFilterDecision => ({
-        symbol: order.symbol,
-        tag,
-        side: order.side,
-        admitted: false,
-        rejectionReason: 'FAIL_CLOSED_API_ERROR',
-        tier: null,
-        catalystBand: 'NO',
-        excursionBand: 'NO',
-        redFlagBand: 'YES',
-        maxRedFlagMicros: 1_000_000n,
-        maxScoreLowerTailMicros: 1_000_000n,
-        compositeQualityMicros: 0n,
-      })
-      const inf = lookup(order.symbol)
+      const inf = lookup(symbol)
       if (inf === undefined) {
-        decisionsBySymbol[order.symbol] = failClosed()
-        entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+        entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({
-        admission:
-          'equityPolicyHash' in observation.protocol && observation.protocol.equityPolicyHash === v59EquityPolicyHash
-            ? 'VETO_ONLY'
-            : 'CONVICTION',
+        admission,
         request: inf.request,
         rawResponse: inf.rawResponse,
-        symbol: order.symbol,
+        symbol,
         tag,
         side: order.side,
       })
-      decisionsBySymbol[order.symbol] = filterDecision
-      if (!filterDecision.admitted) entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      decisionsBySymbol[symbol] = filterDecision
+      if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
-    const basket = applyV59BasketHedgePolicy({
-      orders: plan.fullOriginatingOrders,
-      decisionsBySymbol,
-      mode: 'STRICT_HEDGE_PRESERVING',
-      equityMicros,
-    })
-    for (const symbol of Object.keys(basket.droppedReasons)) {
-      entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+    const selectBasket = () =>
+      applyV59BasketHedgePolicy({
+        orders,
+        decisionsBySymbol,
+        mode: 'STRICT_HEDGE_PRESERVING',
+        equityMicros,
+        ...(reconciled ? { reconciledFills: filledSet } : {}),
+      })
+    const basket = selectBasket()
+    if (!reconciled) {
+      // Historical receipts recorded provisional exclusions before re-ranking unfunded legs.
+      for (const symbol of Object.keys(basket.droppedReasons)) {
+        entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
     }
 
     // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
     // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
     // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
-    const postFundingDecisions: Record<string, V59XenonFilterDecision> = { ...decisionsBySymbol }
     const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
     let finalBasket = basket
-    for (let iteration = 0; iteration <= plan.fullOriginatingOrders.length; iteration++) {
+    for (let iteration = 0; iteration <= orders.length; iteration++) {
       let changed = false
       for (const order of finalBasket.admittedOrders) {
         if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
@@ -145,29 +134,19 @@ export const selectFundedXenonBasket = (
           changed = true
           fundedBySymbol.delete(order.symbol)
           entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
-          const prev = postFundingDecisions[order.symbol]
-          if (prev !== undefined) {
-            postFundingDecisions[order.symbol] = {
-              ...prev,
-              admitted: false,
-              rejectionReason: 'THESIS_UNSUPPORTED',
-              tier: null,
-            }
-          }
+          delete decisionsBySymbol[order.symbol]
         } else {
           fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded })
         }
       }
       if (!changed) break
-      finalBasket = applyV59BasketHedgePolicy({
-        orders: plan.fullOriginatingOrders,
-        decisionsBySymbol: postFundingDecisions,
-        mode: 'STRICT_HEDGE_PRESERVING',
-        equityMicros,
-      })
+      finalBasket = selectBasket()
     }
     for (const symbol of Object.keys(finalBasket.droppedReasons)) {
-      entryPlanRejections[symbol] ??= 'NO_FUNDED_CANDIDATES'
+      if (reconciled && !contextBySymbol.has(symbol)) continue
+      entryPlanRejections[symbol] ??= Object.hasOwn(basket.droppedReasons, symbol)
+        ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+        : 'NO_FUNDED_CANDIDATES'
     }
 
     for (const order of finalBasket.admittedOrders) {

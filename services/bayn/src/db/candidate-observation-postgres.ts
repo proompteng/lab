@@ -6,7 +6,11 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
-import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
+import {
+  CandidateObservationStore,
+  type CandidateObservation,
+  type XenonWindowRead,
+} from '../observe-composition/candidate-observation'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -20,7 +24,14 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from './jsonb-paths'
-import { candidateJevProtocolV58Identity, jevBehaviorHash } from '../jev/protocol'
+import {
+  candidateJevProtocolV58Identity,
+  candidateJevProtocolV59Identity,
+  jevBehaviorHash,
+  matchesQualifyingJevProtocolIdentity,
+} from '../jev/protocol'
+import { isJevProtocolV59 } from '../jev/protocol-features'
+import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
   decodeIntradayAlphaPolicy,
@@ -193,76 +204,83 @@ export const latestJevObservationWindowQuery = (
       `
 }
 
-export interface ReadXenonWindowInput {
-  readonly cycleId: string
-  readonly rangeEndAt: string
-  readonly strategyProtocolHash?: string
-  readonly graceWindowEndAt?: string
-  readonly rangeEndAtWindow?: {
-    readonly startAt: string
-    readonly endAt: string
-  }
-}
+// A cancel request can race a fill. Require the terminal ledger outcome, recovered broker
+// identity and final zero-fill order tree before removing a failed attempt from the basket.
+const confirmedUnfilledCancellation = (sql: PgClient.PgClient) => sql`
+  c.state = 'COMPLETED' AND entry.state = 'TERMINAL' AND entry.terminal_outcome = 'CANCELED'
+  AND jsonb_array_length(${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}) = 1
+  AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id)
+  AND EXISTS (
+    WITH latest AS (
+      SELECT DISTINCT ON (o.broker_order_id) o.*
+      FROM orders o JOIN broker_events e USING (event_id)
+      WHERE o.intent_id = entry.intent_id AND o.account_id = entry.account_id AND e.account_id = entry.account_id
+      ORDER BY o.broker_order_id, o.broker_updated_at COLLATE "C" DESC,
+        e.source_sequence DESC, e.event_id COLLATE "C" DESC
+    )
+    SELECT 1 FROM latest root
+    WHERE root.parent_broker_order_id IS NULL AND root.client_order_id = entry.client_order_id
+      AND root.symbol = entry.symbol AND root.side = entry.side AND root.quantity_atoms = entry.quantity_atoms
+      AND (SELECT m.event_type IN ('SUBMIT_ACCEPTED','RECOVERY_FOUND') AND m.broker_order_id = root.broker_order_id
+           FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'SUBMIT'
+           ORDER BY m.sequence DESC LIMIT 1)
+      AND (SELECT m.event_type = 'RECOVERY_FOUND' AND m.broker_order_id = root.broker_order_id
+           FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'CANCEL'
+           ORDER BY m.sequence DESC LIMIT 1)
+      AND NOT EXISTS (
+        SELECT 1 FROM latest leg WHERE (
+          leg.status = 'CANCELED' AND leg.filled_quantity_atoms = 0 AND leg.symbol = root.symbol
+          AND (leg.broker_order_id = root.broker_order_id OR leg.parent_broker_order_id = root.broker_order_id)
+        ) IS NOT TRUE
+      )
+  )
+`
 
-export const readXenonWindowQuery = (sql: PgClient.PgClient, input: ReadXenonWindowInput) => {
-  const protocolHash = input.strategyProtocolHash ?? candidateJevProtocolV58Identity.protocolHash
-  const windowStartAt = input.rangeEndAtWindow?.startAt ?? input.rangeEndAt
-  const windowEndAt = input.rangeEndAtWindow?.endAt ?? input.graceWindowEndAt ?? windowStartAt
-  const startMs = Date.parse(windowStartAt)
-  const endMs = Date.parse(windowEndAt)
-  const windowFilter =
-    endMs > startMs
-      ? sql`
-          AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) <= interval '2 minutes'
-          AND (${windowEndAt}::timestamptz - ${windowStartAt}::timestamptz) >= interval '0 seconds'
-          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} >= ${windowStartAt}::timestamptz
-          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} <= ${windowEndAt}::timestamptz
-          AND ${windowStartAt}::timestamptz -
-              ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} IN (
-                interval '2 minutes',
-                interval '30 minutes',
-                interval '181 minutes'
-              )
-        `
-      : sql`
-          AND ${jsonbText('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} = ${windowStartAt}
-          AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} -
-              ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} IN (
-                interval '2 minutes',
-                interval '30 minutes',
-                interval '181 minutes'
-              )
-        `
-  return sql`
+const readXenonWindowQuery = (
+  sql: PgClient.PgClient,
+  { cycleId, session }: XenonWindowRead,
+  protocolHash: string,
+  window: NonNullable<ReturnType<typeof xenonEntryWindow>>,
+) => sql`
     SELECT c.cycle_id AS "cycleId", ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)} AS "authorityGenerationHash",
-      entry.symbol,
+      (${confirmedUnfilledCancellation(sql)}) IS TRUE AS "canceledUnfilled",
+      CASE WHEN c.state = 'ACTIVE' AND entry.state = 'TERMINAL'
+        AND entry.terminal_outcome IN ('FILLED', 'CANCELED', 'EXPIRED')
+        AND EXISTS (
+          SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
+            AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0
+        ) THEN entry.symbol END AS symbol,
       ARRAY(
         SELECT i.intent_id FROM intents i
         WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
+          AND i.authority_generation_hash = entry.authority_generation_hash
           AND (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket')
                OR ${jsonbText('i.protection', ProtectionJsonbPaths.entryDecisionHash)} = c.decision_hash)
       ) AS "protectionIntentIds"
     FROM intraday_candidate_observations o
     JOIN autonomous_cycles c ON c.cycle_id = o.cycle_id
+    JOIN autonomous_cycles current ON current.cycle_id = ${cycleId}
+      AND current.execution_session_date = ${session.date}
+      AND current.execution_open_at = ${session.openAt} AND current.execution_close_at = ${session.closeAt}
     LEFT JOIN autonomous_cycle_shadow_decisions d
       ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
-      AND c.state = 'ACTIVE' AND ${jsonbText('d.document', DecisionDocumentPaths.mode)} = 'PAPER'
+      AND c.execution_open_at = current.execution_open_at AND c.execution_close_at = current.execution_close_at
+      AND c.execution_session_date = current.execution_session_date
+      AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} = current.execution_open_at
+      AND ${jsonbText('d.document', DecisionDocumentPaths.mode)} = 'PAPER'
       AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationHash)} = o.content_hash
     LEFT JOIN intents entry
       ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
       AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? entry.intent_id
       AND entry.symbol = ${jsonbText('d.document', DecisionDocumentPaths.strategyFirstSelectedSymbol)}
       AND entry.authority_generation_hash = ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)}
-      AND EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
-                   AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0)
-    WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, input.cycleId)}))
+    WHERE o.cycle_id = ANY(ARRAY(${entryWindowCycleIds(sql, cycleId)}))
       AND c.strategy_protocol_hash = ${protocolHash}
       AND ${jsonbText('o.payload', ObservationPayloadPaths.schemaVersion)} = 'bayn.jev-observation.v1'
       AND ${jsonbText('o.payload', ObservationPayloadPaths.portfolioPurpose)} = 'ENTRY'
-      ${windowFilter}
+      AND ${jsonbText('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} BETWEEN ${window.startAt} AND ${window.endAt}
     ORDER BY c.cycle_id
   `
-}
 
 export const makeCandidateObservationStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -285,34 +303,36 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
           }),
         ),
       ),
-    readXenonWindow: (input: ReadXenonWindowInput) =>
+    readXenonWindow: (input: XenonWindowRead) =>
       Effect.gen(function* () {
-        const windowStartAt = input.rangeEndAtWindow?.startAt ?? input.rangeEndAt
-        const windowEndAt = input.rangeEndAtWindow?.endAt ?? input.graceWindowEndAt ?? windowStartAt
-        const startMs = Date.parse(windowStartAt)
-        const endMs = Date.parse(windowEndAt)
-        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs || endMs - startMs > 2 * 60_000) {
-          return null
-        }
+        const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
+        if (window === null) return null
+        const { protocolHash } = isJevProtocolV59(input.protocol)
+          ? candidateJevProtocolV59Identity
+          : candidateJevProtocolV58Identity
+        if (!matchesQualifyingJevProtocolIdentity(input.protocol, protocolHash)) return null
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(
             Schema.Struct({
               cycleId: Sha256Schema,
               authorityGenerationHash: Sha256Schema,
               symbol: Schema.NullOr(SymbolSchema),
+              canceledUnfilled: Schema.Boolean,
               protectionIntentIds: Schema.Array(Sha256Schema),
             }),
           ),
           strictParseOptions,
-        )(yield* readXenonWindowQuery(sql, input))
-        const fills = rows.flatMap((row) =>
-          row.symbol === null || row.protectionIntentIds.length === 0 ? [] : [{ ...row, symbol: row.symbol }],
-        )
-        return fills.length > 0 &&
-          fills.length === rows.length &&
-          new Set(fills.map((fill) => fill.symbol)).size === fills.length
-          ? fills
-          : null
+        )(yield* readXenonWindowQuery(sql, input, protocolHash, window))
+        if (rows.length === 0) return null
+        const authority = input.authorityGenerationHash ?? rows[0]?.authorityGenerationHash
+        const fills = []
+        for (const { canceledUnfilled, symbol, ...row } of rows) {
+          if (row.authorityGenerationHash !== authority) return null
+          if (canceledUnfilled) continue
+          if (symbol === null || row.protectionIntentIds.length === 0) return null
+          fills.push({ ...row, symbol })
+        }
+        return new Set(fills.map((fill) => fill.symbol)).size === fills.length ? fills : null
       }).pipe(
         Effect.mapError((cause) =>
           operationalError({

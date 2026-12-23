@@ -1281,6 +1281,7 @@ stateDiagram-v2
     EvaluatingExit --> ExitRequired: PROTECTIVE_STOP_CROSSED / assignProtectiveStopExit
     EvaluatingExit --> ExitRequired: PROFIT_TARGET_CROSSED / assignProfitTargetExit
     EvaluatingExit --> ExitRequired: XENON_PHASE_CLOSE_DUE / assignXenonPhaseCloseExit
+    EvaluatingExit --> ExitRequired: XENON_UNMATCHED_OPENING / assignUnmatchedOpeningExit
     EvaluatingExit --> ExitRequired: XENON_REBALANCE_TRIGGERED / assignXenonRebalanceExit
     EvaluatingExit --> ExitRequired: REGIME_FLIP_DETECTED [isFreshSnapshotForRegimeFlip] / assignRegimeFlipExit
     EvaluatingExit --> WaitingSnapshotStale: REGIME_FLIP_DETECTED [isStaleSnapshotForRegimeFlip] / assignSnapshotStale

@@ -1749,6 +1749,7 @@ chart(jevPositionManagementMachine, {
     { type: 'PROTECTIVE_STOP_CROSSED' },
     { type: 'PROFIT_TARGET_CROSSED' },
     { type: 'XENON_PHASE_CLOSE_DUE' },
+    { type: 'XENON_UNMATCHED_OPENING' },
     { type: 'XENON_REBALANCE_TRIGGERED' },
     ...bools.map((snapshotStale) => ({ type: 'REGIME_FLIP_DETECTED' as const, snapshotStale })),
     { type: 'SNAPSHOT_STALE' },
