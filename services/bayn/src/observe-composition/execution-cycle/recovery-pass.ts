@@ -13,7 +13,7 @@ import { executionMandateFailureRestrictionPrefix } from '../../execution/mandat
 import { WriterFence } from '../../execution/writer-fence'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
-import { isIntradayAlphaRuntime, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
+import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
 import { currentUtcInstant } from '../../time'
 import { protectedAccountAdmission } from '../account-admission'
 import {
@@ -378,13 +378,7 @@ export const runRecoveryFirstCyclePass = (
         return earliestWakeResult === undefined ? selected : mergeEarliestHeldTiming(selected, earliestWakeResult)
       }
     }
-    const maxConcurrentBound = isIntradayAlphaRuntime(input.strategy)
-      ? Number.POSITIVE_INFINITY
-      : strategyTradingProtocol(input.strategy).maximumPositions
-    const concurrentMode =
-      boundCycles.length > 0 &&
-      supportsConcurrentDisjointPositions(input.strategy) &&
-      boundCycles.length < maxConcurrentBound
+    const concurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
     const selectionObservedAt = yield* currentUtcInstant
     const unboundSelection = selectUnboundCycleCandidate({
       unboundCycles,

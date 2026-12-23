@@ -26,3 +26,8 @@ strategy, account, policy and exchange-calendar lineage. A consumed window retai
 `SIGNAL_WINDOW_OBSERVED` readiness and the next protocol due time; the controller wakes once at that known boundary.
 This timing evidence does not prove market rows have arrived or complete scheduled decision work. The new decision
 still verifies source availability, deduplication and all original risk deadlines. Existing cycle leases are never reset.
+
+The status reader reports the full unfinished cycle count. For strategies that allow disjoint positions, a protected
+holding can coexist with the newest entry attempt. The reader verifies the configured limit, session, account,
+protocol, authority generation and distinct symbols before evaluating the usual mutation, reconciliation and
+deadline checks. Conflicting or unverified cycles still report `MULTIPLE_UNFINISHED_CYCLES`.
