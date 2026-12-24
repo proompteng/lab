@@ -524,7 +524,7 @@ spec:
             - name: AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID
               value: agents-shell-gemini
             - name: AGENTS_SHELL_CIMD_TRUSTED_DOMAINS
-              value: "*.google.com,*.googleusercontent.com,*.openai.com,*.chatgpt.com,*.claude.ai,*.anthropic.com,*.cursor.com,*.cursor.sh,*.visualstudio.com,*.vscode.dev,*.github.com,*.proompteng.ai,*.modelcontextprotocol.io"
+              value: "*.google.com,*.googleusercontent.com,*.openai.com,*.chatgpt.com,*.claude.ai,*.anthropic.com,*.cursor.com,*.cursor.sh,*.visualstudio.com,*.vscode.dev,*.github.com,*.proompteng.ai,*.modelcontextprotocol.io,*.meta.ai,*.meta.com"
             - name: AGENTS_SHELL_LOCAL_OFFLINE_USERNAMES
               value: admin
             - name: AGENTS_SHELL_LOCAL_OFFLINE_EMAILS
