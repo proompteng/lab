@@ -1,5 +1,4 @@
-import { Effect, Exit, Ref, Semaphore } from 'effect'
-import { getNextSnapshot, setup, type SnapshotFrom } from 'xstate'
+import { Effect, Ref, Semaphore } from 'effect'
 import type { CycleRunnerError } from '../cycle/runner/model'
 
 import {
@@ -14,84 +13,6 @@ import type { RecoveryFirstCycleAdvance, RecoveryFirstCycleDriver } from '../obs
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { runRestateAdvanceWithinTimeout } from '../observe-composition/recovery-driver'
-
-export type RuntimeAuthorityDriverEvent =
-  | { readonly type: 'AUTHORITY_CHANGED' }
-  | { readonly type: 'HOLD_CONFIRMED' }
-  | { readonly type: 'RESTRICTED_OR_CHANGED' }
-  | { readonly type: 'HELD' }
-  | { readonly type: 'CONTINUE' }
-  | { readonly type: 'BEGIN_SETTLEMENT' }
-  | { readonly type: 'SETTLED_AND_ROLLED_OVER' }
-  | { readonly type: 'SETTLEMENT_WAITING' }
-  | { readonly type: 'REARM' }
-  | { readonly type: 'BOUND_OBSERVE_HELD' }
-  | { readonly type: 'BOUND_OBSERVE_ACTIVE' }
-  | { readonly type: 'BOUND_EXECUTION_MUTATION' }
-  | { readonly type: 'BOUND_EXECUTION_CLOSE_ONLY' }
-  | { readonly type: 'REBIND_FAILED' }
-  | { readonly type: 'REARMED_EXECUTION_MUTATION' }
-  | { readonly type: 'DEFERRED_CLOSE_ONLY' }
-  | { readonly type: 'REARM_FAILED' }
-
-export const runtimeAuthorityDriverMachine = setup({
-  types: { events: {} as RuntimeAuthorityDriverEvent },
-}).createMachine({
-  id: 'runtimeAuthorityDriver',
-  initial: 'Rebinding',
-  states: {
-    ObserveHeld: {
-      on: {
-        AUTHORITY_CHANGED: 'Rebinding',
-        HOLD_CONFIRMED: 'ObserveHeld',
-      },
-    },
-    ObserveActive: {
-      on: {
-        AUTHORITY_CHANGED: 'Rebinding',
-        REARM: 'Rearming',
-      },
-    },
-    ExecutionMutation: {
-      on: {
-        RESTRICTED_OR_CHANGED: 'Rebinding',
-        HELD: 'ExecutionMutation',
-        CONTINUE: 'ExecutionMutation',
-      },
-    },
-    ExecutionCloseOnly: {
-      on: {
-        BEGIN_SETTLEMENT: 'SettlingTerminalGeneration',
-        AUTHORITY_CHANGED: 'Rebinding',
-        HELD: 'ExecutionCloseOnly',
-      },
-    },
-    SettlingTerminalGeneration: {
-      on: {
-        SETTLED_AND_ROLLED_OVER: 'Rebinding',
-        SETTLEMENT_WAITING: 'ExecutionCloseOnly',
-        HELD: 'ExecutionCloseOnly',
-      },
-    },
-    Rebinding: {
-      on: {
-        REARM: 'Rearming',
-        BOUND_OBSERVE_HELD: 'ObserveHeld',
-        BOUND_OBSERVE_ACTIVE: 'ObserveActive',
-        BOUND_EXECUTION_MUTATION: 'ExecutionMutation',
-        BOUND_EXECUTION_CLOSE_ONLY: 'ExecutionCloseOnly',
-        REBIND_FAILED: 'Rebinding',
-      },
-    },
-    Rearming: {
-      on: {
-        REARMED_EXECUTION_MUTATION: 'ExecutionMutation',
-        DEFERRED_CLOSE_ONLY: 'ExecutionCloseOnly',
-        REARM_FAILED: 'Rebinding',
-      },
-    },
-  },
-})
 
 interface HeldObserveCycleInput {
   readonly authority: AuthorityState
@@ -112,11 +33,7 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
         message: 'reconciliation-only initialization requires held OBSERVE authority',
         retryable: false,
       })
-    const driverState = yield* Ref.make<SnapshotFrom<typeof runtimeAuthorityDriverMachine>>(
-      runtimeAuthorityDriverMachine.resolveState({ value: 'ObserveHeld' }),
-    )
-    const transition = (event: RuntimeAuthorityDriverEvent) =>
-      Ref.updateAndGet(driverState, (current) => getNextSnapshot(runtimeAuthorityDriverMachine, current, event))
+    const rebindNeeded = yield* Ref.make(false)
     const permit = yield* Semaphore.make(1)
     const matches = (authority: AuthorityState): boolean =>
       executionAuthorityDisposition(authority) === 'ObserveHeld' &&
@@ -131,17 +48,15 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
     >(
       permit,
       Effect.gen(function* () {
-        let rebind = (yield* Ref.get(driverState)).matches('Rebinding')
+        let rebind = yield* Ref.get(rebindNeeded)
         if (!matches(yield* input.readAuthority)) {
-          yield* transition({ type: 'AUTHORITY_CHANGED' })
+          yield* Ref.set(rebindNeeded, true)
           rebind = true
         } else {
           yield* input.reconcile.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
           if (!matches(yield* input.readAuthority)) {
-            yield* transition({ type: 'AUTHORITY_CHANGED' })
+            yield* Ref.set(rebindNeeded, true)
             rebind = true
-          } else {
-            yield* transition({ type: 'HOLD_CONFIRMED' })
           }
         }
         const observedAt = yield* currentUtcInstant
@@ -171,7 +86,7 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
         onTimeout: (error: CycleRunnerError) => Effect.fail(error),
         nextDelayMs: input.reconciliationIntervalMs,
       } satisfies RecoveryFirstCycleDriver<never, CycleRunnerError | OperationalError>,
-      needsRebind: Ref.get(driverState).pipe(Effect.map((state) => state.matches('Rebinding'))),
+      needsRebind: Ref.get(rebindNeeded),
     }
   })
 
@@ -185,12 +100,7 @@ interface GenerationCycleInput {
 
 export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver: RecoveryFirstCycleDriver<R>) =>
   Effect.gen(function* () {
-    const initialState = input.mode === 'Mutation' ? 'ExecutionMutation' : 'ExecutionCloseOnly'
-    const driverState = yield* Ref.make<SnapshotFrom<typeof runtimeAuthorityDriverMachine>>(
-      runtimeAuthorityDriverMachine.resolveState({ value: initialState }),
-    )
-    const transition = (event: RuntimeAuthorityDriverEvent) =>
-      Ref.updateAndGet(driverState, (current) => getNextSnapshot(runtimeAuthorityDriverMachine, current, event))
+    const rebindNeeded = yield* Ref.make(false)
     const permit = yield* Semaphore.make(1)
     const authorityReadBudgetMs = Math.max(1, Math.min(5_000, Math.floor(driver.timeoutMs / 6)))
     const readAuthority = input.readAuthority.pipe(
@@ -215,11 +125,8 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
       if (disposition === 'ExecutionClear') return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
       return 'Hold'
     }
-    const requestRebind = transition({
-      type: input.mode === 'Mutation' ? 'RESTRICTED_OR_CHANGED' : 'AUTHORITY_CHANGED',
-    })
+    const requestRebind = Ref.set(rebindNeeded, true)
     const settle = Effect.gen(function* () {
-      yield* transition({ type: 'BEGIN_SETTLEMENT' })
       const recovery = yield* advanceRestrictedGenerationRecovery(
         Effect.void,
         input.settle.pipe(withObservedStage('bayn.execution.generation.settle')),
@@ -228,24 +135,10 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
       const step = recognizeRestrictedGenerationRebind(recovery, input.generationHash, authority.generationHash)
       const changed = step._tag !== 'Waiting'
       if (changed) {
-        yield* transition({ type: 'SETTLED_AND_ROLLED_OVER' })
-      } else if (disposition(authority) === 'Hold') {
-        yield* transition({ type: 'HELD' })
-      } else {
-        yield* transition({ type: 'SETTLEMENT_WAITING' })
+        yield* requestRebind
       }
       return { authority, changed }
-    }).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Ref.update(driverState, (current) =>
-              current.matches('SettlingTerminalGeneration')
-                ? getNextSnapshot(runtimeAuthorityDriverMachine, current, { type: 'SETTLEMENT_WAITING' })
-                : current,
-            )
-          : Effect.void,
-      ),
-    )
+    })
     const advance = Effect.gen(function* () {
       let cycleInProgress = false
       return yield* runRestateAdvanceWithinTimeout<RecoveryFirstCycleAdvance, CycleRunnerError | OperationalError, R>(
@@ -255,7 +148,6 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
           if (before !== 'Continue') {
             if (before === 'Rebind') yield* requestRebind
             else {
-              yield* transition({ type: 'HELD' })
               yield* input.reconcileWhenHeld.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
             }
             return {
@@ -297,7 +189,6 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
           const after = disposition(yield* readAuthority)
           if (after === 'Rebind') yield* requestRebind
           else if (after === 'Continue' && input.mode === 'CloseOnly' && advanced.result !== undefined) yield* settle
-          else if (input.mode === 'Mutation') yield* transition({ type: after === 'Hold' ? 'HELD' : 'CONTINUE' })
           return advanced
         }),
         driver.timeoutMs,
@@ -310,7 +201,7 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
         ...driver,
         advance,
       } satisfies RecoveryFirstCycleDriver<R, CycleRunnerError | OperationalError>,
-      needsRebind: Ref.get(driverState).pipe(Effect.map((state) => state.matches('Rebinding'))),
+      needsRebind: Ref.get(rebindNeeded),
     }
   })
 
@@ -333,9 +224,6 @@ export const makeRebindingCycleDriver = <R, R2>(
 ) =>
   Effect.gen(function* () {
     let current = initial
-    const rebindState = yield* Ref.make<SnapshotFrom<typeof runtimeAuthorityDriverMachine>>(
-      runtimeAuthorityDriverMachine.resolveState({ value: 'ObserveActive' }),
-    )
     const permit = yield* Semaphore.make(1)
     return {
       get nextDelayMs() {
@@ -345,21 +233,7 @@ export const makeRebindingCycleDriver = <R, R2>(
         runPass(
           Effect.gen(function* () {
             if (yield* current.needsRebind) {
-              yield* Ref.update(rebindState, (state) =>
-                getNextSnapshot(runtimeAuthorityDriverMachine, state, { type: 'AUTHORITY_CHANGED' }),
-              )
-              const next = yield* prepareNext.pipe(
-                Effect.onExit((exit) =>
-                  Exit.isFailure(exit)
-                    ? Ref.update(rebindState, (state) =>
-                        getNextSnapshot(runtimeAuthorityDriverMachine, state, { type: 'REBIND_FAILED' }),
-                      )
-                    : Ref.update(rebindState, (state) =>
-                        getNextSnapshot(runtimeAuthorityDriverMachine, state, { type: 'BOUND_OBSERVE_ACTIVE' }),
-                      ),
-                ),
-              )
-              current = next
+              current = yield* prepareNext
             }
             return yield* current.driver.advance
           }),

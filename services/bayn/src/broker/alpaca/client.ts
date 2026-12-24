@@ -1,6 +1,5 @@
 import { Cause, Clock, Context, Data, Effect, Redacted, Result, Schema } from 'effect'
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
-import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
 import { withObservedStage } from '../../telemetry'
@@ -155,48 +154,6 @@ const nestedLegMatchesPatchResponse = (patchOrder: Order, nestedOrder: Order): b
   nestedOrder.stopPriceMicros === patchOrder.stopPriceMicros &&
   nestedOrder.limitPriceMicros === patchOrder.limitPriceMicros &&
   nestedOrder.replaces === patchOrder.replaces
-
-type StopReplaceTransactionEvent =
-  | { readonly type: 'REQUEST_VALID' }
-  | { readonly type: 'PATCH_ACCEPTED' }
-  | { readonly type: 'READBACK_COMPLETED' }
-  | { readonly type: 'LINEAGE_VERIFIED' }
-  | { readonly type: 'FAILED' }
-
-export const stopReplaceTransactionMachine = setup({
-  types: { events: {} as StopReplaceTransactionEvent },
-}).createMachine({
-  id: 'stopReplaceTransaction',
-  initial: 'ValidatingRequest',
-  states: {
-    ValidatingRequest: {
-      on: {
-        REQUEST_VALID: 'PatchingStop',
-        FAILED: 'Failed',
-      },
-    },
-    PatchingStop: {
-      on: {
-        PATCH_ACCEPTED: 'ReadingBackLineage',
-        FAILED: 'Failed',
-      },
-    },
-    ReadingBackLineage: {
-      on: {
-        READBACK_COMPLETED: 'VerifyingLineage',
-        FAILED: 'Failed',
-      },
-    },
-    VerifyingLineage: {
-      on: {
-        LINEAGE_VERIFIED: 'Replaced',
-        FAILED: 'Failed',
-      },
-    },
-    Replaced: { type: 'final' },
-    Failed: { type: 'final' },
-  },
-})
 
 const readOrderForLineage = (
   connection: BrokerConnection,
@@ -459,31 +416,22 @@ export const replaceOrder = (
     const secret = Redacted.value(connection.secret)
     const sensitiveValues = [key, secret]
     const timeoutMs = input.timeoutMs ?? connection.operationTimeoutMs
-    let state = initialTransition(stopReplaceTransactionMachine)[0]
-    const transition = (event: StopReplaceTransactionEvent) => {
-      state = getNextSnapshot(stopReplaceTransactionMachine, state, event)
-    }
-    const failTransition = <A>(effect: Effect.Effect<A, ReplaceOrderError>) =>
-      effect.pipe(Effect.tapError(() => Effect.sync(() => transition({ type: 'FAILED' }))))
 
-    const prepared = yield* failTransition(
-      Effect.fromResult(buildAtomicStopReplaceRequest(input.request)).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ReplaceOrderError({
-              kind: ReplaceOrderErrorKind.InvalidRequest,
-              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-              message: cause.message,
-              retryable: false,
-              sentToBroker: false,
-              cause: safeCause({ cause, sensitiveValues }),
-            }),
-        ),
+    const prepared = yield* Effect.fromResult(buildAtomicStopReplaceRequest(input.request)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.InvalidRequest,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: cause.message,
+            retryable: false,
+            sentToBroker: false,
+            cause: safeCause({ cause, sensitiveValues }),
+          }),
       ),
     )
 
     if (input.timeoutMs !== undefined && (!Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0)) {
-      transition({ type: 'FAILED' })
       return yield* new ReplaceOrderError({
         kind: ReplaceOrderErrorKind.InvalidRequest,
         recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
@@ -498,43 +446,13 @@ export const replaceOrder = (
 
     const parentBrokerOrderId = resolveParentBrokerOrderId(input)
     if (parentBrokerOrderId !== undefined) {
-      yield* failTransition(
-        Effect.fromResult(decodeOrderId(parentBrokerOrderId)).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidRequest,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'parentBrokerOrderId must be a valid Alpaca order UUID',
-                retryable: false,
-                sentToBroker: false,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        ),
-      )
-    }
-
-    const httpRequest = yield* failTransition(
-      HttpClientRequest.bodyJson(
-        HttpClientRequest.patch(replaceOrderUrl(connection, prepared.brokerOrderId), {
-          acceptJson: true,
-          headers: {
-            'APCA-API-KEY-ID': key,
-            'APCA-API-SECRET-KEY': secret,
-          },
-        }),
-        prepared.body,
-      ).pipe(
+      yield* Effect.fromResult(decodeOrderId(parentBrokerOrderId)).pipe(
         Effect.mapError(
           (cause) =>
             new ReplaceOrderError({
               kind: ReplaceOrderErrorKind.InvalidRequest,
               recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-              message: 'atomic stop-leg replace request body cannot be encoded as JSON',
+              message: 'parentBrokerOrderId must be a valid Alpaca order UUID',
               retryable: false,
               sentToBroker: false,
               brokerOrderId: prepared.brokerOrderId,
@@ -543,239 +461,260 @@ export const replaceOrder = (
               cause: safeCause({ cause, sensitiveValues }),
             }),
         ),
+      )
+    }
+
+    const httpRequest = yield* HttpClientRequest.bodyJson(
+      HttpClientRequest.patch(replaceOrderUrl(connection, prepared.brokerOrderId), {
+        acceptJson: true,
+        headers: {
+          'APCA-API-KEY-ID': key,
+          'APCA-API-SECRET-KEY': secret,
+        },
+      }),
+      prepared.body,
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.InvalidRequest,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: 'atomic stop-leg replace request body cannot be encoded as JSON',
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: prepared.brokerOrderId,
+            clientOrderId: prepared.clientOrderId,
+            requestHash: prepared.requestHash,
+            cause: safeCause({ cause, sensitiveValues }),
+          }),
       ),
     )
 
-    transition({ type: 'REQUEST_VALID' })
     const startedAtMs = yield* Clock.currentTimeMillis
     const deadlineAtMs = startedAtMs + timeoutMs
 
-    const patchResult = yield* failTransition(
-      Effect.gen(function* () {
-        const response = yield* client.execute(httpRequest).pipe(
-          withBrokerTransportDiagnostics('REPLACE'),
-          withObservedStage('bayn.alpaca.replace.headers', {
-            dependency: 'alpaca',
-            operation: 'REPLACE',
-            diagnosticOnly: true,
-          }),
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.RetryableTransport,
-                recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
-                message: 'Alpaca atomic stop-leg replace failed before a response was available',
-                retryable: true,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        const headers = yield* decodeResponseHeaders(response).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidResponse,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'Alpaca atomic stop-leg replace response headers are invalid',
-                retryable: false,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                status: response.status,
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        const bodyText = yield* response.text.pipe(
-          withObservedStage('bayn.alpaca.replace.body', {
-            dependency: 'alpaca',
-            operation: 'REPLACE',
-            diagnosticOnly: true,
-          }),
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.RetryableTransport,
-                recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
-                message: 'Alpaca atomic stop-leg replace response body could not be read',
-                retryable: true,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                status: response.status,
-                requestId: headers['x-request-id'],
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        const parsedJson = decodeJsonUnknown(bodyText)
-        const contentHash = yield* Effect.fromResult(hashRawBody(bodyText, parsedJson)).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidResponse,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'Alpaca atomic stop-leg replace response cannot be canonically hashed',
-                retryable: false,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                status: response.status,
-                requestId: headers['x-request-id'],
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        const observedAt = yield* currentUtcInstant
-        const evidence = yield* Effect.fromResult(
-          responseEvidenceResult(headers, response.status, contentHash, observedAt),
-        ).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidResponse,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'Alpaca atomic stop-leg replace rate-limit metadata is invalid',
-                retryable: false,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                status: response.status,
-                requestId: headers['x-request-id'],
-                contentHash,
-                observedAt,
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        yield* Effect.annotateCurrentSpan({
-          'broker.operation': 'REPLACE',
-          'broker.status': evidence.status,
-          'broker.request_id': evidence.requestId,
-          'broker.content_hash': evidence.contentHash,
-          'broker.replace.request_hash': prepared.requestHash,
-          ...(evidence.rateLimit?.remaining === undefined
-            ? {}
-            : { 'broker.ratelimit.remaining': evidence.rateLimit.remaining }),
-          ...(evidence.rateLimit?.reset === undefined ? {} : { 'broker.ratelimit.reset': evidence.rateLimit.reset }),
-        })
-
-        if (response.status !== 200) {
-          const classification = classifyStopReplaceHttpFailure(response.status, bodyText)
-          const retryNotBefore =
-            response.status === 429
-              ? utcInstantFromEpochMillis(brokerReadBackoffUntil(response, yield* Clock.currentTimeMillis))
-              : undefined
-          return yield* new ReplaceOrderError({
-            kind: errorKindForHttpClassification(classification),
-            recoveryAction: classification.action,
-            message: classification.message,
-            retryable: classification.retryable,
-            sentToBroker: true,
-            brokerOrderId: prepared.brokerOrderId,
-            clientOrderId: prepared.clientOrderId,
-            requestHash: prepared.requestHash,
-            ...evidenceFields(evidence),
-            ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
-            httpFailure: classification,
-          })
-        }
-
-        if (Result.isFailure(parsedJson)) {
-          return yield* new ReplaceOrderError({
-            kind: ReplaceOrderErrorKind.InvalidResponse,
-            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-            message: 'Alpaca atomic stop-leg replace 200 response body is not valid JSON',
-            retryable: false,
-            sentToBroker: true,
-            brokerOrderId: prepared.brokerOrderId,
-            clientOrderId: prepared.clientOrderId,
-            requestHash: prepared.requestHash,
-            ...evidenceFields(evidence),
-            cause: safeCause({ cause: parsedJson.failure, sensitiveValues }),
-          })
-        }
-
-        const decodedOrder = yield* Effect.fromResult(decodeOrder(parsedJson.success)).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidResponse,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'Alpaca atomic stop-leg replace response does not match the order schema',
-                retryable: false,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                ...evidenceFields(evidence),
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        const replacementOrder = yield* Effect.fromResult(
-          normalizeOrderResult(decodedOrder, connection.expectedAccountId, observedAt),
-        ).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReplaceOrderError({
-                kind: ReplaceOrderErrorKind.InvalidResponse,
-                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-                message: 'Alpaca atomic stop-leg replace order violates the Bayn order contract',
-                retryable: false,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                ...evidenceFields(evidence),
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
-          ),
-        )
-
-        return { replacementOrder, patchEvidence: evidence }
-      }).pipe(
-        Effect.timeout(timeoutMs),
-        Effect.mapError((cause) =>
-          cause instanceof ReplaceOrderError
-            ? cause
-            : new ReplaceOrderError({
-                kind: Cause.isTimeoutError(cause)
-                  ? ReplaceOrderErrorKind.Timeout
-                  : ReplaceOrderErrorKind.RetryableTransport,
-                recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
-                message: Cause.isTimeoutError(cause)
-                  ? `Alpaca atomic stop-leg replace exceeded its ${timeoutMs}ms deadline`
-                  : 'Alpaca atomic stop-leg replace failed unexpectedly',
-                retryable: true,
-                sentToBroker: true,
-                brokerOrderId: prepared.brokerOrderId,
-                clientOrderId: prepared.clientOrderId,
-                requestHash: prepared.requestHash,
-                cause: safeCause({ cause, sensitiveValues }),
-              }),
+    const patchResult = yield* Effect.gen(function* () {
+      const response = yield* client.execute(httpRequest).pipe(
+        withBrokerTransportDiagnostics('REPLACE'),
+        withObservedStage('bayn.alpaca.replace.headers', {
+          dependency: 'alpaca',
+          operation: 'REPLACE',
+          diagnosticOnly: true,
+        }),
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.RetryableTransport,
+              recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
+              message: 'Alpaca atomic stop-leg replace failed before a response was available',
+              retryable: true,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
         ),
+      )
+
+      const headers = yield* decodeResponseHeaders(response).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.InvalidResponse,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'Alpaca atomic stop-leg replace response headers are invalid',
+              retryable: false,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              status: response.status,
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      const bodyText = yield* response.text.pipe(
+        withObservedStage('bayn.alpaca.replace.body', {
+          dependency: 'alpaca',
+          operation: 'REPLACE',
+          diagnosticOnly: true,
+        }),
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.RetryableTransport,
+              recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
+              message: 'Alpaca atomic stop-leg replace response body could not be read',
+              retryable: true,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              status: response.status,
+              requestId: headers['x-request-id'],
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      const parsedJson = decodeJsonUnknown(bodyText)
+      const contentHash = yield* Effect.fromResult(hashRawBody(bodyText, parsedJson)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.InvalidResponse,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'Alpaca atomic stop-leg replace response cannot be canonically hashed',
+              retryable: false,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              status: response.status,
+              requestId: headers['x-request-id'],
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      const observedAt = yield* currentUtcInstant
+      const evidence = yield* Effect.fromResult(
+        responseEvidenceResult(headers, response.status, contentHash, observedAt),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.InvalidResponse,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'Alpaca atomic stop-leg replace rate-limit metadata is invalid',
+              retryable: false,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              status: response.status,
+              requestId: headers['x-request-id'],
+              contentHash,
+              observedAt,
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      yield* Effect.annotateCurrentSpan({
+        'broker.operation': 'REPLACE',
+        'broker.status': evidence.status,
+        'broker.request_id': evidence.requestId,
+        'broker.content_hash': evidence.contentHash,
+        'broker.replace.request_hash': prepared.requestHash,
+        ...(evidence.rateLimit?.remaining === undefined
+          ? {}
+          : { 'broker.ratelimit.remaining': evidence.rateLimit.remaining }),
+        ...(evidence.rateLimit?.reset === undefined ? {} : { 'broker.ratelimit.reset': evidence.rateLimit.reset }),
+      })
+
+      if (response.status !== 200) {
+        const classification = classifyStopReplaceHttpFailure(response.status, bodyText)
+        const retryNotBefore =
+          response.status === 429
+            ? utcInstantFromEpochMillis(brokerReadBackoffUntil(response, yield* Clock.currentTimeMillis))
+            : undefined
+        return yield* new ReplaceOrderError({
+          kind: errorKindForHttpClassification(classification),
+          recoveryAction: classification.action,
+          message: classification.message,
+          retryable: classification.retryable,
+          sentToBroker: true,
+          brokerOrderId: prepared.brokerOrderId,
+          clientOrderId: prepared.clientOrderId,
+          requestHash: prepared.requestHash,
+          ...evidenceFields(evidence),
+          ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
+          httpFailure: classification,
+        })
+      }
+
+      if (Result.isFailure(parsedJson)) {
+        return yield* new ReplaceOrderError({
+          kind: ReplaceOrderErrorKind.InvalidResponse,
+          recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+          message: 'Alpaca atomic stop-leg replace 200 response body is not valid JSON',
+          retryable: false,
+          sentToBroker: true,
+          brokerOrderId: prepared.brokerOrderId,
+          clientOrderId: prepared.clientOrderId,
+          requestHash: prepared.requestHash,
+          ...evidenceFields(evidence),
+          cause: safeCause({ cause: parsedJson.failure, sensitiveValues }),
+        })
+      }
+
+      const decodedOrder = yield* Effect.fromResult(decodeOrder(parsedJson.success)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.InvalidResponse,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'Alpaca atomic stop-leg replace response does not match the order schema',
+              retryable: false,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              ...evidenceFields(evidence),
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      const replacementOrder = yield* Effect.fromResult(
+        normalizeOrderResult(decodedOrder, connection.expectedAccountId, observedAt),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.InvalidResponse,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'Alpaca atomic stop-leg replace order violates the Bayn order contract',
+              retryable: false,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              ...evidenceFields(evidence),
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
+        ),
+      )
+
+      return { replacementOrder, patchEvidence: evidence }
+    }).pipe(
+      Effect.timeout(timeoutMs),
+      Effect.mapError((cause) =>
+        cause instanceof ReplaceOrderError
+          ? cause
+          : new ReplaceOrderError({
+              kind: Cause.isTimeoutError(cause)
+                ? ReplaceOrderErrorKind.Timeout
+                : ReplaceOrderErrorKind.RetryableTransport,
+              recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
+              message: Cause.isTimeoutError(cause)
+                ? `Alpaca atomic stop-leg replace exceeded its ${timeoutMs}ms deadline`
+                : 'Alpaca atomic stop-leg replace failed unexpectedly',
+              retryable: true,
+              sentToBroker: true,
+              brokerOrderId: prepared.brokerOrderId,
+              clientOrderId: prepared.clientOrderId,
+              requestHash: prepared.requestHash,
+              cause: safeCause({ cause, sensitiveValues }),
+            }),
       ),
     )
 
-    transition({ type: 'PATCH_ACCEPTED' })
     const readbackBudgetMs = deadlineAtMs - (yield* Clock.currentTimeMillis)
     if (readbackBudgetMs <= 0) {
-      transition({ type: 'FAILED' })
       return yield* new ReplaceOrderError({
         kind: ReplaceOrderErrorKind.ReadbackFailed,
         recoveryAction: StopReplaceHttpRecoveryAction.RetryableTransport,
@@ -828,9 +767,8 @@ export const replaceOrder = (
             },
             { concurrency: 2 },
           )
-    const { priorReadback, parentReadback } = yield* failTransition(readbacks)
+    const { priorReadback, parentReadback } = yield* readbacks
 
-    transition({ type: 'READBACK_COMPLETED' })
     let priorStop = priorReadback.order
     let replacementStop = patchResult.replacementOrder
     let takeProfitLeg: Order | undefined
@@ -853,7 +791,6 @@ export const replaceOrder = (
 
       if (nestedReplacement !== undefined) {
         if (!nestedLegMatchesPatchResponse(replacementStop, nestedReplacement)) {
-          transition({ type: 'FAILED' })
           return yield* new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.LineageVerificationFailed,
             recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
@@ -878,37 +815,34 @@ export const replaceOrder = (
       }
     }
 
-    const lineage = yield* failTransition(
-      Effect.fromResult(
-        verifyReplacedStopLineage({
-          request: prepared,
-          priorStop,
-          replacementStop,
-          ...(input.expectedQuantityAtoms === undefined ? {} : { expectedQuantityAtoms: input.expectedQuantityAtoms }),
-          ...(takeProfitLeg === undefined ? {} : { takeProfitLeg }),
-          ...(input.priorTakeProfitLeg === undefined ? {} : { priorTakeProfitLeg: input.priorTakeProfitLeg }),
-        }),
-      ).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ReplaceOrderError({
-              kind: ReplaceOrderErrorKind.LineageVerificationFailed,
-              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-              message: cause.message,
-              retryable: false,
-              sentToBroker: true,
-              brokerOrderId: prepared.brokerOrderId,
-              clientOrderId: prepared.clientOrderId,
-              requestHash: prepared.requestHash,
-              ...evidenceFields(patchResult.patchEvidence),
-              lineageReason: cause.reason,
-              cause: safeCause({ cause, sensitiveValues }),
-            }),
-        ),
+    const lineage = yield* Effect.fromResult(
+      verifyReplacedStopLineage({
+        request: prepared,
+        priorStop,
+        replacementStop,
+        ...(input.expectedQuantityAtoms === undefined ? {} : { expectedQuantityAtoms: input.expectedQuantityAtoms }),
+        ...(takeProfitLeg === undefined ? {} : { takeProfitLeg }),
+        ...(input.priorTakeProfitLeg === undefined ? {} : { priorTakeProfitLeg: input.priorTakeProfitLeg }),
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.LineageVerificationFailed,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: cause.message,
+            retryable: false,
+            sentToBroker: true,
+            brokerOrderId: prepared.brokerOrderId,
+            clientOrderId: prepared.clientOrderId,
+            requestHash: prepared.requestHash,
+            ...evidenceFields(patchResult.patchEvidence),
+            lineageReason: cause.reason,
+            cause: safeCause({ cause, sensitiveValues }),
+          }),
       ),
     )
 
-    transition({ type: 'LINEAGE_VERIFIED' })
     return {
       request: prepared,
       priorStop,
