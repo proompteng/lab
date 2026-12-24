@@ -254,8 +254,8 @@ const replay = Effect.gen(function* () {
       projection: fresh.projection,
       persist,
     })
-    assert.equal(fills, 1)
-    return { ...summary, fills }
+    assert.equal(fills, 2)
+    return { ...summary, fills, flat: true }
   })
 })
 

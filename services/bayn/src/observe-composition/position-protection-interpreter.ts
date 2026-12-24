@@ -40,6 +40,7 @@ import {
   type ProtectiveStopLimitResolution,
 } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
@@ -211,6 +212,10 @@ export const advancePositionProtection = (request: {
     if (!isProtectedEntryTarget(target) || Object.keys(target.exitPolicy.plans).length === 0)
       return { _tag: 'Ready' } as const
     const planEntries = Object.entries(target.exitPolicy.plans).toSorted(([a], [b]) => compareCodePoint(a, b))
+    const regularCloseAt = regularEquitySessionCloseAt(
+      document.executionSession?.calendar,
+      cycle.identity.executionSessionDate,
+    )
     const observedAt = yield* currentUtcInstant
     const intents = yield* IntentStore
     const mutations = yield* MutationStore
@@ -853,6 +858,7 @@ export const advancePositionProtection = (request: {
           : {}),
         fillAnchored,
         observedAt,
+        ...(regularCloseAt === undefined ? {} : { regularCloseAt }),
       })
       const openSymbolStopOrderCount = open.filter((order) => order.orderType === OrderType.StopLimit).length
       const be30Candidate: Be30Candidate | undefined =

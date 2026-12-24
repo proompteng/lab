@@ -122,7 +122,7 @@ export const validateExecutionBrokerSubmitSnapshot = (
   if (
     intent.protection !== undefined &&
     instrumentMarket(intent.symbol) === MarketKind.Equity &&
-    equityClockSession(observedAt) !== 'regular'
+    equityClockSession(observedAt, context.regularEquityCloseAt) !== 'regular'
   )
     return Result.fail(
       new InstrumentError({

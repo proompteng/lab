@@ -9,6 +9,7 @@ import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSu
 import { MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
 import { quantityScale } from '../../quantity'
+import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
@@ -117,6 +118,7 @@ export const executePreparedMutationCycleStep = (
   capability: ExecutionCapability,
   closeOnly: boolean,
   protectionClose?: PreparedProtectionClose,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<BoundExecutionCycleOutcome, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
     const logContext: ExecutionMutationLogContext = {
@@ -141,6 +143,7 @@ export const executePreparedMutationCycleStep = (
             step.action === 'SUBMIT' ? step.submitExpiresAt : undefined,
             step.action === 'CANCEL' ? step.cancellationAdmission : undefined,
             protectionClose,
+            regularEquityCloseAt,
           )
         : executeMutationIntentWithExecutor({
             executor: { recover: recoverMutation },
@@ -557,5 +560,12 @@ export const executeBoundExecutionCycle = (
           return step
       }
     }
-    return yield* executePreparedMutationCycleStep(cycle, step, capability, closeOnly)
+    return yield* executePreparedMutationCycleStep(
+      cycle,
+      step,
+      capability,
+      closeOnly,
+      undefined,
+      regularEquitySessionCloseAt(document.executionSession?.calendar, cycle.identity.executionSessionDate),
+    )
   })

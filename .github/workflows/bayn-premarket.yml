@@ -34,12 +34,12 @@ jobs:
               >"$RUNNER_TEMP/$app.yaml"
           done
           bun services/bayn/scripts/bayn-readiness.mjs "$RUNNER_TEMP/bayn.yaml" "$RUNNER_TEMP/torghut.yaml" \
-            | tee "$RUNNER_TEMP/status.json" >> "$GITHUB_STEP_SUMMARY"
+            | tee "$RUNNER_TEMP/status.json" | tee -a "$GITHUB_STEP_SUMMARY"
           jq -r 'select(.status == "READY") | "revision=\(.revision)\nsession=\(.session)"' \
             "$RUNNER_TEMP/status.json" >> "$GITHUB_OUTPUT"
       - name: Report shadow calendar faults independently
         if: always()
-        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows >> "$GITHUB_STEP_SUMMARY"
+        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows | tee -a "$GITHUB_STEP_SUMMARY"
 
   replay:
     needs: preflight
