@@ -141,14 +141,14 @@ describe('Xenon replay, schedule, and causality property tests', () => {
               protocol,
             },
           })
-          const originating = originatingXenonDecisionMinute(minute, grace, protocol)
+          const originating = originatingXenonDecisionMinute(minute, grace, protocol, totalMin)
           expect(required).toBe(originating !== null)
 
           if (originating !== null) {
             expect(minute - originating).toBeGreaterThanOrEqual(0)
             expect(minute - originating).toBeLessThanOrEqual(grace)
             if (protocol === rollingV59Protocol && originating !== 1 && originating !== 29 && originating !== 180) {
-              expect(isRollingXenonMinute(originating)).toBe(true)
+              expect(isRollingXenonMinute(originating, totalMin)).toBe(true)
               expect(originating).toBeGreaterThanOrEqual(rollingXenonSchedule.firstMinute)
               expect(originating).toBeLessThan(xenonPolicy.p2MidExitMinute)
               expect(originating % rollingXenonSchedule.intervalMinutes).toBe(0)

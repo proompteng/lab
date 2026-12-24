@@ -565,7 +565,7 @@ describe('closing market-data fallback boundaries', () => {
                 },
               })
             expect(yield* advance(orders)).toMatchObject({ _tag: 'PostMutationReconciliation' })
-            expect(cancels).toEqual(['googl-stop'])
+            expect(cancels).toEqual(['googl-profit'])
             expect(yield* advance([])).toEqual({ _tag: 'Ready' })
             expect(quoteReads).toBe(0)
           }).pipe(
