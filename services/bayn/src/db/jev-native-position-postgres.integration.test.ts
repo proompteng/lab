@@ -985,6 +985,7 @@ const seedProtectionReleaseReadback = (options?: {
   readonly earlyCancellation?: boolean
   readonly heldStop?: boolean
   readonly concurrent?: boolean
+  readonly partialProfitAtoms?: string
   readonly orderIds?: { readonly profit: string; readonly stop: string }
 }) =>
   Effect.gen(function* () {
@@ -1007,6 +1008,21 @@ const seedProtectionReleaseReadback = (options?: {
     const parentBrokerOrderId = entryOrder.brokerOrderId
     const profitBrokerOrderId = options?.orderIds?.profit ?? 'protective-tp-child'
     const stopBrokerOrderId = options?.orderIds?.stop ?? 'protective-stop-child'
+    const partialProfitAtoms = options?.partialProfitAtoms
+    const remainingAtoms =
+      partialProfitAtoms === undefined
+        ? position.quantityAtoms
+        : String(BigInt(position.quantityAtoms) - BigInt(partialProfitAtoms))
+    const activePosition =
+      partialProfitAtoms === undefined
+        ? position
+        : {
+            ...position,
+            quantityAtoms: remainingAtoms,
+            costBasisMicros: String(
+              (BigInt(position.costBasisMicros) * BigInt(remainingAtoms)) / BigInt(position.quantityAtoms),
+            ),
+          }
     const ordersWithChildren = [
       {
         ...entryOrder,
@@ -1024,9 +1040,14 @@ const seedProtectionReleaseReadback = (options?: {
         side: OrderSide.Sell,
         orderType: OrderType.Limit,
         quantityAtoms: position.quantityAtoms,
-        filledQuantityAtoms: '0',
+        filledQuantityAtoms: partialProfitAtoms ?? '0',
         limitPriceMicros: levels.profitLimitPriceMicros,
-        status: options?.heldStop ? OrderStatus.New : OrderStatus.Pending,
+        status:
+          partialProfitAtoms !== undefined
+            ? OrderStatus.PartiallyFilled
+            : options?.heldStop
+              ? OrderStatus.New
+              : OrderStatus.Pending,
       },
       {
         ...entryOrder,
@@ -1036,7 +1057,7 @@ const seedProtectionReleaseReadback = (options?: {
         clientOrderId: 'stop-client',
         side: OrderSide.Sell,
         orderType: OrderType.StopLimit,
-        quantityAtoms: position.quantityAtoms,
+        quantityAtoms: remainingAtoms,
         filledQuantityAtoms: '0',
         limitPriceMicros: levels.stopLimitPriceMicros,
         stopPriceMicros: levels.stopPriceMicros,
@@ -1060,12 +1081,15 @@ const seedProtectionReleaseReadback = (options?: {
     const fullBook = {
       ...portfolio.brokerState,
       orders: [...retainedOrders, ...ordersWithChildren],
-      positions: concurrent ? [{ ...position, symbol: 'AMZN' }, position] : [position],
+      positions: concurrent ? [{ ...activePosition, symbol: 'AMZN' }, activePosition] : [activePosition],
     }
-    const nextHash = Result.getOrThrow(reconciledStateHash({ ...portfolio.brokerState, orders: ordersWithChildren }))
+    const nextHash = Result.getOrThrow(
+      reconciledStateHash({ ...portfolio.brokerState, positions: [activePosition], orders: ordersWithChildren }),
+    )
     const reconciliationId = concurrent ? 'f0'.repeat(32) : 'f'.repeat(64)
     const stateWithChildren = {
       ...portfolio.brokerState,
+      positions: [activePosition],
       orders: ordersWithChildren,
       reconciliation: {
         ...portfolio.brokerState.reconciliation,
@@ -1078,6 +1102,34 @@ const seedProtectionReleaseReadback = (options?: {
       content_hash, status, discrepancies, reconciled_at)
       VALUES (${reconciliationId}, ${stateWithChildren.reconciliation.schemaVersion}, ${replayAccountId},
         ${nextHash}, ${nextHash}, ${stateWithChildren.reconciliation.contentHash}, 'EXACT', '[]'::jsonb, ${reconciledAt})`
+
+    if (partialProfitAtoms !== undefined) {
+      const partialEventId = 'd'.repeat(64)
+      const priceAtoms = `${levels.profitLimitPriceMicros}000`
+      const notional = ((BigInt(partialProfitAtoms) * BigInt(priceAtoms)) / 1_000_000_000_000n).toString()
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+            source_event_id, source_sequence, occurred_at, observed_at) VALUES (${partialEventId}, 'bayn.paper-broker-event.v1',
+            ${partialEventId}, 'FILL', 'ALPACA', ${replayAccountId}, 'partial-tp-fill-1', 99, ${reconciledAt}, ${reconciledAt})`
+          yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+            intent_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
+            VALUES (${partialEventId}, ${replayAccountId}, 'bayn.fill.v2', 'partial-tp-fill-1', ${profitBrokerOrderId},
+            'tp-client', ${intentId}, 'AAPL', 'SELL', ${partialProfitAtoms}, ${priceAtoms}, '0', ${reconciledAt.replace('Z', '000000Z')})`
+          yield* sql`INSERT INTO accounting_transactions (transaction_id, schema_version, broker_event_id, intent_id, account_id,
+            symbol, side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
+            quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at)
+            VALUES (${partialEventId}, 'bayn.accounting-transaction.v2', ${partialEventId}, ${intentId}, ${replayAccountId},
+            'AAPL', 'SELL', ${partialProfitAtoms}, ${priceAtoms}, ${notional}, '0', ${notional}, '0',
+            ${'-' + partialProfitAtoms}, ${'-' + notional}, ${notional}, ${partialEventId}, ${partialEventId}, ${reconciledAt})`
+          yield* sql`INSERT INTO accounting_receipts (receipt_id, schema_version, intent_id, broker_event_id,
+            tigerbeetle_cluster_id, tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros,
+            content_hash, recorded_at) VALUES (${partialEventId}, 'bayn.paper-accounting-receipt.v1', ${intentId},
+            ${partialEventId}, 1, 1, ARRAY[1,2]::numeric[], ARRAY[99]::numeric[], ${notional}, ${notional},
+            ${partialEventId}, ${reconciledAt})`
+        }),
+      )
+    }
 
     yield* TestClock.setTime(Date.parse(observedAt))
     const management = yield* evaluateJevPositionManagement({
@@ -1108,7 +1160,7 @@ const seedProtectionReleaseReadback = (options?: {
       reconciledAt,
       intentId,
       stopBrokerOrderId,
-      position.quantityAtoms,
+      remainingAtoms,
       levels,
       options?.heldStop ? 'PENDING' : 'NEW',
       { parent: parentBrokerOrderId, filled: '0' },
@@ -1255,12 +1307,12 @@ const seedProtectionReleaseReadback = (options?: {
             exchange: AssetExchange.Nasdaq,
             assetClass: AssetClass.UsEquity,
             side: PositionSide.Long,
-            quantityAtoms: position.quantityAtoms,
-            averageEntryPriceMicros: position.averageEntryPriceMicros,
-            costBasisMicros: position.costBasisMicros,
-            marketPriceMicros: position.marketPriceMicros,
-            marketValueMicros: position.marketValueMicros,
-            unrealizedPnlMicros: position.unrealizedPnlMicros,
+            quantityAtoms: activePosition.quantityAtoms,
+            averageEntryPriceMicros: activePosition.averageEntryPriceMicros,
+            costBasisMicros: activePosition.costBasisMicros,
+            marketPriceMicros: activePosition.marketPriceMicros,
+            marketValueMicros: activePosition.marketValueMicros,
+            unrealizedPnlMicros: activePosition.unrealizedPnlMicros,
             observedAt: readAt,
           },
         ],
@@ -1283,17 +1335,19 @@ const seedProtectionReleaseReadback = (options?: {
                 brokerOrderId: profitBrokerOrderId,
                 parentBrokerOrderId,
                 clientOrderId: 'tp-client',
-                filledQuantityAtoms: '0',
+                filledQuantityAtoms: partialProfitAtoms ?? '0',
                 orderType: BrokerOrderType.Limit,
                 side: BrokerOrderSide.Sell,
                 limitPriceMicros: levels.profitLimitPriceMicros,
                 status: BrokerOrderStatus.Canceled,
+                ...(partialProfitAtoms === undefined ? {} : { canceledAt: readAt }),
               },
               {
                 ...orderBase,
                 brokerOrderId: stopBrokerOrderId,
                 parentBrokerOrderId,
                 clientOrderId: 'stop-client',
+                quantityAtoms: remainingAtoms,
                 filledQuantityAtoms: '0',
                 orderType: BrokerOrderType.StopLimit,
                 side: BrokerOrderSide.Sell,
@@ -2693,6 +2747,26 @@ describeNativeJevPostgres((postgres) => {
           60_000,
         ).pipe(Effect.result)
         expect(Result.isFailure(badOpen)).toBe(true)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('verifies a bracket with a partially filled profit leg and broker-resized held stop', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, proof, claimId } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          partialProfitAtoms: '1000000000',
+        })
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected proof for partial-exit resized stop')
+        const reopened = yield* withCurrentProtectionReleaseProof(
+          { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+          60_000,
+          (stored) => Effect.succeed(stored.readback),
+        )
+        expect(reopened).toEqual(proof)
+        expect(reopened?.positions.value[0]?.quantityAtoms).toBe('4000000000')
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })

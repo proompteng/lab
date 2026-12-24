@@ -229,6 +229,12 @@ type CancelVerificationIntent = Pick<
 const isWorkingOrderStatus = (status: OrderStatus): boolean =>
   status === OrderStatus.New || status === OrderStatus.Pending || status === OrderStatus.PartiallyFilled
 
+const isBoundedLegQuantity = (legQuantityAtoms: string | undefined, intentQuantityAtoms: string): boolean => {
+  if (legQuantityAtoms === undefined) return false
+  const leg = BigInt(legQuantityAtoms)
+  return leg > 0n && leg <= BigInt(intentQuantityAtoms)
+}
+
 // Verify every post-reconciliation broker event and TradeUpdate semantically instead of freezing
 // mutable arrival counters or broker_observations.generation. Any fill, reject, unrelated order,
 // retained-leg update, SessionReady, or malformed frame immediately invalidates the release proof.
@@ -259,17 +265,15 @@ const verifyPostReconciliationCancelEvents = (
       )
       if (
         group.length !== 3 ||
-        !group.every(
-          (order) =>
-            order.accountId === command.accountId &&
-            order.symbol === protectionIntent.symbol &&
-            order.quantityAtoms === protectionIntent.quantityAtoms,
-        ) ||
-        parent?.status !== OrderStatus.Filled ||
+        !group.every((order) => order.accountId === command.accountId && order.symbol === protectionIntent.symbol) ||
+        parent?.quantityAtoms !== protectionIntent.quantityAtoms ||
+        parent.status !== OrderStatus.Filled ||
         parent.clientOrderId !== protectionIntent.clientOrderId ||
         parent.filledQuantityAtoms !== protectionIntent.quantityAtoms ||
         profit === undefined ||
         stop === undefined ||
+        !isBoundedLegQuantity(profit.quantityAtoms, protectionIntent.quantityAtoms) ||
+        !isBoundedLegQuantity(stop.quantityAtoms, protectionIntent.quantityAtoms) ||
         profit.brokerOrderId === stop.brokerOrderId ||
         profit.side !== stop.side
       )
@@ -278,8 +282,7 @@ const verifyPostReconciliationCancelEvents = (
         target.status === OrderStatus.Pending &&
         (target.orderType !== OrderType.StopLimit ||
           target.filledQuantityAtoms !== '0' ||
-          profit.status !== OrderStatus.New ||
-          profit.filledQuantityAtoms !== '0')
+          (profit.status !== OrderStatus.New && profit.status !== OrderStatus.PartiallyFilled))
       )
         return 'frontier-broker-events' as const
     } else if (isOco) {
@@ -291,14 +294,11 @@ const verifyPostReconciliationCancelEvents = (
       )
       if (
         group.length !== 2 ||
-        !group.every(
-          (order) =>
-            order.accountId === command.accountId &&
-            order.symbol === protectionIntent.symbol &&
-            order.quantityAtoms === protectionIntent.quantityAtoms,
-        ) ||
-        parent?.clientOrderId !== protectionIntent.clientOrderId ||
+        !group.every((order) => order.accountId === command.accountId && order.symbol === protectionIntent.symbol) ||
+        parent?.quantityAtoms !== protectionIntent.quantityAtoms ||
+        parent.clientOrderId !== protectionIntent.clientOrderId ||
         stop === undefined ||
+        !isBoundedLegQuantity(stop.quantityAtoms, protectionIntent.quantityAtoms) ||
         parent.brokerOrderId === stop.brokerOrderId ||
         parent.side !== stop.side
       )
@@ -307,8 +307,7 @@ const verifyPostReconciliationCancelEvents = (
         target.status === OrderStatus.Pending &&
         (target.orderType !== OrderType.StopLimit ||
           target.filledQuantityAtoms !== '0' ||
-          parent.status !== OrderStatus.New ||
-          parent.filledQuantityAtoms !== '0')
+          (parent.status !== OrderStatus.New && parent.status !== OrderStatus.PartiallyFilled))
       )
         return 'frontier-broker-events' as const
     } else return 'frontier-broker-events' as const
