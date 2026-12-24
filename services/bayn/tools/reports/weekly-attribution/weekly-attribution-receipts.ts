@@ -116,6 +116,44 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
     fillToProtectionAckMs: XenonDiagnosticsStageSummary,
     barCloseToFirstFillMs: XenonDiagnosticsStageSummary,
   }),
+  attribution: Schema.optionalKey(
+    Schema.Struct({
+      sessions: Count,
+      phaseGrossMicros: Schema.Struct({
+        openingBasket: Money,
+        morningOverlay: Money,
+        rolling: Money,
+      }),
+      unhedgedOpeningLegCount: Count,
+      concentration: Schema.Struct({
+        topSymbol: Schema.NullOr(SymbolSchema),
+        topSymbolGrossMicros: Money,
+        topSymbolShareOfGross: FiniteOrNull,
+        grossExcludingTopSymbolMicros: Money,
+      }),
+      cancellations: Schema.Struct({
+        submittedEntryOrders: Count,
+        filledEntryOrders: Count,
+        canceledZeroFillEntryOrders: Count,
+        expiredZeroFillEntryOrders: Count,
+        rejectedEntryOrders: Count,
+      }),
+      modeledResumedTaf2027FeesMicros: Money,
+      jevFilter: Schema.NullOr(
+        Schema.Struct({
+          rawEvaluations: Count,
+          uniqueEvaluations: Count,
+          usableAnswers: Count,
+          unusableAnswers: Count,
+          activeAdmitted: Count,
+          activeRejected: Count,
+          counterfactualConvictionAdmitted: Count,
+          counterfactualConvictionRejected: Count,
+          basketDropped: Count,
+        }),
+      ),
+    }),
+  ),
 })
 const ShadowChallengerComparisonRowSchema = Schema.Struct({
   challengerId: Text,

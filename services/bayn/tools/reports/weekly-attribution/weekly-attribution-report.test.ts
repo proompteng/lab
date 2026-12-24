@@ -412,6 +412,39 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
   const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
   const v59Scorecard = {
     ...v58Scorecard,
+    xenonDiagnostics: {
+      ...v58Scorecard.xenonDiagnostics!,
+      attribution: {
+        sessions: 1,
+        phaseGrossMicros: { openingBasket: '20000000', morningOverlay: '0', rolling: '0' },
+        unhedgedOpeningLegCount: 1,
+        concentration: {
+          topSymbol: 'NVDA',
+          topSymbolGrossMicros: '20000000',
+          topSymbolShareOfGross: 1,
+          grossExcludingTopSymbolMicros: '0',
+        },
+        cancellations: {
+          submittedEntryOrders: 2,
+          filledEntryOrders: 1,
+          canceledZeroFillEntryOrders: 1,
+          expiredZeroFillEntryOrders: 0,
+          rejectedEntryOrders: 0,
+        },
+        modeledResumedTaf2027FeesMicros: '15000',
+        jevFilter: {
+          rawEvaluations: 2,
+          uniqueEvaluations: 2,
+          usableAnswers: 2,
+          unusableAnswers: 0,
+          activeAdmitted: 2,
+          activeRejected: 0,
+          counterfactualConvictionAdmitted: 0,
+          counterfactualConvictionRejected: 2,
+          basketDropped: 0,
+        },
+      },
+    },
     intraday: {
       ...v58Scorecard.intraday,
       slippage: {
