@@ -237,8 +237,44 @@ describe('durable broker observations', () => {
           )
         expect((yield* facts()).status).toMatchObject({
           operational: { ready: false },
-          broker: { readAvailable: false, reasonCode: 'BROKER_CASH_FEES_PENDING', error: 'BROKER_CASH_FEES_PENDING' },
+          broker: {
+            accountBound: true,
+            readAvailable: false,
+            reasonCode: 'BROKER_CASH_FEES_PENDING',
+            error: 'BROKER_CASH_FEES_PENDING',
+          },
         })
+        const driftedAccount = pending.snapshot.account
+        snapshot = Result.getOrThrow(
+          decodeObservedBrokerSnapshot({
+            ...pending,
+            snapshot: {
+              ...pending.snapshot,
+              account: {
+                ...driftedAccount,
+                value: { ...driftedAccount.value, id: '00000000-0000-4000-8000-000000000099' },
+              },
+            },
+          }),
+        )
+        {
+          const { broker, status } = yield* facts()
+          expect(broker).toMatchObject({
+            accountBound: false,
+            readAvailable: true,
+            error: 'Alpaca account identity drift detected',
+          })
+          expect(broker).not.toHaveProperty('observationFailure')
+          expect(status).toMatchObject({
+            operational: { ready: false },
+            broker: {
+              accountBound: false,
+              readAvailable: true,
+              reasonCode: 'BROKER_ACCOUNT_IDENTITY_MISMATCH',
+              error: 'BROKER_ACCOUNT_IDENTITY_MISMATCH',
+            },
+          })
+        }
         for (const [restriction, message] of [
           [{ tradingBlocked: true }, 'trading is blocked'],
           [{ accountBlocked: true }, 'account is blocked'],
@@ -262,6 +298,7 @@ describe('durable broker observations', () => {
           expect(status).toMatchObject({
             operational: { ready: false },
             broker: {
+              accountBound: true,
               readAvailable: false,
               reasonCode: 'BROKER_ACCOUNT_PERMISSION_DRIFT',
               error: 'BROKER_ACCOUNT_PERMISSION_DRIFT',
@@ -271,7 +308,7 @@ describe('durable broker observations', () => {
         snapshot = settled
         expect((yield* facts()).status).toMatchObject({
           operational: { ready: true },
-          broker: { readAvailable: true, reasonCode: null, error: null },
+          broker: { accountBound: true, readAvailable: true, reasonCode: null, error: null },
         })
         const timeout = Cause.fail(
           new BrokerReadError({

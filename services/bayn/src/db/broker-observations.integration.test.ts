@@ -1973,6 +1973,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq1.current.health.sequence).toBe(1)
       expect(seq1.status.status).toBe(200)
       expect(seq1.trading.status).toBe(503)
+      expect(seq1.facts.broker.accountBound).toBe(true)
+      expect(seq1.facts.broker.readAvailable).toBe(false)
       expect(seq1.facts.broker.reasonCode).toBe('BROKER_CASH_FEES_PENDING')
       expect(seq1.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(seq1.facts.cycle.reason).toBe(CycleOperationsReason.CashFeesPending)
@@ -2016,6 +2018,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq2.current.health.sequence).toBe(2)
       expect(seq2.status.status).toBe(200)
       expect(seq2.trading.status).toBe(503)
+      expect(seq2.facts.broker.accountBound).toBe(false)
       expect(seq2.facts.broker.reasonCode).toBe('BROKER_READ_UNAVAILABLE')
       expect(seq2.facts.cycle).toMatchObject({
         condition: CycleOperationsCondition.Waiting,
@@ -2038,6 +2041,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq3.current.health.sequence).toBe(3)
       expect(seq3.status.status).toBe(200)
       expect(seq3.trading.status).toBe(503)
+      expect(seq3.facts.broker.accountBound).toBe(true)
+      expect(seq3.facts.broker.readAvailable).toBe(false)
       expect(seq3.facts.broker.reasonCode).toBe('BROKER_CASH_FEES_PENDING')
       expect(seq3.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(seq3.facts.cycle.reason).toBe(CycleOperationsReason.CashFeesPending)
@@ -2057,6 +2062,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(preopen.status.status).toBe(200)
       expect(preopen.trading.status).toBe(200)
       expect(preopen.current.status).toBe('READY')
+      expect(preopen.facts.broker.accountBound).toBe(true)
+      expect(preopen.facts.broker.readAvailable).toBe(true)
       expect(preopen.facts.broker.reasonCode).toBeNull()
       expect(preopen.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(preopen.facts.cycle.reason).toBe(CycleOperationsReason.LastCycleNoTrade)
@@ -2616,6 +2623,7 @@ describePostgres('Durable per-account broker observations', () => {
       const readiness = yield* rolloutReadiness(sql, restarted)
       expect(readiness.status.status).toBe(200)
       expect(readiness.trading.status).toBe(503)
+      expect(readiness.current.broker?.accountBound).toBe(true)
       expect(readiness.current.broker?.readAvailable).toBe(false)
       expect(yield* Effect.flip(restarted.read)).toMatchObject({
         kind: BrokerReadErrorKind.ObservationPending,
@@ -2672,6 +2680,8 @@ describePostgres('Durable per-account broker observations', () => {
         expect(yield* restarted.readState).toEqual({ ...observedBrokerState(cut), pendingCashFeeCount: 1 })
         const readiness = yield* rolloutReadiness(sql, restarted)
         expect(readiness.trading.status).toBe(503)
+        expect(readiness.current.broker?.accountBound).toBe(true)
+        expect(readiness.current.broker?.readAvailable).toBe(false)
         expect(readiness.current.broker?.observationFailure).toBe('CASH_FEES_PENDING')
         const intentId = 'd'.repeat(64)
         if (action === 'submit') {

@@ -193,11 +193,17 @@ const observeBroker = (
       return requireSettledCashFees(projection).pipe(
         Effect.match({
           onSuccess: () => ({ ...observed, value: { ...observed.value, projection } }),
-          onFailure: ({ message, observationFailure }): ProbeResult<BrokerHealthObservation> => ({
-            _tag: 'Unavailable',
-            error: message,
-            ...(observationFailure === undefined ? {} : { observationFailure }),
-          }),
+          onFailure: ({ message, observationFailure }): ProbeResult<BrokerHealthObservation> =>
+            observationFailure === 'CASH_FEES_PENDING'
+              ? {
+                  _tag: 'Available',
+                  value: { accountId: account.id, permissionError: null, cashFeesPendingError: message },
+                }
+              : {
+                  _tag: 'Unavailable',
+                  error: message,
+                  ...(observationFailure === undefined ? {} : { observationFailure }),
+                },
         }),
       )
     }),
