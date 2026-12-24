@@ -907,6 +907,7 @@ export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex = signalIndexFor(observation.snapshot),
+  precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -919,7 +920,7 @@ export const xenonV59RequestFromObservation = (
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
         : 0
     const built = yield* buildXenonV59CandidateContext(snapshot, index, ctx, wideRecovered, spreadBps)
-    const openingHistory = openingHistoryFor(observation, ctx, index)
+    const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
       return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
     const material = yield* jevTradingSignalRequestMaterial(snapshot, symbol, observation, null)
@@ -1031,17 +1032,23 @@ const buildXenonV59CandidateContext = (
     return { context, bars: visibleBars }
   })
 
+const xenonV59RequestForSymbol = (
+  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  symbol: string,
+) =>
+  xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 }).pipe(
+    Result.flatMap((contexts) => {
+      const ctx = contexts.find((entry) => entry.order.symbol === symbol)
+      if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
+      return xenonV59RequestFromObservation(observation, ctx)
+    }),
+  )
+
 export const makeJevTradingSignalRequest = (input: unknown, symbol: string) =>
   reproduceJevCandidateObservation(input).pipe(
     Result.flatMap((observation) => {
       if (usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-        return xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 }).pipe(
-          Result.flatMap((contexts) => {
-            const ctx = contexts.find((entry) => entry.order.symbol === symbol)
-            if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-            return xenonV59RequestFromObservation(observation, ctx)
-          }),
-        )
+        return xenonV59RequestForSymbol(observation, symbol)
       }
       return requestFromSnapshot(observation.snapshot, symbol, observation, null)
     }),
@@ -1067,12 +1074,7 @@ export const reproduceJevRequestFromVerifiedObservation = (
       return yield* unavailable('Jev request does not belong to its reproduced observation')
     const prepared =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
-        ? yield* Result.gen(function* () {
-            const contexts = yield* xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 })
-            const ctx = contexts.find((entry) => entry.order.symbol === request.symbol)
-            if (ctx === undefined) return yield* unavailable(`No Xenon v2d candidate leg for ${request.symbol}`)
-            return yield* xenonV59RequestFromObservation(observation, ctx)
-          })
+        ? yield* xenonV59RequestForSymbol(observation, request.symbol)
         : yield* requestFromSnapshot(
             observation.snapshot,
             request.symbol,
@@ -1192,7 +1194,9 @@ const batchFromObservation = (
           continue
         }
       }
-      if (xenonV59Context !== undefined && openingHistoryFor(observation, xenonV59Context, index) === null) {
+      const openingHistory =
+        xenonV59Context !== undefined ? openingHistoryFor(observation, xenonV59Context, index) : undefined
+      if (openingHistory === null) {
         candidates.push({
           symbol,
           status: JevCandidatePlanStatus.Excluded,
@@ -1268,7 +1272,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index)
+          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({

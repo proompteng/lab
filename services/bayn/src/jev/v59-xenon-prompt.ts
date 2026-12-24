@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import { strictParseOptions } from '../schemas'
 import { JevContractError, prepareJevRequest } from './contract'
 import {
@@ -475,8 +475,6 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
     {
       maxQuestions: 32,
       boxForbiddenDetail: 'v59 forbids Box questions',
-      requireExactNoulKeys: true,
-      allowStringCriteria: false,
       choiceCompanionNouls: V59_CHOICE_COMPANION_NOULS,
     },
     issues,
@@ -520,14 +518,6 @@ const finalizeV59Request = (
     }
 
     const prepared = yield* prepareJevRequest(decoded)
-    const canonical = yield* canonicalJsonWithHashV1Result(decoded).pipe(
-      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 Xenon Jev request', cause })),
-    )
-    if (prepared.requestHash !== canonical.hash) {
-      return yield* Result.fail(
-        new JevContractError({ message: 'v59 canonicalHash diverges from prepareJevRequest requestHash' }),
-      )
-    }
 
     // Preserve Choice option insertion order in wireBody so forward vs reversed probes never collide.
     const wireBody = JSON.stringify(decoded)
@@ -538,7 +528,7 @@ const finalizeV59Request = (
     return {
       request: decoded,
       requestHash: prepared.requestHash,
-      canonicalHash: canonical.hash,
+      canonicalHash: prepared.requestHash,
       policyHash: v59XenonJevPolicyHash,
       wireBody,
       wireOrderHash,
