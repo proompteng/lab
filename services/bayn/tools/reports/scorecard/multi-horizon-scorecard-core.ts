@@ -489,8 +489,119 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
     (audit) =>
       (audit.byTag !== undefined && audit.byTag.length > 0) ||
       audit.skipAttribution !== undefined ||
-      audit.executionLatency !== undefined,
+      audit.executionLatency !== undefined ||
+      audit.xenonAttribution !== undefined,
   )
+  const attributedAudits = audits.flatMap((audit) => (audit.xenonAttribution === undefined ? [] : [audit]))
+  const summarizeXenonAttributionRollup = () => {
+    if (attributedAudits.length === 0) return undefined
+    const phaseGross = (key: 'openingBasket' | 'morningOverlay' | 'rolling') => {
+      let sum = 0n
+      for (const audit of attributedAudits) {
+        const raw = audit.xenonAttribution!.byPhase[key].grossRealizedMicros
+        if (raw === null) return null
+        sum += BigInt(raw)
+      }
+      return sum.toString()
+    }
+    const symbolGross = new Map<string, bigint>()
+    let symbolGrossComplete = true
+    let unhedgedOpeningLegCount = 0
+    let submittedEntryOrders = 0
+    let filledEntryOrders = 0
+    let canceledZeroFillEntryOrders = 0
+    let expiredZeroFillEntryOrders = 0
+    let rejectedEntryOrders = 0
+    let modeled2027Complete = true
+    let modeled2027Sum = 0n
+    let hasJev = false
+    let jevRaw = 0
+    let jevUnique = 0
+    let jevUsable = 0
+    let jevUnusable = 0
+    let jevActiveAdmitted = 0
+    let jevActiveRejected = 0
+    let jevConvictionAdmitted = 0
+    let jevConvictionRejected = 0
+    let jevBasketDropped = 0
+    for (const audit of attributedAudits) {
+      const attr = audit.xenonAttribution!
+      unhedgedOpeningLegCount += attr.byPhase.openingBasket.unhedgedOpeningLegs.length
+      submittedEntryOrders += attr.cancellations.submittedEntryOrders
+      filledEntryOrders += attr.cancellations.filledEntryOrders
+      canceledZeroFillEntryOrders += attr.cancellations.canceledZeroFillEntryOrders
+      expiredZeroFillEntryOrders += attr.cancellations.expiredZeroFillEntryOrders
+      rejectedEntryOrders += attr.cancellations.rejectedEntryOrders
+      if (attr.fees.modeledResumedTaf2027FeesMicros === null) modeled2027Complete = false
+      else modeled2027Sum += BigInt(attr.fees.modeledResumedTaf2027FeesMicros)
+      if (attr.jevFilter !== null) {
+        hasJev = true
+        jevRaw += attr.jevFilter.rawEvaluations
+        jevUnique += attr.jevFilter.uniqueEvaluations
+        jevUsable += attr.jevFilter.usableAnswers
+        jevUnusable += attr.jevFilter.unusableAnswers
+        jevActiveAdmitted += attr.jevFilter.activeAdmitted
+        jevActiveRejected += attr.jevFilter.activeRejected
+        jevConvictionAdmitted += attr.jevFilter.counterfactualConvictionAdmitted
+        jevConvictionRejected += attr.jevFilter.counterfactualConvictionRejected
+        jevBasketDropped += attr.jevFilter.basketDropped
+      }
+      for (const row of audit.bySymbol) {
+        if (row.fills === 0) continue
+        if (row.realizedMicros === null) {
+          symbolGrossComplete = false
+        } else {
+          symbolGross.set(row.symbol, (symbolGross.get(row.symbol) ?? 0n) + BigInt(row.realizedMicros))
+        }
+      }
+    }
+    const rankedSymbols = symbolGrossComplete
+      ? [...symbolGross.entries()].toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : a[0].localeCompare(b[0])))
+      : []
+    const topSymbolEntry = rankedSymbols[0] ?? null
+    const totalSymbolGross = rankedSymbols.reduce((sum, [, value]) => sum + value, 0n)
+    return {
+      sessions: attributedAudits.length,
+      phaseGrossMicros: {
+        openingBasket: phaseGross('openingBasket'),
+        morningOverlay: phaseGross('morningOverlay'),
+        rolling: phaseGross('rolling'),
+      },
+      unhedgedOpeningLegCount,
+      concentration: {
+        topSymbol: topSymbolEntry?.[0] ?? null,
+        topSymbolGrossMicros: topSymbolEntry === null ? null : topSymbolEntry[1].toString(),
+        topSymbolShareOfGross:
+          topSymbolEntry !== null && totalSymbolGross !== 0n
+            ? Number((Number(topSymbolEntry[1]) / Number(totalSymbolGross)).toFixed(6))
+            : null,
+        grossExcludingTopSymbolMicros:
+          topSymbolEntry === null ? null : (totalSymbolGross - topSymbolEntry[1]).toString(),
+      },
+      cancellations: {
+        submittedEntryOrders,
+        filledEntryOrders,
+        canceledZeroFillEntryOrders,
+        expiredZeroFillEntryOrders,
+        rejectedEntryOrders,
+      },
+      modeledResumedTaf2027FeesMicros: modeled2027Complete ? modeled2027Sum.toString() : null,
+      jevFilter: hasJev
+        ? {
+            rawEvaluations: jevRaw,
+            uniqueEvaluations: jevUnique,
+            usableAnswers: jevUsable,
+            unusableAnswers: jevUnusable,
+            activeAdmitted: jevActiveAdmitted,
+            activeRejected: jevActiveRejected,
+            counterfactualConvictionAdmitted: jevConvictionAdmitted,
+            counterfactualConvictionRejected: jevConvictionRejected,
+            basketDropped: jevBasketDropped,
+          }
+        : null,
+    }
+  }
+  const attribution = summarizeXenonAttributionRollup()
   for (const audit of audits) {
     for (const row of audit.byTag ?? []) {
       const existing = byTagMap.get(row.tag) ?? {
@@ -592,6 +703,7 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
         fillToProtectionAckMs: summarizeStage(latencyStages.fillToProtectionAckMs),
         barCloseToFirstFillMs: summarizeStage(latencyStages.barCloseToFirstFillMs),
       },
+      ...(attribution === undefined ? {} : { attribution }),
     },
   }
 }
@@ -847,6 +959,16 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
                 )
                   .map(([reason, n]) => `${reason}=${n}`)
                   .join(', ')}.`,
+              ]),
+          ...(scorecard.xenonDiagnostics.attribution === undefined
+            ? []
+            : [
+                `- Xenon phase gross: Opening ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.openingBasket)}, Morning overlay ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.morningOverlay)}, Rolling ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.rolling)}; unhedged opening legs: ${scorecard.xenonDiagnostics.attribution.unhedgedOpeningLegCount}; top symbol: ${scorecard.xenonDiagnostics.attribution.concentration.topSymbol ?? '—'} (${dollars(scorecard.xenonDiagnostics.attribution.concentration.topSymbolGrossMicros)}, ex-top ${dollars(scorecard.xenonDiagnostics.attribution.concentration.grossExcludingTopSymbolMicros)}); entry cancellations: ${scorecard.xenonDiagnostics.attribution.cancellations.canceledZeroFillEntryOrders}/${scorecard.xenonDiagnostics.attribution.cancellations.submittedEntryOrders}; modeled 2027 resumed-TAF fees: ${dollars(scorecard.xenonDiagnostics.attribution.modeledResumedTaf2027FeesMicros)}.`,
+                ...(scorecard.xenonDiagnostics.attribution.jevFilter === null
+                  ? []
+                  : [
+                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}.`,
+                    ]),
               ]),
         ]
       : []
