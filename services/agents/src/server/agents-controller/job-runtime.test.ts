@@ -2694,4 +2694,48 @@ describe('agents controller job-runtime module', () => {
       }),
     )
   })
+
+  it('caps RAYON_NUM_THREADS, GOMAXPROCS, and UV_THREADPOOL_SIZE from CPU limits without overriding provider env', async () => {
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
+        spec: {
+          workload: { resources: { limits: { cpu: '4000m', memory: '8Gi' } } },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          envTemplate: { GOMAXPROCS: '2' },
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+        },
+      },
+      { summary: 'Run lint' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+    const job = applied.find((item) => item.kind === 'Job') as Record<string, unknown>
+    const podSpec = ((job.spec as Record<string, unknown>).template as Record<string, unknown>).spec as Record<
+      string,
+      unknown
+    >
+    const [runner] = podSpec.containers as Array<{ env: Array<{ name: string; value?: string }> }>
+    const envMap = Object.fromEntries(runner.env.map((entry) => [entry.name, entry.value]))
+    expect(envMap.RAYON_NUM_THREADS).toBe('4')
+    expect(envMap.GOMAXPROCS).toBe('2')
+    expect(envMap.UV_THREADPOOL_SIZE).toBe('4')
+  })
 })
