@@ -218,7 +218,7 @@ jobs:
       lint-command: bunx oxfmt --check services/bayn argocd/applications/bayn argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml
       oxlint-command: bun run --cwd services/bayn lint:oxlint
       oxlint-type-command: bun run --cwd services/bayn lint:oxlint:type
-      test-command: bun run --cwd services/bayn tsc && bun test packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
+      test-command: bun run --cwd services/bayn tsc && bun test services/bayn/scripts/bayn-readiness.test.mjs packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
       build-command: >-
         bun run --cwd services/bayn build &&
         bun services/bayn/tools/ci/verify-image-metadata.ts &&
@@ -332,6 +332,17 @@ jobs:
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - name: Replay equities through Dorvud, Flink and BAYN to a simulated fill
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session
 
   streaming-integration:
     needs: changes
@@ -359,7 +370,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bayn-streaming-integration
-          path: .artifacts/bayn-streaming-integration/
+          path: ${{ runner.temp }}/bayn-streaming-integration/
 
   postgres-integration:
     needs: changes

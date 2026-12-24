@@ -22,10 +22,8 @@ let
     "src/jev-evaluation-command.ts"
     "src/native-arrival-export-command.ts"
     "src/jev-study-export-command.ts"
-    "src/webull-research-command.ts"
     "tools/research/equities/equity-edge-screen.ts"
     "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
-    "tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
@@ -39,6 +37,7 @@ let
     "src/inference-cost-command.ts"
     "src/streaming-diagnostics-command.ts"
     "src/glitchtip-smoke-command.ts"
+    "src/jev-rehearsal-command.ts"
     "src/valkey-command.ts"
   ];
   runtimeCommands = map (entrypoint: lib.removeSuffix ".ts" (builtins.baseNameOf entrypoint)) runtimeEntrypoints ++ [
@@ -59,22 +58,20 @@ let
     "native-arrival-export-command"
     "jev-study-export-command"
     "equity-edge-screen"
-    "run-equity-ktranche-shadow"
     "bayn-daily-scorecard"
-    "webull-research-command"
     "control-opening-command"
     "valkey-command"
   ];
   # SHA-256 identity for bayn.candidate-chart-entry.behavior.v1, verified by the production executable.
   strategyBehaviorHash = "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67";
-  # Canonical hash of the compiled bayn.jev.protocol.v55 document.
-  strategyParameterHash = "7d403d104f3e1a5b5b4776b6231fe42ad37ac6da636a2798387f133a5d3ae3cb";
+  # Canonical hash of the compiled bayn.jev.protocol.v59 document.
+  strategyParameterHash = "e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "1e10764aa9574a8b6bee8ef89031e0e74c7c80fe2588de0ecdca6f458cd16d21";
-  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v6) for the build-contract sentinel.
+  strategyProtocolHash = "f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452";
+  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v7, V7_2.5X_CAPPED) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
-  executionRiskPolicyHash = "177da276d053f1c772977ba2e7dedf583a7f64ec3c28c5b8d4b51cfb1a973bcb";
+  executionRiskPolicyHash = "c073e713f357c757a4cbaf86e85a04d9a3473dabf7cb46b6e1465f41c03d198a";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
@@ -129,11 +126,6 @@ let
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
     exec "$root/bin/node" "$root/app/services/bayn/dist/jev-study-export-command.js" "$@"
-  '';
-  webullResearchCommand = pkgs.writeShellScriptBin "bayn-webull-research" ''
-    set -eu
-    root="''${BAYN_IMAGE_ROOT:-}"
-    exec "$root/bin/node" "$root/app/services/bayn/dist/webull-research-command.js" "$@"
   '';
   equityEdgeScreenCommand = pkgs.writeShellScriptBin "bayn-equity-edge-screen" ''
     set -eu
@@ -393,7 +385,6 @@ import ./bun-workspace-service.nix {
     controlCommand
     nativeArrivalExportCommand
     studyExportCommand
-    webullResearchCommand
     equityEdgeScreenCommand
     gepaPython
     pkgs.go-containerregistry

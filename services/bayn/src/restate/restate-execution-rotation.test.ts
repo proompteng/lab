@@ -138,10 +138,12 @@ test.each(['before-projection', 'after-projection', 'before-watch', 'before-stat
     const ctx = {
       key: controllerKey,
       get: async (key: string) => (key === 'controller' ? state : null),
-      set: (_key: string, next: ExecutionControllerState) => {
+      set: (key: string, next: ExecutionControllerState | string) => {
+        if (key !== 'controller') return
+        const controllerState = next as ExecutionControllerState
         if (failOnce && failure === 'before-state') injected()
-        expect(next.active).toBe(true)
-        state = next
+        expect(controllerState.active).toBe(true)
+        state = controllerState
         stateWrites += 1
       },
       run: async <A>(_name: string, action: () => Promise<A>) => action(),

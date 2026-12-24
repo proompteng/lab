@@ -14,6 +14,7 @@ import {
 } from '../schemas'
 import { AlphaGateSide, ShortBidDepthGateEvaluationSchema, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
+import { compareCodePoint } from '../compare'
 
 const BPS_SCALE = 10_000n
 const MAX_COVERAGE_BPS = 10_000
@@ -63,7 +64,7 @@ const isCanonicalUniqueSetups = (entries: readonly IntradayAlphaSetup[]): boolea
     const previous = entries[index - 1]
     const current = entries[index]
     if (previous === undefined || current === undefined) return false
-    if (previous.localeCompare(current) >= 0) return false
+    if (compareCodePoint(previous, current) >= 0) return false
   }
   return true
 }
@@ -616,6 +617,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
     readonly setup: IntradayAlphaSetup
     readonly evaluatedAt: string
     readonly lastSameSideStopAt?: string | null
+    readonly skipLegacyShortBidDepthGate?: boolean
   },
   policyInput: unknown = defaultIntradayAlphaFilterPolicy,
 ): Result.Result<
@@ -632,10 +634,11 @@ export const prepareIntradayAlphaFilterEvaluator = (
 > =>
   Result.gen(function* () {
     const { policy } = yield* decodeCachedAlphaFilterPolicy(policyInput)
+    const { skipLegacyShortBidDepthGate: skipLegacyFlag, ...schemaContextInput } = contextInput
     const context = yield* Schema.decodeUnknownResult(
       IntradayAlphaFilterContextSchema,
       strictParseOptions,
-    )(contextInput).pipe(
+    )(schemaContextInput).pipe(
       Result.mapError(
         (cause) => new JevContractError({ message: 'Intraday alpha filter candidate is invalid', cause }),
       ),
@@ -651,6 +654,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
       cooldownMs: policy.postStopCooldownMs,
     })
     const alphaSide = toAlphaGateSide(context.side)
+    const skipLegacyShortBidDepthGate = skipLegacyFlag === true
     return (candidate) => {
       if (
         candidate.modeledGainMicros <= 0n ||
@@ -660,12 +664,14 @@ export const prepareIntradayAlphaFilterEvaluator = (
       ) {
         return Result.fail(new JevContractError({ message: 'Intraday alpha filter candidate is invalid' }))
       }
-      const shortBidDepthGate = evaluateShortDisplayedBidDepthGate({
-        side: alphaSide,
-        plannedTargetQuantityAtoms: candidate.plannedTargetQuantityAtoms,
-        displayedBidQuantityAtoms: candidate.displayedBidQuantityAtoms,
-        minimumShortBidDepthCoverageBps: policy.minimumShortBidDepthCoverageBps,
-      })
+      const shortBidDepthGate = skipLegacyShortBidDepthGate
+        ? { admitted: true }
+        : evaluateShortDisplayedBidDepthGate({
+            side: alphaSide,
+            plannedTargetQuantityAtoms: candidate.plannedTargetQuantityAtoms,
+            displayedBidQuantityAtoms: candidate.displayedBidQuantityAtoms,
+            minimumShortBidDepthCoverageBps: policy.minimumShortBidDepthCoverageBps,
+          })
       const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
         modeledGainMicros: candidate.modeledGainMicros,
         modeledLossMicros: candidate.modeledLossMicros,

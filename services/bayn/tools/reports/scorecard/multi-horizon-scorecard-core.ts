@@ -1,17 +1,10 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
-import { compareIntradayInstants as compareAt, intradayInstantNanos } from '@/src/market-data/intraday/time'
+import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday/time'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { accountTradingDate } from '@/src/time'
-import {
-  type EquityKTrancheShadowReceipt,
-  EquityKTrancheShadowReceiptSchema,
-  verifyEquityKTrancheShadowReceipt,
-  wholeShareEstimate,
-} from '@/tools/equity-ktranche-runner/receipt'
 import {
   inJevScope,
   jevPrograms,
@@ -20,6 +13,7 @@ import {
   selectJevProgram,
   type JevProgram,
 } from '@/tools/reports/scorecard/jev-cohort'
+import { compareLiveVsShadowChallengers } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   AuditAlert,
   AuditReceipt,
@@ -29,6 +23,7 @@ import {
   type ExecutionQualityOrderChurnRow,
   QualificationFile,
   SessionCalendar,
+  ShadowChallengerSessionReceipt,
   SipReceipt,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -55,8 +50,8 @@ export const scorecardError = (message: string, cause: unknown) =>
 
 const Input = Schema.Struct({
   intraday: Schema.Array(AuditReceipt),
-  equityKTranche: Schema.optionalKey(Schema.Array(EquityKTrancheShadowReceiptSchema)),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
+  shadowChallengers: Schema.optionalKey(Schema.Array(ShadowChallengerSessionReceipt)),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
   qualification: Schema.optionalKey(QualificationFile),
 })
@@ -298,65 +293,6 @@ export const summarizeSip = (sip: SipReceipt, calendar?: Session) => {
   }
 }
 
-const summarizeEquityKTrancheReceipt = (receipt: EquityKTrancheShadowReceipt) => ({
-  experimentId: receipt.experimentId,
-  profile: receipt.profile,
-  mode: receipt.mode,
-  authority: receipt.authority,
-  trancheState: receipt.trancheState,
-  priorTrancheCount: receipt.priorTrancheCount,
-  targetTrancheCount: receipt.targetTrancheCount,
-  policyHash: receipt.policyHash,
-  planSha256: receipt.planSha256,
-  sessionDate: receipt.sessionDate,
-  sessionIndex: receipt.sessionIndex ?? null,
-  timestamp: receipt.timestamp,
-  capitalBudgetCents: receipt.capitalBudgetCents,
-  grossNotionalMicros: receipt.grossNotionalMicros,
-  netNotionalMicros: receipt.netNotionalMicros,
-  longCount: receipt.longCount,
-  shortCount: receipt.shortCount,
-  targetCount: receipt.targets.length,
-  wholeShares: wholeShareEstimate(receipt),
-  audit: receipt.audit,
-})
-
-const summarizeEquityKTranche = (
-  supplied: readonly EquityKTrancheShadowReceipt[] | undefined,
-  fresh: ReadonlyMap<string, EquityKTrancheShadowReceipt>,
-) => {
-  if (supplied === undefined) return null
-  const freshSorted = [...fresh.values()].toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
-  const latestFresh = freshSorted.at(-1)
-  if (latestFresh !== undefined)
-    return {
-      freshness: 'fresh' as const,
-      freshSessions: fresh.size,
-      staleReceipts: supplied.length - fresh.size,
-      latestSessionDate: latestFresh.sessionDate,
-      latestTimestamp: latestFresh.timestamp,
-      latest: summarizeEquityKTrancheReceipt(latestFresh),
-    }
-  const latestStale = supplied.toSorted((a, b) => compareAt(a.timestamp, b.timestamp)).at(-1)
-  if (latestStale !== undefined)
-    return {
-      freshness: 'stale' as const,
-      freshSessions: 0,
-      staleReceipts: supplied.length,
-      latestSessionDate: latestStale.sessionDate,
-      latestTimestamp: latestStale.timestamp,
-      latest: null,
-    }
-  return {
-    freshness: 'missing' as const,
-    freshSessions: 0,
-    staleReceipts: 0,
-    latestSessionDate: null,
-    latestTimestamp: null,
-    latest: null,
-  }
-}
-
 const strategySymbolKey = (strategyName: string | null, symbol: string) =>
   `${strategyName === null ? 'null' : `id:${strategyName}`}\0${symbol}`
 
@@ -519,6 +455,259 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
   }
 }
 
+const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
+  const byTagMap = new Map<
+    string,
+    {
+      tag: string
+      sessions: number
+      entries: number
+      fills: number
+      netRealizedMicros: bigint | null
+      tradedNotionalMicros: bigint
+      directFeesMicros: bigint
+      collarMissWeighted: number
+      entryVsSignalMedians: number[]
+      roundTripMedians: number[]
+    }
+  >()
+  const skipByReason = new Map<string, number>()
+  const skipByTagAndReason = new Map<
+    string,
+    { tag: string | null; reason: string; count: number; plannedNotionalMicros: bigint }
+  >()
+  let totalSkipped = 0
+  const latencyStages = {
+    barCloseToDecisionMs: [] as number[],
+    decisionToSubmitMs: [] as number[],
+    submitToAckMs: [] as number[],
+    ackToFirstFillMs: [] as number[],
+    fillToProtectionAckMs: [] as number[],
+    barCloseToFirstFillMs: [] as number[],
+  }
+  const hasAny = audits.some(
+    (audit) =>
+      (audit.byTag !== undefined && audit.byTag.length > 0) ||
+      audit.skipAttribution !== undefined ||
+      audit.executionLatency !== undefined ||
+      audit.xenonAttribution !== undefined,
+  )
+  const attributedAudits = audits.flatMap((audit) => (audit.xenonAttribution === undefined ? [] : [audit]))
+  const summarizeXenonAttributionRollup = () => {
+    if (attributedAudits.length === 0) return undefined
+    const phaseGross = (key: 'openingBasket' | 'morningOverlay' | 'rolling') => {
+      let sum = 0n
+      for (const audit of attributedAudits) {
+        const raw = audit.xenonAttribution!.byPhase[key].grossRealizedMicros
+        if (raw === null) return null
+        sum += BigInt(raw)
+      }
+      return sum.toString()
+    }
+    const symbolGross = new Map<string, bigint>()
+    let symbolGrossComplete = true
+    let unhedgedOpeningLegCount = 0
+    let submittedEntryOrders = 0
+    let filledEntryOrders = 0
+    let canceledZeroFillEntryOrders = 0
+    let expiredZeroFillEntryOrders = 0
+    let rejectedEntryOrders = 0
+    let modeled2027Complete = true
+    let modeled2027Sum = 0n
+    let hasJev = false
+    let jevRaw = 0
+    let jevUnique = 0
+    let jevUsable = 0
+    let jevUnusable = 0
+    let jevActiveAdmitted = 0
+    let jevActiveRejected = 0
+    let jevConvictionAdmitted = 0
+    let jevConvictionRejected = 0
+    let jevBasketDropped = 0
+    for (const audit of attributedAudits) {
+      const attr = audit.xenonAttribution!
+      unhedgedOpeningLegCount += attr.byPhase.openingBasket.unhedgedOpeningLegs.length
+      submittedEntryOrders += attr.cancellations.submittedEntryOrders
+      filledEntryOrders += attr.cancellations.filledEntryOrders
+      canceledZeroFillEntryOrders += attr.cancellations.canceledZeroFillEntryOrders
+      expiredZeroFillEntryOrders += attr.cancellations.expiredZeroFillEntryOrders
+      rejectedEntryOrders += attr.cancellations.rejectedEntryOrders
+      if (attr.fees.modeledResumedTaf2027FeesMicros === null) modeled2027Complete = false
+      else modeled2027Sum += BigInt(attr.fees.modeledResumedTaf2027FeesMicros)
+      if (attr.jevFilter !== null) {
+        hasJev = true
+        jevRaw += attr.jevFilter.rawEvaluations
+        jevUnique += attr.jevFilter.uniqueEvaluations
+        jevUsable += attr.jevFilter.usableAnswers
+        jevUnusable += attr.jevFilter.unusableAnswers
+        jevActiveAdmitted += attr.jevFilter.activeAdmitted
+        jevActiveRejected += attr.jevFilter.activeRejected
+        jevConvictionAdmitted += attr.jevFilter.counterfactualConvictionAdmitted
+        jevConvictionRejected += attr.jevFilter.counterfactualConvictionRejected
+        jevBasketDropped += attr.jevFilter.basketDropped
+      }
+      for (const row of audit.bySymbol) {
+        if (row.fills === 0) continue
+        if (row.realizedMicros === null) {
+          symbolGrossComplete = false
+        } else {
+          symbolGross.set(row.symbol, (symbolGross.get(row.symbol) ?? 0n) + BigInt(row.realizedMicros))
+        }
+      }
+    }
+    const rankedSymbols = symbolGrossComplete
+      ? [...symbolGross.entries()].toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : a[0].localeCompare(b[0])))
+      : []
+    const topSymbolEntry = rankedSymbols[0] ?? null
+    const totalSymbolGross = rankedSymbols.reduce((sum, [, value]) => sum + value, 0n)
+    return {
+      sessions: attributedAudits.length,
+      phaseGrossMicros: {
+        openingBasket: phaseGross('openingBasket'),
+        morningOverlay: phaseGross('morningOverlay'),
+        rolling: phaseGross('rolling'),
+      },
+      unhedgedOpeningLegCount,
+      concentration: {
+        topSymbol: topSymbolEntry?.[0] ?? null,
+        topSymbolGrossMicros: topSymbolEntry === null ? null : topSymbolEntry[1].toString(),
+        topSymbolShareOfGross:
+          topSymbolEntry !== null && totalSymbolGross !== 0n
+            ? Number((Number(topSymbolEntry[1]) / Number(totalSymbolGross)).toFixed(6))
+            : null,
+        grossExcludingTopSymbolMicros:
+          topSymbolEntry === null ? null : (totalSymbolGross - topSymbolEntry[1]).toString(),
+      },
+      cancellations: {
+        submittedEntryOrders,
+        filledEntryOrders,
+        canceledZeroFillEntryOrders,
+        expiredZeroFillEntryOrders,
+        rejectedEntryOrders,
+      },
+      modeledResumedTaf2027FeesMicros: modeled2027Complete ? modeled2027Sum.toString() : null,
+      jevFilter: hasJev
+        ? {
+            rawEvaluations: jevRaw,
+            uniqueEvaluations: jevUnique,
+            usableAnswers: jevUsable,
+            unusableAnswers: jevUnusable,
+            activeAdmitted: jevActiveAdmitted,
+            activeRejected: jevActiveRejected,
+            counterfactualConvictionAdmitted: jevConvictionAdmitted,
+            counterfactualConvictionRejected: jevConvictionRejected,
+            basketDropped: jevBasketDropped,
+          }
+        : null,
+    }
+  }
+  const attribution = summarizeXenonAttributionRollup()
+  for (const audit of audits) {
+    for (const row of audit.byTag ?? []) {
+      const existing = byTagMap.get(row.tag) ?? {
+        tag: row.tag,
+        sessions: 0,
+        entries: 0,
+        fills: 0,
+        netRealizedMicros: 0n,
+        tradedNotionalMicros: 0n,
+        directFeesMicros: 0n,
+        collarMissWeighted: 0,
+        entryVsSignalMedians: [],
+        roundTripMedians: [],
+      }
+      existing.sessions += 1
+      existing.entries += row.entries
+      existing.fills += row.fills
+      existing.netRealizedMicros =
+        existing.netRealizedMicros === null || row.netRealizedMicros === null
+          ? null
+          : existing.netRealizedMicros + BigInt(row.netRealizedMicros)
+      existing.tradedNotionalMicros += BigInt(row.tradedNotionalMicros)
+      existing.directFeesMicros += BigInt(row.directFeesMicros)
+      if (row.collarMissRate !== null) existing.collarMissWeighted += row.collarMissRate * row.entries
+      if (row.entryVsSignal.medianBps !== null) existing.entryVsSignalMedians.push(row.entryVsSignal.medianBps)
+      if (row.roundTrip.medianBps !== null) existing.roundTripMedians.push(row.roundTrip.medianBps)
+      byTagMap.set(row.tag, existing)
+    }
+    if (audit.skipAttribution !== undefined) {
+      totalSkipped += audit.skipAttribution.totalSkipped
+      for (const [reason, count] of Object.entries(audit.skipAttribution.byReason)) {
+        skipByReason.set(reason, (skipByReason.get(reason) ?? 0) + count)
+      }
+      for (const row of audit.skipAttribution.byTagAndReason) {
+        const key = `${row.tag ?? ''}\0${row.reason}`
+        const existing = skipByTagAndReason.get(key)
+        const notional = BigInt(row.plannedNotionalMicros)
+        if (existing === undefined) {
+          skipByTagAndReason.set(key, {
+            tag: row.tag,
+            reason: row.reason,
+            count: row.count,
+            plannedNotionalMicros: notional,
+          })
+        } else {
+          existing.count += row.count
+          existing.plannedNotionalMicros += notional
+        }
+      }
+    }
+    if (audit.executionLatency !== undefined) {
+      for (const key of Object.keys(latencyStages) as (keyof typeof latencyStages)[]) {
+        const stage = audit.executionLatency[key]
+        if (stage.samples > 0 && stage.p95Ms !== null) {
+          latencyStages[key].push(stage.p95Ms)
+        }
+      }
+    }
+  }
+  const summarizeStage = (values: readonly number[]) => {
+    if (values.length === 0) return { sessions: 0, maxP95Ms: null, meanP95Ms: null }
+    return {
+      sessions: values.length,
+      maxP95Ms: Number(Math.max(...values).toFixed(3)),
+      meanP95Ms: Number((values.reduce((s, v) => s + v, 0) / values.length).toFixed(3)),
+    }
+  }
+  const avg = (values: readonly number[]) =>
+    values.length === 0 ? null : Number((values.reduce((s, v) => s + v, 0) / values.length).toFixed(6))
+  return {
+    hasAny,
+    summary: {
+      byTag: [...byTagMap.values()]
+        .toSorted((a, b) => a.tag.localeCompare(b.tag))
+        .map((row) => ({
+          tag: row.tag,
+          sessions: row.sessions,
+          entries: row.entries,
+          fills: row.fills,
+          netRealizedMicros: str(row.netRealizedMicros),
+          tradedNotionalMicros: row.tradedNotionalMicros.toString(),
+          directFeesMicros: row.directFeesMicros.toString(),
+          collarMissRate: row.entries > 0 ? Number((row.collarMissWeighted / row.entries).toFixed(6)) : null,
+          avgEntryVsSignalMedianBps: avg(row.entryVsSignalMedians),
+          avgRoundTripMedianBps: avg(row.roundTripMedians),
+        })),
+      skips: {
+        totalSkipped,
+        byReason: Object.fromEntries([...skipByReason.entries()].toSorted(([a], [b]) => a.localeCompare(b))),
+        byTagAndReason: [...skipByTagAndReason.values()]
+          .toSorted((a, b) => (a.tag ?? '').localeCompare(b.tag ?? '') || a.reason.localeCompare(b.reason))
+          .map((row) => ({ ...row, plannedNotionalMicros: row.plannedNotionalMicros.toString() })),
+      },
+      latency: {
+        barCloseToDecisionMs: summarizeStage(latencyStages.barCloseToDecisionMs),
+        decisionToSubmitMs: summarizeStage(latencyStages.decisionToSubmitMs),
+        submitToAckMs: summarizeStage(latencyStages.submitToAckMs),
+        ackToFirstFillMs: summarizeStage(latencyStages.ackToFirstFillMs),
+        fillToProtectionAckMs: summarizeStage(latencyStages.fillToProtectionAckMs),
+        barCloseToFirstFillMs: summarizeStage(latencyStages.barCloseToFirstFillMs),
+      },
+      ...(attribution === undefined ? {} : { attribution }),
+    },
+  }
+}
+
 const str = (value: bigint | null) => (value === null ? null : value.toString())
 const total = (values: readonly (bigint | null)[]) =>
   values.length === 0 || values.some((value) => value === null)
@@ -536,22 +725,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const receipts = yield* decode(input).pipe(
       Result.mapError((cause) => scorecardError('Invalid scorecard receipt or qualification schema', cause)),
     )
-    const equityKTrancheSupplied = receipts.equityKTranche
-    const verifiedEquityKTranche: EquityKTrancheShadowReceipt[] = []
-    for (const row of equityKTrancheSupplied ?? []) {
-      const verified = yield* verifyEquityKTrancheShadowReceipt(row, 'equity K-tranche shadow receipt').pipe(
-        Result.mapError((cause) => scorecardError(cause.message, cause)),
-      )
-      yield* Result.try({
-        try: () => intradayInstantNanos(verified.timestamp),
-        catch: (cause) => scorecardError(`Invalid equity K-tranche shadow timestamp: ${verified.sessionDate}`, cause),
-      })
-      verifiedEquityKTranche.push(verified)
-    }
-    const equityKTranche = verifiedEquityKTranche.filter(
-      (row) =>
-        daily === undefined || (accountTradingDate(row.timestamp) === daily.date && row.sessionDate === daily.date),
-    )
     if (daily !== undefined && receipts.qualification !== undefined)
       return yield* fail('Daily scorecard does not accept qualification inputs', { _tag: 'InvalidDailyScope' })
 
@@ -566,7 +739,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const boundJev = jev !== undefined && daily?.strategyProtocol === jev.strategyProtocol
     if (jev !== undefined && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
       return yield* fail(`${jev.label} protocol must bind one matching audit session`, { _tag: 'InvalidDailyScope' })
-    const ktranches = yield* index(equityKTranche, ({ sessionDate }) => sessionDate, 'equity K-tranche shadow')
     const sip = yield* index(receipts.sip ?? [], (receipt) => receipt.session.date, 'SIP shadow')
     const calendar = yield* index(receipts.qualification?.calendar ?? [], ({ date }) => date, 'registered calendar')
     const proofs = yield* index(receipts.qualification?.proofs ?? [], ({ date }) => date, 'PAPER proof')
@@ -598,7 +770,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         })
     }
 
-    const dates = [...new Set([...calendar.keys(), ...audits.keys(), ...ktranches.keys(), ...sip.keys()])].sort()
+    const dates = [...new Set([...calendar.keys(), ...audits.keys(), ...sip.keys()])].sort()
     const qualificationSha256 = receipts.qualification === undefined ? null : yield* hash(receipts.qualification)
 
     const sharedEtf = jev === undefined && daily === undefined
@@ -606,7 +778,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       const session = calendar.get(date)
       const proof = proofs.get(date)
       const audit = audits.get(date)
-      const ktranche = ktranches.get(date)
       const shadow = sip.get(date)
       const critical: string[] = []
       const missing: string[] = []
@@ -646,7 +817,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         gapThroughCount: intraday?.gap ?? null,
         noAdmissibleCutCount: audit?.controller.noAdmissibleCut ?? null,
         eodStrandedCount: intraday?.stranded ?? null,
-        equityKTranche: ktranche === undefined ? null : summarizeEquityKTrancheReceipt(ktranche),
         sip:
           shadow === undefined
             ? { gate: Gate.Incomplete, blockingChecks: ['Missing SIP shadow parity receipt'] }
@@ -703,6 +873,15 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     )
     const last = analyzed.at(-1)
     const latest = last === undefined ? undefined : economicsByDate.get(last.date)
+    const auditValues = [...audits.values()]
+    const xenonDiag = summarizeXenonDiagnostics(auditValues)
+    const includeXenonDiagnostics = jev?.cohort === 'JEV_V58' || jev?.cohort === 'JEV_V59' || xenonDiag.hasAny
+    const shadowComparison =
+      receipts.shadowChallengers !== undefined && receipts.shadowChallengers.length > 0
+        ? yield* compareLiveVsShadowChallengers(auditValues, receipts.shadowChallengers).pipe(
+            Result.mapError((cause) => scorecardError(cause.message, cause)),
+          )
+        : undefined
     return {
       schemaVersion: 'bayn.multi-horizon-scorecard.v1',
       QUALIFICATION_GATE: critical.length > 0 ? Gate.Fail : missing.length > 0 ? Gate.Incomplete : Gate.Pass,
@@ -720,11 +899,9 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         noAdmissibleCutCount: count('noAdmissibleCutCount'),
         eodStrandedCount: count('eodStrandedCount'),
       },
-      equityKTranche: summarizeEquityKTranche(
-        equityKTrancheSupplied === undefined ? undefined : verifiedEquityKTranche,
-        ktranches,
-      ),
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
+      ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
+      ...(shadowComparison === undefined ? {} : { shadowComparison }),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
@@ -751,31 +928,61 @@ const breakeven = (below: boolean | null) => (below === null ? 'unmeasured' : be
 const bp = (value: number | null) => (value === null ? '—' : value.toFixed(4))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(2)}%`)
 const ratio = (value: number | null) => (value === null ? '—' : value.toFixed(2))
-const centsDollars = (value: number) => `$${(value / 100).toFixed(2)}`
 
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
-  const { intraday, sessions, equityKTranche, executionQuality } = scorecard
+  const { intraday, sessions, executionQuality } = scorecard
   const slips = intraday.slippage
-  const whole = equityKTranche?.latest?.wholeShares
-  const equityKTrancheLine =
-    equityKTranche === null
-      ? []
-      : equityKTranche.latest === null
-        ? [
-            `- Equity K-tranche shadow: ${equityKTranche.freshness} (fresh sessions: ${equityKTranche.freshSessions}, stale receipts: ${equityKTranche.staleReceipts}).`,
-          ]
-        : [
-            `- Equity K-tranche shadow (${equityKTranche.freshness}, ${equityKTranche.latest.experimentId}, ${equityKTranche.latest.sessionDate}, ${equityKTranche.latest.audit.trancheCount}/${equityKTranche.latest.targetTrancheCount} tranches) · ${centsDollars(equityKTranche.latest.capitalBudgetCents)} budget · ${equityKTranche.latest.longCount}L/${equityKTranche.latest.shortCount}S · ${dollars(equityKTranche.latest.grossNotionalMicros)} gross · ${dollars(equityKTranche.latest.netNotionalMicros)} net`,
-            whole !== null && whole !== undefined
-              ? `  Whole shares at the supplied marks would leave ${whole.longCount}L/${whole.shortCount}S, gross ${dollars(whole.grossNotionalMicros)}, net ${dollars(whole.netNotionalMicros)}.`
-              : '  Whole-share estimate unavailable.',
-          ]
   const eqLine =
     executionQuality === null
       ? []
       : [
           `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, avg fee ${bp(executionQuality.summary.avgFillFeeBps)} bp, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
         ]
+  const xenonDiagLines =
+    'xenonDiagnostics' in scorecard && scorecard.xenonDiagnostics !== undefined
+      ? [
+          ...(scorecard.xenonDiagnostics.byTag.length === 0
+            ? []
+            : [
+                `- Xenon v2d per-tag attribution: ${scorecard.xenonDiagnostics.byTag
+                  .map(
+                    (row) =>
+                      `${row.tag} (n=${row.entries}/${row.fills} fills, net ${dollars(row.netRealizedMicros)}, entry slip ${bp(row.avgEntryVsSignalMedianBps)} bp, RT ${bp(row.avgRoundTripMedianBps)} bp)`,
+                  )
+                  .join('; ')}.`,
+              ]),
+          ...(scorecard.xenonDiagnostics.skips.totalSkipped === 0
+            ? []
+            : [
+                `- Xenon v2d skip attribution (${scorecard.xenonDiagnostics.skips.totalSkipped} legs): ${Object.entries(
+                  scorecard.xenonDiagnostics.skips.byReason,
+                )
+                  .map(([reason, n]) => `${reason}=${n}`)
+                  .join(', ')}.`,
+              ]),
+          ...(scorecard.xenonDiagnostics.attribution === undefined
+            ? []
+            : [
+                `- Xenon phase gross: Opening ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.openingBasket)}, Morning overlay ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.morningOverlay)}, Rolling ${dollars(scorecard.xenonDiagnostics.attribution.phaseGrossMicros.rolling)}; unhedged opening legs: ${scorecard.xenonDiagnostics.attribution.unhedgedOpeningLegCount}; top symbol: ${scorecard.xenonDiagnostics.attribution.concentration.topSymbol ?? '—'} (${dollars(scorecard.xenonDiagnostics.attribution.concentration.topSymbolGrossMicros)}, ex-top ${dollars(scorecard.xenonDiagnostics.attribution.concentration.grossExcludingTopSymbolMicros)}); entry cancellations: ${scorecard.xenonDiagnostics.attribution.cancellations.canceledZeroFillEntryOrders}/${scorecard.xenonDiagnostics.attribution.cancellations.submittedEntryOrders}; modeled 2027 resumed-TAF fees: ${dollars(scorecard.xenonDiagnostics.attribution.modeledResumedTaf2027FeesMicros)}.`,
+                ...(scorecard.xenonDiagnostics.attribution.jevFilter === null
+                  ? []
+                  : [
+                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}.`,
+                    ]),
+              ]),
+        ]
+      : []
+  const shadowLines =
+    'shadowComparison' in scorecard && scorecard.shadowComparison !== undefined
+      ? [
+          `- Shadow challenger comparison (${scorecard.shadowComparison.challengers.length} challengers, ${scorecard.shadowComparison.totalLiveSessions} live sessions): ${scorecard.shadowComparison.challengers
+            .map(
+              (c) =>
+                `${c.challengerId} [${c.status}] matched=${c.matchedSessions} live=${dollars(c.cumulativeLiveNetMicros)} shadow=${dollars(c.cumulativeChallengerNetMicros)} excess=${dollars(c.cumulativeExcessNetMicros)} (${bp(c.meanDailyExcessBps)} bp/d)`,
+            )
+            .join('; ')}.`,
+        ]
+      : []
   return [
     '# Bayn multi-horizon daily paper qualification',
     '',
@@ -788,8 +995,9 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
       ? `- ${jevPrograms[slips.cohort].label} round trips measured ${bp(slips.medianBps)} median and ${bp(slips.meanBps)} mean bp (n=${slips.samples}).`
       : `- B0 round-trip slippage: ${bp(slips.medianBps)} median / ${bp(slips.meanBps)} mean bp (n=${slips.samples}); median gate ≤ ${slips.promotionBps} bp, research breakeven ${slips.breakevenBps.toFixed(2)} bp (median / mean: ${breakeven(slips.medianBelowBreakeven)} / ${breakeven(slips.meanBelowBreakeven)}).`,
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
-    ...equityKTrancheLine,
     ...eqLine,
+    ...xenonDiagLines,
+    ...shadowLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
     '',
     '| Execution session | Intraday net | Cumulative | Rolling 20 | Intraday peak | SIP shadow |',

@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { PgClient } from '@effect/sql-pg'
 import { Data, Effect, Layer, ManagedRuntime, Redacted } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
 import migrateDecisions from '../../migrations/0122_explicit_limit_decisions'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
-import { migrationLoader } from './migrations'
 import { PostgresClientLive } from './postgres-client'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
@@ -28,17 +28,7 @@ describePostgres('explicit LIMIT decision database cutover', () => {
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test'))
       throw new Error('Migration tests require a local _test database')
     runtime = makeRuntime()
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((migrations) => migrations.filter(([id]) => id < 122))),
-          table: 'schema_migrations',
-        })
-      }),
-    )
+    await runtime.runPromise(resetAndMigratePostgresSchemaWhere((id) => id < 122))
   })
   afterAll(async () => runtime.dispose())
 

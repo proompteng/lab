@@ -16,7 +16,7 @@ import {
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
 import { lastEntryAllocationQuery } from './entry-allocation-query'
-import { Authority, KillState, ReconciliationStatus } from '../../execution/contracts'
+import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -36,11 +36,22 @@ export class CycleObservabilityError extends Data.TaggedError('CycleObservabilit
   readonly cause?: unknown
 }> {}
 
+const ConcurrentHolding = Schema.Struct({
+  symbol: StrictNonEmptyStringSchema,
+  parentOrderId: Schema.NullOr(StrictNonEmptyStringSchema),
+  quantityAtoms: StrictNonEmptyStringSchema,
+  protection: NativeProtectionSchema,
+})
+
+export interface CycleReadProjection extends CycleOperationsProjection {
+  readonly concurrentHoldings?: readonly (typeof ConcurrentHolding.Type)[]
+}
+
 export interface CycleObservabilityShape {
   readonly read: (
     qualificationRunId: string,
     accountId?: string,
-  ) => Effect.Effect<CycleOperationsProjection, CycleObservabilityError>
+  ) => Effect.Effect<CycleReadProjection, CycleObservabilityError>
 }
 
 export class CycleObservability extends Context.Service<CycleObservability, CycleObservabilityShape>()(
@@ -68,6 +79,14 @@ const CycleDecisionObservationRowSchema = Schema.Struct({
   tradeCount: NonNegativeIntegerSchema,
   targetPlanStatus: Schema.Literals(['PLANNED', 'NO_TRADE', 'BLOCKED']),
   targetPlanReason: NullableString,
+  candidateScreen: Schema.NullOr(
+    Schema.Struct({
+      screenedCount: NonNegativeIntegerSchema,
+      requestedSymbols: Schema.Array(Schema.NonEmptyString),
+      excludedSymbols: Schema.Record(Schema.String, Schema.NonEmptyString),
+      receivedSymbols: Schema.Array(Schema.NonEmptyString),
+    }),
+  ),
   targetCount: NonNegativeIntegerSchema,
   orderedIntentCount: NonNegativeIntegerSchema,
   dispatchable: Schema.Boolean,
@@ -164,6 +183,7 @@ const ProjectionRowSchema = Schema.Struct({
   selected_account_id: Schema.NullOr(StrictNonEmptyStringSchema),
   account_mismatch: Schema.Boolean,
   unfinished_cycle_count: NonNegativeIntegerSchema,
+  concurrent_holdings: Schema.NullOr(Schema.Array(ConcurrentHolding)),
   authority_generation_hash: NullableSha256,
   authority_maximum: Schema.NullOr(Schema.Enum(Authority)),
   authority_effective: Schema.NullOr(Schema.Enum(Authority)),
@@ -424,7 +444,7 @@ const executionFromRow = (row: ProjectionRow): CycleExecutionFunnelObservation =
 
 export const projectCycleObservabilityRow = (
   row: CycleObservabilityProjectionRow,
-): Result.Result<CycleOperationsProjection, CycleObservabilityError> => {
+): Result.Result<CycleReadProjection, CycleObservabilityError> => {
   if (row.account_mismatch) {
     return Result.fail(
       readError(
@@ -445,6 +465,7 @@ export const projectCycleObservabilityRow = (
       current,
       last,
       unfinishedCycleCount: row.unfinished_cycle_count,
+      ...(row.concurrent_holdings === null ? {} : { concurrentHoldings: row.concurrent_holdings }),
       authority,
       reconciliation,
       mutations: {
@@ -462,34 +483,44 @@ export const projectCycleObservabilityRow = (
   )
 }
 
-const makeCycleObservability = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
+interface CycleConcurrency {
+  readonly strategyProtocolHash: string
+  readonly maximumCycles: number
+}
 
-  const read = (
-    qualificationRunId: string,
-    accountId?: string,
-  ): Effect.Effect<CycleOperationsProjection, CycleObservabilityError> =>
-    Effect.all([
-      decodeRunId(qualificationRunId).pipe(
-        Effect.mapError((cause) => readError('decode', 'invalid qualification run identity', cause)),
-      ),
-      accountId === undefined
-        ? Effect.void
-        : decodeAccountId(accountId).pipe(
-            Effect.mapError((cause) => readError('decode', 'invalid cycle observability account identity', cause)),
-          ),
-    ]).pipe(
-      Effect.flatMap(([runId, expectedAccountId]) =>
-        sql<Record<string, unknown>>`
+const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+
+    const read = (
+      qualificationRunId: string,
+      accountId?: string,
+    ): Effect.Effect<CycleReadProjection, CycleObservabilityError> =>
+      Effect.all([
+        decodeRunId(qualificationRunId).pipe(
+          Effect.mapError((cause) => readError('decode', 'invalid qualification run identity', cause)),
+        ),
+        accountId === undefined
+          ? Effect.void
+          : decodeAccountId(accountId).pipe(
+              Effect.mapError((cause) => readError('decode', 'invalid cycle observability account identity', cause)),
+            ),
+      ]).pipe(
+        Effect.flatMap(([runId, expectedAccountId]) =>
+          sql<Record<string, unknown>>`
           WITH scoped_cycles AS (
             SELECT *
             FROM autonomous_cycles
             WHERE qualification_run_id = ${runId}
           ),
-          current_cycle AS (
+          unfinished_cycles AS (
             SELECT *
             FROM scoped_cycles
             WHERE state IN ('PENDING', 'ACTIVE')
+          ),
+          current_cycle AS (
+            SELECT *
+            FROM unfinished_cycles
             ORDER BY execution_session_date DESC, created_at DESC, cycle_id
             LIMIT 1
           ),
@@ -832,11 +863,41 @@ const makeCycleObservability = Effect.gen(function* () {
                 )
               )
             ) AS account_mismatch,
-            (
-              SELECT count(*)::integer
-              FROM scoped_cycles
-              WHERE state IN ('PENDING', 'ACTIVE')
-            ) AS unfinished_cycle_count,
+            (SELECT count(*)::integer FROM unfinished_cycles) AS unfinished_cycle_count,
+            -- Only the newest attempt may still be looking for an entry. Every other
+            -- cycle must own protected orders on distinct symbols in this same session.
+            CASE WHEN (SELECT count(*) FROM unfinished_cycles)
+              BETWEEN 2 AND ${Math.min(concurrency?.maximumCycles ?? 1, Number.MAX_SAFE_INTEGER)}::bigint
+            THEN (
+              SELECT jsonb_agg(jsonb_build_object(
+                'symbol', i.symbol, 'parentOrderId', (
+                  SELECT min(o.broker_order_id) FROM orders o
+                  WHERE o.account_id = i.account_id AND o.intent_id = i.intent_id
+                    AND o.client_order_id = i.client_order_id AND o.parent_broker_order_id IS NULL
+                    AND o.symbol = i.symbol AND o.side = i.side AND o.status = 'FILLED'
+                    AND o.filled_quantity_atoms = i.quantity_atoms
+                  HAVING count(DISTINCT o.broker_order_id) = 1
+                ),
+                'quantityAtoms', i.quantity_atoms::text, 'protection', i.protection
+              )) FILTER (WHERE i.intent_id IS NOT NULL)
+              FROM unfinished_cycles AS u
+              LEFT JOIN intents AS i ON i.cycle_id = u.cycle_id
+              HAVING bool_and((
+                u.state = 'ACTIVE'
+                AND u.strategy_protocol_hash = ${concurrency?.strategyProtocolHash ?? null}::text
+                AND u.account_id = (SELECT account_id FROM selected_account)
+                AND u.execution_session_date = current.execution_session_date
+                AND u.execution_calendar_hash = current.execution_calendar_hash
+                AND u.execution_policy_hash = current.execution_policy_hash
+                AND CASE WHEN u.decision_hash IS NULL
+                  THEN u.cycle_id = current.cycle_id AND i.intent_id IS NULL
+                  ELSE i.account_id = u.account_id AND i.authority_generation_hash = authority.generation_hash
+                    AND i.protection IS NOT NULL
+                    AND i.state = 'TERMINAL' AND i.terminal_outcome = 'FILLED'
+                END
+              ) IS TRUE)
+              AND count(DISTINCT i.symbol) = count(i.intent_id)
+            ) END AS concurrent_holdings,
             authority.generation_hash AS authority_generation_hash,
             authority.maximum AS authority_maximum,
             authority.effective AS authority_effective,
@@ -885,7 +946,30 @@ const makeCycleObservability = Effect.gen(function* () {
                   'quoteCount', coalesce((decision.document #>> '{bindings,executionMarketData,quoteCount}')::integer, 0),
                   'tradeCount', coalesce((decision.document #>> '{bindings,executionMarketData,tradeCount}')::integer, 0),
                   'targetPlanStatus', decision.document #>> '{targetPlan,status}',
+                  'candidateScreen', CASE
+                    WHEN decision.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
+                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') = 'array'
+                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array'
+                    THEN (
+                      SELECT jsonb_build_object(
+                        'screenedCount', count(*),
+                        'requestedSymbols', coalesce(jsonb_agg(candidate->>'symbol' ORDER BY candidate->>'symbol')
+                          FILTER (WHERE candidate->>'status' = 'REQUESTED'), '[]'::jsonb),
+                        'excludedSymbols', coalesce(jsonb_object_agg(candidate->>'symbol', candidate->>'reason')
+                          FILTER (WHERE candidate->>'status' = 'EXCLUDED'), '{}'::jsonb),
+                        'receivedSymbols', (
+                          SELECT coalesce(jsonb_agg(result->>'symbol' ORDER BY result->>'symbol'), '[]'::jsonb)
+                          FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') result
+                          WHERE result #>> '{receipt,outcome,completion,jev,status}' = 'RECEIVED'
+                        )
+                      )
+                      FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') candidate
+                    )
+                  END,
                   'targetPlanReason', CASE
+                    WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
+                      AND decision.document #>> '{plannerInput,entryRestriction}' = 'P2_SHADOW_ONLY'
+                    THEN 'P2_SHADOW_ONLY'
                     WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
                       AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v6', 'bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
                       AND decision.document #> '{strategyDecision,entryPlanRejections}' <> '{}'::jsonb
@@ -1080,22 +1164,23 @@ const makeCycleObservability = Effect.gen(function* () {
           LEFT JOIN latest_reconciliation AS reconciliation ON true
           LEFT JOIN observed_decision AS decision ON true
         `.pipe(
-          Effect.mapError((cause) =>
-            isSqlError(cause)
-              ? readError('query', 'autonomous cycle observability query failed', cause)
-              : readError('query', 'autonomous cycle observability failed unexpectedly', cause),
+            Effect.mapError((cause) =>
+              isSqlError(cause)
+                ? readError('query', 'autonomous cycle observability query failed', cause)
+                : readError('query', 'autonomous cycle observability failed unexpectedly', cause),
+            ),
           ),
         ),
-      ),
-      Effect.flatMap((rows) =>
-        Effect.fromResult(decodeCycleObservabilityProjectionRows(rows)).pipe(
-          Effect.mapError((cause) => readError('decode', 'autonomous cycle observability decoding failed', cause)),
+        Effect.flatMap((rows) =>
+          Effect.fromResult(decodeCycleObservabilityProjectionRows(rows)).pipe(
+            Effect.mapError((cause) => readError('decode', 'autonomous cycle observability decoding failed', cause)),
+          ),
         ),
-      ),
-      Effect.flatMap(([row]) => Effect.fromResult(projectCycleObservabilityRow(row))),
-    )
+        Effect.flatMap(([row]) => Effect.fromResult(projectCycleObservabilityRow(row))),
+      )
 
-  return { read } satisfies CycleObservabilityShape
-})
+    return { read } satisfies CycleObservabilityShape
+  })
 
-export const CycleObservabilityLive = Layer.effect(CycleObservability, makeCycleObservability)
+export const CycleObservabilityLive = (concurrency: CycleConcurrency | null) =>
+  Layer.effect(CycleObservability, makeCycleObservability(concurrency))

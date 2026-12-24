@@ -16,7 +16,7 @@ import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
 import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { AuditInput, decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
+import { AuditInput, EntrySkipReason, decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import { renderAuditJson, renderAuditMarkdown } from '@/tools/reports/live-profitability/render'
 
 type Session = typeof AuditInput.fields.sessions.value.Type
@@ -1356,4 +1356,558 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
     sipBars: { status: 'unavailable', reason: expect.stringContaining('HTTP 403') },
   })
   expect(JSON.stringify(failedBars.intraday)).not.toContain('secret-bar-body')
+})
+
+test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stage latencies', () => {
+  const xenonSession: Session = {
+    ...healthy,
+    entries: [
+      {
+        id: 'xenon-fill-1',
+        sleeve: 'JEV_V58',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: '10000000000',
+        signalMicros: '100000000',
+        referenceMicros: '100000000',
+        holdMinutes: 119,
+        xenonTag: 'F1_DIR_SEMI',
+        barCloseAt: '2026-11-27T14:32:00.000Z',
+        decidedAt: '2026-11-27T14:32:00.400Z',
+      },
+      {
+        id: 'xenon-miss-1',
+        sleeve: 'JEV_V58',
+        symbol: 'AMD',
+        side: OrderSide.Buy,
+        quantityAtoms: '10000000000',
+        signalMicros: '150000000',
+        referenceMicros: '150000000',
+        holdMinutes: 90,
+        xenonTag: 'F3_W1B_ETF',
+        barCloseAt: '2026-11-27T15:00:00.000Z',
+        decidedAt: '2026-11-27T15:00:00.500Z',
+      },
+    ],
+    skippedEntries: [
+      {
+        id: 'xenon-skip-short-1',
+        sleeve: 'JEV_V58',
+        symbol: 'MRVL',
+        side: OrderSide.Sell,
+        xenonTag: 'F3_W1A_S',
+        reason: EntrySkipReason.ShortBidDepth,
+        plannedNotionalMicros: '21000000000',
+        barCloseAt: '2026-11-27T15:00:00.000Z',
+        decidedAt: '2026-11-27T15:00:00.300Z',
+        detail: 'Displayed bid depth below minimum',
+      },
+    ],
+    orders: [
+      {
+        id: 'x-ord-in',
+        entryId: 'xenon-fill-1',
+        parentId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: '10000000000',
+        limitMicros: '100100000',
+        stopMicros: null,
+        exitReferenceMicros: null,
+        openedAt: '2026-11-27T14:32:00.900Z',
+        terminalAt: '2026-11-27T14:32:01.200Z',
+        submitStartedAt: '2026-11-27T14:32:00.600Z',
+        brokerAckAt: '2026-11-27T14:32:00.900Z',
+        protective: false,
+      },
+      {
+        id: 'x-ord-stop',
+        entryId: 'xenon-fill-1',
+        parentId: 'x-ord-in',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        type: OrderType.StopLimit,
+        status: OrderStatus.Canceled,
+        quantityAtoms: '10000000000',
+        limitMicros: '98300000',
+        stopMicros: '98500000',
+        exitReferenceMicros: '98500000',
+        openedAt: '2026-11-27T14:32:01.400Z',
+        terminalAt: '2026-11-27T16:31:00.000Z',
+        protective: true,
+      },
+      {
+        id: 'x-ord-out',
+        entryId: null,
+        parentId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: '10000000000',
+        limitMicros: '102000000',
+        stopMicros: null,
+        exitReferenceMicros: '102000000',
+        openedAt: '2026-11-27T16:31:00.000Z',
+        terminalAt: '2026-11-27T16:31:00.200Z',
+        protective: false,
+      },
+      {
+        id: 'x-ord-miss',
+        entryId: 'xenon-miss-1',
+        parentId: null,
+        symbol: 'AMD',
+        side: OrderSide.Buy,
+        type: OrderType.Limit,
+        status: OrderStatus.Expired,
+        quantityAtoms: '10000000000',
+        limitMicros: '150150000',
+        stopMicros: null,
+        exitReferenceMicros: null,
+        openedAt: '2026-11-27T15:00:00.800Z',
+        terminalAt: '2026-11-27T15:01:00.000Z',
+        submitStartedAt: '2026-11-27T15:00:00.650Z',
+        brokerAckAt: '2026-11-27T15:00:00.800Z',
+        protective: false,
+      },
+    ],
+    fills: [
+      {
+        id: 'x-fill-in',
+        orderId: 'x-ord-in',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        at: '2026-11-27T14:32:01.200Z',
+        quantityAtoms: '10000000000',
+        priceAtoms: '100050000000',
+        feeMicros: '0',
+        realizedMicros: '0',
+      },
+      {
+        id: 'x-fill-out',
+        orderId: 'x-ord-out',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: '2026-11-27T16:31:00.200Z',
+        quantityAtoms: '10000000000',
+        priceAtoms: '102000000000',
+        feeMicros: '0',
+        realizedMicros: '19500000',
+      },
+    ],
+    reconciliation: {
+      at: '2026-11-27T18:05:00.000Z',
+      positionsAt: '2026-11-27T18:04:00.000Z',
+      exact: true,
+      coversActivity: true,
+      positionCount: 0,
+      positions: [],
+    },
+    market: { bars: [], quotes: [] },
+  }
+
+  const audit = analyzeProfitability(wrap(xenonSession))
+  const session = audit.sessions[0]!
+  expect(session.byTag).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),
+      expect.objectContaining({ tag: 'F3_W1B_ETF', entries: 1, fills: 0 }),
+    ]),
+  )
+  expect(session.skipAttribution).toMatchObject({
+    totalSkipped: 2,
+    byReason: { SHORT_BID_DEPTH: 1, WINDOW_EXPIRY: 1 },
+  })
+  expect(session.executionLatency).toMatchObject({
+    barCloseToDecisionMs: { samples: 2, medianMs: 450, p95Ms: 500, maxMs: 500 },
+    decisionToSubmitMs: { samples: 2, medianMs: 175 },
+    submitToAckMs: { samples: 2, medianMs: 225 },
+    ackToFirstFillMs: { samples: 1, medianMs: 300 },
+    fillToProtectionAckMs: { samples: 1, medianMs: 200 },
+    barCloseToFirstFillMs: { samples: 1, medianMs: 1200 },
+  })
+  const md = renderAuditMarkdown(audit)
+  expect(md).toContain('### Xenon v2d Per-Tag Attribution')
+  expect(md).toContain('F3_W1A_S/SHORT_BID_DEPTH')
+  expect(md).toContain('Execution latency (median / p95 ms)')
+
+  // Legacy Pure-ETF v3 session omits all Xenon-specific keys.
+  const legacy = analyzeProfitability(wrap(healthy)).sessions[0]!
+  expect('byTag' in legacy).toBe(false)
+  expect('skipAttribution' in legacy).toBe(false)
+  expect('executionLatency' in legacy).toBe(false)
+  expect('xenonAttribution' in legacy).toBe(false)
+})
+
+test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, cancellations and later/2027 fees', () => {
+  const dec23 = '2026-12-23'
+  const ts = (hhmm: string) => `${dec23}T${hhmm}:00.000Z`
+  const jevEval = (
+    i: number,
+    symbol: string,
+    xenonTag: 'F1_DIR_SEMI' | 'F1_MEGA_HEDGE' | 'P2_MID_SEMI',
+    decisionStatus: 'PLANNED' | 'BLOCKED' | 'NO_TRADE',
+    convictionAdmitted: boolean,
+    convictionReason: string | null,
+    basketDroppedReason: string | null = null,
+  ) => ({
+    id: `jev-${i}`,
+    cycleId: `cyc-${i}`,
+    decisionHash: `dh-${i}`,
+    decisionStatus,
+    symbol,
+    side: xenonTag === 'F1_MEGA_HEDGE' ? OrderSide.Sell : OrderSide.Buy,
+    xenonTag,
+    admissionMode: 'VETO_ONLY' as const,
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted,
+    convictionReason,
+    basketDroppedReason,
+    barCloseAt: ts(`14:${String(32 + (i % 20)).padStart(2, '0')}`),
+    decidedAt: ts(`14:${String(32 + (i % 20)).padStart(2, '0')}`),
+    requestHash: `rh-${i}`,
+  })
+  const dec23Session: Session = {
+    ...session,
+    date: dec23,
+    dayStartAt: ts('05:00'),
+    asOf: '2026-12-24T01:06:00.000Z',
+    calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+    reconciliation: {
+      at: '2026-12-24T01:05:00.000Z',
+      positionsAt: '2026-12-24T01:04:00.000Z',
+      exact: true,
+      coversActivity: true,
+      positionCount: 0,
+      positions: [],
+    },
+    entries: [
+      {
+        id: 'e-nvda-open',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(154),
+        signalMicros: '134370000',
+        referenceMicros: '134370000',
+        holdMinutes: 119,
+        xenonTag: 'F1_DIR_SEMI',
+        barCloseAt: ts('14:32'),
+        decidedAt: ts('14:32'),
+      },
+      {
+        id: 'e-nflx-cancel-1',
+        sleeve: 'JEV_V59',
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        signalMicros: '900000000',
+        referenceMicros: '900000000',
+        holdMinutes: 119,
+        xenonTag: 'F1_MEGA_HEDGE',
+        barCloseAt: ts('14:32'),
+        decidedAt: ts('14:32'),
+      },
+      {
+        id: 'e-qqq-w1b',
+        sleeve: 'JEV_V59',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(64),
+        signalMicros: '672600000',
+        referenceMicros: '672600000',
+        holdMinutes: 90,
+        xenonTag: 'F3_W1B_ETF',
+        barCloseAt: ts('15:00'),
+        decidedAt: ts('15:00'),
+      },
+      {
+        id: 'e-nvda-roll-1',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(187),
+        signalMicros: '135900000',
+        referenceMicros: '135900000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: ts('16:32'),
+        decidedAt: ts('16:32'),
+      },
+      {
+        id: 'e-nvda-roll-2',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(182),
+        signalMicros: '138720000',
+        referenceMicros: '138720000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: ts('19:31'),
+        decidedAt: ts('19:31'),
+      },
+    ],
+    jevEvaluations: Array.from({ length: 17 }, (_, i) =>
+      jevEval(
+        i,
+        i === 1 ? 'NFLX' : 'NVDA',
+        i === 1 ? 'F1_MEGA_HEDGE' : i < 2 ? 'F1_DIR_SEMI' : 'P2_MID_SEMI',
+        i < 5 ? 'PLANNED' : i < 10 ? 'BLOCKED' : 'NO_TRADE',
+        i < 3,
+        i < 3 ? null : 'BOTH_CORE_UNCERTAIN',
+        i === 1 ? 'VETO_ORPHAN_HEDGE' : null,
+      ),
+    ),
+    orders: [
+      order({
+        id: 'o-nvda-open-in',
+        entryId: 'e-nvda-open',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(154),
+        limitMicros: '134500000',
+        openedAt: ts('14:33'),
+        terminalAt: ts('14:33'),
+      }),
+      order({
+        id: 'o-nvda-open-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(154),
+        limitMicros: '135900000',
+        exitReferenceMicros: '135920000',
+        openedAt: ts('16:32'),
+        terminalAt: ts('16:32'),
+      }),
+      ...[1, 2, 3].map((k) =>
+        order({
+          id: `o-nflx-cancel-${k}`,
+          entryId: 'e-nflx-cancel-1',
+          symbol: 'NFLX',
+          side: OrderSide.Sell,
+          status: OrderStatus.Canceled,
+          quantityAtoms: atoms(10),
+          limitMicros: '900000000',
+          openedAt: ts(`14:3${k}`),
+          terminalAt: ts(`14:3${k}`),
+        }),
+      ),
+      order({
+        id: 'o-qqq-in',
+        entryId: 'e-qqq-w1b',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(64),
+        limitMicros: '672000000',
+        openedAt: ts('15:00'),
+        terminalAt: ts('15:00'),
+      }),
+      order({
+        id: 'o-qqq-out',
+        entryId: null,
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(64),
+        limitMicros: '672500000',
+        exitReferenceMicros: '672000000',
+        openedAt: ts('16:30'),
+        terminalAt: ts('16:30'),
+      }),
+      order({
+        id: 'o-nvda-r1-in',
+        entryId: 'e-nvda-roll-1',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(187),
+        limitMicros: '136000000',
+        openedAt: ts('16:32'),
+        terminalAt: ts('16:32'),
+      }),
+      order({
+        id: 'o-nvda-r1-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(187),
+        limitMicros: '139000000',
+        exitReferenceMicros: '139020000',
+        openedAt: ts('19:01'),
+        terminalAt: ts('19:01'),
+      }),
+      order({
+        id: 'o-nvda-r2-in',
+        entryId: 'e-nvda-roll-2',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(182),
+        limitMicros: '138600000',
+        openedAt: ts('19:31'),
+        terminalAt: ts('19:31'),
+      }),
+      order({
+        id: 'o-nvda-r2-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(182),
+        limitMicros: '139800000',
+        exitReferenceMicros: '139750000',
+        openedAt: ts('20:01'),
+        terminalAt: ts('20:01'),
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-nvda-open-in',
+        orderId: 'o-nvda-open-in',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        at: ts('14:33'),
+        quantityAtoms: atoms(154),
+        priceAtoms: '134370000000',
+        feeMicros: '0',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-nvda-open-out',
+        orderId: 'o-nvda-open-out',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: ts('16:32'),
+        quantityAtoms: atoms(154),
+        priceAtoms: '135920000000',
+        feeMicros: '0',
+        realizedMicros: '238700000',
+      }),
+      fill({
+        id: 'f-qqq-in',
+        orderId: 'o-qqq-in',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        at: ts('15:00'),
+        quantityAtoms: atoms(64),
+        priceAtoms: '67258937500',
+        feeMicros: '0',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-qqq-out',
+        orderId: 'o-qqq-out',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        at: ts('16:30'),
+        quantityAtoms: atoms(64),
+        priceAtoms: '67200000000',
+        feeMicros: '0',
+        realizedMicros: '37720000',
+      }),
+      fill({
+        id: 'f-nvda-r1-in',
+        orderId: 'o-nvda-r1-in',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        at: ts('16:32'),
+        quantityAtoms: atoms(187),
+        priceAtoms: '135900000000',
+        feeMicros: '0',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-nvda-r1-out',
+        orderId: 'o-nvda-r1-out',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: ts('19:01'),
+        quantityAtoms: atoms(187),
+        priceAtoms: '139020000000',
+        feeMicros: '0',
+        realizedMicros: '583440000',
+      }),
+      fill({
+        id: 'f-nvda-r2-in',
+        orderId: 'o-nvda-r2-in',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: ts('19:31'),
+        quantityAtoms: atoms(182),
+        priceAtoms: '138720000000',
+        feeMicros: '0',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-nvda-r2-out',
+        orderId: 'o-nvda-r2-out',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        at: ts('20:01'),
+        quantityAtoms: atoms(182),
+        priceAtoms: '139754835165',
+        feeMicros: '0',
+        realizedMicros: '-188340000',
+      }),
+    ],
+    postedFeeDebitMicros: '250000',
+    pendingFees: 0,
+    market: { bars: [], quotes: [] },
+  }
+
+  const audit = analyzeProfitability(wrap(dec23Session))
+  const s = audit.sessions[0]!
+  expect(s.metrics.realizedMicros).toBe('671520000')
+  expect(s.xenonAttribution?.byPhase.openingBasket).toMatchObject({
+    grossRealizedMicros: '238700000',
+    filledEntries: 1,
+    canceledZeroFillEntries: 1,
+    unhedgedOpeningLegs: ['NVDA'],
+  })
+  expect(s.xenonAttribution?.byPhase.morningOverlay).toMatchObject({
+    grossRealizedMicros: '37720000',
+    filledEntries: 1,
+  })
+  expect(s.xenonAttribution?.byPhase.rolling).toMatchObject({
+    grossRealizedMicros: '395100000',
+    filledEntries: 2,
+  })
+  expect(s.xenonAttribution?.concentration).toMatchObject({
+    symbolsWithFills: 2,
+    topSymbol: 'NVDA',
+    topSymbolGrossMicros: '633800000',
+    grossExcludingTopSymbolMicros: '37720000',
+    netExcludingTopSymbolMicros: null,
+  })
+  expect(s.xenonAttribution?.fees.subScopeNetExcludesUnallocatedFees).toBe(true)
+  expect(s.xenonAttribution?.fees.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  expect(BigInt(s.xenonAttribution!.fees.modeledResumedTaf2027FeesMicros!)).toBeGreaterThan(
+    BigInt(s.xenonAttribution!.fees.modeledSessionDateFeesMicros!),
+  )
+  expect(s.xenonAttribution?.jevFilter).toMatchObject({
+    rawEvaluations: 17,
+    uniqueEvaluations: 17,
+    usableAnswers: 17,
+    unusableAnswers: 0,
+    activePolicy: 'VETO_ONLY',
+    activeAdmitted: 17,
+    activeRejected: 0,
+    counterfactualConvictionAdmitted: 3,
+    counterfactualConvictionRejected: 14,
+    basketDropped: 1,
+  })
+  expect(s.xenonAttribution?.cancellations).toMatchObject({
+    submittedEntryOrders: 7,
+    filledEntryOrders: 4,
+    canceledZeroFillEntryOrders: 3,
+  })
+  const md = renderAuditMarkdown(audit)
+  expect(md).toContain('### Xenon Matched-Decision Attribution')
+  expect(md).toContain('Unhedged opening legs filled:** NVDA')
+  expect(md).toContain('NVDA $633.80')
+  expect(md).toContain('17 unique (17 raw), 17 usable / 0 unusable')
+  expect(md).toContain('counterfactual CONVICTION: 3 admitted / 14 rejected')
+  expect(md).toContain('symbol/tag/phase rows exclude unallocated posted/pending fees')
 })

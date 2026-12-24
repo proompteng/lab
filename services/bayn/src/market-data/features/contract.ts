@@ -5,6 +5,7 @@ import { canonicalHashV1Result, sha256 } from '../../hash'
 import type { IntradayBar } from '../intraday/model'
 import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import { strictParseOptions, UtcInstantSchema } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 
 export enum MarketFeatureContract {
   V1 = 'dorvud.market-feature.v1',
@@ -87,13 +88,6 @@ export const marketFeatureHash = (value: unknown) =>
     Result.mapError((cause) => failure('hash', 'feature content is not canonical', cause)),
   )
 
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
-
 const canonicalMaterialKeys = [
   ...new Set([
     ...Object.keys(RollingMarketFeatureMaterialSchema.fields),
@@ -132,8 +126,8 @@ export const decodeRollingMarketFeature = (value: unknown): Result.Result<Rollin
       equityClockSession(new Date(material.windowEndMs - 1).toISOString()) === null ||
       equityFeatureSegmentStartMs(material.windowStartMs) !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs ||
-      newYorkDate.format(material.windowStartMs) !== material.sessionDate ||
-      newYorkDate.format(material.windowEndMs - 1) !== material.sessionDate
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowEndMs - 1) !== material.sessionDate
     )
       return yield* Result.fail(failure('window', 'feature does not describe a bounded completed same-session window'))
     const coordinates = new Set<string>()

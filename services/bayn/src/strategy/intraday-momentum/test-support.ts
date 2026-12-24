@@ -10,6 +10,7 @@ import { IntradaySnapshotPurpose, type IntradaySnapshotRequest } from '../../mar
 import type { IntradayMarketSnapshot } from '../../market-data/intraday/model'
 import { utcInstantFromEpochMillis } from '../../time'
 import type { IntradayMomentumProtocol } from './protocol'
+import { compareCodePoint } from '../../compare'
 
 export const intradayTestArchiveTopics = Object.freeze({
   bars: 'torghut.bars.1m.v1',
@@ -58,7 +59,7 @@ export const makeIntradayMomentumTestSnapshot = (
     schemaVersion: 1 as const,
   })
   const compareRecords = (left: { eventAt: string; symbol: string }, right: { eventAt: string; symbol: string }) =>
-    left.eventAt.localeCompare(right.eventAt) || left.symbol.localeCompare(right.symbol)
+    compareCodePoint(left.eventAt, right.eventAt) || compareCodePoint(left.symbol, right.symbol)
   const quoteOnly = request.purpose !== undefined
   const bars =
     quoteOnly &&
@@ -119,7 +120,7 @@ export const makeIntradayMomentumTestSnapshot = (
     { sourceTopic: intradayTestArchiveTopics.trades, recordCount: trades.length },
   ]
     .filter(({ recordCount }) => recordCount > 0)
-    .sort((left, right) => left.sourceTopic.localeCompare(right.sourceTopic))
+    .sort((left, right) => compareCodePoint(left.sourceTopic, right.sourceTopic))
     .map(({ sourceTopic, recordCount }) => ({
       sourceTopic,
       sourcePartition: 0,
@@ -143,7 +144,7 @@ export const makeIntradayMomentumTestSnapshot = (
     delayClass: request.delayClass,
     sourceTopics: request.sourceTopics,
     archiveWatermarks: [...request.archiveWatermarks].sort((left, right) =>
-      left.sourceTopic.localeCompare(right.sourceTopic),
+      compareCodePoint(left.sourceTopic, right.sourceTopic),
     ),
     maximumQuoteAgeMs: request.maximumQuoteAgeMs,
     minimumWatermarkLagMs: request.minimumWatermarkLagMs,

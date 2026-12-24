@@ -1,6 +1,8 @@
 import { Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
+import { compareCodePoint } from '../compare'
+import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
@@ -23,9 +25,10 @@ export const alpacaEntryProtectionMethod = (
   symbol: string,
   quantityAtoms: bigint,
   observedAt: string,
+  regularCloseAt?: string,
 ): Exclude<BrokerProtectionMethod, 'OCO'> => {
   if (instrumentMarket(symbol) === MarketKind.Crypto) return 'STOP_LIMIT'
-  if (equityClockSession(observedAt) !== 'regular') return 'APPLICATION'
+  if (equityClockSession(observedAt, regularCloseAt) !== 'regular') return 'APPLICATION'
   return quantityAtoms % quantityScale === 0n ? 'BRACKET' : 'STOP_LIMIT'
 }
 
@@ -72,6 +75,7 @@ export interface PositionProtectionObservation {
   readonly minimumProtectionQuantityAtoms?: bigint
   readonly fractionalProtectionSupported?: boolean
   readonly observedAt: string
+  readonly regularCloseAt?: string
   readonly prices?: Pick<
     FundedEntryExitPlan['levels'],
     'stopPriceMicros' | 'stopLimitPriceMicros' | 'profitLimitPriceMicros'
@@ -146,7 +150,8 @@ const nonViableProtection = (facts: PositionProtectionObservation, exposure: big
   }
   const prices = facts.prices ?? facts.plan.levels
   const limit = BigInt(
-    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt) === 'BRACKET'
+    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt) ===
+      'BRACKET'
       ? prices.profitLimitPriceMicros
       : prices.stopLimitPriceMicros,
   )
@@ -169,7 +174,8 @@ const coverageMatches = ({
   const methodMatches =
     protection.method === 'STOP_LIMIT'
       ? method === 'STOP_LIMIT'
-      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity && equityClockSession(facts.observedAt) === 'regular'
+      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity &&
+        equityClockSession(facts.observedAt, facts.regularCloseAt) === 'regular'
   if (verifiedRatchet !== undefined) {
     if (
       protection.method === 'STOP_LIMIT' ||
@@ -314,7 +320,7 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
     type: 'OBSERVE',
     facts,
     exposure,
-    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt),
+    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt),
   })
   switch (next.value) {
     case 'Recover':
@@ -351,6 +357,24 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
   return { _tag: 'Block', reason: 'UNBOUND_POSITION' }
 }
 
+export const selectProtectionCancelOrder = (open: readonly Order[], intentId: string): Order | undefined => {
+  const candidates = open.filter((candidate) => candidate.intentId === intentId)
+  if (candidates.length <= 1) return candidates[0]
+  const rank = (order: Order): number => {
+    const partial = BigInt(order.filledQuantityAtoms) > 0n || order.status === OrderStatus.PartiallyFilled
+    const isStop = order.orderType === OrderType.StopLimit
+    if (partial) return isStop ? 0 : 1
+    // When neither leg is partially filled, cancel the primary working LIMIT leg before a held STOP_LIMIT.
+    return isStop ? 3 : 2
+  }
+  return candidates.reduce((best, candidate) => {
+    const bestRank = rank(best)
+    const candidateRank = rank(candidate)
+    if (candidateRank !== bestRank) return candidateRank < bestRank ? candidate : best
+    return compareCodePoint(candidate.brokerOrderId, best.brokerOrderId) < 0 ? candidate : best
+  })
+}
+
 export const protectionLookupAllowed = (state: 'Unknown' | 'Canceling', due: boolean): boolean =>
   getNextSnapshot(positionProtectionMachine, positionProtectionMachine.resolveState({ value: state }), {
     type: 'CHECK_LOOKUP',
@@ -362,8 +386,12 @@ export const entryBracketProtection = (
   quantityAtoms: string,
   observedAt: string,
   plan: FundedEntryExitPlan | undefined,
+  regularCloseAt?: string,
 ) => {
-  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET')
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  )
     return undefined
   return {
     _tag: isShortExitPlan(plan) ? ('EquityShortBracket' as const) : ('Bracket' as const),
@@ -385,8 +413,12 @@ export const resolveEntryBracketProtection = (
   observedAt: string,
   plan: FundedEntryExitPlan | undefined,
   adaptiveCollar?: AdaptiveStopCollarContext,
+  regularCloseAt?: string,
 ): Result.Result<ReturnType<typeof entryBracketProtection>, GuardedExitPricingError> => {
-  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET') {
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  ) {
     return Result.succeed(undefined)
   }
   return Result.map(

@@ -30,6 +30,7 @@ resources:
   - status-pdb.yaml
   - networkpolicy.yaml
   - jev-sealedsecret.yaml
+  - jev-rehearsal.yaml
   - bayn-research-db-sealedsecret.yaml
   - bayn-audit-ro-db-sealedsecret.yaml
   - bayn-research-writer-db-sealedsecret.yaml
@@ -37,7 +38,6 @@ resources:
   - research-worker.yaml
   - daily-sleeves-worker.yaml
   - daily-sleeves-networkpolicy.yaml
-  - opencode-retained-state.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml

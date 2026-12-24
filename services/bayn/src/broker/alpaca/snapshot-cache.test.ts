@@ -21,8 +21,8 @@ import { checkHealth } from '../../health/program'
 import { makeBrokerObservationStore } from '../../db/broker-observations'
 import { config as runtimeConfig, provenance, readyState } from '../../testing/runtime-fixtures'
 import { statusFacts } from '../../http'
-import { readStableBrokerSnapshot } from '../../simulation-reconciliation/broker-history'
-import { normalizeSnapshot } from '../../simulation-reconciliation/broker-normalization'
+import { readStableBrokerSnapshot } from '../../reconciliation/broker-history'
+import { normalizeSnapshot } from '../../reconciliation/broker-normalization'
 import { currentUtcInstant } from '../../time'
 import { unusedAssetBySymbol, unusedMarketCalendar } from '../alpaca-test-support'
 import { decodeFeeActivityWitness } from './activity-fees'
@@ -237,8 +237,44 @@ describe('durable broker observations', () => {
           )
         expect((yield* facts()).status).toMatchObject({
           operational: { ready: false },
-          broker: { readAvailable: false, reasonCode: 'BROKER_CASH_FEES_PENDING', error: 'BROKER_CASH_FEES_PENDING' },
+          broker: {
+            accountBound: true,
+            readAvailable: false,
+            reasonCode: 'BROKER_CASH_FEES_PENDING',
+            error: 'BROKER_CASH_FEES_PENDING',
+          },
         })
+        const driftedAccount = pending.snapshot.account
+        snapshot = Result.getOrThrow(
+          decodeObservedBrokerSnapshot({
+            ...pending,
+            snapshot: {
+              ...pending.snapshot,
+              account: {
+                ...driftedAccount,
+                value: { ...driftedAccount.value, id: '00000000-0000-4000-8000-000000000099' },
+              },
+            },
+          }),
+        )
+        {
+          const { broker, status } = yield* facts()
+          expect(broker).toMatchObject({
+            accountBound: false,
+            readAvailable: true,
+            error: 'Alpaca account identity drift detected',
+          })
+          expect(broker).not.toHaveProperty('observationFailure')
+          expect(status).toMatchObject({
+            operational: { ready: false },
+            broker: {
+              accountBound: false,
+              readAvailable: true,
+              reasonCode: 'BROKER_ACCOUNT_IDENTITY_MISMATCH',
+              error: 'BROKER_ACCOUNT_IDENTITY_MISMATCH',
+            },
+          })
+        }
         for (const [restriction, message] of [
           [{ tradingBlocked: true }, 'trading is blocked'],
           [{ accountBlocked: true }, 'account is blocked'],
@@ -262,6 +298,7 @@ describe('durable broker observations', () => {
           expect(status).toMatchObject({
             operational: { ready: false },
             broker: {
+              accountBound: true,
               readAvailable: false,
               reasonCode: 'BROKER_ACCOUNT_PERMISSION_DRIFT',
               error: 'BROKER_ACCOUNT_PERMISSION_DRIFT',
@@ -271,7 +308,7 @@ describe('durable broker observations', () => {
         snapshot = settled
         expect((yield* facts()).status).toMatchObject({
           operational: { ready: true },
-          broker: { readAvailable: true, reasonCode: null, error: null },
+          broker: { accountBound: true, readAvailable: true, reasonCode: null, error: null },
         })
         const timeout = Cause.fail(
           new BrokerReadError({
@@ -2428,7 +2465,10 @@ describe('complete history reuse between broker captures', () => {
         })
         const recovered = yield* capture(replayRead, { generation: 6, startedAt: yield* currentUtcInstant }, 15_000)
         expect(recovered.snapshot.history.fills[0]?.value).toEqual(fills[0])
-        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(5)
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(10)
+        const steady = yield* capture(replayRead, { generation: 7, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(steady.snapshot.history.fills[0]?.value).toEqual(fills[0])
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(10)
         const unavailableReplay = (kind: BrokerReadErrorKind) => ({
           ...read,
           accountActivity: Effect.fail(
@@ -2437,13 +2477,13 @@ describe('complete history reuse between broker captures', () => {
         })
         const timedOut = yield* capture(
           unavailableReplay(BrokerReadErrorKind.Timeout),
-          { generation: 7, startedAt: yield* currentUtcInstant },
+          { generation: 8, startedAt: yield* currentUtcInstant },
           15_000,
         ).pipe(Effect.result)
         expect(timedOut).toMatchObject({ _tag: 'Failure', failure: { kind: BrokerReadErrorKind.Timeout } })
         const rateLimited = yield* capture(
           unavailableReplay(BrokerReadErrorKind.RateLimited),
-          { generation: 8, startedAt: yield* currentUtcInstant },
+          { generation: 9, startedAt: yield* currentUtcInstant },
           15_000,
         ).pipe(Effect.result)
         expect(rateLimited).toMatchObject({ _tag: 'Failure', failure: { kind: BrokerReadErrorKind.RateLimited } })
@@ -4050,6 +4090,68 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       staleOpen.historyOrders,
       [staleOpen.standaloneProfit, { ...staleOpen.standalonePriorStop, status: OrderStatus.New }],
       'Open broker orders differ from the complete broker history',
+    )
+  })
+
+  test('clears verifiedFees atomically on generation gap and on capture failure', async () => {
+    const fees: FeeActivity[] = [
+      { accountId, activityId: 'fee-initial', date: '2026-11-13', netAmountMicros: '-10000' },
+    ]
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'streamed-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-11-13' },
+      }),
+    ).key
+    const feeCounts = new Map([[feeKey, 1]])
+    const source = fixture({ fees })
+    const read: BrokerReadShape = {
+      ...source.read,
+      fillActivities: () => Effect.die('unexpected REST fill read'),
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: 'v1',
+          feeVersion: 'fee-v1',
+          fills: [],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-11-13T18:00:01.000Z'))
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+        // Generation 1 populates previous + verifiedFees.
+        yield* observe(1)
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(1)
+        // Generation 2 (continuous) reuses verifiedFees.
+        yield* observe(2)
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(1)
+        // Generation 4 (generation gap!) MUST clear verifiedFees atomically and re-read REST fees.
+        yield* observe(4)
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(2)
+        // Generation 5 fails on account read -> MUST clear verifiedFees atomically!
+        source.failAccount(
+          new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic account error',
+          }),
+        )
+        expect(Result.isFailure(yield* observe(5).pipe(Effect.result))).toBe(true)
+        source.failAccount(undefined)
+        // Generation 6 after error MUST re-read REST fees rather than serving stale verifiedFees.
+        yield* observe(6)
+        expect(source.calls.filter((call) => call === 'fees')).toHaveLength(3)
+      }),
     )
   })
 })

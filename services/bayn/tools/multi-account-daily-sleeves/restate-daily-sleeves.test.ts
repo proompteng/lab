@@ -11,9 +11,8 @@ import { TestClock } from 'effect/testing'
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
-import { v51ShadowPolicy } from './v51-shadow'
-import { v52ShadowPolicy } from './v52-shadow'
 import { v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
+import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
@@ -113,6 +112,7 @@ describe('overnight fee refresh', () => {
   const start = (runScorecard: DailySleevesRuntime['runScorecard']) => {
     const handlers = makeBaynDailySleevesHandlers({
       sourceRevision,
+      readOpeningHistory: async () => null,
       runScorecard,
     })
     const mock = createMockContext(Date.parse(lastRunAt), {
@@ -206,80 +206,6 @@ describe('overnight fee refresh', () => {
         units: '0',
         buckets: reentryPolicy.groups.map((group) => ({ group, count: 0, pnlMicros: '0', units: '0' })),
       },
-      v51ShadowDay: {
-        date: sessionDate,
-        accountHash: 'a'.repeat(64),
-        controlCohort: jevPrograms.JEV_V50.cohort,
-        controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
-        policy: v51ShadowPolicy.hash,
-        open: sessionDate + 'T14:30:00.000Z',
-        nextOpen,
-        evidenceHash: 'd'.repeat(64),
-        episodes: 0,
-        unpricedProtection: 0,
-        paired: {
-          skipped: 0,
-          controlMicros: '0',
-          shadowMicros: '0',
-          deltaMicros: '0',
-          stressedControlMicros: '0',
-          stressedShadowMicros: '0',
-          stressedDeltaMicros: '0',
-          controlTurnoverMicros: '0',
-          shadowTurnoverMicros: '0',
-          retainedBps: null,
-        },
-        byGate: v51ShadowPolicy.gates.map((gate) => ({
-          gate,
-          count: 0,
-          pnlMicros: '0',
-          units: '0',
-          standaloneDeltaMicros: '0',
-          standaloneStressedDeltaMicros: '0',
-        })),
-        middayWindow: {
-          retainedEntries: 0,
-          pnlMicros: '0',
-          stressedPnlMicros: '0',
-        },
-      },
-      v52ShadowDay: {
-        date: sessionDate,
-        accountHash: 'a'.repeat(64),
-        controlCohort: jevPrograms.JEV_V50.cohort,
-        controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
-        policy: v52ShadowPolicy.hash,
-        open: sessionDate + 'T14:30:00.000Z',
-        nextOpen,
-        evidenceHash: 'e'.repeat(64),
-        episodes: 0,
-        unpricedProtection: 0,
-        paired: {
-          skipped: 0,
-          controlMicros: '0',
-          shadowMicros: '0',
-          deltaMicros: '0',
-          stressedControlMicros: '0',
-          stressedShadowMicros: '0',
-          stressedDeltaMicros: '0',
-          controlTurnoverMicros: '0',
-          shadowTurnoverMicros: '0',
-          retainedBps: null,
-        },
-        byGate: v52ShadowPolicy.gates.map((gate) => ({
-          gate,
-          count: 0,
-          pnlMicros: '0',
-          units: '0',
-          standaloneDeltaMicros: '0',
-          standaloneStressedDeltaMicros: '0',
-        })),
-        morningWindow: {
-          retainedEntries: 0,
-          pnlMicros: '0',
-          stressedPnlMicros: '0',
-        },
-      },
     }))
     await handlers.ensureScheduled(ctx)
     expect((await handlers.status(ctx)).reentry).toBeNull()
@@ -306,160 +232,6 @@ describe('overnight fee refresh', () => {
     expect((await handlers.status(ctx)).pressure).toEqual(pressure)
     expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
     expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
-    const v51Shadow = (await handlers.status(ctx)).v51Shadow
-    expect(v51Shadow).toMatchObject({
-      mode: 'shadow',
-      session: sessionDate,
-      controlCohort: 'JEV_V50',
-      paired: { skipped: 0, deltaMicros: '0' },
-      rolling: { pairedSessions: 1, deltaMicros: '0' },
-    })
-    expect(await handlers.v51ShadowResult(ctx, { session: sessionDate })).toEqual(v51Shadow)
-    expect(await handlers.v51ShadowResult(ctx, { session: 'invalid' })).toBeNull()
-    const v52Shadow = (await handlers.status(ctx)).v52Shadow
-    expect(v52Shadow).toMatchObject({
-      mode: 'shadow',
-      session: sessionDate,
-      controlCohort: 'JEV_V50',
-      paired: { skipped: 0, deltaMicros: '0' },
-      rolling: { pairedSessions: 1, deltaMicros: '0' },
-    })
-    expect(await handlers.v52ShadowResult(ctx, { session: sessionDate })).toEqual(v52Shadow)
-    expect(await handlers.v52ShadowResult(ctx, { session: 'invalid' })).toBeNull()
-  })
-
-  test('v51Shadow isolates incompatible shadow inputs and same-day replays without blocking scorecard settlement or sending orders', async () => {
-    const baseIntraday = emptyDay(sessionDate, due)
-    const validDay = {
-      date: baseIntraday.date,
-      accountHash: 'a'.repeat(64),
-      controlCohort: jevPrograms.JEV_V50.cohort,
-      controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
-      policy: v51ShadowPolicy.hash,
-      open: sessionDate + 'T14:30:00.000Z',
-      nextOpen: '2026-12-15T14:30:00.000Z',
-      evidenceHash: 'd'.repeat(64),
-      episodes: 1,
-      unpricedProtection: 0,
-      paired: {
-        skipped: 0,
-        controlMicros: '0',
-        shadowMicros: '0',
-        deltaMicros: '0',
-        stressedControlMicros: '0',
-        stressedShadowMicros: '0',
-        stressedDeltaMicros: '0',
-        controlTurnoverMicros: '0',
-        shadowTurnoverMicros: '0',
-        retainedBps: null,
-      },
-      byGate: v51ShadowPolicy.gates.map((gate) => ({
-        gate,
-        count: 0,
-        pnlMicros: '0',
-        units: '0',
-        standaloneDeltaMicros: '0',
-        standaloneStressedDeltaMicros: '0',
-      })),
-      middayWindow: { retainedEntries: 0, pnlMicros: '0', stressedPnlMicros: '0' },
-    }
-
-    const incompatibleCases = [
-      { name: 'null day', v51ShadowDay: null, expectedBlocked: 'evidence' as const },
-      {
-        name: 'unpriced protection',
-        v51ShadowDay: { ...validDay, unpricedProtection: 1 },
-        expectedBlocked: 'evidence' as const,
-      },
-      {
-        name: 'mismatched date',
-        v51ShadowDay: { ...validDay, date: '2026-12-13' as const },
-        expectedBlocked: 'evidence' as const,
-      },
-      {
-        name: 'mismatched controlMicros',
-        v51ShadowDay: { ...validDay, paired: { ...validDay.paired, controlMicros: '1' } },
-        expectedBlocked: 'evidence' as const,
-      },
-      {
-        name: 'wrong policy hash',
-        v51ShadowDay: { ...validDay, policy: '0'.repeat(64) },
-        expectedBlocked: 'continuity' as const,
-      },
-    ]
-
-    for (const { v51ShadowDay, expectedBlocked } of incompatibleCases) {
-      const harness = start(async () => ({
-        ...first,
-        ranAt: due,
-        intraday: baseIntraday,
-        v51ShadowDay,
-      }))
-      await harness.handlers.ensureScheduled(harness.ctx)
-      const sendsBefore = harness.sends.length
-      harness.setNow(Date.parse(due))
-      expect((await harness.refresh()).error).toBeNull()
-      expect(harness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
-      expect((await harness.handlers.status(harness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
-      expect((await harness.handlers.status(harness.ctx)).v51Shadow).toEqual({
-        mode: 'shadow',
-        session: sessionDate,
-        blocked: expectedBlocked,
-      })
-      expect(harness.sends.slice(sendsBefore)).toHaveLength(0)
-    }
-
-    const corruptedHarness = start(async () => ({
-      ...first,
-      ranAt: due,
-      intraday: baseIntraday,
-      v51ShadowDay: validDay,
-    }))
-    await corruptedHarness.handlers.ensureScheduled(corruptedHarness.ctx)
-    corruptedHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, {
-      observations: 'corrupted',
-      lastFrozenAt: 'invalid',
-      sourceRevision: 'bad',
-      historyHash: 'bad',
-    })
-    const corruptedSendsBefore = corruptedHarness.sends.length
-    corruptedHarness.setNow(Date.parse(due))
-    expect((await corruptedHarness.refresh()).error).toBeNull()
-    expect(corruptedHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
-    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
-    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).v51Shadow).toEqual({
-      mode: 'shadow',
-      session: sessionDate,
-      blocked: 'evidence',
-    })
-    expect(corruptedHarness.sends.slice(corruptedSendsBefore)).toHaveLength(0)
-
-    const priorTrack = {
-      observations: [validDay],
-      lastFrozenAt: '2026-12-14T22:00:00.000Z',
-      sourceRevision: 'a'.repeat(40),
-      historyHash: 'b'.repeat(64),
-    }
-    const replayHarness = start(async () => ({
-      ...first,
-      ranAt: due,
-      intraday: baseIntraday,
-      v51ShadowDay: validDay,
-    }))
-    await replayHarness.handlers.ensureScheduled(replayHarness.ctx)
-    replayHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, priorTrack)
-    const replaySendsBefore = replayHarness.sends.length
-    replayHarness.setNow(Date.parse(due))
-    expect((await replayHarness.refresh()).error).toBeNull()
-    expect(replayHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
-    expect(replayHarness.state.get('v51Shadow:' + v51ShadowPolicy.hash)).toEqual(priorTrack)
-    expect((await replayHarness.handlers.status(replayHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
-    expect((await replayHarness.handlers.status(replayHarness.ctx)).v51Shadow).toEqual({
-      mode: 'shadow',
-      session: sessionDate,
-      blocked: 'continuity',
-    })
-    expect(replayHarness.sends.slice(replaySendsBefore)).toHaveLength(0)
   })
 
   test('settles v4Shadow day alongside scorecard, isolates corrupted tracks, and exposes v4ShadowResult', async () => {
@@ -541,6 +313,143 @@ describe('overnight fee refresh', () => {
     expect((await badHarness.refresh()).error).toBeNull()
     expect((await badHarness.handlers.status(badHarness.ctx)).v4Shadow).toEqual({
       mode: 'shadow',
+      session: sessionDate,
+      blocked: 'evidence',
+    })
+  })
+
+  test('stores xenonShadowDay on evening run, settles rolling xenonShadow on refresh, and isolates corrupted tracks', async () => {
+    const baseIntraday = {
+      ...emptyDay(sessionDate, due),
+      evidence: { ...emptyDay(sessionDate, due).evidence, openingEquityMicros: '100000000000' },
+      overnightCash: { reconciledAt: due, cashMicros: '100000000000' },
+    }
+    const xenonShadowDay = buildXenonShadowDay({
+      accountId: '11111111-1234-4234-8123-000000000001',
+      analyzed: {
+        date: sessionDate,
+        asOf: due,
+        calendar: { openAt: `${sessionDate}T14:30:00.000Z`, closeAt: `${sessionDate}T21:00:00.000Z` },
+        verdict: 'INSUFFICIENT_EVIDENCE',
+        metrics: {
+          fills: 0,
+          realizedMicros: '0',
+          eodUnrealizedMicros: '0',
+          directFeesMicros: '0',
+          unallocatedPostedFeesMicros: '0',
+          netRealizedMicros: '0',
+          tradedNotionalMicros: '0',
+          annualizedTurnoverContribution: 0,
+          entries: 0,
+          entryFillRate: null,
+          entryFullFillRate: null,
+          collarMissRate: null,
+          entryVsSignal: { samples: 0, meanBps: null, medianBps: null },
+          entryVsReference: { samples: 0, meanBps: null, medianBps: null },
+          entryVsLimit: { samples: 0, meanBps: null, medianBps: null },
+          protectiveStops: 0,
+          observedStopCrosses: 0,
+          stopLimitFillRate: null,
+          gapThroughIncidents: 0,
+          timedExitBreaches: 0,
+          regularCloseBreaches: 0,
+          nonFlatEodPositions: 0,
+          roundTrip: { samples: 0, meanBps: null, medianBps: null },
+          unmeasuredRoundTrips: 0,
+        },
+        extraCostSensitivity: { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null },
+        sipFillSensitivity: {
+          coveredFills: 0,
+          coveredTradedNotionalMicros: '0',
+          overdrawnQuoteSides: 0,
+          outsideRecordedLimitFills: 0,
+          excessNotionalMicros: null,
+          touchSlippageMicros: null,
+          repricedNetRealizedMicros: null,
+        },
+        decisionPriceSensitivity: {
+          coveredFills: 0,
+          coveredTradedNotionalMicros: '0',
+          referenceSlippageMicros: null,
+          repricedNetRealizedMicros: null,
+        },
+        bySleeve: [],
+        bySymbol: [],
+        slippageGate: {
+          cohort: 'B0 (QQQ+SMH 1.4x)',
+          unmatchedFilledEntries: 0,
+          samples: 0,
+          meanBps: null,
+          medianBps: null,
+          roundTripBps: [],
+          unmeasuredRoundTrips: 0,
+          promotionBps: 2.5,
+          promotion: 'INSUFFICIENT_EVIDENCE',
+          fullPeriodBreakevenBps: 11.2,
+          fullPeriodBreakeven: 'INSUFFICIENT_EVIDENCE',
+          recentBreakevenBps: 15.6,
+          recentBreakeven: 'INSUFFICIENT_EVIDENCE',
+        },
+        marketDrift: [],
+        alerts: [],
+        controller: {
+          passes: 1,
+          window: null,
+          noAdmissibleCut: 0,
+          closeMarketDataUnavailable: 0,
+          closeWindowExpired: 0,
+        },
+        timedExitBreaches: [],
+        regularCloseBreaches: [],
+        eodNonFlat: [],
+        postCloseOrderIds: [],
+        postCloseFillIds: [],
+        evidence: baseIntraday.evidence,
+        positions: [],
+        entries: [],
+        protectiveStops: [],
+      },
+      parity: { status: 'unavailable', reason: 'bars:config' },
+      shadowComparison: null,
+    })
+
+    const { ctx, handlers, refresh, state, setNow } = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      xenonShadowDay,
+    }))
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).error).toBeNull()
+    expect(await handlers.xenonShadowDayResult(ctx, { session: sessionDate })).toEqual(xenonShadowDay)
+    expect(await handlers.xenonShadowDayResult(ctx, { session: 'bad-date' })).toBeNull()
+    const status = await handlers.status(ctx)
+    expect(status.xenonShadow).toMatchObject({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      session: sessionDate,
+      sessionsObserved: 1,
+      dayShadowSession: { status: 'blocked' },
+      compounding: { status: 'blocked', sessions: 0, latestSnapshot: null },
+    })
+    expect(await handlers.xenonShadowResult(ctx, { session: sessionDate })).toEqual(status.xenonShadow)
+    expect(state.has('xenonShadow:' + xenonShadowPolicy.hash)).toBe(true)
+
+    // Corrupted xenonShadow track must isolate failure without breaking scorecard settlement.
+    const badHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      xenonShadowDay,
+    }))
+    await badHarness.handlers.ensureScheduled(badHarness.ctx)
+    badHarness.state.set('xenonShadow:' + xenonShadowPolicy.hash, { corrupted: true })
+    badHarness.setNow(Date.parse(due))
+    expect((await badHarness.refresh()).error).toBeNull()
+    expect((await badHarness.handlers.status(badHarness.ctx)).xenonShadow).toEqual({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
       session: sessionDate,
       blocked: 'evidence',
     })
@@ -691,6 +600,26 @@ describe('overnight fee refresh', () => {
     }
   })
 
+  test('a manual same-session runSession preserves pending overnight refreshScorecard settlement', async () => {
+    const settled = {
+      ok: true,
+      ranAt: due,
+      intraday: emptyDay(sessionDate, due),
+    }
+    let call = 0
+    const { ctx, handlers, refresh, setNow, runCalls } = start(async () => {
+      call += 1
+      return call === 1 ? first : settled
+    })
+    await handlers.ensureScheduled(ctx)
+    // Manual operator runSession on the same evening (20:30 EST = 2026-12-15T01:30:00Z, trading date 2026-12-14)
+    setNow(Date.parse('2026-12-15T01:30:00.000Z'))
+    await handlers.runSession(ctx)
+    setNow(Date.parse(due))
+    expect(await refresh()).toMatchObject({ skipped: false, sessionDate, error: null })
+    expect(runCalls).toHaveLength(2)
+  })
+
   test('a failed or misdated refresh retains the original scorecard and reports the failure', async () => {
     for (const result of [
       { ok: false, ranAt: due, error: 'standby unavailable' },
@@ -734,11 +663,13 @@ describe('versioned schedule bootstrap', () => {
   }
   const handlers = makeBaynDailySleevesHandlers({
     sourceRevision,
+    readOpeningHistory: noWork,
     runScorecard: noWork,
   })
 
   test('retries old HTTP 200 and malformed acknowledgements until registered recovery code responds', async () => {
     const { ctx, sends } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
+    const observedKeys = new Set<string>()
     const incompatible = [
       Response.json({ ...bootstrapAcknowledgement, sourceRevision: 'b'.repeat(40) }),
       Response.json({ ...bootstrapAcknowledgement, sourceRevision: undefined }),
@@ -754,7 +685,10 @@ describe('versioned schedule bootstrap', () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
-          expect(new Headers(init.headers).has('idempotency-key')).toBe(false)
+          const key = new Headers(init.headers).get('idempotency-key')
+          if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+          expect(observedKeys.has(key)).toBe(false)
+          observedKeys.add(key)
           const old = incompatible[attempts++]
           if (old !== undefined) return old
           const acknowledgement = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
@@ -859,4 +793,88 @@ test('bundled restate-daily-sleeves-server executes only its own server startup 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('opening capture arms independently on rollout, isolates failure and passes it to the evening receipt', async () => {
+  const scheduledFor = '2026-12-22T14:15:00.000Z'
+  const evening = '2026-12-23T01:20:00.000Z'
+  const mock = createMockContext(Date.parse(scheduledFor) - 60_000, { nextScheduledFor: evening })
+  const ctx = mock.ctx as unknown as restate.ObjectContext
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    readOpeningHistory: async () => {
+      throw new Error('no market data')
+    },
+    runScorecard: async (receipts) => {
+      expect(receipts.openingCapture).toMatchObject({ sessionDate: '2026-12-22', status: 'READ_FAILED' })
+      return { ok: true, ranAt: evening }
+    },
+  })
+  await handlers.ensureScheduled(ctx)
+  await handlers.ensureScheduled(ctx)
+  expect(mock.sends.filter((s) => (s as { method: string }).method === 'captureOpeningHistory')).toEqual([
+    expect.objectContaining({ parameter: { scheduledFor }, delay: 60_000 }),
+  ])
+  mock.setNow(Date.parse(scheduledFor))
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  expect(mock.runCalls).toHaveLength(1)
+  expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'READ_FAILED' })
+  mock.setNow(Date.parse(evening))
+  expect((await handlers.runScheduled(ctx, { scheduledFor: evening })).skipped).toBe(false)
+  expect((await handlers.status(ctx)).latestScorecard?.ok).toBe(true)
+})
+
+test('opening capture refuses a delayed invocation at or after 09:30 ET', async () => {
+  const scheduledFor = '2026-07-06T13:15:00.000Z'
+  const mock = createMockContext(Date.parse(scheduledFor) - 60_000)
+  const ctx = mock.ctx as unknown as restate.ObjectContext
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    readOpeningHistory: async () => {
+      throw new Error('no post-open reads')
+    },
+    runScorecard: async () => {
+      throw new Error('unexpected scorecard')
+    },
+  })
+  await handlers.ensureScheduled(ctx)
+  mock.setNow(Date.parse('2026-07-06T13:30:00.000Z'))
+  await handlers.captureOpeningHistory(ctx, { scheduledFor })
+  expect(mock.runCalls).toHaveLength(0)
+  expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'LATE' })
+})
+
+test('timeouts and restarts attach to a single queued bootstrap until the lock clears', async () => {
+  const queued = new Set<string>()
+  let requests = 0
+  const request = async (_url: string, init: RequestInit) => {
+    const key = new Headers(init.headers).get('idempotency-key')
+    if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+    queued.add(key)
+    requests++
+    if (requests === 1) throw new Error('Request timed out after Restate accepted the invocation')
+    if (requests < 26) return new Response('busy', { status: 503 })
+    return Response.json(bootstrapAcknowledgement)
+  }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* bootstrapSchedule('http://ingress.test', sourceRevision, request).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust('1 second')
+      expect(requests).toBe(1)
+      yield* Fiber.interrupt(first)
+      const restarted = yield* bootstrapSchedule('http://ingress.test', sourceRevision, request).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      for (let i = 0; i < 23; i++) yield* TestClock.adjust('5 seconds')
+      expect(requests).toBe(25)
+      yield* TestClock.adjust('30 seconds')
+      yield* Fiber.join(restarted)
+      // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual retry clock
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(requests).toBe(26)
+  expect(queued.size).toBe(1)
 })

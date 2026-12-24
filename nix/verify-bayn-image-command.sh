@@ -67,7 +67,7 @@ test -x "${image_node}"
 
 if [[ "${role}" = trading ]]; then
   for command in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker \
-    forward-performance-command forward-performance-verification-worker control-opening-command inference-cost-command streaming-diagnostics-command glitchtip-smoke-command valkey-command backtest-command; do
+    forward-performance-command forward-performance-verification-worker control-opening-command inference-cost-command streaming-diagnostics-command glitchtip-smoke-command jev-rehearsal-command valkey-command backtest-command; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
   done
   test -x "$(resolve_image_entry /bin/bayn-inference-cost)"
@@ -81,7 +81,7 @@ if [[ "${role}" = trading ]]; then
     fi
   done
   for command in restate-research-server restate-daily-sleeves-server research-command control-study-command system-assessment-command \
-    jev-study-export-command equity-edge-screen run-equity-ktranche-shadow bayn-daily-scorecard; do
+    jev-study-export-command equity-edge-screen bayn-daily-scorecard; do
     if [[ -e "${rootfs}/app/services/bayn/dist/${command}.js" ]]; then
       echo "Trading image contains research bundle ${command}." >&2
       exit 1
@@ -104,13 +104,13 @@ if [[ "${role}" = trading ]]; then
     fi
   done
 else
-  for command in system-assessment forward-performance research webull-research jev-evaluate backtest frozen-control-backtest control-study native-arrival-export jev-study-export equity-edge-screen gepa gepa-native; do
+  for command in system-assessment forward-performance research jev-evaluate backtest frozen-control-backtest control-study native-arrival-export jev-study-export equity-edge-screen gepa gepa-native; do
     test -x "$(resolve_image_entry "/bin/bayn-${command}")"
   done
   for command in restate-research-server restate-daily-sleeves-server system-assessment-command forward-performance-command forward-performance-verification-worker research-command \
-    webull-research-command jev-evaluation-command backtest-command frozen-control-command control-study-command \
+    jev-evaluation-command backtest-command frozen-control-command control-study-command \
     native-arrival-export-command jev-study-export-command equity-edge-screen \
-    run-equity-ktranche-shadow bayn-daily-scorecard; do
+    bayn-daily-scorecard; do
     test -f "$(resolve_image_entry "/app/services/bayn/dist/${command}.js")"
   done
   for receipt in jev-compiler-dependencies frozen-control-compiler; do

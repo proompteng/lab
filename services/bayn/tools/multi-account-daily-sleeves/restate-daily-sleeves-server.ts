@@ -3,9 +3,10 @@ import { createServer } from 'node:http2'
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
 import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
-import { FetchHttpClient, HttpClient } from 'effect/http'
+import { type HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { initializeErrorTracking, reportTerminalFailure } from '@/src/error-tracking'
 import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
@@ -20,6 +21,7 @@ import {
   type ScorecardRecord,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import {
+  openingHistory,
   shadowBars,
   shadowCloses,
   shadowCalendar,
@@ -57,7 +59,7 @@ export const dailySleevesServerConfig = Config.all({
   ),
 })
 
-const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
+const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, envProxyHttpClientLayer, Logger.layer([Logger.consoleJson]))
 
 const formatError = (cause: unknown): string => {
   if (cause instanceof Error) return cause.message
@@ -68,7 +70,7 @@ const formatError = (cause: unknown): string => {
   return String(cause)
 }
 
-const runWithLayer = <A, E>(
+export const runWithLayer = <A, E>(
   effect: Effect.Effect<A, E, FileSystem.FileSystem | HttpClient.HttpClient | Scope.Scope>,
   signal: AbortSignal,
 ): Promise<A> => {
@@ -81,20 +83,30 @@ const runWithLayer = <A, E>(
   return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
+const liveScorecardTimeoutMs = 180_000
+
 const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntime => ({
   sourceRevision,
+  readOpeningHistory: (date, signal) =>
+    runWithLayer(openingHistory(date), AbortSignal.any([signal, AbortSignal.timeout(20_000)])),
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const ranAt = new Date().toISOString()
     try {
-      return { ok: true, ranAt, ...(await runWithLayer(dailyScorecard(receipts), signal)) }
+      return {
+        ok: true,
+        ranAt,
+        ...(await runWithLayer(
+          dailyScorecard(receipts),
+          AbortSignal.any([signal, AbortSignal.timeout(liveScorecardTimeoutMs)]),
+        )),
+      }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
     }
   },
 })
 
-const scheduleBootstrapAttempts = 24
-const scheduleBootstrapInterval = '5 seconds'
+const fastBootstrapAttempts = 24
 const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
@@ -113,12 +125,18 @@ export const bootstrapSchedule = (
 ) =>
   Effect.gen(function* () {
     const url = `${ingressOrigin}/${baynDailySleevesName}/daily/ensureScheduled`
-    for (let attempt = 1; attempt <= scheduleBootstrapAttempts; attempt++) {
+    // The client can time out after Restate has accepted this exclusive call. Reattach
+    // across retries and pod restarts instead of appending another invocation to the queue.
+    let generation = 0
+    for (let attempt = 1; ; attempt++) {
       const outcome = yield* Effect.tryPromise({
         try: async (signal) => {
           const response = await request(url, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `bayn-daily-sleeves-${sourceRevision}-${generation}`,
+            },
             body: '{}',
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
           })
@@ -148,17 +166,14 @@ export const bootstrapSchedule = (
         : outcome.success.ok
           ? `HTTP ${outcome.success.status}: expected schedule acknowledgement from ${sourceRevision}`
           : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
-      if (attempt === scheduleBootstrapAttempts) {
-        return yield* new DailySleevesServerError({
-          message: `BaynDailySleeves schedule could not be armed after ${attempt} attempts: ${detail}`,
-        })
-      }
+      // Restate caches completed replies. A stale or malformed acknowledgement
+      // is conclusive, unlike a transport failure or busy gateway.
+      if (acknowledgement !== null) generation++
       yield* Effect.logWarning('Waiting for Restate registration before arming BaynDailySleeves schedule', {
         attempt,
-        maxAttempts: scheduleBootstrapAttempts,
         detail,
       })
-      yield* Effect.sleep(scheduleBootstrapInterval)
+      yield* Effect.sleep(attempt < fastBootstrapAttempts ? '5 seconds' : '30 seconds')
     }
   })
 
@@ -220,7 +235,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     ),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)
+  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 

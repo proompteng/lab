@@ -1,15 +1,19 @@
 import { decodeBe30Command } from '../execution/be30'
 import { canonicalJsonEqualV1 } from '../hash'
 import { JevPositionExitPolicySchema } from '../jev/exit-policy'
+import { XenonHistorySchema } from '../jev/xenon-history'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { readOnlyOpeningEntry } from './xenon-opening'
 
 import { operationalError } from '../errors'
-import { FillSchema, OrderStatus } from '../execution/contracts'
+import { FillSchema } from '../execution/contracts'
+import { usesReconciledXenonBaskets, v59EquityPolicyHash } from '../jev/protocol-schema'
 import { isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
+  isTerminalJevOrder,
   currentProtectionEvidenceVersion,
   JevInventoryDebitSchema,
   JevPositionStore,
@@ -17,6 +21,15 @@ import {
   type JevPortfolio,
 } from '../jev/portfolio'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  ClosureDocumentPaths,
+  DecisionDocumentPaths,
+  ProtectionJsonbPaths,
+  jsonbNumeric,
+  jsonbText,
+  jsonbTimestamptz,
+  jsonbValue,
+} from './jsonb-paths'
 
 const requireMatch = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })]),
@@ -42,13 +55,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         state.orders
           .filter(
             (order) =>
-              ![
-                OrderStatus.Filled,
-                OrderStatus.Canceled,
-                OrderStatus.Expired,
-                OrderStatus.Rejected,
-                OrderStatus.Replaced,
-              ].includes(order.status) &&
+              !isTerminalJevOrder(order.status) &&
               (portfolio.purpose === JevPurpose.Entry || portfolio.exitPolicy.plans[order.symbol] === undefined),
           )
           .map((order) => order.intentId),
@@ -80,7 +87,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
                   AND c.account_id = i.account_id
                   AND c.state = 'ACTIVE'
                   AND c.cycle_id <> ${cycleId}
-                  AND cl.document #> '{document,orderedIntentIds}' ? i.intent_id
+                  AND ${jsonbValue('cl.document', ClosureDocumentPaths.orderedIntentIds)} ? i.intent_id
               )
             )
           )
@@ -89,6 +96,12 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       )
     }
     if (portfolio.purpose !== JevPurpose.Manage) return
+    if (portfolio.xenonOpeningEntryOnly === true && !(yield* readOnlyOpeningEntry(sql, portfolio)))
+      return yield* operationalError({
+        component: 'database',
+        operation: 'jev-position',
+        message: 'Unmatched opening evidence conflicts with the reconciled fill history',
+      })
     yield* requireMatch(
       yield* sql`
     SELECT EXISTS (
@@ -96,22 +109,26 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       JOIN autonomous_cycles AS cycle ON cycle.cycle_id = decision.cycle_id
       WHERE decision.cycle_id = ${cycleId} AND decision.decision_hash = ${portfolio.entryDecisionHash}
         AND cycle.strategy_name = 'jev' AND cycle.account_id = ${state.account.accountId}
-        AND decision.document #>> '{bindings,accountId}' = cycle.account_id
-        AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
-        AND decision.document #> '{strategyDecision,exitPolicy}' = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
+        AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAccountId)} = cycle.account_id
+        AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+        AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)} = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
+        AND (${portfolio.xenonOpeningEntryOnly !== true} OR
+             ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
+        AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonHistory)}
+            IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND NOT EXISTS (
-          SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND decision.document -> 'orderedIntentIds' ? intent.intent_id
+          SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND ${jsonbValue('decision.document', DecisionDocumentPaths.orderedIntentIds)} ? intent.intent_id
             AND (intent.account_id <> cycle.account_id OR intent.strategy_name <> 'jev'
-              OR intent.decision_hash IS DISTINCT FROM decision.document #>> '{bindings,strategyDecisionHash}'
-              OR intent.authority_generation_hash IS DISTINCT FROM decision.document #>> '{bindings,authorityGenerationHash}')
+              OR intent.decision_hash IS DISTINCT FROM ${jsonbText('decision.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
+              OR intent.authority_generation_hash IS DISTINCT FROM ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAuthorityGenerationHash)})
         )
-        AND (decision.document ->> 'createdAt')::timestamptz <= ${portfolio.entryFills[0]?.occurredAt ?? r.reconciledAt}::timestamptz
-        AND ARRAY(SELECT value FROM jsonb_array_elements_text(decision.document -> 'orderedIntentIds') AS item(value) ORDER BY value COLLATE "C")
+        AND ${jsonbTimestamptz('decision.document', DecisionDocumentPaths.createdAt)} <= ${portfolio.entryFills[0]?.occurredAt ?? r.reconciledAt}::timestamptz
+        AND ARRAY(SELECT value FROM jsonb_array_elements_text(${jsonbValue('decision.document', DecisionDocumentPaths.orderedIntentIds)}) AS item(value) ORDER BY value COLLATE "C")
           = ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify([...portfolio.entryIntentIds].sort())}::jsonb))
     ) AND ARRAY(
       SELECT i.intent_id FROM intents i JOIN autonomous_cycle_shadow_decisions d ON d.cycle_id = i.cycle_id
       WHERE i.cycle_id = ${cycleId} AND d.decision_hash = ${portfolio.entryDecisionHash}
-        AND d.document -> 'orderedIntentIds' ? i.intent_id ORDER BY i.intent_id COLLATE "C"
+        AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? i.intent_id ORDER BY i.intent_id COLLATE "C"
     ) = ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify([...portfolio.entryIntentIds].sort())}::jsonb)) AS matches
   `,
     )
@@ -214,7 +231,7 @@ export const readProtectionEvidence = (
     )(
       yield* sql`
     SELECT intent_id AS "intentId" FROM intents WHERE cycle_id = ${cycleId} AND protection IS NOT NULL
-      AND (protection ->> '_tag' IN ('Bracket','EquityShortBracket') OR protection ->> 'entryDecisionHash' = ${entryDecisionHash})
+      AND (${jsonbText('protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket') OR ${jsonbText('protection', ProtectionJsonbPaths.entryDecisionHash)} = ${entryDecisionHash})
       AND (${cutoff}::timestamptz IS NULL OR created_at <= ${cutoff}::timestamptz)
     ORDER BY intent_id COLLATE "C"
   `,
@@ -259,7 +276,7 @@ export const readProtectionEvidence = (
           AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
           AND (${cutoff}::timestamptz IS NULL OR c.requested_at < ${cutoff}::timestamptz)
       UNION ALL
-      SELECT i.updated_at, false, false FROM intents i WHERE i.cycle_id = ${cycleId} AND i.protection ->> '_tag' IN ('Oco','StopLimit','EquityShortOco','EquityShortStopLimit')
+      SELECT i.updated_at, false, false FROM intents i WHERE i.cycle_id = ${cycleId} AND ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Oco','StopLimit','EquityShortOco','EquityShortStopLimit')
         AND i.state = 'TERMINAL' AND i.terminal_outcome = 'REJECTED'
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
         AND (${cutoff}::timestamptz IS NULL OR i.updated_at <= ${cutoff}::timestamptz)
@@ -273,8 +290,8 @@ export const readProtectionEvidence = (
           AND f.quantity_atoms = t.quantity_atoms AND f.price_atoms = t.price_atoms
           AND stop.symbol = t.symbol AND stop.side = t.side AND stop.order_type = 'STOP_LIMIT'
           AND stop.time_in_force = 'DAY'
-          AND ((stop.stop_price_micros = (i.protection ->> 'stopPriceMicros')::numeric
-              AND stop.limit_price_micros = (i.protection ->> 'stopLimitPriceMicros')::numeric)
+          AND ((stop.stop_price_micros = ${jsonbNumeric('i.protection', ProtectionJsonbPaths.stopPriceMicros)}
+              AND stop.limit_price_micros = ${jsonbNumeric('i.protection', ProtectionJsonbPaths.stopLimitPriceMicros)})
             OR (stop.intent_id = ${be30Command?.intentId ?? null}
               AND stop.parent_broker_order_id = ${be30Command?.parentBrokerOrderId ?? null}
               AND stop.client_order_id = ${be30Command?.replacementClientOrderId ?? null}
@@ -284,7 +301,7 @@ export const readProtectionEvidence = (
           AND stop.filled_quantity_atoms >= t.quantity_atoms AND stop.filled_quantity_atoms <= stop.quantity_atoms
           AND order_event.observed_at <= ${cutoff}::timestamptz AND order_event.occurred_at <= ${cutoff}::timestamptz
           AND (
-            (i.protection ->> '_tag' IN ('Bracket','EquityShortBracket','Oco','EquityShortOco') AND EXISTS (
+            (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket','Oco','EquityShortOco') AND EXISTS (
               SELECT 1 FROM orders parent JOIN broker_events parent_event ON parent_event.event_id = parent.event_id
               WHERE parent.broker_order_id = stop.parent_broker_order_id AND parent.account_id = i.account_id
                 AND parent.intent_id = i.intent_id AND parent.client_order_id = i.client_order_id
@@ -293,7 +310,7 @@ export const readProtectionEvidence = (
                 AND parent.parent_broker_order_id IS NULL AND parent.stop_price_micros IS NULL
                 AND parent_event.observed_at <= ${cutoff}::timestamptz AND parent_event.occurred_at <= ${cutoff}::timestamptz
             )) OR
-            (i.protection ->> '_tag' IN ('StopLimit','EquityShortStopLimit') AND stop.client_order_id = i.client_order_id
+            (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('StopLimit','EquityShortStopLimit') AND stop.client_order_id = i.client_order_id
               AND stop.parent_broker_order_id IS NULL)
           )
       ) FROM accounting_transactions t JOIN intents i USING (intent_id)
@@ -303,7 +320,7 @@ export const readProtectionEvidence = (
           AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
           AND (${cutoff}::timestamptz IS NULL OR (t.occurred_at <= ${cutoff}::timestamptz
             AND r.recorded_at <= ${cutoff}::timestamptz AND fill_event.observed_at <= ${cutoff}::timestamptz))
-          AND t.side = CASE WHEN i.protection ->> '_tag' IN ('EquityShortBracket','EquityShortOco','EquityShortStopLimit') THEN 'BUY' ELSE 'SELL' END
+          AND t.side = CASE WHEN ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('EquityShortBracket','EquityShortOco','EquityShortStopLimit') THEN 'BUY' ELSE 'SELL' END
           AND NOT (${version === currentProtectionEvidenceVersion} AND EXISTS (
             SELECT 1 FROM fills f JOIN orders profit ON profit.broker_order_id = f.broker_order_id
               AND profit.account_id = f.account_id AND profit.intent_id = f.intent_id
@@ -312,18 +329,18 @@ export const readProtectionEvidence = (
               AND t.account_id = i.account_id AND t.symbol = i.symbol
               AND f.intent_id = t.intent_id AND f.symbol = t.symbol AND f.side = t.side
               AND f.quantity_atoms = t.quantity_atoms AND f.price_atoms = t.price_atoms
-              AND (CASE WHEN i.protection ->> '_tag' IN ('EquityShortBracket','EquityShortOco')
-                THEN t.price_atoms <= (i.protection ->> 'profitLimitPriceMicros')::numeric * 1000
-                ELSE t.price_atoms >= (i.protection ->> 'profitLimitPriceMicros')::numeric * 1000 END)
+              AND (CASE WHEN ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('EquityShortBracket','EquityShortOco')
+                THEN t.price_atoms <= ${jsonbNumeric('i.protection', ProtectionJsonbPaths.profitLimitPriceMicros)} * 1000
+                ELSE t.price_atoms >= ${jsonbNumeric('i.protection', ProtectionJsonbPaths.profitLimitPriceMicros)} * 1000 END)
               AND profit.symbol = t.symbol AND profit.side = t.side AND profit.order_type = 'LIMIT'
               AND profit.time_in_force = 'DAY' AND profit.stop_price_micros IS NULL
-              AND profit.limit_price_micros = (i.protection ->> 'profitLimitPriceMicros')::numeric
+              AND profit.limit_price_micros = ${jsonbNumeric('i.protection', ProtectionJsonbPaths.profitLimitPriceMicros)}
               AND profit.quantity_atoms > 0 AND profit.quantity_atoms <= i.quantity_atoms
               AND profit.filled_quantity_atoms >= t.quantity_atoms
               AND profit.filled_quantity_atoms <= profit.quantity_atoms
               AND order_event.observed_at <= ${cutoff}::timestamptz AND order_event.occurred_at <= ${cutoff}::timestamptz
               AND (
-                (i.protection ->> '_tag' IN ('Bracket','EquityShortBracket') AND EXISTS (
+                (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Bracket','EquityShortBracket') AND EXISTS (
                   SELECT 1 FROM orders parent JOIN broker_events parent_event ON parent_event.event_id = parent.event_id
                   WHERE parent.broker_order_id = profit.parent_broker_order_id
                     AND parent.account_id = i.account_id AND parent.intent_id = i.intent_id
@@ -333,7 +350,7 @@ export const readProtectionEvidence = (
                     AND parent.parent_broker_order_id IS NULL AND parent.stop_price_micros IS NULL
                     AND parent_event.observed_at <= ${cutoff}::timestamptz AND parent_event.occurred_at <= ${cutoff}::timestamptz
                 )) OR
-                (i.protection ->> '_tag' IN ('Oco','EquityShortOco')
+                (${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('Oco','EquityShortOco')
                   AND profit.client_order_id = i.client_order_id AND profit.parent_broker_order_id IS NULL)
               )
           ))
@@ -361,7 +378,7 @@ export const readProtectionEvidence = (
           AND c.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
           AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
             AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
-            AND d.document #> '{strategyDecision,exitPolicy}' = c.exit_target #> '{evidence,portfolio,exitPolicy}'))) AS bound
+            AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'))) AS bound
       FROM native_protection_cancel_commands c JOIN intents i USING (intent_id)
       WHERE i.cycle_id = ${cycleId} AND NOT c.reanchor
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
@@ -393,14 +410,14 @@ export const readProtectionEvidence = (
       AND (${cutoff}::timestamptz IS NULL OR (t.occurred_at <= ${cutoff}::timestamptz
         AND receipt.recorded_at <= ${cutoff}::timestamptz AND fill_event.observed_at <= ${cutoff}::timestamptz))
       AND ((i.protection IS NOT NULL AND
-        t.side = CASE WHEN i.protection ->> '_tag' IN ('EquityShortBracket','EquityShortOco','EquityShortStopLimit') THEN 'BUY' ELSE 'SELL' END)
+        t.side = CASE WHEN ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('EquityShortBracket','EquityShortOco','EquityShortStopLimit') THEN 'BUY' ELSE 'SELL' END)
         OR (${managedSymbol ?? null}::text IS NOT NULL AND i.protection IS NULL AND EXISTS (
           SELECT 1 FROM (
             SELECT document FROM autonomous_cycle_paper_closures WHERE cycle_id=i.cycle_id
             UNION ALL SELECT document FROM autonomous_cycle_paper_close_replans WHERE cycle_id=i.cycle_id
           ) close_plan
-          WHERE close_plan.document->>'entryDecisionHash'=${entryDecisionHash}
-            AND close_plan.document #> '{document,orderedIntentIds}' ? i.intent_id
+          WHERE ${jsonbText('close_plan.document', ClosureDocumentPaths.entryDecisionHash)}=${entryDecisionHash}
+            AND ${jsonbValue('close_plan.document', ClosureDocumentPaths.orderedIntentIds)} ? i.intent_id
         )))
   `,
     )
@@ -434,7 +451,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
           yield* sql`
         SELECT intent_id FROM intents i WHERE cycle_id = ${cycleId} AND account_id = ${brokerState.account.accountId}
           AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-            AND d.decision_hash = ${entryDecisionHash} AND d.document -> 'orderedIntentIds' ? i.intent_id)
+            AND d.decision_hash = ${entryDecisionHash} AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? i.intent_id)
           ORDER BY intent_id COLLATE "C"
       `,
         )
@@ -455,7 +472,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
         WHERE intent.cycle_id = ${cycleId} AND fill.account_id = ${brokerState.account.accountId}
           AND fill.side = intent.side
           AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = intent.cycle_id
-            AND d.decision_hash = ${entryDecisionHash} AND d.document -> 'orderedIntentIds' ? intent.intent_id)
+            AND d.decision_hash = ${entryDecisionHash} AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? intent.intent_id)
         ORDER BY event.occurred_at, fill.fill_id COLLATE "C"
       `,
         )
@@ -463,20 +480,33 @@ export const makeJevPositionStore = Effect.gen(function* () {
           Schema.Tuple([
             Schema.Struct({
               exitPolicy: JevPositionExitPolicySchema,
+              xenonHistory: Schema.NullOr(XenonHistorySchema),
               protocolVersion: Schema.NullOr(Schema.String),
+              equityPolicyHash: Schema.NullOr(Schema.String),
             }),
           ]),
           strictParseOptions,
         )(
           yield* sql`
-          SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy",
-                 document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolVersion"
+          SELECT ${jsonbValue('document', DecisionDocumentPaths.strategyExitPolicy)} AS "exitPolicy",
+                 ${jsonbValue('document', DecisionDocumentPaths.strategyObservationXenonHistory)} AS "xenonHistory",
+                 ${jsonbText('document', DecisionDocumentPaths.strategyObservationProtocolVersion)} AS "protocolVersion",
+                 ${jsonbText('document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} AS "equityPolicyHash"
           FROM autonomous_cycle_shadow_decisions
           WHERE cycle_id = ${cycleId} AND decision_hash = ${entryDecisionHash}
         `,
         )
         const concurrentDisjointManage =
           entry.protocolVersion !== null && isJevProtocolV52OrNewer({ schemaVersion: entry.protocolVersion })
+        const entryFills = rows.map(({ fill }) => fill)
+        const xenonOpeningEntryOnly =
+          entry.protocolVersion !== null &&
+          entry.equityPolicyHash !== null &&
+          usesReconciledXenonBaskets({
+            schemaVersion: entry.protocolVersion,
+            equityPolicyHash: entry.equityPolicyHash,
+          }) &&
+          (yield* readOnlyOpeningEntry(sql, { brokerState, entryFills, exitPolicy: entry.exitPolicy }))
         const portfolio = yield* Effect.fromResult(
           decodeJevPortfolio({
             purpose: JevPurpose.Manage,
@@ -494,8 +524,10 @@ export const makeJevPositionStore = Effect.gen(function* () {
               managedSymbol,
             )),
             exitPolicy: entry.exitPolicy,
+            ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
             entryIntentIds: intents.map(({ intent_id }) => intent_id),
-            entryFills: rows.map(({ fill }) => fill),
+            entryFills,
+            ...(xenonOpeningEntryOnly ? { xenonOpeningEntryOnly } : {}),
             entryInventoryDebit: yield* readEntryInventoryDebit(
               sql,
               brokerState.account.accountId,

@@ -10,14 +10,9 @@ import { ConfigProvider, Effect, Layer, Redacted, Result } from 'effect'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
-import { EquityKTrancheProfile } from '@/src/strategy/equity-ktranche/policy'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import {
-  type EquityKTrancheShadowReceipt,
-  equityKTrancheShadowReceiptSchemaVersion,
-} from '@/tools/equity-ktranche-runner/receipt'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput, EntrySkipReason, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import {
@@ -1055,286 +1050,6 @@ test('classifies transient standby startup connection errors separately from SQL
   expect(isTransientConnectionCause(null)).toBe(false)
 })
 
-const equityKTrancheReceipt = (
-  sessionDate: string,
-  overrides: Partial<Omit<EquityKTrancheShadowReceipt, 'planSha256'>> = {},
-): EquityKTrancheShadowReceipt => {
-  const { mode = 'shadow' as const, timestamp = at(sessionDate, '21:15:00'), ...rest } = overrides
-  const material = {
-    schemaVersion: equityKTrancheShadowReceiptSchemaVersion,
-    authority: 'OBSERVE' as const,
-    zeroCrypto: true as const,
-    sealedHoldoutLooks: 0 as const,
-    experimentId: 'ALPHA-50',
-    profile: EquityKTrancheProfile.ResTugXbrlK4,
-    policyHash: digest,
-    inputSha256: digest,
-    sessionDate,
-    sessionIndex: 12,
-    trancheState: 'STEADY_K4' as const,
-    priorTrancheCount: 3,
-    targetTrancheCount: 4,
-    capitalBudgetCents: 250_000,
-    grossNotionalMicros: '2500000000',
-    netNotionalMicros: '0',
-    longCount: 4,
-    shortCount: 4,
-    audit: {
-      gross: 1,
-      forecastVol: 0.1,
-      maxDiagonalShare: 0.08,
-      dollarResidual: 0,
-      sectorBetaResidual: 0,
-      maxSectorNet: 0.04,
-      spyBetaResidual: 0,
-      activeNames: 8,
-      trancheCount: 4,
-    },
-    currentTranche: [0.125, -0.125],
-    targets: [
-      { symbol: 'AAPL', side: 'LONG' as const, weight: 0.125, targetNotionalMicros: '312500000' },
-      { symbol: 'MSFT', side: 'SHORT' as const, weight: -0.125, targetNotionalMicros: '-312500000' },
-    ],
-    ...rest,
-  }
-  return {
-    ...material,
-    mode,
-    timestamp,
-    planSha256: hash(material),
-  }
-}
-
-test('whole shares expose a dollar imbalance even in a neutral shadow', () => {
-  const bundle = campaign(1)
-  const date = calendar[0].date
-  const leg = (symbol: string, side: 'LONG' | 'SHORT', markUsd?: number) => {
-    const sign = side === 'LONG' ? 1 : -1
-    return {
-      symbol,
-      side,
-      weight: sign / 4,
-      targetNotionalMicros: String(sign * 625_000_000),
-      ...(markUsd === undefined ? {} : { markUsd, targetShares: (sign * 625) / markUsd }),
-    }
-  }
-  const build = (lastMark?: number) => {
-    const receipt = equityKTrancheReceipt(date, {
-      longCount: 2,
-      shortCount: 2,
-      targets: [
-        leg('AAPL', 'LONG', 250),
-        leg('AVGO', 'LONG', 625),
-        leg('MSFT', 'SHORT', 500),
-        leg('COST', 'SHORT', lastMark),
-      ],
-    })
-    return score({ ...bundle, equityKTranche: [receipt] })
-  }
-  const report = build(1250)
-  const wholeShares = {
-    longCount: 2,
-    shortCount: 1,
-    droppedCount: 1,
-    fractionalShortCount: 2,
-    grossNotionalMicros: '1625000000',
-    netNotionalMicros: '625000000',
-  }
-  expect(report.equityKTranche?.latest?.wholeShares).toEqual(wholeShares)
-  expect(report.sessions.find((r) => r.date === date)?.equityKTranche?.wholeShares).toEqual(wholeShares)
-  expect(report.equityKTranche?.latest?.netNotionalMicros).toBe('0')
-  expect(report.QUALIFICATION_GATE).toEqual(score(bundle).QUALIFICATION_GATE)
-  expect(renderScorecardMarkdown(report)).toContain(
-    'Whole shares at the supplied marks would leave 2L/1S, gross $1625.00, net $625.00.',
-  )
-  expect(build().equityKTranche?.latest?.wholeShares).toBeNull()
-  expect(build(-1250).equityKTranche?.latest?.wholeShares).toBeNull()
-  expect(build(156.25).equityKTranche?.latest?.wholeShares?.fractionalShortCount).toBe(1)
-})
-
-test('wires verified equity-ktranche shadow receipts into scorecard JSON and Markdown without changing QUALIFICATION_GATE', () => {
-  const bundle = campaign(1)
-  const date = calendar[0].date
-  const next = calendar[1].date
-
-  const omitted = score(bundle)
-  expect(omitted.equityKTranche).toBeNull()
-  expect(renderScorecardMarkdown(omitted)).not.toContain('Equity K-tranche shadow')
-
-  const missing = score({ ...bundle, equityKTranche: [] })
-  expect(missing.equityKTranche).toEqual({
-    freshness: 'missing',
-    freshSessions: 0,
-    staleReceipts: 0,
-    latestSessionDate: null,
-    latestTimestamp: null,
-    latest: null,
-  })
-
-  const warmup = equityKTrancheReceipt(date, {
-    trancheState: 'WARMUP',
-    priorTrancheCount: 1,
-    sessionIndex: 4,
-    timestamp: at(date, '21:15:00'),
-  })
-  const steady = equityKTrancheReceipt(next, {
-    trancheState: 'STEADY_K4',
-    priorTrancheCount: 3,
-    sessionIndex: 12,
-    timestamp: at(next, '21:15:00'),
-  })
-
-  const withShadow = score({ ...bundle, equityKTranche: [warmup, steady] })
-  expect(withShadow.QUALIFICATION_GATE).toBe(omitted.QUALIFICATION_GATE)
-  expect(withShadow.equityKTranche).toMatchObject({
-    freshness: 'fresh',
-    freshSessions: 2,
-    staleReceipts: 0,
-    latestSessionDate: next,
-    latest: {
-      experimentId: 'ALPHA-50',
-      trancheState: 'STEADY_K4',
-      priorTrancheCount: 3,
-      targetTrancheCount: 4,
-      targetCount: 2,
-      planSha256: steady.planSha256,
-    },
-  })
-  expect(withShadow.sessions.find((row) => row.date === date)?.equityKTranche?.trancheState).toBe('WARMUP')
-  expect(withShadow.sessions.find((row) => row.date === next)?.equityKTranche?.trancheState).toBe('STEADY_K4')
-  expect(renderScorecardMarkdown(withShadow)).toContain(
-    `- Equity K-tranche shadow (fresh, ALPHA-50, ${next}, 4/4 tranches) · $2500.00 budget · 4L/4S · $2500.00 gross · $0.00 net`,
-  )
-
-  const scope = { intradayAccountId: 'PA-INTRADAY', date: next, strategyProtocol: null }
-  const dailyStale = Result.getOrThrow(
-    buildScorecard({ intraday: [bundle.intraday[0]], equityKTranche: [warmup] }, scope),
-  )
-  expect(dailyStale.equityKTranche).toEqual({
-    freshness: 'stale',
-    freshSessions: 0,
-    staleReceipts: 1,
-    latestSessionDate: date,
-    latestTimestamp: warmup.timestamp,
-    latest: null,
-  })
-  expect(renderScorecardMarkdown(dailyStale)).toContain(
-    '- Equity K-tranche shadow: stale (fresh sessions: 0, stale receipts: 1).',
-  )
-
-  const regeneratedOlderSession = equityKTrancheReceipt(date, {
-    trancheState: 'WARMUP',
-    priorTrancheCount: 1,
-    sessionIndex: 4,
-    timestamp: at(next, '21:15:00'),
-  })
-  const dailyRegeneratedStale = Result.getOrThrow(
-    buildScorecard({ intraday: [bundle.intraday[0]], equityKTranche: [regeneratedOlderSession] }, scope),
-  )
-  expect(dailyRegeneratedStale.equityKTranche).toEqual({
-    freshness: 'stale',
-    freshSessions: 0,
-    staleReceipts: 1,
-    latestSessionDate: date,
-    latestTimestamp: regeneratedOlderSession.timestamp,
-    latest: null,
-  })
-
-  expect(
-    Result.isFailure(
-      buildScorecard({
-        ...bundle,
-        equityKTranche: [{ ...steady, capitalBudgetCents: 999_999 }],
-      }),
-    ),
-  ).toBe(true)
-
-  expect(
-    Result.isFailure(
-      buildScorecard({
-        ...bundle,
-        equityKTranche: [equityKTrancheReceipt(date, { timestamp: 'not-a-timestamp' })],
-      }),
-    ),
-  ).toBe(true)
-
-  expect(
-    Result.isFailure(
-      buildScorecard({
-        ...bundle,
-        equityKTranche: [warmup, equityKTrancheReceipt(date, { sessionIndex: 5 })],
-      }),
-    ),
-  ).toBe(true)
-})
-
-test('CLI --equity-ktranche-dir handles a missing directory gracefully and loads valid receipts when present', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-ktranche-cli-'))
-  try {
-    const bundle = campaign(1)
-    const intraday = join(root, 'intraday')
-    const missingDir = join(root, 'ktranche-missing')
-    const presentDir = join(root, 'ktranche-present')
-    await Promise.all([intraday, presentDir].map((directory) => mkdir(directory)))
-    const receipt = equityKTrancheReceipt(calendar[0].date)
-    await Promise.all([
-      writeFile(join(intraday, 'sessions.json'), JSON.stringify(bundle.intraday)),
-      writeFile(join(presentDir, 'latest.json'), JSON.stringify(receipt)),
-    ])
-    const run = (argv: string[]) =>
-      Effect.runPromise(
-        runScorecard(argv).pipe(
-          // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
-          Effect.provide(NodeFileSystem.layer),
-          Effect.result,
-        ),
-      )
-
-    const outMissing = join(root, 'out-missing.json')
-    expect(
-      Result.isSuccess(
-        await run([
-          '--intraday-dir',
-          intraday,
-          '--equity-ktranche-dir',
-          missingDir,
-          '--format',
-          'json',
-          '--output',
-          outMissing,
-        ]),
-      ),
-    ).toBe(true)
-    expect(JSON.parse(await readFile(outMissing, 'utf8')).equityKTranche).toMatchObject({
-      freshness: 'missing',
-      latest: null,
-    })
-
-    const outPresent = join(root, 'out-present.json')
-    expect(
-      Result.isSuccess(
-        await run([
-          '--intraday-dir',
-          intraday,
-          '--equity-ktranche-dir',
-          presentDir,
-          '--format',
-          'json',
-          '--output',
-          outPresent,
-        ]),
-      ),
-    ).toBe(true)
-    expect(JSON.parse(await readFile(outPresent, 'utf8')).equityKTranche).toMatchObject({
-      freshness: 'fresh',
-      freshSessions: 1,
-      latest: { experimentId: 'ALPHA-50', trancheState: 'STEADY_K4', planSha256: receipt.planSha256 },
-    })
-  } finally {
-    await rm(root, { force: true, recursive: true })
-  }
-})
-
 test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without imported import.meta.main side effects', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-bundle-'))
   try {
@@ -1351,8 +1066,7 @@ test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without 
     ])
     expect(helpCode).toBe(0)
     expect(helpOut).toContain('bayn-daily-scorecard.ts')
-    expect(helpOut).not.toContain('run-equity-ktranche-shadow')
-    expect(helpErr).not.toContain('EquityKTrancheShadowError')
+    expect(helpErr).toBe('')
 
     const intraday = join(root, 'intraday')
     const output = join(root, 'scorecard.json')
@@ -1373,7 +1087,7 @@ test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without 
       new Response(child.stderr).text(),
     ])
     expect(code).toBe(0)
-    expect(stderr).not.toContain('EquityKTrancheShadowError')
+    expect(stderr).toBe('')
     expect(JSON.parse(await readFile(output, 'utf8'))).toHaveProperty('QUALIFICATION_GATE')
   } finally {
     await rm(root, { force: true, recursive: true })
@@ -1423,4 +1137,231 @@ test('CLI --session requires --postgres and validates ISO dates', async () => {
   if (Result.isFailure(validPostgresSession)) {
     expect(validPostgresSession.failure.message).toBe('Invalid PAPER audit account binding')
   }
+})
+
+test('JEV_V58 accepts multi-horizon Xenon v2d hold durations and rejects mismatched tag holds', () => {
+  const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
+  const makeV58Audit = (holdMinutes: number, xenonTag?: 'F1_MEGA_HEDGE' | 'F3_W1B_ETF' | 'P2_MID_SEMI') => {
+    const audit = report(calendar[0], '14180000', 'JEV_V58', 'NVDA', holdMinutes)
+    const firstEntry = audit.sessions[0]!.entries[0]!
+    if (xenonTag !== undefined) {
+      audit.sessions[0]!.entries[0] = { ...firstEntry, xenonTag }
+    }
+    return audit
+  }
+
+  for (const [hold, tag] of [
+    [119, 'F1_MEGA_HEDGE'],
+    [90, 'F3_W1B_ETF'],
+    [149, 'P2_MID_SEMI'],
+    [119, undefined],
+    [90, undefined],
+    [149, undefined],
+  ] as const) {
+    const card = scoreJevDay(makeV58Audit(hold, tag), v58Protocol)
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(card.sessions[0]!.critical).toEqual([])
+    expect(card.intraday.cumulativeNetMicros).toBe('14180000')
+    expect(card.intraday.slippage).toMatchObject({ cohort: 'JEV_V58', strategyProtocol: v58Protocol })
+    expect(card).toHaveProperty('xenonDiagnostics')
+  }
+
+  for (const [hold, tag] of [
+    [45, undefined],
+    [150, undefined],
+    [149, 'F1_MEGA_HEDGE'],
+    [119, 'F3_W1B_ETF'],
+    [119, 'P2_MID_SEMI'],
+  ] as const) {
+    const card = scoreJevDay(makeV58Audit(hold, tag), v58Protocol)
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Fail)
+    expect(card.sessions[0]!.critical.join(' ')).toContain('Jev v58')
+  }
+})
+
+test('scorecard attaches shadowComparison and renders Xenon diagnostics & challenger markdown', () => {
+  const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
+  const audit = report(calendar[0], '14180000', 'JEV_V58', 'NVDA', 119)
+  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  const { roundTrip: _rt, ...baseMetrics } = audit.sessions[0]!.metrics
+  audit.sessions[0]!.byTag = [
+    {
+      tag: 'F1_DIR_SEMI',
+      ...baseMetrics,
+      roundTrip: { samples: 1, meanBps: 1, medianBps: 1 },
+    },
+  ]
+  audit.sessions[0]!.skipAttribution = {
+    totalSkipped: 1,
+    byReason: { SHORT_BID_DEPTH: 1 },
+    byTagAndReason: [
+      { tag: 'F3_W1A_S', reason: EntrySkipReason.ShortBidDepth, count: 1, plannedNotionalMicros: '21000000000' },
+    ],
+    legs: [
+      {
+        id: 'skip-1',
+        sleeve: 'JEV_V58',
+        symbol: 'AMD',
+        side: OrderSide.Sell,
+        xenonTag: 'F3_W1A_S',
+        reason: EntrySkipReason.ShortBidDepth,
+        stage: 'PRE_SUBMIT',
+        plannedNotionalMicros: '21000000000',
+        barCloseAt: '2026-11-27T15:00:00.000Z',
+        decidedAt: '2026-11-27T15:00:01.000Z',
+        detail: 'Displayed bid depth below minimum',
+      },
+    ],
+  }
+  const challengerMaterial = {
+    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    challengerId: 'jev-v57-shadow',
+    strategyName: 'jev',
+    protocolSchemaVersion: 'bayn.jev.protocol.v57',
+    sessionDate: calendar[0].date,
+    status: 'MEASURED' as const,
+    entries: 1,
+    fills: 2,
+    grossPnlMicros: '25000000',
+    feesMicros: '0',
+    netPnlMicros: '25000000',
+    tradedNotionalMicros: '10000000000',
+    entryFillRate: 1,
+    entryVsSignalMedianBps: 0.5,
+    entryVsReferenceMedianBps: 0.25,
+    roundTrip: { samples: 1, meanBps: 1.5, medianBps: 1.5 },
+  }
+  const card = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [audit],
+        shadowChallengers: [{ ...challengerMaterial, contentHash: hash(challengerMaterial) }],
+      },
+      { ...jevScope, strategyProtocol: v58Protocol },
+    ),
+  )
+  expect(card.shadowComparison?.challengers[0]).toMatchObject({
+    challengerId: 'jev-v57-shadow',
+    matchedSessions: 1,
+    cumulativeLiveNetMicros: '14180000',
+    cumulativeChallengerNetMicros: '25000000',
+    cumulativeExcessNetMicros: '10820000',
+  })
+  const md = renderScorecardMarkdown(card)
+  expect(md).toContain('Xenon v2d per-tag attribution')
+  expect(md).toContain('F1_DIR_SEMI')
+  expect(md).toContain('SHORT_BID_DEPTH=1')
+  expect(md).toContain('jev-v57-shadow')
+
+  // Legacy JEV_V49 scorecard must NOT include xenonDiagnostics or shadowComparison keys.
+  const legacyCard = scoreJevDay(jevDay())
+  expect('xenonDiagnostics' in legacyCard).toBe(false)
+  expect('shadowComparison' in legacyCard).toBe(false)
+})
+
+test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => {
+  const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+  const audit = report(calendar[0], '14180000', 'JEV_V59', 'NVDA', 119)
+  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  audit.sessions[0]!.xenonAttribution = {
+    byPhase: {
+      openingBasket: {
+        entries: 1,
+        uniqueSignals: 1,
+        filledEntries: 1,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 2,
+        grossRealizedMicros: '14180000',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '200010000',
+        unhedgedOpeningLegs: ['NVDA'],
+      },
+      morningOverlay: {
+        entries: 0,
+        uniqueSignals: 0,
+        filledEntries: 0,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 0,
+        grossRealizedMicros: '0',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '0',
+      },
+      rolling: {
+        entries: 0,
+        uniqueSignals: 0,
+        filledEntries: 0,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 0,
+        grossRealizedMicros: '0',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '0',
+      },
+    },
+    concentration: {
+      symbolsWithFills: 1,
+      topSymbol: 'NVDA',
+      topSymbolGrossMicros: '14180000',
+      topSymbolShareOfGross: 1,
+      grossExcludingTopSymbolMicros: '0',
+      netExcludingTopSymbolMicros: '0',
+    },
+    fees: {
+      directFeesMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      pendingFees: 0,
+      subScopeNetExcludesUnallocatedFees: false,
+      feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+      modeledSessionDateFeesMicros: '1000',
+      modeledResumedTaf2027FeesMicros: '2000',
+      grossMinusModeled2027FeesMicros: '14178000',
+    },
+    jevFilter: {
+      rawEvaluations: 4,
+      uniqueEvaluations: 3,
+      byDecisionStatus: { PLANNED: 1, BLOCKED: 1, NO_TRADE: 1 },
+      byPhase: { openingBasket: 3, morningOverlay: 0, rolling: 0 },
+      usableAnswers: 3,
+      unusableAnswers: 0,
+      activePolicy: 'VETO_ONLY',
+      activeAdmitted: 3,
+      activeRejected: 0,
+      activeRejectionsByReason: {},
+      counterfactualConvictionAdmitted: 1,
+      counterfactualConvictionRejected: 2,
+      counterfactualConvictionRejectionsByReason: { BOTH_CORE_UNCERTAIN: 2 },
+      basketDropped: 0,
+      basketDroppedByReason: {},
+    },
+    cancellations: {
+      submittedEntryOrders: 1,
+      filledEntryOrders: 1,
+      canceledZeroFillEntryOrders: 0,
+      expiredZeroFillEntryOrders: 0,
+      rejectedEntryOrders: 0,
+      bySymbol: [{ symbol: 'NVDA', submitted: 1, filled: 1, canceledZeroFill: 0, expiredZeroFill: 0, rejected: 0 }],
+    },
+  }
+  const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
+  expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(card.intraday.slippage).toEqual({
+    cohort: 'JEV_V59',
+    strategyProtocol: v59Protocol,
+    samples: 1,
+    medianBps: 1,
+    meanBps: 1,
+  })
+  expect(card).toHaveProperty('xenonDiagnostics')
+  const md = renderScorecardMarkdown(card)
+  expect(md).toContain('Jev v59')
+  expect(md).toContain('Xenon phase gross: Opening $14.18')
+  expect(md).toContain('unhedged opening legs: 1')
+  expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
 })

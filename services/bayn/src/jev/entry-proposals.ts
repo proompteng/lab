@@ -8,15 +8,16 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { usesTimedAlphaFilter } from './protocol-features'
+import { isJevProtocolV57, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { parseUtcMillis } from '../time'
 import { quantityScale } from '../quantity'
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 import { calculateSessionFees, receivedCryptoFee } from '../strategy/execution-model/fees'
-import { numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
+import { MAX_LEVERAGED_TARGET_WEIGHT, numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './/chart-assessments'
@@ -84,7 +85,10 @@ const ProposalMaterial = Schema.Struct({
   funding: Schema.Struct({
     maximumQuantityAtoms: Price,
     receivedQuantityAtoms: Price,
-    maximumTargetWeight: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1)),
+    maximumTargetWeight: Schema.Finite.check(
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(MAX_LEVERAGED_TARGET_WEIGHT),
+    ),
     acquisitionCostMicros: Price,
     estimatedStopNetMicros: Price,
     estimatedTargetNetMicros: Price,
@@ -94,7 +98,11 @@ export const EntryProposalSchema = Schema.Struct({ ...ProposalMaterial.fields, p
   Schema.makeFilter((proposal) => {
     const { proposalId, ...material } = proposal
     const hash = canonicalHashV1Result(material)
-    return Date.parse(proposal.sourceStartAt) < Date.parse(proposal.sourceEndAt) &&
+    const sourceStartMs = parseUtcMillis(proposal.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(proposal.sourceEndAt)
+    return sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs &&
       BigInt(proposal.stopLimitPriceMicros) <= BigInt(proposal.stopPriceMicros) &&
       BigInt(proposal.stopPriceMicros) < BigInt(proposal.maximumEntryPriceMicros) &&
       BigInt(proposal.maximumEntryPriceMicros) < BigInt(proposal.profitLimitPriceMicros) &&
@@ -663,6 +671,7 @@ const prepareOptInStopFunding = (
           targetWeights: { [symbol]: maximumTargetWeight },
           capitalMicros,
           precision: protocol.executionModel.precision,
+          ...(maximumTargetWeight > 1 ? { maximumWeight: maximumTargetWeight } : {}),
         })
         quantityAtoms = BigInt(allocated[symbol] ?? '0')
         if (quantityAtoms <= 0n) {
@@ -917,6 +926,12 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
               context.completedBarClosePriceMicros ?? (yield* sourcePrice(lastBar.close)).toString()
           }
           const barClose = completedBarClosePriceMicros
+          const lastBarForVolume = chart.bars.at(-1)
+          const prior1mVolumeShares =
+            context.prior1mVolumeShares ??
+            (lastBarForVolume !== undefined && Number.isFinite(lastBarForVolume.volume) && lastBarForVolume.volume > 0
+              ? BigInt(Math.floor(lastBarForVolume.volume)).toString()
+              : '0')
           tradeAnchoredEvaluator = yield* Result.try({
             try: () =>
               prepareTradeAnchoredBracketEvaluator({
@@ -929,6 +944,10 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
                   quote: context.quote,
                   freshTrade: context.freshTrade,
                   completedBarClosePriceMicros: barClose,
+                  ...(isJevProtocolV57(protocol) ? { prior1mVolumeShares } : {}),
+                  ...(isJevProtocolV57(protocol) && context.trailing5sTradeBucket !== undefined
+                    ? { trailing5sTradeBucket: context.trailing5sTradeBucket }
+                    : {}),
                 },
               }),
             catch: (cause) =>

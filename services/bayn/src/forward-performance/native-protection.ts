@@ -15,6 +15,7 @@ import type {
   ForwardPerformanceExecutionQualityReasonCode,
   ForwardPerformanceTransactionEvidence,
 } from './model'
+import { compareCodePoint } from '../compare'
 
 /** Conditional broker exits retain their own orders; they are never rewritten as strategy SELL intents. */
 export const verifyForwardNativeProtection = (
@@ -182,7 +183,7 @@ export const verifyForwardNativeProtection = (
   let inventory = isBracketProtection(native.protection) ? 0n : BigInt(native.target.quantityAtoms)
   for (const fill of [...evidence.fills, ...fills].toSorted(
     (a, b) =>
-      a.sourceTimestamp.localeCompare(b.sourceTimestamp) ||
+      compareCodePoint(a.sourceTimestamp, b.sourceTimestamp) ||
       (a.sourceSequence !== undefined &&
       b.sourceSequence !== undefined &&
       /^(0|[1-9][0-9]*)$/.test(a.sourceSequence) &&
@@ -193,7 +194,7 @@ export const verifyForwardNativeProtection = (
             ? 1
             : 0
         : 0) ||
-      a.brokerEventId.localeCompare(b.brokerEventId),
+      compareCodePoint(a.brokerEventId, b.brokerEventId),
   )) {
     if (!/^[1-9][0-9]*$/.test(fill.quantityAtoms)) continue
     if (isBracketProtection(native.protection) && fill.brokerOrderId === root.order.brokerOrderId)

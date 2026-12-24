@@ -3,6 +3,7 @@ import type { JevObservationCheck, JevObservationField } from './observation-dia
 
 import { canonicalJsonWithHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
@@ -136,11 +137,11 @@ export interface PreparedJevRequest {
 }
 
 const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
-const preparedJevRequestsByRequest = new WeakMap<JevRequest, PreparedJevRequest>()
+const preparedJevRequestByRequestSlot = createInternalSlot<PreparedJevRequest>('bayn.jev.preparedJevRequestByRequest')
 
 export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
-  if (typeof input === 'object' && input !== null) {
-    const existing = preparedJevRequestsByRequest.get(input as JevRequest)
+  if (isFrozenEvidence(input)) {
+    const existing = preparedJevRequestByRequestSlot.get(input)
     if (existing !== undefined && existing.request === input) return Result.succeed(existing)
   }
   return decodeJevRequest(input).pipe(
@@ -161,9 +162,10 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
             )
           // Detach with `structuredClone` rather than parsing canonical `body` so caller key insertion
           // order is preserved (e.g. permutation probes and retained serialized target snapshots).
-          const frozen = freezeEvidence(structuredClone(request))
-          const prepared: PreparedJevRequest = Object.freeze({ request: frozen, requestHash, body })
-          if (isFrozenEvidence(frozen)) preparedJevRequestsByRequest.set(frozen, prepared)
+          const detached = structuredClone(request)
+          const prepared: PreparedJevRequest = Object.freeze({ request: detached, requestHash, body })
+          preparedJevRequestByRequestSlot.attach(detached, prepared)
+          freezeEvidence(detached)
           return Result.succeed(prepared)
         }),
       ),
@@ -183,7 +185,7 @@ const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
   )
 }
 
-const sameKeys = (left: object, right: object): boolean => {
+export const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()
   const rightKeys = Object.keys(right).sort()
   return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index])
@@ -192,7 +194,7 @@ const sameKeys = (left: object, right: object): boolean => {
 // Bayn bounds the SDK's approximate probabilities without changing the retained provider values.
 const reportingHalfStep = 0.005
 
-const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
+export const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
   let lowerMass = 0
   let upperMass = 0
   for (const probability of probabilities) {
@@ -202,7 +204,7 @@ const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boole
   return lowerMass <= 1 + 1e-9 && upperMass >= 1 - 1e-9
 }
 
-const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
+export const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
   const levels = Object.entries(probabilities)
     .map(([level, probability]) => ({
       level: Number(level),

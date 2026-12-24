@@ -77,6 +77,16 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [254, 'v53_protocol_cutover'],
     [255, 'v54_protocol_cutover'],
     [256, 'v55_protocol_cutover'],
+    [257, 'v56_protocol_cutover'],
+    [258, 'v57_protocol_cutover'],
+    [259, 'v58_protocol_cutover'],
+    [260, 'v59_protocol_cutover'],
+    [261, 'v59_session_schedule'],
+    [262, 'drop_unused_v48_and_legacy_tables'],
+    [263, 'drop_archived_legacy_tables'],
+    [264, 'xenon_paper_vetoes'],
+    [265, 'xenon_reconciled_baskets'],
+    [266, 'native_arrival_toast_vacuum'],
   ])
 })
 

@@ -15,13 +15,14 @@ import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { BrokerPollFailureReason } from '../broker/alpaca/failures'
-import { OrderStatus, type BrokerReadShape } from '../broker/alpaca/model'
+import { type BrokerReadShape } from '../broker/alpaca/model'
+import { OrderStatus } from '../execution/contracts'
 import {
   FillActivityRelation,
   FillMismatchOrderRole,
   ReconciliationError,
   snapshotFailure,
-} from '../simulation-reconciliation/broker-reconciler-model'
+} from '../reconciliation/broker-reconciler-model'
 import {
   brokerPollFailureAnnotations,
   brokerPublicationFailureAnnotations,
@@ -705,4 +706,46 @@ test('captureBrokerObservationWithActivity drops activity proof on retry, fallba
     { state: readyState },
   )
   expect(Result.isSuccess(restTouched) && restTouched.success.activityEvidence).toBeUndefined()
+})
+
+test('hung pool disposal never blocks persistence.failed and recovers on a fresh replacement pool', async () => {
+  const child = Bun.spawn(
+    ['bun', `${import.meta.dir}/broker-observation-disposal-and-probe.test-support.ts`, 'hung-disposal'],
+    { stdout: 'pipe', stderr: 'pipe' },
+  )
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+  const line = stdout.split('\n').find((value) => value.startsWith('DISPOSAL_PROBE_RESULT='))
+  if (line === undefined) throw new Error(`Disposal worker returned no result: ${stdout}`)
+  const result = JSON.parse(line.slice('DISPOSAL_PROBE_RESULT='.length))
+  expect(result.first).toBe('Unavailable')
+  expect(result.second).toBe('Published')
+  expect(result.failedRecordedBeforeDisposeTimeout).toBe(true)
+  expect(result.events[0]).toBe('persistence.failed')
+  expect(result.settlements).toBe(1)
+  expect(result.publications).toBe(1)
+  expect(result.acquisitions).toBe(2)
+})
+
+test('probeProtection reports HTTP 429 rate-limit backoff to shared broker observation budget', async () => {
+  const child = Bun.spawn(
+    ['bun', `${import.meta.dir}/broker-observation-disposal-and-probe.test-support.ts`, 'probe-429'],
+    { stdout: 'pipe', stderr: 'pipe' },
+  )
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+  const line = stdout.split('\n').find((value) => value.startsWith('DISPOSAL_PROBE_RESULT='))
+  if (line === undefined) throw new Error(`Probe worker returned no result: ${stdout}`)
+  const result = JSON.parse(line.slice('DISPOSAL_PROBE_RESULT='.length))
+  expect(result.capturesBeforeBackoffEnds).toBe(0)
+  expect(result.capturesAfterBackoff).toBe(1)
+  expect(result.pollTag).toBe('Published')
 })

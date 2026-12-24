@@ -159,6 +159,7 @@ const finalBrokerAuthorization = (
   closeOnly: boolean,
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<
   { readonly account: Account; readonly entryCryptoFeeBound: CryptoTakerFeeBps | null },
   FinalSubmitAuthorizationFailure
@@ -228,6 +229,7 @@ const finalBrokerAuthorization = (
         peakEquityMicros: riskContext.peakEquityMicros,
         maxDrawdownMicros: dependencies.riskPolicy.maxDrawdownMicros,
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
+        ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)
@@ -274,6 +276,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
   resolvedCloseOnly?: boolean,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> =>
   Effect.suspend(() => {
     let transmission = initialTransition(submitTransmissionMachine)[0]
@@ -307,6 +310,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
             closeOnly,
             dependencies,
             protectionProofId,
+            regularEquityCloseAt,
           )
           const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           yield* Effect.fromResult(
@@ -390,6 +394,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     submitExpiresAt?: string,
     protectionProofId?: string,
     resolvedCloseOnly?: boolean,
+    regularEquityCloseAt?: string,
   ): ExecutionProgramDependencies => {
     const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
     return {
@@ -397,7 +402,15 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
         brokerMutation: scoped.brokerMutation,
         finalSubmitAuthorization: (intent, transmit) =>
-          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId, resolvedCloseOnly),
+          authorizeFinalBrokerSubmit(
+            mutationAuthority,
+            intent,
+            transmit,
+            scoped,
+            protectionProofId,
+            resolvedCloseOnly,
+            regularEquityCloseAt,
+          ),
       }),
     }
   }
@@ -412,12 +425,12 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     invalidateBrokerState: dependencies.brokerStateCache.invalidate,
     dryRunSubmit: (intentId: string) =>
       provideCoordinatorDependencies(dryRunSubmit(intentId), defaultCoordinatorDependencies),
-    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string) =>
+    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string, regularEquityCloseAt?: string) =>
       isCloseOnlyIntent(intentId).pipe(
         Effect.flatMap((closeOnly) =>
           provideCoordinatorDependencies(
             submit(intentId, consistencyDelayMs, closeOnly),
-            coordinatorDependencies(submitExpiresAt, undefined, closeOnly),
+            coordinatorDependencies(submitExpiresAt, undefined, closeOnly, regularEquityCloseAt),
           ),
         ),
       ),
@@ -453,7 +466,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.FatalContract,
             recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-            message: 'v55 disables BE20/BE30 breakeven stop replacement',
+            message: `${protocol.schemaVersion} disables BE20/BE30 breakeven stop replacement`,
             retryable: false,
             sentToBroker: false,
             brokerOrderId: input.parent.brokerOrderId,
@@ -521,63 +534,64 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       exitTarget: JevExitTarget | undefined,
       reanchor?: boolean,
     ) =>
-      dependencies.brokerStateCache.invalidate.pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const observedAt = yield* dependencies.currentUtcInstant
-            let admission = yield* dependencies.intentStore.beginProtectionCancel(
-              intentId,
-              brokerOrderId,
-              observedAt,
-              exitTarget,
-              reanchor,
+      Effect.gen(function* () {
+        const observedAt = yield* dependencies.currentUtcInstant
+        let admission = yield* dependencies.intentStore.beginProtectionCancel(
+          intentId,
+          brokerOrderId,
+          observedAt,
+          exitTarget,
+          reanchor,
+        )
+        if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
+          // No SQL lease spans this network read. A child lookup may omit its verified parent.
+          const { parentBrokerOrderId } = admission.verifyWorkingOrder
+          const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+          const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+          if (Result.isFailure(read)) {
+            return { _tag: 'PendingUnknown', command: admission.command } as const
+          }
+          const { value, evidence } = read.success
+          const retryObservedAt = yield* dependencies.currentUtcInstant
+          admission = yield* dependencies.intentStore.beginProtectionCancel(
+            intentId,
+            brokerOrderId,
+            retryObservedAt,
+            exitTarget,
+            reanchor,
+            {
+              requestedAt: admission.command.requestedAt,
+              startedAt: observedAt,
+              read: {
+                evidence,
+                value:
+                  parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                    ? { ...value, parentBrokerOrderId }
+                    : value,
+              },
+            },
+          )
+        }
+        switch (admission._tag) {
+          case 'NotEligible':
+            return { _tag: 'NotEligible' } as const
+          case 'PendingUnknown':
+            return admission
+          case 'Accepted':
+            return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
+          case 'New': {
+            const receipt = yield* dependencies.brokerStateCache.invalidate.pipe(
+              Effect.andThen(defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)),
+              Effect.ensuring(dependencies.brokerStateCache.invalidate),
             )
-            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
-              // No SQL lease spans this network read. A child lookup may omit its verified parent.
-              const { parentBrokerOrderId } = admission.verifyWorkingOrder
-              const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
-              const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
-              if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
-              const { value, evidence } = read.success
-              admission = yield* dependencies.intentStore.beginProtectionCancel(
-                intentId,
-                brokerOrderId,
-                observedAt,
-                exitTarget,
-                reanchor,
-                {
-                  requestedAt: admission.command.requestedAt,
-                  read: {
-                    evidence,
-                    value:
-                      parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
-                        ? { ...value, parentBrokerOrderId }
-                        : value,
-                  },
-                },
-              )
+            const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(admission.command, receipt)
+            if (accepted._tag === 'Accepted') {
+              return { _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const
             }
-            switch (admission._tag) {
-              case 'NotEligible':
-                return { _tag: 'NotEligible' } as const
-              case 'PendingUnknown':
-                return admission
-              case 'Accepted':
-                return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
-              case 'New': {
-                const receipt = yield* defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)
-                const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(
-                  admission.command,
-                  receipt,
-                )
-                return accepted._tag === 'Accepted'
-                  ? ({ _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const)
-                  : accepted
-              }
-            }
-          }),
-        ),
-      ),
+            return accepted
+          }
+        }
+      }),
     cancel: (
       intentId: string,
       consistencyDelayMs: number,

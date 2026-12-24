@@ -35,6 +35,7 @@ import {
 } from '../strategy/intraday-momentum/protocol'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { compareCodePoint } from '../compare'
 
 type EquityFixtureSnapshot = Omit<StreamingVerifiedMarketSnapshot, 'manifest'> & {
   readonly manifest: Omit<StreamingVerifiedMarketSnapshot['manifest'], 'calendar' | 'streaming'> & {
@@ -142,7 +143,7 @@ export const streamingFixtureFromRaw = (
   const observed = Date.parse(request.observedAt)
   let projection = emptyStreamingProjection('fixture-epoch')
   for (const record of [...raw.bars, ...raw.quotes, ...raw.trades].sort(
-    (a, b) => a.sourceTopic.localeCompare(b.sourceTopic) || Number(BigInt(a.sourceOffset) - BigInt(b.sourceOffset)),
+    (a, b) => compareCodePoint(a.sourceTopic, b.sourceTopic) || Number(BigInt(a.sourceOffset) - BigInt(b.sourceOffset)),
   ))
     projection = incorporateRecordedMarketValue(projection, record, universe, observed)
   let offset = 0

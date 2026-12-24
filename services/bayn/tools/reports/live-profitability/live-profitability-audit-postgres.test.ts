@@ -14,6 +14,9 @@ import {
   candidateJevProtocolV53Document,
   candidateJevProtocolV54Document,
   candidateJevProtocolV55Document,
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
@@ -25,7 +28,7 @@ import {
 } from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
-import { reconciledStateHash } from '@/src/simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '@/src/reconciliation/broker-model'
 import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-decision.test-support'
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
@@ -35,6 +38,7 @@ import {
   readProfitability,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
   const date = '2026-11-27'
@@ -73,7 +77,20 @@ test('rejects a late commit that adds a decision before the original session cut
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
         if (!statement.startsWith('WITH cycles')) return Effect.die('The audit accepted different decision inventories')
-        expect(values.slice(2)).toEqual([endAt, endAt, endAt, endAt])
+        expect(values.slice(2)).toEqual([
+          endAt,
+          endAt,
+          [
+            jevPrograms.JEV_V58.strategyProtocol,
+            '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56',
+            'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c',
+            '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7',
+            jevPrograms.JEV_V59.strategyProtocol,
+          ],
+          endAt,
+          endAt,
+          endAt,
+        ])
         return Effect.succeed(
           reads++ === 0
             ? []
@@ -107,6 +124,9 @@ test.each([
   [candidateJevProtocolV53Document, 'JEV_V53'],
   [candidateJevProtocolV54Document, 'JEV_V54'],
   [candidateJevProtocolV55Document, 'JEV_V55'],
+  [candidateJevProtocolV56Document, 'JEV_V56'],
+  [candidateJevProtocolV57Document, 'JEV_V57'],
+  [candidateJevProtocolV58Document, 'JEV_V58'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
   for (const side of sides) {
@@ -650,4 +670,274 @@ test('readMarket normalizes bar event_at to UTC milliseconds without truncating 
     { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'iex', closeMicros: '500000000' },
     { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'sip', closeMicros: '500050000' },
   ])
+})
+
+test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and brokerAckAt', async () => {
+  const account = 'paper-fixture'
+  const document = await Effect.runPromise(
+    makePersistenceDocumentFixture(account, 1, false, candidateJevProtocolV58Document),
+  )
+  const target = document.strategyDecision
+  if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
+  const [leg] = document.targetPlan.intentTargets
+  if (leg === undefined) throw new Error('Expected a planned entry leg')
+  const exitPlan = target.exitPolicy.plans[leg.symbol]
+  const expectedTag =
+    exitPlan !== undefined && 'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
+      ? exitPlan.levels.source.tag
+      : undefined
+  const date = target.sessionDate
+  const intentId = document.orderedIntentIds[0]!
+  const ref = {
+    source: 'entry',
+    key: document.bindings.cycleId,
+    cycle_id: document.bindings.cycleId,
+    decision_hash: document.contentHash,
+    created_at: new Date(document.createdAt),
+  }
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const query = parts.join('?').trimStart()
+        if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (query.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
+        if (query.includes('AS document_json'))
+          return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+        if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (query.includes('WITH history AS MATERIALIZED'))
+          return Effect.succeed([
+            {
+              id: 'ord-v58-1',
+              parentId: null,
+              symbol: leg.symbol,
+              side: leg.side,
+              type: 'LIMIT',
+              status: 'FILLED',
+              quantityAtoms: leg.quantityAtoms,
+              limitMicros: '100000000',
+              stopMicros: null,
+              exitReferenceMicros: null,
+              entryId: null,
+              openedAt: `${date}T14:32:00.900000Z`,
+              submitStartedAt: `${date}T14:32:00.600000Z`,
+              brokerAckAt: `${date}T14:32:00.900000Z`,
+              terminalAt: `${date}T14:32:01.200000Z`,
+              protective: false,
+              intentId,
+              strategyDecisionHash: document.bindings.strategyDecisionHash,
+              protectionEntryHash: null,
+            },
+          ])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const evidence = Result.getOrThrow(decodeAuditInput(input))
+  expect(evidence.sessions[0]?.entries[0]).toMatchObject({
+    id: intentId,
+    sleeve: 'JEV_V58',
+    decidedAt: target.decidedAt,
+    ...(expectedTag === undefined ? {} : { xenonTag: expectedTag }),
+  })
+  expect(evidence.sessions[0]?.entries[0]?.barCloseAt).toBeDefined()
+  expect(evidence.sessions[0]?.orders[0]).toMatchObject({
+    id: 'ord-v58-1',
+    submitStartedAt: `${date}T14:32:00.600000Z`,
+    brokerAckAt: `${date}T14:32:00.900000Z`,
+  })
+})
+
+test('extracts JEV_V59 jevEvaluations and classifies JEV_VETO and BASKET_UNPAIRED skips across NO_TRADE decisions', async () => {
+  const { makeV59Response, v59SessionFixture } = await import('@/src/jev/v59-xenon-cutover.test-support')
+  const { buildV59XenonJevRequestFromEntryInput } = await import('@/src/jev/v59-xenon-candidate-request')
+  const { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } =
+    await import('@/src/jev/batch')
+  const { prepareJevTradingSignalBatch } = await import('@/src/jev/trading-signals')
+  const { makeJevEvaluationReceipt, JevOutcome } = await import('@/src/jev/evidence')
+  const { makeJevResolution, JevResolutionStatus } = await import('@/src/jev/resolution')
+  const { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } =
+    await import('@/src/jev/native.test-support')
+  const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
+  const { JevPurpose } = await import('@/src/jev/portfolio')
+  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
+  const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
+  const { canonicalHashV1Result } = await import('@/src/hash')
+  const { decideJevEntry } = await import('@/src/jev/decision')
+  const { matchedCommittedDecisionFixture } = await import('@/src/intraday-replay/matched-entry.test-support')
+
+  const date = '2026-09-04'
+  const open = Date.parse(`${date}T13:30:00Z`)
+  const observedAt = new Date(open + 121_000).toISOString()
+  const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
+  const account = portfolio.brokerState.account.accountId
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+  const values = (n: number) => Object.fromEntries(query.candidateSymbols.map((s) => [s, n]))
+  const raw = makeIntradayMomentumTestSnapshot(protocol, query, values(0.002), 100, values(1000))
+  const { snapshot } = streamingFixtureFromRaw(
+    { ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })) },
+    query,
+  )
+  const draft = nativeJevCycleDraft(protocol, streamingFixtureRequest().calendar, account, 'a'.repeat(64))
+  const obs = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      protocol,
+      snapshot,
+      ...v59SessionFixture(query.candidateSymbols, account, observedAt, open, true),
+    }),
+  )
+  const owned = Result.getOrThrow(ownJevObservation(obs.payload))
+  const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+  const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+  const requestedIndices = prepared.plan.candidates
+    .map((c, idx) => (c.status === JevCandidatePlanStatus.Requested ? idx : -1))
+    .filter((idx) => idx >= 0)
+  expect(requestedIndices.length).toBeGreaterThanOrEqual(2)
+
+  const candidates = prepared.plan.candidates.map((candidate, idx) => {
+    if (candidate.status === JevCandidatePlanStatus.Excluded) {
+      return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
+    }
+    const req = candidate.request
+    const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+    const v59Req = built.jevRequest as Parameters<typeof makeV59Response>[0]
+    const startedAt = new Date(Date.parse(observedAt) + 10).toISOString()
+    const completedAt = new Date(Date.parse(observedAt) + 100).toISOString()
+    const handoffMaterial = {
+      schemaVersion: 'bayn.entry-handoff.v6' as const,
+      requestId: req.requestId,
+      inputHash: req.requestHash,
+      visualRequestHash: built.chartHash,
+      recordedAt: startedAt,
+      disposition: { status: 'READY' as const, jevRequest: v59Req, jevRequestHash: built.jevRequestHash },
+    }
+    const handoff = { ...handoffMaterial, handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)) }
+    const v59Resp =
+      idx === requestedIndices[0] ? makeV59Response(v59Req, { exhaustionChase: 0.9 }) : makeV59Response(v59Req)
+    const jev = {
+      status: 'RECEIVED' as const,
+      inference: {
+        requestHash: built.jevRequestHash,
+        responseHash: Result.getOrThrow(canonicalHashV1Result(v59Resp)),
+        startedAt,
+        completedAt,
+        response: v59Resp,
+      },
+    }
+    const receipt = Result.getOrThrow(
+      makeJevEvaluationReceipt(req, {
+        schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+        requestId: req.requestId,
+        startedAt,
+        completedAt,
+        outcome: {
+          status: JevOutcome.Completed,
+          completion: {
+            handoff,
+            completedAt,
+            jev,
+          },
+        },
+      }),
+    )
+    const resolution = Result.getOrThrow(
+      makeJevResolution(req, receipt, {
+        schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+        requestId: req.requestId,
+        status: JevResolutionStatus.Recorded,
+        receiptHash: receipt.receiptHash,
+      }),
+    )
+    return {
+      status: JevCandidateResultStatus.Resolved,
+      symbol: candidate.symbol,
+      requestId: req.requestId,
+      receipt,
+      resolution,
+    }
+  })
+  const decidedAt = new Date(Date.parse(observedAt) + 200).toISOString()
+  const batchResult = Result.getOrThrow(
+    makeJevBatchResult(prepared.plan, {
+      schemaVersion: 'bayn.jev-batch-result.v1',
+      batchId: prepared.plan.batchId,
+      completedAt: decidedAt,
+      candidates,
+    }),
+  )
+  const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
+  const target = Result.getOrThrow(decideJevEntry(evidenceObj))
+  expect(target.selectedSymbols).toEqual([])
+  const document = await Effect.runPromise(
+    matchedCommittedDecisionFixture(
+      { observation: obs, snapshot, portfolio, protocol, draft },
+      evidenceObj,
+      '100000000000',
+      snapshot,
+      3,
+      1,
+    ),
+  )
+  const ref = {
+    source: 'entry',
+    key: document.bindings.cycleId,
+    cycle_id: document.bindings.cycleId,
+    decision_hash: document.contentHash,
+    created_at: new Date(document.createdAt),
+  }
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (q.startsWith('WITH cycles')) return Effect.succeed([ref])
+        if (q.includes('AS document_json')) return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const decoded = Result.getOrThrow(decodeAuditInput(input))
+  const s = decoded.sessions[0]!
+  expect(s.jevEvaluations?.length).toBeGreaterThanOrEqual(2)
+  expect(
+    s.jevEvaluations?.some(
+      (e) => e.usable && !e.activeAdmitted && e.activeReason === 'RED_FLAG_VETO' && e.basketDroppedReason === null,
+    ),
+  ).toBe(true)
+  expect(s.jevEvaluations?.some((e) => e.usable && e.activeAdmitted && e.basketDroppedReason !== null)).toBe(true)
+  const skipReasons = new Set((s.skippedEntries ?? []).map((sk) => sk.reason))
+  expect(
+    skipReasons.has(
+      'JEV_VETO' as typeof s.skippedEntries extends readonly (infer T)[] | undefined
+        ? T extends { reason: infer R }
+          ? R
+          : never
+        : never,
+    ),
+  ).toBe(true)
+  expect(
+    skipReasons.has(
+      'BASKET_UNPAIRED' as typeof s.skippedEntries extends readonly (infer T)[] | undefined
+        ? T extends { reason: infer R }
+          ? R
+          : never
+        : never,
+    ),
+  ).toBe(true)
 })

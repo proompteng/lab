@@ -72,12 +72,55 @@ earlier activation recipes remain in the
 The [October 17 investigation](../../docs/bayn/archive/crypto-entry-research-2026-10-17.md) retains its reproduction and cost
 evidence. Historical recipes and measurements do not establish current deployment, authority or profitable edge.
 
+## Xenon PAPER execution
+
+Use **Opening Xenon** for the opening basket and **Rolling Xenon** for subsequent 15-minute opportunities.
+The recorded `P2_MID_SEMI`, `P2_MID_ETF` and `P2_EXIT` tags identify the later phase for historical replay.
+Incident priorities use Critical and High.
+
+At 09:32 New York time a new basket needs enough decision windows to submit both sides. A verified zero-fill
+cancellation permits another attempt on a later bar. A protected opening fill directs the next decision to the
+missing side. If only that leg remains after the final decision and quote expire, a fresh reconciled snapshot
+can request `XENON_UNMATCHED_OPENING`. An ambiguous order or another fill prevents this inference.
+
+Rolling Xenon uses completed bars. The first signal includes the 10:15 bar and is eligible after 10:16.
+Use the broker calendar to determine the last signal, grace window and exit. A 13:00 close has nine origins
+through 12:16, grace through 12:18 and a phase exit at 12:51. Treat eligibility, selection, broker acceptance,
+partial fills and completed trips separately.
+
+For exits, match both [Alpaca bracket children](https://docs.alpaca.markets/us/docs/orders-at-alpaca)
+and recheck the remaining position and open orders before submitting a close. Measure time from stop cancellation
+to closing submission and final fill. Any conflicting fill requires reconciliation. If an approval expires,
+compare its lifetime with synchronous commit time, replication backlog and the vacuum log for the
+`native_arrival_chunks` TOAST relation. Preserve the approval deadline and synchronous durability.
+
 ## Weekly attribution
 
-The Jev v49, v50, v52, and v53 daily scorecard binds the strategy protocol from verified decisions. It checks the candidate
-universe, 45-minute holding limit, controller coverage, filled trips and settled ledger. Weekly Jev slippage
+The daily Jev scorecard binds the strategy protocol from verified decisions, including sessions without fills.
+The morning and rolling v59 policies share a sleeve name. The audit reads every Xenon no-trade decision and
+checks each against its recorded protocol. For v59 sessions, the audit also emits `xenonAttribution` covering
+matched-decision Jev filter outcomes (`VETO_ONLY` vs counterfactual `CONVICTION` on identical answers, usable vs
+unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
+legs, single-symbol concentration, entry order cancellations, and modeled session-date vs resumed 2027 TAF fees
+alongside unallocated posted/pending broker fees. In the opening conviction replay, `eligibleLegs` (pre-basket) and
+`admittedLegs` (post-basket) are reported separately alongside `vetoOnly`, `unfiltered`, stop-limit gap-through
+unpriced reasons, and `markedOnly` concentration/hedge diagnostics. A missing observation still blocks verification
+even when the corresponding inference request survives. Weekly Jev slippage
 uses the sample-weighted mean of daily summaries. Multiple daily medians cannot recover a pooled median.
-The B0 thresholds apply only to the historical ETF cohort. Jev still requires a registered forward assessment.
+The B0 thresholds and 20-session rule apply only to the historical ETF cohort. The daily scorecard rejects
+qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with
+prospective session boundaries, costs, risk, controls and statistical evidence.
+
+The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
+Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
+expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
+The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
+by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
+15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
+A missing or late capture stays missing for that session. Opening evidence binds the observed basket, prior
+data, chart hashes and proposed questions. The daily reader never invokes a model or submits orders. An
+unanswered question remains `UNKNOWN`. For an offline study, `replayOpeningCut` returns the prepared inputs
+and checks any supplied response digests before computing admission and funding. Daily receipts omit the inputs.
 
 The evening scorecard refreshes after fees post. A late zero-fill replacement can use the following morning's
 latest exact flat reconciliation before 09:30 New York time. The original session bounds still determine orders
@@ -546,7 +589,7 @@ chain; a changed boundary discards the unused responses and continues from the c
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and
-[history verification](src/simulation-reconciliation/broker-history.ts).
+[history verification](src/reconciliation/broker-history.ts).
 
 For a bounded, read-only fill cohort, run `psql -X -At` against the owning account database with
 `-v source_revision=<verified-deployed-SHA> -v start_at=<UTC> -v end_at=<UTC>` and

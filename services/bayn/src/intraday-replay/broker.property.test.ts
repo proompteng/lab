@@ -4,13 +4,14 @@ import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
 import { OrderStatus } from '../broker/alpaca/model'
+import { MutationFailure } from '../broker/alpaca-mutations/model'
 import { checkAsyncProperty } from '../testing/property-test-support'
 import { utcInstantFromEpochMillis } from '../time'
 import { makeReplayBroker } from './broker'
 import { dayBrokerConfig, dayOrder, quote, start } from './day-order.test-support'
 import { driveReplaySession } from './session'
 
-test('property: DAY partial fills conserve the account across quote retries, cancellation and restart', async () => {
+test('property: DAY partial fills conserve the account across quote and order retries, cancellation and restart', async () => {
   await checkAsyncProperty(
     'day-order-lifetime',
     fc.asyncProperty(
@@ -60,6 +61,13 @@ test('property: DAY partial fills conserve the account across quote retries, can
                   ...config,
                   restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
                 })
+                expect(yield* broker.snapshot).toEqual(beforeRetry)
+                const retried = yield* broker.mutation.submit(order)
+                expect(retried.order.brokerOrderId).toBe(submitted.order.brokerOrderId)
+                const conflict = yield* Effect.result(
+                  broker.mutation.submit(dayOrder(broker.accountId, input.quantity + 1)),
+                )
+                expect(conflict).toMatchObject({ _tag: 'Failure', failure: { failure: MutationFailure.Rejected } })
                 expect(yield* broker.snapshot).toEqual(beforeRetry)
               }
             }

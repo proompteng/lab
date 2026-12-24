@@ -1,3 +1,6 @@
+import { isJevProtocolV59, isXenonProtocol } from '../jev/protocol-features'
+import { isXenonDecisionOrGraceMinute } from '../jev/xenon-signals'
+import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { Effect, Option, Schema } from 'effect'
 
@@ -13,6 +16,8 @@ import { prepareJevDecisionEvidence, prepareRestoredJevDecisionEvidence } from '
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV56Document,
   candidateJevProtocolV55Document,
   candidateJevProtocolV54Document,
   defaultJevProtocolDocument,
@@ -33,6 +38,7 @@ import { readEquityShortEligibility } from '../execution/equity-short'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { BrokerRead } from '../broker/alpaca/model'
 import { equityClockSession } from '../equity-hours'
+import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
 import { withObservedStage } from '../telemetry'
 
 export interface EntryObservationContext {
@@ -108,7 +114,9 @@ export const observeChartEntry = (
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead
     >(
-      context.observation,
+      isXenonProtocol(context.observation.protocol)
+        ? { ...context.observation, xenonHistory: yield* loadXenonHistory(context.sessionDate) }
+        : context.observation,
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
@@ -190,7 +198,10 @@ export const observeNativeAlphaEntry = (
           loadSnapshot: currentUtcInstant.pipe(
             Effect.flatMap((observedAt) => context.loadSnapshot({ ...query, observedAt })),
           ),
-          ...(equityClockSession(context.observedAt) === 'regular'
+          ...(equityClockSession(
+            context.observedAt,
+            regularEquitySessionCloseAt(context.calendar, context.sessionDate),
+          ) === 'regular'
             ? {
                 loadEligibility: observeEntryEligibility(query.candidateSymbols ?? []),
               }
@@ -209,6 +220,28 @@ export const observeNativeAlphaEntry = (
       message: 'Native alpha observation requires its explicit alpha runtime',
     }),
   )
+}
+
+/**
+ * Mirrors the exact completed-minute gate in `xenonOrders` (src/jev/xenon-signals.ts):
+ * v58 Xenon can only emit entries on completed minutes 1 (09:32 ET), 29 (10:00 ET),
+ * and `p2MidEntryMinute` (180 = 12:31 ET) when the session has enough time before flatten.
+ * Session v59 also admits rolling checkpoints with two minutes of grace. Fails safe to `true`
+ * for non-Xenon protocols or whenever the completed minute cannot be verified against the regular session.
+ */
+export const isXenonEntryEligibilityRequired = (
+  context: Pick<EntryObservationContext, 'calendar' | 'sessionDate' | 'query' | 'observation'>,
+): boolean => {
+  if (!isXenonProtocol(context.observation.protocol)) return true
+  if (isContinuousMarket(context.calendar)) return true
+  const session = regularEquitySessions(context.calendar).find((day) => day.date === context.sessionDate)
+  if (session === undefined || session.openAt !== context.query.rangeStartAt) return true
+  const open = Date.parse(session.openAt)
+  const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
+  const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
+  if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
+  const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
+  return isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes)
 }
 
 const chartEntryEligibility = (context: EntryObservationContext) =>
@@ -289,7 +322,10 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV55Document.schemaVersion ||
+  return isXenonProtocol(context.strategy.definition.parameters) ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV57Document.schemaVersion ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV56Document.schemaVersion ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV55Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV54Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV53Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV52Document.schemaVersion ||
@@ -301,7 +337,10 @@ export const observeNativeEntry: EntryObservation = (context) => {
             currentUtcInstant.pipe(Effect.flatMap((observedAt) => context.loadSnapshot({ ...query, observedAt }))),
         },
         JevBatchPlanVersion.V8,
-        context.query.feed === 'iex' && equityClockSession(context.observedAt) === 'regular'
+        context.query.feed === 'iex' &&
+          equityClockSession(context.observedAt, regularEquitySessionCloseAt(context.calendar, context.sessionDate)) ===
+            'regular' &&
+          isXenonEntryEligibilityRequired(context)
           ? chartEntryEligibility(context)
           : undefined,
       )

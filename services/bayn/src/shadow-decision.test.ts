@@ -41,7 +41,11 @@ import { Reactivity } from 'effect/reactivity'
 import type { Statement } from 'effect/sql/Statement'
 import { CycleStore } from './cycle/store/model'
 import { CycleStoreLive, makeCycleStore, withWriterFenceCycleStore } from './cycle/store/postgres'
-import { makeCycleQueries } from './cycle/store/queries'
+import {
+  makeCycleQueries,
+  maximumRetainedDecisionEntryBytes,
+  maximumRetainedDecisionTotalBytes,
+} from './cycle/store/queries'
 import { makeCycleBindingPrograms } from './cycle/store/binding-program'
 import { makeCycleMutationPrimitives, type CycleMutationPrimitives } from './cycle/store/mutations'
 import { decodeDecisionInput } from './cycle/store/rows'
@@ -83,7 +87,7 @@ import { canonicalHashV1Result, sha256 } from './hash'
 import { CycleDecisionRow } from './forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from './forward-performance/postgres/projection'
 import { IntradaySnapshotPurpose } from './market-data/intraday/model'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { BrokerMode, Gate, PolicySchema, Reason, evaluate, type Policy, StateSchema } from './risk'
 import { strictParseOptions } from './schemas'
 import {
@@ -1161,12 +1165,12 @@ describe('intraday shadow decision', () => {
       const baseJson = JSON.stringify(base)
       const accountCopies = baseJson.split(accountId).length - 1
       expect(accountCopies).toBeGreaterThan(0)
-      const targetBytes = 8 * 1024 * 1024 + (retained ? -512 : 512)
+      const targetBytes = maximumRetainedDecisionEntryBytes + (retained ? -512 : 512)
       const accountLength = Math.floor((targetBytes - Buffer.byteLength(baseJson)) / accountCopies) + accountId.length
       const document = await Effect.runPromise(
         buildObserveShadowDecision(fixture({}, false, 'a'.repeat(accountLength))),
       )
-      expect(Buffer.byteLength(JSON.stringify(document)) <= 8 * 1024 * 1024).toBe(retained)
+      expect(Buffer.byteLength(JSON.stringify(document)) <= maximumRetainedDecisionEntryBytes).toBe(retained)
       const digest = sha256(JSON.stringify(document))
       for (const seeded of [false, true]) {
         await Effect.runPromise(
@@ -1208,6 +1212,122 @@ describe('intraday shadow decision', () => {
     },
     30_000,
   )
+
+  test('decision retention keeps concurrent cycles warm and enforces the total byte ceiling via LRU eviction', async () => {
+    const docA = await Effect.runPromise(buildObserveShadowDecision(fixture({}, false, 'a'.repeat(64))))
+    const docB = await Effect.runPromise(buildObserveShadowDecision(fixture({}, false, 'b'.repeat(64))))
+    const docByCycle = new Map([
+      [docA.bindings.cycleId, docA],
+      [docB.bindings.cycleId, docB],
+    ])
+    const digestByCycle = new Map([
+      [docA.bindings.cycleId, sha256(JSON.stringify(docA))],
+      [docB.bindings.cycleId, sha256(JSON.stringify(docB))],
+    ])
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* mockDecisionSql
+          const tupleMatchesSent: boolean[] = []
+          const sql = new Proxy(client, {
+            apply(target, receiver, args) {
+              const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+              const [query, parameters] = statement.compile()
+              if (query === 'clock_timestamp()') return statement
+              const cycleId = String(parameters.at(-3))
+              const tupleEnabled = parameters[1] === true
+              tupleMatchesSent.push(tupleEnabled)
+              const doc = docByCycle.get(cycleId)!
+              return Effect.succeed([
+                {
+                  document: tupleEnabled ? null : doc,
+                  matches_retained_document: tupleEnabled,
+                  document_digest: digestByCycle.get(cycleId)!,
+                  decision_hash: doc.contentHash,
+                  tuple_version: `1:1:(0,1):${cycleId === docA.bindings.cycleId ? 1 : 2}:0`,
+                  execution_completion_evidence_matches: false,
+                  execution_generation_is_superseded: false,
+                },
+              ])
+            },
+          })
+          const queries = makeCycleQueries(sql)
+          // Seed both concurrent cycles, then alternate reads: every repeat must hit the tuple guard.
+          yield* queries.selectDecisionDocuments(docA.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(docB.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(docA.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(docB.bindings.cycleId)
+          expect(tupleMatchesSent).toEqual([false, false, true, true])
+        }),
+      ).pipe(Effect.provide(Reactivity.layer)),
+    )
+
+    // Verify total-byte LRU eviction: three ~12 MiB entries exceed the 32 MiB budget and evict the oldest.
+    const makeLargeDoc = async (tag: string) => {
+      const base = await Effect.runPromise(buildObserveShadowDecision(fixture({}, false, tag)))
+      const baseJson = JSON.stringify(base)
+      const copies = baseJson.split(tag).length - 1
+      const targetBytes = 12 * 1024 * 1024
+      const accountLength = Math.floor((targetBytes - Buffer.byteLength(baseJson)) / copies) + tag.length
+      return Effect.runPromise(
+        buildObserveShadowDecision(
+          fixture({}, false, tag.repeat(Math.ceil(accountLength / tag.length)).slice(0, accountLength)),
+        ),
+      )
+    }
+    const large1 = await makeLargeDoc('x'.repeat(16))
+    const large2 = await makeLargeDoc('y'.repeat(16))
+    const large3 = await makeLargeDoc('z'.repeat(16))
+    expect(
+      Buffer.byteLength(JSON.stringify(large1)) +
+        Buffer.byteLength(JSON.stringify(large2)) +
+        Buffer.byteLength(JSON.stringify(large3)),
+    ).toBeGreaterThan(maximumRetainedDecisionTotalBytes)
+    const largeDocs = new Map([
+      [large1.bindings.cycleId, large1],
+      [large2.bindings.cycleId, large2],
+      [large3.bindings.cycleId, large3],
+    ])
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* mockDecisionSql
+          const tupleMatchesSent: boolean[] = []
+          const sql = new Proxy(client, {
+            apply(target, receiver, args) {
+              const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+              const [query, parameters] = statement.compile()
+              if (query === 'clock_timestamp()') return statement
+              const cycleId = String(parameters.at(-3))
+              const tupleEnabled = parameters[1] === true
+              tupleMatchesSent.push(tupleEnabled)
+              const doc = largeDocs.get(cycleId)!
+              return Effect.succeed([
+                {
+                  document: tupleEnabled ? null : doc,
+                  matches_retained_document: tupleEnabled,
+                  document_digest: sha256(cycleId),
+                  decision_hash: doc.contentHash,
+                  tuple_version: '1:1:(0,1):1:0',
+                  execution_completion_evidence_matches: false,
+                  execution_generation_is_superseded: false,
+                },
+              ])
+            },
+          })
+          const queries = makeCycleQueries(sql)
+          yield* queries.selectDecisionDocuments(large1.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(large2.bindings.cycleId)
+          // Refresh large1, then insert large3 -> large2 (LRU) must be evicted while large1 stays retained.
+          yield* queries.selectDecisionDocuments(large1.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(large3.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(large1.bindings.cycleId)
+          yield* queries.selectDecisionDocuments(large2.bindings.cycleId)
+          expect(tupleMatchesSent).toEqual([false, false, true, false, true, false])
+        }),
+      ).pipe(Effect.provide(Reactivity.layer)),
+    )
+  }, 60_000)
 
   test('decision receipt preserves query failures, defects, cancellation and duplicate guards', async () => {
     const document = await retainedObservationFixture()

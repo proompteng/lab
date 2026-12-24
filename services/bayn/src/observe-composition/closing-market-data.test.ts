@@ -74,7 +74,7 @@ import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { OperationalError, retryableOperationalError } from '../errors'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { type ReconciliationPassResult } from '../reconciler'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeJevMarketTestSnapshot as makeIntradayMomentumTestSnapshot } from '../testing/jev-market-fixture'
@@ -565,7 +565,7 @@ describe('closing market-data fallback boundaries', () => {
                 },
               })
             expect(yield* advance(orders)).toMatchObject({ _tag: 'PostMutationReconciliation' })
-            expect(cancels).toEqual(['googl-stop'])
+            expect(cancels).toEqual(['googl-profit'])
             expect(yield* advance([])).toEqual({ _tag: 'Ready' })
             expect(quoteReads).toBe(0)
           }).pipe(
@@ -884,6 +884,7 @@ describe('closing market-data fallback boundaries', () => {
     'pending-stop-nonprofit',
     'pending-at-holding',
     'partial-at-holding',
+    'pending-holding-crossed-during-quote',
   ] as const)('profit close preserves its price and mandatory exits: %s', async (scenario) => {
     const request = await fixture()
     const entry = request.entryDocument.strategyDecision
@@ -1116,7 +1117,8 @@ describe('closing market-data fallback boundaries', () => {
       const stopMarket: IntradayMarketDataService = marketWith((pricing) =>
         Effect.suspend(() => {
           marketReads += 1
-          if (scenario === 'pending-stop-unavailable') return Effect.fail(marketFailure)
+          if (scenario === 'pending-stop-unavailable' || scenario === 'pending-holding-crossed-during-quote')
+            return Effect.fail(marketFailure)
           if (scenario === 'pending-stop-error')
             return Effect.fail(
               new OperationalError({
@@ -1158,7 +1160,9 @@ describe('closing market-data fallback boundaries', () => {
             now: Effect.sync(() =>
               scenario === 'pending-stop-stale' && marketReads > 0
                 ? new Date(Date.parse(checkAt) + native.protocol.maximumQuoteAgeMs + 1).toISOString()
-                : checkAt,
+                : scenario === 'pending-holding-crossed-during-quote' && marketReads > 0
+                  ? new Date(Date.parse(buildAt) + 1_500).toISOString()
+                  : checkAt,
             ),
             restrictAuthority: unused,
             readFacts: () =>
@@ -1201,6 +1205,10 @@ describe('closing market-data fallback boundaries', () => {
         continue
       }
       const step = Result.getOrThrow(outcome)
+      const expectedCancelAt =
+        scenario === 'pending-holding-crossed-during-quote'
+          ? new Date(Date.parse(buildAt) + 1_500).toISOString()
+          : checkAt
       expect(step).toEqual(
         [
           'pending-before-holding',
@@ -1210,7 +1218,7 @@ describe('closing market-data fallback boundaries', () => {
           'pending-stop-nonprofit',
         ].includes(scenario)
           ? { _tag: 'Wait', observedAt: checkAt, waitReason: 'intent-nonterminal' }
-          : { _tag: 'Execute', action: 'CANCEL', intentId: intent.intentId, observedAt: checkAt },
+          : { _tag: 'Execute', action: 'CANCEL', intentId: intent.intentId, observedAt: expectedCancelAt },
       )
       expect(marketReads).toBe(
         [

@@ -1,14 +1,12 @@
 import { Effect, Schema } from 'effect'
 
-import {
-  BrokerRead,
-  AccountStatus as BrokerAccountStatus,
-  AssetClass,
-  AssetReadPurpose,
-  AssetStatus,
-} from '../broker/alpaca/model'
+import { entryAssetCooldownFor } from '../broker/alpaca/http'
+import { BrokerRead, AssetClass, AssetReadPurpose, AssetStatus } from '../broker/alpaca/model'
+import { alpacaAccountStatusToContract } from '../broker/alpaca/wire-adapters'
+import { AccountStatus } from './contracts'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { parseUtcMillis } from '../time'
 
 export const EquityShortEligibilitySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.equity-short-eligibility.v1'),
@@ -39,7 +37,8 @@ export const equityShortIsEligible = (
   maximumAgeMs = 15_000,
 ): boolean => {
   if (observation === undefined || observation.accountId !== accountId || observation.symbol !== symbol) return false
-  const now = Date.parse(at)
+  const now = parseUtcMillis(at)
+  if (now === undefined) return false
   return (
     observation.accountActive &&
     observation.shortingEnabled === true &&
@@ -50,29 +49,53 @@ export const equityShortIsEligible = (
     observation.shortable === true &&
     observation.easyToBorrow === true &&
     [observation.accountObservedAt, observation.configurationObservedAt, observation.assetObservedAt].every((value) => {
-      const age = now - Date.parse(value)
+      const valueMs = parseUtcMillis(value)
+      if (valueMs === undefined) return false
+      const age = now - valueMs
       return age >= 0 && age < maximumAgeMs
     })
   )
 }
+
+export const equityShortAssetReadConcurrency = 32
 
 /** Fresh broker reads; never reuse a historical asset observation as a locate or future borrow guarantee. */
 export const readEquityShortEligibility = (symbols: readonly string[]) =>
   Effect.gen(function* () {
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
-    // An asset cooldown should stop entry eligibility before it spends the shared account quota.
-    const assets = yield* Effect.forEach(
+    const readAssets = Effect.forEach(
       symbols,
       (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
       {
-        concurrency: 8,
+        concurrency: equityShortAssetReadConcurrency,
       },
     )
-    const common = yield* Effect.all(
-      { account: fresh.account, configuration: fresh.accountConfiguration },
-      { concurrency: 2 },
-    )
+    const cooldown = entryAssetCooldownFor(read)
+    const { assets, account, configuration } =
+      symbols.length > 0 && cooldown !== undefined
+        ? yield* cooldown.pipe(
+            Effect.andThen(
+              Effect.all(
+                {
+                  assets: readAssets,
+                  account: fresh.account,
+                  configuration: fresh.accountConfiguration,
+                },
+                { concurrency: 3 },
+              ),
+            ),
+          )
+        : yield* Effect.gen(function* () {
+            // An asset cooldown should stop entry eligibility before it spends the shared account quota.
+            const assets = yield* readAssets
+            const common = yield* Effect.all(
+              { account: fresh.account, configuration: fresh.accountConfiguration },
+              { concurrency: 2 },
+            )
+            return { assets, account: common.account, configuration: common.configuration }
+          })
+    const common = { account, configuration }
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
       yield* Effect.forEach(assets, (asset) =>
@@ -90,7 +113,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
               configurationObservedAt: common.configuration.value.observedAt,
               assetObservedAt: a.observedAt,
               accountActive:
-                common.account.value.status === BrokerAccountStatus.Active &&
+                alpacaAccountStatusToContract(common.account.value.status) === AccountStatus.Active &&
                 !common.account.value.accountBlocked &&
                 !common.account.value.tradingBlocked &&
                 !common.account.value.tradeSuspendedByUser,

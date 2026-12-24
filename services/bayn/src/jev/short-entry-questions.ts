@@ -3,18 +3,12 @@ import { BigDecimal, Result, Schema } from 'effect'
 import { prepareJevRequest, JevContractError } from './contract'
 import { canonicalHashV1Result } from '../hash'
 import { makeEntryJudgmentRequest } from './entry-questions'
+import { shortQuestionNames } from './entry-question-shared'
 import type { NativeEntryProposal } from './native-entry-proposal'
 import { isLongEntryProposal, isShortEntryProposal } from './native-entry-proposal'
 import { ShortEntrySetup } from './short-entry'
 
-export const shortQuestionNames = (setup: ShortEntrySetup) => {
-  const name = setup === ShortEntrySetup.ResistanceRejection ? 'resistance_rejection' : 'base_breakdown'
-  return {
-    setup: `equity_${name}_confirmed`,
-    stop: `equity_${name}_stop_invalidates`,
-    obstruction: `equity_${name}_target_obstructed`,
-  }
-}
+export { shortQuestionNames } from './entry-question-shared'
 export const shortEntryJudgmentPolicy = {
   stateDefinition: 'bayn.jev-long-short-proposal-evidence.v1',
   openingPolicy: 'regular-session-whole-share-easy-to-borrow-bracket-with-150-percent-collateral',

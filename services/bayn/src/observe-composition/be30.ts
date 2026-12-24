@@ -1,7 +1,13 @@
 import { Duration, Effect, Option, Result } from 'effect'
 
-import { OrderStatus, OrderType, PositionSide } from '../broker/alpaca/model'
+import { PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import {
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  contractOrderStatusToAlpaca,
+  isAlpacaWorkingLegStatus,
+} from '../broker/alpaca/wire-adapters'
 import type { AutonomousCycle } from '../cycle/model'
 import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
@@ -9,7 +15,8 @@ import {
   isBracketProtection,
   isEquityShortProtection,
   isStopProtection,
-  OrderStatus as EntryStatus,
+  OrderStatus,
+  OrderType,
 } from '../execution/contracts'
 import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
@@ -21,11 +28,34 @@ import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { intradayInstantNanos } from '../market-data/intraday/time'
-import type { ReconciledProtectionGroup } from '../simulation-reconciliation/broker-reconciler-model'
+import type { ReconciledProtectionGroup } from '../reconciliation/broker-reconciler-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import type { PostMutationReconciliation } from './model'
+
+export type Be30EvaluationOutcome =
+  | {
+      readonly _tag: 'NotTriggered'
+      readonly reason: 'ineligible-group' | 'ineligible-orders' | 'window-not-ready' | 'below-threshold'
+    }
+  | {
+      readonly _tag: 'StaleQuote'
+      readonly reason: 'stale-protection-observation' | 'excursion-unavailable' | 'stale-quote'
+    }
+  | {
+      readonly _tag: 'Expired'
+      readonly reason: 'expired-before-plan' | 'expired-before-dispatch'
+    }
+  | {
+      readonly _tag: 'Aborted'
+      readonly intentId: string
+      readonly requestHash: string
+    }
+  | {
+      readonly _tag: 'Triggered'
+      readonly reconciliation: PostMutationReconciliation
+    }
 
 const minute = 60_000_000_000n
 export const firstFullMinute = (at: string) => Number((intradayInstantNanos(at) + minute - 1n) / minute) * 60_000
@@ -53,13 +83,14 @@ export const advanceBe30 = (input: {
       isStopProtection(protection) ||
       !portfolio.protectionIntentIds.includes(intentId) ||
       Result.isFailure(verifyProtectionGroup(parent, group))
-    )
-      return
+    ) {
+      return { _tag: 'NotTriggered', reason: 'ineligible-group' } as const
+    }
     const short = isEquityShortProtection(protection)
     const profit = isBracketProtection(protection)
-      ? parent.legs?.find((leg) => leg.orderType === OrderType.Limit)
+      ? parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
       : parent
-    const stop = parent.legs?.find((leg) => leg.orderType === OrderType.StopLimit)
+    const stop = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
     const state = portfolio.brokerState
     const position = state.positions.find((p) => p.symbol === symbol)
     const fills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
@@ -70,7 +101,7 @@ export const advanceBe30 = (input: {
       last === undefined ||
       stop === undefined ||
       profit === undefined ||
-      ![stop, profit].every((leg) => [OrderStatus.New, OrderStatus.Held, OrderStatus.Accepted].includes(leg.status)) ||
+      ![stop, profit].every((leg) => isAlpacaWorkingLegStatus(leg.status)) ||
       profit.replaces !== undefined ||
       stop.replaces !== undefined ||
       stop.replacedBy !== undefined ||
@@ -79,19 +110,23 @@ export const advanceBe30 = (input: {
       profit.quantityAtoms !== group.quantityAtoms ||
       stop.filledQuantityAtoms !== '0' ||
       profit.filledQuantityAtoms !== '0' ||
-      entry?.status !== EntryStatus.Filled ||
+      entry?.status !== OrderStatus.Filled ||
       entry.filledQuantityAtoms !== group.quantityAtoms ||
       entry.quantityAtoms !== group.quantityAtoms ||
       fills.some((fill) => fill.brokerOrderId !== entry.brokerOrderId) ||
       (isBracketProtection(protection) &&
-        (entry.brokerOrderId !== parent.brokerOrderId || parent.status !== OrderStatus.Filled)) ||
+        (entry.brokerOrderId !== parent.brokerOrderId ||
+          alpacaOrderStatusToContract(parent.status) !== OrderStatus.Filled)) ||
       BigInt(position.quantityAtoms) !== (short ? -1n : 1n) * BigInt(group.quantityAtoms)
-    )
-      return
+    ) {
+      return { _tag: 'NotTriggered', reason: 'ineligible-orders' } as const
+    }
 
     const start = firstFullMinute(last.occurredAt)
     const end = Math.floor(Date.parse(observedAt) / 60_000) * 60_000
-    if (end <= start || end === Date.parse(observedAt)) return
+    if (end <= start || end === Date.parse(observedAt)) {
+      return { _tag: 'NotTriggered', reason: 'window-not-ready' } as const
+    }
     const query = yield* Effect.fromResult(
       jevPricingQuery(
         cycle,
@@ -105,7 +140,9 @@ export const advanceBe30 = (input: {
     const asOf = intradayInstantNanos(observedAt)
     const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
     const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
-    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
+    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) {
+      return { _tag: 'StaleQuote', reason: 'stale-protection-observation' } as const
+    }
     const allowSparseBars = isJevProtocolV52OrNewer(protocol)
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
@@ -143,8 +180,9 @@ export const advanceBe30 = (input: {
       excursion.manifest.rangeStartAt !== utcInstantFromEpochMillis(start) ||
       excursion.manifest.feed !== 'iex' ||
       !barsValid
-    )
-      return
+    ) {
+      return { _tag: 'StaleQuote', reason: 'excursion-unavailable' } as const
+    }
 
     const price = BigInt(position.averageEntryPriceMicros)
     const bars = yield* Effect.forEach(excursion.bars, (bar) =>
@@ -171,7 +209,9 @@ export const advanceBe30 = (input: {
         hold.evidence.source,
       ),
     )
-    if (!fresh(intradayInstantNanos(quote.eventAt))) return
+    if (!fresh(intradayInstantNanos(quote.eventAt))) {
+      return { _tag: 'StaleQuote', reason: 'stale-quote' } as const
+    }
     const quantity = BigInt(group.quantityAtoms)
     const validUntil = utcInstantFromEpochMillis(
       Math.min(
@@ -180,7 +220,9 @@ export const advanceBe30 = (input: {
         Date.parse(group.parent.evidence.observedAt) + be30Config.maxQuoteAgeMs,
       ),
     )
-    if ((yield* currentUtcInstant) >= validUntil) return
+    if ((yield* currentUtcInstant) >= validUntil) {
+      return { _tag: 'Expired', reason: 'expired-before-plan' } as const
+    }
     const command = yield* Effect.fromResult(
       makeBe30Command(
         {
@@ -204,7 +246,7 @@ export const advanceBe30 = (input: {
           entry: {
             filledAt: last.occurredAt,
             priceMicros: price,
-            status: OrderStatus.Filled,
+            status: contractOrderStatusToAlpaca(OrderStatus.Filled),
             orderedQuantityAtoms: quantity,
             filledQuantityAtoms: quantity,
           },
@@ -236,9 +278,13 @@ export const advanceBe30 = (input: {
         be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
       ),
     )
-    if (command === null) return
+    if (command === null) {
+      return { _tag: 'NotTriggered', reason: 'below-threshold' } as const
+    }
     const now = yield* currentUtcInstant
-    if (now >= validUntil) return
+    if (now >= validUntil) {
+      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
+    }
     const outcome = yield* input.replace({
       config: be30ConfigForProtocol(protocol),
       be30: command,
@@ -264,12 +310,22 @@ export const advanceBe30 = (input: {
         outcome: outcome._tag,
       }),
     )
-    if (outcome._tag === 'Aborted') return
+    if (outcome._tag === 'Aborted') {
+      return { _tag: 'Aborted', intentId, requestHash: command.requestHash } as const
+    }
     return {
-      _tag: 'PostMutationReconciliation',
-      cycle,
-      observedAt: now,
-      delayMs: 0,
-      logContext: { cycleId: cycle.identity.cycleId, intentId, mutationAction: 'REPLACE_STOP', mutationPhase: 'CLOSE' },
-    } satisfies PostMutationReconciliation
+      _tag: 'Triggered',
+      reconciliation: {
+        _tag: 'PostMutationReconciliation',
+        cycle,
+        observedAt: now,
+        delayMs: 0,
+        logContext: {
+          cycleId: cycle.identity.cycleId,
+          intentId,
+          mutationAction: 'REPLACE_STOP',
+          mutationPhase: 'CLOSE',
+        },
+      } satisfies PostMutationReconciliation,
+    } as const
   })

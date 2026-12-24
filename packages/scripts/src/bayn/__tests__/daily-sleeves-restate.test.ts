@@ -47,7 +47,26 @@ const secretRefs = (container: Container) =>
     ),
   )
 
-test('daily sleeves and scorecard run on Restate with legacy CronJobs and receipts PVC removed', () => {
+test('retired legacy PVC manifests are removed after verified cold archival', () => {
+  const manifest = readFileSync(
+    resolve(baynDir, '../../../services/bayn/tools/operations/legacy-db-and-pvc-archive-2026-12-22.sha256'),
+    'utf8',
+  )
+  expect(manifest).toContain('1296f3363664ecaaaac3299624d0bc744f4a79b63fc6a7a5bc5890c8e7db296f')
+  for (const retired of ['retained-daily-sleeve-receipts.yaml', 'opencode-retained-state.yaml']) {
+    expect(kustomization.resources).not.toContain(retired)
+    expect(existsSync(resolve(baynDir, retired))).toBe(false)
+  }
+  for (const resource of kustomization.resources) {
+    if (resource.endsWith('.yaml')) {
+      const content = readManifest(resource)
+      expect(content).not.toContain('bayn-macro-daily-sleeves-receipts')
+      expect(content).not.toContain('bayn-opencode-state')
+    }
+  }
+})
+
+test('daily sleeves and scorecard run on Restate without legacy CronJobs or storage mounts', () => {
   expect(kustomization.resources).toContain('daily-sleeves-worker.yaml')
   expect(kustomization.resources).toContain('daily-sleeves-networkpolicy.yaml')
   for (const removed of [
@@ -57,7 +76,6 @@ test('daily sleeves and scorecard run on Restate with legacy CronJobs and receip
     'macro-daily-sleeves-receipts.yaml',
     'alpaca-macro-core-sealedsecret.yaml',
     'alpaca-macro-canary-sealedsecret.yaml',
-    'retained-daily-sleeve-receipts.yaml',
   ]) {
     expect(kustomization.resources).not.toContain(removed)
     expect(existsSync(resolve(baynDir, removed))).toBe(false)

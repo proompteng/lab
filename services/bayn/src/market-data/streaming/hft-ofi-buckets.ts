@@ -10,6 +10,7 @@ import {
   type HftOfiSide,
   type HftOfiTradeBucket,
 } from '../../jev/hft-ofi-gate'
+import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
 import { quantityFromNumber, quantityScale } from '../../quantity'
 import { isUtcSourceTimestamp, PositiveIntegerSchema, SymbolSchema } from '../../schemas'
 import type { IntradayQuote, IntradayTrade } from '../intraday/model'
@@ -87,6 +88,9 @@ export interface InternalHftOfiTradeBucket {
   readonly volumeAtoms: string
   readonly uptickVolumeAtoms: string
   readonly downtickVolumeAtoms: string
+  readonly highPriceMicros: string
+  readonly lowPriceMicros: string
+  readonly closePriceMicros: string
   readonly tradeCount: number
   readonly maxAvailableAtMs: number
 }
@@ -428,23 +432,32 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
 
   let nextBuckets: readonly InternalHftOfiTradeBucket[]
   if (tail !== undefined && tail.bucketStartNanos === bucketStartNanosText) {
+    const prevHigh = BigInt(tail.highPriceMicros)
+    const prevLow = BigInt(tail.lowPriceMicros)
     const updatedTail: InternalHftOfiTradeBucket = {
       bucketStartNanos: tail.bucketStartNanos,
       bucketStartAt: tail.bucketStartAt,
       volumeAtoms: (BigInt(tail.volumeAtoms) + tick.sizeAtoms).toString(),
       uptickVolumeAtoms: (BigInt(tail.uptickVolumeAtoms) + uptickAtoms).toString(),
       downtickVolumeAtoms: (BigInt(tail.downtickVolumeAtoms) + downtickAtoms).toString(),
+      highPriceMicros: (tick.priceMicros > prevHigh ? tick.priceMicros : prevHigh).toString(),
+      lowPriceMicros: (tick.priceMicros < prevLow ? tick.priceMicros : prevLow).toString(),
+      closePriceMicros: tick.priceMicros.toString(),
       tradeCount: tail.tradeCount + 1,
       maxAvailableAtMs: Math.max(tail.maxAvailableAtMs, tick.availableAtMs),
     }
     nextBuckets = replaceTailBucket(prevBuckets, updatedTail)
   } else {
+    const priceText = tick.priceMicros.toString()
     const opened: InternalHftOfiTradeBucket = {
       bucketStartNanos: bucketStartNanosText,
       bucketStartAt: formatBucketStartAt(bucketStartNanos),
       volumeAtoms: tick.sizeAtoms.toString(),
       uptickVolumeAtoms: uptickAtoms.toString(),
       downtickVolumeAtoms: downtickAtoms.toString(),
+      highPriceMicros: priceText,
+      lowPriceMicros: priceText,
+      closePriceMicros: priceText,
       tradeCount: 1,
       maxAvailableAtMs: tick.availableAtMs,
     }
@@ -587,6 +600,42 @@ export const selectCompletedHftOfiTradeBuckets = (
     })
   }
   return out
+}
+
+/**
+ * Select the most recent strictly completed 5s trade OHLC range bucket prior to `evaluatedAt`
+ * (and no older than `maximumAgeMs`, default 30s) retained before streaming latest-trade compaction.
+ */
+export const selectTrailingCompleted5sTradeRange = (
+  state: HftOfiProjection,
+  symbol: string,
+  evaluatedAt: string,
+  options?: ReadHftOfiBucketsOptions & { readonly maximumAgeMs?: number },
+): Trailing5sTradeBucket | undefined => {
+  if (!isSymbol(symbol) || !isUtcSourceTimestamp(evaluatedAt) || !hasValidBucketOptions(state, options)) {
+    return undefined
+  }
+  const symbolState = state.trades.get(symbol)
+  if (symbolState === undefined || symbolState.buckets.length === 0) return undefined
+  const evaluatedAtNanos = intradayInstantNanos(evaluatedAt)
+  const bucketDurationNanos = millisecondsAsNanos(state.bucketDurationMs)
+  const maximumAgeNanos = millisecondsAsNanos(options?.maximumAgeMs ?? 30_000)
+  const observedAtMs = options?.observedAtMs
+  for (let index = symbolState.buckets.length - 1; index >= 0; index -= 1) {
+    const bucket = symbolState.buckets[index]!
+    const bucketEndNanos = BigInt(bucket.bucketStartNanos) + bucketDurationNanos
+    if (bucketEndNanos > evaluatedAtNanos) continue
+    if (evaluatedAtNanos - bucketEndNanos > maximumAgeNanos) break
+    if (observedAtMs !== undefined && bucket.maxAvailableAtMs > observedAtMs) continue
+    if (bucket.tradeCount < 1) continue
+    return {
+      highPriceMicros: bucket.highPriceMicros,
+      lowPriceMicros: bucket.lowPriceMicros,
+      closePriceMicros: bucket.closePriceMicros,
+      tradeCount: bucket.tradeCount,
+    }
+  }
+  return undefined
 }
 
 /** Read strictly completed quote and trade buckets for a symbol at `evaluatedAt`. */

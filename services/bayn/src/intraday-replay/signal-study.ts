@@ -40,6 +40,7 @@ import { replayQuoteRejection } from './broker-execution-evidence'
 import { simulateIntradayReplayExecution, replayInstrument, ReplayInstrumentsSchema } from './execution-core'
 import { applyReplayFill, createReplayLedger, type EconomicReplayFill } from './ledger'
 import { BacktestSourceManifestSchema, openBacktestSource, type BacktestSourceReceipt } from './source'
+import { compareCodePoint } from '../compare'
 
 export enum SignalScreenRule {
   Jev = 'JEV',
@@ -151,7 +152,10 @@ export const prepareSignalStudyBatch = (input: unknown) =>
       const liquid = quote.bidSize > 0 && quote.askSize > 0 && metrics.spreadBps <= t.spreadBps
       const inference = inferences.find((entry) => entry.symbol === candidate.symbol)?.inference
       const evaluation =
-        inference?.handoff.disposition.status === 'READY' && inference.jev.status === 'RECEIVED'
+        inference !== undefined &&
+        inference.handoff.schemaVersion !== 'bayn.entry-handoff.v6' &&
+        inference.handoff.disposition.status === 'READY' &&
+        inference.jev.status === 'RECEIVED'
           ? yield* evaluateSupportedEntryProposals({
               proposals: inference.handoff.disposition.evaluation.proposals,
               verifiedRequest: inference.handoff.disposition.jevRequest,
@@ -195,7 +199,7 @@ export const prepareSignalStudyBatch = (input: unknown) =>
     signals.sort((a, b) => {
       const order =
         a.excessReturn.numerator * b.excessReturn.denominator - b.excessReturn.numerator * a.excessReturn.denominator
-      return order === 0n ? a.symbol.localeCompare(b.symbol) : order > 0n ? -1 : 1
+      return order === 0n ? compareCodePoint(a.symbol, b.symbol) : order > 0n ? -1 : 1
     })
     return {
       observation: batch.observation,
@@ -290,7 +294,7 @@ export const summarizeSignalFactorOutcomes = (
             : resolved.reduce((total, outcome) => total + outcome.netExecutionReturnBps, 0) / resolved.length,
       }
     })
-    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+    .sort((a, b) => compareCodePoint(JSON.stringify(a), JSON.stringify(b)))
 }
 
 export const studyOrder = (input: {
@@ -633,7 +637,7 @@ export const runSignalStudy = (raw: unknown, arrivalsPath: string, receipt: Back
       yield* task.run
     }
     yield* source.finish
-    rows.sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.symbol.localeCompare(b.symbol))
+    rows.sort((a, b) => compareCodePoint(a.observedAt, b.observedAt) || compareCodePoint(a.symbol, b.symbol))
     const summary = Object.values(SignalScreenRule).map((rule) => {
       const selected = rows.filter((row) => row.selectedBy.includes(rule))
       const resolved = selected.flatMap((row) => (row.outcome.status === 'RESOLVED' ? [row.outcome] : []))

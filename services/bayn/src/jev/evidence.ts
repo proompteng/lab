@@ -2,7 +2,9 @@ import { Data, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { JevFailure } from './contract'
 import {
   EntryInferenceInputSchema,
@@ -92,45 +94,52 @@ export interface PreparedJevEvaluationRequest {
   readonly input: PreparedEntryInferenceSource
 }
 
-const preparedJevEvaluationRequests = new WeakSet<object>()
-const preparedEvaluationRequestsByRequest = new WeakMap<JevEvaluationRequest, PreparedJevEvaluationRequest>()
-const verifiedEvaluationReceipts = new WeakMap<
-  JevEvaluationReceipt,
-  { readonly requestId: string; readonly receipt: JevEvaluationReceipt }
->()
+const preparedJevEvaluationRequestFlag = createInternalFlag('bayn.jev.preparedJevEvaluationRequest')
+const preparedEvaluationRequestByRequestSlot = createInternalSlot<PreparedJevEvaluationRequest>(
+  'bayn.jev.preparedEvaluationRequestByRequest',
+)
+const verifiedEvaluationReceiptSlot = createInternalSlot<{
+  readonly requestId: string
+  readonly receipt: JevEvaluationReceipt
+}>('bayn.jev.verifiedEvaluationReceipt')
 
 export const isVerifiedJevEvaluationReceipt = (requestId: string, value: unknown): value is JevEvaluationReceipt => {
-  if (typeof value !== 'object' || value === null) return false
-  const record = verifiedEvaluationReceipts.get(value as JevEvaluationReceipt)
+  if (!isFrozenEvidence(value)) return false
+  const record = verifiedEvaluationReceiptSlot.get(value)
   return record !== undefined && record.receipt === value && record.requestId === requestId
 }
 
 export const isPreparedJevEvaluationRequest = (value: unknown): value is PreparedJevEvaluationRequest =>
-  typeof value === 'object' && value !== null && preparedJevEvaluationRequests.has(value)
+  preparedJevEvaluationRequestFlag.has(value)
 
 const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, prepared: PreparedEntryInferenceInput) =>
   Result.gen(function* () {
     const source = yield* preparedEntryInferenceSource(prepared)
+    const expiresAtMs = parseUtcMillis(material.expiresAt)
+    const observedAtMs = parseUtcMillis(material.observedAt)
     if (
       material.symbol !== source.input.chartSource.symbol ||
       source.input.chartSource.windowEndAt > material.observedAt ||
       source.requestHash !== material.requestHash ||
-      Date.parse(material.expiresAt) - Date.parse(material.observedAt) !== source.input.protocol.inferenceValidityMs
+      expiresAtMs === undefined ||
+      observedAtMs === undefined ||
+      expiresAtMs - observedAtMs !== source.input.protocol.inferenceValidityMs
     )
       return yield* invalid('Entry evaluation request has a mismatched source, hash or original validity interval')
-    const request = freezeEvidence({
+    const request: JevEvaluationRequest = {
       ...material,
       request: source.input,
       requestId: yield* canonicalHashV1Result(material),
-    })
-    const evaluation = Object.freeze({
+    }
+    const evaluation: PreparedJevEvaluationRequest = {
       [PreparedJevEvaluationRequestTypeId]: true,
       request,
       input: source,
-    } satisfies PreparedJevEvaluationRequest)
-    preparedJevEvaluationRequests.add(evaluation)
-    if (isFrozenEvidence(request)) preparedEvaluationRequestsByRequest.set(request, evaluation)
-    return evaluation
+    }
+    preparedJevEvaluationRequestFlag.mark(evaluation)
+    preparedEvaluationRequestByRequestSlot.attach(request, evaluation)
+    freezeEvidence(request)
+    return Object.freeze(evaluation)
   })
 
 const invalidRequest = () =>
@@ -160,8 +169,8 @@ export const makeJevEvaluationRequest = (input: unknown) =>
   }).pipe(Result.mapError(invalidRequest))
 
 export const decodePreparedJevEvaluationRequest = (input: unknown) => {
-  if (typeof input === 'object' && input !== null) {
-    const existing = preparedEvaluationRequestsByRequest.get(input as JevEvaluationRequest)
+  if (isFrozenEvidence(input)) {
+    const existing = preparedEvaluationRequestByRequestSlot.get(input)
     if (existing !== undefined && existing.request === input) return Result.succeed(existing)
   }
   return Result.gen(function* () {
@@ -225,7 +234,9 @@ const sealJevEvaluationReceipt = (
         ? material.outcome.completion
         : yield* (() => {
             const source = entrySource(request)
-            const preparedInput = prepared ?? preparedEvaluationRequestsByRequest.get(request)?.input
+            const preparedInput =
+              prepared ??
+              (isFrozenEvidence(request) ? preparedEvaluationRequestByRequestSlot.get(request)?.input : undefined)
             return preparedInput === undefined
               ? decodeEntryInferenceCompletion(source, material.outcome.completion)
               : decodePreparedEntryInferenceCompletion(source, preparedInput, material.outcome.completion)
@@ -233,8 +244,7 @@ const sealJevEvaluationReceipt = (
       if (
         completion.completedAt > material.completedAt ||
         completion.handoff.recordedAt < material.startedAt ||
-        (completion.handoff.disposition.status !== 'VISUAL_FAILED' &&
-          completion.handoff.disposition.status !== 'SOURCE_INFEASIBLE' &&
+        ('visual' in completion.handoff.disposition &&
           completion.handoff.disposition.visual.startedAt < material.startedAt)
       )
         return yield* invalid('Entry receipt precedes its provider evidence or dispatch claim')
@@ -244,9 +254,9 @@ const sealJevEvaluationReceipt = (
     ) {
       return yield* invalid('Undispatched entry evidence must prove expiry after a valid original claim')
     }
-    const receipt = freezeEvidence({ ...material, receiptHash: yield* canonicalHashV1Result(material) })
-    if (isFrozenEvidence(receipt)) verifiedEvaluationReceipts.set(receipt, { requestId: request.requestId, receipt })
-    return receipt
+    const receipt: JevEvaluationReceipt = { ...material, receiptHash: yield* canonicalHashV1Result(material) }
+    verifiedEvaluationReceiptSlot.attach(receipt, { requestId: request.requestId, receipt })
+    return freezeEvidence(receipt)
   })
 
 export const makeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) => {
@@ -312,7 +322,15 @@ export const entryInferenceAvailableAt = (
 ) => {
   if (request.request.schemaVersion !== expectedInputVersion)
     return invalid('Entry inference belongs to a different selection policy', JevAvailabilityReason.PolicyMismatch)
-  if (!Number.isSafeInteger(now) || now < Date.parse(receipt.completedAt) || now >= Date.parse(request.expiresAt))
+  const completedAtMs = parseUtcMillis(receipt.completedAt)
+  const expiresAtMs = parseUtcMillis(request.expiresAt)
+  if (
+    !Number.isSafeInteger(now) ||
+    completedAtMs === undefined ||
+    expiresAtMs === undefined ||
+    now < completedAtMs ||
+    now >= expiresAtMs
+  )
     return invalid(
       'Entry receipt is unavailable or outside its original validity window',
       JevAvailabilityReason.OutsideValidityWindow,

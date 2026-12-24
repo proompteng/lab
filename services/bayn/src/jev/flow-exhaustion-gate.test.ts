@@ -17,7 +17,6 @@ import {
   resolveFlowExhaustionBenchmarkSymbol,
   type FlowExhaustionBar,
 } from './flow-exhaustion-gate'
-import { v47EquityPolicyHash, v51EquityPolicyHash, v52EquityPolicyHash } from './v47-equity-policy'
 
 const makeBar = (
   symbol: string,
@@ -525,11 +524,5 @@ describe('flow-exhaustion-gate', () => {
     expect(stalePassthrough.admitted).toBe(true)
     expect(stalePassthrough.neutralPassthrough).toBe(true)
     expect(stalePassthrough.rejectionReasons).toEqual([FlowExhaustionRejectionReason.StaleBenchmarkBars])
-  })
-
-  it('leaves pinned active protocol policy hashes completely unchanged', () => {
-    expect(v47EquityPolicyHash).toBeString()
-    expect(v51EquityPolicyHash).toBeString()
-    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
   })
 })

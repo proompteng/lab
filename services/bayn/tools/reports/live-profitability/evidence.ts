@@ -47,11 +47,68 @@ const jevSleeves = {
   'bayn.jev.protocol.v53': 'JEV_V53',
   'bayn.jev.protocol.v54': 'JEV_V54',
   'bayn.jev.protocol.v55': 'JEV_V55',
+  'bayn.jev.protocol.v56': 'JEV_V56',
+  'bayn.jev.protocol.v57': 'JEV_V57',
+  'bayn.jev.protocol.v58': 'JEV_V58',
+  'bayn.jev.protocol.v59': 'JEV_V59',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
+
+export const XenonEntryTagSchema = Schema.Literals([
+  'F1_MEGA_HEDGE',
+  'F1_DIR_ETF',
+  'F1_DIR_SEMI',
+  'F3_W1A_L',
+  'F3_W1A_S',
+  'F3_W1B_ETF',
+  'P2_MID_SEMI',
+  'P2_MID_ETF',
+])
+export type XenonEntryTag = typeof XenonEntryTagSchema.Type
+
+export enum EntrySkipReason {
+  ShortBidDepth = 'SHORT_BID_DEPTH',
+  ShortIneligible = 'SHORT_INELIGIBLE',
+  PostStopCooldown = 'POST_STOP_COOLDOWN',
+  ClusterCap = 'CLUSTER_CAP',
+  QuoteDrift = 'QUOTE_DRIFT',
+  SpreadGate = 'SPREAD_GATE',
+  DisplayedSize = 'DISPLAYED_SIZE',
+  CollarMiss = 'COLLAR_MISS',
+  WindowExpiry = 'WINDOW_EXPIRY',
+  BrokerRejected = 'BROKER_REJECTED',
+  OrderCanceled = 'ORDER_CANCELED',
+  InsufficientHeadroom = 'INSUFFICIENT_HEADROOM',
+  AlreadyHeld = 'ALREADY_HELD',
+  JevVeto = 'JEV_VETO',
+  JevUnavailable = 'JEV_UNAVAILABLE',
+  BasketUnpaired = 'BASKET_UNPAIRED',
+  OtherUnfunded = 'OTHER_UNFUNDED',
+}
+export const EntrySkipReasonSchema = Schema.Enum(EntrySkipReason)
+
+const JevEvaluation = Schema.Struct({
+  id: Id,
+  cycleId: Id,
+  decisionHash: Id,
+  decisionStatus: Schema.Literals(['PLANNED', 'BLOCKED', 'NO_TRADE']),
+  symbol: SymbolSchema,
+  side: Side,
+  xenonTag: XenonEntryTagSchema,
+  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  usable: Schema.Boolean,
+  activeAdmitted: Schema.Boolean,
+  activeReason: Schema.NullOr(Id),
+  convictionAdmitted: Schema.Boolean,
+  convictionReason: Schema.NullOr(Id),
+  basketDroppedReason: Schema.NullOr(Id),
+  barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  decidedAt: UtcSourceTimestampSchema,
+  requestHash: Schema.optionalKey(Id),
+})
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
@@ -67,6 +124,21 @@ const Entry = Schema.Struct({
   referenceMicros: Price,
   planEntryLimitMicros: Schema.optionalKey(Price),
   holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
+  xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+})
+const SkippedEntry = Schema.Struct({
+  id: Id,
+  sleeve: AuditEntrySleeve,
+  symbol: SymbolSchema,
+  side: Side,
+  xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  reason: EntrySkipReasonSchema,
+  plannedNotionalMicros: Schema.optionalKey(Positive),
+  barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  detail: Schema.optionalKey(StrictNonEmptyStringSchema),
 })
 const Order = Schema.Struct({
   id: Id,
@@ -82,6 +154,8 @@ const Order = Schema.Struct({
   exitReferenceMicros: Price,
   openedAt: UtcSourceTimestampSchema,
   terminalAt: Schema.NullOr(UtcSourceTimestampSchema),
+  submitStartedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
+  brokerAckAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
   protective: Schema.Boolean,
 }).check(
   Schema.makeFilter(
@@ -193,6 +267,8 @@ const Session = Schema.Struct({
   openingPositions: Schema.Array(Schema.Struct({ symbol: SymbolSchema, quantityAtoms: Signed })),
   reconciliation: Schema.NullOr(Reconciliation),
   entries: Schema.Array(Entry),
+  skippedEntries: Schema.optionalKey(Schema.Array(SkippedEntry)),
+  jevEvaluations: Schema.optionalKey(Schema.Array(JevEvaluation)),
   orders: Schema.Array(Order),
   fills: Schema.Array(Fill),
   controller: Schema.Array(Controller),
@@ -226,6 +302,8 @@ const Session = Schema.Struct({
             (atOrBefore(order.openedAt, order.terminalAt) && atOrBefore(order.terminalAt, row.asOf))),
       ) &&
       unique(row.entries.map(({ id }) => id)) &&
+      (row.skippedEntries === undefined || unique(row.skippedEntries.map(({ id }) => id))) &&
+      (row.jevEvaluations === undefined || unique(row.jevEvaluations.map(({ id }) => id))) &&
       unique(row.orders.map(({ id }) => id)) &&
       unique(row.fills.map(({ id }) => id)) &&
       unique(row.controller.map(({ id }) => id)) &&
@@ -245,3 +323,5 @@ export type AuditSession = typeof Session.Type
 export type AuditFill = typeof Fill.Type
 export type AuditOrder = typeof Order.Type
 export type AuditEntry = typeof Entry.Type
+export type AuditSkippedEntry = typeof SkippedEntry.Type
+export type AuditJevEvaluation = typeof JevEvaluation.Type

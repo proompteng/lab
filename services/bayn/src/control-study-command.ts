@@ -15,7 +15,6 @@ import {
 import { prepareBacktest } from './intraday-replay/backtest'
 import { JevClient, JevClientForModelLive } from './jev/client'
 import { jevModel, retainedJevModelV49 } from './jev/contract'
-import { runV48ShadowCommand } from './jev/v48-shadow-command'
 import { JevHttpClientLive } from './jev/http'
 import { makeReplayInferenceBudget } from './intraday-replay/inference-timing'
 import { validateBacktestSourceReceipt } from './intraday-replay/source'
@@ -87,7 +86,6 @@ export const parseControlStudyArgs = (args: readonly string[]) => {
 
 export const runControlStudyCommand = (rawArgs: readonly string[]) =>
   Effect.gen(function* () {
-    if (rawArgs[0] === '--v48-shadow') return yield* runV48ShadowCommand(rawArgs.slice(1))
     const args = parseControlStudyArgs(rawArgs)
     if (args._tag === 'Help') {
       const stdio = yield* Stdio.Stdio

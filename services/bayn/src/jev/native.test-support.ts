@@ -1,4 +1,9 @@
-import { hasRiskSymmetryProtocol, isJevProtocolV55OrNewer, usesTimedAlphaFilter } from './protocol-features'
+import {
+  hasRiskSymmetryProtocol,
+  isJevProtocolV55OrNewer,
+  isJevProtocolV56OrNewer,
+  usesTimedAlphaFilter,
+} from './protocol-features'
 import { IntradayBenchmarkEvidencePolicy } from '../market-data/intraday/model'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
@@ -24,7 +29,7 @@ import {
   type Order,
 } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { makeJevObservation } from './observation'
@@ -138,6 +143,7 @@ export const nativeJevMarketInputs = (
       ? {}
       : { candidateEvidencePolicy: protocol.candidateEvidencePolicy }),
     observedAt: observedAt ?? base.observedAt,
+    minimumWatermarkLagMs: protocol.decisionDelaySeconds * 1000,
     rangeStartAt:
       isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(selectedCalendar)
         ? (regularEquitySessions(selectedCalendar).find((entry) => entry.date === selectedDate)?.openAt ??
@@ -244,7 +250,7 @@ export const nativeJevFixture = (
         query,
         returns,
         undefined,
-        shortFavored ? { AAPL: 250 } : {},
+        shortFavored ? { AAPL: isJevProtocolV56OrNewer(protocol) ? 500 : 250 } : {},
       )
       const alignedRaw = isJevProtocolV55OrNewer(protocol)
         ? {
@@ -516,15 +522,9 @@ export const nativeJevBatchResult = (
     }),
   )
 
-export const jevObservationForSnapshot = (
-  snapshot: VerifiedStrategyMarketSnapshot,
-  equityProtocol:
-    | typeof defaultJevProtocolDocument
-    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
-) =>
+export const flatJevPortfolioAt = (observedAt: string, accountId?: string) =>
   Result.gen(function* () {
-    const prior = nativeJevFixture().portfolio.brokerState
-    const observedAt = snapshot.manifest.observedAt
+    const prior = nativeJevFixture(JevPurpose.Entry, undefined, accountId).portfolio.brokerState
     const material = {
       account: { ...prior.account, observedAt },
       positions: [],
@@ -534,7 +534,7 @@ export const jevObservationForSnapshot = (
       accountingHash: prior.accountingHash,
     }
     const hash = yield* reconciledStateHash(material)
-    const portfolio = yield* decodeJevPortfolio({
+    return yield* decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       brokerState: {
         ...material,
@@ -542,6 +542,16 @@ export const jevObservationForSnapshot = (
         reconciliation: { ...prior.reconciliation, reconciledAt: observedAt, expectedHash: hash, observedHash: hash },
       },
     })
+  })
+
+export const jevObservationForSnapshot = (
+  snapshot: VerifiedStrategyMarketSnapshot,
+  equityProtocol:
+    | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
+) =>
+  Result.gen(function* () {
+    const portfolio = yield* flatJevPortfolioAt(snapshot.manifest.observedAt)
     const sourceProtocol =
       snapshot.manifest.universeId === 'torghut-core-equity-v2'
         ? retainedJevProtocolV40Document
@@ -569,3 +579,65 @@ export const jevRequestForSnapshot = (snapshot: VerifiedStrategyMarketSnapshot, 
   jevObservationForSnapshot(snapshot).pipe(
     Result.flatMap((observation) => makeJevTradingSignalRequest(observation.payload, symbol)),
   )
+
+export const xenonOpeningPortfolioAt = (
+  observedAt: string,
+  options?: { readonly filledSymbol?: string; readonly filledSide?: 'LONG' | 'SHORT'; readonly filledShares?: bigint },
+) => {
+  const basePortfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
+  const accountId = basePortfolio.brokerState.account.accountId
+  let portfolio = basePortfolio
+  if (options?.filledSymbol !== undefined) {
+    const isShort = options.filledSide === 'SHORT'
+    const shares = options.filledShares ?? 100n
+    const signedShares = isShort ? -shares : shares
+    const qty = (signedShares * 1_000_000_000n).toString()
+    const value = (signedShares * 100_000_000n).toString()
+    const stopId = 'f'.repeat(64)
+    const state = {
+      ...basePortfolio.brokerState,
+      positions: [
+        {
+          schemaVersion: 'bayn.position.v2' as const,
+          accountId,
+          symbol: options.filledSymbol,
+          quantityAtoms: qty,
+          averageEntryPriceMicros: '100000000',
+          costBasisMicros: value,
+          marketPriceMicros: '100000000',
+          marketValueMicros: value,
+          unrealizedPnlMicros: '0',
+          observedAt,
+        },
+      ],
+      orders: [
+        {
+          schemaVersion: 'bayn.order.v3' as const,
+          accountId,
+          symbol: options.filledSymbol,
+          quantityAtoms: (shares * 1_000_000_000n).toString(),
+          brokerOrderId: 'stop-1',
+          clientOrderId: 'stop-1',
+          intentId: stopId,
+          side: isShort ? OrderSide.Buy : OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: isShort ? '102000000' : '98000000',
+          stopPriceMicros: isShort ? '101800000' : '98200000',
+          status: OrderStatus.New,
+          observedAt,
+        },
+      ],
+    }
+    const hash = Result.getOrThrow(reconciledStateHash(state))
+    portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: { ...state, reconciliation: { ...state.reconciliation, expectedHash: hash, observedHash: hash } },
+      }),
+    )
+  }
+  return portfolio
+}

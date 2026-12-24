@@ -252,6 +252,7 @@ interface FrozenChartMetadata {
   readonly identifiedBars: readonly IdentifiedVisualBar[]
 }
 
+// Pure read-time memoization cache keyed by already-frozen ChartSource inputs (cannot attach own properties post-freeze).
 const frozenChartMetadata = new WeakMap<object, FrozenChartMetadata>()
 
 const resolveChartMetadata = (input: unknown): Result.Result<FrozenChartMetadata, JevContractError> => {

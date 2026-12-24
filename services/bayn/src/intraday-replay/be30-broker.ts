@@ -1,7 +1,11 @@
 import { Chunk, Result } from 'effect'
 
 import { ReplaceOrderError, ReplaceOrderErrorKind } from '../broker/alpaca/client'
-import { OrderStatus, OrderType } from '../broker/alpaca/model'
+import {
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  contractOrderStatusToAlpaca,
+} from '../broker/alpaca/wire-adapters'
 import {
   buildAtomicStopReplaceRequest,
   StopReplaceHttpRecoveryAction,
@@ -9,7 +13,7 @@ import {
 } from '../broker/alpaca/replace-order'
 import type { BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { reconcileBe30 } from '../execution/be30-reconciliation'
-import { isBracketProtection, isStopProtection } from '../execution/contracts'
+import { isBracketProtection, isStopProtection, OrderStatus, OrderType } from '../execution/contracts'
 import type { ReplayBrokerOrder, ReplayBrokerPassState, ReplayOrder } from './broker'
 
 type StopPatch = Parameters<NonNullable<BrokerMutationShape['replaceStopOrder']>>[0]
@@ -28,7 +32,7 @@ type Child = Pick<ReplayBrokerOrder, 'be30' | 'order' | 'requestHash'>
 export const verifyReplayReplacement = (parent: ReplayOrder, children: readonly Child[]) =>
   Result.gen(function* () {
     const protection = parent.nativeProtection
-    const prior = children.find((row) => row.order.status === OrderStatus.Replaced)?.order
+    const prior = children.find((row) => alpacaOrderStatusToContract(row.order.status) === OrderStatus.Replaced)?.order
     const amended = children.find((row) => row.be30 !== undefined)
     if (
       protection === undefined ||
@@ -86,11 +90,11 @@ export const applyReplayReplacement = (
       profit === undefined ||
       request.requestHash !== command.requestHash ||
       input.priorTakeProfitLeg === undefined ||
-      previous.order.orderType !== OrderType.StopLimit ||
+      alpacaOrderTypeToContract(previous.order.orderType) !== OrderType.StopLimit ||
       previous.order.stopTriggeredAt !== undefined ||
-      previous.order.status !== OrderStatus.New ||
+      alpacaOrderStatusToContract(previous.order.status) !== OrderStatus.New ||
       previous.order.filledQuantityAtoms !== '0' ||
-      profit.status !== OrderStatus.New ||
+      alpacaOrderStatusToContract(profit.status) !== OrderStatus.New ||
       profit.filledQuantityAtoms !== '0' ||
       state.orders.some(
         (row) => row.order.clientOrderId === request.clientOrderId || row.order.brokerOrderId === brokerOrderId,
@@ -101,7 +105,7 @@ export const applyReplayReplacement = (
     const priorStop = {
       ...previous.order,
       ...timestamps,
-      status: OrderStatus.Replaced,
+      status: contractOrderStatusToAlpaca(OrderStatus.Replaced),
       replacedAt: arrivedAt,
       replacedBy: brokerOrderId,
     }
