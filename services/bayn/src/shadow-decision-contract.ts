@@ -23,7 +23,13 @@ import { RetainedJevAblationTargetSchema, RetainedJevMomentumTargetSchema } from
 import { RetainedJevEntryTargetSchema, RetainedJevExitTargetSchema } from './jev/retained-jev-targets'
 import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import { MarketSourcesSchema } from './market-data/streaming/raw-events'
-import { exchangeSessions, executionCloseRecoveryExpiry, isContinuousMarket, sameMarketHours } from './market-hours'
+import {
+  exchangeSessions,
+  executionCloseRecoveryExpiry,
+  isContinuousMarket,
+  regularEquitySessionCloseAt,
+  sameMarketHours,
+} from './market-hours'
 import { Reason, evaluate, isAuthorityNotGrantedReason } from './risk'
 import { Sha256Schema, strictParseOptions } from './schemas'
 import { reconciledStateHash } from './reconciliation/broker-model'
@@ -597,6 +603,10 @@ const executionMaterialIssues = (
       isProtectedEntryTarget(document.strategyDecision)
         ? document.strategyDecision.exitPolicy.plans[target.symbol]
         : undefined,
+      regularEquitySessionCloseAt(
+        document.executionSession?.calendar,
+        document.executionSession?.executionSession.date ?? target.createdAt.slice(0, 10),
+      ),
     )
     if (JSON.stringify(risk.protection) !== JSON.stringify(expectedProtection))
       issues.push({

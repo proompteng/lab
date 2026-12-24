@@ -520,3 +520,36 @@ test('selectProtectionCancelOrder deterministically prioritizes partial fills th
   expect(selectProtectionCancelOrder([limitLow], 'intent-1')?.brokerOrderId).toBe('0000-limit')
   expect(selectProtectionCancelOrder([limitLow, stopHigh], 'other-intent')).toBeUndefined()
 })
+
+test('early regular close disables native equity protection before 16:00 ET and forces stale RTH brackets to cancel', () => {
+  const earlyCloseAt = '2026-12-24T18:00:00.000Z'
+  const afterEarlyClose = '2026-12-24T18:01:00.000Z'
+  expect(alpacaEntryProtectionMethod('AAPL', 5n * quantityScale, afterEarlyClose)).toBe('BRACKET')
+  expect(alpacaEntryProtectionMethod('AAPL', 5n * quantityScale, afterEarlyClose, earlyCloseAt)).toBe('APPLICATION')
+  expect(entryBracketProtection('AAPL', '5000000000', afterEarlyClose, plan, earlyCloseAt)).toBeUndefined()
+  expect(
+    decidePositionProtection({
+      ...input,
+      observedAt: afterEarlyClose,
+      regularCloseAt: earlyCloseAt,
+      protection: { _tag: 'Absent' },
+    }),
+  ).toEqual({ _tag: 'Wait', reason: 'APPLICATION_ONLY' })
+  expect(
+    decidePositionProtection({
+      ...input,
+      observedAt: afterEarlyClose,
+      regularCloseAt: earlyCloseAt,
+      protection: { _tag: 'Absent' },
+      exitDue: true,
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: input.quantityAtoms })
+  expect(
+    decidePositionProtection({
+      ...input,
+      observedAt: afterEarlyClose,
+      regularCloseAt: earlyCloseAt,
+      protection: armed,
+    }),
+  ).toEqual({ _tag: 'CancelProtection', intentId: 'protection' })
+})
