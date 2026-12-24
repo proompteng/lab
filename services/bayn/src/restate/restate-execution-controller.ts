@@ -1340,10 +1340,12 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
-          const nextState =
+          const retainProtectionRelease =
             result.observation?.result === 'SUCCESS' &&
-            result.observation.waitReason === 'POST_MUTATION_RECONCILIATION' &&
-            completed.lastProtectionRelease !== undefined
+            result.observation.recoveryAction === 'WAITING' &&
+            result.observation.waitReason === 'CLOSE_QUOTE_PENDING'
+          const nextState =
+            !retainProtectionRelease && completed.lastProtectionRelease !== undefined
               ? (() => {
                   const { lastProtectionRelease: _cleared, ...rest } = completed
                   return rest

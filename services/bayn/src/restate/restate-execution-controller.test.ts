@@ -3638,5 +3638,20 @@ describe('native Restate execution controller', () => {
       observedAt: '2026-08-13T18:00:05.000Z',
     })
     expect(state.lastProtectionRelease).toBeUndefined()
+
+    // Completing a tick without CLOSE_QUOTE_PENDING (including no observation) clears the hint.
+    const noObsObject = controllerFixture(config, {
+      advance: async () => ({
+        completedAt: '2026-08-13T18:00:06.000Z',
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'e'.repeat(64),
+          nextDelayMs: 1_000,
+        },
+      }),
+    })
+    state = { ...state, nextSequence: 15, lastProtectionRelease: { proofId, cycleId, checkedAt, sequence: 15 } }
+    await noObsObject.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 15 })
+    expect(state.lastProtectionRelease).toBeUndefined()
   })
 })
