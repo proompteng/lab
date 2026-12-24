@@ -155,17 +155,6 @@ export const projectionWorkerSupervisorMachine = setup({
   },
 })
 
-export const projectionWorkerMinimumStartupTimeoutMs = 10_000
-
-/**
- * Worker startup must cover thread spawn and module initialization plus any synchronous
- * native arrival capture PostgreSQL probe performed before emitting `Ready`.
- * It intentionally excludes Kafka bootstrap time, which runs asynchronously after `Ready`.
- */
-export const projectionWorkerStartupTimeoutMs = (options: ProjectionWorkerOptions): number =>
-  Math.max(options.kafka.operationTimeoutMs * 5, projectionWorkerMinimumStartupTimeoutMs) +
-  (options.nativeArrivalCapture?.database.operationTimeoutMs ?? 0)
-
 export const makeThreadedKafkaProjection = (
   options: ProjectionWorkerOptions,
   spawn = () =>
@@ -322,7 +311,7 @@ export const makeThreadedKafkaProjection = (
     const awaitReady = (connection: Connection) =>
       Deferred.await(connection.ready).pipe(
         Effect.timeoutOrElse({
-          duration: projectionWorkerStartupTimeoutMs(options),
+          duration: options.kafka.operationTimeoutMs * 5,
           orElse: () => Effect.fail(unavailable('Kafka projection thread startup timed out')),
         }),
         Effect.tapError((failure) => Effect.sync(() => fail(connection, failure))),
