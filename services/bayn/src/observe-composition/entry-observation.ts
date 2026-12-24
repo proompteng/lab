@@ -38,7 +38,7 @@ import { readEquityShortEligibility } from '../execution/equity-short'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { BrokerRead } from '../broker/alpaca/model'
 import { equityClockSession } from '../equity-hours'
-import { isContinuousMarket, regularEquitySessions } from '../market-hours'
+import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
 import { withObservedStage } from '../telemetry'
 
 export interface EntryObservationContext {
@@ -198,7 +198,10 @@ export const observeNativeAlphaEntry = (
           loadSnapshot: currentUtcInstant.pipe(
             Effect.flatMap((observedAt) => context.loadSnapshot({ ...query, observedAt })),
           ),
-          ...(equityClockSession(context.observedAt) === 'regular'
+          ...(equityClockSession(
+            context.observedAt,
+            regularEquitySessionCloseAt(context.calendar, context.sessionDate),
+          ) === 'regular'
             ? {
                 loadEligibility: observeEntryEligibility(query.candidateSymbols ?? []),
               }
@@ -335,7 +338,8 @@ export const observeNativeEntry: EntryObservation = (context) => {
         },
         JevBatchPlanVersion.V8,
         context.query.feed === 'iex' &&
-          equityClockSession(context.observedAt) === 'regular' &&
+          equityClockSession(context.observedAt, regularEquitySessionCloseAt(context.calendar, context.sessionDate)) ===
+            'regular' &&
           isXenonEntryEligibilityRequired(context)
           ? chartEntryEligibility(context)
           : undefined,

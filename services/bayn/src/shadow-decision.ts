@@ -1,5 +1,6 @@
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
+import { regularEquitySessionCloseAt } from './market-hours'
 import { intentPlanSchemaVersion } from './execution/contracts'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { instrumentMarket } from './instruments'
@@ -561,6 +562,10 @@ const reduceShadowDelta = (
     isProtectedEntryTarget(context.input.compiledDecision)
       ? context.input.compiledDecision.exitPolicy.plans[targetIntent.symbol]
       : undefined,
+    regularEquitySessionCloseAt(
+      provided.state.executionSession.calendar,
+      provided.state.executionSession.executionSession.date,
+    ),
   )
   const intent = makeRiskIntent(
     {

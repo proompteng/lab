@@ -265,3 +265,14 @@ test('property: regular close, not the extended IEX envelope, cuts off entries a
     ),
   )
 })
+
+test('equityClockSession respects an early regular close on the matching exchange date only', () => {
+  const earlyCloseAt = '2026-12-24T18:00:00.000Z'
+  expect(equityClockSession('2026-12-24T17:59:59.999Z', earlyCloseAt)).toBe('regular')
+  expect(equityClockSession('2026-12-24T18:00:00.000Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T19:30:00.000Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T21:59:59.999Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T22:00:00.000Z', earlyCloseAt)).toBeNull()
+  // A regularCloseAt from another session date does not alter the current date's classification.
+  expect(equityClockSession('2026-12-23T19:30:00.000Z', earlyCloseAt)).toBe('regular')
+})

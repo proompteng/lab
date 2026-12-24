@@ -99,6 +99,18 @@ interface SeededDispatchFixture {
   readonly doc: Record<string, unknown>
 }
 
+const dispatchFixtureCycleWindow = (nowMs: number) => {
+  const sessionDate = new Date(nowMs).toISOString().slice(0, 10)
+  const openAt = `${sessionDate}T00:00:00.000Z`
+  const closeAt = `${sessionDate}T23:59:59.999Z`
+  return {
+    sessionDate,
+    openAt,
+    closeAt,
+    submissionWindowMs: Date.parse(closeAt) - Date.parse(openAt),
+  }
+}
+
 const seedLargeShadowDecisionFixture = (
   sql: PgClient.PgClient,
   opts: {
@@ -327,6 +339,7 @@ const seedLargeShadowDecisionFixture = (
       )
     }
 
+    const cycleWindow = dispatchFixtureCycleWindow(nowMs)
     yield* sql`
       INSERT INTO autonomous_cycles (
         cycle_id, schema_version, identity_schema_version, strategy_name,
@@ -342,10 +355,10 @@ const seedLargeShadowDecisionFixture = (
         ${cycleId}, 'bayn.autonomous-cycle.v4', 'bayn.autonomous-cycle-identity.v4', ${strategyName},
         ${'d'.repeat(64)}, ${'c'.repeat(64)}, ${accountId}, 1,
         'bayn.autonomous-cycle-execution-policy.v3', ${'e'.repeat(64)},
-        ${'f'.repeat(64)}, ${Date.parse(histExp) - Date.parse(histBase)}, 0, 0,
+        ${'f'.repeat(64)}, ${cycleWindow.submissionWindowMs}, 0, 0,
         'bayn.autonomous-cycle-window.v3', 'bayn.alpaca-market-calendar-observation.v2',
-        'alpaca-v2-calendar', ${'1'.repeat(64)}, ${histBase.slice(0, 10)},
-        ${histBase}, ${histBase}, ${histExp}, ${histExp},
+        'alpaca-v2-calendar', ${'1'.repeat(64)}, ${cycleWindow.sessionDate},
+        ${cycleWindow.openAt}, ${cycleWindow.openAt}, ${cycleWindow.closeAt}, ${cycleWindow.closeAt},
         'PENDING', NULL, NULL, 1, ${histBase}, ${histBase}
       )
     `
@@ -448,6 +461,21 @@ const seedLargeShadowDecisionFixture = (
       doc,
     } satisfies SeededDispatchFixture
   })
+
+describe('dispatch fixture cycle window UTC-midnight invariants', () => {
+  test.each([
+    '2026-12-23T23:55:00.000Z',
+    '2026-12-23T23:59:59.999Z',
+    '2026-12-24T00:00:05.000Z',
+    '2026-12-24T15:00:00.000Z',
+  ])('keeps openAt and closeAt on execution_session_date for %s', (stamp) => {
+    const window = dispatchFixtureCycleWindow(Date.parse(stamp))
+    expect(window.openAt.slice(0, 10)).toBe(window.sessionDate)
+    expect(window.closeAt.slice(0, 10)).toBe(window.sessionDate)
+    expect(window.openAt < window.closeAt).toBe(true)
+    expect(window.submissionWindowMs).toBe(Date.parse(window.closeAt) - Date.parse(window.openAt))
+  })
+})
 
 describePostgres('PostgreSQL dispatch latency invariants', () => {
   let template: PostgresTestTemplate

@@ -14,7 +14,11 @@ import { pressurePolicy, pricePressure } from './pressure'
 import { v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
 import { buildXenonShadowDay, xenonShadowPolicy } from './xenon-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
-import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
+import {
+  bootstrapSchedule,
+  scheduleBootstrapRetryDelay,
+  superviseScheduleBootstrap,
+} from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   makeBaynDailySleevesHandlers,
   nextWeekdayEveningRunMs,
@@ -839,4 +843,30 @@ test('opening capture refuses a delayed invocation at or after 09:30 ET', async 
   await handlers.captureOpeningHistory(ctx, { scheduledFor })
   expect(mock.runCalls).toHaveLength(0)
   expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'LATE' })
+})
+
+test('superviseScheduleBootstrap survives a busy bootstrap wave and succeeds once the lock clears', async () => {
+  const { ctx } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    readOpeningHistory: async () => null,
+    runScorecard: async () => ({ ok: true, ranAt: '2026-11-30T23:30:00.000Z' }),
+  })
+  let calls = 0
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* superviseScheduleBootstrap('http://ingress.test', sourceRevision, async () => {
+        calls++
+        // Fail the entire first 24-attempt wave as if an exclusive Restate invocation holds the lock.
+        if (calls <= 24) return new Response('locked', { status: 503 })
+        const acknowledgement = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
+        return Response.json(acknowledgement)
+      }).pipe(Effect.forkChild({ startImmediately: true }))
+      for (let i = 0; i < 23; i++) yield* TestClock.adjust('5 seconds')
+      yield* TestClock.adjust(scheduleBootstrapRetryDelay)
+      yield* Fiber.join(fiber)
+      // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual retry clock
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(calls).toBe(25)
 })

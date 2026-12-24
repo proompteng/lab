@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { Effect, Result } from 'effect'
 import { TestClock } from 'effect/testing'
-import { AssetBorrowStatus, AssetClass, AssetExchange, AssetStatus, OrderStatus } from '../broker/alpaca/model'
+import { AssetBorrowStatus, AssetClass, AssetExchange, AssetStatus, AssetReadPurpose, OrderCollection, OrderStatus } from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
-import { BrokerEnvironment } from '../broker/identity'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { CycleState } from '../cycle/model'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { DecisionConstruction } from '../decision-construction'
+import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
 import {
   Authority,
   IntentState,
@@ -18,6 +19,7 @@ import {
 import { decideRiskTransition, planExecutionIntent } from '../execution/intents/domain'
 import { nextIntentState } from '../execution/intents/lifecycle'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { executionCapitalLimitsFromPolicy, validateExecutionBrokerSubmitSnapshot } from '../execution/mutation-authority'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeReplayBroker, type ReplayBrokerConfig } from '../intraday-replay/broker'
 import { jevMarketForSymbol } from '../jev/markets'
@@ -26,11 +28,14 @@ import type { JevProtocol } from '../jev/protocol'
 import type { compileJevEntry } from '../jev/runtime'
 import { observedQuoteAt, type StreamingProjection } from '../market-data/streaming/projection'
 import type { StreamingVerifiedMarketSnapshot } from '../market-data/streaming/snapshot'
+import { regularEquitySessionCloseAt } from '../market-hours'
 import { buildCompiledCycleDecision } from '../observe-composition/decision-builder'
+import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { makeJevStrategyRuntime } from '../strategy'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { TargetPlanStatus } from '../target-planner'
 import { provenance } from './runtime-fixtures'
 
@@ -198,7 +203,7 @@ export const replayFill = async (input: {
     ),
   )
   const value = await persist(checkpoint)
-  const restored = await Effect.runPromise(
+  const restoredOutcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(checkpoint.observedAt))
@@ -206,11 +211,155 @@ export const replayFill = async (input: {
           ...config,
           restoreCheckpoint: { value, expectedHash: checkpoint.checkpointHash },
         })
-        return yield* broker.checkpoint
+        const restored = yield* broker.checkpoint
+        assert.deepEqual(restored.state, checkpoint.state)
+        assert.equal(restored.state.fills.length, 1)
+
+        // Prove post-restart continuity: reconcile state, cancel protective legs, guard & submit close-only flatten.
+        const openBefore = yield* broker.read.orders({ status: OrderCollection.Open, limit: 500 })
+        assert.equal(openBefore.value.length, 2, 'Restored bracket must expose both working protective legs')
+        const positionsBefore = yield* broker.read.positions
+        assert.equal(positionsBefore.value.length, 1, 'Restored broker must hold the filled entry position')
+        const heldQty = BigInt(positionsBefore.value[0]!.quantityAtoms)
+        const expectedSignedQty =
+          intent.side === OrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms)
+        assert.equal(heldQty, expectedSignedQty, 'Restored position must match the filled entry quantity')
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const remainingOpen = yield* broker.read.orders({ status: OrderCollection.Open, limit: 500 })
+          if (remainingOpen.value.length === 0) break
+          yield* broker.mutation.cancel(remainingOpen.value[0]!.brokerOrderId)
+        }
+        const openAfterCancel = yield* broker.read.orders({ status: OrderCollection.Open, limit: 500 })
+        assert.equal(openAfterCancel.value.length, 0, 'Canceling protection must clear all working legs')
+
+        const closeSide = intent.side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy
+        const latestQuote = observedQuoteAt(projection, symbol, Date.parse(checkpoint.observedAt), null)
+        assert.ok(latestQuote, 'Close-only flatten requires a quote')
+        const closePrice = Result.getOrThrow(
+          closeSide === OrderSide.Sell
+            ? priceNumberToMicros(latestQuote.value.bidPrice, 'bid', 'DOWN')
+            : priceNumberToMicros(latestQuote.value.askPrice, 'ask', 'UP'),
+        )
+        const closeNotional =
+          (BigInt(intent.quantityAtoms) * closePrice + (closeSide === OrderSide.Buy ? quantityScale - 1n : 0n)) /
+          quantityScale
+        const closeIntent = yield* planExecutionIntent(
+          {
+            schemaVersion: intentPlanSchemaVersion,
+            strategyName: intent.strategyName,
+            cycleId: intent.cycleId,
+            decisionHash: intent.decisionHash,
+            policyHash: intent.policyHash,
+            accountId: intent.accountId,
+            symbol,
+            side: closeSide,
+            orderType: intent.orderType,
+            timeInForce: intent.timeInForce,
+            quantityAtoms: intent.quantityAtoms,
+            limitPriceMicros: closePrice.toString(),
+            notionalLimitMicros: closeNotional.toString(),
+            replanGenerationHash: 'f'.repeat(64),
+            createdAt: checkpoint.observedAt,
+          },
+          { authority },
+        )
+        const [reconciledAccount, reconciledPositions, reconciledOrders, reconciledAsset] = yield* Effect.all([
+          broker.read.account,
+          broker.read.positions,
+          broker.read.orders({ status: OrderCollection.Open, limit: 500 }),
+          broker.read.assetBySymbol(symbol, AssetReadPurpose.ExecutionAuthorization),
+        ])
+        const regularEquityCloseAt = regularEquitySessionCloseAt(calendar, sessionDate)
+        const brokerIdentity = Result.getOrThrow(
+          makeBrokerIdentity({
+            schemaVersion: 'bayn.broker-identity.v2',
+            provider: BrokerProvider.Alpaca,
+            environment: BrokerEnvironment.Sandbox,
+            accountId: intent.accountId,
+          }),
+        )
+        const executionAuthority = Result.getOrThrow(
+          makeExecutionAuthority({
+            brokerAccess: BrokerAccess.Mutation,
+            brokerIdentity,
+            capitalAuthority: grantedCapitalAuthority(authority.generationHash),
+            strategy: {
+              name: strategy.definition.name,
+              behaviorHash: strategy.provenance.strategy.behaviorHash,
+              parameterHash: strategy.provenance.strategy.parameterHash,
+              parameterSchemaVersion: strategy.provenance.strategy.parameterSchemaVersion,
+            },
+            observedAt: checkpoint.observedAt,
+          }),
+        )
+        if (executionAuthority.brokerAccess !== BrokerAccess.Mutation) {
+          throw new Error('Expected mutation execution authority')
+        }
+        Result.getOrThrow(
+          validateExecutionBrokerSubmitSnapshot(
+            executionAuthority,
+            executionCapitalLimitsFromPolicy(policy),
+            closeIntent,
+            {
+              account: reconciledAccount.value,
+              asset: reconciledAsset.value,
+              positions: reconciledPositions.value,
+              openOrders: reconciledOrders.value,
+              accountObservedAt: reconciledAccount.evidence.observedAt,
+              positionsObservedAt: reconciledPositions.evidence.observedAt,
+              ordersObservedAt: reconciledOrders.evidence.observedAt,
+              positionsConfirmedAt: reconciledPositions.evidence.observedAt,
+              ordersConfirmedAt: reconciledOrders.evidence.observedAt,
+            },
+            checkpoint.observedAt,
+            {
+              closeOnly: true,
+              maximumCryptoEntryTakerFeeBps: null,
+              maxBrokerStateAgeMs: policy.maxBrokerStateAgeMs,
+              maxNetExposureMicros: policy.maxNetExposureMicros,
+              currentDailyTradedNotionalMicros: intent.notionalLimitMicros,
+              maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
+              peakEquityMicros: reconciledAccount.value.equityMicros,
+              maxDrawdownMicros: policy.maxDrawdownMicros,
+              ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
+            },
+          ),
+        )
+        const closeSubmitted = yield* broker.mutation.submit({
+          ...closeIntent,
+          state: IntentState.IoStarted,
+          riskDecisionId: approval.decisionId,
+        })
+        assert.equal(closeSubmitted.order.status, OrderStatus.Filled)
+        assert.equal(closeSubmitted.order.filledQuantityAtoms, intent.quantityAtoms)
+        const flatPositions = yield* broker.read.positions
+        const flatOrders = yield* broker.read.orders({ status: OrderCollection.Open, limit: 500 })
+        assert.equal(flatPositions.value.filter((p) => BigInt(p.quantityAtoms) !== 0n).length, 0)
+        assert.equal(flatOrders.value.length, 0)
+        const finalCheckpoint = yield* broker.checkpoint
+        return { checkpoint: finalCheckpoint }
       }),
     ).pipe(Effect.provide(TestClock.layer())),
   )
-  assert.deepEqual(restored.state, checkpoint.state)
-  assert.equal(restored.state.fills.length, 1)
-  return restored.state.fills.length
+  const finalValue = await persist(restoredOutcome.checkpoint)
+  const finalRestored = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(restoredOutcome.checkpoint.observedAt))
+        const broker = yield* makeReplayBroker({
+          ...config,
+          restoreCheckpoint: { value: finalValue, expectedHash: restoredOutcome.checkpoint.checkpointHash },
+        })
+        const positions = yield* broker.read.positions
+        const openOrders = yield* broker.read.orders({ status: OrderCollection.Open, limit: 500 })
+        return { checkpoint: yield* broker.checkpoint, positions: positions.value, openOrders: openOrders.value }
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
+  assert.deepEqual(finalRestored.checkpoint.state, restoredOutcome.checkpoint.state)
+  assert.equal(finalRestored.checkpoint.state.fills.length, 2)
+  assert.equal(finalRestored.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n).length, 0)
+  assert.equal(finalRestored.openOrders.length, 0)
+  return finalRestored.checkpoint.state.fills.length
 }

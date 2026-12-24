@@ -83,6 +83,8 @@ export const runWithLayer = <A, E>(
   return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
+const liveScorecardTimeoutMs = 180_000
+
 const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntime => ({
   sourceRevision,
   readOpeningHistory: (date, signal) =>
@@ -90,7 +92,11 @@ const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntim
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const ranAt = new Date().toISOString()
     try {
-      return { ok: true, ranAt, ...(await runWithLayer(dailyScorecard(receipts), signal)) }
+      return {
+        ok: true,
+        ranAt,
+        ...(await runWithLayer(dailyScorecard(receipts), AbortSignal.any([signal, AbortSignal.timeout(liveScorecardTimeoutMs)]))),
+      }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
     }
@@ -166,6 +172,30 @@ export const bootstrapSchedule = (
     }
   })
 
+export const scheduleBootstrapRetryDelay = '30 seconds'
+
+/**
+ * Keeps trying to arm the recurring schedule without tearing down the HTTP/2 Restate server
+ * when an exclusive invocation on `BaynDailySleeves/daily` temporarily blocks `ensureScheduled`.
+ */
+export const superviseScheduleBootstrap = (
+  ingressOrigin: string,
+  sourceRevision: string,
+  request: (url: string, init: RequestInit) => Promise<Response> = fetch,
+) =>
+  Effect.gen(function* () {
+    for (let wave = 1; ; wave++) {
+      const outcome = yield* bootstrapSchedule(ingressOrigin, sourceRevision, request).pipe(Effect.result)
+      if (Result.isSuccess(outcome)) return
+      yield* Effect.logError('BaynDailySleeves schedule bootstrap wave failed; keeping endpoint alive and retrying', {
+        wave,
+        retryDelay: scheduleBootstrapRetryDelay,
+        detail: outcome.failure.message,
+      })
+      yield* Effect.sleep(scheduleBootstrapRetryDelay)
+    }
+  })
+
 export const dailySleevesServerProgram = Effect.gen(function* () {
   const config = yield* dailySleevesServerConfig
   if (embeddedBuildMetadata !== undefined && embeddedBuildMetadata.sourceRevision !== config.sourceRevision) {
@@ -224,7 +254,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     ),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)
+  yield* superviseScheduleBootstrap(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 

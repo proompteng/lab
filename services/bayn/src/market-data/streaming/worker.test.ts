@@ -11,6 +11,8 @@ import { KafkaBootstrapTimestampPolicy } from './bootstrap'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import {
   makeThreadedKafkaProjection,
+  projectionWorkerMinimumStartupTimeoutMs,
+  projectionWorkerStartupTimeoutMs,
   type ProjectionWorkerOptions,
   type ProjectionWorkerRequest,
   type ProjectionWorkerResponse,
@@ -658,5 +660,59 @@ test('serveProjectionWorker serializes stop until in-flight read finalizes befor
         yield* Fiber.interrupt(server)
       }),
     ).pipe(Effect.provide(Logger.layer([]))),
+  )
+})
+
+test('projectionWorkerStartupTimeoutMs applies the boot floor and includes capture database timeout', () => {
+  expect(projectionWorkerStartupTimeoutMs(options)).toBe(projectionWorkerMinimumStartupTimeoutMs)
+  expect(
+    projectionWorkerStartupTimeoutMs({
+      ...options,
+      kafka: { ...options.kafka, operationTimeoutMs: 10_000 },
+    }),
+  ).toBe(50_000)
+  expect(
+    projectionWorkerStartupTimeoutMs({
+      ...options,
+      kafka: { ...options.kafka, operationTimeoutMs: 10_000 },
+      nativeArrivalCapture: {
+        build: nativeArrivalEpochFixture.build,
+        database: {
+          operationTimeoutMs: 30_000,
+          postgres: { url: 'postgresql://unused', tls: false, caPath: '/unused' },
+        },
+      },
+    }),
+  ).toBe(80_000)
+})
+
+test('awaitReady times out cleanly and terminates a worker that never emits Ready', async () => {
+  const emitter = new EventEmitter()
+  let terminated = false
+  let threadId = 1
+  const fakeWorker = Object.assign(emitter, {
+    postMessage: () => {},
+    terminate: async () => {
+      terminated = true
+      threadId = -1
+      return 0
+    },
+  }) as unknown as Worker
+  Object.defineProperty(fakeWorker, 'threadId', { get: () => threadId })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.scoped(makeThreadedKafkaProjection(options, () => fakeWorker)).pipe(
+        Effect.result,
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(`${projectionWorkerMinimumStartupTimeoutMs} millis`)
+      const outcome = yield* Fiber.join(fiber)
+      expect(outcome).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection thread startup timed out' },
+      })
+      expect(terminated).toBe(true)
+      expect(fakeWorker.threadId).toBe(-1)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
   )
 })

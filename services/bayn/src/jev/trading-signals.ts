@@ -75,6 +75,7 @@ import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-c
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
+import { regularEquitySessionCloseAt } from '../market-hours'
 import {
   evaluateTradeAnchoredQuoteAnchor,
   isTradeAnchoredEntryPolicyV2,
@@ -707,7 +708,10 @@ export const jevTradingSignalRequestMaterial = (
     const shortEligible =
       hasEquityShortProtocol(native.protocol) &&
       !cooldownSides.includes('SHORT') &&
-      equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
+      equityClockSession(
+        snapshot.manifest.observedAt,
+        regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate),
+      ) === 'regular' &&
       equityShortIsEligible(
         native.equityShortEligibility?.[symbol],
         native.portfolio.brokerState.account.accountId,
@@ -1236,7 +1240,10 @@ const batchFromObservation = (
           const longBlocked = cooldownSides.includes('LONG')
           const shortAvailable =
             !cooldownSides.includes('SHORT') &&
-            equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
+            equityClockSession(
+              snapshot.manifest.observedAt,
+              regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate),
+            ) === 'regular' &&
             equityShortIsEligible(
               observation.equityShortEligibility?.[symbol],
               observation.portfolio.brokerState.account.accountId,
