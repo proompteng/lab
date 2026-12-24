@@ -579,3 +579,65 @@ export const jevRequestForSnapshot = (snapshot: VerifiedStrategyMarketSnapshot, 
   jevObservationForSnapshot(snapshot).pipe(
     Result.flatMap((observation) => makeJevTradingSignalRequest(observation.payload, symbol)),
   )
+
+export const xenonOpeningPortfolioAt = (
+  observedAt: string,
+  options?: { readonly filledSymbol?: string; readonly filledSide?: 'LONG' | 'SHORT'; readonly filledShares?: bigint },
+) => {
+  const basePortfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
+  const accountId = basePortfolio.brokerState.account.accountId
+  let portfolio = basePortfolio
+  if (options?.filledSymbol !== undefined) {
+    const isShort = options.filledSide === 'SHORT'
+    const shares = options.filledShares ?? 100n
+    const signedShares = isShort ? -shares : shares
+    const qty = (signedShares * 1_000_000_000n).toString()
+    const value = (signedShares * 100_000_000n).toString()
+    const stopId = 'f'.repeat(64)
+    const state = {
+      ...basePortfolio.brokerState,
+      positions: [
+        {
+          schemaVersion: 'bayn.position.v2' as const,
+          accountId,
+          symbol: options.filledSymbol,
+          quantityAtoms: qty,
+          averageEntryPriceMicros: '100000000',
+          costBasisMicros: value,
+          marketPriceMicros: '100000000',
+          marketValueMicros: value,
+          unrealizedPnlMicros: '0',
+          observedAt,
+        },
+      ],
+      orders: [
+        {
+          schemaVersion: 'bayn.order.v3' as const,
+          accountId,
+          symbol: options.filledSymbol,
+          quantityAtoms: (shares * 1_000_000_000n).toString(),
+          brokerOrderId: 'stop-1',
+          clientOrderId: 'stop-1',
+          intentId: stopId,
+          side: isShort ? OrderSide.Buy : OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: isShort ? '102000000' : '98000000',
+          stopPriceMicros: isShort ? '101800000' : '98200000',
+          status: OrderStatus.New,
+          observedAt,
+        },
+      ],
+    }
+    const hash = Result.getOrThrow(reconciledStateHash(state))
+    portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: { ...state, reconciliation: { ...state.reconciliation, expectedHash: hash, observedHash: hash } },
+      }),
+    )
+  }
+  return portfolio
+}

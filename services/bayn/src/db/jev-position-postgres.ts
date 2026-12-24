@@ -5,12 +5,15 @@ import { XenonHistorySchema } from '../jev/xenon-history'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { readOnlyOpeningEntry } from './xenon-opening'
 
 import { operationalError } from '../errors'
-import { FillSchema, OrderStatus } from '../execution/contracts'
+import { FillSchema } from '../execution/contracts'
+import { usesReconciledXenonBaskets, v59EquityPolicyHash } from '../jev/protocol-schema'
 import { isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
+  isTerminalJevOrder,
   currentProtectionEvidenceVersion,
   JevInventoryDebitSchema,
   JevPositionStore,
@@ -52,13 +55,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         state.orders
           .filter(
             (order) =>
-              ![
-                OrderStatus.Filled,
-                OrderStatus.Canceled,
-                OrderStatus.Expired,
-                OrderStatus.Rejected,
-                OrderStatus.Replaced,
-              ].includes(order.status) &&
+              !isTerminalJevOrder(order.status) &&
               (portfolio.purpose === JevPurpose.Entry || portfolio.exitPolicy.plans[order.symbol] === undefined),
           )
           .map((order) => order.intentId),
@@ -99,6 +96,12 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       )
     }
     if (portfolio.purpose !== JevPurpose.Manage) return
+    if (portfolio.xenonOpeningEntryOnly === true && !(yield* readOnlyOpeningEntry(sql, portfolio)))
+      return yield* operationalError({
+        component: 'database',
+        operation: 'jev-position',
+        message: 'Unmatched opening evidence conflicts with the reconciled fill history',
+      })
     yield* requireMatch(
       yield* sql`
     SELECT EXISTS (
@@ -109,6 +112,8 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAccountId)} = cycle.account_id
         AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)} = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
+        AND (${portfolio.xenonOpeningEntryOnly !== true} OR
+             ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
         AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonHistory)}
             IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND NOT EXISTS (
@@ -477,6 +482,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
               exitPolicy: JevPositionExitPolicySchema,
               xenonHistory: Schema.NullOr(XenonHistorySchema),
               protocolVersion: Schema.NullOr(Schema.String),
+              equityPolicyHash: Schema.NullOr(Schema.String),
             }),
           ]),
           strictParseOptions,
@@ -484,13 +490,23 @@ export const makeJevPositionStore = Effect.gen(function* () {
           yield* sql`
           SELECT ${jsonbValue('document', DecisionDocumentPaths.strategyExitPolicy)} AS "exitPolicy",
                  ${jsonbValue('document', DecisionDocumentPaths.strategyObservationXenonHistory)} AS "xenonHistory",
-                 ${jsonbText('document', DecisionDocumentPaths.strategyObservationProtocolVersion)} AS "protocolVersion"
+                 ${jsonbText('document', DecisionDocumentPaths.strategyObservationProtocolVersion)} AS "protocolVersion",
+                 ${jsonbText('document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} AS "equityPolicyHash"
           FROM autonomous_cycle_shadow_decisions
           WHERE cycle_id = ${cycleId} AND decision_hash = ${entryDecisionHash}
         `,
         )
         const concurrentDisjointManage =
           entry.protocolVersion !== null && isJevProtocolV52OrNewer({ schemaVersion: entry.protocolVersion })
+        const entryFills = rows.map(({ fill }) => fill)
+        const xenonOpeningEntryOnly =
+          entry.protocolVersion !== null &&
+          entry.equityPolicyHash !== null &&
+          usesReconciledXenonBaskets({
+            schemaVersion: entry.protocolVersion,
+            equityPolicyHash: entry.equityPolicyHash,
+          }) &&
+          (yield* readOnlyOpeningEntry(sql, { brokerState, entryFills, exitPolicy: entry.exitPolicy }))
         const portfolio = yield* Effect.fromResult(
           decodeJevPortfolio({
             purpose: JevPurpose.Manage,
@@ -510,7 +526,8 @@ export const makeJevPositionStore = Effect.gen(function* () {
             exitPolicy: entry.exitPolicy,
             ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
             entryIntentIds: intents.map(({ intent_id }) => intent_id),
-            entryFills: rows.map(({ fill }) => fill),
+            entryFills,
+            ...(xenonOpeningEntryOnly ? { xenonOpeningEntryOnly } : {}),
             entryInventoryDebit: yield* readEntryInventoryDebit(
               sql,
               brokerState.account.accountId,

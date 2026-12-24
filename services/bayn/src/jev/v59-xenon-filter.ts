@@ -333,7 +333,11 @@ const compareF3LegPriority = (
   left: XenonPlannedEnterOrder,
   right: XenonPlannedEnterOrder,
   decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>,
+  reconciledFills?: ReadonlySet<string>,
 ): number => {
+  const leftHeld = reconciledFills?.has(left.symbol) === true
+  const rightHeld = reconciledFills?.has(right.symbol) === true
+  if (leftHeld !== rightHeld) return leftHeld ? -1 : 1
   const leftQ = decisionsBySymbol[left.symbol]?.compositeQualityMicros ?? 0n
   const rightQ = decisionsBySymbol[right.symbol]?.compositeQualityMicros ?? 0n
   if (leftQ !== rightQ) return leftQ > rightQ ? -1 : 1
@@ -351,11 +355,12 @@ const NET_CAPPED_UNHEDGED_F1_FRACTION_MICROS = roundUnitToMicros(v59XenonJevPoli
 /**
  * Applies the deterministic basket-hedge policy after per-candidate Jev decisions using exact
  * `bigint` micros arithmetic (zero IEEE-754 rescaling or rounding drift).
- * Defaults to `STRICT_HEDGE_PRESERVING` (guaranteed 0% unhedged baskets and 0 orphan hedges).
+ * Strict mode requires a paired plan. Each order still needs a separate broker fill.
  */
 export const applyV59BasketHedgePolicy = (input: {
   readonly orders: readonly XenonPlannedOrder[]
   readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
+  readonly reconciledFills?: ReadonlySet<string>
   readonly mode?: V59BasketHedgeMode
   readonly equityMicros?: bigint
   readonly equityUsd?: number
@@ -391,6 +396,10 @@ export const applyV59BasketHedgePolicy = (input: {
   const droppedReasons: Record<string, string> = {}
   const rawAdmitted: XenonPlannedEnterOrder[] = []
   for (const order of enters) {
+    if (input.reconciledFills?.has(order.symbol) === true) {
+      rawAdmitted.push(order)
+      continue
+    }
     const decision = input.decisionsBySymbol[order.symbol]
     if (decision === undefined) {
       droppedReasons[order.symbol] = 'FAIL_CLOSED_MISSING_DECISION'
@@ -462,6 +471,16 @@ export const applyV59BasketHedgePolicy = (input: {
       }
     }
 
+    const hedge = admHedge[0]
+    if (
+      input.reconciledFills !== undefined &&
+      hedge !== undefined &&
+      (admHedge.length !== 1 || admDir.some((dir) => dir.side === hedge.side || dir.symbol === hedge.symbol))
+    ) {
+      for (const order of rawAdmitted) droppedReasons[order.symbol] = 'VETO_INVALID_HEDGE'
+      return { admittedOrders: [], droppedReasons, orphanHedgeDropped: false, unhedgedEmitted: false }
+    }
+
     if (admHedge.length === 0) {
       if (mode === 'STRICT_HEDGE_PRESERVING') {
         for (const dirOrder of admDir) {
@@ -522,12 +541,10 @@ export const applyV59BasketHedgePolicy = (input: {
   }
 
   if (isF3W1a) {
-    const admLongs = rawAdmitted
-      .filter((o) => o.side === 'LONG')
-      .toSorted((a, b) => compareF3LegPriority(a, b, input.decisionsBySymbol))
-    const admShorts = rawAdmitted
-      .filter((o) => o.side === 'SHORT')
-      .toSorted((a, b) => compareF3LegPriority(a, b, input.decisionsBySymbol))
+    const compare = (a: XenonPlannedEnterOrder, b: XenonPlannedEnterOrder) =>
+      compareF3LegPriority(a, b, input.decisionsBySymbol, input.reconciledFills)
+    const admLongs = rawAdmitted.filter((o) => o.side === 'LONG').toSorted(compare)
+    const admShorts = rawAdmitted.filter((o) => o.side === 'SHORT').toSorted(compare)
     const k = Math.min(admLongs.length, admShorts.length)
     if (k === 0) {
       for (const order of rawAdmitted) {
@@ -546,8 +563,13 @@ export const applyV59BasketHedgePolicy = (input: {
     for (const extraShort of admShorts.slice(k)) {
       droppedReasons[extraShort.symbol] = 'VETO_UNPAIRED_F3_EXCESS_SHORT'
     }
+    // Execution submits one order per decision. Finish the current pair before starting the next.
+    const admittedOrders =
+      input.reconciledFills === undefined
+        ? [...admLongs.slice(0, k), ...admShorts.slice(0, k)]
+        : admLongs.slice(0, k).flatMap((long, index) => [long, admShorts[index]!])
     return {
-      admittedOrders: [...admLongs.slice(0, k), ...admShorts.slice(0, k)],
+      admittedOrders,
       droppedReasons,
       orphanHedgeDropped: false,
       unhedgedEmitted: false,

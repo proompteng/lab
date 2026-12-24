@@ -73,6 +73,7 @@ const Base = Schema.Union([
     entryDecisionHash: Sha256Schema,
     exitPolicy: JevPositionExitPolicySchema,
     xenonHistory: Schema.optionalKey(XenonHistorySchema),
+    xenonOpeningEntryOnly: Schema.optionalKey(Schema.Literal(true)),
     be30Command: Schema.optionalKey(Be30CommandSchema),
     protectionIntentIds: Schema.Array(Sha256Schema).check(Schema.isUnique()),
     exitRequestedAt: Schema.NullOr(UtcInstantSchema),
@@ -144,6 +145,11 @@ const validPlanHold = (plan: FundedEntryExitPlan, limit: number) => {
   return maximumHoldingMinutes === limit
 }
 
+export const isTerminalJevOrder = (status: OrderStatus) =>
+  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
+    status,
+  )
+
 export const JevPortfolioSchema = Base.check(
   Schema.makeFilter((context) => {
     const issues: Schema.FilterIssue[] = []
@@ -172,16 +178,7 @@ export const JevPortfolioSchema = Base.check(
         planEntries.some(([, plan]) => isIntradayAlphaExitPlan(plan)))
     if (
       state.orders.some((order) => {
-        if (
-          [
-            OrderStatus.Filled,
-            OrderStatus.Canceled,
-            OrderStatus.Expired,
-            OrderStatus.Rejected,
-            OrderStatus.Replaced,
-          ].includes(order.status)
-        )
-          return false
+        if (isTerminalJevOrder(order.status)) return false
         if (order.intentId === undefined) return true
         if (context.purpose === JevPurpose.Entry) {
           return context.concurrentDisjointPositions === true

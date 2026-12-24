@@ -937,6 +937,99 @@ describe('bounded execution risk', () => {
     expectBlocked(Reason.KillActive, makeIntent(), closeOnlyState)
   })
 
+  test('counts the retained NVDA protection while buying back only the released QQQ short', () => {
+    const intent = makeIntent({ strategyName: 'jev', symbol: 'QQQ' })
+    const state = baseState()
+    const bracket = (symbol: string, side: OrderSide, intentId: string) => {
+      const root = {
+        ...openOrder(symbol),
+        symbol,
+        intentId,
+        side,
+        orderType: OrderType.Limit,
+        limitPriceMicros: '90000000',
+      }
+      const child = {
+        ...root,
+        parentBrokerOrderId: symbol,
+        side: side === OrderSide.Sell ? OrderSide.Buy : OrderSide.Sell,
+      }
+      return [
+        { ...root, status: OrderStatus.Filled, filledQuantityAtoms: root.quantityAtoms },
+        {
+          ...child,
+          brokerOrderId: symbol + '-profit',
+          clientOrderId: symbol + '-profit',
+          limitPriceMicros: side === OrderSide.Sell ? '80000000' : '110000000',
+        },
+        {
+          ...child,
+          brokerOrderId: symbol + '-stop',
+          clientOrderId: symbol + '-stop',
+          orderType: OrderType.StopLimit,
+          status: OrderStatus.Pending,
+          limitPriceMicros: side === OrderSide.Sell ? '111000000' : '79000000',
+          stopPriceMicros: side === OrderSide.Sell ? '110000000' : '80000000',
+        },
+      ]
+    }
+    const book = makeState({
+      account: { ...state.account, cashMicros: state.account.equityMicros },
+      positions: state.positions
+        .map((p) =>
+          p.symbol === 'NVDA'
+            ? p
+            : {
+                ...p,
+                symbol: 'QQQ',
+                quantityAtoms: '-1000000000',
+                costBasisMicros: '-90000000',
+                marketValueMicros: '-100000000',
+                unrealizedPnlMicros: '-10000000',
+              },
+        )
+        .reverse(),
+      orders: [...bracket('NVDA', OrderSide.Buy, hash('b')), ...bracket('QQQ', OrderSide.Sell, hash('c'))],
+      marketDataSymbol: 'QQQ',
+      closeOnly: true,
+      closeOnlyExpiresAt: '2026-07-21T19:31:00.000Z',
+      protectionClose: {
+        proofId: hash('d'),
+        accountId: intent.accountId,
+        cycleId: intent.cycleId,
+        reconciliationId: state.reconciliation.reconciliationId,
+        authorityGenerationHash: intent.authorityGenerationHash,
+        protectionIntentId: hash('c'),
+        symbol: 'QQQ',
+        signedQuantityAtoms: '-1000000000',
+        checkedAt: evaluatedAt,
+        releasedOrderIds: ['QQQ', 'QQQ-profit', 'QQQ-stop'],
+        retainedBracket: {
+          intentId: hash('b'),
+          symbol: 'NVDA',
+          signedQuantityAtoms: '1000000000',
+          orderIds: ['NVDA-profit', 'NVDA-stop'],
+        },
+      },
+    })
+    const policy = makePolicy({ allowedSymbols: ['NVDA', 'QQQ'], maxOpenOrders: 3 })
+    expect(evaluateSuccess(intent, book, policy).decision.reasonCodes).toEqual([])
+    expectBlocked(Reason.UnresolvedOrdersExceeded, intent, book, { ...policy, maxOpenOrders: 2 })
+    expectBlocked(
+      Reason.ReconciliationNotExact,
+      { ...intent, quantityAtoms: '2000000000', notionalLimitMicros: '200000000' },
+      book,
+      policy,
+    )
+    const { reconciliation: _, ...rest } = book
+    expectBlocked(
+      Reason.ReconciliationNotExact,
+      intent,
+      makeState({ ...rest, orders: [...book.orders, openOrder('unrelated')] }),
+      policy,
+    )
+  })
+
   test('lets only a strictly exposure-reducing close liquidate gains beyond entry limits', () => {
     const positions = baseState().positions.map((position) =>
       position.symbol === 'NVDA'

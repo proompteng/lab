@@ -3,7 +3,11 @@ import { Result, Schema } from 'effect'
 import { quantizeInstrumentPriceMicros } from '../../src/broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
 import { computeCausalSessionVwapFromHistory } from '../../src/jev/annotated-chart-renderer'
-import { estimateP2Edge, evaluateP2CostShadow, type P2SessionReturn } from '../../src/jev/p2-cost-shadow'
+import {
+  estimateRollingXenonEdge,
+  evaluateRollingXenonCostShadow,
+  type RollingXenonSessionReturn,
+} from '../../src/jev/rolling-xenon-cost-shadow'
 import { portfolioRiskClusterForSymbol, portfolioShortCollateralBps } from '../../src/jev/portfolio-risk-allocator'
 import { candidateJevProtocolV59Document as protocol } from '../../src/jev/protocol'
 import { evaluateShortLiquidityGateV2 } from '../../src/jev/short-liquidity-gate'
@@ -105,7 +109,7 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         safetyTakeProfitBps: v58SafetyTakeProfitBps,
       })
       if (bracket === null || bracket.safetyTakeProfitPriceMicros === null)
-        throw new Error('Invalid P2 bracket for ' + symbol)
+        throw new Error('Invalid Rolling Xenon bracket for ' + symbol)
       const history = available.filter((b) => b.symbol === symbol)
       const vwap = computeCausalSessionVwapFromHistory(history, 120)
       return {
@@ -225,7 +229,7 @@ const mark = (plan: Plan, s: Signal, entryMinute: number, unwind: number, mode: 
   return null
 }
 
-export const replayP2 = (plan: Plan, schedule: Schedule, mode: Mode, feeDate = plan.sessionDate) => {
+export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, feeDate = plan.sessionDate) => {
   const skips: Record<string, number> = {}
   const skip = (reason: string) => {
     skips[reason] = (skips[reason] ?? 0) + 1
@@ -403,22 +407,22 @@ export const replayP2 = (plan: Plan, schedule: Schedule, mode: Mode, feeDate = p
   }
 }
 
-export const createP2Study = (mode: Mode, valuationDate?: Session['sessionDate']) => {
-  const history: P2SessionReturn[] = []
+export const createRollingXenonStudy = (mode: Mode, valuationDate?: Session['sessionDate']) => {
+  const history: RollingXenonSessionReturn[] = []
   let previous = ''
   return (plan: Plan) => {
     const { sessionDate } = plan
     if (sessionDate <= previous) throw new Error('Expected distinct ordered sessions')
-    const forecast = estimateP2Edge(history, sessionDate)
+    const forecast = estimateRollingXenonEdge(history, sessionDate)
     const costs = {
       ...forecast,
       delayCostBps: 0,
       spreadBps: 6,
       slippageBps: 6,
     }
-    const cost = { ...costs, ...evaluateP2CostShadow(costs) }
+    const cost = { ...costs, ...evaluateRollingXenonCostShadow(costs) }
     const feeDate = valuationDate ?? sessionDate
-    const run = (schedule: Schedule) => replayP2(plan, schedule, mode, feeDate)
+    const run = (schedule: Schedule) => replayRollingXenon(plan, schedule, mode, feeDate)
     const off = run('off')
     const rolling = run('rolling')
     const selected = cost.status === 'ADMIT' ? rolling : cost.status === 'REJECT' ? off : null
@@ -452,7 +456,7 @@ if (import.meta.main) {
       .split('\n')
       .map((line) => JSON.parse(line) as unknown)
   const quotes = lines(process.argv[3]!).map((row) => Schema.decodeUnknownSync(quoteRow)(row))
-  const studies = (['bars', 'quotes', 'long-only'] as const).map((mode) => createP2Study(mode))
+  const studies = (['bars', 'quotes', 'long-only'] as const).map((mode) => createRollingXenonStudy(mode))
   for (const data of lines(process.argv[2]!)) {
     const plan = planWindows(Schema.decodeUnknownSync(OpeningSessionSchema)(data), quotes)
     for (const study of studies) console.log(JSON.stringify(study(plan)))

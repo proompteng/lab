@@ -1,6 +1,8 @@
 import { isIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
 import { Context, Effect, Option, Result } from 'effect'
 
+import type { MarketCalendarSession } from '../broker/alpaca/model'
+import type { JevProtocol } from '../jev/protocol'
 import { operationalError, type OperationalError } from '../errors'
 import { canonicalHashV1Result } from '../hash'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -65,6 +67,15 @@ export interface IntradayAlphaSessionState {
   readonly noiseAreaTakenSymbols?: readonly string[]
 }
 
+export interface XenonWindowRead {
+  readonly cycleId: string
+  // Admission may probe before resolving authority. Observation construction always binds it.
+  readonly authorityGenerationHash?: string
+  readonly session: MarketCalendarSession
+  readonly protocol: JevProtocol
+  readonly rangeEndAt: string
+}
+
 export interface XenonWindowFill {
   readonly cycleId: string
   readonly symbol: string
@@ -90,16 +101,10 @@ export class CandidateObservationStore extends Context.Service<
         | 'bayn.intraday-alpha-observation.v3'
         | 'bayn.intraday-alpha-observation.v4'
     }) => Effect.Effect<Option.Option<string>, OperationalError>
-    readonly readXenonWindow?: (input: {
-      readonly cycleId: string
-      readonly rangeEndAt: string
-      readonly strategyProtocolHash?: string
-      readonly graceWindowEndAt?: string
-      readonly rangeEndAtWindow?: {
-        readonly startAt: string
-        readonly endAt: string
-      }
-    }) => Effect.Effect<readonly XenonWindowFill[] | null, OperationalError>
+    // null means unverified. An empty array proves all attempts were canceled with zero fills.
+    readonly readXenonWindow?: (
+      input: XenonWindowRead,
+    ) => Effect.Effect<readonly XenonWindowFill[] | null, OperationalError>
     readonly readIntradayAlphaSessionState?: (input: {
       readonly cycleId: string
       readonly accountId: string

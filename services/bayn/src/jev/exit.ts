@@ -2,6 +2,10 @@ import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } f
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonOrders } from './xenon-signals'
+import { xenonEntryWindow } from './xenon-window'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
+import { usesReconciledXenonBaskets } from './protocol-schema'
+import { OrderStatus, OrderType } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
@@ -21,7 +25,13 @@ import { JevContractError } from './contract'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevProfitTargetCrossed } from './profit-target'
 import { JevObservationSchema } from './observation-contract'
-import { type JevManagedPortfolio, JevPortfolioSchema, JevPurpose, jevManagedExitPlan } from './portfolio'
+import {
+  isTerminalJevOrder,
+  type JevManagedPortfolio,
+  JevPortfolioSchema,
+  JevPurpose,
+  jevManagedExitPlan,
+} from './portfolio'
 import type { JevStrategyExitPlan } from './strategy-exit-plan'
 import { JevProtocolSchema } from './protocol'
 import { isIntradayAlphaExitPlan, isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
@@ -38,6 +48,7 @@ export enum JevExitReason {
   OppositeBandExit = 'OPPOSITE_BAND_EXIT',
   RegimeFlipExit = 'REGIME_FLIP_EXIT',
   XenonRebalance = 'F3_W1B_DROP',
+  XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
   XenonPhaseClose = 'P2_EXIT',
 }
 
@@ -50,6 +61,7 @@ const TriggerSchema = Schema.Union([
       JevExitReason.OppositeBandExit,
       JevExitReason.RegimeFlipExit,
       JevExitReason.XenonRebalance,
+      JevExitReason.XenonUnmatchedOpening,
       JevExitReason.XenonPhaseClose,
     ]),
     manifest: JevObservationSchema.fields.manifest,
@@ -78,7 +90,12 @@ export type JevExitEvidenceMaterial = Omit<JevExitEvidence, 'protocol'> & {
     JevExitEvidence['protocol'],
     'candidateSymbols' | 'maximumHoldingMinutes' | 'maximumQuoteAgeMs'
   > &
-    Partial<Pick<JevExitEvidence['protocol'], 'marketProfiles'>> & { readonly schemaVersion?: string }
+    Partial<
+      Pick<
+        JevExitEvidence['protocol'],
+        'marketProfiles' | 'equityPolicyHash' | 'decisionDelaySeconds' | 'inferenceValidityMs'
+      >
+    > & { readonly schemaVersion?: string }
 }
 
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
@@ -104,13 +121,47 @@ export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: 
 
 const xenonRebalanceMinutes = 30
 
+export const xenonOpeningStartAt = (plan: FundedEntryExitPlan, observedAt: string) => {
+  const { source, sourceStartAt } = plan.levels
+  if (
+    !('setup' in source) ||
+    source.setup !== 'XENON_V2D' ||
+    !(source.tag.startsWith('F3_W1A_') || source.tag.startsWith('F1_')) ||
+    Date.parse(observedAt) >= Date.parse(sourceStartAt) + xenonRebalanceMinutes * jevSignalIntervalMs
+  )
+    return undefined
+  return sourceStartAt
+}
+
+const isolatedOpeningLeg = (portfolio: JevManagedPortfolio, symbol: string, deadlineMs: number) => {
+  const state = portfolio.brokerState
+  if (
+    portfolio.xenonOpeningEntryOnly !== true ||
+    portfolio.exitRequestedAt !== null ||
+    Date.parse(state.positionsObservedAt) < deadlineMs ||
+    Date.parse(state.ordersObservedAt) < deadlineMs ||
+    !portfolio.entryFills.every((fill) => fill.symbol === symbol)
+  )
+    return false
+  const held = state.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+  const position = held[0]
+  if (held.length !== 1 || position?.symbol !== symbol) return false
+  const quantity = BigInt(position.quantityAtoms)
+  // The portfolio decoder binds live protection to the entry plan, intent and exact exit side.
+  const open = state.orders.filter((order) => !isTerminalJevOrder(order.status))
+  if (open.some((order) => order.symbol !== symbol || order.status === OrderStatus.PartiallyFilled)) return false
+  const stops = open.filter((order) => order.orderType === OrderType.StopLimit)
+  return stops.length === 1 && BigInt(stops[0]?.quantityAtoms ?? '0') === (quantity < 0n ? -quantity : quantity)
+}
+
 /** The frozen planner observes zero-based, completed bars and acts at the next minute open. */
 export const xenonExitCheckpoint = (
-  protocol: { readonly schemaVersion?: string },
+  protocol: Partial<JevExitEvidenceMaterial['protocol']>,
   plan: FundedEntryExitPlan,
   calendar: MarketHours,
   sessionDate: string,
   observedAt: string,
+  portfolio?: JevManagedPortfolio,
 ) => {
   const source = plan.levels.source
   if (
@@ -125,6 +176,27 @@ export const xenonExitCheckpoint = (
   if (session === undefined || observedAt >= session.closeAt) return undefined
   const open = Date.parse(session.openAt)
   const minute = Math.floor((Date.parse(observedAt) - open) / 60_000) - 1
+  if (
+    portfolio !== undefined &&
+    xenonOpeningStartAt(plan, observedAt) === session.openAt &&
+    protocol.decisionDelaySeconds !== undefined &&
+    protocol.inferenceValidityMs !== undefined &&
+    protocol.maximumQuoteAgeMs !== undefined &&
+    usesReconciledXenonBaskets({ ...protocol, schemaVersion: protocol.schemaVersion })
+  ) {
+    const window = xenonEntryWindow(session, { schemaVersion: protocol.schemaVersion }, plan.levels.sourceEndAt)
+    if (window !== null && Date.parse(window.startAt) < open + xenonRebalanceMinutes * jevSignalIntervalMs) {
+      // A final grace observation can still finish inference and submit against its execution quote.
+      const deadline =
+        jevSignalDueAtMs(Date.parse(window.lastRangeEndAt) + jevSignalIntervalMs, {
+          decisionDelaySeconds: protocol.decisionDelaySeconds,
+        }) +
+        protocol.inferenceValidityMs +
+        protocol.maximumQuoteAgeMs
+      if (Date.parse(observedAt) >= deadline && isolatedOpeningLeg(portfolio, plan.levels.symbol, deadline))
+        return JevExitReason.XenonUnmatchedOpening
+    }
+  }
   if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) return JevExitReason.XenonRebalance
   const flatten =
     (Date.parse(session.closeAt) - open) / 60_000 - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
@@ -447,6 +519,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
       case JevExitReason.ProtectiveStop:
       case JevExitReason.ProfitTarget:
       case JevExitReason.XenonPhaseClose:
+      case JevExitReason.XenonUnmatchedOpening:
       case JevExitReason.OppositeBandExit: {
         const short = isShortExitPlan(entryPlan)
         const { bid, ask, quote, snapshot } = yield* verifiedPositionQuote(
@@ -460,13 +533,14 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         )
         const exitPrice = short ? ask : bid
         const crossed =
-          trigger.reason === JevExitReason.XenonPhaseClose
+          trigger.reason === JevExitReason.XenonPhaseClose || trigger.reason === JevExitReason.XenonUnmatchedOpening
             ? xenonExitCheckpoint(
                 protocol,
                 entryPlan,
                 snapshot.manifest.calendar,
                 evidence.sessionDate,
                 evidence.observedAt,
+                portfolio,
               ) === trigger.reason
             : trigger.reason === JevExitReason.ProtectiveStop
               ? jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio)

@@ -5,6 +5,7 @@ import { TestClock } from 'effect/testing'
 import { CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { retryableOperationalError } from '../errors'
+import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
@@ -16,13 +17,21 @@ import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { decideJevExit, JevExitReason, JevExitTargetSchema, jevMaximumHoldSchedule, xenonExitCheckpoint } from './exit'
+import { decideJevPositionHold } from './hold'
 import { nativeJevFixture } from './native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './portfolio'
-import { candidateJevProtocolV55Document, candidateJevProtocolV58Document, decodeJevProtocol } from './protocol'
+import {
+  candidateJevProtocolV55Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  decodeJevProtocol,
+  retainedVetoV59Document,
+} from './protocol'
 import { evaluateJevPositionManagement, jevBreadthRegimeQuery, jevPricingQuery } from './runtime'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 
 const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
+const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
 const { calendar, sessionDate } = streamingFixtureRequest()
 const session = regularEquitySessions(calendar).find((day) => day.date === sessionDate)!
 const at = (minute: number, seconds = 2) =>
@@ -37,7 +46,7 @@ const history = Array.from({ length: 10 }, (_, index) => ({
 }))
 const managed = (
   minute: number,
-  tag: 'F3_W1A_L' | 'P2_MID_SEMI' | 'F3_W1B_ETF',
+  tag: 'F1_MEGA_HEDGE' | 'F1_DIR_SEMI' | 'F1_DIR_ETF' | 'F3_W1A_L' | 'F3_W1A_S' | 'P2_MID_SEMI' | 'F3_W1B_ETF',
   hold: number,
   sourceEnd: number,
   seconds = 2,
@@ -202,6 +211,7 @@ const runPositionManagement = (
   portfolio: ReturnType<typeof managed>['portfolio'],
   observedAt: string,
   marketData: IntradayMarketDataService,
+  protocol = v58,
 ) =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -217,7 +227,7 @@ const runPositionManagement = (
         },
         entryDecisionHash: portfolio.entryDecisionHash,
         authorityGenerationHash: '1'.repeat(64),
-        protocol: v58,
+        protocol,
         calendar,
         brokerState: portfolio.brokerState,
         symbol: 'AAPL',
@@ -236,11 +246,12 @@ const makePricingSnapshotAt = (
   customize?: (
     raw: ReturnType<typeof makeIntradayMomentumTestSnapshot>,
   ) => ReturnType<typeof makeIntradayMomentumTestSnapshot>,
+  protocol = v58,
 ) => {
   const pricingQuery = Result.getOrThrow(
-    jevPricingQuery(fixture.draft, v58, calendar, observedAt, ['AAPL'], IntradaySnapshotPurpose.Liquidation),
+    jevPricingQuery(fixture.draft, protocol, calendar, observedAt, ['AAPL'], IntradaySnapshotPurpose.Liquidation),
   )
-  const raw = makeIntradayMomentumTestSnapshot(v58, { ...pricingQuery, archiveWatermarks: [] })
+  const raw = makeIntradayMomentumTestSnapshot(protocol, { ...pricingQuery, archiveWatermarks: [] })
   return streamingFixtureFromRaw(customize ? customize(raw) : raw, pricingQuery).snapshot
 }
 
@@ -306,6 +317,207 @@ const mutatePricingSnapshotQuote = (
     latestQuotes: { ...snapshot.latestQuotes, AAPL: { ...snapshot.latestQuotes['AAPL']!, bidSize: 0 } },
   } as VerifiedStrategyMarketSnapshot
 }
+
+const openingLeg = (
+  tag: 'F1_MEGA_HEDGE' | 'F1_DIR_SEMI' | 'F1_DIR_ETF' | 'F3_W1A_L' | 'F3_W1A_S',
+  seconds = 21,
+  sibling?: OrderStatus | 'held',
+) => {
+  const { portfolio, plan, fixture, observedAt } = managed(
+    5,
+    tag,
+    119,
+    tag === 'F1_MEGA_HEDGE' ? 2 : tag === 'F1_DIR_ETF' ? 4 : 3,
+    seconds,
+  )
+  const state = portfolio.brokerState
+  const short = tag === 'F3_W1A_S'
+  const position = state.positions[0]!
+  const entry = { ...state.orders[0]!, side: short ? OrderSide.Sell : OrderSide.Buy }
+  const { maximumEntryPriceMicros: _price, ...levels } = plan.levels
+  const heldPlan = short
+    ? {
+        schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
+        levels: {
+          ...levels,
+          schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1',
+          positionSide: 'SHORT',
+          minimumEntryPriceMicros: '99000000',
+          stopPriceMicros: '110000000',
+          stopLimitPriceMicros: '111000000',
+          profitLimitPriceMicros: '90000000',
+        },
+        maximumQuantityAtoms: '10000000000',
+        collateralMicros: '500000000',
+        saleNetProceedsMicros: '500000000',
+        estimatedStopPnlMicros: '-50000000',
+        estimatedTargetPnlMicros: '50000000',
+      }
+    : plan
+  const orders = [
+    entry,
+    {
+      ...entry,
+      brokerOrderId: 'stop',
+      clientOrderId: 'stop-client',
+      side: short ? OrderSide.Buy : OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      stopPriceMicros: heldPlan.levels.stopPriceMicros,
+      limitPriceMicros: heldPlan.levels.stopLimitPriceMicros,
+      quantityAtoms: entry.filledQuantityAtoms,
+      filledQuantityAtoms: '0',
+      status: OrderStatus.New,
+    },
+  ]
+  const positions = [
+    short
+      ? {
+          ...position,
+          quantityAtoms: '-5000000000',
+          costBasisMicros: '-500000000',
+          marketValueMicros: '-510000000',
+          unrealizedPnlMicros: '-10000000',
+        }
+      : position,
+  ]
+  if (sibling === 'held') positions.push({ ...position, symbol: 'AMZN' })
+  else if (sibling !== undefined)
+    orders.push({
+      ...entry,
+      symbol: 'AMZN',
+      brokerOrderId: 'other',
+      clientOrderId: 'other-client',
+      intentId: '2'.repeat(64),
+      filledQuantityAtoms: sibling === OrderStatus.PartiallyFilled ? '1000000000' : '0',
+      status: sibling,
+    })
+  const hash = Result.getOrThrow(reconciledStateHash({ ...state, orders, positions }))
+  const held = Result.getOrThrow(
+    decodeJevPortfolio({
+      ...portfolio,
+      entryFills: portfolio.entryFills.map((fill) => ({ ...fill, side: entry.side })),
+      exitPolicy: { ...portfolio.exitPolicy, plans: { AAPL: heldPlan } },
+      protectionIntentIds: [entry.intentId],
+      xenonOpeningEntryOnly: true,
+      brokerState: {
+        ...state,
+        orders,
+        positions,
+        reconciliation: { ...state.reconciliation, observedHash: hash, expectedHash: hash },
+      },
+    }),
+  )
+  if (held.purpose !== JevPurpose.Manage) throw new Error('Expected a managed opening leg')
+  return { fixture, observedAt, portfolio: held }
+}
+
+const evaluateOpening = ({ fixture, portfolio, observedAt }: ReturnType<typeof openingLeg>, stale = false) => {
+  const snapshot = makePricingSnapshotAt(fixture, observedAt, undefined, v59)
+  return runPositionManagement(
+    fixture,
+    portfolio,
+    observedAt,
+    {
+      check: Effect.void,
+      loadSnapshot: () => Effect.succeed(stale ? mutatePricingSnapshotQuote(snapshot, observedAt, 'stale') : snapshot),
+      verifyReference: () => Effect.die('unused'),
+    },
+    v59,
+  )
+}
+
+test.each(['F3_W1A_L', 'F3_W1A_S', 'F1_MEGA_HEDGE', 'F1_DIR_SEMI', 'F1_DIR_ETF'] as const)(
+  '%s closes only its reconciled residual after final opening admission and pricing expire',
+  async (tag) => {
+    const leg = openingLeg(tag, 21, OrderStatus.Canceled)
+    const result = await evaluateOpening(leg)
+    expect(result._tag).toBe('Exit')
+    if (result._tag !== 'Exit') throw new Error('Expected an unmatched opening exit')
+    expect(result.target).toMatchObject({
+      reason: 'XENON_UNMATCHED_OPENING',
+      symbols: ['AAPL'],
+      targetWeights: { AAPL: 0 },
+    })
+    expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
+    const { trigger, ...evidence } = result.target.evidence
+    if (!('manifest' in trigger)) throw new Error('Expected a quote-bound exit')
+    const hold = {
+      ...evidence,
+      authorityGenerationHash: '1'.repeat(64),
+      source: { manifest: trigger.manifest, rows: trigger.rows },
+    }
+    expect(Result.isFailure(decideJevPositionHold(hold))).toBe(true)
+    expect(Result.isFailure(decideJevExit({ ...evidence, trigger, protocol: v58 }))).toBe(true)
+    expect(Result.isFailure(decideJevExit({ ...evidence, trigger, protocol: retainedVetoV59Document }))).toBe(true)
+    expect(Result.isSuccess(decideJevPositionHold({ ...hold, protocol: retainedVetoV59Document }))).toBe(true)
+    expect(
+      Result.isFailure(decideJevExit({ ...evidence, trigger, portfolio: openingLeg(tag, 21, 'held').portfolio })),
+    ).toBe(true)
+  },
+)
+
+test('a naturally exited partner or missing fill history prevents an opening unwind', async () => {
+  const leg = openingLeg('F3_W1A_L')
+  const { xenonOpeningEntryOnly: _proof, ...portfolio } = leg.portfolio
+  expect(await evaluateOpening({ ...leg, portfolio })).toMatchObject({
+    _tag: 'Wait',
+    details: { waitReason: 'JEV_POSITION_HELD' },
+  })
+  const plan = portfolio.exitPolicy.plans['AAPL']!
+  expect(xenonExitCheckpoint(v59, plan, calendar, sessionDate, at(30), leg.portfolio)).toBe(
+    JevExitReason.XenonRebalance,
+  )
+  const alreadyRequested = { ...leg.portfolio, exitRequestedAt: leg.observedAt }
+  expect(await evaluateOpening({ ...leg, portfolio: alreadyRequested })).toMatchObject({
+    _tag: 'Exit',
+    target: { reason: JevExitReason.ProtectionReleased },
+  })
+})
+
+test('an opening exit requires the exact armed stop and leaves other waves alone', async () => {
+  const { portfolio, fixture, observedAt } = managed(5, 'F1_MEGA_HEDGE', 119, 2, 21)
+  expect(
+    await evaluateOpening({ fixture, observedAt, portfolio: { ...portfolio, xenonOpeningEntryOnly: true } }),
+  ).toMatchObject({
+    _tag: 'Wait',
+    details: { waitReason: 'JEV_POSITION_HELD' },
+  })
+  for (const [tag, hold, minute] of [
+    ['F3_W1B_ETF', 90, 30],
+    ['P2_MID_SEMI', 149, 181],
+  ] as const) {
+    const wave = managed(minute + 5, tag, hold, minute)
+    expect(await evaluateOpening(wave)).toMatchObject({
+      _tag: 'Wait',
+      details: { waitReason: 'JEV_POSITION_HELD' },
+    })
+  }
+})
+
+test.each([OrderStatus.Pending, OrderStatus.New, OrderStatus.PartiallyFilled, 'held'] as const)(
+  'a second position or unresolved order (%s) cannot authorize an unmatched opening close',
+  async (sibling) => {
+    expect(await evaluateOpening(openingLeg('F3_W1A_L', 21, sibling))).toMatchObject({
+      _tag: 'Wait',
+      details: { waitReason: 'JEV_POSITION_HELD' },
+    })
+  },
+)
+
+test('the final opening decision can finish before an isolated leg is unwound, and pricing must be fresh', async () => {
+  const before = openingLeg('F3_W1A_L', 20)
+  const due = openingLeg('F3_W1A_L')
+  expect(await evaluateOpening(before)).toMatchObject({ _tag: 'Wait', details: { waitReason: 'JEV_POSITION_HELD' } })
+  expect(await evaluateOpening({ ...due, portfolio: before.portfolio })).toMatchObject({
+    _tag: 'Wait',
+    details: { waitReason: 'JEV_POSITION_HELD' },
+  })
+  expect(await evaluateOpening(due, true)).toMatchObject({
+    _tag: 'Wait',
+    details: { readiness: { reason: DecisionReadinessReason.SnapshotStale } },
+  })
+})
 
 test.each(['missing', 'stale', 'zero-bid'] as const)(
   'P2_MID with %s quote waits with SnapshotStale and preserves MaximumHold deadline metadata',

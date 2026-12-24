@@ -37,7 +37,7 @@ import {
   jevAuditSleeve,
   type AuditSkippedEntry,
 } from '@/tools/reports/live-profitability/evidence'
-import { morningV59, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
+import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 // A different deflate implementation changes chart bytes and leaves verified trades unattributed.
 export const auditRuntimeIssue =
@@ -72,9 +72,9 @@ const DecisionRef = Schema.Struct({
 })
 const DecisionRow = Schema.Struct({ ...DecisionRef.fields, document_json: CycleDecisionJsonRow.fields.document_json })
 const decodeDecisionJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown))
-const isMorningV59 = Schema.is(
+const isXenonV59 = Schema.is(
   Schema.Struct({
-    bindings: Schema.Struct({ strategyProtocolHash: Schema.Literal(morningV59.strategyProtocol) }),
+    bindings: Schema.Struct({ strategyProtocolHash: Schema.Literals(xenonV59Protocols) }),
   }),
 )
 
@@ -82,8 +82,11 @@ const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_jso
   const decoded = decodeDecisionJson(document_json)
   if (Result.isFailure(decoded)) return undefined
   const document = decoded.success
-  if (isMorningV59(document))
-    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, morningV59.protocol))
+  if (isXenonV59(document)) {
+    const program = jevProgramForHash(document.bindings.strategyProtocolHash)
+    if (program === undefined) return undefined
+    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, program.protocol))
+  }
   return verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]?.document
 }
 

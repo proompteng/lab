@@ -387,6 +387,7 @@ describe('Machine #20b: jevPositionManagementMachine', () => {
     { type: 'PROTECTIVE_STOP_CROSSED' },
     { type: 'PROFIT_TARGET_CROSSED' },
     { type: 'XENON_PHASE_CLOSE_DUE' },
+    { type: 'XENON_UNMATCHED_OPENING' },
     { type: 'XENON_REBALANCE_TRIGGERED' },
     { type: 'REGIME_FLIP_DETECTED', snapshotStale: false },
     { type: 'REGIME_FLIP_DETECTED', snapshotStale: true },
@@ -400,6 +401,10 @@ describe('Machine #20b: jevPositionManagementMachine', () => {
 
   test('exhaustive model check covers 100% of states & edges and proves MaximumHold preemption + RegimeFlipExit staleness safety', () => {
     const result = exploreMachine(jevPositionManagementMachine, positionAlphabet, (before, event, after) => {
+      if (event.type === 'XENON_UNMATCHED_OPENING' && before.value === 'EvaluatingExit') {
+        expect(after.value).toBe('ExitRequired')
+        expect(after.context.exitReason).toBe('XENON_UNMATCHED_OPENING')
+      }
       // INVARIANT 1: MaximumHold deadline ALWAYS preempts SnapshotStale and NEVER downgrades to Held or WaitingSnapshotStale.
       if (event.type === 'MAXIMUM_HOLD_DUE' && before.status !== 'done' && before.value !== 'WaitingReconciliation') {
         expect(after.value).not.toBe('Held')

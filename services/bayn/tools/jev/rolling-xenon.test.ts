@@ -5,7 +5,7 @@ import { v59SessionFixture } from '../../src/jev/v59-xenon-cutover.test-support'
 import { IsoDateSchema } from '../../src/schemas'
 import { streamingFixtureRequest } from '../../src/testing/streaming-market-fixture'
 import { OpeningSessionSchema } from './opening-chart-study'
-import { createP2Study, planWindows, replayP2 } from './rolling-p2'
+import { createRollingXenonStudy, planWindows, replayRollingXenon } from './rolling-xenon'
 
 const { calendar, sessionDate } = streamingFixtureRequest()
 const open = Date.parse('2026-09-04T13:30:00Z')
@@ -53,7 +53,7 @@ test('rolling windows honor the flatten boundary and use available bars only', (
   expect(changed.windows[0]?.signals[0]).toMatchObject({ chartBars: 45, missing: 1 })
   expect(changed.windows[0]?.signals[0]?.symbol).toBe(plan.windows[0]?.signals[0]?.symbol)
   expect(changed.windows[1]?.signals).toEqual([])
-  expect(replayP2(changed, 'fixed', 'bars').netUsd).toBeNull()
+  expect(replayRollingXenon(changed, 'fixed', 'bars').netUsd).toBeNull()
   const early = planWindows({
     ...session,
     calendar: {
@@ -66,31 +66,35 @@ test('rolling windows honor the flatten boundary and use available bars only', (
   expect(early.windows.at(-1)?.minute).toBe(165)
 })
 
-test('a held P2 basket blocks new windows, with no invented model replies or quote fills', () => {
+test('a held Rolling Xenon basket blocks new windows, with no invented model replies or quote fills', () => {
   const plan = planWindows(session)
-  expect(replayP2(plan, 'off', 'bars').netUsd).toBe(0)
-  const fixed = replayP2(plan, 'fixed', 'bars')
+  expect(replayRollingXenon(plan, 'off', 'bars').netUsd).toBe(0)
+  const fixed = replayRollingXenon(plan, 'fixed', 'bars')
   expect(fixed.trades.map((t) => t.minute)).toEqual([180, 180, 180])
   expect(fixed.trades.every((t) => t.exitMinute === 329)).toBe(true)
-  const rolling = replayP2(plan, 'rolling', 'bars')
+  const rolling = replayRollingXenon(plan, 'rolling', 'bars')
   expect(rolling.trades[0]?.entryMinute).toBe(47)
   expect(rolling.skips['held']).toBeGreaterThan(0)
   expect(rolling.netUsd).toBeGreaterThan(0)
   expect(rolling.stressNetUsd).toBeLessThan(rolling.netUsd!)
   expect(rolling.trades.every((t) => t.exitMinute < 385)).toBe(true)
-  expect(replayP2(plan, 'rolling', 'quotes')).toMatchObject({
+  expect(replayRollingXenon(plan, 'rolling', 'quotes')).toMatchObject({
     trades: [],
     netUsd: null,
     stressNetUsd: null,
     observedNetUsd: 0,
   })
   const missingOpen = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 182) })
-  expect(replayP2(missingOpen, 'fixed', 'bars')).toMatchObject({ netUsd: null, stressNetUsd: null, observedNetUsd: 0 })
+  expect(replayRollingXenon(missingOpen, 'fixed', 'bars')).toMatchObject({
+    netUsd: null,
+    stressNetUsd: null,
+    observedNetUsd: 0,
+  })
 })
 
 test('signal coverage requires timely final bars at both ends of the return', () => {
   const absent = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 150) })
-  expect(replayP2(absent, 'fixed', 'bars')).toMatchObject({
+  expect(replayRollingXenon(absent, 'fixed', 'bars')).toMatchObject({
     netUsd: null,
     stressNetUsd: null,
     observedNetUsd: 0,
@@ -101,7 +105,7 @@ test('signal coverage requires timely final bars at both ends of the return', ()
       ...session,
       bars: session.bars.map((b) => (b.minute === minute && b.symbol === 'AAPL' ? { ...b, ingested: at(182) } : b)),
     })
-    const result = replayP2(partial, 'fixed', 'bars')
+    const result = replayRollingXenon(partial, 'fixed', 'bars')
     expect(result.netUsd).toBeNull()
     expect(result.observedNetUsd).toBeGreaterThan(0)
   }
@@ -109,19 +113,21 @@ test('signal coverage requires timely final bars at both ends of the return', ()
 
 test('first basket waits for a fill, morning and afternoon split at noon ET', () => {
   const plan = planWindows(session)
-  const first = replayP2(plan, 'first', 'bars')
+  const first = replayRollingXenon(plan, 'first', 'bars')
   expect(first.trades.map((t) => t.minute)).toEqual([45, 45, 45])
   const late = {
     ...plan,
     windows: plan.windows.filter((w) => w.minute >= 135),
   }
-  expect(replayP2(late, 'morning', 'bars').trades.map((t) => t.minute)).toEqual([135, 135, 135])
-  expect(replayP2(late, 'afternoon', 'bars').trades.map((t) => t.minute)).toEqual([150, 150, 150, 300, 300, 300])
+  expect(replayRollingXenon(late, 'morning', 'bars').trades.map((t) => t.minute)).toEqual([135, 135, 135])
+  expect(replayRollingXenon(late, 'afternoon', 'bars').trades.map((t) => t.minute)).toEqual([
+    150, 150, 150, 300, 300, 300,
+  ])
   const missing = planWindows({
     ...session,
     bars: session.bars.filter((b) => b.minute !== 47),
   })
-  const later = replayP2(missing, 'first', 'bars')
+  const later = replayRollingXenon(missing, 'first', 'bars')
   expect(later.trades.map((t) => t.minute)).toEqual([60, 60, 60])
   expect(later.netUsd).toBeNull()
 })
@@ -134,13 +140,13 @@ test('volatility filter keeps only legs clearing one tenth of their prior range'
     rqBps: -20,
     atr10Bps: [201, 200, 250][i]!,
   }))
-  const result = replayP2({ ...plan, windows: [{ ...window, signals }] }, 'strong', 'bars')
+  const result = replayRollingXenon({ ...plan, windows: [{ ...window, signals }] }, 'strong', 'bars')
   expect(result.trades.map((t) => t.symbol)).toEqual([signals[1]!.symbol])
   expect(result.skips['weak-signal']).toBe(2)
 })
 
 test('cost study forecasts only from earlier complete active sessions and rejects unordered dates', () => {
-  const run = createP2Study('bars')
+  const run = createRollingXenonStudy('bars')
   const plan = planWindows(session)
   const date = (day: number) => Schema.decodeUnknownSync(IsoDateSchema)('2026-10-' + String(day).padStart(2, '0'))
   const first = run({ ...plan, sessionDate: date(1), windows: [] })
@@ -166,7 +172,7 @@ test('cost study forecasts only from earlier complete active sessions and reject
 })
 
 test('the cost hurdle can reject trading even with a positive gross return', () => {
-  const run = createP2Study('bars')
+  const run = createRollingXenonStudy('bars')
   const plan = planWindows({
     ...session,
     bars: session.bars.map((b) => (b.minute < 48 ? b : { ...b, open: 100.5, high: 100.5, low: 100.5, close: 100.5 })),
@@ -198,7 +204,7 @@ test('grace requires every filled leg to remain open even if another leg is held
       [end + 2300, end + 2400, 101.8, 101.81, 10, 10],
     ] as const
   })
-  expect(replayP2(planWindows(session, quotes), 'fixed', 'quotes').trades).toHaveLength(3)
+  expect(replayRollingXenon(planWindows(session, quotes), 'fixed', 'quotes').trades).toHaveLength(3)
   const stopped = planWindows(
     {
       ...session,
@@ -206,7 +212,7 @@ test('grace requires every filled leg to remain open even if another leg is held
     },
     quotes,
   )
-  const result = replayP2(stopped, 'fixed', 'quotes')
+  const result = replayRollingXenon(stopped, 'fixed', 'quotes')
   expect(result.trades.map((t) => [t.entryMinute, t.exitMinute])).toEqual([
     [181, 182],
     [182, 329],
@@ -224,7 +230,7 @@ test('late entries face an immediate phase close, including spread and costs', (
     ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
     windows: [{ minute, present: 17, lookbackPresent: 17, signals }],
   }
-  const result = replayP2(plan, 'rolling', 'quotes')
+  const result = replayRollingXenon(plan, 'rolling', 'quotes')
   expect(result.trades).toHaveLength(1)
   expect(result.trades[0]).toMatchObject({ minute, entryMinute: 331, exitMinute: 331, shares: 5 })
   expect(result.netUsd).toBeLessThan(-0.05)
@@ -232,7 +238,7 @@ test('late entries face an immediate phase close, including spread and costs', (
 
 test('missing stop observations make strict net unknown', () => {
   const plan = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 200) })
-  const result = replayP2(plan, 'fixed', 'bars')
+  const result = replayRollingXenon(plan, 'fixed', 'bars')
   expect(result.netUsd).toBeNull()
   expect(result.observedNetUsd).toBeGreaterThan(0)
 })
@@ -246,7 +252,7 @@ test('the grace window rejects adverse drift and late quotes, then permits one p
     return [sessionDate, minute, symbol, q, [end + 2300, end + 2400, ask - 0.01, ask, 10, 3]] as const
   }
   const plan = planWindows(session, [book(180, 101.8, 2500), book(181, 102.1, 1000), book(182, 101.83, 1000)])
-  const result = replayP2(plan, 'fixed', 'quotes')
+  const result = replayRollingXenon(plan, 'fixed', 'quotes')
   expect(result.skips).toMatchObject({ 'late-quote': 1, 'adverse-grace': 1 })
   expect(result.trades).toHaveLength(1)
   expect(result.trades[0]).toMatchObject({ symbol, entryMinute: 183, shares: 3 })
@@ -260,7 +266,7 @@ test('execution quotes must follow both the decision and the anchor snapshot', (
   const quote = (event: number, arrival: number) => [end + event, end + arrival, 101.8, 101.81, 10, 5] as const
   for (const when of [900, 1700, 2000]) {
     const plan = planWindows(session, [[sessionDate, 180, symbol, quote(800, 1800), quote(when, 2500)]])
-    expect(replayP2(plan, 'fixed', 'quotes')).toMatchObject({ trades: [], netUsd: null, observedNetUsd: 0 })
+    expect(replayRollingXenon(plan, 'fixed', 'quotes')).toMatchObject({ trades: [], netUsd: null, observedNetUsd: 0 })
   }
 })
 
@@ -277,7 +283,7 @@ test('quote fallback requires valid anchor and submitted limit before considerin
         [end + 2300, end + 2400, execution - 0.01, execution, 1000, 1000],
       ],
     ])
-    return replayP2(plan, 'fixed', 'quotes')
+    return replayRollingXenon(plan, 'fixed', 'quotes')
   }
   expect(simulate(100.4, 100.45).skips['invalid-bracket']).toBe(1)
   expect(simulate(117.1, 117.1).skips['invalid-bracket']).toBe(1)
@@ -296,7 +302,7 @@ test('short limits round up to a tick and the safety buy covers a falling positi
   }
   const symbol = planWindows(falling).windows.find((w) => w.minute === 180)!.signals[0]!.symbol
   const run = (bid: number) =>
-    replayP2(
+    replayRollingXenon(
       planWindows(falling, [
         [
           sessionDate,
@@ -321,7 +327,7 @@ test('short limits round up to a tick and the safety buy covers a falling positi
 
 test('the funded profit limit exits before a reversal, and simultaneous stop and target are unresolved', () => {
   const run = (low: number) =>
-    replayP2(
+    replayRollingXenon(
       planWindows({
         ...session,
         bars: session.bars.map((b) =>
