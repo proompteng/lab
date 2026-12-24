@@ -26,7 +26,10 @@ import {
 import { decideExecutionControllerRotation, decideExecutionControllerTick } from '../execution/controller'
 import { planExecutionIntent } from '../execution/intents/domain'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
-import { executionCapitalLimitsFromPolicy, validateExecutionBrokerSubmitSnapshot } from '../execution/mutation-authority'
+import {
+  executionCapitalLimitsFromPolicy,
+  validateExecutionBrokerSubmitSnapshot,
+} from '../execution/mutation-authority'
 import { alpacaEntryProtectionMethod, decidePositionProtection } from '../execution/position-protection'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeReplayBroker, type ReplayBrokerConfig } from '../intraday-replay/broker'

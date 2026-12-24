@@ -136,10 +136,7 @@ export const exchangeSessions = (hours: MarketHours): readonly MarketCalendarSes
 export const regularEquitySessions = (hours: MarketCalendarObservation): readonly MarketCalendarSession[] =>
   hours.providerSessions.map(({ date, regularOpenAt: openAt, regularCloseAt: closeAt }) => ({ date, openAt, closeAt }))
 
-export const regularEquitySessionCloseAt = (
-  hours: MarketHours | undefined,
-  sessionDate: string,
-): string | undefined =>
+export const regularEquitySessionCloseAt = (hours: MarketHours | undefined, sessionDate: string): string | undefined =>
   hours === undefined || isContinuousMarket(hours)
     ? undefined
     : regularEquitySessions(hours).find(({ date }) => date === sessionDate)?.closeAt

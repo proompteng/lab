@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import { Effect, Result } from 'effect'
 import { TestClock } from 'effect/testing'
-import { AssetBorrowStatus, AssetClass, AssetExchange, AssetStatus, AssetReadPurpose, OrderCollection, OrderStatus } from '../broker/alpaca/model'
+import {
+  AssetBorrowStatus,
+  AssetClass,
+  AssetExchange,
+  AssetStatus,
+  AssetReadPurpose,
+  OrderCollection,
+  OrderStatus,
+} from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { CycleState } from '../cycle/model'
@@ -19,7 +27,10 @@ import {
 import { decideRiskTransition, planExecutionIntent } from '../execution/intents/domain'
 import { nextIntentState } from '../execution/intents/lifecycle'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
-import { executionCapitalLimitsFromPolicy, validateExecutionBrokerSubmitSnapshot } from '../execution/mutation-authority'
+import {
+  executionCapitalLimitsFromPolicy,
+  validateExecutionBrokerSubmitSnapshot,
+} from '../execution/mutation-authority'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeReplayBroker, type ReplayBrokerConfig } from '../intraday-replay/broker'
 import { jevMarketForSymbol } from '../jev/markets'
@@ -209,6 +220,7 @@ export const replayFill = async (input: {
         yield* TestClock.setTime(Date.parse(checkpoint.observedAt))
         const broker = yield* makeReplayBroker({
           ...config,
+          advanceToArrival: (atMs) => TestClock.setTime(atMs),
           restoreCheckpoint: { value, expectedHash: checkpoint.checkpointHash },
         })
         const restored = yield* broker.checkpoint
