@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { projectBrokerTradeUpdate, BrokerStreamReconciliationReason } from './trade-update-projection'
+import {
+  decodeFillFreeCancelTradeUpdate,
+  projectBrokerTradeUpdate,
+  BrokerStreamReconciliationReason,
+} from './trade-update-projection'
 import type { BrokerNotification } from './notifications'
 import { BrokerEnvironment } from './identity'
 import { decodeOrder } from './alpaca/model'
@@ -394,5 +398,75 @@ describe('broker trade-update projection', () => {
       bindings,
     )
     expect(result).toMatchObject({ _tag: 'ReconcileRequired', reason })
+  })
+
+  test('decodeFillFreeCancelTradeUpdate accepts only fill-free canceled/pending_cancel updates for the bound account', () => {
+    const canceled = childNotification('canceled', {
+      canceled_at: '2026-11-11T17:37:18.784802Z',
+      updated_at: '2026-11-11T17:37:18.784802Z',
+    })
+    const decodedCanceled = decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), accountId)
+    expect(decodedCanceled).toMatchObject({
+      brokerEvent: 'canceled',
+      order: {
+        accountId,
+        brokerOrderId: orderId,
+        clientOrderId: childOrder.client_order_id,
+        symbol: 'AAPL',
+        side: 'SELL',
+        orderType: 'STOP_LIMIT',
+        timeInForce: 'DAY',
+        quantityAtoms: '2000000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '119000000',
+        stopPriceMicros: '120000000',
+      },
+    })
+    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(canceled), 'other-account')).toBeUndefined()
+
+    const pendingCancel = childNotification('pending_cancel', {
+      status: 'pending_cancel',
+      updated_at: '2026-11-11T17:37:18.784802Z',
+    })
+    expect(decodeFillFreeCancelTradeUpdate(JSON.stringify(pendingCancel), accountId)?.brokerEvent).toBe(
+      'pending_cancel',
+    )
+
+    // Reject fills, partial fills, order_cancel_rejected, SessionReady, mismatched status, execution fields, malformed JSON.
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(
+          childNotification(
+            'fill',
+            { status: 'filled', filled_qty: '2' },
+            { execution_id: executionId, qty: '2', price: '120' },
+          ),
+        ),
+        accountId,
+      ),
+    ).toBeUndefined()
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('order_cancel_rejected', { status: 'new' })),
+        accountId,
+      ),
+    ).toBeUndefined()
+    expect(
+      decodeFillFreeCancelTradeUpdate(JSON.stringify(childNotification('canceled', { status: 'new' })), accountId),
+    ).toBeUndefined()
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', {}, { qty: '1', price: '120' })),
+        accountId,
+      ),
+    ).toBeUndefined()
+    expect(
+      decodeFillFreeCancelTradeUpdate(
+        JSON.stringify(childNotification('canceled', { replaced_by: parentOrderId })),
+        accountId,
+      ),
+    ).toBeUndefined()
+    expect(decodeFillFreeCancelTradeUpdate('{}', accountId)).toBeUndefined()
+    expect(decodeFillFreeCancelTradeUpdate('not-json', accountId)).toBeUndefined()
   })
 })

@@ -2,14 +2,27 @@ import { Result, Schema } from 'effect'
 
 import { sha256 } from '../hash'
 import { quantityFromDecimal } from '../quantity'
-import { Sha256Schema, UtcInstantSchema } from '../schemas'
+import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { IntentBinding } from '../db/intent-bindings'
-import { isBracketProtection, isEquityShortProtection, isStopProtection, type Order } from '../execution/contracts'
+import {
+  isBracketProtection,
+  isEquityShortProtection,
+  isStopProtection,
+  type Order,
+  type OrderSide,
+  type OrderType,
+  type TimeInForce,
+} from '../execution/contracts'
 import { fillObservation, orderObservation, type BrokerEventInput, type FillEventInput } from './observations'
 import { fillActivityIdentity } from './activities'
 import { OrderResponseSchema, U128_MAX, responseParseOptions } from './alpaca/model'
 import { normalizeOrderResult } from './alpaca/normalizers'
-import type { BrokerNotification } from './notifications'
+import {
+  alpacaOrderSideToContract,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+} from './alpaca/wire-adapters'
+import { BrokerNotificationSchema, type BrokerNotification } from './notifications'
 
 type OrderEventInput = Extract<BrokerEventInput, { readonly _tag: 'Order' }>
 
@@ -126,6 +139,82 @@ const reconcile = (
   observedAt: notification.receivedAt,
   reason,
 })
+
+export interface DecodedFillFreeCancelTradeUpdate {
+  readonly brokerEvent: 'canceled' | 'pending_cancel'
+  readonly eventTimestamp: string
+  readonly receivedAt: string
+  readonly order: {
+    readonly accountId: string
+    readonly brokerOrderId: string
+    readonly clientOrderId: string
+    readonly symbol: string
+    readonly side: OrderSide
+    readonly orderType: OrderType
+    readonly timeInForce: TimeInForce
+    readonly quantityAtoms: string
+    readonly filledQuantityAtoms: string
+    readonly limitPriceMicros?: string
+    readonly stopPriceMicros?: string
+    readonly replaces?: string
+    readonly replacedBy?: string
+    readonly updatedAt?: string
+    readonly canceledAt?: string
+  }
+}
+
+export const decodeFillFreeCancelTradeUpdate = (
+  notificationJson: string,
+  expectedAccountId: string,
+): DecodedFillFreeCancelTradeUpdate | undefined => {
+  const decodedNotification = Schema.decodeUnknownResult(
+    Schema.fromJsonString(BrokerNotificationSchema),
+    strictParseOptions,
+  )(notificationJson)
+  if (Result.isFailure(decodedNotification)) return undefined
+  const notification = decodedNotification.success
+  if (notification._tag !== 'TradeUpdate' || notification.session.accountId !== expectedAccountId) return undefined
+  const decodedFrame = Schema.decodeUnknownResult(TradeUpdateFrameSchema, responseParseOptions)(notification.frameJson)
+  if (Result.isFailure(decodedFrame)) return undefined
+  const { data } = decodedFrame.success
+  if (data.event !== 'canceled' && data.event !== 'pending_cancel') return undefined
+  if (data.execution_id !== undefined || data.price !== undefined || data.qty !== undefined) return undefined
+  const normalizedOrder = normalizeOrderResult(data.order, expectedAccountId, notification.receivedAt)
+  if (Result.isFailure(normalizedOrder)) return undefined
+  const nativeOrder = normalizedOrder.success
+  if (
+    nativeOrder.status !== data.event ||
+    nativeOrder.legs !== undefined ||
+    nativeOrder.notionalMicros !== undefined ||
+    nativeOrder.quantityAtoms === undefined ||
+    nativeOrder.replaces !== undefined ||
+    nativeOrder.replacedBy !== undefined
+  )
+    return undefined
+  const orderType = alpacaOrderTypeToContract(nativeOrder.orderType)
+  const timeInForce = alpacaTimeInForceToContract(nativeOrder.timeInForce)
+  if (orderType === undefined || timeInForce === undefined) return undefined
+  return {
+    brokerEvent: data.event,
+    eventTimestamp: data.timestamp,
+    receivedAt: notification.receivedAt,
+    order: {
+      accountId: nativeOrder.accountId,
+      brokerOrderId: nativeOrder.brokerOrderId,
+      clientOrderId: nativeOrder.clientOrderId,
+      symbol: nativeOrder.symbol,
+      side: alpacaOrderSideToContract(nativeOrder.side),
+      orderType,
+      timeInForce,
+      quantityAtoms: nativeOrder.quantityAtoms,
+      filledQuantityAtoms: nativeOrder.filledQuantityAtoms,
+      ...(nativeOrder.limitPriceMicros === undefined ? {} : { limitPriceMicros: nativeOrder.limitPriceMicros }),
+      ...(nativeOrder.stopPriceMicros === undefined ? {} : { stopPriceMicros: nativeOrder.stopPriceMicros }),
+      ...(nativeOrder.updatedAt === undefined ? {} : { updatedAt: nativeOrder.updatedAt }),
+      ...(nativeOrder.canceledAt === undefined ? {} : { canceledAt: nativeOrder.canceledAt }),
+    },
+  }
+}
 
 export const projectBrokerTradeUpdate = (
   notification: BrokerNotification,

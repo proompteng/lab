@@ -171,7 +171,7 @@ export const makeCaptureLeaseStore = (
             return yield* observationUnavailable('Broker observation owner is not active for this revision')
           return yield* sql`
     WITH owner AS (
-      SELECT account_id, generation,
+      SELECT account_id, generation, source_revision, quota_generation,
         GREATEST(
           next_poll_not_before,
           (
@@ -206,7 +206,8 @@ export const makeCaptureLeaseStore = (
       ) AS deadline) AS active
       WHERE intent.state = ${IntentState.IoStarted}
         AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
-        AND proof.evidence #>> '{frontier,observationGeneration}' = owner.generation::text
+        AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
+        AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
         AND active.deadline > execution_account_commit_now(owner.account_id)
     ), claimed AS (
       INSERT INTO broker_observation_captures (account_id, capture_id, generation)

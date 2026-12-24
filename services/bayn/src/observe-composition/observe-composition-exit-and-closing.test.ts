@@ -1653,7 +1653,7 @@ test.each(['wide-iex-armed', 'gap-armed', 'timed', 'wide-iex-absent', 'midday-na
         _tag: 'PostMutationReconciliation',
         protectionReleaseCycleId: fixture.boundCycle.identity.cycleId,
       })
-      expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
+      expect(calls).toEqual([`${intent.intentId}:armed-target-order`])
     } else {
       expect(result).toMatchObject({ _tag: 'Ready', exitTarget: { reason: JevExitReason.ProtectiveStop } })
       expect(calls).toEqual([])
