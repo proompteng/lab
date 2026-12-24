@@ -3,12 +3,13 @@ import { Result, Schema } from 'effect'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { JevBatchPlanVersion, JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { buildOpeningChartRequest, OpeningChartHistorySchema, type OpeningChartHistory } from './opening-chart'
 import { JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, retainedRollingV59Document } from './protocol'
-import { xenonV59RequestFromObservation } from './trading-signals'
+import { makeJevTradingSignalBatch, xenonV59RequestFromObservation } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
@@ -184,4 +185,132 @@ test('requires causal coverage when supplied and rejects a split across the open
       }),
     ),
   ).toBeTrue()
+})
+
+test('excludes only a candidate missing minute 2 during opening grace minute 3 instead of failing the batch', () => {
+  const { calendar } = streamingFixtureRequest()
+  const open = Date.parse('2026-09-04T13:30:00.000Z')
+  const observedAt = new Date(open + 4 * 60_000 + 1_000).toISOString()
+  const expiresAt = new Date(Date.parse(observedAt) + candidateJevProtocolV59Document.inferenceValidityMs).toISOString()
+  const prior = { filledSymbol: 'AAPL', filledSide: 'SHORT' } as const
+  const portfolio = xenonOpeningPortfolioAt(observedAt, prior)
+  const accountId = portfolio.brokerState.account.accountId
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+  const constant = (value: number) => Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, value]))
+  const raw = makeIntradayMomentumTestSnapshot(protocol, query, constant(0.002), 100, constant(1000))
+  const full = streamingFixtureFromRaw({ ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2 })) }, query)
+  const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+  const sessionFx = v59SessionFixture(query.candidateSymbols, accountId, observedAt, open, true, true)
+  const baselinePayload = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      xenonFilledSymbols: [prior.filledSymbol],
+      protocol,
+      snapshot: full.snapshot,
+      ...sessionFx,
+    }),
+  ).payload
+  const baselineObs = Result.getOrThrow(ownJevObservation(baselinePayload)).verified
+  const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(baselineObs, { graceMinutes: 2 }))
+  const target = contexts[0]
+  if (target === undefined) throw new Error('Expected at least one opening grace candidate')
+
+  const minute2Ms = open + 2 * 60_000
+  const holeSnapshot = streamingFixtureFromRaw(
+    {
+      ...raw,
+      bars: raw.bars
+        .map((bar) => ({ ...bar, close: 100.2 }))
+        .filter((bar) => !(bar.symbol === target.order.symbol && Date.parse(bar.eventAt) === minute2Ms)),
+    },
+    query,
+  ).snapshot
+  const holePayload = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      xenonFilledSymbols: [prior.filledSymbol],
+      protocol,
+      snapshot: holeSnapshot,
+      ...sessionFx,
+    }),
+  ).payload
+  const holeObs = Result.getOrThrow(ownJevObservation(holePayload)).verified
+  const holeCtx = Result.getOrThrow(xenonEntryOrdersWithFeatures(holeObs, { graceMinutes: 2 })).find(
+    (entry) => entry.order.symbol === target.order.symbol,
+  )
+  if (holeCtx === undefined) throw new Error('Expected target context in hole observation')
+  expect(Result.isFailure(xenonV59RequestFromObservation(holeObs, holeCtx))).toBeTrue()
+
+  const plan = Result.getOrThrow(
+    makeJevTradingSignalBatch({ observation: holePayload, expiresAt, planVersion: JevBatchPlanVersion.V8 }),
+  )
+  const excludedTarget = plan.candidates.find((c) => c.symbol === target.order.symbol)
+  expect(excludedTarget).toMatchObject({
+    status: JevCandidatePlanStatus.Excluded,
+    reason: JevEntryExclusion.IncompleteObstructionWindow,
+  })
+  expect(plan.candidates.some((c) => c.status === JevCandidatePlanStatus.Requested)).toBeTrue()
+})
+
+test('excludes only the symbol missing closingBars at minute 1 while keeping other candidates eligible', () => {
+  const { calendar } = streamingFixtureRequest()
+  const open = Date.parse('2026-09-04T13:30:00.000Z')
+  const observedAt = new Date(open + 2 * 60_000 + 1_000).toISOString()
+  const expiresAt = new Date(Date.parse(observedAt) + candidateJevProtocolV59Document.inferenceValidityMs).toISOString()
+  const portfolio = xenonOpeningPortfolioAt(observedAt)
+  const accountId = portfolio.brokerState.account.accountId
+  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV59Document)
+  const constant = (value: number) => Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, value]))
+  const raw = makeIntradayMomentumTestSnapshot(protocol, query, constant(0.002), 100, constant(1000))
+  const { snapshot } = streamingFixtureFromRaw(
+    { ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2 })) },
+    query,
+  )
+  const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+  const sessionFx = v59SessionFixture(query.candidateSymbols, accountId, observedAt, open, true, true)
+  const fullPayload = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      protocol,
+      snapshot,
+      ...sessionFx,
+    }),
+  ).payload
+  const fullObs = Result.getOrThrow(ownJevObservation(fullPayload)).verified
+  const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(fullObs, { graceMinutes: 2 }))
+  if (contexts.length < 2) throw new Error('Expected multiple opening candidates')
+  const droppedSymbol = contexts[0]!.order.symbol
+  const lastDay = sessionFx.xenonHistory.at(-1)!
+  const { closingBars: _dropped, ...withoutClosing } = lastDay.symbols[droppedSymbol]!
+  const partialHistory = [
+    ...sessionFx.xenonHistory.slice(0, -1),
+    { ...lastDay, symbols: { ...lastDay.symbols, [droppedSymbol]: withoutClosing } },
+  ]
+  const partialPayload = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      protocol,
+      snapshot,
+      xenonHistory: partialHistory,
+      equityShortEligibility: sessionFx.equityShortEligibility,
+    }),
+  ).payload
+  const plan = Result.getOrThrow(
+    makeJevTradingSignalBatch({ observation: partialPayload, expiresAt, planVersion: JevBatchPlanVersion.V8 }),
+  )
+  expect(plan.candidates.find((c) => c.symbol === droppedSymbol)).toMatchObject({
+    status: JevCandidatePlanStatus.Excluded,
+    reason: JevEntryExclusion.IncompleteObstructionWindow,
+  })
+  const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+  expect(requested.length).toBeGreaterThanOrEqual(1)
+  expect(requested.every((c) => c.symbol !== droppedSymbol)).toBeTrue()
 })

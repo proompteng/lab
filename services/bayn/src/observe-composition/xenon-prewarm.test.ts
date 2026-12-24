@@ -96,16 +96,21 @@ const makeSqlFixture = (options?: {
   let reads = 0
   const makeRows = (sessionDate: string) => {
     const prior = tradingDates.filter((d) => d < sessionDate).slice(-10)
-    return prior.flatMap((session_date) =>
-      v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
+    return prior.flatMap((session_date) => {
+      const openSec = Date.parse(`${session_date}T14:30:00Z`) / 1000
+      const closeSec = Date.parse(`${session_date}T21:00:00Z`) / 1000
+      return v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
         session_date,
         symbol,
         close: 200.5,
         range_bps: 120,
         volume: 500_000,
+        first_bar_ts: openSec,
+        last_bar_ts: closeSec - 60,
+        bar_count: 390,
         closing_bars: session_date === prior.at(-1) ? [[1, 200, 201, 199, 200.5, 500]] : [],
-      })),
-    )
+      }))
+    })
   }
   let lastRangeMax = Date.parse('2026-12-18T21:00:00Z') / 1000
   const sql = Object.assign(

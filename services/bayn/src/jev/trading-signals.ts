@@ -896,10 +896,21 @@ const openingHistoryFor = (
   if (prior === undefined || bars === undefined || bars.at(-1)?.[4] !== prior.close) return null
   const { snapshot } = observation
   const start = Date.parse(snapshot.manifest.rangeStartAt)
-  const opening = indexedBarsBySymbol(snapshot, index)
-    .get(symbol)
-    ?.bars.find((bar) => bar.final && Date.parse(bar.eventAt) === start)
-  if (opening === undefined || Math.abs(opening.open - prior.close) >= prior.close * maximumUnverifiedGap) return null
+  const openingBars = new Map<number, (typeof snapshot.bars)[number]>()
+  for (const bar of indexedBarsBySymbol(snapshot, index).get(symbol)?.bars ?? []) {
+    if (!bar.final) continue
+    const minuteIndex = (Date.parse(bar.eventAt) - start) / 60_000
+    if (Number.isInteger(minuteIndex) && minuteIndex >= 0 && minuteIndex <= ctx.signalMinute) {
+      openingBars.set(minuteIndex, bar)
+    }
+  }
+  const opening = openingBars.get(0)
+  if (
+    opening === undefined ||
+    openingBars.size !== ctx.signalMinute + 1 ||
+    Math.abs(opening.open - prior.close) >= prior.close * maximumUnverifiedGap
+  )
+    return null
   return bars
 }
 
