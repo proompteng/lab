@@ -169,9 +169,27 @@ export const executionMandateAllocationCapitalMicros = (
       ),
     ),
   ).pipe(Result.map((weights) => weights.reduce((total, weight) => total + weight, 0n)))
+  const signedTargetWeights =
+    facts.disjointEntry !== true || facts.signedTargetWeights === undefined
+      ? Result.succeed(undefined)
+      : Result.all(
+          Object.entries(facts.signedTargetWeights).map(([symbol, weight]) =>
+            Result.map(
+              Result.mapError(
+                scaledNumber(Math.abs(weight), `signed target weight for ${symbol}`, Number(WEIGHT_SCALE)),
+                (cause): ExecutionTargetAllocationFailure => ({ _tag: 'InvalidTargetWeight', symbol, cause }),
+              ),
+              (scaled) => ({ weight, scaled }),
+            ),
+          ),
+        )
   return Result.flatMap(
-    Result.all({ currentReferenceGrossExposure: currentReferenceGrossExposureMicros(facts), grossTargetWeight }),
-    ({ currentReferenceGrossExposure, grossTargetWeight }) => {
+    Result.all({
+      currentReferenceGrossExposure: currentReferenceGrossExposureMicros(facts),
+      grossTargetWeight,
+      signedTargetWeights,
+    }),
+    ({ currentReferenceGrossExposure, grossTargetWeight, signedTargetWeights }) => {
       if (remainingReferenceTurnover !== null && currentReferenceGrossExposure > remainingReferenceTurnover) {
         return Result.fail({
           _tag: 'CurrentExposureExceedsRemainingTurnover',
@@ -187,15 +205,14 @@ export const executionMandateAllocationCapitalMicros = (
           ? nonNegative(facts.maxGrossExposureMicros - currentReferenceGrossExposure)
           : facts.maxGrossExposureMicros
       const netCapitalCap = (() => {
-        if (facts.disjointEntry !== true || facts.signedTargetWeights === undefined) {
+        if (signedTargetWeights === undefined) {
           return capitalForNotional(facts.maxNetExposureMicros)
         }
         // Bound proposed longs and shorts independently against the worst-case net envelope across
         // co-held positions and independently executable open orders, matching validateExecutionCapitalLimits.
         let longWeightUnits = 0n
         let shortWeightUnits = 0n
-        for (const weight of Object.values(facts.signedTargetWeights)) {
-          const scaled = BigInt(Math.round(Math.abs(weight) * Number(WEIGHT_SCALE)))
+        for (const { weight, scaled } of signedTargetWeights) {
           if (weight > 0) longWeightUnits += scaled
           else if (weight < 0) shortWeightUnits += scaled
         }

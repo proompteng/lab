@@ -60,6 +60,10 @@ const comparePosition = (
         'projected-position-quantity',
         symbol,
         expectedPosition?.costBasisAnchor?.priceAtomsDenominator ?? expectedQuantityText,
+      ).pipe(
+        Result.map((value) =>
+          expectedPosition?.costBasisAnchor === null || expectedPosition === undefined ? absolute(value) : value,
+        ),
       ),
       basisNumerator: integer(
         'projected-position-cost',
@@ -68,7 +72,7 @@ const comparePosition = (
       ).pipe(
         Result.map((value) =>
           expectedPosition?.costBasisAnchor === null || expectedPosition === undefined
-            ? value * 1_000_000_000_000n
+            ? absolute(value) * 1_000_000_000_000n
             : value,
         ),
       ),
