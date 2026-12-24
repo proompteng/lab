@@ -124,7 +124,9 @@ spec:
       checkpoint_completion_target: "0.9"
       autovacuum_vacuum_scale_factor: "0.02"
       autovacuum_analyze_scale_factor: "0.01"
-      autovacuum_vacuum_cost_limit: "1000"
+      autovacuum_vacuum_cost_limit: "100"
+      autovacuum_vacuum_cost_delay: "10ms"
+      log_autovacuum_min_duration: "1000ms"
       pg_stat_statements.track: top
       password_encryption: scram-sha-256
       ssl_min_protocol_version: TLSv1.3

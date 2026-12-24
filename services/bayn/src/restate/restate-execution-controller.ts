@@ -54,6 +54,7 @@ import { startInferenceWatch } from './restate-entry-inference'
 const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
 const recoveryTickStateKey = 'recoveryTick'
+const recoveryWaitingStateKey = 'recoveryWaiting'
 const DeadlineTickInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9]+$/))
 const executionTickSerde = restate.serde.json.schema<ExecutionControllerTick>({
   type: 'object',
@@ -715,10 +716,18 @@ const executionAdvanceRunFailure = (cause: unknown, issuedAt: string): restate.T
   })
 }
 
+interface RecoveryWaitingState {
+  readonly sequence: number
+  readonly invocationId: string
+  readonly retryWindowHash: string
+  readonly preempted: boolean
+}
+
 type ControllerObjectState = {
   readonly controller: ExecutionControllerState
   readonly deadlineTick: string
   readonly recoveryTick: string
+  readonly recoveryWaiting: RecoveryWaitingState
 }
 
 const terminal = (message: string): restate.TerminalError =>
@@ -884,6 +893,16 @@ const applyTickRetryTransition = (
   }
 }
 
+const clearRecoveryWaiting = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
+  const waiting = await ctx.get(recoveryWaitingStateKey)
+  if (waiting !== null) {
+    if (waiting.invocationId !== ctx.request().id) {
+      ctx.invocation(restate.InvocationIdParser.fromString(waiting.invocationId)).cancel()
+    }
+    ctx.clear(recoveryWaitingStateKey)
+  }
+}
+
 const transitionTickRetry = async (
   ctx: restate.ObjectContext<ControllerObjectState>,
   event: ControllerTickRetryEvent,
@@ -891,6 +910,9 @@ const transitionTickRetry = async (
   const before = await readTickRetrySnapshot(ctx)
   const after = getNextSnapshot(controllerTickRetryMachine, before, event)
   applyTickRetryTransition(ctx, before, after)
+  if (event.type === 'RETIRE_ALL') {
+    await clearRecoveryWaiting(ctx)
+  }
   return after
 }
 
@@ -1205,6 +1227,18 @@ export const makeBaynExecutionController = (
             })
             return
           }
+          if (state !== null && tick.retryWindowHash !== undefined) {
+            const recoveryWaiting = await ctx.get(recoveryWaitingStateKey)
+            if (recoveryWaiting !== null && recoveryWaiting.sequence === state.nextSequence) {
+              if (tick.retryWindowHash !== recoveryWaiting.retryWindowHash) {
+                if (recoveryWaiting.preempted) {
+                  return
+                }
+              } else if (!recoveryWaiting.preempted) {
+                ctx.set(recoveryWaitingStateKey, { ...recoveryWaiting, preempted: true })
+              }
+            }
+          }
 
           let stepResult: ExecutionAdvanceStepResult
           try {
@@ -1238,6 +1272,24 @@ export const makeBaynExecutionController = (
             const attempt = tick.attempt ?? 0
             const failure = executionAdvanceFailureDiagnostic(cause)
             const issuedAt = tick.issuedAt ?? failure.issuedAt
+
+            if (
+              state !== null &&
+              failure.failureCauseCategory === 'pre-activation-reconciliation-failed' &&
+              state.lastBrokerSnapshotHash !== undefined
+            ) {
+              ctx.genericSend({
+                service: executionServiceName('observations', config.servicePrefix),
+                method: 'freshness',
+                key: ctx.key,
+                parameter: {
+                  sourceRevision: config.sourceRevision,
+                  rejectedSnapshotHash: state.lastBrokerSnapshotHash,
+                },
+                inputSerde: brokerObservationJsonSerde,
+                idempotencyKey: `broker-rejected:${config.sourceRevision}:${state.lastBrokerSnapshotHash}`,
+              })
+            }
 
             const replacementFirstPass =
               state !== null && state.lastCompletion === undefined && state.nextSequence === state.initialSequence
@@ -1295,7 +1347,30 @@ export const makeBaynExecutionController = (
             const nextRecoveryWindow = nextExecutionControllerRecoveryWindow(currentRecoveryWindow)
             const retryWindowHash = sha256(`${ctx.request().id}:${nextRecoveryWindow}`)
             const recoveryDelayMs = executionControllerRecoveryTickDelayMs
-            scheduleTick(ctx, state, recoveryDelayMs, 0, issuedAt, undefined, retryWindowHash, nextRecoveryWindow)
+            const existingRecoveryWaiting = await ctx.get(recoveryWaitingStateKey)
+            if (existingRecoveryWaiting !== null && existingRecoveryWaiting.retryWindowHash !== retryWindowHash) {
+              if (existingRecoveryWaiting.invocationId !== ctx.request().id) {
+                ctx.invocation(restate.InvocationIdParser.fromString(existingRecoveryWaiting.invocationId)).cancel()
+              }
+              ctx.clear(recoveryWaitingStateKey)
+            }
+            const recoveryHandle = scheduleTick(
+              ctx,
+              state,
+              recoveryDelayMs,
+              0,
+              issuedAt,
+              undefined,
+              retryWindowHash,
+              nextRecoveryWindow,
+            )
+            const recoveryInvocationId = await recoveryHandle.invocationId
+            ctx.set(recoveryWaitingStateKey, {
+              sequence: state.nextSequence,
+              invocationId: recoveryInvocationId,
+              retryWindowHash,
+              preempted: false,
+            })
             await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller scheduled a recovery window', {
               controllerKey: ctx.key,
               epoch: state.epoch,
@@ -1323,6 +1398,9 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
+          if (tick.retryWindowHash !== undefined) {
+            await clearRecoveryWaiting(ctx)
+          }
           const retainProtectionRelease =
             result.observation?.result === 'SUCCESS' &&
             result.observation.recoveryAction === 'WAITING' &&
@@ -1483,7 +1561,28 @@ export const makeBaynExecutionController = (
             // The durable frontier already retains these hints; quote bursts need no per-hint log delivery.
             scheduling = checkWakeEligibility(scheduling, state, eligibilityCheckedAt)
           }
-          if (!scheduling.matches('Schedule')) return
+          if (!scheduling.matches('Schedule')) {
+            if (event._tag === 'BrokerObservation') {
+              const recoveryWaiting = await ctx.get(recoveryWaitingStateKey)
+              if (
+                recoveryWaiting !== null &&
+                recoveryWaiting.sequence === state.nextSequence &&
+                !recoveryWaiting.preempted
+              ) {
+                ctx.invocation(restate.InvocationIdParser.fromString(recoveryWaiting.invocationId)).cancel()
+                const preemptHash = sha256(`broker-recovery:${event.snapshotHash}`)
+                const preemptHandle = scheduleTick(ctx, nextState, 0, 0, undefined, undefined, preemptHash, 1)
+                const preemptInvocationId = await preemptHandle.invocationId
+                ctx.set(recoveryWaitingStateKey, {
+                  sequence: state.nextSequence,
+                  invocationId: preemptInvocationId,
+                  retryWindowHash: preemptHash,
+                  preempted: true,
+                })
+              }
+            }
+            return
+          }
           // The event only accelerates the serialized owner. Every account, quote, authority and deadline check
           // remains inside the native financial pass; a market or broker hint never grants mutation authority.
           ctx.set(stateKey, {
