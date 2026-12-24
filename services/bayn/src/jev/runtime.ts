@@ -53,7 +53,7 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -338,8 +338,10 @@ export const loadNativeEntryObservation = <E, R>(
               order.symbol === fill.symbol &&
               order.intentId !== undefined &&
               fill.protectionIntentIds.includes(order.intentId) &&
+              order.side === (held < 0n ? OrderSide.Buy : OrderSide.Sell) &&
               order.orderType === OrderType.StopLimit &&
               (order.status === OrderStatus.New || order.status === OrderStatus.Pending) &&
+              order.filledQuantityAtoms === '0' &&
               BigInt(order.quantityAtoms ?? '0') === (held < 0n ? -held : held),
           )
         })
@@ -379,22 +381,22 @@ export const loadNativeEntryObservation = <E, R>(
         }
       }
     }
-    if (
-      Option.isSome(latest) &&
-      (latest.value >= rangeEndAt || unresolvedPredecessor) &&
-      xenonFilledSymbols === undefined
-    )
-      return yield* new JevAwaitingFreshWindow({
-        message: unresolvedPredecessor
-          ? 'Xenon cannot verify prior entry outcomes and protection in this basket'
-          : 'Jev already committed an observation for this completed signal window',
-        availableAt: utcInstantFromEpochMillis(
-          jevSignalDueAtMs(
-            Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
-            input.protocol,
-          ),
-        ),
-      })
+    if (Option.isSome(latest) && xenonFilledSymbols === undefined) {
+      const nextAvailableAt = utcInstantFromEpochMillis(
+        jevSignalDueAtMs(Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs, input.protocol),
+      )
+      if (latest.value >= rangeEndAt)
+        return yield* new JevAwaitingFreshWindow({
+          message: 'Jev already committed an observation for this completed signal window',
+          availableAt: nextAvailableAt,
+        })
+      if (unresolvedPredecessor)
+        return yield* new JevAwaitingEvidence({
+          message: 'Xenon cannot verify prior entry outcomes and protection in this basket',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: nextAvailableAt,
+        })
+    }
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility

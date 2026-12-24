@@ -243,7 +243,7 @@ export const isXenonEntryEligibilityRequired = (
   const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
   return graceMinutes === 0
     ? xenonActiveEntryMinutes.has(minute)
-    : isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol)
+    : isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes)
 }
 
 const chartEntryEligibility = (context: EntryObservationContext) =>

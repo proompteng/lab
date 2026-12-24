@@ -204,37 +204,105 @@ export const latestJevObservationWindowQuery = (
       `
 }
 
-// A cancel request can race a fill. Require the terminal ledger outcome, recovered broker
-// identity and final zero-fill order tree before removing a failed attempt from the basket.
-const confirmedUnfilledCancellation = (sql: PgClient.PgClient) => sql`
-  c.state = 'COMPLETED' AND entry.state = 'TERMINAL' AND entry.terminal_outcome = 'CANCELED'
-  AND jsonb_array_length(${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}) = 1
-  AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id)
-  AND EXISTS (
-    WITH latest AS (
-      SELECT DISTINCT ON (o.broker_order_id) o.*
-      FROM orders o JOIN broker_events e USING (event_id)
-      WHERE o.intent_id = entry.intent_id AND o.account_id = entry.account_id AND e.account_id = entry.account_id
-      ORDER BY o.broker_order_id, o.broker_updated_at COLLATE "C" DESC,
-        e.source_sequence DESC, e.event_id COLLATE "C" DESC
-    )
-    SELECT 1 FROM latest root
-    WHERE root.parent_broker_order_id IS NULL AND root.client_order_id = entry.client_order_id
-      AND root.symbol = entry.symbol AND root.side = entry.side AND root.quantity_atoms = entry.quantity_atoms
-      AND (SELECT m.event_type IN ('SUBMIT_ACCEPTED','RECOVERY_FOUND') AND m.broker_order_id = root.broker_order_id
-           FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'SUBMIT'
-           ORDER BY m.sequence DESC LIMIT 1)
-      AND (SELECT m.event_type = 'RECOVERY_FOUND' AND m.broker_order_id = root.broker_order_id
-           FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'CANCEL'
-           ORDER BY m.sequence DESC LIMIT 1)
-      AND NOT EXISTS (
-        SELECT 1 FROM latest leg WHERE (
-          leg.status = 'CANCELED' AND leg.filled_quantity_atoms = 0 AND leg.symbol = root.symbol
-          AND (leg.broker_order_id = root.broker_order_id OR leg.parent_broker_order_id = root.broker_order_id)
-        ) IS NOT TRUE
+// A cancel request can race a fill. Only skip observations proven to have submitted zero orders
+// or ended in a terminal zero-fill outcome; leave uncertain, pending, or filled attempts fail-closed.
+const confirmedUnfilledAttempt = (
+  sql: PgClient.PgClient,
+  cycleId: string,
+  window: NonNullable<ReturnType<typeof xenonEntryWindow>>,
+) => sql`(
+  (
+    NOT EXISTS (SELECT 1 FROM intents i WHERE i.cycle_id = c.cycle_id)
+    AND (
+      (
+        c.state = 'NO_TRADE'
+        AND d.cycle_id IS NOT NULL
+        AND jsonb_array_length(COALESCE(${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}, '[]'::jsonb)) = 0
       )
+      OR (
+        c.decision_hash IS NULL
+        AND NOT EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions sd WHERE sd.cycle_id = c.cycle_id)
+        AND (c.state = 'BLOCKED' OR (c.cycle_id = ${cycleId} AND c.state = 'ACTIVE'))
+      )
+    )
   )
-`
+  OR (
+    d.cycle_id IS NULL
+    AND c.decision_hash IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM autonomous_cycle_shadow_decisions d_bound
+      JOIN intraday_candidate_observations o2
+        ON o2.cycle_id = c.cycle_id
+        AND o2.content_hash = ${jsonbText('d_bound.document', DecisionDocumentPaths.strategyObservationHash)}
+      WHERE d_bound.cycle_id = c.cycle_id
+        AND d_bound.decision_hash = c.decision_hash
+        AND ${jsonbText('d_bound.document', DecisionDocumentPaths.mode)} = 'PAPER'
+        AND o2.content_hash <> o.content_hash
+        AND ${jsonbText('o2.payload', ObservationPayloadPaths.schemaVersion)} = 'bayn.jev-observation.v1'
+        AND ${jsonbText('o2.payload', ObservationPayloadPaths.portfolioPurpose)} = 'ENTRY'
+        AND ${jsonbText('o2.payload', ObservationPayloadPaths.authorityGenerationHash)} = ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)}
+        AND ${jsonbText('o2.payload', ObservationPayloadPaths.manifestRangeEndAt)} BETWEEN ${window.startAt} AND ${window.endAt}
+        AND ${jsonbText('o2.payload', ObservationPayloadPaths.manifestRangeEndAt)} > ${jsonbText('o.payload', ObservationPayloadPaths.manifestRangeEndAt)}
+    )
+  )
+  OR (
+    c.state = 'COMPLETED'
+    AND d.cycle_id IS NOT NULL
+    AND entry.state = 'TERMINAL'
+    AND jsonb_array_length(${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}) = 1
+    AND NOT EXISTS (SELECT 1 FROM intents i2 WHERE i2.cycle_id = c.cycle_id AND i2.intent_id <> entry.intent_id)
+    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id)
+    AND (
+      (
+        entry.terminal_outcome = 'REJECTED'
+        AND NOT EXISTS (
+          SELECT 1 FROM orders ord WHERE ord.intent_id = entry.intent_id AND ord.account_id = entry.account_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation <> 'SUBMIT'
+        )
+        AND (
+          SELECT m.event_type IN ('SUBMIT_REJECTED', 'SUBMIT_DENIED') AND m.broker_order_id IS NULL
+          FROM mutation_events m
+          WHERE m.intent_id = entry.intent_id AND m.operation = 'SUBMIT'
+          ORDER BY m.sequence DESC LIMIT 1
+        )
+      )
+      OR (
+        entry.terminal_outcome IN ('CANCELED', 'EXPIRED', 'REJECTED')
+        AND EXISTS (
+          WITH latest AS (
+            SELECT DISTINCT ON (ord.broker_order_id) ord.*
+            FROM orders ord JOIN broker_events e USING (event_id)
+            WHERE ord.intent_id = entry.intent_id AND ord.account_id = entry.account_id AND e.account_id = entry.account_id
+            ORDER BY ord.broker_order_id, ord.broker_updated_at COLLATE "C" DESC,
+              e.source_sequence DESC, e.event_id COLLATE "C" DESC
+          )
+          SELECT 1 FROM latest root
+          WHERE root.parent_broker_order_id IS NULL AND root.client_order_id = entry.client_order_id
+            AND root.symbol = entry.symbol AND root.side = entry.side AND root.quantity_atoms = entry.quantity_atoms
+            AND (SELECT m.event_type IN ('SUBMIT_ACCEPTED','RECOVERY_FOUND') AND m.broker_order_id = root.broker_order_id
+                 FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'SUBMIT'
+                 ORDER BY m.sequence DESC LIMIT 1)
+            AND (CASE WHEN EXISTS (
+                   SELECT 1 FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'CANCEL'
+                 ) THEN (
+                   SELECT m.event_type = 'RECOVERY_FOUND' AND m.broker_order_id = root.broker_order_id
+                   FROM mutation_events m WHERE m.intent_id = entry.intent_id AND m.operation = 'CANCEL'
+                   ORDER BY m.sequence DESC LIMIT 1
+                 ) ELSE root.status = entry.terminal_outcome END)
+            AND NOT EXISTS (
+              SELECT 1 FROM latest leg WHERE (
+                leg.status IN ('CANCELED', 'EXPIRED', 'REJECTED') AND leg.filled_quantity_atoms = 0 AND leg.symbol = root.symbol
+                AND (leg.broker_order_id = root.broker_order_id OR leg.parent_broker_order_id = root.broker_order_id)
+              ) IS NOT TRUE
+            )
+        )
+      )
+    )
+  )
+)`
 
 const readXenonWindowQuery = (
   sql: PgClient.PgClient,
@@ -243,7 +311,8 @@ const readXenonWindowQuery = (
   window: NonNullable<ReturnType<typeof xenonEntryWindow>>,
 ) => sql`
     SELECT c.cycle_id AS "cycleId", ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)} AS "authorityGenerationHash",
-      (${confirmedUnfilledCancellation(sql)}) IS TRUE AS "canceledUnfilled",
+      ${jsonbText('o.payload', ObservationPayloadPaths.manifestRangeEndAt)} AS "rangeEndAt",
+      (${confirmedUnfilledAttempt(sql, cycleId, window)}) IS TRUE AS "skippedUnfilled",
       CASE WHEN c.state = 'ACTIVE' AND entry.state = 'TERMINAL'
         AND entry.terminal_outcome IN ('FILLED', 'CANCELED', 'EXPIRED')
         AND EXISTS (
@@ -316,8 +385,9 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             Schema.Struct({
               cycleId: Sha256Schema,
               authorityGenerationHash: Sha256Schema,
+              rangeEndAt: UtcInstantSchema,
               symbol: Schema.NullOr(SymbolSchema),
-              canceledUnfilled: Schema.Boolean,
+              skippedUnfilled: Schema.Boolean,
               protectionIntentIds: Schema.Array(Sha256Schema),
             }),
           ),
@@ -326,9 +396,12 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
         if (rows.length === 0) return null
         const authority = input.authorityGenerationHash ?? rows[0]?.authorityGenerationHash
         const fills = []
-        for (const { canceledUnfilled, symbol, ...row } of rows) {
+        for (const { skippedUnfilled, rangeEndAt, symbol, ...row } of rows) {
           if (row.authorityGenerationHash !== authority) return null
-          if (canceledUnfilled) continue
+          if (skippedUnfilled) {
+            if (rangeEndAt === input.rangeEndAt) return null
+            continue
+          }
           if (symbol === null || row.protectionIntentIds.length === 0) return null
           fills.push({ ...row, symbol })
         }
