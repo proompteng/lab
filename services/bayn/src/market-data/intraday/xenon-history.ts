@@ -19,7 +19,9 @@ import { pureEtfFullSessionMinimumBars } from './trailing-baseline'
 
 const lookback = 10
 const minimumSessionBoundarySymbols = Math.ceil(market.candidateSymbols.length / 2)
-const maxSymbolBoundaryGapSeconds = openingContextMinutes * 60
+// Measured IEX quiet opens (e.g. COHR 2026-08-03 at 09:31, 2026-08-27 at 09:32) start 1-2m after 09:30 ET.
+// Keep the session close strictly exact per symbol so a stale close never feeds histCloses or prevDay.close.
+const maxSymbolOpenGapSeconds = 5 * 60
 const rowSchema = Schema.Struct({
   session_date: IsoDateSchema,
   symbol: SymbolSchema,
@@ -173,7 +175,6 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               const durationSec = closeSec - openSec
               const isLatestSession = session === sessions.at(-1)
               let openBoundaryHits = 0
-              let closeBoundaryHits = 0
               const symbols: Record<string, XenonHistory[number]['symbols'][string]> = {}
               for (const symbol of market.candidateSymbols) {
                 const row = daily.get(`${session.date}/${symbol}`)
@@ -183,26 +184,20 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   return yield* unavailable(`Out-of-session Xenon history for ${symbol} on ${session.date}`)
                 if (row.bar_count * 390 * 60 < pureEtfFullSessionMinimumBars * durationSec)
                   return yield* unavailable(`Insufficient Xenon bar density for ${symbol} on ${session.date}`)
-                if (
-                  row.first_bar_ts - openSec > maxSymbolBoundaryGapSeconds ||
-                  closeSec - (row.last_bar_ts + 60) > maxSymbolBoundaryGapSeconds
-                )
-                  return yield* unavailable(`Incomplete Xenon boundary coverage for ${symbol} on ${session.date}`)
+                if (row.last_bar_ts + 60 !== closeSec)
+                  return yield* unavailable(`Incomplete Xenon closing boundary for ${symbol} on ${session.date}`)
+                if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
+                  return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
-                if (row.last_bar_ts + 60 === closeSec) closeBoundaryHits += 1
-                const closingBars =
-                  isLatestSession && row.closing_bars.at(-1)?.[0] === 1 && row.closing_bars.at(-1)?.[4] === row.close
-                    ? row.closing_bars
-                    : undefined
                 symbols[symbol] = {
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,
-                  ...(closingBars === undefined ? {} : { closingBars }),
+                  ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
                 }
               }
-              if (openBoundaryHits < minimumSessionBoundarySymbols || closeBoundaryHits < minimumSessionBoundarySymbols)
-                return yield* unavailable(`Incomplete archive session boundary coverage on ${session.date}`)
+              if (openBoundaryHits < minimumSessionBoundarySymbols)
+                return yield* unavailable(`Incomplete archive opening boundary coverage on ${session.date}`)
               days.push({ sessionDate: session.date, symbols })
             }
             const history = freezeEvidence(

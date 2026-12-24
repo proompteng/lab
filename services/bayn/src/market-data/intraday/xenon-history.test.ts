@@ -242,7 +242,7 @@ test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avo
   expect(cachedSlotCalls).toBe(0)
 })
 
-test('Xenon accepts sparse single-symbol open/close prints and omits only incomplete closingBars on the last session', async () => {
+test('Xenon accepts sparse single-symbol opening prints while keeping closing boundary exact', async () => {
   const f = fixture()
   const idx = f.rows.findIndex((row) => row.session_date === '2026-12-09' && row.symbol === 'COHR')
   if (idx < 0) throw new Error('Expected COHR row on latest session')
@@ -250,20 +250,31 @@ test('Xenon accepts sparse single-symbol open/close prints and omits only incomp
   f.rows[idx] = {
     ...original,
     first_bar_ts: original.first_bar_ts + 120,
-    last_bar_ts: original.last_bar_ts - 60,
     bar_count: 349,
-    closing_bars: [[2, 345, 346, 344, 345, 250]],
   }
   const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
   expect(history).toHaveLength(10)
   const latest = history.at(-1)!
-  expect(latest.symbols['COHR']?.closingBars).toBeUndefined()
   expect(latest.symbols['COHR']?.close).toBe(original.close)
+  expect(latest.symbols['COHR']?.closingBars).toEqual(original.closing_bars)
   expect(latest.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
 })
 
-test('Xenon fails closed on archive-wide boundary truncation, low single-symbol density, or >30m edge gaps', async () => {
-  // 1. Archive-wide late start (9 of 17 symbols missing exact open boundary)
+test('Xenon fails closed on stale close, archive-wide late open, low density, or >5m opening gap', async () => {
+  // 1. Even a single symbol missing its final bar (stale close) must fail closed
+  const staleClose = fixture()
+  const closeIdx = staleClose.rows.findIndex((row) => row.session_date === '2026-12-09' && row.symbol === 'COHR')
+  const closeRow = staleClose.rows[closeIdx]!
+  staleClose.rows[closeIdx] = {
+    ...closeRow,
+    last_bar_ts: closeRow.last_bar_ts - 60,
+    closing_bars: [[2, 345, 346, 344, 345, 250]],
+  }
+  const closeErr = await Effect.runPromise(Effect.flip(staleClose.source.load('2026-12-10', calendar())))
+  expect(closeErr.operation).toBe('xenon-history')
+  expect(closeErr.message).toContain('closing boundary')
+
+  // 2. Archive-wide late start (9 of 17 symbols missing exact open boundary)
   const archive = fixture()
   let shifted = 0
   for (let i = 0; i < archive.rows.length && shifted < 9; i++) {
@@ -275,9 +286,9 @@ test('Xenon fails closed on archive-wide boundary truncation, low single-symbol 
   }
   const archiveErr = await Effect.runPromise(Effect.flip(archive.source.load('2026-12-10', calendar())))
   expect(archiveErr.operation).toBe('xenon-history')
-  expect(archiveErr.message).toContain('boundary coverage')
+  expect(archiveErr.message).toContain('opening boundary coverage')
 
-  // 2. Single-symbol low bar density (< 200/390 full-day or < 108/210 half-day)
+  // 3. Single-symbol low bar density (< 200/390 full-day or < 108/210 half-day)
   const sparse = fixture()
   const halfDayIdx = sparse.rows.findIndex((row) => row.session_date === '2026-11-27' && row.symbol === 'COHR')
   sparse.rows[halfDayIdx] = { ...sparse.rows[halfDayIdx]!, bar_count: 107 }
@@ -285,11 +296,11 @@ test('Xenon fails closed on archive-wide boundary truncation, low single-symbol 
   expect(sparseErr.operation).toBe('xenon-history')
   expect(sparseErr.message).toContain('bar density')
 
-  // 3. Single-symbol edge gap > 30m
+  // 4. Single-symbol opening gap > 5m
   const gapped = fixture()
   const gapIdx = gapped.rows.findIndex((row) => row.session_date === '2026-12-08' && row.symbol === 'COHR')
-  gapped.rows[gapIdx] = { ...gapped.rows[gapIdx]!, first_bar_ts: gapped.rows[gapIdx]!.first_bar_ts + 1860 }
+  gapped.rows[gapIdx] = { ...gapped.rows[gapIdx]!, first_bar_ts: gapped.rows[gapIdx]!.first_bar_ts + 360 }
   const gapErr = await Effect.runPromise(Effect.flip(gapped.source.load('2026-12-10', calendar())))
   expect(gapErr.operation).toBe('xenon-history')
-  expect(gapErr.message).toContain('boundary coverage')
+  expect(gapErr.message).toContain('opening boundary')
 })
