@@ -37,11 +37,6 @@ export interface BracketLegObservation {
   readonly normalizedProfitPending: boolean
 }
 
-type BracketLegEvent = {
-  readonly type: 'CLASSIFY'
-  readonly facts: BracketLegObservation
-}
-
 export const observeBracketLegEvidence = (input: {
   readonly open: readonly Order[]
   readonly ownerIntentId: string
@@ -82,64 +77,19 @@ export const observeBracketLegEvidence = (input: {
   }
 }
 
-export const bracketLegStateMachine = setup({
-  types: { events: {} as BracketLegEvent },
-  guards: {
-    noOpenLegs: ({ event }) => event.facts.openLegCount === 0,
-    heldPair: ({ event }) =>
-      event.facts.rawProfitHeld || (event.facts.parentNotFilled && event.facts.rawAllOpenLegsHeld),
-    parentUnfilled: ({ event }) => event.facts.parentNotFilled,
-    pendingCancel: ({ event }) => event.facts.rawLegPendingCancel,
-    pendingReplace: ({ event }) =>
-      event.facts.rawLegPendingReplace ||
-      event.facts.rawLegNonActivePending ||
-      (!event.facts.hasRawOpenLegs && event.facts.normalizedProfitPending),
-    orphanLeg: ({ event }) => !event.facts.hasOpenStop || !event.facts.hasOpenProfit,
-  },
-}).createMachine({
-  id: 'bracketLegState',
-  initial: 'Inspect',
-  states: {
-    Inspect: {
-      on: {
-        CLASSIFY: [
-          { guard: 'noOpenLegs', target: 'Settled' },
-          { guard: 'heldPair', target: 'HeldPair' },
-          { guard: 'parentUnfilled', target: 'ParentUnfilled' },
-          { guard: 'pendingCancel', target: 'PendingCancel' },
-          { guard: 'pendingReplace', target: 'PendingReplace' },
-          { guard: 'orphanLeg', target: 'OrphanLeg' },
-          { target: 'WorkingPair' },
-        ],
-      },
-    },
-    Settled: { type: 'final' },
-    HeldPair: { type: 'final' },
-    ParentUnfilled: { type: 'final' },
-    PendingCancel: { type: 'final' },
-    PendingReplace: { type: 'final' },
-    OrphanLeg: { type: 'final' },
-    WorkingPair: { type: 'final' },
-  },
-})
-
 export const classifyBracketLegState = (facts: BracketLegObservation): BracketLegState => {
-  const next = getNextSnapshot(bracketLegStateMachine, initialTransition(bracketLegStateMachine)[0], {
-    type: 'CLASSIFY',
-    facts,
-  })
-  switch (next.value) {
-    case 'ParentUnfilled':
-    case 'WorkingPair':
-    case 'HeldPair':
-    case 'PendingCancel':
-    case 'PendingReplace':
-    case 'OrphanLeg':
-    case 'Settled':
-      return next.value
-    default:
-      return 'OrphanLeg'
-  }
+  if (facts.openLegCount === 0) return 'Settled'
+  if (facts.rawProfitHeld || (facts.parentNotFilled && facts.rawAllOpenLegsHeld)) return 'HeldPair'
+  if (facts.parentNotFilled) return 'ParentUnfilled'
+  if (facts.rawLegPendingCancel) return 'PendingCancel'
+  if (
+    facts.rawLegPendingReplace ||
+    facts.rawLegNonActivePending ||
+    (!facts.hasRawOpenLegs && facts.normalizedProfitPending)
+  )
+    return 'PendingReplace'
+  if (!facts.hasOpenStop || !facts.hasOpenProfit) return 'OrphanLeg'
+  return 'WorkingPair'
 }
 
 export type ApprovedProtectionDisposition =

@@ -6,13 +6,39 @@ import type { RecoveryFirstCyclePassResult } from '../model'
 
 const MAX_TIMED_EXIT_TRACKS = 64
 
+export type TimedExitTrackPhase =
+  | 'Watching'
+  | 'WindowMissed'
+  | 'WindowRecovered'
+  | 'DeadlineMissed'
+  | 'DeadlineRecovered'
+
+export type TimedExitTrackEvent = 'window-miss' | 'deadline-miss' | 'observe-healthy'
+export type TimedExitTrackEmission = 'none' | 'window-miss' | 'deadline-miss' | 'recovered'
+
 export type TimedExitWindowTrack = {
   readonly cycleId: string
   readonly maximumHoldDueAt: string
   readonly maximumHoldExitAt: string
-  readonly windowMissLogged: boolean
-  readonly deadlineMissLogged: boolean
-  readonly recoveryLogged: boolean
+  readonly phase: TimedExitTrackPhase
+}
+
+export const transitionTimedExitPhase = (
+  phase: TimedExitTrackPhase,
+  event: TimedExitTrackEvent,
+): { readonly phase: TimedExitTrackPhase; readonly emission: TimedExitTrackEmission } => {
+  switch (event) {
+    case 'window-miss':
+      return phase === 'Watching' ? { phase: 'WindowMissed', emission: 'window-miss' } : { phase, emission: 'none' }
+    case 'deadline-miss':
+      return phase === 'DeadlineMissed' || phase === 'DeadlineRecovered'
+        ? { phase, emission: 'none' }
+        : { phase: 'DeadlineMissed', emission: 'deadline-miss' }
+    case 'observe-healthy':
+      if (phase === 'WindowMissed') return { phase: 'WindowRecovered', emission: 'recovered' }
+      if (phase === 'DeadlineMissed') return { phase: 'DeadlineRecovered', emission: 'recovered' }
+      return { phase, emission: 'none' }
+  }
 }
 
 export const makeTimedExitTracker = Effect.gen(function* () {
@@ -43,8 +69,9 @@ export const makeTimedExitTracker = Effect.gen(function* () {
       const targets = cycleId !== undefined ? (tracks.has(cycleId) ? [tracks.get(cycleId)!] : []) : [...tracks.values()]
       for (const track of targets) {
         if (observedAt < track.maximumHoldExitAt) continue
-        if (observedAt >= track.maximumHoldDueAt) {
-          if (track.deadlineMissLogged) continue
+        const event: TimedExitTrackEvent = observedAt >= track.maximumHoldDueAt ? 'deadline-miss' : 'window-miss'
+        const transition = transitionTimedExitPhase(track.phase, event)
+        if (transition.emission === 'deadline-miss') {
           yield* Effect.logError('Jev timed exit hard deadline missed due to unavailable broker observation').pipe(
             Effect.annotateLogs({
               service: 'bayn',
@@ -56,28 +83,22 @@ export const makeTimedExitTracker = Effect.gen(function* () {
               reason,
             }),
           )
-          yield* upsert({
-            ...track,
-            windowMissLogged: true,
-            deadlineMissLogged: true,
-            recoveryLogged: false,
-          })
-          continue
+          yield* upsert({ ...track, phase: transition.phase })
+        } else if (transition.emission === 'window-miss') {
+          yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
+            Effect.annotateLogs({
+              service: 'bayn',
+              cycleId: track.cycleId,
+              maximumHoldExitAt: track.maximumHoldExitAt,
+              maximumHoldDueAt: track.maximumHoldDueAt,
+              observedAt,
+              windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
+              remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
+              reason,
+            }),
+          )
+          yield* upsert({ ...track, phase: transition.phase })
         }
-        if (track.windowMissLogged) continue
-        yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
-          Effect.annotateLogs({
-            service: 'bayn',
-            cycleId: track.cycleId,
-            maximumHoldExitAt: track.maximumHoldExitAt,
-            maximumHoldDueAt: track.maximumHoldDueAt,
-            observedAt,
-            windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
-            remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
-            reason,
-          }),
-        )
-        yield* upsert({ ...track, windowMissLogged: true, recoveryLogged: false })
       }
     })
   const pruneToCycles = (cycles: readonly AutonomousCycle[]) => {
@@ -126,25 +147,22 @@ export const makeTimedExitTracker = Effect.gen(function* () {
           cycleId: maximumHoldCycleId,
           maximumHoldDueAt: result.maximumHoldDueAt,
           maximumHoldExitAt,
-          windowMissLogged: sameWindow ? previousTrack.windowMissLogged : false,
-          deadlineMissLogged: sameWindow ? previousTrack.deadlineMissLogged : false,
-          recoveryLogged: sameWindow ? previousTrack.recoveryLogged : false,
+          phase: sameWindow ? previousTrack.phase : 'Watching',
         }
         yield* upsert(nextTrack)
         if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           yield* logObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE', maximumHoldCycleId)
-        } else if (
-          sameWindow &&
-          (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
-          !previousTrack.recoveryLogged
-        ) {
-          yield* emitTimedExitRecovery(nextTrack)
-          yield* upsert({ ...nextTrack, recoveryLogged: true })
+        } else if (sameWindow) {
+          const transition = transitionTimedExitPhase(nextTrack.phase, 'observe-healthy')
+          if (transition.emission === 'recovered') {
+            yield* emitTimedExitRecovery(nextTrack)
+            yield* upsert({ ...nextTrack, phase: transition.phase })
+          }
         }
       } else if (tracks.size > 0) {
         if (!isPostMutationReconciliation(result) && result.outcome === 'WINDOW_CLOSED') {
           for (const track of tracks.values()) {
-            if ((track.windowMissLogged || track.deadlineMissLogged) && !track.recoveryLogged) {
+            if (transitionTimedExitPhase(track.phase, 'observe-healthy').emission === 'recovered') {
               yield* emitTimedExitRecovery(track)
             }
           }
@@ -169,18 +187,13 @@ export const makeTimedExitTracker = Effect.gen(function* () {
                   result.cycle.identity.cycleId === previousTrack.cycleId &&
                   (result.action === 'COMPLETED' || result.action === 'BLOCKED' || result.action === 'NO_TRADE')))
             if (sameCycleInFlight) {
-              if (
-                (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
-                !previousTrack.recoveryLogged
-              ) {
+              const transition = transitionTimedExitPhase(previousTrack.phase, 'observe-healthy')
+              if (transition.emission === 'recovered') {
                 yield* emitTimedExitRecovery(previousTrack)
-                yield* upsert({ ...previousTrack, recoveryLogged: true })
+                yield* upsert({ ...previousTrack, phase: transition.phase })
               }
             } else if (trackedCycleTerminal) {
-              if (
-                (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
-                !previousTrack.recoveryLogged
-              ) {
+              if (transitionTimedExitPhase(previousTrack.phase, 'observe-healthy').emission === 'recovered') {
                 yield* emitTimedExitRecovery(previousTrack)
               }
               yield* remove(previousTrack.cycleId)

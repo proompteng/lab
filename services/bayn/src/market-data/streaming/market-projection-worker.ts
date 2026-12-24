@@ -19,7 +19,6 @@ import {
   Scope,
   Semaphore,
 } from 'effect'
-import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import { PostgresClientLive } from '../../db/postgres-client'
 import { makeNativeArrivalStore } from '../../db/native-arrival-postgres'
@@ -47,56 +46,6 @@ import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorker
 
 export const workerMarketHintAckTimeoutMs = 30_000
 export const workerMemoryAckTimeoutMs = 120_000
-
-type WorkerIpcHintContext = {
-  readonly pendingEventId: string | null
-}
-
-type WorkerIpcHintEvent =
-  | { readonly type: 'SEND'; readonly eventId: string }
-  | { readonly type: 'ACK'; readonly eventId: string }
-  | { readonly type: 'TIMEOUT' }
-  | { readonly type: 'RESET' }
-
-export const workerIpcHintMachine = setup({
-  types: { context: {} as WorkerIpcHintContext, events: {} as WorkerIpcHintEvent },
-  guards: {
-    matchesPendingEvent: ({ context, event }) =>
-      event.type === 'ACK' && context.pendingEventId !== null && context.pendingEventId === event.eventId,
-  },
-  actions: {
-    recordPending: assign({
-      pendingEventId: ({ context, event }) => (event.type === 'SEND' ? event.eventId : context.pendingEventId),
-    }),
-    clearPending: assign({
-      pendingEventId: () => null,
-    }),
-  },
-}).createMachine({
-  id: 'workerIpcHint',
-  context: { pendingEventId: null },
-  initial: 'Idle',
-  states: {
-    Idle: {
-      on: {
-        SEND: { target: 'AwaitingAck', actions: 'recordPending' },
-      },
-    },
-    AwaitingAck: {
-      on: {
-        ACK: { guard: 'matchesPendingEvent', target: 'Idle', actions: 'clearPending' },
-        TIMEOUT: { target: 'TimedOut', actions: 'clearPending' },
-        RESET: { target: 'Idle', actions: 'clearPending' },
-      },
-    },
-    TimedOut: {
-      on: {
-        SEND: { target: 'AwaitingAck', actions: 'recordPending' },
-        RESET: { target: 'Idle', actions: 'clearPending' },
-      },
-    },
-  },
-})
 
 export const serveProjectionWorker = (
   projection: Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>,
@@ -246,23 +195,15 @@ export const projectionWorkerProgram = (
     const memoryTimeoutMs = ackTimeouts?.memoryMs ?? workerMemoryAckTimeoutMs
     const hints = yield* makeMarketHints(options.sourceRevision, yield* Effect.sync(randomUUID))
     let pending: { readonly eventId: string; readonly acknowledged: Deferred.Deferred<void> } | undefined
-    let hintAck: SnapshotFrom<typeof workerIpcHintMachine> = initialTransition(workerIpcHintMachine)[0]
-    let memoryAck: SnapshotFrom<typeof workerIpcHintMachine> = initialTransition(workerIpcHintMachine)[0]
     let memoryAckSentAtMs: number | undefined
     const acknowledge = (request: ProjectionWorkerRequest) => {
       if (request.operation === 'memory-ack') {
-        memoryAck = getNextSnapshot(workerIpcHintMachine, memoryAck, { type: 'ACK', eventId: 'memory' })
         memoryAckSentAtMs = undefined
       }
-      if (request.operation === 'market-changed-ack') {
-        const nextHintAck = getNextSnapshot(workerIpcHintMachine, hintAck, {
-          type: 'ACK',
-          eventId: request.eventId,
-        })
-        if (nextHintAck !== hintAck) {
-          hintAck = nextHintAck
-          if (pending?.eventId === request.eventId) Deferred.doneUnsafe(pending.acknowledged, Exit.void)
-        }
+      if (request.operation === 'market-changed-ack' && pending?.eventId === request.eventId) {
+        const target = pending
+        pending = undefined
+        Deferred.doneUnsafe(target.acknowledged, Exit.void)
       }
     }
     port.on('message', acknowledge)
@@ -273,7 +214,6 @@ export const projectionWorkerProgram = (
     const reportMemory = (nowMs: number) =>
       Effect.gen(function* () {
         const memory = yield* sampleRuntimeMemory
-        memoryAck = getNextSnapshot(workerIpcHintMachine, memoryAck, { type: 'SEND', eventId: 'memory' })
         memoryAckSentAtMs = nowMs
         port.postMessage({
           _tag: 'Memory',
@@ -282,7 +222,6 @@ export const projectionWorkerProgram = (
       }).pipe(
         Effect.catchDefect(() =>
           Effect.sync(() => {
-            memoryAck = getNextSnapshot(workerIpcHintMachine, memoryAck, { type: 'RESET' })
             memoryAckSentAtMs = undefined
           }).pipe(Effect.andThen(Effect.logWarning('Projection memory sample delivery failed'))),
         ),
@@ -290,9 +229,8 @@ export const projectionWorkerProgram = (
     yield* Effect.forever(
       Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis
-        if (memoryAck.matches('AwaitingAck')) {
-          if (memoryAckSentAtMs !== undefined && nowMs - memoryAckSentAtMs >= memoryTimeoutMs) {
-            memoryAck = getNextSnapshot(workerIpcHintMachine, memoryAck, { type: 'TIMEOUT' })
+        if (memoryAckSentAtMs !== undefined) {
+          if (nowMs - memoryAckSentAtMs >= memoryTimeoutMs) {
             memoryAckSentAtMs = undefined
             yield* Effect.logWarning('Projection memory acknowledgement timed out; resuming telemetry', {
               timeoutMs: memoryTimeoutMs,
@@ -423,7 +361,6 @@ export const projectionWorkerProgram = (
       Effect.gen(function* () {
         const acknowledged = yield* Deferred.make<void>()
         pending = { eventId: event.eventId, acknowledged }
-        hintAck = getNextSnapshot(workerIpcHintMachine, hintAck, { type: 'SEND', eventId: event.eventId })
         yield* Effect.gen(function* () {
           yield* Effect.sync(() =>
             port.postMessage({ _tag: 'MarketChanged', event } satisfies ProjectionWorkerResponse),
@@ -436,7 +373,6 @@ export const projectionWorkerProgram = (
           })
           const outcome = yield* Deferred.await(acknowledged).pipe(Effect.timeoutOption(marketHintTimeoutMs))
           if (Option.isNone(outcome)) {
-            hintAck = getNextSnapshot(workerIpcHintMachine, hintAck, { type: 'TIMEOUT' })
             yield* Effect.logWarning('Market change hint acknowledgement timed out; releasing IPC waiter', {
               eventId: event.eventId,
               producerId: event.producerId,
@@ -448,9 +384,6 @@ export const projectionWorkerProgram = (
           Effect.ensuring(
             Effect.sync(() => {
               if (pending?.eventId === event.eventId) pending = undefined
-              if (hintAck.matches('AwaitingAck') && hintAck.context.pendingEventId === event.eventId) {
-                hintAck = getNextSnapshot(workerIpcHintMachine, hintAck, { type: 'RESET' })
-              }
             }),
           ),
         )

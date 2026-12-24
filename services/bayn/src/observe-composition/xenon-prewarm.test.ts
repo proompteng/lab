@@ -26,6 +26,7 @@ import { makeIntradayAlphaDefinition } from '../strategy/intraday-alpha/decision
 import { loadPureEtfPolicy } from '../strategy'
 import { fixtureRuntime, provenance } from '../testing/runtime-fixtures'
 import {
+  classifyXenonPrewarmState,
   isXenonPrewarmStrategy,
   nextXenonPrewarmDelayMs,
   runXenonHistoryPrewarmOnce,
@@ -425,4 +426,47 @@ test('nextXenonPrewarmDelayMs schedules pre-open readiness check, post-close rol
   expect(
     nextXenonPrewarmDelayMs(session, Date.parse('2026-12-21T21:04:30.000Z'), { pollIntervalMs: 10 * 60_000 }),
   ).toBe(60_000)
+})
+
+test('classifyXenonPrewarmState surfaces DegradedStaleAtOpen instead of silent AlreadyWarm', () => {
+  expect(
+    classifyXenonPrewarmState({
+      alreadyCached: true,
+      inPreOpenVerifyWindow: false,
+      openReached: true,
+      verifiedForSession: false,
+    }),
+  ).toBe('DegradedStaleAtOpen')
+  expect(
+    classifyXenonPrewarmState({
+      alreadyCached: true,
+      inPreOpenVerifyWindow: false,
+      openReached: true,
+      verifiedForSession: true,
+    }),
+  ).toBe('VerifiedForSession')
+  expect(
+    classifyXenonPrewarmState({
+      alreadyCached: true,
+      inPreOpenVerifyWindow: true,
+      openReached: false,
+      verifiedForSession: false,
+    }),
+  ).toBe('VerifyingPreOpen')
+  expect(
+    classifyXenonPrewarmState({
+      alreadyCached: false,
+      inPreOpenVerifyWindow: false,
+      openReached: true,
+      verifiedForSession: false,
+    }),
+  ).toBe('Idle')
+  expect(
+    classifyXenonPrewarmState({
+      alreadyCached: true,
+      inPreOpenVerifyWindow: false,
+      openReached: false,
+      verifiedForSession: false,
+    }),
+  ).toBe('WarmedUnverified')
 })

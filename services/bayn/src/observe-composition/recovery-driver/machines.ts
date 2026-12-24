@@ -40,122 +40,27 @@ export const reconciliationPreparationCacheMachine = setup({
       on: {
         SEED_PREFLIGHT: { target: 'PreflightFresh', actions: 'storeCached' },
         REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
-        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
+        REFRESH_FAILED: { target: 'Empty', actions: 'clearCached' },
+        INVALIDATE: { target: 'Empty', actions: 'clearCached' },
       },
     },
     PreflightFresh: {
       on: {
         CONSUME_PREFLIGHT: [
           { guard: 'authorityMatches', target: 'ConfirmedFresh' },
-          { target: 'Invalidated', actions: 'clearCached' },
+          { target: 'Empty', actions: 'clearCached' },
         ],
         USE_FOR_PRICING: { target: 'ConfirmedFresh' },
         REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
-        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
-        INVALIDATE: { target: 'Invalidated', actions: 'clearCached' },
+        REFRESH_FAILED: { target: 'Empty', actions: 'clearCached' },
+        INVALIDATE: { target: 'Empty', actions: 'clearCached' },
       },
     },
     ConfirmedFresh: {
       on: {
         REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
-        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
-        INVALIDATE: { target: 'Invalidated', actions: 'clearCached' },
-      },
-    },
-    Invalidated: {
-      on: {
-        REFRESH_SUCCEEDED: { target: 'ConfirmedFresh', actions: 'storeCached' },
-        REFRESH_FAILED: { target: 'Invalidated', actions: 'clearCached' },
-      },
-    },
-  },
-})
-
-type RecoveryDriverPassContext = {
-  readonly interruptedInPreflight: boolean
-}
-
-export type RecoveryDriverPassEvent =
-  | { readonly type: 'BEGIN_PASS' }
-  | { readonly type: 'UNFINISHED_STEP' }
-  | { readonly type: 'PROTECTION_RELEASE_STEP' }
-  | { readonly type: 'EXPIRED_ENTRY_STEP' }
-  | { readonly type: 'PREFLIGHT_STEP' }
-  | { readonly type: 'ADVANCE_CYCLES_STEP' }
-  | { readonly type: 'COMPUTE_DEADLINE' }
-  | { readonly type: 'INTERRUPT' }
-  | { readonly type: 'RESET' }
-  | { readonly type: 'CONSUME_TIMEOUT' }
-
-export const recoveryDriverPassMachine = setup({
-  types: { context: {} as RecoveryDriverPassContext, events: {} as RecoveryDriverPassEvent },
-  actions: {
-    clearInterrupt: assign({ interruptedInPreflight: () => false }),
-    recordPreflightInterrupt: assign({ interruptedInPreflight: () => true }),
-    recordNonPreflightInterrupt: assign({ interruptedInPreflight: () => false }),
-  },
-}).createMachine({
-  id: 'recoveryDriverPass',
-  context: { interruptedInPreflight: false },
-  initial: 'Idle',
-  states: {
-    Idle: {
-      on: {
-        BEGIN_PASS: { target: 'ConfirmingCancellation', actions: 'clearInterrupt' },
-        CONSUME_TIMEOUT: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    ConfirmingCancellation: {
-      on: {
-        UNFINISHED_STEP: { target: 'ReadingUnfinished' },
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    ReadingUnfinished: {
-      on: {
-        PROTECTION_RELEASE_STEP: { target: 'ExecutingProtectionRelease' },
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    ExecutingProtectionRelease: {
-      on: {
-        EXPIRED_ENTRY_STEP: { target: 'ContainingExpiredEntry' },
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    ContainingExpiredEntry: {
-      on: {
-        PREFLIGHT_STEP: { target: 'PreflightReconciling' },
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    PreflightReconciling: {
-      on: {
-        ADVANCE_CYCLES_STEP: { target: 'AdvancingCycles' },
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    AdvancingCycles: {
-      on: {
-        COMPUTE_DEADLINE: { target: 'ComputingDeadline' },
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
-      },
-    },
-    ComputingDeadline: {
-      on: {
-        INTERRUPT: { target: 'Idle', actions: 'recordNonPreflightInterrupt' },
-        RESET: { target: 'Idle', actions: 'clearInterrupt' },
+        REFRESH_FAILED: { target: 'Empty', actions: 'clearCached' },
+        INVALIDATE: { target: 'Empty', actions: 'clearCached' },
       },
     },
   },

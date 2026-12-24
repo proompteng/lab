@@ -1,7 +1,5 @@
 import { Effect, Ref, Result } from 'effect'
-import { getNextSnapshot, initialTransition } from 'xstate'
 import type { ApplicationPlan } from '../app'
-import { runtimeAuthorityDriverMachine } from './generation-cycle'
 import { executionObserveSuccessorGenerationHash } from '../blocked-generation-recovery'
 import { BrokerEnvironment } from '../broker/identity'
 import {
@@ -551,11 +549,6 @@ export const prepareOrRecoverResearchCapitalActivation = (
       ? yield* refreshResearchCapitalActivationReconciliation(reconcile, operationTimeoutMs)
       : undefined
     if (decision._tag === 'Rearm') {
-      let authorityState = getNextSnapshot(
-        runtimeAuthorityDriverMachine,
-        initialTransition(runtimeAuthorityDriverMachine)[0],
-        { type: 'REARM' },
-      )
       if (decision.feeRecoveryGenerationHash !== undefined) {
         activationSourceGenerationHash = decision.feeRecoveryGenerationHash
         if (activationReconciliation === undefined)
@@ -585,21 +578,17 @@ export const prepareOrRecoverResearchCapitalActivation = (
           Effect.map((rearmed) => ({ _tag: 'Rearmed' as const, rearmed })),
           Effect.catch((cause) => {
             if (!currentRestrictedSourceRecovery || currentGeneration === undefined) {
-              authorityState = getNextSnapshot(runtimeAuthorityDriverMachine, authorityState, { type: 'REARM_FAILED' })
               return Effect.fail(
                 capitalActivationOperationalError('research capital source authority rearm failed', cause),
               )
             }
             return readAuthorityState.pipe(
-              Effect.mapError((readCause) => {
-                authorityState = getNextSnapshot(runtimeAuthorityDriverMachine, authorityState, {
-                  type: 'REARM_FAILED',
-                })
-                return capitalActivationOperationalError(
+              Effect.mapError((readCause) =>
+                capitalActivationOperationalError(
                   'research capital deferred recovery authority read failed',
                   readCause,
-                )
-              }),
+                ),
+              ),
               Effect.flatMap((current) => {
                 if (
                   current.generationHash === authority.generationHash &&
@@ -610,9 +599,6 @@ export const prepareOrRecoverResearchCapitalActivation = (
                   current.version === authority.version &&
                   current.updatedAt === authority.updatedAt
                 ) {
-                  authorityState = getNextSnapshot(runtimeAuthorityDriverMachine, authorityState, {
-                    type: 'DEFERRED_CLOSE_ONLY',
-                  })
                   return Effect.logWarning(
                     'Bayn deferred reconciliation rearm to the current cycle recovery owner',
                   ).pipe(
@@ -620,14 +606,11 @@ export const prepareOrRecoverResearchCapitalActivation = (
                       service: 'bayn',
                       generationHash: authority.generationHash,
                       authorityReason: authority.reason,
-                      driverState: authorityState.value,
+                      driverState: 'ExecutionCloseOnly',
                     }),
                     Effect.as({ _tag: 'RecoverCurrent' as const, generation: currentGeneration }),
                   )
                 }
-                authorityState = getNextSnapshot(runtimeAuthorityDriverMachine, authorityState, {
-                  type: 'REARM_FAILED',
-                })
                 return Effect.fail(
                   capitalActivationOperationalError(
                     'research capital authority changed while reconciliation rearm was deferred',
@@ -639,9 +622,6 @@ export const prepareOrRecoverResearchCapitalActivation = (
           }),
         )
       if (rearmResolution._tag === 'RecoverCurrent') return rearmResolution.generation
-      authorityState = getNextSnapshot(runtimeAuthorityDriverMachine, authorityState, {
-        type: 'REARMED_EXECUTION_MUTATION',
-      })
       const rearmed = rearmResolution.rearmed
       if (
         rearmed.generationHash !== activationSourceGenerationHash ||

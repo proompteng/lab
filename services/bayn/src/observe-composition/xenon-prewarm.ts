@@ -13,10 +13,29 @@ import {
   strategyTradingProtocol,
   type StrategyRuntime,
 } from '../strategy'
-import { classifyXenonPrewarmState } from './xenon-prewarm-machine'
 import { withObservedStage } from '../telemetry'
 import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 import { compareCodePoint } from '../compare'
+
+export type XenonPrewarmPhase =
+  | 'Idle'
+  | 'WarmedUnverified'
+  | 'VerifyingPreOpen'
+  | 'VerifiedForSession'
+  | 'DegradedStaleAtOpen'
+
+export const classifyXenonPrewarmState = (input: {
+  readonly alreadyCached: boolean
+  readonly inPreOpenVerifyWindow: boolean
+  readonly openReached: boolean
+  readonly verifiedForSession: boolean
+}): XenonPrewarmPhase => {
+  if (input.verifiedForSession) return 'VerifiedForSession'
+  if (!input.alreadyCached) return 'Idle'
+  if (input.openReached) return 'DegradedStaleAtOpen'
+  if (input.inPreOpenVerifyWindow) return 'VerifyingPreOpen'
+  return 'WarmedUnverified'
+}
 
 export const defaultXenonPrewarmAttemptTimeoutMs = 20_000
 export const defaultXenonPrewarmRetryDelayMs = 60_000
