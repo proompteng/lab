@@ -50,7 +50,12 @@ import {
   type JevObservation,
 } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { candidateJevProtocolV57Document, candidateJevProtocolV59Document, decodeJevProtocol } from '../jev/protocol'
+import {
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  decodeJevProtocol,
+} from '../jev/protocol'
 import { reproduceJevTradingSignalBatch } from '../jev/trading-signals'
 import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
@@ -1594,4 +1599,45 @@ test('Xenon v59 REST short-eligibility gating covers decision and 2m grace minut
   expect(earlyRequiredAt(168)).toBe(false)
   expect(earlyRequiredAt(180)).toBe(false)
   expect(earlyRequiredAt(182)).toBe(false)
+})
+
+test('Xenon v58 and v59 suppress REST short-eligibility reads past early-close cutoff on 210m sessions', () => {
+  const x = xenonEntryFixture(true, 1)
+  const baseCalendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const sessionDate = x.draft.identity.executionSessionDate
+  const openAt = regularEquitySessions(baseCalendar).find((entry) => entry.date === sessionDate)!.openAt
+  const openMs = Date.parse(openAt)
+  const earlyCloseAt = new Date(openMs + 210 * 60_000).toISOString()
+  const earlyCloseCalendar = {
+    ...baseCalendar,
+    sessions: baseCalendar.sessions.map((entry) =>
+      entry.date === sessionDate ? { ...entry, closeAt: earlyCloseAt } : entry,
+    ),
+    providerSessions: baseCalendar.providerSessions.map((entry) =>
+      entry.date === sessionDate ? { ...entry, regularCloseAt: earlyCloseAt } : entry,
+    ),
+  }
+  const requiredAt = (
+    minute: number,
+    protocol: typeof candidateJevProtocolV58Document | typeof candidateJevProtocolV59Document,
+  ) =>
+    isXenonEntryEligibilityRequired({
+      calendar: earlyCloseCalendar,
+      sessionDate,
+      query: {
+        ...x.query,
+        calendar: earlyCloseCalendar,
+        rangeStartAt: openAt,
+        rangeEndAt: new Date(openMs + (minute + 1) * 60_000).toISOString(),
+      },
+      observation: { ...x.observation.payload, protocol },
+    })
+
+  for (const minute of [1, 2, 3, 29, 30, 31, 165, 167]) {
+    expect(requiredAt(minute, candidateJevProtocolV59Document)).toBe(true)
+  }
+  for (const minute of [180, 181, 182, 195, 196, 197]) {
+    expect(requiredAt(minute, candidateJevProtocolV59Document)).toBe(false)
+    expect(requiredAt(minute, candidateJevProtocolV58Document)).toBe(false)
+  }
 })
