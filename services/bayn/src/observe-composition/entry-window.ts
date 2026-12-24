@@ -8,6 +8,7 @@ import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import { JevAwaitingEvidence } from '../jev/runtime'
+import { nextXenonEntryWindowDueAtMs } from '../jev/xenon-window'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { alphaObservationVersion, isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { makeIntradayAlphaEntryQuery } from '../strategy/intraday-alpha/runtime'
@@ -91,19 +92,44 @@ export const nextEntryWindowReadiness = (
           })
       }
     }
-    if (intradayPolicy === undefined && isXenonProtocol(protocol) && Option.isSome(consumed)) {
-      const end = jevSignalWindowEndMs(now, protocol)
-      if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
-        const { readXenonWindow } = yield* CandidateObservationStore
-        const session = isContinuousMarket(context.calendar)
-          ? undefined
-          : regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
-        const fills =
-          readXenonWindow === undefined || session === undefined
-            ? null
-            : yield* readXenonWindow({ cycleId, session, protocol, rangeEndAt: utcInstantFromEpochMillis(end) })
-        if (fills !== null && fills.length > 0 && fills.length < protocol.maximumPositions)
-          return Option.none<EntryWindowReadiness>()
+    if (intradayPolicy === undefined && isXenonProtocol(protocol) && !isContinuousMarket(context.calendar)) {
+      const session = regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
+      if (session !== undefined) {
+        if (Option.isSome(consumed)) {
+          const end = jevSignalWindowEndMs(now, protocol)
+          if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
+            const { readXenonWindow } = yield* CandidateObservationStore
+            const fills =
+              readXenonWindow === undefined
+                ? null
+                : yield* readXenonWindow({ cycleId, session, protocol, rangeEndAt: utcInstantFromEpochMillis(end) })
+            if (fills !== null && fills.length > 0 && fills.length < protocol.maximumPositions)
+              return Option.none<EntryWindowReadiness>()
+          }
+        }
+        const nextDueMs = nextXenonEntryWindowDueAtMs(session, protocol, earliest)
+        const closeCutoffMs = Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
+        if (nextDueMs === null || nextDueMs >= closeCutoffMs) {
+          if (closeCutoffMs > now)
+            return Option.some<EntryWindowReadiness>({
+              reason: DecisionReadinessReason.EntryWindowClosed,
+              message: 'Xenon entry checkpoints have closed for this session',
+              availableAt: utcInstantFromEpochMillis(closeCutoffMs),
+            })
+        } else if (nextDueMs > now) {
+          if (Option.isSome(consumed) && nextDueMs === Date.parse(consumed.value))
+            return Option.some<EntryWindowReadiness>({
+              reason: DecisionReadinessReason.SignalWindowObserved,
+              message:
+                'The current entry signal window is already consumed; successor admission awaits the next due window',
+              availableAt: consumed.value,
+            })
+          return Option.some<EntryWindowReadiness>({
+            reason: DecisionReadinessReason.NoEligibleCandidate,
+            message: 'Xenon awaits its next scheduled entry checkpoint',
+            availableAt: utcInstantFromEpochMillis(nextDueMs),
+          })
+        }
       }
     }
     return Option.map(
