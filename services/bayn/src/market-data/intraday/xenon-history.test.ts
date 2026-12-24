@@ -48,19 +48,25 @@ const calendar =
   }
 
 const fixture = () => {
-  const rows = dates.slice(-10).flatMap((session_date) =>
-    v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
+  const rows = dates.slice(-10).flatMap((session_date) => {
+    const openSec = Date.parse(`${session_date}T14:30:00Z`) / 1000
+    const closeSec = Date.parse(`${session_date}T${session_date === '2026-11-27' ? '18:00:00Z' : '21:00:00Z'}`) / 1000
+    const bar_count = (closeSec - openSec) / 60
+    return v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
       session_date,
       symbol,
       close: 345.25,
       range_bps: 154,
       volume: 345000,
+      first_bar_ts: openSec,
+      last_bar_ts: closeSec - 60,
+      bar_count,
       closing_bars: [
         [2, 345, 346, 344, 345, 250],
         [1, 345, 346, 344, 345.25, 500],
-      ] as const,
-    })),
-  )
+      ] as readonly (readonly [number, number, number, number, number, number])[],
+    }))
+  })
   const windows: number[][] = []
   let reads = 0
   const sql = Object.assign(
@@ -234,4 +240,67 @@ test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avo
   expect(history).toHaveLength(10)
   expect(freshCalls).toBe(1)
   expect(cachedSlotCalls).toBe(0)
+})
+
+test('Xenon accepts sparse single-symbol opening prints while keeping closing boundary exact', async () => {
+  const f = fixture()
+  const idx = f.rows.findIndex((row) => row.session_date === '2026-12-09' && row.symbol === 'COHR')
+  if (idx < 0) throw new Error('Expected COHR row on latest session')
+  const original = f.rows[idx]!
+  f.rows[idx] = {
+    ...original,
+    first_bar_ts: original.first_bar_ts + 120,
+    bar_count: 349,
+  }
+  const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
+  expect(history).toHaveLength(10)
+  const latest = history.at(-1)!
+  expect(latest.symbols['COHR']?.close).toBe(original.close)
+  expect(latest.symbols['COHR']?.closingBars).toEqual(original.closing_bars)
+  expect(latest.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
+})
+
+test('Xenon fails closed on stale close, archive-wide late open, low density, or >5m opening gap', async () => {
+  // 1. Even a single symbol missing its final bar (stale close) must fail closed
+  const staleClose = fixture()
+  const closeIdx = staleClose.rows.findIndex((row) => row.session_date === '2026-12-09' && row.symbol === 'COHR')
+  const closeRow = staleClose.rows[closeIdx]!
+  staleClose.rows[closeIdx] = {
+    ...closeRow,
+    last_bar_ts: closeRow.last_bar_ts - 60,
+    closing_bars: [[2, 345, 346, 344, 345, 250]],
+  }
+  const closeErr = await Effect.runPromise(Effect.flip(staleClose.source.load('2026-12-10', calendar())))
+  expect(closeErr.operation).toBe('xenon-history')
+  expect(closeErr.message).toContain('closing boundary')
+
+  // 2. Archive-wide late start (9 of 17 symbols missing exact open boundary)
+  const archive = fixture()
+  let shifted = 0
+  for (let i = 0; i < archive.rows.length && shifted < 9; i++) {
+    const row = archive.rows[i]!
+    if (row.session_date === '2026-12-08') {
+      archive.rows[i] = { ...row, first_bar_ts: row.first_bar_ts + 60 }
+      shifted++
+    }
+  }
+  const archiveErr = await Effect.runPromise(Effect.flip(archive.source.load('2026-12-10', calendar())))
+  expect(archiveErr.operation).toBe('xenon-history')
+  expect(archiveErr.message).toContain('opening boundary coverage')
+
+  // 3. Single-symbol low bar density (< 200/390 full-day or < 108/210 half-day)
+  const sparse = fixture()
+  const halfDayIdx = sparse.rows.findIndex((row) => row.session_date === '2026-11-27' && row.symbol === 'COHR')
+  sparse.rows[halfDayIdx] = { ...sparse.rows[halfDayIdx]!, bar_count: 107 }
+  const sparseErr = await Effect.runPromise(Effect.flip(sparse.source.load('2026-12-10', calendar())))
+  expect(sparseErr.operation).toBe('xenon-history')
+  expect(sparseErr.message).toContain('bar density')
+
+  // 4. Single-symbol opening gap > 5m
+  const gapped = fixture()
+  const gapIdx = gapped.rows.findIndex((row) => row.session_date === '2026-12-08' && row.symbol === 'COHR')
+  gapped.rows[gapIdx] = { ...gapped.rows[gapIdx]!, first_bar_ts: gapped.rows[gapIdx]!.first_bar_ts + 360 }
+  const gapErr = await Effect.runPromise(Effect.flip(gapped.source.load('2026-12-10', calendar())))
+  expect(gapErr.operation).toBe('xenon-history')
+  expect(gapErr.message).toContain('opening boundary')
 })

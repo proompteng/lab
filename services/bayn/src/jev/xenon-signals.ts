@@ -245,7 +245,8 @@ const evaluateXenonPlan = (
   let orders: readonly XenonPlannedOrder[]
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
-  const rollingEntry = protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute)
+  const rollingEntry =
+    protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   if (phaseTwo) {
