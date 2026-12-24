@@ -49,7 +49,6 @@ import {
 } from '../../target-planner/index'
 import { currentUtcInstant } from '../../time'
 import type { IsoDate } from '../../types'
-import { computeClosingArchiveTimeoutMs } from '../closing-decision-source-machine'
 import { executionCycleCloseSchedule } from '../execution-window'
 import { adverseClosingQuotePrices, executionMarketDataBinding, loadIntradaySnapshot } from '../intraday-market-data'
 import type { ObserveAutonomousCycleInput, ObserveStartupPreparation, ReconciliationRuntime } from '../model'
@@ -74,6 +73,18 @@ import {
   reconciledPositionLiquidationBinding,
   reconciledPositionReferencePrices,
 } from './reference-prices'
+
+/**
+ * Computes the archive-read timeout budget while reserving 2x elapsed prep time
+ * for fallback reconciliation within the pass budget.
+ */
+export const computeClosingArchiveTimeoutMs = (remainingMs: number, elapsedPrepMs: number | undefined): number => {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 1) return 1
+  const halfRemaining = remainingMs / 2
+  if (elapsedPrepMs === undefined) return Math.max(1, Math.floor(halfRemaining))
+  const fallbackReserveMs = 2 * Math.max(0, elapsedPrepMs)
+  return Math.max(1, Math.floor(Math.min(halfRemaining, remainingMs - fallbackReserveMs)))
+}
 
 export const makeClosingDecisionPlan = (
   identity: {

@@ -32,7 +32,7 @@ import {
   mutationDecisionBuilder,
   observeDecisionBuilder,
 } from './recovery-driver/driver'
-import { reconciliationPreparationCacheMachine, recoveryDriverPassMachine } from './recovery-driver/machines'
+import { reconciliationPreparationCacheMachine } from './recovery-driver/machines'
 import {
   reconciliationForPreparation,
   sourceWaitReconciliationVersion,
@@ -48,7 +48,6 @@ export {
   observeDecisionBuilder,
   reconciliationForPreparation,
   reconciliationPreparationCacheMachine,
-  recoveryDriverPassMachine,
   recoveryFirstCycleNextDelayMs,
   runRestateAdvanceWithinTimeout,
   sourceWaitReconciliationVersion,
