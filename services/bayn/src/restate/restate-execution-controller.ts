@@ -54,6 +54,7 @@ import { startInferenceWatch } from './restate-entry-inference'
 const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
 const recoveryTickStateKey = 'recoveryTick'
+const recoveryWaitingSequenceKey = 'recoveryWaitingSequence'
 const DeadlineTickInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9]+$/))
 const executionTickSerde = restate.serde.json.schema<ExecutionControllerTick>({
   type: 'object',
@@ -719,6 +720,7 @@ type ControllerObjectState = {
   readonly controller: ExecutionControllerState
   readonly deadlineTick: string
   readonly recoveryTick: string
+  readonly recoveryWaitingSequence: number
 }
 
 const terminal = (message: string): restate.TerminalError =>
@@ -891,6 +893,9 @@ const transitionTickRetry = async (
   const before = await readTickRetrySnapshot(ctx)
   const after = getNextSnapshot(controllerTickRetryMachine, before, event)
   applyTickRetryTransition(ctx, before, after)
+  if (event.type === 'ACTIVATE_FRESH' || event.type === 'ROTATE_FRESH' || event.type === 'DEACTIVATE') {
+    ctx.clear(recoveryWaitingSequenceKey)
+  }
   return after
 }
 
@@ -1239,6 +1244,24 @@ export const makeBaynExecutionController = (
             const failure = executionAdvanceFailureDiagnostic(cause)
             const issuedAt = tick.issuedAt ?? failure.issuedAt
 
+            if (
+              state !== null &&
+              failure.failureCauseCategory === 'pre-activation-reconciliation-failed' &&
+              state.lastBrokerSnapshotHash !== undefined
+            ) {
+              ctx.genericSend({
+                service: executionServiceName('observations', config.servicePrefix),
+                method: 'freshness',
+                key: ctx.key,
+                parameter: {
+                  sourceRevision: config.sourceRevision,
+                  rejectedSnapshotHash: state.lastBrokerSnapshotHash,
+                },
+                inputSerde: brokerObservationJsonSerde,
+                idempotencyKey: `broker-rejected:${config.sourceRevision}:${state.lastBrokerSnapshotHash}`,
+              })
+            }
+
             const replacementFirstPass =
               state !== null && state.lastCompletion === undefined && state.nextSequence === state.initialSequence
             const maximumAttempts = executionControllerAdvanceMaximumAttempts(replacementFirstPass)
@@ -1295,6 +1318,7 @@ export const makeBaynExecutionController = (
             const nextRecoveryWindow = nextExecutionControllerRecoveryWindow(currentRecoveryWindow)
             const retryWindowHash = sha256(`${ctx.request().id}:${nextRecoveryWindow}`)
             const recoveryDelayMs = executionControllerRecoveryTickDelayMs
+            ctx.set(recoveryWaitingSequenceKey, state.nextSequence)
             scheduleTick(ctx, state, recoveryDelayMs, 0, issuedAt, undefined, retryWindowHash, nextRecoveryWindow)
             await writeRuntimeLog(ctx, runtime, 'warning', 'Bayn execution controller scheduled a recovery window', {
               controllerKey: ctx.key,
@@ -1323,6 +1347,7 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
+          ctx.clear(recoveryWaitingSequenceKey)
           const retainProtectionRelease =
             result.observation?.result === 'SUCCESS' &&
             result.observation.recoveryAction === 'WAITING' &&
@@ -1483,7 +1508,25 @@ export const makeBaynExecutionController = (
             // The durable frontier already retains these hints; quote bursts need no per-hint log delivery.
             scheduling = checkWakeEligibility(scheduling, state, eligibilityCheckedAt)
           }
-          if (!scheduling.matches('Schedule')) return
+          if (!scheduling.matches('Schedule')) {
+            if (event._tag === 'BrokerObservation') {
+              const recoveryWaitingSequence = await ctx.get(recoveryWaitingSequenceKey)
+              if (recoveryWaitingSequence === state.nextSequence) {
+                ctx.clear(recoveryWaitingSequenceKey)
+                scheduleTick(
+                  ctx,
+                  nextState,
+                  0,
+                  0,
+                  undefined,
+                  undefined,
+                  sha256(`broker-recovery:${event.snapshotHash}`),
+                  1,
+                )
+              }
+            }
+            return
+          }
           // The event only accelerates the serialized owner. Every account, quote, authority and deadline check
           // remains inside the native financial pass; a market or broker hint never grants mutation authority.
           ctx.set(stateKey, {

@@ -8,6 +8,7 @@ import { PositiveMicrosSchema } from '../../execution/contracts'
 import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
 import { createInternalSlot } from '../../internal-brand'
+import { createBoundedLruMap } from '../../lru'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { Sha256Schema, StrictNonEmptyStringSchema, strictParseOptions } from '../../schemas'
 import { isChartEntryTarget } from '../../strategy/runtime-decision'
@@ -158,6 +159,19 @@ const verifyReplayOpeningPeak = (
   return { accountId, sourceManifestHash, peakEquityMicros }
 }
 
+export const maximumRetainedDecisionEntries = 4
+export const maximumRetainedDecisionEntryBytes = 16 * 1024 * 1024
+export const maximumRetainedDecisionTotalBytes = 32 * 1024 * 1024
+
+interface RetainedDecisionEntry {
+  readonly document: CycleDecisionDocument
+  readonly digest: string | null
+  readonly bytes: number
+  readonly cycleId?: string
+  readonly decisionHash?: string | null
+  readonly tupleVersion?: string
+}
+
 export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock): CycleQueries => {
   const replay = isReplayCycleOpeningPeak(clock) ? clock : undefined
   const verifiedReplayOpeningPeak = replay === undefined ? undefined : verifyReplayOpeningPeak(sql, replay)
@@ -172,39 +186,70 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
   // version (tableoid, relfilenode, ctid, xmin, cmin) so subsequent reads of an
   // unmodified tuple avoid detoasting and re-hashing the multi-MB JSONB body,
   // while any update, delete+insert, or temp-table shadow falls back to sha256.
-  let retainedDecision:
-    | {
-        readonly document: CycleDecisionDocument
-        readonly digest: string | null
-        readonly bytes: number
-        readonly cycleId?: string
-        readonly decisionHash?: string | null
-        readonly tupleVersion?: string
-      }
-    | undefined
+  // Retain a small byte-bounded LRU keyed by cycleId so concurrent Xenon cycles
+  // do not thrash a single slot.
+  const retainedDecisions = createBoundedLruMap<string, RetainedDecisionEntry>(maximumRetainedDecisionEntries)
+  let retainedDecisionTotalBytes = 0
 
-  const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest, retainedTuple) =>
+  const deleteRetainedDecision = (cycleId: string): void => {
+    const existing = retainedDecisions.get(cycleId)
+    if (existing !== undefined) {
+      retainedDecisions.delete(cycleId)
+      retainedDecisionTotalBytes = Math.max(0, retainedDecisionTotalBytes - existing.bytes)
+    }
+  }
+
+  const storeRetainedDecision = (cycleId: string, entry: RetainedDecisionEntry): void => {
+    if (entry.bytes > maximumRetainedDecisionEntryBytes) {
+      deleteRetainedDecision(cycleId)
+      return
+    }
+    deleteRetainedDecision(cycleId)
+    while (retainedDecisionTotalBytes + entry.bytes > maximumRetainedDecisionTotalBytes) {
+      const oldestKey = retainedDecisions.keys().next().value
+      if (oldestKey === undefined) break
+      deleteRetainedDecision(oldestKey)
+    }
+    if (retainedDecisions.size() >= maximumRetainedDecisionEntries) {
+      const oldestKey = retainedDecisions.keys().next().value
+      if (oldestKey !== undefined) deleteRetainedDecision(oldestKey)
+    }
+    retainedDecisions.set(cycleId, entry)
+    retainedDecisionTotalBytes += entry.bytes
+  }
+
+  const retainDecisionForCycle = (
+    targetCycleId: string | undefined,
+    input: CycleDecisionDocument,
+    inputDigest: string | null,
+    retainedTuple?: Omit<RetainedDecisionInputTuple, 'bytes'> & { readonly bytes?: number },
+  ) =>
     Effect.gen(function* () {
       // Binding supplies its decoded, private graph. Unknown objects still cross
       // the full boundary; only the decoder's owned frozen receipt can be reused.
       const document = yield* Effect.fromResult(decodeCycleDecisionDocument(input))
+      const cycleId = targetCycleId ?? retainedTuple?.cycleId ?? document.bindings.cycleId
       const bytes = retainedTuple?.bytes ?? Buffer.byteLength(JSON.stringify(document), 'utf8')
-      retainedDecision =
-        bytes <= 8 * 1024 * 1024
-          ? {
-              document,
-              digest: inputDigest,
-              bytes,
-              ...(retainedTuple === undefined
-                ? {}
-                : {
-                    cycleId: retainedTuple.cycleId,
-                    decisionHash: retainedTuple.decisionHash,
-                    tupleVersion: retainedTuple.tupleVersion,
-                  }),
-            }
-          : undefined
+      if (bytes > maximumRetainedDecisionEntryBytes) {
+        deleteRetainedDecision(cycleId)
+        return
+      }
+      storeRetainedDecision(cycleId, {
+        document,
+        digest: inputDigest,
+        bytes,
+        ...(retainedTuple === undefined
+          ? {}
+          : {
+              cycleId: retainedTuple.cycleId,
+              decisionHash: retainedTuple.decisionHash,
+              tupleVersion: retainedTuple.tupleVersion,
+            }),
+      })
     })
+
+  const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest, retainedTuple) =>
+    retainDecisionForCycle(undefined, input, inputDigest, retainedTuple)
 
   const selectCycle: CycleQueries['selectCycle'] = (cycleId, locked) => {
     const rows = locked
@@ -276,7 +321,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
   const selectDecisionDocuments: CycleQueries['selectDecisionDocuments'] = (cycleId) =>
     Effect.gen(function* () {
       // Capture once: another fiber may replace the slot while this query waits.
-      const retained = retainedDecision
+      const retained = retainedDecisions.get(cycleId)
       const retainedTuple =
         retained !== undefined && retained.cycleId === cycleId && retained.tupleVersion !== undefined
           ? retained
@@ -356,28 +401,24 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               ? retained.document
               : yield* Effect.fromResult(decodeCycleDecisionDocument(row.document))
           if (!row.matches_retained_document) {
-            yield* retainDecisionInput(document, row.document_digest)
-            if (retainedDecision !== undefined && retainedDecision.digest === row.document_digest) {
-              retainedDecision = {
-                ...retainedDecision,
-                cycleId,
-                decisionHash: row.decision_hash,
-                tupleVersion: row.tuple_version,
-              }
-            }
+            yield* retainDecisionForCycle(cycleId, document, row.document_digest, {
+              cycleId,
+              decisionHash: row.decision_hash,
+              tupleVersion: row.tuple_version,
+            })
           } else if (
             retained !== undefined &&
-            retainedDecision === retained &&
+            retainedDecisions.get(cycleId) === retained &&
             (retained.cycleId !== cycleId ||
               retained.decisionHash !== row.decision_hash ||
               retained.tupleVersion !== row.tuple_version)
           ) {
-            retainedDecision = {
+            storeRetainedDecision(cycleId, {
               ...retained,
               cycleId,
               decisionHash: row.decision_hash,
               tupleVersion: row.tuple_version,
-            }
+            })
           }
           return attachCycleDecisionStoreEvidence(document, {
             executionCompletionEvidenceMatches: row.execution_completion_evidence_matches,

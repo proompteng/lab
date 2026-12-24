@@ -3135,6 +3135,123 @@ describe('native Restate execution controller', () => {
     expect(deliveries).toHaveLength(0)
   })
 
+  test('pre-activation reconciliation failure requests a broker freshness refresh and wakes immediately on a new observation', async () => {
+    const staleHash = 'a'.repeat(64)
+    const freshHash = 'b'.repeat(64)
+    const secondFreshHash = 'c'.repeat(64)
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 11,
+      nextSequence: 12,
+      lastBrokerSnapshotHash: staleHash,
+      lastCompletion: {
+        sequence: 11,
+        outcome: ExecutionControllerOutcome.Blocked,
+        receiptHash: 'e'.repeat(64),
+        completedAt: '2026-08-13T17:59:30.000Z',
+      },
+    })
+    const deliveries: Delivery[] = []
+    const failure = new TransientExecutionFailure({
+      operation: 'advance',
+      message: 'execution advance did not complete within its bounded interpreter',
+      cause: new OperationalError({
+        component: 'strategy',
+        operation: 'capital-activation',
+        message: 'research capital pre-activation reconciliation failed',
+        retryable: true,
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        date: {
+          now: async () => Date.parse('2026-08-13T18:00:00.000Z'),
+          toJSON: async () => '2026-08-13T18:00:00.000Z',
+        },
+        request: () => ({ id: 'recovery-fresh-obs', attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    const object = controllerFixture(config, {
+      advance: () => Promise.reject(failure),
+    })
+
+    // Mark wakeScheduledSequence as armed before entering the exhausted recovery window.
+    await object.wake(context, marketChange(1))
+    deliveries.length = 0
+
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: executionControllerAdvanceMaximumAttempts(false) - 1,
+    })
+
+    expect(deliveries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          service: 'BaynBrokerObservations',
+          method: 'freshness',
+          key: controllerKey,
+          parameter: { sourceRevision, rejectedSnapshotHash: staleHash },
+          idempotencyKey: `broker-rejected:${sourceRevision}:${staleHash}`,
+        }),
+        expect.objectContaining({
+          service: 'BaynExecutionController',
+          method: 'tick',
+          delay: executionControllerRecoveryTickDelayMs,
+        }),
+      ]),
+    )
+    deliveries.length = 0
+
+    // Duplicate broker observation and market change remain suppressed during recovery wait.
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: staleHash,
+      snapshotHash: staleHash,
+      observedAt: '2026-08-13T18:00:05.000Z',
+    })
+    await object.wake(context, marketChange(2))
+    expect(deliveries).toHaveLength(0)
+
+    // Strictly new broker observation wakes immediately with 0ms delay and clears recoveryWaitingSequence.
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: freshHash,
+      snapshotHash: freshHash,
+      observedAt: '2026-08-13T18:00:10.000Z',
+    })
+    expect(state.lastBrokerSnapshotHash).toBe(freshHash)
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynExecutionController',
+        method: 'tick',
+        delay: 0,
+        parameter: expect.objectContaining({ epoch: 7, sequence: 12, attempt: 0, recoveryWindow: 1 }),
+      }),
+    ])
+    deliveries.length = 0
+
+    // Once preempted, another observation does not schedule a duplicate immediate tick.
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: secondFreshHash,
+      snapshotHash: secondFreshHash,
+      observedAt: '2026-08-13T18:00:11.000Z',
+    })
+    expect(deliveries).toHaveLength(0)
+  })
+
   test('deployment activation bounds broker readiness cycles instead of looping indefinitely', async () => {
     const token = Buffer.alloc(32, 7).toString('base64url')
     const shortConfig = { ...config, operationTimeoutMs: 5_000 }

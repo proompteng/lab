@@ -332,14 +332,15 @@ const readXenonWindowQuery = (
       AND current.execution_session_date = ${session.date}
       AND current.execution_open_at = ${session.openAt} AND current.execution_close_at = ${session.closeAt}
     LEFT JOIN autonomous_cycle_shadow_decisions d
-      ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
+      ON d.cycle_id = CASE WHEN c.state IN ('ACTIVE', 'COMPLETED') THEN c.cycle_id END
+      AND d.decision_hash = c.decision_hash
       AND c.execution_open_at = current.execution_open_at AND c.execution_close_at = current.execution_close_at
       AND c.execution_session_date = current.execution_session_date
       AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} = current.execution_open_at
       AND ${jsonbText('d.document', DecisionDocumentPaths.mode)} = 'PAPER'
       AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationHash)} = o.content_hash
     LEFT JOIN intents entry
-      ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
+      ON entry.cycle_id = d.cycle_id AND entry.account_id = c.account_id
       AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? entry.intent_id
       AND entry.symbol = ${jsonbText('d.document', DecisionDocumentPaths.strategyFirstSelectedSymbol)}
       AND entry.authority_generation_hash = ${jsonbText('o.payload', ObservationPayloadPaths.authorityGenerationHash)}

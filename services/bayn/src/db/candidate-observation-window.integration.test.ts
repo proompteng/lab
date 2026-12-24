@@ -121,7 +121,7 @@ const xenonWindowFixture = Effect.gen(function* () {
     )
   const read = (minute: number, protocol = v59, marketSession = session) =>
     store.readXenonWindow!({ cycleId, session: marketSession, protocol, rangeEndAt: minuteEnd(minute) })
-  return { sql, initialize, insertObservation, read, store }
+  return { sql, initialize, insertCycle, insertObservation, read, store }
 })
 
 const withXenonWindow = <E>(check: (fixture: Effect.Success<typeof xenonWindowFixture>) => Effect.Effect<void, E>) =>
@@ -245,7 +245,7 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
     ))
 
   test('v59 skips a confirmed zero-fill NFLX cancellation before the NVDA fill and rejects ambiguous predecessors', () =>
-    withXenonWindow(({ sql, initialize, insertObservation, read, store }) =>
+    withXenonWindow(({ sql, initialize, insertCycle, insertObservation, read, store }) =>
       Effect.gen(function* () {
         yield* initialize()
         const canceledCycle = second
@@ -330,6 +330,23 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         yield* sql`UPDATE autonomous_cycles SET execution_close_at=execution_close_at - interval '1 minute' WHERE cycle_id=${canceledCycle}`
         expect(yield* readGrace()).toBeNull()
         yield* sql`UPDATE autonomous_cycles SET execution_close_at=${session.closeAt} WHERE cycle_id=${canceledCycle}`
+        // NO_TRADE and BLOCKED siblings in the same window remain visible as ambiguous predecessors without requiring shadow decision joins.
+        const noTradeCycle = '4'.repeat(64)
+        yield* insertCycle(noTradeCycle, candidateJevProtocolV59Identity.protocolHash)
+        yield* sql`UPDATE autonomous_cycles SET state='NO_TRADE' WHERE cycle_id=${noTradeCycle}`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${noTradeCycle}, 'obs-no-trade', ${sql.json({
+            schemaVersion: 'bayn.jev-observation.v1',
+            portfolio: { purpose: 'ENTRY' },
+            authorityGenerationHash: authority,
+            manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(2) },
+          })})`
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${noTradeCycle}, 'decision', '{"mode":"PAPER","orderedIntentIds":[],"strategyDecision":{"selectedSymbols":[],"evidence":{"batchPlan":{"observationHash":"obs-no-trade"}}}}'::jsonb)`
+        expect(yield* readGrace()).toBeNull()
+        yield* sql`DELETE FROM intraday_candidate_observations WHERE cycle_id=${noTradeCycle}`
+        yield* sql`DELETE FROM autonomous_cycle_shadow_decisions WHERE cycle_id=${noTradeCycle}`
+        yield* sql`DELETE FROM autonomous_cycles WHERE cycle_id=${noTradeCycle}`
         yield* sql`UPDATE autonomous_cycles SET qualification_run_id='other-run' WHERE cycle_id=${sibling}`
         expect(yield* readGrace()).toEqual([])
         yield* sql`UPDATE autonomous_cycles SET qualification_run_id='qualification' WHERE cycle_id=${sibling}`
