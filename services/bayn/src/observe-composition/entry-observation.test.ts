@@ -5,6 +5,7 @@ import { TestClock } from 'effect/testing'
 
 import { make as makeAlpacaRead } from '../broker/alpaca/http'
 import { BrokerRead, MarketCalendarObservationSchema, type BrokerReadShape } from '../broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { alpacaSandboxBaseUrl, BrokerProvider, decodeBrokerConnection } from '../broker/connection'
 import { AutonomousCycleSchema, CycleState, CycleTerminalReason } from '../cycle/model'
@@ -1565,4 +1566,32 @@ test('Xenon v59 REST short-eligibility gating covers decision and 2m grace minut
   for (const minute of [0, 4, 28, 32, 179, 183]) {
     expect(requiredAt(minute)).toBe(false)
   }
+
+  const earlyCloseDate = '2026-12-24' as typeof sessionDate
+  const earlyCloseCalendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
+    Result.getOrThrow(
+      normalizeMarketCalendarResult(
+        [{ session_open: '0400', session_close: '2000', date: earlyCloseDate, open: '09:30', close: '13:00' }],
+        { start: earlyCloseDate, end: earlyCloseDate },
+      ),
+    ),
+  )
+  const earlyOpenAt = '2026-12-24T14:30:00.000Z'
+  const earlyOpenMs = Date.parse(earlyOpenAt)
+  const earlyRequiredAt = (minute: number) =>
+    isXenonEntryEligibilityRequired({
+      calendar: earlyCloseCalendar,
+      sessionDate: earlyCloseDate,
+      query: {
+        ...x.query,
+        rangeStartAt: earlyOpenAt,
+        rangeEndAt: new Date(earlyOpenMs + (minute + 1) * 60_000).toISOString(),
+      },
+      observation: { ...x.observation.payload, protocol: candidateJevProtocolV59Document },
+    })
+  expect(earlyRequiredAt(165)).toBe(true)
+  expect(earlyRequiredAt(167)).toBe(true)
+  expect(earlyRequiredAt(168)).toBe(false)
+  expect(earlyRequiredAt(180)).toBe(false)
+  expect(earlyRequiredAt(182)).toBe(false)
 })

@@ -502,6 +502,10 @@ export const applyV59BasketHedgePolicy = (input: {
       const admDirMicros = admDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
       const ratioNum = admDirMicros < origDirMicros ? admDirMicros : origDirMicros
       for (const ho of admHedge) {
+        if (input.reconciledFills?.has(ho.symbol) === true) {
+          out.push(ho)
+          continue
+        }
         const scaledMicros =
           origDirMicros > 0n ? scaleNotionalMicrosHalfToEvenToCents(ho.notionalMicros, ratioNum, origDirMicros) : 0n
         const cappedMicros = scaledMicros > ho.notionalMicros ? ho.notionalMicros : scaledMicros
