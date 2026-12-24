@@ -3151,7 +3151,11 @@ describe('native Restate execution controller', () => {
         completedAt: '2026-08-13T17:59:30.000Z',
       },
     })
-    const deliveries: Delivery[] = []
+    const deliveries: Array<Delivery & { service: string; method: string }> = []
+    const cancelled: string[] = []
+    let sentCount = 0
+    let advances = 0
+    let currentInvocationId = 'inv_initial'
     const failure = new TransientExecutionFailure({
       operation: 'advance',
       message: 'execution advance did not complete within its bounded interpreter',
@@ -3166,22 +3170,32 @@ describe('native Restate execution controller', () => {
       () => state,
       (next) => (state = next),
       {
-        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        genericSend: (delivery: Delivery & { service: string; method: string }) => {
+          deliveries.push(delivery)
+          return {
+            invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_recovery${++sentCount}`)),
+          }
+        },
+        invocation: (id: string) => ({ cancel: () => cancelled.push(id) }),
         run: async <A>(_name: string, action: () => Promise<A>) => action(),
         date: {
           now: async () => Date.parse('2026-08-13T18:00:00.000Z'),
           toJSON: async () => '2026-08-13T18:00:00.000Z',
         },
-        request: () => ({ id: 'recovery-fresh-obs', attemptCompletedSignal: new AbortController().signal }),
+        request: () => ({ id: currentInvocationId, attemptCompletedSignal: new AbortController().signal }),
       },
     )
     const object = controllerFixture(config, {
-      advance: () => Promise.reject(failure),
+      advance: () => {
+        advances += 1
+        return Promise.reject(failure)
+      },
     })
 
     // Mark wakeScheduledSequence as armed before entering the exhausted recovery window.
     await object.wake(context, marketChange(1))
     deliveries.length = 0
+    cancelled.length = 0
 
     await object.tick(context, {
       schemaVersion: 'bayn.execution-controller-tick.v1',
@@ -3190,6 +3204,11 @@ describe('native Restate execution controller', () => {
       attempt: executionControllerAdvanceMaximumAttempts(false) - 1,
     })
 
+    const delayedRecovery = deliveries.find(
+      (delivery) => delivery.service === 'BaynExecutionController' && delivery.method === 'tick',
+    )
+    expect(delayedRecovery).toBeDefined()
+    const delayedRecoveryId = `inv_recovery${sentCount}`
     expect(deliveries).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -3219,8 +3238,9 @@ describe('native Restate execution controller', () => {
     })
     await object.wake(context, marketChange(2))
     expect(deliveries).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
 
-    // Strictly new broker observation wakes immediately with 0ms delay and clears recoveryWaitingSequence.
+    // Strictly new broker observation cancels the delayed recovery tick and wakes immediately with 0ms delay.
     await object.wake(context, {
       schemaVersion: 'bayn.execution-wakeup.v1',
       _tag: 'BrokerObservation',
@@ -3229,16 +3249,25 @@ describe('native Restate execution controller', () => {
       snapshotHash: freshHash,
       observedAt: '2026-08-13T18:00:10.000Z',
     })
+    const preemptInvocationId = `inv_recovery${sentCount}`
     expect(state.lastBrokerSnapshotHash).toBe(freshHash)
+    expect(cancelled).toEqual([delayedRecoveryId])
     expect(deliveries).toEqual([
       expect.objectContaining({
         service: 'BaynExecutionController',
         method: 'tick',
         delay: 0,
-        parameter: expect.objectContaining({ epoch: 7, sequence: 12, attempt: 0, recoveryWindow: 1 }),
+        parameter: expect.objectContaining({
+          epoch: 7,
+          sequence: 12,
+          attempt: 0,
+          recoveryWindow: 1,
+          retryWindowHash: sha256(`broker-recovery:${freshHash}`),
+        }),
       }),
     ])
     deliveries.length = 0
+    cancelled.length = 0
 
     // Once preempted, another observation does not schedule a duplicate immediate tick.
     await object.wake(context, {
@@ -3250,6 +3279,41 @@ describe('native Restate execution controller', () => {
       observedAt: '2026-08-13T18:00:11.000Z',
     })
     expect(deliveries).toHaveLength(0)
+    expect(cancelled).toHaveLength(0)
+
+    // If the cancelled delayed recovery tick races delivery, it is dropped without invoking advance.
+    const advancesBeforeRace = advances
+    currentInvocationId = delayedRecoveryId
+    await object.tick(
+      context,
+      delayedRecovery!.parameter as {
+        schemaVersion: 'bayn.execution-controller-tick.v1'
+        epoch: number
+        sequence: number
+        attempt: number
+        recoveryWindow: number
+        retryWindowHash: string
+      },
+    )
+    expect(advances).toBe(advancesBeforeRace)
+    expect(deliveries).toHaveLength(0)
+
+    // If the immediate preempted tick executes and exhausts retries, it schedules exactly one new recovery window.
+    currentInvocationId = preemptInvocationId
+    await object.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: executionControllerAdvanceMaximumAttempts(false) - 1,
+      recoveryWindow: 1,
+      retryWindowHash: sha256(`broker-recovery:${freshHash}`),
+    })
+    expect(advances).toBe(advancesBeforeRace + 1)
+    expect(cancelled).toHaveLength(0)
+    expect(deliveries.filter((d) => d.service === 'BaynExecutionController' && d.method === 'tick')).toHaveLength(1)
+    expect(deliveries.find((d) => d.service === 'BaynExecutionController' && d.method === 'tick')?.delay).toBe(
+      executionControllerRecoveryTickDelayMs,
+    )
   })
 
   test('deployment activation bounds broker readiness cycles instead of looping indefinitely', async () => {
