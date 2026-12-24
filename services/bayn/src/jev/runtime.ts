@@ -383,7 +383,10 @@ export const loadNativeEntryObservation = <E, R>(
     }
     if (Option.isSome(latest) && xenonFilledSymbols === undefined) {
       const nextAvailableAt = utcInstantFromEpochMillis(
-        jevSignalDueAtMs(Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs, input.protocol),
+        jevSignalDueAtMs(
+          Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
+          input.protocol,
+        ),
       )
       if (latest.value >= rangeEndAt)
         return yield* new JevAwaitingFreshWindow({
