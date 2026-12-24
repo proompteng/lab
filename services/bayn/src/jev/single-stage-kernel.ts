@@ -6,7 +6,7 @@ import {
   UnitIntervalSchema,
   strictParseOptions,
 } from '../schemas'
-import { JevContractError, jevModel } from './contract'
+import { JevContractError, jevModel, probabilitiesMatchUnitMass, sameKeys, scoreMatchesProbabilities } from './contract'
 
 export const SINGLE_STAGE_JEV_MODEL = jevModel
 export const SINGLE_STAGE_SCALE = 1_000_000n
@@ -14,12 +14,11 @@ export const SINGLE_STAGE_HALF_SCALE = 500_000n
 export const SINGLE_STAGE_MAX_SCORE_LEVEL = 4
 export const SINGLE_STAGE_MAX_WIRE_BYTES = 128_000
 export const SINGLE_STAGE_MAX_STATE_BYTES = 4_096
-export const SINGLE_STAGE_MAX_PROMPT_CHARS = 240
-export const SINGLE_STAGE_REPORTING_HALF_STEP = 0.005
+const SINGLE_STAGE_MAX_PROMPT_CHARS = 240
 export const SINGLE_STAGE_SCORE_LEVEL_KEYS = Object.freeze(['0', '1', '2', '3', '4'] as const)
 
-export const SINGLE_STAGE_QUESTION_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/
-export const SINGLE_STAGE_OPTION_NAME_PATTERN = /^[a-z][a-z_]{0,63}$/
+const SINGLE_STAGE_QUESTION_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/
+const SINGLE_STAGE_OPTION_NAME_PATTERN = /^[a-z][a-z_]{0,63}$/
 export const SINGLE_STAGE_PNG_BASE64_PATTERN = /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/
 export const SINGLE_STAGE_SHA256_PATTERN = /^[0-9a-f]{64}$/
 
@@ -44,7 +43,7 @@ export const SINGLE_STAGE_JAGGEDNESS_RULES = Object.freeze({
   }),
 })
 
-export const SINGLE_STAGE_FORBIDDEN_STATE_KEYS: ReadonlySet<string> = new Set([
+const SINGLE_STAGE_FORBIDDEN_STATE_KEYS: ReadonlySet<string> = new Set([
   'instructions',
   'macroLeadLagRegime',
   'macro',
@@ -61,9 +60,7 @@ export const SINGLE_STAGE_FORBIDDEN_STATE_KEYS: ReadonlySet<string> = new Set([
 export const SingleStageQuestionNameSchema = StrictNonEmptyStringSchema.check(
   Schema.isPattern(SINGLE_STAGE_QUESTION_NAME_PATTERN),
 )
-export const SingleStageOptionNameSchema = StrictNonEmptyStringSchema.check(
-  Schema.isPattern(SINGLE_STAGE_OPTION_NAME_PATTERN),
-)
+const SingleStageOptionNameSchema = StrictNonEmptyStringSchema.check(Schema.isPattern(SINGLE_STAGE_OPTION_NAME_PATTERN))
 
 export const SingleStageStructuredInstructionsSchema = Schema.Struct({
   question: StrictNonEmptyStringSchema,
@@ -131,11 +128,7 @@ export const SingleStageChartLegendSchema = Schema.Struct({
   directional_arrow: StrictNonEmptyStringSchema,
 })
 
-export const sameKeySet = (left: object, right: object): boolean => {
-  const leftKeys = Object.keys(left).sort()
-  const rightKeys = Object.keys(right).sort()
-  return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index])
-}
+export const sameKeySet = sameKeys
 
 export const reverseRecord = <V>(record: Readonly<Record<string, V>>): Record<string, V> => {
   const entries = Object.entries(record)
@@ -165,7 +158,7 @@ export const reverseChoiceQuestions = <Q extends SingleStageQuestion>(
   return out
 }
 
-export const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<string, number>>): boolean => {
+const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<string, number>>): boolean => {
   const keys = Object.keys(probabilities)
   if (keys.length !== SINGLE_STAGE_SCORE_LEVEL_KEYS.length) return false
   for (const levelKey of SINGLE_STAGE_SCORE_LEVEL_KEYS) {
@@ -178,59 +171,29 @@ export const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<stri
 
 /**
  * Verifies discrete probabilities sum to 1 within TypeSafe's ±0.005/entry reporting allowance
- * (matches `contract.ts` `probabilitiesMatchUnitMass`).
+ * (reuses `contract.ts` `probabilitiesMatchUnitMass` with strict finite/unit-interval guards).
  */
-export const singleStageProbabilitiesMatchUnitMass = (probabilities: readonly number[]): boolean => {
+const singleStageProbabilitiesMatchUnitMass = (probabilities: readonly number[]): boolean => {
   if (probabilities.length === 0) return false
-  let lowerMass = 0
-  let upperMass = 0
   for (const probability of probabilities) {
     if (!Number.isFinite(probability) || probability < 0 || probability > 1) return false
-    lowerMass += Math.max(0, probability - SINGLE_STAGE_REPORTING_HALF_STEP)
-    upperMass += Math.min(1, probability + SINGLE_STAGE_REPORTING_HALF_STEP)
   }
-  return lowerMass <= 1 + 1e-9 && upperMass >= 1 - 1e-9
+  return probabilitiesMatchUnitMass(probabilities)
 }
 
 /**
  * Verifies a Score's scalar expected value sits inside the exact min/max expectation bounds
- * induced by its level probabilities ±0.005/level (matches `contract.ts` `scoreMatchesProbabilities`).
+ * induced by its level probabilities ±0.005/level (reuses `contract.ts` `scoreMatchesProbabilities`).
  */
-export const singleStageScoreMatchesProbabilities = (
+const singleStageScoreMatchesProbabilities = (
   score: number,
   probabilities: Readonly<Record<string, number>>,
 ): boolean => {
   if (!Number.isFinite(score) || !hasExactScoreProbabilityKeys(probabilities)) return false
-  const levels = SINGLE_STAGE_SCORE_LEVEL_KEYS.map((levelKey) => {
-    const probability = probabilities[levelKey]!
-    return {
-      level: Number(levelKey),
-      lower: Math.max(0, probability - SINGLE_STAGE_REPORTING_HALF_STEP),
-      upper: Math.min(1, probability + SINGLE_STAGE_REPORTING_HALF_STEP),
-    }
-  })
-  const lowerMass = levels.reduce((sum, value) => sum + value.lower, 0)
-  const lowerMean = levels.reduce((sum, value) => sum + value.level * value.lower, 0)
-  const bound = (ordered: readonly (typeof levels)[number][]): number => {
-    let remaining = 1 - lowerMass
-    let mean = lowerMean
-    for (const value of ordered) {
-      const mass = Math.min(remaining, value.upper - value.lower)
-      mean += value.level * mass
-      remaining -= mass
-    }
-    return mean
-  }
-  return (
-    score >= bound(levels) - SINGLE_STAGE_REPORTING_HALF_STEP - 1e-9 &&
-    score <= bound(levels.toReversed()) + SINGLE_STAGE_REPORTING_HALF_STEP + 1e-9
-  )
+  return scoreMatchesProbabilities(score, probabilities)
 }
 
-export const singleStageChoiceMatchesArgmax = (
-  choice: string,
-  probabilities: Readonly<Record<string, number>>,
-): boolean => {
+const singleStageChoiceMatchesArgmax = (choice: string, probabilities: Readonly<Record<string, number>>): boolean => {
   const values = Object.values(probabilities)
   if (values.length === 0) return false
   const selected = probabilities[choice]
@@ -331,48 +294,16 @@ export const decodeSingleStageJevResponse = (
               }),
             )
           }
-          if (!singleStageProbabilitiesMatchUnitMass(Object.values(answer.probabilities))) {
-            return Result.fail(
-              new JevContractError({
-                message: `${label} Jev choice probabilities exceed unit-mass reporting allowance`,
-                question: name,
-              }),
-            )
-          }
-          if (!singleStageChoiceMatchesArgmax(answer.choice, answer.probabilities)) {
-            return Result.fail(
-              new JevContractError({
-                message: `${label} Jev selected choice is not a maximum probability option`,
-                question: name,
-              }),
-            )
-          }
           continue
         }
-        if (question.type !== 'score' || !hasExactScoreProbabilityKeys(answer.probabilities)) {
+        if (question.type !== 'score') {
           return Result.fail(
-            new JevContractError({ message: `${label} Jev score probability keys differ from 0..4`, question: name }),
+            new JevContractError({ message: `${label} Jev score answer does not match question type`, question: name }),
           )
         }
         if (answer.score > question.criteria.length - 1) {
           return Result.fail(
             new JevContractError({ message: `${label} Jev score exceeds configured maximum level`, question: name }),
-          )
-        }
-        if (!singleStageProbabilitiesMatchUnitMass(Object.values(answer.probabilities))) {
-          return Result.fail(
-            new JevContractError({
-              message: `${label} Jev score probabilities exceed unit-mass reporting allowance`,
-              question: name,
-            }),
-          )
-        }
-        if (!singleStageScoreMatchesProbabilities(answer.score, answer.probabilities)) {
-          return Result.fail(
-            new JevContractError({
-              message: `${label} Jev score contradicts its probability distribution`,
-              question: name,
-            }),
           )
         }
         if (answer.legend !== undefined && !sameKeySet(answer.probabilities, answer.legend)) {
@@ -406,7 +337,7 @@ export interface SingleStageChoiceOrderInvarianceReport {
   readonly allPassed: boolean
 }
 
-export const evaluateSingleStageChoiceQuestionInvariance = (
+const evaluateSingleStageChoiceQuestionInvariance = (
   forwardResponse: SingleStageJevResponse,
   reversedResponse: SingleStageJevResponse,
   questionName: string,
@@ -566,7 +497,7 @@ export const checkSingleStageStateValue = (
   }
 }
 
-export const checkSingleStageQuestionText = (
+const checkSingleStageQuestionText = (
   text: string,
   path: string,
   checkCompound: boolean,
@@ -589,11 +520,9 @@ export const checkSingleStageQuestionText = (
   }
 }
 
-export interface SingleStageQuestionLintOptions {
+interface SingleStageQuestionLintOptions {
   readonly maxQuestions: number
   readonly boxForbiddenDetail: string
-  readonly requireExactNoulKeys?: boolean
-  readonly allowStringCriteria?: boolean
   readonly choiceCompanionNouls?: Readonly<Record<string, string>>
 }
 
@@ -616,7 +545,6 @@ export const lintSingleStageQuestions = (
     return
   }
 
-  const allowStrings = options.allowStringCriteria === true
   const seenPrompts = new Set<string>()
   const noulNames = new Set<string>()
   const choiceNames: string[] = []
@@ -639,10 +567,7 @@ export const lintSingleStageQuestions = (
 
     const instructions = q['instructions']
     let promptText = ''
-    if (typeof instructions === 'string') {
-      promptText = instructions.trim()
-      checkSingleStageQuestionText(promptText, `${qPath}.instructions`, true, issues)
-    } else if (typeof instructions === 'object' && instructions !== null && !Array.isArray(instructions)) {
+    if (typeof instructions === 'object' && instructions !== null && !Array.isArray(instructions)) {
       const inst = instructions as Record<string, unknown>
       const questionText = typeof inst['question'] === 'string' ? inst['question'].trim() : ''
       if (questionText.length === 0) {
@@ -678,7 +603,7 @@ export const lintSingleStageQuestions = (
         typeof criteria !== 'object' ||
         criteria === null ||
         Array.isArray(criteria) ||
-        (options.requireExactNoulKeys === true && !sameKeySet({ true: true, false: true }, criteria))
+        !sameKeySet({ true: true, false: true }, criteria)
       ) {
         issues.push({ code: 'polarity', path: `${qPath}.criteria`, detail: 'Noul requires { true, false } criteria' })
         continue
@@ -721,10 +646,7 @@ export const lintSingleStageQuestions = (
             detail: `Invalid option name ${optKey}`,
           })
         }
-        if (allowStrings && typeof optVal === 'string') {
-          checkSingleStageQuestionText(optVal, `${qPath}.criteria.${optKey}`, false, issues)
-          seenLabels.add(optVal.trim().toLowerCase())
-        } else if (typeof optVal === 'object' && optVal !== null && !Array.isArray(optVal)) {
+        if (typeof optVal === 'object' && optVal !== null && !Array.isArray(optVal)) {
           const desc = optVal as Record<string, unknown>
           const what = typeof desc['what'] === 'string' ? desc['what'].trim() : ''
           const notFor = typeof desc['not_for'] === 'string' ? desc['not_for'].trim() : ''
@@ -765,10 +687,7 @@ export const lintSingleStageQuestions = (
       const seenLevels = new Set<string>()
       for (let i = 0; i < criteria.length; i++) {
         const level = criteria[i]
-        if (allowStrings && typeof level === 'string') {
-          checkSingleStageQuestionText(level, `${qPath}.criteria[${i}]`, false, issues)
-          seenLevels.add(level.trim().toLowerCase())
-        } else if (typeof level === 'object' && level !== null && !Array.isArray(level)) {
+        if (typeof level === 'object' && level !== null && !Array.isArray(level)) {
           const item = level as Record<string, unknown>
           const what = typeof item['what'] === 'string' ? item['what'].trim() : ''
           if (what.length === 0) {

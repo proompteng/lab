@@ -60,7 +60,7 @@ Numeric Xenon features are bucketed into named categorical words in code before 
 | `candidate.spreadCondition` | `spread_bps`, `wide_recovered` | `"TIGHT" \| "NORMAL" \| "WIDE_RECOVERED"` |
 | `candidate.stopWidthBucket` | `stop_bps` | `"MODERATE" \| "WIDE"` |
 
-Forbidden state keys (rejected by `lint_v59_xenon_jev_request` in parity with `v55-single-stage-questions.ts`): `instructions`, `macroLeadLagRegime`, `macro`, `spy_5m`, `smh_nvda_gap`, `tlt_qqq_gap`, `duration_growth_gap`, `breadth`, `fomc`, `fred`, `bls`.
+Forbidden state keys (rejected by `lint_v59_xenon_jev_request` in parity with `single-stage-kernel.ts` `SINGLE_STAGE_FORBIDDEN_STATE_KEYS`): `instructions`, `macroLeadLagRegime`, `macro`, `spy_5m`, `smh_nvda_gap`, `tlt_qqq_gap`, `duration_growth_gap`, `breadth`, `fomc`, `fred`, `bls`.
 
 ### 3.2 Annotated 4-bit PNG Chart Overlay (`XENON_CANDIDATE` Mode)
 

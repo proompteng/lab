@@ -132,7 +132,7 @@ EXPECTED_METRICS_KEYS: tuple[str, ...] = (
     "keyFindings",
 )
 
-# Synchronized with services/bayn/src/jev/v55-single-stage-questions.ts:48-60.
+# Synchronized with services/bayn/src/jev/single-stage-kernel.ts (SINGLE_STAGE_FORBIDDEN_STATE_KEYS).
 FORBIDDEN_STATE_KEYS: frozenset[str] = frozenset(
     {
         "instructions",
