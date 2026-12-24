@@ -438,7 +438,8 @@ const extractXenonV59DecisionAudit = (
     const conviction = convictionBySymbol.get(order.symbol) ?? null
     const usable = usableBySymbol.has(order.symbol)
     const requestHash = requestHashBySymbol.get(order.symbol)
-    const basketDroppedReason = basketResult.droppedReasons[order.symbol] ?? null
+    const activeAdmitted = active?.admitted ?? false
+    const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
     jevEvaluations.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
       cycleId,
@@ -449,7 +450,7 @@ const extractXenonV59DecisionAudit = (
       xenonTag: order.tag as NonNullable<AuditJevEvaluation['xenonTag']>,
       admissionMode,
       usable,
-      activeAdmitted: active?.admitted ?? false,
+      activeAdmitted,
       activeReason: active === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : active.rejectionReason,
       convictionAdmitted: conviction?.admitted ?? false,
       convictionReason: conviction === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : conviction.rejectionReason,
@@ -671,14 +672,11 @@ const extractXenonSkippedEntries = (
     } else {
       const candidate = plan.candidates.find((c) => c.symbol === order.symbol)
       if (
-        candidate !== undefined &&
-        (candidate.status !== JevCandidatePlanStatus.Excluded ||
-          candidate.reason !== JevEntryExclusion.DeterministicSignal)
+        candidate?.status === JevCandidatePlanStatus.Excluded &&
+        candidate.reason !== JevEntryExclusion.DeterministicSignal
       ) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
-          detail = candidate.message
-        }
+        reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
+        detail = candidate.message
       } else if (v59Context != null && rejectionCode === 'NO_FUNDED_CANDIDATES') {
         const basketDropped = v59Context.basketDroppedReasons[order.symbol]
         const ctx = v59Context.featureContextBySymbol.get(order.symbol)
@@ -771,6 +769,8 @@ const extractXenonSkippedEntries = (
             }
           }
         }
+      } else if (candidate !== undefined && candidate.status !== JevCandidatePlanStatus.Excluded) {
+        // Preserve OTHER_UNFUNDED for requested candidates outside v59 NO_FUNDED_CANDIDATES.
       } else {
         const cluster = portfolioRiskClusterForSymbol(order.symbol)
         if (

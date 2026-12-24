@@ -915,7 +915,11 @@ test('extracts JEV_V59 jevEvaluations and classifies JEV_VETO and BASKET_UNPAIRE
   const decoded = Result.getOrThrow(decodeAuditInput(input))
   const s = decoded.sessions[0]!
   expect(s.jevEvaluations?.length).toBeGreaterThanOrEqual(2)
-  expect(s.jevEvaluations?.some((e) => e.usable && !e.activeAdmitted && e.activeReason === 'RED_FLAG_VETO')).toBe(true)
+  expect(
+    s.jevEvaluations?.some(
+      (e) => e.usable && !e.activeAdmitted && e.activeReason === 'RED_FLAG_VETO' && e.basketDroppedReason === null,
+    ),
+  ).toBe(true)
   expect(s.jevEvaluations?.some((e) => e.usable && e.activeAdmitted && e.basketDroppedReason !== null)).toBe(true)
   const skipReasons = new Set((s.skippedEntries ?? []).map((sk) => sk.reason))
   expect(
