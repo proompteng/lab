@@ -98,8 +98,14 @@ compare its lifetime with synchronous commit time, replication backlog and the v
 
 The daily Jev scorecard binds the strategy protocol from verified decisions, including sessions without fills.
 The morning and rolling v59 policies share a sleeve name. The audit reads every Xenon no-trade decision and
-checks each against its recorded protocol. A missing observation still blocks verification even when the
-corresponding inference request survives. Weekly Jev slippage
+checks each against its recorded protocol. For v59 sessions, the audit also emits `xenonAttribution` covering
+matched-decision Jev filter outcomes (`VETO_ONLY` vs counterfactual `CONVICTION` on identical answers, usable vs
+unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
+legs, single-symbol concentration, entry order cancellations, and modeled session-date vs resumed 2027 TAF fees
+alongside unallocated posted/pending broker fees. In the opening conviction replay, `eligibleLegs` (pre-basket) and
+`admittedLegs` (post-basket) are reported separately alongside `vetoOnly`, `unfiltered`, stop-limit gap-through
+unpriced reasons, and `markedOnly` concentration/hedge diagnostics. A missing observation still blocks verification
+even when the corresponding inference request survives. Weekly Jev slippage
 uses the sample-weighted mean of daily summaries. Multiple daily medians cannot recover a pooled median.
 The B0 thresholds and 20-session rule apply only to the historical ETF cohort. The daily scorecard rejects
 qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with

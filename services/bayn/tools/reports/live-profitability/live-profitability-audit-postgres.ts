@@ -11,17 +11,39 @@ import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/p
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
 import type { V53ExitPlan } from '@/src/forward-performance/v53-ct50-shadow'
 import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from '@/src/jev/alpha-gates'
-import { JevCandidatePlanStatus, JevEntryExclusion, JevSourceExclusion } from '@/src/jev/batch'
+import {
+  decodeJevBatchResult,
+  JevBatchPlanVersion,
+  JevBatchResultSchema,
+  JevCandidatePlanStatus,
+  JevCandidateResultStatus,
+  JevEntryExclusion,
+  JevSourceExclusion,
+  usablePreparedJevBatchInferences,
+} from '@/src/jev/batch'
+import { entryCapacity } from '@/src/jev/entry-capacity'
+import { entryInferenceAvailableAt } from '@/src/jev/evidence'
+import { JevResolutionStatus } from '@/src/jev/resolution'
 import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
 import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
 import {
   portfolioRiskPolicyForProtocol,
   protectiveStopLimitSlippageBps,
+  shortLiquidityGatePolicyForProtocol,
   v58SafetyTakeProfitBps,
 } from '@/src/jev/v47-equity-policy'
-import { xenonEntryOrders } from '@/src/jev/xenon-signals'
+import {
+  applyV59BasketHedgePolicy,
+  evaluateV59XenonJevFilter,
+  type V59XenonFilterDecision,
+  type V59XenonJevRequest,
+} from '@/src/jev/v59-xenon-jev-questions'
+import { fundV59Order } from '@/src/jev/xenon-basket'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
+import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
@@ -30,11 +52,16 @@ import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOption
 import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { planXenonProtectiveBracket, usdToMicros } from '@/src/strategy/xenon-intraday-core/signals'
+import {
+  planXenonProtectiveBracket,
+  usdToMicros,
+  type XenonPlannedEnterOrder,
+} from '@/src/strategy/xenon-intraday-core/signals'
 import {
   AuditInput,
   EntrySkipReason,
   jevAuditSleeve,
+  type AuditJevEvaluation,
   type AuditSkippedEntry,
 } from '@/tools/reports/live-profitability/evidence'
 import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
@@ -241,6 +268,211 @@ const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): En
   }
 }
 
+interface V59DecisionAuditContext {
+  readonly jevEvaluations: readonly AuditJevEvaluation[]
+  readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
+  readonly usableBySymbol: ReadonlySet<string>
+  readonly basketDroppedReasons: Readonly<Record<string, string>>
+  readonly fullOrders: readonly XenonPlannedEnterOrder[]
+  readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
+  readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
+  readonly featureContextBySymbol: ReadonlyMap<
+    string,
+    Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>['featureContexts'][number]
+  >
+}
+
+const extractXenonV59DecisionAudit = (
+  cycleId: string,
+  decisionHash: string,
+  target: {
+    readonly selectedSymbols: readonly string[]
+    readonly decidedAt: string
+    readonly evidence: {
+      readonly observation: unknown
+      readonly batchPlan: unknown
+      readonly batchResult?: unknown
+    }
+  },
+  dispatchable: boolean,
+  targetPlanStatus: string,
+): V59DecisionAuditContext | null => {
+  const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  if (Result.isFailure(reproduced)) return null
+  const { observation, plan, preparedPlan } = reproduced.success
+  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+  if (Result.isFailure(evaluatedPlan)) return null
+  const fullOrders = evaluatedPlan.success.fullOriginatingOrders.filter(
+    (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
+  )
+  const featureContextBySymbol = new Map(evaluatedPlan.success.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
+  const reconciled = usesReconciledXenonBaskets(observation.protocol)
+  const admissionMode = usesXenonVetoes(observation.protocol) ? ('VETO_ONLY' as const) : ('CONVICTION' as const)
+  const filledSet = new Set(observation.xenonFilledSymbols ?? [])
+  const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
+  for (const position of observation.portfolio?.brokerState.positions ?? []) {
+    const qty = BigInt(position.quantityAtoms)
+    if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
+  }
+  const ordersForBasket = reconciled
+    ? fullOrders.filter((order) => filledSet.has(order.symbol) || featureContextBySymbol.has(order.symbol))
+    : fullOrders
+
+  const decodedResult =
+    target.evidence.batchResult === undefined
+      ? null
+      : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
+  const usableInferences =
+    decodedResult !== null && Result.isSuccess(decodedResult)
+      ? usablePreparedJevBatchInferences(
+          preparedPlan,
+          decodedResult.success,
+          Date.parse(target.decidedAt),
+          JevBatchPlanVersion.V8,
+        )
+      : null
+  const inferenceBySymbol = new Map<string, Result.Result.Success<ReturnType<typeof entryInferenceAvailableAt>>>()
+  if (usableInferences !== null && Result.isSuccess(usableInferences)) {
+    for (const entry of usableInferences.success) {
+      inferenceBySymbol.set(entry.symbol, entry.inference)
+    }
+  } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
+    const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
+    if (Result.isSuccess(verifiedBatch)) {
+      const decidedAtMs = Date.parse(target.decidedAt)
+      for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
+        const planned = plan.candidates[index]
+        if (
+          planned?.status !== JevCandidatePlanStatus.Requested ||
+          candidate.status !== JevCandidateResultStatus.Resolved ||
+          candidate.resolution.status !== JevResolutionStatus.Recorded ||
+          candidate.receipt === null
+        )
+          continue
+        const inf = entryInferenceAvailableAt(
+          planned.request,
+          candidate.receipt,
+          decidedAtMs,
+          'bayn.entry-inference-input.v8',
+        )
+        if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+      }
+    }
+  }
+  const requestHashBySymbol = new Map<string, string>()
+  for (const candidate of preparedPlan.requests) {
+    if (candidate === undefined) continue
+    requestHashBySymbol.set(candidate.request.symbol, candidate.input.requestHash)
+  }
+
+  const decisionStatus: AuditJevEvaluation['decisionStatus'] =
+    dispatchable && targetPlanStatus === 'PLANNED' && target.selectedSymbols.length > 0
+      ? 'PLANNED'
+      : targetPlanStatus === 'BLOCKED'
+        ? 'BLOCKED'
+        : 'NO_TRADE'
+  const barCloseAt = observation.snapshot.manifest.rangeEndAt
+  const activeBySymbol = new Map<string, V59XenonFilterDecision | null>()
+  const usableBySymbol = new Set<string>()
+  const decisionsBySymbol: Record<
+    string,
+    Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+  > = {}
+  const convictionBySymbol = new Map<string, V59XenonFilterDecision | null>()
+
+  for (const order of ordersForBasket) {
+    const held = heldDirectionBySymbol.get(order.symbol)
+    if (reconciled) {
+      if (held !== undefined || filledSet.has(order.symbol)) continue
+    } else if (filledSet.has(order.symbol) || held === order.side) {
+      decisionsBySymbol[order.symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
+      continue
+    }
+    const plannedCandidate = plan.candidates.find((c) => c.symbol === order.symbol)
+    if (plannedCandidate?.status === JevCandidatePlanStatus.Excluded) continue
+    const inf = inferenceBySymbol.get(order.symbol)
+    if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
+      activeBySymbol.set(order.symbol, null)
+      convictionBySymbol.set(order.symbol, null)
+      continue
+    }
+    usableBySymbol.add(order.symbol)
+    const activeDecision = evaluateV59XenonJevFilter({
+      admission: admissionMode,
+      request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+      rawResponse: inf.jev.inference.response,
+      symbol: order.symbol,
+      tag: order.tag,
+      side: order.side,
+    })
+    const convictionDecision =
+      admissionMode === 'CONVICTION'
+        ? activeDecision
+        : evaluateV59XenonJevFilter({
+            admission: 'CONVICTION',
+            request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+            rawResponse: inf.jev.inference.response,
+            symbol: order.symbol,
+            tag: order.tag,
+            side: order.side,
+          })
+    activeBySymbol.set(order.symbol, activeDecision)
+    convictionBySymbol.set(order.symbol, convictionDecision)
+    decisionsBySymbol[order.symbol] = activeDecision
+  }
+
+  const equityMicros =
+    observation.portfolio !== undefined ? BigInt(observation.portfolio.brokerState.account.equityMicros) : 0n
+  const basketResult = applyV59BasketHedgePolicy({
+    orders: ordersForBasket,
+    decisionsBySymbol,
+    mode: 'STRICT_HEDGE_PRESERVING',
+    equityMicros,
+    ...(reconciled ? { reconciledFills: filledSet } : {}),
+  })
+
+  const jevEvaluations: AuditJevEvaluation[] = []
+  for (const order of ordersForBasket) {
+    if (!activeBySymbol.has(order.symbol)) continue
+    const active = activeBySymbol.get(order.symbol) ?? null
+    const conviction = convictionBySymbol.get(order.symbol) ?? null
+    const usable = usableBySymbol.has(order.symbol)
+    const requestHash = requestHashBySymbol.get(order.symbol)
+    const activeAdmitted = active?.admitted ?? false
+    const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
+    jevEvaluations.push({
+      id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
+      cycleId,
+      decisionHash,
+      decisionStatus,
+      symbol: order.symbol,
+      side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
+      xenonTag: order.tag as NonNullable<AuditJevEvaluation['xenonTag']>,
+      admissionMode,
+      usable,
+      activeAdmitted,
+      activeReason: active === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : active.rejectionReason,
+      convictionAdmitted: conviction?.admitted ?? false,
+      convictionReason: conviction === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : conviction.rejectionReason,
+      basketDroppedReason,
+      barCloseAt,
+      decidedAt: target.decidedAt,
+      ...(requestHash === undefined ? {} : { requestHash }),
+    })
+  }
+
+  return {
+    jevEvaluations,
+    activeBySymbol,
+    usableBySymbol,
+    basketDroppedReasons: basketResult.droppedReasons,
+    fullOrders,
+    observation,
+    plan,
+    featureContextBySymbol,
+  }
+}
+
 const extractXenonSkippedEntries = (
   decisionHash: string,
   target: {
@@ -253,22 +485,32 @@ const extractXenonSkippedEntries = (
   targetPlanReason: string | null,
   plannedSymbols: ReadonlySet<string>,
   sleeve: 'JEV_V58' | 'JEV_V59' = 'JEV_V58',
+  v59Context?: V59DecisionAuditContext | null,
 ): AuditSkippedEntry[] => {
   const hasRejections = Object.keys(target.entryPlanRejections).length > 0
   const isBlocked = targetPlanStatus === 'BLOCKED'
   const isNoTrade = target.selectedSymbols.length === 0
   if (!hasRejections && !isBlocked && !isNoTrade) return []
 
-  const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  const reproduced =
+    v59Context != null
+      ? Result.succeed({ observation: v59Context.observation, plan: v59Context.plan })
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
   if (Result.isFailure(reproduced)) return []
   const { observation, plan } = reproduced.success
-  const plannedOrders = xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
+  const plannedOrders =
+    v59Context != null
+      ? Result.succeed(v59Context.fullOrders)
+      : xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
   const portfolio = observation.portfolio
   const { observedAt, rangeEndAt } = observation.snapshot.manifest
   const barCloseAt = rangeEndAt
   const riskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
+  const v59Capacity = sleeve === 'JEV_V59' ? entryCapacity(observation) : null
+  const shortLiquidityPolicyV2 =
+    sleeve === 'JEV_V59' ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
   const positions =
     portfolio !== undefined ? portfolio.brokerState.positions.filter((pos) => BigInt(pos.quantityAtoms) !== 0n) : []
   const heldSymbols = new Set(positions.map((pos) => pos.symbol))
@@ -391,6 +633,7 @@ const extractXenonSkippedEntries = (
     if (targetPlanStatus === 'PLANNED' && plannedSymbols.has(order.symbol)) continue
     // On a PLANNED cycle that funded another symbol, non-rejected symbols are deferred to the next cycle.
     const inRejections = Object.prototype.hasOwnProperty.call(target.entryPlanRejections, order.symbol)
+    const rejectionCode = target.entryPlanRejections[order.symbol]
     const selectedAndBlocked = targetPlanStatus !== 'PLANNED' && target.selectedSymbols.includes(order.symbol)
     if (!inRejections && !selectedAndBlocked && !(isNoTrade && !isBlocked)) continue
 
@@ -402,17 +645,132 @@ const extractXenonSkippedEntries = (
     } else if (heldSymbols.has(order.symbol)) {
       reason = EntrySkipReason.AlreadyHeld
       detail = 'Position already open'
+    } else if (v59Context != null && rejectionCode === 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS') {
+      const candidate = plan.candidates.find((c) => c.symbol === order.symbol)
+      const activeDecision = v59Context.activeBySymbol.get(order.symbol)
+      const basketDropped = v59Context.basketDroppedReasons[order.symbol]
+      if (
+        !v59Context.usableBySymbol.has(order.symbol) &&
+        candidate?.status === JevCandidatePlanStatus.Excluded &&
+        candidate.reason !== JevEntryExclusion.DeterministicSignal
+      ) {
+        reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
+        detail = candidate.message
+      } else if (!v59Context.usableBySymbol.has(order.symbol)) {
+        reason = EntrySkipReason.JevUnavailable
+        detail = 'Missing or unusable Jev receipt'
+      } else if (activeDecision !== undefined && activeDecision !== null && !activeDecision.admitted) {
+        reason = EntrySkipReason.JevVeto
+        detail = activeDecision.rejectionReason ?? 'JEV_REJECTED'
+      } else if (basketDropped !== undefined) {
+        reason = EntrySkipReason.BasketUnpaired
+        detail = basketDropped
+      } else {
+        reason = EntrySkipReason.JevVeto
+        detail = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
     } else {
       const candidate = plan.candidates.find((c) => c.symbol === order.symbol)
       if (
-        candidate !== undefined &&
-        (candidate.status !== JevCandidatePlanStatus.Excluded ||
-          candidate.reason !== JevEntryExclusion.DeterministicSignal)
+        candidate?.status === JevCandidatePlanStatus.Excluded &&
+        candidate.reason !== JevEntryExclusion.DeterministicSignal
       ) {
-        if (candidate.status === JevCandidatePlanStatus.Excluded) {
-          reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
-          detail = candidate.message
+        reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
+        detail = candidate.message
+      } else if (v59Context != null && rejectionCode === 'NO_FUNDED_CANDIDATES') {
+        const basketDropped = v59Context.basketDroppedReasons[order.symbol]
+        const ctx = v59Context.featureContextBySymbol.get(order.symbol)
+        const selfFunded =
+          v59Capacity !== null && ctx !== undefined ? fundV59Order(observation, v59Capacity, order, ctx) : null
+        if (
+          basketDropped !== undefined &&
+          selfFunded !== null &&
+          Result.isSuccess(selfFunded) &&
+          selfFunded.success !== null
+        ) {
+          reason = EntrySkipReason.BasketUnpaired
+          detail = basketDropped
+        } else if (selfFunded !== null && Result.isSuccess(selfFunded) && selfFunded.success !== null) {
+          reason = EntrySkipReason.BasketUnpaired
+          detail = 'Partner leg could not be funded'
+        } else {
+          const cluster = portfolioRiskClusterForSymbol(order.symbol)
+          if (
+            cluster !== undefined &&
+            (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >= riskPolicy.maxSameDirectionPerCluster
+          ) {
+            reason = EntrySkipReason.ClusterCap
+            detail = `Cluster ${cluster}:${order.side} cap reached`
+          } else if (
+            portfolio?.purpose === JevPurpose.Entry &&
+            isSideInPostStopCooldown(
+              portfolio.sessionStoppedSides,
+              order.symbol,
+              order.side,
+              postStopCooldownWindowForProtocol(observation.protocol, observedAt),
+            )
+          ) {
+            reason = EntrySkipReason.PostStopCooldown
+            detail = 'Post-stop cooldown active'
+          } else {
+            const quote = observation.snapshot.latestQuotes[order.symbol]
+            const lastBar = observation.snapshot.bars.findLast(
+              (bar) =>
+                bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === Date.parse(rangeEndAt) - 60_000,
+            )
+            if (quote === undefined || lastBar === undefined) {
+              reason = EntrySkipReason.QuoteDrift
+              detail = quote === undefined ? 'Missing latest quote' : 'Missing completed signal bar'
+            } else if (order.side === 'SHORT') {
+              const accountId = portfolio?.brokerState.account.accountId ?? ''
+              if (
+                equityClockSession(observedAt) !== 'regular' ||
+                !equityShortIsEligible(
+                  observation.equityShortEligibility?.[order.symbol],
+                  accountId,
+                  order.symbol,
+                  observedAt,
+                )
+              ) {
+                reason = EntrySkipReason.ShortIneligible
+                detail = 'Equity short ineligible'
+              } else {
+                const bidAtoms = quantityFromNumber(quote.bidSize)
+                const refPriceMicros = usdToMicros(lastBar.close)
+                const plannedNotionalMicros = usdToMicros(order.notionalUsd)
+                const plannedShares = refPriceMicros > 0n ? plannedNotionalMicros / refPriceMicros : 0n
+                const gateV2 =
+                  shortLiquidityPolicyV2 !== undefined && plannedShares > 0n
+                    ? evaluateShortLiquidityGateV2(
+                        {
+                          symbol: order.symbol,
+                          side: 'SHORT',
+                          plannedQuantityAtoms: plannedShares * quantityScale,
+                          plannedNotionalMicros,
+                          prior1mVolumeShares: BigInt(Math.max(0, Math.floor(lastBar.volume))),
+                          displayedBidQuantityAtoms: Result.isSuccess(bidAtoms) ? bidAtoms.success : null,
+                          tightFreshQuoteConfirmed: true,
+                          completedBarClosePriceMicros: refPriceMicros,
+                        },
+                        shortLiquidityPolicyV2,
+                      )
+                    : null
+                if (gateV2 !== null && !gateV2.admitted) {
+                  reason = EntrySkipReason.ShortBidDepth
+                  detail = gateV2.rejectionReasons.join(', ')
+                } else {
+                  reason = EntrySkipReason.QuoteDrift
+                  detail = 'Trade-anchored entry or bracket check rejected candidate'
+                }
+              }
+            } else {
+              reason = EntrySkipReason.QuoteDrift
+              detail = 'Trade-anchored entry or bracket check rejected candidate'
+            }
+          }
         }
+      } else if (candidate !== undefined && candidate.status !== JevCandidatePlanStatus.Excluded) {
+        // Preserve OTHER_UNFUNDED for requested candidates outside v59 NO_FUNDED_CANDIDATES.
       } else {
         const cluster = portfolioRiskClusterForSymbol(order.symbol)
         if (
@@ -532,6 +890,8 @@ const readDecisions = (
     const entries: (typeof Entry.Type)[] = []
     const skippedEntries: AuditSkippedEntry[] = []
     const seenSkippedIds = new Set<string>()
+    const jevEvaluations: AuditJevEvaluation[] = []
+    const seenJevEvalIds = new Set<string>()
     const calendars: Calendar[] = []
     const decisions = new Map<string, string>()
     const v53ExitPlans = new Map<string, V53ExitPlan>()
@@ -601,6 +961,23 @@ const readDecisions = (
         }
         const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
         if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+          const v59Context =
+            sleeve === 'JEV_V59'
+              ? extractXenonV59DecisionAudit(
+                  document.bindings.cycleId,
+                  document.contentHash,
+                  target,
+                  document.dispatchable,
+                  document.targetPlan.status,
+                )
+              : null
+          if (v59Context !== null) {
+            for (const evaluation of v59Context.jevEvaluations) {
+              if (seenJevEvalIds.has(evaluation.id)) continue
+              seenJevEvalIds.add(evaluation.id)
+              jevEvaluations.push(evaluation)
+            }
+          }
           const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
           const skipped = extractXenonSkippedEntries(
             document.contentHash,
@@ -609,6 +986,7 @@ const readDecisions = (
             document.targetPlan.reason,
             plannedSymbols,
             sleeve,
+            v59Context,
           )
           for (const skip of skipped) {
             if (seenSkippedIds.has(skip.id)) continue
@@ -691,6 +1069,7 @@ const readDecisions = (
     return {
       entries,
       skippedEntries,
+      jevEvaluations,
       calendars,
       exits,
       unverifiedDecisions,
@@ -877,6 +1256,7 @@ const readSession = (
   {
     entries,
     skippedEntries,
+    jevEvaluations,
     calendars,
     exits,
     unverifiedDecisions,
@@ -1086,6 +1466,7 @@ const readSession = (
       reconciliation,
       entries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
+      ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
       orders,
       fills,
       available,

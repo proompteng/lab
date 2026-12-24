@@ -36,6 +36,10 @@ export const brokerProbes = [
   probe({ _tag: 'Unavailable', error: 'disconnected' }),
   probe({ _tag: 'Available', value: { accountId: 'foreign-account', permissionError: null } }),
   probe({ _tag: 'Available', value: { accountId: account.id, permissionError: 'permission denied' } }),
+  probe({
+    _tag: 'Available',
+    value: { accountId: account.id, permissionError: null, cashFeesPendingError: 'cash fees pending' },
+  }),
 ] as const
 
 export const activeAuthority: MutationAuthoritySnapshot = {

@@ -23,6 +23,7 @@ import { continuousMarketHours, continuousExecutionPolicy, tradingWindow } from 
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevObservationQuery } from '../jev/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeCandidateObservationStore, latestJevObservationWindowQuery } from './candidate-observation-postgres'
@@ -273,7 +274,11 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
           ).pipe(Effect.provideService(CandidateObservationStore, store), Effect.result)
         expect(yield* nextMinute()).toMatchObject({
           _tag: 'Failure',
-          failure: { _tag: 'JevAwaitingFreshWindow', availableAt: '2026-09-04T13:34:01.000Z' },
+          failure: {
+            _tag: 'JevAwaitingEvidence',
+            readiness: DecisionReadinessReason.DecisionPending,
+            availableAt: '2026-09-04T13:34:01.000Z',
+          },
         })
         yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${canceledCycle}`
         yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='CANCELED',
@@ -296,7 +301,11 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         expect(yield* nextMinute()).toEqual(Result.fail(eligibility))
         expect(yield* nextMinute('d'.repeat(64))).toMatchObject({
           _tag: 'Failure',
-          failure: { _tag: 'JevAwaitingFreshWindow' },
+          failure: {
+            _tag: 'JevAwaitingEvidence',
+            readiness: DecisionReadinessReason.DecisionPending,
+            availableAt: '2026-09-04T13:34:01.000Z',
+          },
         })
         yield* insertObservation(sibling, 'obs-nvda', intent, 'NVDA', minuteEnd(2))
         const held = [
@@ -330,6 +339,175 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         yield* sql`UPDATE intraday_candidate_observations SET payload=jsonb_set(payload,'{authorityGenerationHash}',${sql.json(differentAuthority)})
         WHERE cycle_id=${canceledCycle}`
         expect(yield* readGrace()).toBeNull()
+      }),
+    ))
+
+  test('v59 skips same-cycle NO_ELIGIBLE_CANDIDATE observations on the next bar without looping on the same bar', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        yield* sql`UPDATE autonomous_cycles SET decision_hash = NULL WHERE cycle_id = ${cycleId}`
+        const payload = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${cycleId}, 'obs-empty-m1', ${sql.json(payload)})`
+        // Same bar must remain blocked; next bar retries cleanly.
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // After NVDA fills on sibling at m1, cycleId getting NO_ELIGIBLE_CANDIDATE at m2 must still hedge NVDA at m3.
+        yield* insertObservation(sibling, 'obs-nvda-m1', intent, 'NVDA', minuteEnd(1))
+        yield* sql`DELETE FROM intraday_candidate_observations WHERE content_hash = 'obs-empty-m1'`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${cycleId}, 'obs-empty-m2', ${sql.json({ ...payload, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(2) } })})`
+        expect(yield* read(2)).toBeNull()
+        expect(yield* read(3)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+        // Another ACTIVE cycle with decision_hash IS NULL must stay fail-closed.
+        yield* sql`UPDATE autonomous_cycles SET decision_hash = NULL WHERE cycle_id = ${second}`
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${second}, 'obs-other-active', ${sql.json({ ...payload, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(2) } })})`
+        expect(yield* read(3)).toBeNull()
+      }),
+    ))
+
+  test('v59 skips superseded empty observations once the same cycle binds a later observation in the window', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const emptyPayload = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${sibling}, 'obs-superseded-m1', ${sql.json(emptyPayload)})`
+        yield* insertObservation(sibling, 'obs-bound-m2', intent, 'NVDA', minuteEnd(2))
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(3)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+      }),
+    ))
+
+  test('v59 skips NO_TRADE and zero-intent BLOCKED predecessors but keeps decided/intent BLOCKED fail-closed', () =>
+    withXenonWindow(({ sql, initialize, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const obs = {
+          schemaVersion: 'bayn.jev-observation.v1',
+          portfolio: { purpose: 'ENTRY' },
+          authorityGenerationHash: authority,
+          manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) },
+        }
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${sibling}, 'obs-notrade', ${sql.json(obs)})`
+        yield* sql`UPDATE autonomous_cycles SET state='NO_TRADE' WHERE cycle_id = ${sibling}`
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${sibling}, 'decision', ${sql.json({
+            mode: 'PAPER',
+            orderedIntentIds: [],
+            strategyDecision: { selectedSymbols: [], evidence: { batchPlan: { observationHash: 'obs-notrade' } } },
+          })})`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // Zero-intent BLOCKED with no decision is safely skipped on the next bar.
+        yield* sql`INSERT INTO intraday_candidate_observations(cycle_id,content_hash,payload)
+          VALUES (${second}, 'obs-blocked', ${sql.json({ ...obs, manifest: { rangeStartAt: session.openAt, rangeEndAt: minuteEnd(1) } })})`
+        yield* sql`UPDATE autonomous_cycles SET state='BLOCKED', decision_hash=NULL WHERE cycle_id = ${second}`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // BLOCKED with a shadow decision or intent stays fail-closed.
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,document)
+          VALUES (${second}, 'decision', ${sql.json({ mode: 'PAPER', orderedIntentIds: [] })})`
+        expect(yield* read(2)).toBeNull()
+        yield* sql`DELETE FROM autonomous_cycle_shadow_decisions WHERE cycle_id = ${second}`
+        yield* sql`INSERT INTO intents(intent_id,cycle_id,account_id,symbol,side,authority_generation_hash,protection,state,terminal_outcome)
+          VALUES (${otherIntent}, ${second}, 'account', 'NFLX', 'BUY', ${authority}, '{"_tag":"Bracket"}'::jsonb, 'UNKNOWN', NULL)`
+        expect(yield* read(2)).toBeNull()
+      }),
+    ))
+
+  test('v59 skips pre-broker rejections/denials and terminal zero-fill EXPIRED/REJECTED trees, keeping uncertain/filled fail-closed', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        const failedCycle = second
+        const failedIntent = otherIntent
+        yield* insertObservation(failedCycle, 'obs-failed', failedIntent, 'NFLX', minuteEnd(1), false)
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${failedCycle}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='REJECTED',
+          client_order_id='client-r', quantity_atoms=1000000000 WHERE intent_id=${failedIntent}`
+
+        for (const eventType of ['SUBMIT_REJECTED', 'SUBMIT_DENIED'] as const) {
+          yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+          yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+            VALUES (${failedIntent}, 'SUBMIT', 2, ${eventType}, NULL)`
+          expect(yield* read(1)).toBeNull()
+          expect(yield* read(2)).toEqual([])
+        }
+
+        // Uncertain pre-broker states must fail closed.
+        for (const eventType of ['SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND'] as const) {
+          yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+          yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+            VALUES (${failedIntent}, 'SUBMIT', 2, ${eventType}, NULL)`
+          expect(yield* read(2)).toBeNull()
+        }
+
+        // Terminal broker EXPIRED order tree with 0 fills skips on next bar.
+        yield* sql`UPDATE intents SET terminal_outcome='EXPIRED' WHERE intent_id=${failedIntent}`
+        yield* sql`DELETE FROM mutation_events WHERE intent_id=${failedIntent}`
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+          VALUES (${failedIntent}, 'SUBMIT', 2, 'SUBMIT_ACCEPTED', 'root-exp')`
+        yield* sql`INSERT INTO broker_events (event_id, account_id, source_sequence)
+          VALUES ('exp-root', 'account', 1), ('exp-child', 'account', 2)`
+        yield* sql`INSERT INTO orders (event_id, account_id, intent_id, broker_order_id, client_order_id,
+          parent_broker_order_id, symbol, side, quantity_atoms, filled_quantity_atoms, status) VALUES
+          ('exp-root', 'account', ${failedIntent}, 'root-exp', 'client-r', NULL, 'NFLX', 'BUY', 1000000000, 0, 'EXPIRED'),
+          ('exp-child', 'account', ${failedIntent}, 'stop-exp', 'child-r', 'root-exp', 'NFLX', 'SELL', 1000000000, 0, 'EXPIRED')`
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([])
+
+        // Stopped-out COMPLETED partner with a fill must remain fail-closed.
+        yield* sql`INSERT INTO fills(intent_id,account_id,symbol,side,quantity_atoms)
+          VALUES (${failedIntent}, 'account', 'NFLX', 'BUY', 1000000000)`
+        expect(yield* read(2)).toBeNull()
+      }),
+    ))
+
+  test('v59 blocks same-bar retry after a second-leg zero-fill cancellation and retries cleanly on the next bar', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize()
+        yield* insertObservation(sibling, 'obs-nvda', intent, 'NVDA', minuteEnd(1))
+        yield* insertObservation(second, 'obs-msft-cancel', otherIntent, 'MSFT', minuteEnd(1), false)
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${second}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='CANCELED',
+          client_order_id='client-m', quantity_atoms=1000000000 WHERE intent_id=${otherIntent}`
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id) VALUES
+          (${otherIntent}, 'SUBMIT', 2, 'SUBMIT_ACCEPTED', 'root-m'),
+          (${otherIntent}, 'CANCEL', 2, 'CANCEL_ACCEPTED', 'root-m'),
+          (${otherIntent}, 'CANCEL', 3, 'RECOVERY_FOUND', 'root-m')`
+        yield* sql`INSERT INTO broker_events (event_id, account_id, source_sequence)
+          VALUES ('m-root', 'account', 10), ('m-child', 'account', 11)`
+        yield* sql`INSERT INTO orders (event_id, account_id, intent_id, broker_order_id, client_order_id,
+          parent_broker_order_id, symbol, side, quantity_atoms, filled_quantity_atoms, status) VALUES
+          ('m-root', 'account', ${otherIntent}, 'root-m', 'client-m', NULL, 'MSFT', 'BUY', 1000000000, 0, 'CANCELED'),
+          ('m-child', 'account', ${otherIntent}, 'stop-m', 'child-m', 'root-m', 'MSFT', 'SELL', 1000000000, 0, 'CANCELED')`
+        // Same bar returns null to prevent an infinite retry loop; next bar keeps NVDA and retries.
+        expect(yield* read(1)).toBeNull()
+        expect(yield* read(2)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
       }),
     ))
 

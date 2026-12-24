@@ -131,7 +131,6 @@ export type DeploymentActivationEvent =
   | {
       readonly type: 'PREDECESSOR_CHECKED'
       readonly predecessorUnchanged: boolean
-      readonly successorActivated: boolean
     }
   | { readonly type: 'PREDECESSOR_CHECK_FAILED' }
   | { readonly type: 'TRANSITION_APPLIED' }
@@ -156,8 +155,6 @@ export const deploymentActivationMachine = setup({
     validBounds: ({ event }) =>
       event.type === 'PREFLIGHT_DECIDED' && event.maximumBrokerCycles >= 1 && event.maximumPollAttempts >= 1,
     hasRemainingBrokerCycles: ({ context }) => context.brokerCycles + 1 < context.maximumBrokerCycles,
-    concurrentSuccessorActivated: ({ event }) =>
-      event.type === 'PREDECESSOR_CHECKED' && !event.predecessorUnchanged && event.successorActivated,
     predecessorChanged: ({ event }) => event.type === 'PREDECESSOR_CHECKED' && !event.predecessorUnchanged,
     progressCompleted: ({ event }) => event.type === 'PASS_POLLED' && event.progress === 'Completed',
     progressSuperseded: ({ event }) => event.type === 'PASS_POLLED' && event.progress === 'Superseded',
@@ -231,11 +228,7 @@ export const deploymentActivationMachine = setup({
     },
     CheckingPredecessor: {
       on: {
-        PREDECESSOR_CHECKED: [
-          { guard: 'concurrentSuccessorActivated', target: 'Superseded' },
-          { guard: 'predecessorChanged', target: 'Superseded' },
-          { target: 'AwaitingBrokerReady' },
-        ],
+        PREDECESSOR_CHECKED: [{ guard: 'predecessorChanged', target: 'Superseded' }, { target: 'AwaitingBrokerReady' }],
         PREDECESSOR_CHECK_FAILED: {
           target: 'Failed',
           actions: { type: 'recordFailure', params: { reason: 'preflight-failed' } },
@@ -301,9 +294,7 @@ export type ControllerTickDropReason =
   | 'StaleSequence'
 
 export type ControllerTickRetryEvent =
-  | { readonly type: 'ACTIVATE_FRESH' }
-  | { readonly type: 'ROTATE_FRESH' }
-  | { readonly type: 'DEACTIVATE' }
+  | { readonly type: 'RETIRE_ALL' }
   | { readonly type: 'ARM_RECOVERY_PROBE'; readonly recoveryHash: string }
   | {
       readonly type: 'TICK_DROPPED'
@@ -404,9 +395,7 @@ export const controllerTickRetryMachine = setup({
   states: {
     Idle: {
       on: {
-        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        RETIRE_ALL: { target: 'Idle', actions: 'retireAll' },
         ARM_RECOVERY_PROBE: { target: 'RecoveryProbeArmed', actions: 'armRecoveryProbe' },
         TICK_DROPPED: { target: 'Idle', actions: 'recordNoop' },
         TICK_FAILED: [
@@ -422,9 +411,7 @@ export const controllerTickRetryMachine = setup({
     },
     DeadlineArmed: {
       on: {
-        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        RETIRE_ALL: { target: 'Idle', actions: 'retireAll' },
         ARM_RECOVERY_PROBE: { target: 'DeadlineAndRecoveryProbeArmed', actions: 'armRecoveryProbe' },
         TICK_DROPPED: { target: 'DeadlineArmed', actions: 'recordNoop' },
         TICK_FAILED: [
@@ -440,9 +427,7 @@ export const controllerTickRetryMachine = setup({
     },
     RecoveryProbeArmed: {
       on: {
-        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        RETIRE_ALL: { target: 'Idle', actions: 'retireAll' },
         ARM_RECOVERY_PROBE: { target: 'RecoveryProbeArmed', actions: 'armRecoveryProbe' },
         TICK_DROPPED: [
           { guard: 'clearsRecoveryProbeOnDrop', target: 'Idle', actions: 'clearRecoveryProbe' },
@@ -463,9 +448,7 @@ export const controllerTickRetryMachine = setup({
     },
     DeadlineAndRecoveryProbeArmed: {
       on: {
-        ACTIVATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        ROTATE_FRESH: { target: 'Idle', actions: 'retireAll' },
-        DEACTIVATE: { target: 'Idle', actions: 'retireAll' },
+        RETIRE_ALL: { target: 'Idle', actions: 'retireAll' },
         ARM_RECOVERY_PROBE: { target: 'DeadlineAndRecoveryProbeArmed', actions: 'armRecoveryProbe' },
         TICK_DROPPED: [
           { guard: 'clearsRecoveryProbeOnDrop', target: 'DeadlineArmed', actions: 'clearRecoveryProbe' },
@@ -1053,7 +1036,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
-            await transitionTickRetry(ctx, { type: 'ACTIVATE_FRESH' })
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -1127,7 +1110,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
-            await transitionTickRetry(ctx, { type: 'ROTATE_FRESH' })
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
             startInferenceWatch(ctx, config.servicePrefix, {
               controllerKey: ctx.key,
               epoch: decision.state.epoch,
@@ -1628,7 +1611,7 @@ export const makeBaynExecutionController = (
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Deactivated') {
-            await transitionTickRetry(ctx, { type: 'DEACTIVATE' })
+            await transitionTickRetry(ctx, { type: 'RETIRE_ALL' })
             ctx.set(stateKey, decision.state)
             await writeRuntimeLog(ctx, runtime, 'info', 'Bayn execution controller deactivated', {
               controllerKey: ctx.key,
@@ -1777,15 +1760,9 @@ export const makeBaynExecutionController = (
                     prepared.initialSequence === state.initialSequence &&
                     prepared.planHash === state.planHash &&
                     prepared.sourceRevision === state.sourceRevision
-              const successorActivated =
-                prepared !== null &&
-                prepared.active &&
-                prepared.epoch === expectedEpoch &&
-                ownsControllerState(config, prepared)
               phase = getNextSnapshot(deploymentActivationMachine, phase, {
                 type: 'PREDECESSOR_CHECKED',
                 predecessorUnchanged,
-                successorActivated,
               })
               if (phase.matches('Superseded')) {
                 throw terminal(

@@ -1,6 +1,5 @@
 import { Clock, Effect, Ref } from 'effect'
 import { HttpClient, type HttpClientResponse } from 'effect/http'
-import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 const accountLimit = 200
 const minimumRequestCostMs = 600
@@ -68,143 +67,10 @@ export const mergeQuotaHeadroom = (
   }
 }
 
-type QuotaBudgetContext = {
+interface PollBudgetState {
   readonly windowId: number
   readonly quotaResetAtMs: number
-  readonly nextPollAtMs: number
   readonly headroom: QuotaHeadroom | undefined
-}
-
-type QuotaBudgetEvent =
-  | {
-      readonly type: 'BEGIN_CAPTURE'
-      readonly nowMs: number
-      readonly nextWindowId: number
-    }
-  | {
-      readonly type: 'RESERVE'
-      readonly nowMs: number
-      readonly nextWindowId: number
-      readonly pacedUntilMs: number
-    }
-  | {
-      readonly type: 'OBSERVE'
-      readonly windowId: number
-      readonly observation: QuotaObservation
-      readonly quotaResetAtMs: number
-      readonly pacedUntilMs: number
-    }
-  | {
-      readonly type: 'EXTERNAL_BACKOFF'
-      readonly nowMs: number
-      readonly quotaResetAtMs: number
-    }
-
-const observedResetDeadline = (context: QuotaBudgetContext, event: Extract<QuotaBudgetEvent, { type: 'OBSERVE' }>) =>
-  Math.max(context.quotaResetAtMs, event.quotaResetAtMs)
-
-export const brokerQuotaBudgetMachine = setup({
-  types: { context: {} as QuotaBudgetContext, events: {} as QuotaBudgetEvent },
-  guards: {
-    isNextPollReached: ({ context, event }) =>
-      event.type === 'BEGIN_CAPTURE' && event.nowMs >= Math.max(context.nextPollAtMs, context.quotaResetAtMs),
-    isQuotaResetReached: ({ context, event }) => event.type === 'RESERVE' && event.nowMs >= context.quotaResetAtMs,
-    isStaleWindow: ({ context, event }) => event.type === 'OBSERVE' && event.windowId !== context.windowId,
-    isObservationExhausted: ({ context, event }) =>
-      event.type === 'OBSERVE' && observedResetDeadline(context, event) > event.observation.nowMs,
-    isObservationPaced: ({ context, event }) =>
-      event.type === 'OBSERVE' &&
-      Math.max(event.pacedUntilMs, observedResetDeadline(context, event)) > event.observation.nowMs,
-    isExternalExhausted: ({ context, event }) =>
-      event.type === 'EXTERNAL_BACKOFF' && Math.max(context.quotaResetAtMs, event.quotaResetAtMs) > event.nowMs,
-  },
-  actions: {
-    openFreshCapture: assign({
-      windowId: ({ context, event }) => (event.type === 'BEGIN_CAPTURE' ? event.nextWindowId : context.windowId),
-      quotaResetAtMs: () => 0,
-      nextPollAtMs: ({ context, event }) => (event.type === 'BEGIN_CAPTURE' ? event.nowMs : context.nextPollAtMs),
-      headroom: () => undefined,
-    }),
-    chargeRequest: assign({
-      nextPollAtMs: ({ context, event }) => (event.type === 'RESERVE' ? event.pacedUntilMs : context.nextPollAtMs),
-    }),
-    reopenAfterQuotaReset: assign({
-      windowId: ({ context, event }) => (event.type === 'RESERVE' ? event.nextWindowId : context.windowId),
-      quotaResetAtMs: () => 0,
-      nextPollAtMs: ({ context, event }) => (event.type === 'RESERVE' ? event.pacedUntilMs : context.nextPollAtMs),
-      headroom: () => undefined,
-    }),
-    applyObservation: assign({
-      quotaResetAtMs: ({ context, event }) =>
-        event.type === 'OBSERVE' ? observedResetDeadline(context, event) : context.quotaResetAtMs,
-      nextPollAtMs: ({ context, event }) =>
-        event.type === 'OBSERVE'
-          ? Math.max(event.pacedUntilMs, observedResetDeadline(context, event))
-          : context.nextPollAtMs,
-      headroom: ({ context, event }) =>
-        event.type === 'OBSERVE' ? mergeQuotaHeadroom(context.headroom, event.observation) : context.headroom,
-    }),
-    applyExternalBackoff: assign({
-      quotaResetAtMs: ({ context, event }) =>
-        event.type === 'EXTERNAL_BACKOFF'
-          ? Math.max(context.quotaResetAtMs, event.quotaResetAtMs)
-          : context.quotaResetAtMs,
-      nextPollAtMs: ({ context, event }) =>
-        event.type === 'EXTERNAL_BACKOFF'
-          ? Math.max(context.nextPollAtMs, context.quotaResetAtMs, event.quotaResetAtMs)
-          : context.nextPollAtMs,
-      headroom: () => undefined,
-    }),
-  },
-}).createMachine({
-  id: 'brokerQuotaBudget',
-  context: { windowId: 0, quotaResetAtMs: 0, nextPollAtMs: 0, headroom: undefined },
-  initial: 'OpenWindow',
-  states: {
-    OpenWindow: {
-      on: {
-        BEGIN_CAPTURE: { target: 'OpenWindow', actions: 'openFreshCapture' },
-        RESERVE: { target: 'CapturePaced', actions: 'chargeRequest' },
-        OBSERVE: [
-          { guard: 'isStaleWindow', target: 'OpenWindow' },
-          { guard: 'isObservationExhausted', target: 'QuotaExhausted', actions: 'applyObservation' },
-          { guard: 'isObservationPaced', target: 'CapturePaced', actions: 'applyObservation' },
-          { target: 'OpenWindow', actions: 'applyObservation' },
-        ],
-        EXTERNAL_BACKOFF: { guard: 'isExternalExhausted', target: 'QuotaExhausted', actions: 'applyExternalBackoff' },
-      },
-    },
-    CapturePaced: {
-      on: {
-        BEGIN_CAPTURE: { guard: 'isNextPollReached', target: 'OpenWindow', actions: 'openFreshCapture' },
-        RESERVE: { target: 'CapturePaced', actions: 'chargeRequest' },
-        OBSERVE: [
-          { guard: 'isStaleWindow', target: 'CapturePaced' },
-          { guard: 'isObservationExhausted', target: 'QuotaExhausted', actions: 'applyObservation' },
-          { guard: 'isObservationPaced', target: 'CapturePaced', actions: 'applyObservation' },
-          { target: 'OpenWindow', actions: 'applyObservation' },
-        ],
-        EXTERNAL_BACKOFF: { guard: 'isExternalExhausted', target: 'QuotaExhausted', actions: 'applyExternalBackoff' },
-      },
-    },
-    QuotaExhausted: {
-      on: {
-        BEGIN_CAPTURE: { guard: 'isNextPollReached', target: 'OpenWindow', actions: 'openFreshCapture' },
-        RESERVE: { guard: 'isQuotaResetReached', target: 'CapturePaced', actions: 'reopenAfterQuotaReset' },
-        OBSERVE: [
-          { guard: 'isStaleWindow', target: 'QuotaExhausted' },
-          { guard: 'isObservationExhausted', target: 'QuotaExhausted', actions: 'applyObservation' },
-          { guard: 'isObservationPaced', target: 'CapturePaced', actions: 'applyObservation' },
-          { target: 'OpenWindow', actions: 'applyObservation' },
-        ],
-        EXTERNAL_BACKOFF: { guard: 'isExternalExhausted', target: 'QuotaExhausted', actions: 'applyExternalBackoff' },
-      },
-    },
-  },
-})
-
-interface PollBudgetState {
-  readonly snapshot: SnapshotFrom<typeof brokerQuotaBudgetMachine>
   readonly scheduledStartAtMs: number
   readonly requests: number
   readonly requestCostMs: number
@@ -213,10 +79,7 @@ interface PollBudgetState {
 }
 
 const nextPollAt = (current: PollBudgetState): number =>
-  Math.max(
-    current.scheduledStartAtMs + current.requests * current.requestCostMs,
-    current.snapshot.context.quotaResetAtMs,
-  )
+  Math.max(current.scheduledStartAtMs + current.requests * current.requestCostMs, current.quotaResetAtMs)
 
 const integer = (value: string | undefined): number | undefined => {
   if (value === undefined || !/^\d+$/.test(value)) return undefined
@@ -251,13 +114,10 @@ export const brokerReadBackoffUntil = (response: HttpClientResponse.HttpClientRe
 
 export const makeBrokerObservationBudget = Effect.gen(function* () {
   const initialNow = yield* Clock.currentTimeMillis
-  const initialSnapshot = getNextSnapshot(brokerQuotaBudgetMachine, initialTransition(brokerQuotaBudgetMachine)[0], {
-    type: 'BEGIN_CAPTURE',
-    nowMs: initialNow,
-    nextWindowId: 0,
-  })
   const state = yield* Ref.make<PollBudgetState>({
-    snapshot: initialSnapshot,
+    windowId: 0,
+    quotaResetAtMs: 0,
+    headroom: undefined,
     scheduledStartAtMs: initialNow,
     requests: 0,
     requestCostMs: minimumRequestCostMs,
@@ -268,25 +128,19 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
     while (true) {
       const now = yield* Clock.currentTimeMillis
       const result = yield* Ref.modify(state, (current) => {
-        const quotaResetAtMs = current.snapshot.context.quotaResetAtMs
-        if (quotaResetAtMs > now)
-          return [{ delayMs: quotaResetAtMs - now, windowId: current.snapshot.context.windowId }, current]
-        const reopening = quotaResetAtMs > 0
+        if (current.quotaResetAtMs > now)
+          return [{ delayMs: current.quotaResetAtMs - now, windowId: current.windowId }, current]
+        const reopening = current.quotaResetAtMs > 0
         const scheduledStartAtMs = reopening ? Math.max(now, nextPollAt(current)) : current.scheduledStartAtMs
         const requests = reopening ? 1 : current.requests + 1
-        const nextWindowId = reopening ? current.snapshot.context.windowId + 1 : current.snapshot.context.windowId
-        const pacedUntilMs = scheduledStartAtMs + requests * current.requestCostMs
-        const nextSnapshot = getNextSnapshot(brokerQuotaBudgetMachine, current.snapshot, {
-          type: 'RESERVE',
-          nowMs: now,
-          nextWindowId,
-          pacedUntilMs,
-        })
+        const windowId = reopening ? current.windowId + 1 : current.windowId
         return [
-          { delayMs: 0, windowId: nextSnapshot.context.windowId },
+          { delayMs: 0, windowId },
           {
             ...current,
-            snapshot: nextSnapshot,
+            windowId,
+            quotaResetAtMs: reopening ? 0 : current.quotaResetAtMs,
+            headroom: reopening ? undefined : current.headroom,
             scheduledStartAtMs,
             requests,
             quotaResponses: reopening ? 0 : current.quotaResponses,
@@ -310,7 +164,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
       const { reportedLimit, remaining, windowEndsAtMs, retryAtMs, resetAtMs } = parseResponseQuota(response, now)
       yield* Ref.update(state, (current) => {
-        if (windowId !== current.snapshot.context.windowId) return current
+        if (windowId !== current.windowId) return current
         const limit = reportedLimit === undefined || reportedLimit === 0 ? current.limit : reportedLimit
         const requestCostMs = Math.max(minimumRequestCostMs, Math.ceil((brokerObservationQuotaWindowMs * 2) / limit))
         const depleted =
@@ -323,15 +177,14 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
           reportedLimit > 0 &&
           remaining !== undefined &&
           remaining <= reportedLimit
-        const quotaResetAtMs = Math.max(
+        const observedQuotaResetAtMs = Math.max(
           retryAtMs,
           depleted ? (resetAtMs > now ? resetAtMs : now + brokerObservationQuotaWindowMs) : 0,
         )
-        const pacedUntilMs = current.scheduledStartAtMs + current.requests * requestCostMs
-        const nextSnapshot = getNextSnapshot(brokerQuotaBudgetMachine, current.snapshot, {
-          type: 'OBSERVE',
-          windowId,
-          observation: {
+        return {
+          ...current,
+          quotaResetAtMs: Math.max(current.quotaResetAtMs, observedQuotaResetAtMs),
+          headroom: mergeQuotaHeadroom(current.headroom, {
             nowMs: now,
             status: response.status,
             reportedLimit,
@@ -339,13 +192,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
             windowEndsAtMs,
             retryAtMs,
             requestCostMs,
-          },
-          quotaResetAtMs,
-          pacedUntilMs,
-        })
-        return {
-          ...current,
-          snapshot: nextSnapshot,
+          }),
           limit,
           requestCostMs,
           quotaResponses: current.quotaResponses + (attested ? 1 : 0),
@@ -360,19 +207,15 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
         const limit = reportedLimit === undefined || reportedLimit === 0 ? current.limit : reportedLimit
         const depleted =
           response.status === 429 || (remaining !== undefined && remaining <= Math.max(1, Math.floor(limit / 4)))
-        const quotaResetAtMs = Math.max(
+        const observedQuotaResetAtMs = Math.max(
           retryAtMs,
           depleted ? (resetAtMs > now ? resetAtMs : now + brokerObservationQuotaWindowMs) : 0,
         )
-        if (quotaResetAtMs <= now) return current
-        const nextSnapshot = getNextSnapshot(brokerQuotaBudgetMachine, current.snapshot, {
-          type: 'EXTERNAL_BACKOFF',
-          nowMs: now,
-          quotaResetAtMs,
-        })
+        if (observedQuotaResetAtMs <= now) return current
         return {
           ...current,
-          snapshot: nextSnapshot,
+          quotaResetAtMs: Math.max(current.quotaResetAtMs, observedQuotaResetAtMs),
+          headroom: undefined,
           limit,
           requestCostMs: Math.max(minimumRequestCostMs, Math.ceil((brokerObservationQuotaWindowMs * 2) / limit)),
         }
@@ -385,16 +228,13 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
         const delayMs = yield* Ref.modify(state, (current) => {
           const pollNotBefore = nextPollAt(current)
           if (pollNotBefore > now) return [pollNotBefore - now, current]
-          const nextSnapshot = getNextSnapshot(brokerQuotaBudgetMachine, current.snapshot, {
-            type: 'BEGIN_CAPTURE',
-            nowMs: now,
-            nextWindowId: current.snapshot.context.windowId + 1,
-          })
           return [
             0,
             {
               ...current,
-              snapshot: nextSnapshot,
+              windowId: current.windowId + 1,
+              quotaResetAtMs: 0,
+              headroom: undefined,
               scheduledStartAtMs: now,
               requests: 0,
               quotaResponses: 0,
@@ -414,7 +254,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
     protectionReadAllowance: Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
       const current = yield* Ref.get(state)
-      const { headroom, quotaResetAtMs } = current.snapshot.context
+      const { headroom, quotaResetAtMs } = current
       if (
         headroom === undefined ||
         quotaResetAtMs > now ||

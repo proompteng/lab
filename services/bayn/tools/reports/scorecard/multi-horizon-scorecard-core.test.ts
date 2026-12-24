@@ -1265,6 +1265,90 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
   const audit = report(calendar[0], '14180000', 'JEV_V59', 'NVDA', 119)
   audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  audit.sessions[0]!.xenonAttribution = {
+    byPhase: {
+      openingBasket: {
+        entries: 1,
+        uniqueSignals: 1,
+        filledEntries: 1,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 2,
+        grossRealizedMicros: '14180000',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '200010000',
+        unhedgedOpeningLegs: ['NVDA'],
+      },
+      morningOverlay: {
+        entries: 0,
+        uniqueSignals: 0,
+        filledEntries: 0,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 0,
+        grossRealizedMicros: '0',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '0',
+      },
+      rolling: {
+        entries: 0,
+        uniqueSignals: 0,
+        filledEntries: 0,
+        canceledZeroFillEntries: 0,
+        expiredZeroFillEntries: 0,
+        rejectedEntries: 0,
+        fills: 0,
+        grossRealizedMicros: '0',
+        directFeesMicros: '0',
+        tradedNotionalMicros: '0',
+      },
+    },
+    concentration: {
+      symbolsWithFills: 1,
+      topSymbol: 'NVDA',
+      topSymbolGrossMicros: '14180000',
+      topSymbolShareOfGross: 1,
+      grossExcludingTopSymbolMicros: '0',
+      netExcludingTopSymbolMicros: '0',
+    },
+    fees: {
+      directFeesMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      pendingFees: 0,
+      subScopeNetExcludesUnallocatedFees: false,
+      feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+      modeledSessionDateFeesMicros: '1000',
+      modeledResumedTaf2027FeesMicros: '2000',
+      grossMinusModeled2027FeesMicros: '14178000',
+    },
+    jevFilter: {
+      rawEvaluations: 4,
+      uniqueEvaluations: 3,
+      byDecisionStatus: { PLANNED: 1, BLOCKED: 1, NO_TRADE: 1 },
+      byPhase: { openingBasket: 3, morningOverlay: 0, rolling: 0 },
+      usableAnswers: 3,
+      unusableAnswers: 0,
+      activePolicy: 'VETO_ONLY',
+      activeAdmitted: 3,
+      activeRejected: 0,
+      activeRejectionsByReason: {},
+      counterfactualConvictionAdmitted: 1,
+      counterfactualConvictionRejected: 2,
+      counterfactualConvictionRejectionsByReason: { BOTH_CORE_UNCERTAIN: 2 },
+      basketDropped: 0,
+      basketDroppedByReason: {},
+    },
+    cancellations: {
+      submittedEntryOrders: 1,
+      filledEntryOrders: 1,
+      canceledZeroFillEntryOrders: 0,
+      expiredZeroFillEntryOrders: 0,
+      rejectedEntryOrders: 0,
+      bySymbol: [{ symbol: 'NVDA', submitted: 1, filled: 1, canceledZeroFill: 0, expiredZeroFill: 0, rejected: 0 }],
+    },
+  }
   const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
   expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(card.intraday.slippage).toEqual({
@@ -1275,5 +1359,9 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
     meanBps: 1,
   })
   expect(card).toHaveProperty('xenonDiagnostics')
-  expect(renderScorecardMarkdown(card)).toContain('Jev v59')
+  const md = renderScorecardMarkdown(card)
+  expect(md).toContain('Jev v59')
+  expect(md).toContain('Xenon phase gross: Opening $14.18')
+  expect(md).toContain('unhedged opening legs: 1')
+  expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
 })

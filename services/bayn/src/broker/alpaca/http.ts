@@ -315,41 +315,11 @@ export const alpacaReadAttemptMachine = setup({
   },
 })
 
-type HttpPoolHealthEvent =
-  | { readonly type: 'ENSURE_ISOLATED' }
-  | { readonly type: 'ISOLATED_SUCCEEDED' }
-  | { readonly type: 'ISOLATED_STALLED' }
-  | { readonly type: 'REBUILD_ISOLATED' }
-  | { readonly type: 'CLOSE' }
-
-export const httpPoolHealthMachine = setup({
-  types: { events: {} as HttpPoolHealthEvent },
-}).createMachine({
-  id: 'httpPoolHealth',
-  initial: 'PrimaryHealthy',
-  states: {
-    PrimaryHealthy: {
-      on: {
-        ENSURE_ISOLATED: { target: 'IsolatedActive' },
-        CLOSE: { target: 'Closed' },
-      },
-    },
-    IsolatedActive: {
-      on: {
-        ISOLATED_SUCCEEDED: { target: 'IsolatedActive' },
-        ISOLATED_STALLED: { target: 'IsolatedPoisoned' },
-        CLOSE: { target: 'Closed' },
-      },
-    },
-    IsolatedPoisoned: {
-      on: {
-        REBUILD_ISOLATED: { target: 'IsolatedActive' },
-        CLOSE: { target: 'Closed' },
-      },
-    },
-    Closed: { type: 'final' },
-  },
-})
+type IsolatedPoolState =
+  | { readonly _tag: 'Primary' }
+  | { readonly _tag: 'Active'; readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient }
+  | { readonly _tag: 'Poisoned'; readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient }
+  | { readonly _tag: 'Closed' }
 
 type RetryPolicy = 'order-history' | 'entry-asset' | 'ordinary'
 
@@ -573,11 +543,7 @@ export const alpacaHttpLayer = (
       const scope = yield* Effect.scope
       const poolLock = yield* Semaphore.make(1)
       const isolatedDisposalTimeoutMs = 5_000
-      let poolHealth: SnapshotFrom<typeof httpPoolHealthMachine> = initialTransition(httpPoolHealthMachine)[0]
-      let isolatedPool: { readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient } | undefined
-      const sendPoolHealth = (event: HttpPoolHealthEvent) => {
-        poolHealth = getNextSnapshot(httpPoolHealthMachine, poolHealth, event)
-      }
+      let pool: IsolatedPoolState = { _tag: 'Primary' }
       const closeIsolatedScopeDetached = (targetScope: Scope.Closeable) =>
         Scope.close(targetScope, Exit.void).pipe(
           Effect.ignoreCause,
@@ -606,16 +572,18 @@ export const alpacaHttpLayer = (
       yield* Scope.addFinalizer(
         scope,
         Effect.suspend(() => {
-          sendPoolHealth({ type: 'CLOSE' })
-          const active = isolatedPool
-          isolatedPool = undefined
-          return active === undefined ? Effect.void : closeIsolatedScopeBounded(active.scope)
+          const previous = pool
+          pool = { _tag: 'Closed' }
+          return previous._tag === 'Active' || previous._tag === 'Poisoned'
+            ? closeIsolatedScopeBounded(previous.scope)
+            : Effect.void
         }),
       )
+      const isClosed = () => pool._tag === 'Closed'
       const acquireIsolatedPool = (request: HttpClientRequest.HttpClientRequest) =>
         poolLock.withPermit(
           Effect.gen(function* () {
-            if (poolHealth.matches('Closed')) {
+            if (isClosed()) {
               return yield* new HttpClientError.HttpClientError({
                 reason: new HttpClientError.TransportError({
                   request,
@@ -623,12 +591,12 @@ export const alpacaHttpLayer = (
                 }),
               })
             }
-            if (isolatedPool !== undefined && poolHealth.matches('IsolatedActive')) {
-              return isolatedPool
+            if (pool._tag === 'Active') {
+              return pool
             }
-            const stale = isolatedPool
-            isolatedPool = undefined
-            if (stale !== undefined) {
+            if (pool._tag === 'Poisoned') {
+              const stale = pool
+              pool = { _tag: 'Primary' }
               yield* closeIsolatedScopeDetached(stale.scope)
             }
             const childScope = yield* Scope.make()
@@ -642,7 +610,7 @@ export const alpacaHttpLayer = (
                   }),
               ),
             )
-            if (poolHealth.matches('Closed')) {
+            if (isClosed()) {
               yield* closeIsolatedScopeDetached(childScope)
               return yield* new HttpClientError.HttpClientError({
                 reason: new HttpClientError.TransportError({
@@ -651,11 +619,8 @@ export const alpacaHttpLayer = (
                 }),
               })
             }
-            const entry = { scope: childScope, client }
-            isolatedPool = entry
-            sendPoolHealth({
-              type: poolHealth.matches('IsolatedPoisoned') ? 'REBUILD_ISOLATED' : 'ENSURE_ISOLATED',
-            })
+            const entry = { _tag: 'Active' as const, scope: childScope, client }
+            pool = entry
             return entry
           }),
         )
@@ -666,17 +631,13 @@ export const alpacaHttpLayer = (
           return yield* entry.client.execute(request).pipe(
             Effect.onExit((exit) =>
               Effect.sync(() => {
-                if (isolatedPool !== entry || !poolHealth.matches('IsolatedActive')) return
-                if (Exit.isSuccess(exit)) {
-                  sendPoolHealth({ type: 'ISOLATED_SUCCEEDED' })
-                  return
-                }
+                if (pool._tag !== 'Active' || pool.scope !== entry.scope || Exit.isSuccess(exit)) return
                 const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
                 const transportOrTimeout =
                   Cause.hasInterrupts(exit.cause) ||
                   Cause.isTimeoutError(error) ||
                   (HttpClientError.isHttpClientError(error) && isTransportFailure(error))
-                if (transportOrTimeout) sendPoolHealth({ type: 'ISOLATED_STALLED' })
+                if (transportOrTimeout) pool = { _tag: 'Poisoned', scope: entry.scope, client: entry.client }
               }),
             ),
           )

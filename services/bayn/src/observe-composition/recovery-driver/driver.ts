@@ -1,5 +1,4 @@
 import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
-import { getNextSnapshot, initialTransition, type SnapshotFrom } from 'xstate'
 
 import type { AutonomousCycleStartupInput } from '../../app'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
@@ -58,7 +57,6 @@ import {
   runRestateAdvanceWithinTimeout,
   type DecisionReadinessContinuationDelayFn,
 } from './deadlines'
-import { recoveryDriverPassMachine, type RecoveryDriverPassEvent } from './machines'
 import {
   isBusyReconciliationPreparation,
   isMissingBrokerObservation,
@@ -118,12 +116,8 @@ export const makeRecoveryFirstCycleDriverEffect = (
     // This hint only accelerates lookup-only confirmation. A restart retains normal durable recovery.
     const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
     const timedExitTracker = yield* makeTimedExitTracker
-    // Explicit pass phase machine; reset unconditionally on pass exit so timeout routing cannot see stale state.
-    const passState = yield* Ref.make<SnapshotFrom<typeof recoveryDriverPassMachine>>(
-      initialTransition(recoveryDriverPassMachine)[0],
-    )
-    const transitionPass = (event: RecoveryDriverPassEvent) =>
-      Ref.update(passState, (current) => getNextSnapshot(recoveryDriverPassMachine, current, event))
+    // Track whether the current pass was interrupted specifically inside reconciliation preflight.
+    const preflightInterrupt = yield* Ref.make<'Idle' | 'Preflight' | 'InterruptedInPreflight'>('Idle')
     const operationPermit = yield* Semaphore.make(1)
     const cyclePassTimeoutMs = Math.min(input.reconciliationPassTimeoutMs, input.reconciliationIntervalMs)
     const nextDelayMs = recoveryFirstCycleNextDelayMs(input)
@@ -225,11 +219,10 @@ export const makeRecoveryFirstCycleDriverEffect = (
           }
         }),
       )
-    const consumePreflightInterrupt = Ref.modify(passState, (current) => {
-      const preflight = current.context.interruptedInPreflight
-      const next = getNextSnapshot(recoveryDriverPassMachine, current, { type: 'CONSUME_TIMEOUT' })
-      return [preflight, next] as const
-    })
+    const consumePreflightInterrupt = Ref.modify(
+      preflightInterrupt,
+      (phase) => [phase === 'InterruptedInPreflight', 'Idle'] as const,
+    )
     const observeTimeout = (error: CycleRunnerError) =>
       consumePreflightInterrupt.pipe(
         Effect.flatMap((preflight) =>
@@ -347,12 +340,12 @@ export const makeRecoveryFirstCycleDriverEffect = (
         requirePreflight,
       )
     const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
-      transitionPass({ type: 'PREFLIGHT_STEP' }).pipe(
+      Ref.set(preflightInterrupt, 'Preflight').pipe(
         Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
         Effect.matchEffect({
           onFailure: observeReconciliationFailure,
           onSuccess: (preflight) =>
-            transitionPass({ type: 'ADVANCE_CYCLES_STEP' }).pipe(
+            Ref.set(preflightInterrupt, 'Idle').pipe(
               Effect.andThen(advanceCycle(preflight, unfinished)),
               Effect.flatMap((advanced) =>
                 capability._tag !== 'Mutation' ||
@@ -365,7 +358,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
         }),
       )
     const runCycleAdvance = Effect.gen(function* () {
-      yield* transitionPass({ type: 'BEGIN_PASS' })
+      yield* Ref.set(preflightInterrupt, 'Idle')
       // Preserve cancellationContinuation until confirmation succeeds so failures/timeouts retain lookup confirmation.
       const pending = yield* Ref.get(cancellationContinuation)
       if (pending !== undefined && pending.cancellationConfirmationIntentId === undefined) {
@@ -389,7 +382,6 @@ export const makeRecoveryFirstCycleDriverEffect = (
         // Confirmation never replaces fresh, post-recovery reconciliation or grants submission authority.
         yield* Ref.set(cadence, {})
       }
-      yield* transitionPass({ type: 'UNFINISHED_STEP' })
       const lookup =
         capability._tag === 'RecoveryOnly'
           ? Result.succeed<readonly AutonomousCycle[]>([])
@@ -402,7 +394,6 @@ export const makeRecoveryFirstCycleDriverEffect = (
       if (unfinished !== undefined) {
         yield* timedExitTracker.pruneToCycles(unfinished.cycles)
       }
-      yield* transitionPass({ type: 'PROTECTION_RELEASE_STEP' })
       const release = yield* ExecutionProtectionRelease
       if (release !== undefined) {
         const releaseCycle = unfinished?.cycles.find((candidate) => candidate.identity.cycleId === release.cycleId)
@@ -414,7 +405,6 @@ export const makeRecoveryFirstCycleDriverEffect = (
         if (accelerated.success?._tag === 'PostMutationReconciliation')
           return yield* completeCycleAdvance(accelerated.success)
       }
-      yield* transitionPass({ type: 'EXPIRED_ENTRY_STEP' })
       for (const candidate of unfinished?.cycles ?? []) {
         const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(
           Effect.result,
@@ -449,13 +439,13 @@ export const makeRecoveryFirstCycleDriverEffect = (
           return Effect.void
         return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
       }),
-      Effect.flatMap((advanced) =>
-        transitionPass({ type: 'COMPUTE_DEADLINE' }).pipe(Effect.andThen(selectDeadline(advanced))),
-      ),
+      Effect.flatMap((advanced) => Ref.set(preflightInterrupt, 'Idle').pipe(Effect.andThen(selectDeadline(advanced)))),
       Effect.onExit((exit) =>
-        transitionPass({
-          type: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) ? 'INTERRUPT' : 'RESET',
-        }).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
+        Ref.update(preflightInterrupt, (phase) =>
+          Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) && phase === 'Preflight'
+            ? 'InterruptedInPreflight'
+            : 'Idle',
+        ).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
       ),
       withObservedStage('bayn.execution.cycle-pass'),
     )

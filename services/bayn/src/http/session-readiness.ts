@@ -136,13 +136,21 @@ export const executionSessionReadiness = (
     firstObservationAt: Number.isFinite(firstObservationMs) ? new Date(firstObservationMs).toISOString() : null,
     decisionDeadlineAt: Number.isFinite(deadlineMs) ? new Date(deadlineMs).toISOString() : null,
   })
-  if (state.broker?.observationFailure === 'CASH_FEES_PENDING') return result(ExecutionSessionCondition.Blocked)
   if (state.capitalActivation?._tag === 'Realized' && state.cycle.authority?.kill === KillState.Active) {
     return result(ExecutionSessionCondition.RecoveryOnly)
   }
   if (
     state.cycle.condition === CycleOperationsCondition.Failed ||
     state.cycle.condition === CycleOperationsCondition.Stalled
+  ) {
+    return result(ExecutionSessionCondition.Blocked)
+  }
+  if (
+    state.broker?.accountBound === true &&
+    state.broker.readAvailable === false &&
+    state.broker.observationFailure === 'CASH_FEES_PENDING' &&
+    state.cycle.condition !== CycleOperationsCondition.Unknown &&
+    Object.values(state.health.dependencies).every(({ status }) => status === 'AVAILABLE')
   ) {
     return result(ExecutionSessionCondition.Blocked)
   }

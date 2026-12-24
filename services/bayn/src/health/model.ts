@@ -30,6 +30,7 @@ export type CycleObservationBinding =
 export interface BrokerHealthObservation {
   readonly accountId: string
   readonly permissionError: string | null
+  readonly cashFeesPendingError?: string | null
   readonly projection?: ObservedBrokerState
 }
 

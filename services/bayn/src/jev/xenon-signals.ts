@@ -288,6 +288,18 @@ const evaluateXenonPlan = (
             const missingSide = imbalance > 0 ? 'SHORT' : 'LONG'
             orders = orders.filter((order) => order.action === 'ENTER' && order.side === missingSide)
           } else if (lastTick) orders = []
+        } else if (first.some((order) => order.tag.startsWith('F1_'))) {
+          const hedgeOrder = first.find((order) => order.action === 'ENTER' && order.tag === 'F1_MEGA_HEDGE')
+          const hedgeHeld = hedgeOrder !== undefined && positions.some((p) => p.symbol === hedgeOrder.symbol)
+          const dirHeld = first.some(
+            (order) =>
+              order.action === 'ENTER' &&
+              order.tag !== 'F1_MEGA_HEDGE' &&
+              positions.some((p) => p.symbol === order.symbol),
+          )
+          if (positions.length === 0 && lastTick) orders = []
+          else if (dirHeld && !hedgeHeld)
+            orders = orders.filter((order) => order.action === 'ENTER' && order.tag === 'F1_MEGA_HEDGE')
         } else if (positions.length === 0 && lastTick) orders = []
       }
     } else {

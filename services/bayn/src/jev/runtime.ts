@@ -53,7 +53,7 @@ import {
 } from './observation-query'
 import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
-import { OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   DecisionReadinessReason,
@@ -106,12 +106,6 @@ import {
   retainedJevBatchPreparation,
   type JevBatchEvaluationOptions,
 } from './batch-evaluation'
-import {
-  startJevEntryObservation,
-  startJevPositionManagement,
-  stepJevEntryObservation,
-  stepJevPositionManagement,
-} from './entry-observation-machine'
 import { JevContractError } from './contract'
 import { JevAvailabilityReason, jevAvailabilityMessage } from './evidence'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
@@ -338,8 +332,10 @@ export const loadNativeEntryObservation = <E, R>(
               order.symbol === fill.symbol &&
               order.intentId !== undefined &&
               fill.protectionIntentIds.includes(order.intentId) &&
+              order.side === (held < 0n ? OrderSide.Buy : OrderSide.Sell) &&
               order.orderType === OrderType.StopLimit &&
               (order.status === OrderStatus.New || order.status === OrderStatus.Pending) &&
+              order.filledQuantityAtoms === '0' &&
               BigInt(order.quantityAtoms ?? '0') === (held < 0n ? -held : held),
           )
         })
@@ -379,22 +375,25 @@ export const loadNativeEntryObservation = <E, R>(
         }
       }
     }
-    if (
-      Option.isSome(latest) &&
-      (latest.value >= rangeEndAt || unresolvedPredecessor) &&
-      xenonFilledSymbols === undefined
-    )
-      return yield* new JevAwaitingFreshWindow({
-        message: unresolvedPredecessor
-          ? 'Xenon cannot verify prior entry outcomes and protection in this basket'
-          : 'Jev already committed an observation for this completed signal window',
-        availableAt: utcInstantFromEpochMillis(
-          jevSignalDueAtMs(
-            Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
-            input.protocol,
-          ),
+    if (Option.isSome(latest) && xenonFilledSymbols === undefined) {
+      const nextAvailableAt = utcInstantFromEpochMillis(
+        jevSignalDueAtMs(
+          Math.max(Date.parse(latest.value), Date.parse(rangeEndAt)) + jevSignalIntervalMs,
+          input.protocol,
         ),
-      })
+      )
+      if (latest.value >= rangeEndAt)
+        return yield* new JevAwaitingFreshWindow({
+          message: 'Jev already committed an observation for this completed signal window',
+          availableAt: nextAvailableAt,
+        })
+      if (unresolvedPredecessor)
+        return yield* new JevAwaitingEvidence({
+          message: 'Xenon cannot verify prior entry outcomes and protection in this basket',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: nextAvailableAt,
+        })
+    }
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
@@ -438,7 +437,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
   loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
 ) =>
   Effect.gen(function* () {
-    let entryState = startJevEntryObservation()
     const { snapshot, observation, batchPlan, saved, preparation } = yield* Effect.gen(function* () {
       const deferred = yield* Effect.serviceOption(JevInferenceWorkStore)
       if (Option.isSome(deferred)) {
@@ -462,20 +460,10 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             retained.plan.batchId === resumed.batchId &&
             resumeCheckAt >= Date.parse(retained.plan.expiresAt)
           if (isUnconsumedExpiredResumed) {
-            entryState = stepJevEntryObservation(entryState, {
-              type: 'RESUMED_BATCH_EXPIRED',
-              batchConsumed: false,
-              reason: 'BatchValidityExpired',
-            })
             const windowOpen =
               options.admissionDeadlineAt === undefined ||
               resumeCheckAt + input.protocol.inferenceValidityMs <= options.admissionDeadlineAt
-            entryState = stepJevEntryObservation(entryState, {
-              type: 'START_FRESH_OBSERVATION',
-              windowOpen,
-            })
-            if (entryState.value !== 'Observing') {
-              entryState = stepJevEntryObservation(entryState, { type: 'OBSERVATION_WINDOW_CLOSED' })
+            if (!windowOpen) {
               return yield* new JevAwaitingEvidence({
                 message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
                 readiness: DecisionReadinessReason.DecisionPending,
@@ -497,20 +485,11 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             resumeCheckAt >= Date.parse(retained.plan.expiresAt) ||
             (options.admissionDeadlineAt !== undefined && resumeCheckAt >= options.admissionDeadlineAt)
           ) {
-            entryState = stepJevEntryObservation(entryState, {
-              type: 'RESUMED_BATCH_EXPIRED',
-              batchConsumed: retained !== null && retained.result !== null,
-              reason:
-                retained !== null && resumeCheckAt >= Date.parse(retained.plan.expiresAt)
-                  ? 'BatchValidityExpired'
-                  : 'ResumedBatchMismatch',
-            })
             return yield* new JevAwaitingEvidence({
               message: 'Completed Jev inference no longer matches the current admission',
               readiness: DecisionReadinessReason.InferenceExpired,
             })
           } else {
-            entryState = stepJevEntryObservation(entryState, { type: 'RESUMED_COMPLETED_BATCH' })
             return {
               snapshot: original.snapshot,
               observation: { payload: original.observation, contentHash: original.contentHash },
@@ -523,11 +502,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       }
       const pending = yield* recoverPendingJevBatches(input.cycleId, input.authorityGenerationHash)
       if (pending.length > 0) {
-        entryState = stepJevEntryObservation(entryState, {
-          type: 'BATCH_ADMITTED',
-          admissionKind: 'DeferredToDurableWorker',
-        })
-        entryState = stepJevEntryObservation(entryState, { type: 'DISPATCH_DEFERRED' })
         return yield* new JevAwaitingEvidence({
           message: 'A committed Jev batch still awaits its original deadline',
           availableAt: utcInstantFromEpochMillis(
@@ -541,7 +515,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       }
       const beforeSourceAt = yield* Clock.currentTimeMillis
       if (options.admissionDeadlineAt !== undefined && beforeSourceAt >= options.admissionDeadlineAt) {
-        entryState = stepJevEntryObservation(entryState, { type: 'ADMISSION_WINDOW_EXPIRED' })
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev observation dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
@@ -553,7 +526,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         options.admissionDeadlineAt !== undefined &&
         beforeSourceAt + input.protocol.inferenceValidityMs > options.admissionDeadlineAt
       ) {
-        entryState = stepJevEntryObservation(entryState, { type: 'ADMISSION_WINDOW_EXPIRED' })
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
           readiness: DecisionReadinessReason.DecisionPending,
@@ -570,7 +542,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         options.admissionDeadlineAt !== undefined &&
         (yield* Clock.currentTimeMillis) >= options.admissionDeadlineAt
       ) {
-        entryState = stepJevEntryObservation(entryState, { type: 'ADMISSION_WINDOW_EXPIRED' })
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev batch admission',
           readiness: DecisionReadinessReason.DecisionPending,
@@ -578,7 +549,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       }
       const inferenceExpiresAt = Date.parse(observation.payload.observedAt) + input.protocol.inferenceValidityMs
       if (options.admissionDeadlineAt !== undefined && inferenceExpiresAt > options.admissionDeadlineAt) {
-        entryState = stepJevEntryObservation(entryState, { type: 'ADMISSION_WINDOW_EXPIRED' })
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
           readiness: DecisionReadinessReason.DecisionPending,
@@ -611,7 +581,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         options.admissionDeadlineAt !== undefined &&
         (yield* Clock.currentTimeMillis) >= options.admissionDeadlineAt
       ) {
-        entryState = stepJevEntryObservation(entryState, { type: 'ADMISSION_WINDOW_EXPIRED' })
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev provider dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
@@ -629,15 +598,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
               admissionLagMs: Date.parse(cause.checkedAt) - Date.parse(cause.observedAt),
             }),
             Effect.andThen(
-              Effect.sync(() => {
-                entryState = stepJevEntryObservation(entryState, {
-                  type: 'BATCH_EXPIRED',
-                  batchConsumed: false,
-                  reason: 'BatchValidityExpired',
-                })
-              }),
-            ),
-            Effect.andThen(
               Effect.fail(
                 new JevAwaitingEvidence({
                   message: 'The committed Jev observation expired before batch admission',
@@ -647,14 +607,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             ),
           ),
         ),
-      )
-      entryState = stepJevEntryObservation(entryState, {
-        type: 'BATCH_ADMITTED',
-        admissionKind: saved.result === null ? 'DeferredToDurableWorker' : 'ClaimedForLocalEvaluation',
-      })
-      entryState = stepJevEntryObservation(
-        entryState,
-        saved.result === null ? { type: 'DISPATCH_DEFERRED' } : { type: 'DISPATCH_LOCAL_EVALUATION' },
       )
       return {
         snapshot,
@@ -676,11 +628,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           availableAt: utcInstantFromEpochMillis(deadlineMs),
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      entryState = stepJevEntryObservation(entryState, {
-        type: 'BATCH_EXPIRED',
-        batchConsumed: false,
-        reason: 'BatchValidityExpired',
-      })
       return yield* new JevAwaitingEvidence({
         message: jevAvailabilityMessage(JevAvailabilityReason.NotCommitted),
         readiness:
@@ -711,7 +658,6 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         Result.isSuccess(decodeJevBatchPlan(saved.plan)) &&
         Result.isSuccess(decodeJevBatchResult(batchPlan, saved.result))
       ) {
-        entryState = stepJevEntryObservation(entryState, { type: 'EVALUATION_NO_ENTRY' })
         return yield* new JevAwaitingEvidence({
           message: `Jev has no inference candidate because market evidence is unavailable: ${sourceExclusions
             .map((candidate) => `${candidate.symbol} (${candidate.reason})`)
@@ -732,21 +678,11 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         reason === JevAvailabilityReason.OutsideValidityWindow &&
         decidedAtMs >= Date.parse(saved.result.completedAt) &&
         decidedAtMs >= batchExpiresAtMs
-      entryState = stepJevEntryObservation(
-        entryState,
-        expired
-          ? { type: 'BATCH_EXPIRED', batchConsumed: true, reason: 'BatchValidityExpired' }
-          : { type: 'EVALUATION_NO_ENTRY' },
-      )
       return yield* new JevAwaitingEvidence({
         message: jevAvailabilityMessage(reason),
         readiness: expired ? DecisionReadinessReason.InferenceExpired : DecisionReadinessReason.InferenceUnavailable,
       })
     }
-    if (entryState.value === 'Evaluating') {
-      entryState = stepJevEntryObservation(entryState, { type: 'EVALUATION_COMPLETED' })
-    }
-    void entryState
     return {
       snapshot,
       evidence: { observation: observation.payload, batchPlan: saved.plan, batchResult: saved.result, decidedAt },
@@ -1285,7 +1221,6 @@ export const evaluateJevPositionManagement = (input: {
   readonly symbol?: string
 }) =>
   Effect.gen(function* () {
-    let positionState = startJevPositionManagement()
     const store = yield* JevPositionStore
     const portfolio = yield* store.read({
       cycleId: input.cycle.identity.cycleId,
@@ -1302,7 +1237,6 @@ export const evaluateJevPositionManagement = (input: {
       ...(input.symbol === undefined ? {} : { symbol: input.symbol }),
     }
     if (portfolio.exitRequestedAt !== null) {
-      positionState = stepJevPositionManagement(positionState, { type: 'PROTECTION_RELEASED' })
       const target = yield* Effect.fromResult(
         decideJevExit({ ...evidence, trigger: { reason: JevExitReason.ProtectionReleased } }),
       )
@@ -1332,10 +1266,6 @@ export const evaluateJevPositionManagement = (input: {
       Effect.gen(function* () {
         const remainingMs = Date.parse(schedule.maximumHoldDueAt) - Date.parse(checkedAt)
         const brokerEvidenceFresh = Date.parse(checkedAt) < freshUntil
-        positionState = stepJevPositionManagement(positionState, {
-          type: 'MAXIMUM_HOLD_DUE',
-          brokerEvidenceFresh,
-        })
         yield* Effect.logInfo(remainingMs > 0 ? 'Jev timed exit window opened' : 'Jev holding deadline reached').pipe(
           Effect.annotateLogs({
             cycleId: input.cycle.identity.cycleId,
@@ -1346,7 +1276,7 @@ export const evaluateJevPositionManagement = (input: {
             brokerEvidenceFreshUntil: utcInstantFromEpochMillis(freshUntil),
           }),
         )
-        if (!brokerEvidenceFresh || positionState.value === 'WaitingReconciliation') {
+        if (!brokerEvidenceFresh) {
           return positionWaitResult({
             waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
             ...timing,
@@ -1367,7 +1297,6 @@ export const evaluateJevPositionManagement = (input: {
       return yield* resolveMaximumHoldDue(observedAt)
     }
 
-    positionState = stepJevPositionManagement(positionState, { type: 'BEGIN_EXIT_EVALUATION' })
     const timeToExitMs = Date.parse(exitAt) - Date.parse(observedAt)
     const pricingBudgetMs = Math.max(
       0,
@@ -1573,48 +1502,23 @@ export const evaluateJevPositionManagement = (input: {
       }),
     )
 
-    if (evaluation.kind === 'SnapshotStale') {
-      positionState = stepJevPositionManagement(positionState, { type: 'SNAPSHOT_STALE' })
-    }
-
     const checkedAt = yield* currentUtcInstant
     if (checkedAt >= exitAt) {
       return yield* resolveMaximumHoldDue(checkedAt)
     }
 
     switch (evaluation.kind) {
-      case 'Exit': {
-        positionState = stepJevPositionManagement(
-          positionState,
-          evaluation.target.reason === JevExitReason.ProtectiveStop
-            ? { type: 'PROTECTIVE_STOP_CROSSED' }
-            : evaluation.target.reason === JevExitReason.ProfitTarget
-              ? { type: 'PROFIT_TARGET_CROSSED' }
-              : evaluation.target.reason === JevExitReason.RegimeFlipExit
-                ? { type: 'REGIME_FLIP_DETECTED', snapshotStale: false }
-                : evaluation.target.reason === JevExitReason.XenonRebalance
-                  ? { type: 'XENON_REBALANCE_TRIGGERED' }
-                  : evaluation.target.reason === JevExitReason.XenonUnmatchedOpening
-                    ? { type: 'XENON_UNMATCHED_OPENING' }
-                    : { type: 'XENON_PHASE_CLOSE_DUE' },
-        )
+      case 'Exit':
         return positionExitResult(evaluation.target)
-      }
       case 'SnapshotStale': {
         const wait = awaitPositionEvidence(evaluation.readiness)
         return wait._tag === 'Wait' ? positionWaitResult({ ...wait.details, ...timing }) : wait
       }
-      case 'Held': {
-        positionState = stepJevPositionManagement(positionState, {
-          type: 'POSITION_HELD',
-          maximumHoldDue: false,
-          brokerEvidenceFresh: Date.parse(checkedAt) < freshUntil,
-        })
+      case 'Held':
         return positionWaitResult({
           waitReason: 'JEV_POSITION_HELD',
           positionHold: evaluation.positionHold,
           ...timing,
         })
-      }
     }
   })

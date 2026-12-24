@@ -12,12 +12,9 @@ import {
   type JevBatchResult,
 } from './batch'
 import { JevEvaluationStore, type JevDispatch, type JevEvaluationRecord } from './evaluation'
-import {
-  startJevEntryObservation,
-  stepJevEntryObservation,
-  type JevBatchAdmissionKind,
-} from './entry-observation-machine'
 import { evaluateClaimedEntryInferences, type EntryInferenceEvaluationOptions } from './entry-inference-batch'
+
+export type JevBatchAdmissionKind = 'DeferredToDurableWorker' | 'ClaimedForLocalEvaluation' | 'AlreadyCompleted'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { JevEvidenceError } from './evidence'
@@ -168,23 +165,13 @@ export const evaluateAdmittedJevBatch = (
   Effect.gen(function* () {
     const store = yield* JevBatchStore
     const disposition = classifyJevBatchAdmission(saved)
-    let machineState = stepJevEntryObservation(startJevEntryObservation(), {
-      type: 'BATCH_ADMITTED',
-      admissionKind: disposition.kind,
-    })
     switch (disposition.kind) {
-      case 'AlreadyCompleted': {
-        machineState = stepJevEntryObservation(machineState, { type: 'USE_ALREADY_COMPLETED' })
+      case 'AlreadyCompleted':
         return { plan: disposition.plan, result: disposition.result }
-      }
-      case 'DeferredToDurableWorker': {
-        machineState = stepJevEntryObservation(machineState, { type: 'DISPATCH_DEFERRED' })
+      case 'DeferredToDurableWorker':
         return { plan: disposition.plan, result: null }
-      }
-      case 'ClaimedForLocalEvaluation': {
-        machineState = stepJevEntryObservation(machineState, { type: 'DISPATCH_LOCAL_EVALUATION' })
+      case 'ClaimedForLocalEvaluation':
         break
-      }
     }
     const { dispatches, requiresFinishRecovery } = disposition
     if (requiresFinishRecovery) return yield* store.finish(saved.plan.batchId)
@@ -246,8 +233,6 @@ export const evaluateAdmittedJevBatch = (
           ? attachVerifiedJevCompletion(saved.plan, result)
           : result
       const completed = yield* store.complete(saved.plan, observation, verifiedResult)
-      machineState = stepJevEntryObservation(machineState, { type: 'EVALUATION_COMPLETED' })
-      void machineState
       return completed
     }).pipe(
       Effect.onExit((exit) =>

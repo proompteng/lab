@@ -8,6 +8,7 @@ import {
   type XenonOrderTag,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
+import { checkProperty } from '../testing/property-test-support'
 import { applyV59BasketHedgePolicy, type V59XenonFilterDecision } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard } from './xenon-orders'
 
@@ -78,8 +79,34 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
     expect(twoPairs.admittedOrders.map((order) => order.symbol)).toEqual(['NVDA', 'GOOGL', 'AVGO', 'MSFT'])
   })
 
+  test('F1 preserves an already-filled hedge instead of dropping it on minimum scaled notional', () => {
+    const result = applyV59BasketHedgePolicy({
+      orders: [
+        makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', 36_000),
+        makeOrder('AMD', 'LONG', 'F1_DIR_SEMI', 36_000),
+        makeOrder('SMH', 'LONG', 'F1_DIR_ETF', 45_000),
+        makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', 4_000),
+      ],
+      decisionsBySymbol: {
+        NVDA: makeFilterDecision(true, 850_000n),
+        AMD: makeFilterDecision(false),
+        SMH: makeFilterDecision(false),
+      },
+      reconciledFills: new Set(['AAPL']),
+      equityUsd: 100_000,
+      minOrderNotionalUsd: 3_000,
+      mode: 'STRICT_HEDGE_PRESERVING',
+    })
+    expect(result.admittedOrders.map((order) => order.symbol)).toEqual(['AAPL', 'NVDA'])
+    expect(result.admittedOrders.find((order) => order.symbol === 'AAPL')?.notionalMicros).toBe(
+      usdToNotionalMicros(4_000),
+    )
+    expect(result.droppedReasons['AAPL']).toBeUndefined()
+  })
+
   test('property: applyV59BasketHedgePolicy never emits an orphan F1 hedge and caps unhedged F1 notional at 50% equity', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-basket-f1-hedge-and-cap',
       fc.property(
         fc.boolean(),
         fc.boolean(),
@@ -140,7 +167,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: applyV59BasketHedgePolicy enforces exact F3_W1A long/short pair balance', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-basket-f3-pair-balance',
       fc.property(fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), (l1, l2, s1, s2) => {
         const orders = [
           makeOrder('NVDA', 'LONG', 'F3_W1A_L', 20_000),
@@ -170,7 +198,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: evaluateXenonGraceAntiChaseGuard always admits favorable moves and enforces exact drift boundary', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-grace-anti-chase-drift-boundary',
       fc.property(
         fc.constantFrom<'LONG' | 'SHORT'>('LONG', 'SHORT'),
         fc.bigInt({ min: 1_000_000n, max: 500_000_000n }),
@@ -201,7 +230,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: isRollingXenonMinute honors flatten margin across all regular and early-close session lengths', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-rolling-minute-flatten-margin',
       fc.property(fc.integer({ min: 0, max: 400 }), fc.constantFrom(210, 240, 300, 390), (minute, totalMinutes) => {
         const admitted = isRollingXenonMinute(minute, totalMinutes)
         if (admitted) {

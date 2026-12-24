@@ -26,7 +26,6 @@ import {
 import { utcInstantFromEpochMillis } from '@/src/time'
 import type { Quotes } from '../intraday-shadow/book'
 import type { ShadowSession, V4AssetShortInfo } from '../intraday-shadow/market'
-import { decideV4TicketExitReason } from '../shadow-machines'
 import { shadowAccountId, v4ShadowCanonicalPolicy, v4ShadowVariants } from './policy'
 import { buildShortEligibilityMap, buildV4ShadowSnapshot, makeShadowFundingObservation } from './snapshot'
 import {
@@ -38,6 +37,19 @@ import {
   type V4ShadowJournal,
   type V4ShadowVariantConfig,
 } from './types'
+
+export type V4ShadowExitReasonKind = 'PROFIT_TARGET' | 'PROTECTIVE_STOP' | 'OPPOSITE_BAND' | 'TIMED_FLATTEN'
+
+export const decideV4TicketExitReason = (input: {
+  readonly existingExitReason: V4ShadowExitReasonKind | null
+  readonly flattenReached: boolean
+  readonly freshSignalReason: V4ShadowExitReasonKind | null
+}): V4ShadowExitReasonKind | null => {
+  // Preserve any previously triggered stop/target/band exit across quote retries even if flattenMinute arrives.
+  if (input.existingExitReason !== null) return input.existingExitReason
+  if (input.flattenReached) return 'TIMED_FLATTEN'
+  return input.freshSignalReason
+}
 
 const planEntryLimitMicros = (plan: IntradayAlphaFundedExitPlan): bigint =>
   'minimumEntryPriceMicros' in plan.levels
