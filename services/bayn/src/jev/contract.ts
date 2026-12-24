@@ -185,7 +185,7 @@ const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
   )
 }
 
-const sameKeys = (left: object, right: object): boolean => {
+export const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()
   const rightKeys = Object.keys(right).sort()
   return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index])
@@ -194,7 +194,7 @@ const sameKeys = (left: object, right: object): boolean => {
 // Bayn bounds the SDK's approximate probabilities without changing the retained provider values.
 const reportingHalfStep = 0.005
 
-const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
+export const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
   let lowerMass = 0
   let upperMass = 0
   for (const probability of probabilities) {
@@ -204,7 +204,7 @@ const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boole
   return lowerMass <= 1 + 1e-9 && upperMass >= 1 - 1e-9
 }
 
-const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
+export const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
   const levels = Object.entries(probabilities)
     .map(([level, probability]) => ({
       level: Number(level),

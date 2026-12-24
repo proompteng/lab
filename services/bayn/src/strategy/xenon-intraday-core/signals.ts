@@ -163,6 +163,15 @@ export interface XenonSessionStateSnapshot {
   readonly p2Done: boolean
 }
 
+export interface XenonBarSignalMetrics {
+  readonly mac: number | null
+  readonly atr10Bps: readonly number[]
+  readonly dvol10Usd: readonly number[]
+  readonly volScale: number
+  readonly mktEr: number | null
+  readonly rqBps: number | null
+}
+
 const BPS_BIG = 10_000n
 
 const toNum = (v: number | null | undefined): number =>
@@ -245,6 +254,32 @@ const meanFinite = (values: readonly number[]): number => {
 }
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
+
+const computeMedianReturnBps = (
+  c150: readonly number[],
+  cm: readonly number[],
+  val150: readonly boolean[],
+  valM: readonly boolean[],
+): number => {
+  const rets: number[] = []
+  for (let i = 0; i < cm.length; i++) {
+    const a = c150[i]
+    const b = cm[i]
+    if (
+      val150[i] === true &&
+      valM[i] === true &&
+      a !== undefined &&
+      b !== undefined &&
+      Number.isFinite(a) &&
+      Number.isFinite(b) &&
+      a > 0.0
+    ) {
+      rets.push((b / a - 1.0) * 1e4)
+    }
+  }
+  const med = medianFinite(rets)
+  return Number.isFinite(med) ? med : 0.0
+}
 
 /**
  * Cross-sectional rank normalization onto `[-1, 1]` matching `np.linspace(-1.0, 1.0, len(idx))`.
@@ -406,6 +441,8 @@ export class XenonIntradayCorePlanner {
   private w1aScores = new Map<string, number>()
   private w1bDone = false
   private p2Done = false
+  private lastMktEr: number | null = null
+  private lastRqBps: number | null = null
 
   constructor(policy: XenonIntradayCorePolicy) {
     this.policy = policy
@@ -446,6 +483,19 @@ export class XenonIntradayCorePlanner {
     this.w1aScores = new Map<string, number>(Object.entries(snapshot.w1aScores))
     this.w1bDone = snapshot.w1bDone
     this.p2Done = snapshot.p2Done
+  }
+
+  exportSignalMetrics(): XenonBarSignalMetrics {
+    const nSym = this.symbols.length
+    const atr = this.atr10Bps(nSym)
+    return {
+      mac: this.ens235CumMedBps(),
+      atr10Bps: atr,
+      dvol10Usd: this.dvol10(nSym),
+      volScale: this.volScale(atr),
+      mktEr: this.lastMktEr,
+      rqBps: this.lastRqBps,
+    }
   }
 
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
@@ -513,6 +563,8 @@ export class XenonIntradayCorePlanner {
     this.w1aScores = new Map<string, number>()
     this.w1bDone = false
     this.p2Done = false
+    this.lastMktEr = null
+    this.lastRqBps = null
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -1024,6 +1076,7 @@ export class XenonIntradayCorePlanner {
       }
       if (ers.length > 0) {
         const mktEr = meanFinite(ers)
+        this.lastMktEr = Number.isFinite(mktEr) ? mktEr : null
         if (Number.isFinite(mktEr) && Math.abs(mktEr) > 1e-6) {
           const dAm: 1 | -1 = mktEr > 0.0 ? -1 : 1
           const activeBySym = new Map<string, XenonOpenPosition>()
@@ -1115,45 +1168,12 @@ export class XenonIntradayCorePlanner {
         ) {
           rqBps = (cmQ / c150Q - 1.0) * 1e4
         } else {
-          const rets: number[] = []
-          for (let i = 0; i < nSym; i++) {
-            const a = c150[i]
-            const b = cm[i]
-            if (
-              val150[i] === true &&
-              valM[i] === true &&
-              a !== undefined &&
-              b !== undefined &&
-              Number.isFinite(a) &&
-              Number.isFinite(b) &&
-              a > 0.0
-            ) {
-              rets.push((b / a - 1.0) * 1e4)
-            }
-          }
-          const med = medianFinite(rets)
-          rqBps = Number.isFinite(med) ? med : 0.0
+          rqBps = computeMedianReturnBps(c150, cm, val150, valM)
         }
       } else {
-        const rets: number[] = []
-        for (let i = 0; i < nSym; i++) {
-          const a = c150[i]
-          const b = cm[i]
-          if (
-            val150[i] === true &&
-            valM[i] === true &&
-            a !== undefined &&
-            b !== undefined &&
-            Number.isFinite(a) &&
-            Number.isFinite(b) &&
-            a > 0.0
-          ) {
-            rets.push((b / a - 1.0) * 1e4)
-          }
-        }
-        const med = medianFinite(rets)
-        rqBps = Number.isFinite(med) ? med : 0.0
+        rqBps = computeMedianReturnBps(c150, cm, val150, valM)
       }
+      this.lastRqBps = rqBps
 
       if (Math.abs(rqBps) >= this.policy.p2MidMinReturnBps) {
         const side: 1 | -1 = rqBps > 0.0 ? 1 : -1

@@ -119,212 +119,6 @@ export const isXenonDecisionOrGraceMinute = (
   totalMinutes?: number,
 ): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes) !== null
 
-const medianFinite = (values: readonly number[]): number => {
-  const finite: number[] = []
-  for (const v of values) {
-    if (Number.isFinite(v)) finite.push(v)
-  }
-  if (finite.length === 0) return Number.NaN
-  finite.sort((a, b) => a - b)
-  const mid = Math.floor(finite.length / 2)
-  const hi = finite[mid]
-  if (hi === undefined) return Number.NaN
-  if (finite.length % 2 === 1) return hi
-  const lo = finite[mid - 1]
-  return lo === undefined ? hi : 0.5 * (lo + hi)
-}
-
-const meanFinite = (values: readonly number[]): number => {
-  let sum = 0
-  let count = 0
-  for (const v of values) {
-    if (Number.isFinite(v)) {
-      sum += v
-      count += 1
-    }
-  }
-  return count > 0 ? sum / count : Number.NaN
-}
-
-const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
-
-const computeEns235CumMedBps = (histCloses: readonly (readonly number[])[]): number | null => {
-  const vals: number[] = []
-  const len = histCloses.length
-  for (const k of [2, 3, 5] as const) {
-    if (len >= k + 1) {
-      const cNow = histCloses[len - 1]
-      const cOld = histCloses[len - (k + 1)]
-      if (cNow !== undefined && cOld !== undefined && cNow.length === cOld.length) {
-        const rets: number[] = []
-        for (let i = 0; i < cNow.length; i++) {
-          const cn = cNow[i]
-          const co = cOld[i]
-          if (cn !== undefined && co !== undefined && Number.isFinite(cn) && Number.isFinite(co) && co > 0.0) {
-            rets.push((cn / co - 1.0) * 1e4)
-          }
-        }
-        if (rets.length >= 6) {
-          const med = medianFinite(rets)
-          if (Number.isFinite(med)) vals.push(med)
-        }
-      }
-    }
-  }
-  return vals.length > 0 ? meanFinite(vals) : null
-}
-
-const computeAtr10Bps = (histRanges: readonly (readonly number[])[], nSym: number): number[] => {
-  if (histRanges.length > 0) {
-    const tail = histRanges.slice(-policy.atrLookbackSessions)
-    const firstLen = tail[0]?.length ?? 0
-    if (firstLen === nSym) {
-      const out = Array.from({ length: nSym }, (): number => 240.0)
-      for (let si = 0; si < nSym; si++) {
-        const col: number[] = []
-        for (const row of tail) {
-          const v = row[si]
-          if (v !== undefined && Number.isFinite(v)) col.push(v)
-        }
-        const med = medianFinite(col)
-        out[si] = Number.isFinite(med) && med > 20.0 ? med : 240.0
-      }
-      return out
-    }
-  }
-  return Array.from({ length: nSym }, (): number => 240.0)
-}
-
-const computeDvol10Usd = (histDvols: readonly (readonly number[])[], nSym: number): number[] => {
-  if (histDvols.length > 0) {
-    const tail = histDvols.slice(-policy.dvolLookbackSessions)
-    const firstLen = tail[0]?.length ?? 0
-    if (firstLen === nSym) {
-      const out = Array.from({ length: nSym }, (): number => 0.0)
-      for (let si = 0; si < nSym; si++) {
-        const col: number[] = []
-        for (const row of tail) {
-          const v = row[si]
-          if (v !== undefined && Number.isFinite(v)) col.push(v)
-        }
-        const med = medianFinite(col)
-        out[si] = Number.isFinite(med) && med > 0.0 ? med : 0.0
-      }
-      return out
-    }
-  }
-  return Array.from({ length: nSym }, (): number => 0.0)
-}
-
-const computeVolScale = (atr: readonly number[]): number => {
-  const mktVol = medianFinite(atr)
-  if (Number.isFinite(mktVol) && mktVol > 40.0) {
-    return clip(policy.volTargetBps / mktVol, policy.volScaleMin, policy.volScaleMax)
-  }
-  return 1.0
-}
-
-const computeMktEr = (
-  o0: readonly (number | null)[],
-  closes0to29: readonly (readonly (number | null)[])[],
-  val0: readonly boolean[],
-  val29: readonly boolean[],
-): number | null => {
-  const ers: number[] = []
-  for (let i = 0; i < symbols.length; i++) {
-    const rowRaw = closes0to29[i]
-    const oi = o0[i]
-    if (rowRaw === undefined || rowRaw.length < 30) continue
-    const row = rowRaw.slice(0, 30).map((v) => (v !== null && v !== undefined && Number.isFinite(v) ? v : Number.NaN))
-    if (
-      val0[i] === true &&
-      val29[i] === true &&
-      oi !== null &&
-      oi !== undefined &&
-      Number.isFinite(oi) &&
-      oi > 0.0 &&
-      row.every((v) => Number.isFinite(v))
-    ) {
-      const cFirst = row[0] ?? 0
-      const cLast = row[29] ?? 0
-      let path = Math.abs(cFirst - oi) + 1e-6
-      for (let t = 1; t < 30; t++) {
-        path += Math.abs((row[t] ?? 0) - (row[t - 1] ?? 0))
-      }
-      ers.push((cLast - oi) / path)
-    }
-  }
-  if (ers.length === 0) return null
-  const mktEr = meanFinite(ers)
-  return Number.isFinite(mktEr) ? mktEr : null
-}
-
-const computeP2RqBps = (
-  cm: readonly (number | null)[],
-  vm: readonly number[],
-  valM: readonly boolean[],
-  c150: readonly (number | null)[],
-  val150: readonly boolean[],
-  dvol: readonly number[],
-): number => {
-  const etfs: { readonly si: number; readonly sym: string; readonly histDv: number }[] = []
-  for (let si = 0; si < symbols.length; si++) {
-    const meta = symbols[si]
-    if (meta === undefined || meta.cluster !== 'BROAD_INDEX') continue
-    if (valM[si] !== true) continue
-    const px = cm[si]
-    if (px === null || px === undefined || !Number.isFinite(px) || px <= 0.0) continue
-    const vol = vm[si]
-    const barDv = vol !== undefined && Number.isFinite(vol) ? px * Math.max(vol, 0.0) : 0.0
-    const dv = dvol[si] ?? 0.0
-    const histDv = dv > 0.0 ? dv : barDv
-    etfs.push({ si, sym: meta.symbol, histDv })
-  }
-  etfs.sort((a, b) => {
-    if (b.histDv !== a.histDv) return b.histDv - a.histDv
-    return b.sym > a.sym ? 1 : b.sym < a.sym ? -1 : 0
-  })
-
-  const topEtf = etfs[0]
-  if (topEtf !== undefined) {
-    const qi = topEtf.si
-    const c150Q = c150[qi]
-    const cmQ = cm[qi]
-    if (
-      val150[qi] === true &&
-      c150Q !== null &&
-      c150Q !== undefined &&
-      cmQ !== null &&
-      cmQ !== undefined &&
-      Number.isFinite(c150Q) &&
-      c150Q > 0.0 &&
-      Number.isFinite(cmQ)
-    ) {
-      return (cmQ / c150Q - 1.0) * 1e4
-    }
-  }
-  const rets: number[] = []
-  for (let i = 0; i < symbols.length; i++) {
-    const a = c150[i]
-    const b = cm[i]
-    if (
-      val150[i] === true &&
-      valM[i] === true &&
-      a !== null &&
-      a !== undefined &&
-      b !== null &&
-      b !== undefined &&
-      Number.isFinite(a) &&
-      Number.isFinite(b) &&
-      a > 0.0
-    ) {
-      rets.push((b / a - 1.0) * 1e4)
-    }
-  }
-  const med = medianFinite(rets)
-  return Number.isFinite(med) ? med : 0.0
-}
-
 const rawSignalValueForOrder = (
   tag: string,
   features: {
@@ -447,13 +241,7 @@ const evaluateXenonPlan = (
     return reconciled ? orders.filter((order) => !xenonFilledSymbols.includes(order.symbol)) : []
   }
 
-  const mac = computeEns235CumMedBps(histCloses)
-  const atr = computeAtr10Bps(histRanges, symbols.length)
-  const dvol = computeDvol10Usd(histDvols, symbols.length)
-  const volScale = computeVolScale(atr)
   let bar0ScArray: readonly number[] | null = null
-  let mktEr: number | null = null
-  let rqBps: number | null = null
   let orders: readonly XenonPlannedOrder[]
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
@@ -472,7 +260,6 @@ const evaluateXenonPlan = (
       rollingEntry,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
-    rqBps = computeP2RqBps(p2Current.cm, p2Current.vm, p2Current.valM, c150, val150, dvol)
   } else {
     const opening = {
       o0: rows.map((row) => row.get(0)?.open ?? null),
@@ -543,38 +330,40 @@ const evaluateXenonPlan = (
           }
         }
       }
-      mktEr = computeMktEr(opening.o0, closes0to29, opening.val0, cur29.valM)
     }
   }
 
   const featureContexts: XenonCandidateFeatureContext[] = []
-  for (const order of orders) {
-    if (order.action !== 'ENTER') continue
-    const symbolIndex = symbolIndexByName.get(order.symbol)
-    const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
-    const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-    if (symbolIndex === undefined || meta === undefined || originatingBar === undefined) {
-      return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
+  if (orders.some((order) => order.action === 'ENTER')) {
+    const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = planner.exportSignalMetrics()
+    for (const order of orders) {
+      if (order.action !== 'ENTER') continue
+      const symbolIndex = symbolIndexByName.get(order.symbol)
+      const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
+      const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
+      if (symbolIndex === undefined || meta === undefined || originatingBar === undefined) {
+        return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
+      }
+      const bar0ScRaw = bar0ScArray?.[symbolIndex]
+      const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
+      featureContexts.push({
+        order,
+        mac,
+        bar0Sc,
+        mktEr,
+        rqBps,
+        rawSignalValue: rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps }),
+        atr10Bps: atr[symbolIndex] ?? 240.0,
+        volScale,
+        dvol10Usd: dvol[symbolIndex] ?? 0.0,
+        tobUsd: meta.tobUsd,
+        stopBps: order.bracketMicros.stopDistanceBps,
+        signalLookbackStartMinute,
+        signalMinute: minute,
+        originatingMinute,
+        originatingBarCloseMicros: usdToMicros(originatingBar.close),
+      })
     }
-    const bar0ScRaw = bar0ScArray?.[symbolIndex]
-    const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
-    featureContexts.push({
-      order,
-      mac,
-      bar0Sc,
-      mktEr,
-      rqBps,
-      rawSignalValue: rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps }),
-      atr10Bps: atr[symbolIndex] ?? 240.0,
-      volScale,
-      dvol10Usd: dvol[symbolIndex] ?? 0.0,
-      tobUsd: meta.tobUsd,
-      stopBps: order.bracketMicros.stopDistanceBps,
-      signalLookbackStartMinute,
-      signalMinute: minute,
-      originatingMinute,
-      originatingBarCloseMicros: usdToMicros(originatingBar.close),
-    })
   }
 
   return Result.succeed({ orders, fullOriginatingOrders, featureContexts })
