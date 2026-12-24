@@ -95,7 +95,10 @@ const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntim
       return {
         ok: true,
         ranAt,
-        ...(await runWithLayer(dailyScorecard(receipts), AbortSignal.any([signal, AbortSignal.timeout(liveScorecardTimeoutMs)]))),
+        ...(await runWithLayer(
+          dailyScorecard(receipts),
+          AbortSignal.any([signal, AbortSignal.timeout(liveScorecardTimeoutMs)]),
+        )),
       }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
@@ -103,8 +106,7 @@ const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntim
   },
 })
 
-const scheduleBootstrapAttempts = 24
-const scheduleBootstrapInterval = '5 seconds'
+const fastBootstrapAttempts = 24
 const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
@@ -123,12 +125,18 @@ export const bootstrapSchedule = (
 ) =>
   Effect.gen(function* () {
     const url = `${ingressOrigin}/${baynDailySleevesName}/daily/ensureScheduled`
-    for (let attempt = 1; attempt <= scheduleBootstrapAttempts; attempt++) {
+    // The client can time out after Restate has accepted this exclusive call. Reattach
+    // across retries and pod restarts instead of appending another invocation to the queue.
+    let generation = 0
+    for (let attempt = 1; ; attempt++) {
       const outcome = yield* Effect.tryPromise({
         try: async (signal) => {
           const response = await request(url, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `bayn-daily-sleeves-${sourceRevision}-${generation}`,
+            },
             body: '{}',
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
           })
@@ -158,41 +166,14 @@ export const bootstrapSchedule = (
         : outcome.success.ok
           ? `HTTP ${outcome.success.status}: expected schedule acknowledgement from ${sourceRevision}`
           : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
-      if (attempt === scheduleBootstrapAttempts) {
-        return yield* new DailySleevesServerError({
-          message: `BaynDailySleeves schedule could not be armed after ${attempt} attempts: ${detail}`,
-        })
-      }
+      // Restate caches completed replies. A stale or malformed acknowledgement
+      // is conclusive, unlike a transport failure or busy gateway.
+      if (acknowledgement !== null) generation++
       yield* Effect.logWarning('Waiting for Restate registration before arming BaynDailySleeves schedule', {
         attempt,
-        maxAttempts: scheduleBootstrapAttempts,
         detail,
       })
-      yield* Effect.sleep(scheduleBootstrapInterval)
-    }
-  })
-
-export const scheduleBootstrapRetryDelay = '30 seconds'
-
-/**
- * Keeps trying to arm the recurring schedule without tearing down the HTTP/2 Restate server
- * when an exclusive invocation on `BaynDailySleeves/daily` temporarily blocks `ensureScheduled`.
- */
-export const superviseScheduleBootstrap = (
-  ingressOrigin: string,
-  sourceRevision: string,
-  request: (url: string, init: RequestInit) => Promise<Response> = fetch,
-) =>
-  Effect.gen(function* () {
-    for (let wave = 1; ; wave++) {
-      const outcome = yield* bootstrapSchedule(ingressOrigin, sourceRevision, request).pipe(Effect.result)
-      if (Result.isSuccess(outcome)) return
-      yield* Effect.logError('BaynDailySleeves schedule bootstrap wave failed; keeping endpoint alive and retrying', {
-        wave,
-        retryDelay: scheduleBootstrapRetryDelay,
-        detail: outcome.failure.message,
-      })
-      yield* Effect.sleep(scheduleBootstrapRetryDelay)
+      yield* Effect.sleep(attempt < fastBootstrapAttempts ? '5 seconds' : '30 seconds')
     }
   })
 
@@ -254,7 +235,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     ),
     config.port,
   )
-  yield* superviseScheduleBootstrap(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
+  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 
