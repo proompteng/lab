@@ -812,23 +812,33 @@ stateDiagram-v2
     Unchecked --> Unavailable: PROBE [unavailable]
     Unchecked --> AccountMismatch: PROBE [identityDrift]
     Unchecked --> PermissionDenied: PROBE [permissionDenied]
+    Unchecked --> CashFeesPending: PROBE [cashFeesPending]
     Unchecked --> Usable: PROBE
     Usable --> Unavailable: PROBE [unavailable]
     Usable --> AccountMismatch: PROBE [identityDrift]
     Usable --> PermissionDenied: PROBE [permissionDenied]
+    Usable --> CashFeesPending: PROBE [cashFeesPending]
     Usable --> Usable: PROBE
     Unavailable --> Unavailable: PROBE [unavailable]
     Unavailable --> AccountMismatch: PROBE [identityDrift]
     Unavailable --> PermissionDenied: PROBE [permissionDenied]
+    Unavailable --> CashFeesPending: PROBE [cashFeesPending]
     Unavailable --> Usable: PROBE
     AccountMismatch --> Unavailable: PROBE [unavailable]
     AccountMismatch --> AccountMismatch: PROBE [identityDrift]
     AccountMismatch --> PermissionDenied: PROBE [permissionDenied]
+    AccountMismatch --> CashFeesPending: PROBE [cashFeesPending]
     AccountMismatch --> Usable: PROBE
     PermissionDenied --> Unavailable: PROBE [unavailable]
     PermissionDenied --> AccountMismatch: PROBE [identityDrift]
     PermissionDenied --> PermissionDenied: PROBE [permissionDenied]
+    PermissionDenied --> CashFeesPending: PROBE [cashFeesPending]
     PermissionDenied --> Usable: PROBE
+    CashFeesPending --> Unavailable: PROBE [unavailable]
+    CashFeesPending --> AccountMismatch: PROBE [identityDrift]
+    CashFeesPending --> PermissionDenied: PROBE [permissionDenied]
+    CashFeesPending --> CashFeesPending: PROBE [cashFeesPending]
+    CashFeesPending --> Usable: PROBE
 ```
 
 ### Broker failure containment
