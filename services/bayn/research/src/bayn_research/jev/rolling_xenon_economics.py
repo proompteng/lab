@@ -4,16 +4,21 @@ Evaluates whether Rolling Xenon (bayn.jev.protocol.v59 P2_MID rolling 15m schedu
 adds durable, executable, cost-adjusted economic edge over retiring it (v2c_prenoon)
 or replacing it with a simpler 1-DOF Noise-Area Breakout challenger.
 
-Data panels (2016-2025 development; 2026 chronological test split within this
-experiment, overlapping prior Dec 23 Xenon research rather than unseen data):
-  1. DEV_SIP_5M_2016_2023 (2016-01-04..2023-12-29, 2,012 sessions, standalone)
-  2. DEV_SIP_1M_2024_2025 (2024-01-02..2025-12-31, 502 sessions, stacked + standalone)
-  3. OOS_SIP_1M_2026      (2026-01-02..2026-11-25, 227 sessions, causal warmup from 2025)
-  4. OOS_IEX_1M_2026      (2026-08-24..2026-12-18, 83 sessions, ClickHouse IEX 1m)
-  5. OOS_HFT_5S_2026      (2026-11-16..2026-12-18, 23 HFT-covered sessions excl. 2026-12-04)
+Data panels (NOT globally unseen out-of-sample data):
+  1. DEV_SIP_5M_2016_2023    (2016-01-04..2023-12-29, 2,012 sessions, standalone; development)
+  2. DEV_SIP_1M_2024_2025    (2024-01-02..2025-12-31, 502 sessions, stacked + standalone; development)
+  3. CHRON_TEST_SIP_1M_2026  (2026-01-02..2026-11-25, 227 sessions, causal warmup from 2025)
+  4. CHRON_TEST_IEX_1M_2026  (2026-08-24..2026-12-18, 82 scored sessions, ClickHouse IEX 1m)
+  5. CHRON_TEST_HFT_5S_2026  (2026-11-16..2026-12-18, 23 HFT-covered sessions excl. 2026-12-04)
 
-Note on deployed PAPER behavior: PRs #17572 and #17576 leave Rolling enabled in PAPER;
-`rolling-xenon-cost-shadow` is a reporting diagnostic rather than a live execution gate.
+Today's earlier study already examined Jan 2 to Dec 18, 2026, and Dec 21 workers studied
+overlapping SIP, IEX, and quote panels. Those 2026 dates serve strictly as a chronological
+test split within this experiment and cannot be described as globally unseen.
+
+Note on deployed PAPER behavior: PRs #17572 and #17576 submit active Rolling PAPER orders;
+`rolling-xenon-cost-shadow` (`services/bayn/src/jev/rolling-xenon-cost-shadow.ts`, read by
+`tools/reports/scorecard/rolling-xenon-cost-shadow.ts`) is a reporting diagnostic only,
+NOT a live execution gate.
 
 Research-only module: never modifies live TypeScript, protocol hashes, migrations,
 Argo CD manifests, Nix configs, credentials, or trading authority.
@@ -23,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
 import math
 import zlib
@@ -43,6 +47,11 @@ from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_HFT_MANIFEST_SHA256,
     HftQuoteBucket5s,
     HftTradeBucket5s,
+    _parse_utc_ms,
+    _session_open_utc_ms,
+    _sha256_file,
+    _to_exact_int,
+    _to_price_micros,
 )
 from bayn_research.jev.iex_starvation_recovery import (
     DEFAULT_CONSOLIDATED_ADV_USD_M,
@@ -57,7 +66,6 @@ from bayn_research.jev.jev_metalabel_calibration import (
 )
 from bayn_research.jev.xenon_unseen_regime import (
     DEFAULT_XENON_V2D_POLICY,
-    ET_ZONE,
     PRENOON_XENON_V2C_POLICY,
     XENON_CANDIDATE_SYMBOLS,
     XENON_SYMBOL_META,
@@ -72,6 +80,7 @@ from bayn_research.jev.xenon_unseen_regime import (
     _compute_session_end,
     _load_calendar_map,
     build_xenon_sessions_from_rth_bars,
+    load_sip_1m_pre2026_sessions,
 )
 
 DEFAULT_COMPOUND_VAULT = Path("/var/cache/agents-shared/bayn/jev-compound-v1")
@@ -148,17 +157,97 @@ REQUIRED_HFT_FILES: tuple[str, ...] = (
 )
 
 
+PRODUCTION_VS_MODEL_CONTRAST: dict[str, dict[str, str]] = {
+    "allocationAndCadence": {
+        "production": (
+            "v59EquityPolicy (xenon-basket.ts:48-165, xenon-signals.ts:87-113,495, v47-equity-policy.ts:159-169) "
+            "submits at most 1 funded order per decision minute with graceMinutes=2 "
+            "(RECONCILE_ORIGIN_AND_TERMINAL_FILLS_V1) across m, m+1, m+2 under v56PortfolioRiskPolicy "
+            "(maxPortfolioGrossWeightBps=25000, maxPortfolioNetDirectionalWeightBps=16670, "
+            "maxAggregateOpenRiskBps=375, maxSameDirectionPerCluster=2, riskBudgetBps=167, "
+            "hardHaltDrawdownBps=400, maxPerPositionWeightBps=15000)."
+        ),
+        "model": (
+            "Brackets deployed cadence with (a) simultaneous multi-leg entry (~96% equity, up to 3 legs at m+1, "
+            "no 400bp drawdown halt or aggregate open-risk cap) and (b) strict single-order-per-decision "
+            "(single_order_per_decision=True, top 1 leg, no grace continuation)."
+        ),
+        "impact": (
+            "Both bounds lose net@3bp on DEV 1m SIP and 2026 SIP 1m; deployed dollar magnitude depends on "
+            "sequential grace-fill completion and v56PortfolioRiskPolicy caps."
+        ),
+    },
+    "turnover": {
+        "production": (
+            "Bounded by sequential 1-order/min grace fills (with 25bp XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS), "
+            "Jev VETO_ONLY rejections, trade-anchored/short-liquidity rejections, session-long post-stop cooldown "
+            "(session-stop-cooldown.ts), and v56PortfolioRiskPolicy caps."
+        ),
+        "model": (
+            "1m panels enforce session-long post-stop cooldown but omit Jev vetoes, quote/spread/short-liquidity "
+            "rejections, and portfolio risk halts (upper bound on turnover). HFT 5s enforces spread/limit/depth/"
+            "short-liquidity rejections (fillRate=0.24), reducing absolute fills."
+        ),
+        "impact": (
+            "Modeled 1m turnover multiplier (~2.1-2.4x vs A0) measures uncapped signal turnover; realized PAPER "
+            "turnover can be materially lower when live filters reject entries."
+        ),
+    },
+    "jevAdmission": {
+        "production": (
+            "protocol-schema.ts:164-190 and xenon-basket.ts:65,92-101 require READY/RECEIVED jev-1.16.0 responses "
+            "under admission='VETO_ONLY' (RED_FLAG_VETO, UNREADABLE_CHART, REGIME_EXHAUSTION, TWO_PEAKS) plus "
+            "STRICT_HEDGE_PRESERVING basket reconciliation."
+        ),
+        "model": (
+            "Runs deterministically WITHOUT matched jev-1.16.0 Rolling replies (none exist in local NVMe vaults). "
+            "Reports break-even veto-lift hurdles instead."
+        ),
+        "impact": (
+            "Losses here cannot be directly attributed to deployed v59 + jev-1.16.0 PAPER trading without matched "
+            "Jev receipts; Jev would need to isolate strongly negative-gross trades to clear 6bp round-trip costs."
+        ),
+    },
+    "fillsAndPricing": {
+        "production": (
+            "xenon-orders.ts:292-450 uses v59_bundle_l1_l2t10_l3_g2: trade-anchored entry limit (10bp offset) "
+            "with wide-IEX-spread recovery when a fresh trade exists, or tight fresh quote fallback; 25bp grace "
+            "anti-chase; evaluateShortLiquidityGateV2 + equityShortIsEligible; protective stop-limit + 1500bp "
+            "safety take-profit."
+        ),
+        "model": (
+            "1m panels use next-bar open / preserved planner o.stop_price / bar-close exits with flat "
+            "0/2/3/5/10 bp/side friction. HFT 5s panel uses completed 5s quote crossing at +20s latency, 5bp max "
+            "spread, 10bp collar, displayed IEX depth cap, and evaluate_short_liquidity_gate_v2, still omitting "
+            "wide-IEX-spread trade-anchored recovery, graceMinutes=2 retries, equityShortIsEligible, and "
+            "stop-limit partial/non-fills."
+        ),
+        "impact": (
+            "Flat 3bp/side is an analytic benchmark; HFT 5s omits recovery paths and stop-limit non-fills, so "
+            "realized PAPER slippage and fill rates will differ."
+        ),
+    },
+    "attributionScope": {
+        "production": (
+            "PRs #17572 and #17576 submit active Rolling PAPER orders. rolling-xenon-cost-shadow is a reporting "
+            "diagnostic only (scorecard tool), NOT a live execution gate."
+        ),
+        "model": (
+            "A3_ROLLING_COST_GATED is an offline counterfactual evaluating what would happen if that diagnostic "
+            "were enforced as a live admission gate."
+        ),
+        "impact": (
+            "Results establish negative cost-adjusted expectancy for the deterministic Rolling signal + static "
+            "rankSemis basket without Jev vetoes across both multi-leg and single-order bounds. Attributing "
+            "realized PAPER losses to deployed v59 requires matched jev-1.16.0 Rolling receipts."
+        ),
+    },
+}
+
+
 # ---------------------------------------------------------------------------
 # Fail-closed vault integrity verification
 # ---------------------------------------------------------------------------
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def verify_vaults(bundle_dir: Path, hft_dir: Path) -> dict[str, str]:
@@ -341,6 +430,35 @@ def load_sip_5m_dev_sessions(
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
     buf = b""
     header_skipped = False
+
+    def _ingest_5m_line(raw: bytes) -> None:
+        if not raw:
+            return
+        cols = raw.decode("ascii").split("\t")
+        if len(cols) < 9:
+            return
+        sym = cols[0]
+        if sym not in sym_set:
+            return
+        ts = cols[1]
+        dt = ts[:10]
+        if sym == "META" and dt < "2022-06-09":
+            return
+        os_ = open_utc.get(dt)
+        cm = close_mins.get(dt)
+        if os_ is None or cm is None:
+            return
+        m = (ep0[dt] + int(ts[11:13]) * 3600 + int(ts[14:16]) * 60 - os_) // 60
+        if 0 <= m < cm:
+            by_date[dt][sym][m] = MinuteBar(
+                open=float(cols[2]),
+                high=float(cols[3]),
+                low=float(cols[4]),
+                close=float(cols[5]),
+                volume=float(cols[6]),
+                vwap=float(cols[8]),
+            )
+
     with sip_5m_path.open("rb") as fh:
         while not decomp.eof:
             chunk = fh.read(1 << 20)
@@ -353,51 +471,9 @@ def load_sip_5m_dev_sessions(
                 if not header_skipped:
                     header_skipped = True
                     continue
-                if not raw:
-                    continue
-                cols = raw.decode("ascii").split("\t")
-                sym = cols[0]
-                if sym not in sym_set:
-                    continue
-                ts = cols[1]
-                dt = ts[:10]
-                if sym == "META" and dt < "2022-06-09":
-                    continue
-                os_ = open_utc.get(dt)
-                cm = close_mins.get(dt)
-                if os_ is None or cm is None:
-                    continue
-                m = (ep0[dt] + int(ts[11:13]) * 3600 + int(ts[14:16]) * 60 - os_) // 60
-                if m < 0 or m >= cm:
-                    continue
-                by_date[dt][sym][m] = MinuteBar(
-                    open=float(cols[2]),
-                    high=float(cols[3]),
-                    low=float(cols[4]),
-                    close=float(cols[5]),
-                    volume=float(cols[6]),
-                    vwap=float(cols[8]),
-                )
+                _ingest_5m_line(raw)
     if buf and header_skipped:
-        cols = buf.decode("ascii").split("\t")
-        if len(cols) >= 9 and cols[0] in sym_set:
-            sym = cols[0]
-            ts = cols[1]
-            dt = ts[:10]
-            if not (sym == "META" and dt < "2022-06-09"):
-                os_ = open_utc.get(dt)
-                cm = close_mins.get(dt)
-                if os_ is not None and cm is not None:
-                    m = (ep0[dt] + int(ts[11:13]) * 3600 + int(ts[14:16]) * 60 - os_) // 60
-                    if 0 <= m < cm:
-                        by_date[dt][sym][m] = MinuteBar(
-                            open=float(cols[2]),
-                            high=float(cols[3]),
-                            low=float(cols[4]),
-                            close=float(cols[5]),
-                            volume=float(cols[6]),
-                            vwap=float(cols[8]),
-                        )
+        _ingest_5m_line(buf)
     return [
         XenonSessionData(date=dt, total_minutes=close_mins[dt], bars_by_sym=dict(by_date[dt])) for dt in sorted(by_date)
     ]
@@ -446,8 +522,18 @@ def load_sip_1m_sessions_range(
     ]
 
 
-def _session_open_utc_ms(date_str: str) -> int:
-    return int(datetime.fromisoformat(f"{date_str}T09:30:00").replace(tzinfo=ET_ZONE).timestamp()) * 1000
+def _bar_closes_volumes(
+    sess: XenonSessionData, sym_names: Sequence[str], minute: int
+) -> tuple[list[float | None], list[float | None], list[bool]]:
+    cm = [
+        sess.bars_by_sym.get(s, {}).get(minute).close if minute in sess.bars_by_sym.get(s, {}) else None
+        for s in sym_names
+    ]
+    vm = [
+        sess.bars_by_sym.get(s, {}).get(minute).volume if minute in sess.bars_by_sym.get(s, {}) else None
+        for s in sym_names
+    ]
+    return cm, vm, [c is not None for c in cm]
 
 
 # ---------------------------------------------------------------------------
@@ -570,18 +656,6 @@ class ArmReplayOutput:
 # ---------------------------------------------------------------------------
 # Core strictly causal replay engine (1m bars + optional HFT 5s quote crossing)
 # ---------------------------------------------------------------------------
-
-
-def _parse_utc_ms(ts: str) -> int:
-    return round(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
-
-
-def _to_price_micros(raw: str) -> int:
-    return round(float(raw) * 1_000_000)
-
-
-def _to_exact_int(raw: str) -> int:
-    return round(float(raw))
 
 
 def load_hft_5s_panels_for_dates(
@@ -1085,8 +1159,7 @@ def replay_arm_1m(
                 if (arm == "A1_FIXED_P2_M180" and m == 180) or (arm == "A2_ROLLING_CURRENT" and is_roll_window):
                     wants_p2 = True
                 elif arm == "A3_ROLLING_COST_GATED" and is_roll_window:
-                    # Always compute hypothetical A2 on warmup/history? For causal shadow,
-                    # only execute A2 if gate admitted today. Track un-gated P2 separately below.
+                    # Offline counterfactual: enforce rolling-xenon-cost-shadow diagnostic as an admission gate.
                     wants_p2 = a3_admit
                 elif (
                     arm == "A4_ROLLING_STRONG_1X" and is_roll_window and m <= STRONG_MAX_MINUTE and rolling_baskets < 1
@@ -1109,15 +1182,7 @@ def replay_arm_1m(
             sleeve_tag: Literal["OPENING", "P2_ROLLING", "NOISE_AREA"] = "OPENING"
 
             if is_open_m:
-                cm = [
-                    sess.bars_by_sym.get(s, {}).get(m).close if m in sess.bars_by_sym.get(s, {}) else None
-                    for s in sym_names
-                ]
-                vm = [
-                    sess.bars_by_sym.get(s, {}).get(m).volume if m in sess.bars_by_sym.get(s, {}) else None
-                    for s in sym_names
-                ]
-                val_m = [c is not None for c in cm]
+                cm, vm, val_m = _bar_closes_volumes(sess, sym_names, m)
                 pos_list = [
                     XenonOpenPosition(s, p["side"], p["shares"], cm[sym_idx[s]] or p["entry_px"])
                     for s, p in open_pos.items()
@@ -1162,21 +1227,9 @@ def replay_arm_1m(
                     )
                 sleeve_tag = "OPENING"
             elif wants_p2:
-                cm = [
-                    sess.bars_by_sym.get(s, {}).get(m).close if m in sess.bars_by_sym.get(s, {}) else None
-                    for s in sym_names
-                ]
-                vm = [
-                    sess.bars_by_sym.get(s, {}).get(m).volume if m in sess.bars_by_sym.get(s, {}) else None
-                    for s in sym_names
-                ]
-                val_m = [c is not None for c in cm]
+                cm, vm, val_m = _bar_closes_volumes(sess, sym_names, m)
                 lb = m - ROLLING_LOOKBACK_MINUTES
-                c_lb = [
-                    sess.bars_by_sym.get(s, {}).get(lb).close if lb in sess.bars_by_sym.get(s, {}) else None
-                    for s in sym_names
-                ]
-                val_lb = [c is not None for c in c_lb]
+                c_lb, _v_lb, val_lb = _bar_closes_volumes(sess, sym_names, lb)
                 if q_idx is not None and c_lb[q_idx] is not None and cm[q_idx] is not None and c_lb[q_idx] > 0:
                     rq_val = (cm[q_idx] / c_lb[q_idx] - 1.0) * 10_000.0
                 if arm == "A4_ROLLING_STRONG_1X":
@@ -1535,19 +1588,8 @@ def replay_5m_standalone(
                 )
                 lb = m - 30
                 if is_win and not open_pos and lb >= 0:
-                    cm = [
-                        sess.bars_by_sym.get(s, {}).get(m).close if m in sess.bars_by_sym.get(s, {}) else None
-                        for s in sym_names
-                    ]
-                    vm = [
-                        sess.bars_by_sym.get(s, {}).get(m).volume if m in sess.bars_by_sym.get(s, {}) else None
-                        for s in sym_names
-                    ]
-                    clb = [
-                        sess.bars_by_sym.get(s, {}).get(lb).close if lb in sess.bars_by_sym.get(s, {}) else None
-                        for s in sym_names
-                    ]
-                    val_m = [c is not None for c in cm]
+                    cm, vm, val_m = _bar_closes_volumes(sess, sym_names, m)
+                    clb, _vlb, _val_lb = _bar_closes_volumes(sess, sym_names, lb)
                     if val_m[q_idx] and clb[q_idx] is not None and clb[q_idx] > 0:
                         rq = (cm[q_idx] / clb[q_idx] - 1.0) * 10_000.0
                         if abs(rq) >= 3.0:
@@ -1977,7 +2019,7 @@ def summarize_panel(
     t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]] | None = None,
     run_loso: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate all 7 frozen arms (stacked + standalone) on one honestly separated panel."""
+    """Evaluate all 7 frozen arms (stacked + standalone) on one study panel."""
     outputs: dict[str, ArmReplayOutput] = {}
     outputs["A2_ROLLING_CURRENT"] = replay_arm_1m(
         sessions,
@@ -2206,16 +2248,21 @@ def summarize_panel(
 
 
 def evaluate_challenger_gates(metrics: Mapping[str, Any]) -> tuple[str, dict[str, bool]]:
-    """Evaluate pre-registered pass gates for A5_NOISE_AREA_QQQ_K15 across separated panels."""
+    """Evaluate pre-registered pass gates for A5_NOISE_AREA_QQQ_K15 across study panels."""
     panels = metrics["panels"]
     dev1 = panels["DEV_SIP_1M_2024_2025"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
-    oos1 = panels["OOS_SIP_1M_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
-    iex1 = panels["OOS_IEX_1M_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
-    hft5 = panels["OOS_HFT_5S_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
+    test1 = panels["CHRON_TEST_SIP_1M_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
+    iex1 = panels["CHRON_TEST_IEX_1M_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
+    hft5 = panels["CHRON_TEST_HFT_5S_2026"]["arms"]["A5_NOISE_AREA_QQQ_K15"]
 
     zero_incomplete = all(
         panels[pname]["arms"][arm]["incompleteSessionsCount"] == 0
-        for pname in ("DEV_SIP_1M_2024_2025", "OOS_SIP_1M_2026", "OOS_IEX_1M_2026", "OOS_HFT_5S_2026")
+        for pname in (
+            "DEV_SIP_1M_2024_2025",
+            "CHRON_TEST_SIP_1M_2026",
+            "CHRON_TEST_IEX_1M_2026",
+            "CHRON_TEST_HFT_5S_2026",
+        )
         for arm in ("A0_RETIRE_OFF", "A5_NOISE_AREA_QQQ_K15")
     )
 
@@ -2224,20 +2271,20 @@ def evaluate_challenger_gates(metrics: Mapping[str, Any]) -> tuple[str, dict[str
         "dev_inc_pos_3bp": dev1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
         "dev_inc_pos_5bp": dev1["costSurface"]["5bp"]["netUsd"]
         > panels["DEV_SIP_1M_2024_2025"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["5bp"]["netUsd"],
-        "oos_sip_inc_pos_3bp": oos1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
-        "oos_sip_inc_pos_5bp": oos1["costSurface"]["5bp"]["netUsd"]
-        > panels["OOS_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["5bp"]["netUsd"],
-        "oos_sip_boot_ci_low_gt_0": oos1["incrementalVsA0At3bp"]["ci95LowUsd"] > 0.0,
-        "oos_sip_p_le_005": oos1["incrementalVsA0At3bp"]["pairedBlockSignFlipP"] <= 0.05,
-        "oos_sip_dsr_ge_095": oos1["dsrAt3bp"] >= 0.95,
-        "oos_sip_ex_top5_gt_a0": oos1["costSurface"]["3bp"]["exTop5Usd"]
-        > panels["OOS_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["3bp"]["exTop5Usd"],
-        "oos_iex_inc_pos_3bp": iex1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
+        "test_sip_inc_pos_3bp": test1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
+        "test_sip_inc_pos_5bp": test1["costSurface"]["5bp"]["netUsd"]
+        > panels["CHRON_TEST_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["5bp"]["netUsd"],
+        "test_sip_boot_ci_low_gt_0": test1["incrementalVsA0At3bp"]["ci95LowUsd"] > 0.0,
+        "test_sip_p_le_005": test1["incrementalVsA0At3bp"]["pairedBlockSignFlipP"] <= 0.05,
+        "test_sip_dsr_ge_095": test1["dsrAt3bp"] >= 0.95,
+        "test_sip_ex_top5_gt_a0": test1["costSurface"]["3bp"]["exTop5Usd"]
+        > panels["CHRON_TEST_SIP_1M_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["3bp"]["exTop5Usd"],
+        "test_iex_inc_pos_3bp": iex1["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
         "hft_5s_inc_pos_0bp": hft5["costSurface"]["0bp"]["netUsd"]
-        > panels["OOS_HFT_5S_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["0bp"]["netUsd"],
+        > panels["CHRON_TEST_HFT_5S_2026"]["arms"]["A0_RETIRE_OFF"]["costSurface"]["0bp"]["netUsd"],
         "hft_5s_inc_pos_3bp": hft5["incrementalVsA0At3bp"]["totalUsd"] > 0.0,
     }
-    verdict = "PROMOTE_CANDIDATE_SHADOW" if all(gates.values()) else "NO_PROMOTION"
+    verdict = "PROMOTE_CANDIDATE_RESEARCH" if all(gates.values()) else "NO_PROMOTION"
     return verdict, gates
 
 
@@ -2245,7 +2292,7 @@ def run_full_study(
     bundle_dir: Path = DEFAULT_COMPOUND_VAULT,
     hft_dir: Path = DEFAULT_HFT_VAULT,
 ) -> tuple[dict[str, Any], str]:
-    """Run the complete deterministic Rolling Xenon economic study across all 5 separated panels."""
+    """Run the deterministic Rolling Xenon economic study across all 5 study panels."""
     digests = verify_vaults(bundle_dir, hft_dir)
 
     sip_5m_path = bundle_dir / "sip-multiyear/alpaca_sip_5m_rth_exact62_20160104_20231229.tsv.gz"
@@ -2261,40 +2308,38 @@ def run_full_study(
         for v in ("rolling", "fixed", "rolling_fade", "noise_area_qqq", "noise_area_qqq_smh")
     }
 
-    # Panel 2: DEV 2024-2025 1m SIP (strictly < 2026-01-01)
-    s_dev_1m = load_sip_1m_sessions_range(
-        sip_1m_path, cal_2426_path, start_date_inclusive="2024-01-01", end_date_exclusive="2026-01-01"
-    )
+    # Panel 2: DEV 2024-2025 1m SIP (strictly < 2026-01-01; reuses xenon_unseen_regime loader)
+    s_dev_1m = load_sip_1m_pre2026_sessions(sip_1m_path, cal_2426_path, end_date_exclusive="2026-01-01")
     dev_1m_panel = summarize_panel("DEV_SIP_1M_2024_2025", s_dev_1m, run_loso=True)
 
-    # Panel 3: OOS 2026 1m SIP (strictly >= 2026-01-01; causal warmup from final 25 sessions of 2025)
-    s_oos_1m_raw = load_sip_1m_sessions_range(
+    # Panel 3: Chronological test split 2026 1m SIP (>= 2026-01-01; causal warmup from 2025)
+    s_test_1m_raw = load_sip_1m_sessions_range(
         sip_1m_path, cal_2426_path, start_date_inclusive="2026-01-01", end_date_exclusive="2027-01-01"
     )
     warmup_2025 = s_dev_1m[-WARMUP_SESSIONS:]
-    oos_dates = frozenset(s.date for s in s_oos_1m_raw)
-    oos_1m_panel = summarize_panel(
-        "OOS_SIP_1M_2026",
-        [*warmup_2025, *s_oos_1m_raw],
-        scored_dates=oos_dates,
+    test_dates = frozenset(s.date for s in s_test_1m_raw)
+    test_1m_panel = summarize_panel(
+        "CHRON_TEST_SIP_1M_2026",
+        [*warmup_2025, *s_test_1m_raw],
+        scored_dates=test_dates,
         run_loso=True,
     )
 
-    # Panel 4: OOS 2026 IEX 1m (ClickHouse)
+    # Panel 4: Chronological test split 2026 IEX 1m (ClickHouse)
     rth_bars, _pre, _prev_c, _vwap = load_iex_bars(iex_1m_path)
     all_iex_dates = sorted({d for (_s, d) in rth_bars})
     close_mins_iex = resolve_session_close_minutes(all_iex_dates)
     iex_sessions = build_xenon_sessions_from_rth_bars(rth_bars, close_mins_iex)
-    iex_1m_panel = summarize_panel("OOS_IEX_1M_2026", iex_sessions, run_loso=False)
+    iex_1m_panel = summarize_panel("CHRON_TEST_IEX_1M_2026", iex_sessions, run_loso=False)
     iex_leader_audit = compute_rank_semis_leader_audit(iex_sessions)
 
-    # Panel 5: OOS 2026 HFT 5s quote-crossing (23 sessions excluding 2026-12-04 missing 5s quotes)
+    # Panel 5: Chronological test split 2026 HFT 5s quote-crossing (23 sessions excl. 2026-12-04)
     hft_candidate_dates = [d for d in all_iex_dates if d >= "2026-11-16" and d != HFT_MISSING_QUOTE_DATE]
     hft_scored = frozenset(hft_candidate_dates)
     q_panels, t_panels, q_dates = load_hft_5s_panels_for_dates(hft_dir, XENON_CANDIDATE_SYMBOLS, hft_scored)
     hft_active_dates = frozenset(d for d in hft_candidate_dates if d in q_dates)
     hft_5s_panel = summarize_panel(
-        "OOS_HFT_5S_2026",
+        "CHRON_TEST_HFT_5S_2026",
         iex_sessions,
         scored_dates=hft_active_dates,
         q_panels=q_panels,
@@ -2303,9 +2348,19 @@ def run_full_study(
     )
 
     metrics: dict[str, Any] = {
-        "schemaVersion": "bayn.rolling-xenon-economics.v1",
+        "schemaVersion": "bayn.rolling-xenon-economics.v2",
         "studyDate": "2026-12-24",
         "vaultDigests": digests,
+        "dataSplitDisclosure": (
+            "Today's earlier study already examined Jan 2 to Dec 18, 2026, and Dec 21 workers studied "
+            "overlapping SIP, IEX, and quote panels. The 2026 panels are a chronological test split within "
+            "this experiment, NOT globally unseen out-of-sample data."
+        ),
+        "deployedPaperBehavior": (
+            "PRs #17572 and #17576 submit active Rolling PAPER orders; rolling-xenon-cost-shadow is a "
+            "reporting diagnostic only (scorecard tool), NOT a live execution gate."
+        ),
+        "productionVsModelContrast": PRODUCTION_VS_MODEL_CONTRAST,
         "optionalDec23S3Accessible": False,
         "optionalDec23S3Disclosure": (
             "No AWS/S3 credentials mounted in pod (NoCredentialsError); Dec 23 S3 archives were not read."
@@ -2316,13 +2371,13 @@ def run_full_study(
         "iexRankSemisLeaderAudit": iex_leader_audit,
         "panels": {
             "DEV_SIP_1M_2024_2025": dev_1m_panel,
-            "OOS_SIP_1M_2026": oos_1m_panel,
-            "OOS_IEX_1M_2026": iex_1m_panel,
-            "OOS_HFT_5S_2026": hft_5s_panel,
+            "CHRON_TEST_SIP_1M_2026": test_1m_panel,
+            "CHRON_TEST_IEX_1M_2026": iex_1m_panel,
+            "CHRON_TEST_HFT_5S_2026": hft_5s_panel,
         },
         "continuationConditions": [
             (
-                "Require >= 20 live paper/shadow sessions with matched jev-1.16.0 Rolling receipts "
+                "Require >= 20 live PAPER sessions with matched jev-1.16.0 Rolling receipts "
                 "and ZERO unpriced/incomplete marks."
             ),
             "Require positive net incremental PnL vs A0_RETIRE_OFF at both 3 bp and 5 bp/side after SEC/CAT/TAF fees.",
@@ -2345,8 +2400,8 @@ def run_full_study(
     metrics["challengerVerdict"] = challenger_verdict
     metrics["challengerGates"] = challenger_gates
     dev_a2_inc = dev_1m_panel["arms"]["A2_ROLLING_CURRENT"]["incrementalVsA0At3bp"]["totalUsd"]
-    oos_a2_inc = oos_1m_panel["arms"]["A2_ROLLING_CURRENT"]["incrementalVsA0At3bp"]["totalUsd"]
-    metrics["verdict"] = "RETIRE_ROLLING_RECOMMENDED" if (dev_a2_inc <= 0.0 and oos_a2_inc <= 0.0) else "NO_PROMOTION"
+    test_a2_inc = test_1m_panel["arms"]["A2_ROLLING_CURRENT"]["incrementalVsA0At3bp"]["totalUsd"]
+    metrics["verdict"] = "RETIRE_ROLLING_RECOMMENDED" if (dev_a2_inc <= 0.0 and test_a2_inc <= 0.0) else "NO_PROMOTION"
 
     proof = _render_proof(metrics)
     return metrics, proof
@@ -2358,12 +2413,22 @@ def _render_proof(metrics: Mapping[str, Any]) -> str:
         f"VERDICT: {metrics['verdict']} | CHALLENGER_VERDICT: {metrics['challengerVerdict']}",
         f"MATCHED_JEV_V116_ROLLING_RECEIPTS: {metrics['matchedJevV116RollingReceiptsAvailable']}",
         f"OPTIONAL_DEC23_S3_ACCESSIBLE: {metrics['optionalDec23S3Accessible']}",
+        f"DATA_SPLIT: {metrics['dataSplitDisclosure']}",
+        f"DEPLOYED_PAPER: {metrics['deployedPaperBehavior']}",
         "",
-        "--- IEX 2026 RANKSEMIS LEADER AUDIT ---",
-        json.dumps(metrics["iexRankSemisLeaderAudit"], sort_keys=True),
-        "",
-        "--- DEV 5M SIP 2016-2023 STANDALONE (2,012 sessions) ---",
+        "--- PRODUCTION VS MODEL CONTRAST ---",
     ]
+    for k, row in metrics["productionVsModelContrast"].items():
+        lines.append(f"  {k}: {row['impact']}")
+    lines.extend(
+        [
+            "",
+            "--- IEX 2026 RANKSEMIS LEADER AUDIT ---",
+            json.dumps(metrics["iexRankSemisLeaderAudit"], sort_keys=True),
+            "",
+            "--- DEV 5M SIP 2016-2023 STANDALONE (2,012 sessions) ---",
+        ]
+    )
     for v, row in metrics["dev5mStandalone2016_2023"].items():
         g_part = f"gross=${row['grossUsd']:+10,.2f} ({row['grossBps']:+5.1f}bp, SR={row['grossSharpe']:+.2f})"
         n_part = (

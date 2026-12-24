@@ -15,6 +15,7 @@ from bayn_research.jev.jev_metalabel_calibration import MinuteBar
 from bayn_research.jev.rolling_xenon_economics import (
     ARM_NAMES,
     DEFAULT_EQUITY_USD,
+    PRODUCTION_VS_MODEL_CONTRAST,
     RollingXenonSessionReturn,
     _select_hft_quote,
     _session_open_utc_ms,
@@ -529,14 +530,22 @@ def test_incomplete_session_unclosed_position_and_gate_fail_closed() -> None:
     fake_metrics = {
         "panels": {
             "DEV_SIP_1M_2024_2025": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
-            "OOS_SIP_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_bad}},
-            "OOS_IEX_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
-            "OOS_HFT_5S_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
+            "CHRON_TEST_SIP_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_bad}},
+            "CHRON_TEST_IEX_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
+            "CHRON_TEST_HFT_5S_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
         }
     }
     verdict, gates = evaluate_challenger_gates(fake_metrics)
     assert gates["zero_incomplete_sessions"] is False
     assert verdict == "NO_PROMOTION"
+    assert not any(k.startswith("oos_") for k in gates)
+    assert set(PRODUCTION_VS_MODEL_CONTRAST.keys()) == {
+        "allocationAndCadence",
+        "turnover",
+        "jevAdmission",
+        "fillsAndPricing",
+        "attributionScope",
+    }
 
 
 def test_single_order_per_decision_and_session_clustered_ic() -> None:
