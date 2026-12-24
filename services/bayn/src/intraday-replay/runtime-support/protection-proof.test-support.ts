@@ -118,7 +118,9 @@ export const verifyProtectionReleaseProofStep = (ctx: RuntimeScenarioContext, cy
     if (basis === undefined) throw new Error('Expected an exact cancellation basis')
     if (mode === 'partial-exit-reentry-protection-proof') expect(basis.frontier.brokerEvents).toBe('1')
     const claims = yield* Effect.all(
-      ['first-proof', 'duplicate-proof'].map((id) => observationStore.reserveProtectionRead(basis.command, id, 1_800)),
+      ['first-proof', 'duplicate-proof'].map((id) =>
+        observationStore.reserveProtectionRead(basis.command, id, 1_800, basis.retainedIntent !== undefined),
+      ),
       { concurrency: 2 },
     )
     const winner = claims.findIndex((value) => value !== undefined)

@@ -27,10 +27,10 @@ const transport = (
 
 describe('broker observation HTTP budget', () => {
   test.each([
-    { remaining: 55, allowed: true },
-    { remaining: 54, allowed: false },
+    { remaining: 57, allowed: true },
+    { remaining: 56, allowed: false },
   ])(
-    'reserves four protective reads while charging unattested responses ($remaining)',
+    'reserves up to six protective reads while charging unattested responses ($remaining)',
     async ({ remaining, allowed }) =>
       run(
         Effect.gen(function* () {

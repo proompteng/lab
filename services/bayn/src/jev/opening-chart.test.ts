@@ -3,7 +3,7 @@ import { Result, Schema } from 'effect'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
+import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { buildOpeningChartRequest, OpeningChartHistorySchema, type OpeningChartHistory } from './opening-chart'
 import { JevPurpose } from './portfolio'
@@ -27,7 +27,9 @@ const opening = (minute = 1, trending = true, firstOpen = 100, document = retain
   const { calendar } = streamingFixtureRequest()
   const open = Date.parse('2026-09-04T13:30:00.000Z')
   const observedAt = new Date(open + (minute + 1) * 60000 + 1000).toISOString()
-  const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt))
+  // The final decision can finish an opening pair only after a verified first fill.
+  const prior = minute === 3 ? ({ filledSymbol: 'AAPL', filledSide: 'SHORT' } as const) : undefined
+  const portfolio = xenonOpeningPortfolioAt(observedAt, prior)
   const accountId = portfolio.brokerState.account.accountId
   const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
   const constant = (value: number) => Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, value]))
@@ -49,6 +51,7 @@ const opening = (minute = 1, trending = true, firstOpen = 100, document = retain
       cycleId: draft.identity.cycleId,
       authorityGenerationHash: 'b'.repeat(64),
       portfolio,
+      ...(prior === undefined ? {} : { xenonFilledSymbols: [prior.filledSymbol] }),
       protocol,
       snapshot,
       ...v59SessionFixture(query.candidateSymbols, accountId, observedAt, open, true, trending),

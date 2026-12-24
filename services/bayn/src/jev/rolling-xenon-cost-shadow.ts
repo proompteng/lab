@@ -1,4 +1,4 @@
-export interface P2CostShadowInput {
+export interface RollingXenonCostShadowInput {
   readonly grossEdgeBps: number | null
   readonly uncertaintyBps: number | null
   readonly spreadBps: number | null
@@ -9,7 +9,7 @@ export interface P2CostShadowInput {
 
 const costKeys = ['uncertaintyBps', 'spreadBps', 'delayCostBps', 'feeBps', 'slippageBps'] as const
 
-export const evaluateP2CostShadow = (input: P2CostShadowInput) => {
+export const evaluateRollingXenonCostShadow = (input: RollingXenonCostShadowInput) => {
   const missing: string[] = []
   const gross = input.grossEdgeBps
   if (gross === null || !Number.isFinite(gross)) missing.push('grossEdgeBps')
@@ -25,7 +25,7 @@ export const evaluateP2CostShadow = (input: P2CostShadowInput) => {
   return { status: netEdgeBps > 0 ? ('ADMIT' as const) : ('REJECT' as const), hurdleBps, netEdgeBps, missing }
 }
 
-export interface P2SessionReturn {
+export interface RollingXenonSessionReturn {
   readonly sessionDate: string
   readonly grossBps: number
   readonly feeBps: number
@@ -36,17 +36,17 @@ const validDate = (date: string) =>
   Number.isFinite(Date.parse(date)) &&
   new Date(date).toISOString().slice(0, 10) === date
 
-export const estimateP2Edge = (history: readonly P2SessionReturn[], sessionDate: string) => {
-  if (!validDate(sessionDate)) throw new Error('Invalid P2 observation date')
+export const estimateRollingXenonEdge = (history: readonly RollingXenonSessionReturn[], sessionDate: string) => {
+  if (!validDate(sessionDate)) throw new Error('Invalid Rolling Xenon observation date')
   const seen = new Set<string>()
   let grossEdgeBps = 0
   let feeBps = 0
   let m2 = 0
   for (const row of history) {
-    if (!validDate(row.sessionDate)) throw new Error('Invalid P2 history date')
+    if (!validDate(row.sessionDate)) throw new Error('Invalid Rolling Xenon history date')
     if (row.sessionDate >= sessionDate) continue
     if (seen.has(row.sessionDate) || !Number.isFinite(row.grossBps) || !Number.isFinite(row.feeBps) || row.feeBps < 0)
-      throw new Error('Invalid or duplicate P2 session return')
+      throw new Error('Invalid or duplicate Rolling Xenon session return')
     seen.add(row.sessionDate)
     const delta = row.grossBps - grossEdgeBps
     grossEdgeBps += delta / seen.size

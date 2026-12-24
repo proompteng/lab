@@ -4,6 +4,8 @@ import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
 import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
 import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
 import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
+import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
+import nativeArrivalToastVacuum from '../../migrations/0266_native_arrival_toast_vacuum'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -276,6 +278,8 @@ export const migrationLoader = PgMigrator.fromRecord({
   '262_drop_unused_v48_and_legacy_tables': dropUnusedV48AndLegacyTables,
   '263_drop_archived_legacy_tables': dropArchivedLegacyTables,
   '264_xenon_paper_vetoes': xenonPaperVetoes,
+  '265_xenon_reconciled_baskets': xenonReconciledBaskets,
+  '266_native_arrival_toast_vacuum': nativeArrivalToastVacuum,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

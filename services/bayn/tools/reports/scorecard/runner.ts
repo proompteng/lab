@@ -23,7 +23,7 @@ import {
 import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 import type { OpeningCapture } from '@/tools/multi-account-daily-sleeves/opening-capture'
 import { readOpeningObserve } from './opening-observe'
-import { readP2CostShadow } from './p2-cost-shadow'
+import { readRollingXenonCostShadow } from './rolling-xenon-cost-shadow'
 
 enum OutputFormat {
   Markdown = 'markdown',
@@ -204,7 +204,12 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
           ? {}
           : {
               openingObserve: yield* readOpeningObserve(sql, account, date, shadows.openingCapture),
-              p2CostShadow: yield* readP2CostShadow(sql, account, date),
+              rollingXenonCostShadow: yield* readRollingXenonCostShadow(
+                sql,
+                account,
+                date,
+                clock?.strategyProtocol ?? null,
+              ),
             }
       return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts, ...diagnostics }
     })

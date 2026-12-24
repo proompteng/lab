@@ -43,6 +43,8 @@ const fixture = Effect.gen(function* () {
 
 const rejectedXenonDecisions = Effect.gen(function* () {
   const sql = yield* fixture
+  const rolling = 'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c'
+  const veto = '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7'
   const morning = '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56'
   yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
     VALUES ('paper','sandbox','paper-key')`
@@ -52,13 +54,15 @@ const rejectedXenonDecisions = Effect.gen(function* () {
   yield* sql`INSERT INTO autonomous_cycles(cycle_id,decision_hash,account_id,execution_session_date,
       execution_calendar_source,state,strategy_protocol_hash)
     VALUES ('first','one','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning}),
-           ('second','two','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning})`
+           ('second','two','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning}),
+           ('third','three','paper',${session},'alpaca-v2-calendar','NO_TRADE',${rolling}),
+           ('fourth','four','paper',${session},'alpaca-v2-calendar','NO_TRADE',${veto})`
   yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,decision_hash,created_at,document)
     SELECT cycle_id,decision_hash,'2025-12-19T14:32:00Z',
       jsonb_build_object('bindings',jsonb_build_object('strategyProtocolHash',strategy_protocol_hash))
     FROM autonomous_cycles`
   const { input, clocks } = yield* readTimedProfitability(sql, 'paper', [session], BrokerEnvironment.Sandbox)
-  expect(input.sessions[0]?.unverifiedDecisions).toBe(2)
+  expect(input.sessions[0]?.unverifiedDecisions).toBe(4)
   expect(clocks.get(session)?.strategyProtocol).toBeNull()
 })
 

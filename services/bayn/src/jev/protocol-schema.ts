@@ -159,7 +159,7 @@ const rollingV59EquityPolicy = Object.freeze({
   xenon: Object.freeze({ ...sessionXenon, rollingSchedule: rollingXenonSchedule }),
 })
 export const retainedRollingV59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(rollingV59EquityPolicy))
-export const v59EquityPolicy = Object.freeze({
+const vetoV59EquityPolicy = Object.freeze({
   ...rollingV59EquityPolicy,
   admission: 'XENON_WITH_JEV_VETOES_V1',
   vetoes: Object.freeze(['RED_FLAG_VETO', 'UNREADABLE_CHART', 'REGIME_EXHAUSTION', 'TWO_PEAKS']),
@@ -167,7 +167,27 @@ export const v59EquityPolicy = Object.freeze({
   openingContextMinutes,
   maximumUnverifiedGap,
 })
+export const retainedVetoV59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(vetoV59EquityPolicy))
+export const v59EquityPolicy = Object.freeze({
+  ...vetoV59EquityPolicy,
+  basketExecution: Object.freeze({
+    opening: 'COMPLETE_PARTNER_OR_UNWIND_V1',
+    rolling: 'RECONCILE_ORIGIN_AND_TERMINAL_FILLS_V1',
+  }),
+})
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
+
+interface XenonPolicyIdentity {
+  readonly schemaVersion: string
+  readonly equityPolicyHash?: string
+}
+
+export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash
+
+export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
+  usesReconciledXenonBaskets(protocol) ||
+  (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
 
 const questionPolicyHashByKind: Readonly<Record<JevQuestionPolicyKind, string>> = Object.freeze({
   entry: entryQuestionPolicyHash,
@@ -236,6 +256,7 @@ const equityPolicyHashForProtocol = (protocol: {
   if (profile === 'none') return undefined
   if (profile === 'v59') {
     if (protocol.entryMaxMinutesFromOpen !== undefined) return morningV59EquityPolicyHash
+    if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59EquityPolicyHash
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash
       : v59EquityPolicyHash
@@ -248,7 +269,9 @@ const expectedEntryMaxMinutesFromOpen = (
   equityPolicyHash: string | undefined,
 ): number | undefined =>
   descriptor.equityPolicyProfile === 'v59'
-    ? equityPolicyHash === v59EquityPolicyHash || equityPolicyHash === retainedRollingV59EquityPolicyHash
+    ? equityPolicyHash === v59EquityPolicyHash ||
+      equityPolicyHash === retainedVetoV59EquityPolicyHash ||
+      equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? descriptor.defaultEntryMaxMinutesFromOpen
       : descriptor.morningEntryMaxMinutesFromOpen
     : descriptor.defaultEntryMaxMinutesFromOpen
@@ -460,6 +483,7 @@ export const JevProtocolSchema = Schema.Struct({
       v58EquityPolicyHash,
       morningV59EquityPolicyHash,
       retainedRollingV59EquityPolicyHash,
+      retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
     ]),
   ),

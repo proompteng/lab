@@ -82,8 +82,10 @@ test('rejects a late commit that adds a decision before the original session cut
           endAt,
           [
             jevPrograms.JEV_V58.strategyProtocol,
-            jevPrograms.JEV_V59.strategyProtocol,
             '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56',
+            'fb57f34a40effffaed0653e4466acc902b23f7c9cacf6f88e960c3d6bedf042c',
+            '73eb82de000d7d704e125d1774b631eb60de5a5d8f01b0399fdea8313b27d9f7',
+            jevPrograms.JEV_V59.strategyProtocol,
           ],
           endAt,
           endAt,

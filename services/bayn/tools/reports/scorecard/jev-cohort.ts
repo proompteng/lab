@@ -2,14 +2,20 @@ import { Result } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
-import { jevBehaviorHash, jevDocumentsByVersion, retainedMorningV59Document } from '@/src/jev/protocol'
+import {
+  jevBehaviorHash,
+  jevDocumentsByVersion,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
+} from '@/src/jev/protocol'
 import { defaultXenonIntradayCorePolicy } from '@/src/strategy/xenon-intraday-core/policy'
 import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const xenonPreNoonHoldMinutes = defaultXenonIntradayCorePolicy.preNoonHoldMinutes
 const xenonF3W1bHoldMinutes = Math.min(90, xenonPreNoonHoldMinutes - 28)
-const xenonP2MidHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+const rollingXenonHoldMinutes = defaultXenonIntradayCorePolicy.p2MidHoldMinutes
 
 export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: string): boolean => {
   if (holdMinutes === null) return false
@@ -17,7 +23,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
     switch (xenonTag) {
       case 'P2_MID_SEMI':
       case 'P2_MID_ETF':
-        return holdMinutes === xenonP2MidHoldMinutes
+        return holdMinutes === rollingXenonHoldMinutes
       case 'F3_W1B_ETF':
         return holdMinutes === xenonF3W1bHoldMinutes
       case 'F1_MEGA_HEDGE':
@@ -33,7 +39,7 @@ export const validXenonV58HoldMinutes = (holdMinutes: number | null, xenonTag?: 
   return (
     holdMinutes === xenonPreNoonHoldMinutes ||
     holdMinutes === xenonF3W1bHoldMinutes ||
-    holdMinutes === xenonP2MidHoldMinutes
+    holdMinutes === rollingXenonHoldMinutes
   )
 }
 
@@ -70,16 +76,22 @@ export const jevPrograms = {
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
-// The morning and rolling policies share a sleeve name but have distinct, immutable identities.
+// A schedule or basket change creates a separate cohort even when the strategy keeps its name.
 export const morningV59 = jevProgram(59, retainedMorningV59Document)
-export const xenonStrategyProtocols = [
-  jevPrograms.JEV_V58.strategyProtocol,
-  jevPrograms.JEV_V59.strategyProtocol,
-  morningV59.strategyProtocol,
+const rollingPrograms = [
+  jevProgram(59, retainedRollingV59Document),
+  jevProgram(59, retainedVetoV59Document),
+  jevPrograms.JEV_V59,
 ]
+export const rollingXenonProgram = (hash: string | null) =>
+  rollingPrograms.find((program) => program.strategyProtocol === hash)
+export const xenonV59Protocols = [morningV59, ...rollingPrograms].map((program) => program.strategyProtocol)
+export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonV59Protocols]
 
 const programs = Object.values(jevPrograms)
-const programsByHash = new Map([...programs, morningV59].map((program) => [program.strategyProtocol, program]))
+const programsByHash = new Map(
+  [...programs, morningV59, ...rollingPrograms].map((program) => [program.strategyProtocol, program]),
+)
 export const jevProgramForHash = (hash: string) => programsByHash.get(hash)
 
 export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {

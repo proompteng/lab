@@ -3,7 +3,14 @@ import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
-import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import {
+  IntentState,
+  isBracketProtection,
+  isOcoProtection,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+} from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
@@ -115,7 +122,7 @@ const ProtectionReleaseEvidence = Schema.Struct({
 
 export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof ProtectionReleaseEvidence.Type) => {
   const { readback } = evidence
-  const [position] = readback.positions.value
+  const retained = readback.retainedBracket
   return Schema.decodeUnknownResult(
     ProtectionCloseBasisSchema,
     strictParseOptions,
@@ -126,7 +133,18 @@ export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof Pro
     reconciliationId: evidence.baselineReconciliationId,
     authorityGenerationHash: evidence.frontier.authorityGenerationHash,
     protectionIntentId: readback.command.intentId,
-    symbol: position?.symbol,
+    symbol: readback.root.value.symbol,
+    ...(retained === undefined
+      ? {}
+      : {
+          retainedBracket: {
+            intentId: retained.intentId,
+            symbol: retained.root.value.symbol,
+            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === retained.root.value.symbol)
+              ?.quantityAtoms,
+            orderIds: readback.openOrders.value.map(({ brokerOrderId }) => brokerOrderId).sort(),
+          },
+        }),
     signedQuantityAtoms: evidence.postedFills
       .reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n)
       .toString(),
@@ -172,38 +190,76 @@ const readReleaseFrontier = (
     Effect.map(([row]) => row),
   )
 
-// The feed can project our own accepted cancellation before the four-read proof starts.
-// Keep the event in the frontier count. A second event, including a second copy of this
-// one, still invalidates the proof at record, admission and submission.
+// Alpaca can project the stop and automatically canceled profit leg before readback.
+// Retain both counts in the proof. Any further event invalidates it through submission.
 const projectedCancelMatches = (
   sql: PgClient.PgClient,
   latch: typeof LatchRows.value.Type,
   intent: ProtectionReleaseBasis['protectionIntent'],
-  requireSource: boolean,
+  frontier: ReleaseFrontier,
 ) =>
   Effect.gen(function* () {
     const { command, trigger } = latch
     const state = trigger.evidence.portfolio.brokerState
-    const prior = state.orders.find((o) => o.brokerOrderId === command.brokerOrderId)
+    const pair = frontier.brokerEvents === '2'
     if (
-      prior === undefined ||
-      prior.intentId !== command.intentId ||
-      prior.accountId !== command.accountId ||
-      (prior.parentBrokerOrderId === undefined &&
-        (!isOcoProtection(intent.protection) || prior.clientOrderId !== intent.clientOrderId)) ||
-      prior.quantityAtoms === undefined ||
-      (prior.status !== OrderStatus.New && prior.status !== OrderStatus.PartiallyFilled)
+      pair
+        ? frontier.notifications !== '2'
+        : frontier.brokerEvents !== '1' || (frontier.notifications !== '0' && frontier.notifications !== '1')
     )
       return false
+    const group = state.orders.filter((order) => order.intentId === command.intentId)
+    const target = group.find((order) => order.brokerOrderId === command.brokerOrderId)
+    if (
+      target === undefined ||
+      target.accountId !== command.accountId ||
+      target.symbol !== intent.symbol ||
+      (target.parentBrokerOrderId === undefined &&
+        (!isOcoProtection(intent.protection) || target.clientOrderId !== intent.clientOrderId))
+    )
+      return false
+    const expected = [target]
+    // PENDING alone is ambiguous. A held stop needs the filled bracket root and
+    // its working limit sibling, followed by a terminal nested broker read.
+    if (pair || target.status === OrderStatus.Pending) {
+      const parent = group.find((order) => order.brokerOrderId === target.parentBrokerOrderId)
+      const profit = group.find(
+        (order) => order.parentBrokerOrderId === target.parentBrokerOrderId && order.orderType === OrderType.Limit,
+      )
+      if (
+        !isBracketProtection(intent.protection) ||
+        group.length !== 3 ||
+        !group.every(
+          (order) =>
+            order.accountId === command.accountId &&
+            order.symbol === intent.symbol &&
+            order.quantityAtoms === intent.quantityAtoms,
+        ) ||
+        parent?.status !== OrderStatus.Filled ||
+        parent.clientOrderId !== intent.clientOrderId ||
+        parent.filledQuantityAtoms !== intent.quantityAtoms ||
+        target.orderType !== OrderType.StopLimit ||
+        (target.status !== OrderStatus.Pending && target.status !== OrderStatus.New) ||
+        target.filledQuantityAtoms !== '0' ||
+        profit?.status !== OrderStatus.New ||
+        profit.brokerOrderId === target.brokerOrderId ||
+        profit.side !== target.side ||
+        profit.filledQuantityAtoms !== '0'
+      )
+        return false
+      if (pair) expected.push(profit)
+    } else if (target.status !== OrderStatus.New && target.status !== OrderStatus.PartiallyFilled) return false
     const now = yield* currentUtcInstant
-    const [observed] = yield* sql`
+    for (const prior of expected) {
+      if (prior.quantityAtoms === undefined) return false
+      const [observed] = yield* sql`
       SELECT 1 FROM broker_events e JOIN orders o USING (account_id,event_id)
       WHERE e.account_id=${command.accountId} AND e.broker='ALPACA' AND e.event_kind='ORDER'
         AND e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
         AND e.occurred_at >= ${command.requestedAt}::timestamptz
         AND o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz
         AND e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz
-        AND (NOT ${requireSource}::boolean OR EXISTS (
+        AND (${frontier.notifications === '0'}::boolean OR EXISTS (
           SELECT 1 FROM broker_source_events s JOIN broker_source_event_projections p USING (account_id,event_id)
           WHERE s.account_id=e.account_id AND s.event_kind='TradeUpdate'
             AND s.recorded_at>=${state.reconciliation.reconciledAt}::timestamptz
@@ -211,7 +267,7 @@ const projectedCancelMatches = (
             AND p.order_event_id=e.event_id AND p.fill_event_id IS NULL
         ))
         AND o.status='CANCELED' AND o.intent_id=${command.intentId}
-        AND o.broker_order_id=${command.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
+        AND o.broker_order_id=${prior.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
         AND o.parent_broker_order_id IS NOT DISTINCT FROM ${prior.parentBrokerOrderId ?? null}
         AND o.symbol=${prior.symbol}
         AND o.side=${prior.side} AND o.order_type=${prior.orderType} AND o.time_in_force=${prior.timeInForce}
@@ -219,11 +275,17 @@ const projectedCancelMatches = (
         AND o.limit_price_micros IS NOT DISTINCT FROM ${prior.limitPriceMicros ?? null}::numeric
         AND o.stop_price_micros IS NOT DISTINCT FROM ${prior.stopPriceMicros ?? null}::numeric
     `
-    return observed !== undefined
+      if (observed === undefined) return false
+    }
+    return true
   })
 
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
-export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =>
+export const readProtectionReleaseBasis = (
+  accountId: string,
+  cycleId: string,
+  probe?: { readonly coalescingDelayMs: number; readonly maximumReadMs: number; readonly maximumAgeMs: number },
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const [latch] = yield* sql`
@@ -252,7 +314,27 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
     const stored = yield* intents.read(latch.command.intentId)
     if (Option.isNone(stored)) return undefined
     const reconciliation = latch.trigger.evidence.portfolio.brokerState.reconciliation
-    const frontier = yield* readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
+    const load = readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
+    let frontier = yield* load
+    // Both child updates can trail the receipt. Give the bracket two feed intervals
+    // from acceptance, or one interval for an already delayed partial projection.
+    if (
+      probe !== undefined &&
+      frontier !== undefined &&
+      isBracketProtection(stored.value.intent.protection) &&
+      (frontier.notifications === '0' || frontier.notifications === '1' || frontier.notifications === '2') &&
+      (frontier.brokerEvents === '0' || frontier.brokerEvents === '1')
+    ) {
+      const now = yield* Clock.currentTimeMillis
+      const accepted = Date.parse(latch.acceptedAt)
+      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const partial = frontier.notifications !== '0' || frontier.brokerEvents !== '0'
+      const waitMs = Math.max(partial ? probe.coalescingDelayMs : 0, accepted + 2 * probe.coalescingDelayMs - now)
+      if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
+        yield* Effect.sleep(waitMs)
+        frontier = yield* load
+      }
+    }
     if (
       frontier === undefined ||
       frontier.authorityGenerationHash !== stored.value.intent.authorityGenerationHash ||
@@ -262,15 +344,25 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
       !canonicalJsonEqualV1(frontier.latestCommand, latch.command)
     )
       return undefined
-    // A notification already present when the first snapshot is taken is not
-    // fenced by subsequent generation equality. It must prove this exact cancel.
-    if (frontier.brokerEvents !== '0' || frontier.notifications !== '0') {
-      if (
-        frontier.brokerEvents !== '1' ||
-        (frontier.notifications !== '0' && frontier.notifications !== '1') ||
-        !(yield* projectedCancelMatches(sql, latch, stored.value.intent, frontier.notifications === '1'))
-      )
-        return undefined
+    if (
+      (frontier.brokerEvents !== '0' || frontier.notifications !== '0') &&
+      !(yield* projectedCancelMatches(sql, latch, stored.value.intent, frontier))
+    )
+      return undefined
+    const book = latch.trigger.evidence.portfolio.brokerState
+    let retainedIntent: ProtectionReleaseBasis['retainedIntent']
+    if (book.positions.length > 1) {
+      // A second position is eligible only when its original bracket can be verified independently.
+      const otherId = book.orders.find(
+        (order) =>
+          order.symbol !== stored.value.intent.symbol &&
+          order.status === OrderStatus.New &&
+          order.parentBrokerOrderId !== undefined,
+      )?.intentId
+      if (book.positions.length !== 2 || otherId === undefined) return undefined
+      const other = yield* intents.read(otherId)
+      if (Option.isNone(other) || !isBracketProtection(other.value.intent.protection)) return undefined
+      retainedIntent = other.value.intent
     }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
@@ -290,6 +382,7 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
     return {
       ...latch,
       protectionIntent: stored.value.intent,
+      ...(retainedIntent === undefined ? {} : { retainedIntent }),
       postedFills,
       frontier,
     } satisfies ProtectionReleaseBasis & {

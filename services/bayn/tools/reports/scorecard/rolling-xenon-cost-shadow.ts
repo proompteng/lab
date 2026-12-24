@@ -3,7 +3,11 @@ import { Effect, Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
 import { reproduceJevCandidateObservation } from '@/src/jev/observation'
-import { estimateP2Edge, evaluateP2CostShadow, type P2SessionReturn } from '@/src/jev/p2-cost-shadow'
+import {
+  estimateRollingXenonEdge,
+  evaluateRollingXenonCostShadow,
+  type RollingXenonSessionReturn,
+} from '@/src/jev/rolling-xenon-cost-shadow'
 import { xenonEntryOrdersWithFeatures } from '@/src/jev/xenon-signals'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { utcInstantFromEpochMillis } from '@/src/time'
@@ -15,9 +19,9 @@ import {
 } from '@/src/shadow-decision-contract'
 import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
 import { intradayExecutionModel } from '@/src/strategy/intraday-market'
-import { jevPrograms } from './jev-cohort'
+import { rollingXenonProgram } from './jev-cohort'
 
-const rolling = jevPrograms.JEV_V59
+type RollingProgram = NonNullable<ReturnType<typeof rollingXenonProgram>>
 const minuteMs = 60_000
 const markMinutes = 15
 
@@ -44,7 +48,7 @@ const roundTripFeeBps = ({ symbol, quantityAtoms }: Candidate, mid: number, date
     : (Number(fees.success.totalMicros) / Number(notionalMicros)) * 10_000
 }
 
-export const p2QuoteCosts = (leg: Candidate, date: string) => {
+export const rollingXenonQuoteCosts = (leg: Candidate, date: string) => {
   const { side, signalClose, signalEndMs, decidedAt, pricedAt, quote, quantityAtoms } = leg
   const unavailable = { spreadBps: null, delayCostBps: null, feeBps: null }
   if (
@@ -75,7 +79,12 @@ export const p2QuoteCosts = (leg: Candidate, date: string) => {
   return { spreadBps, delayCostBps, feeBps }
 }
 
-const selected = (account: string, ref: Reference, document: unknown): Candidate | undefined => {
+const selected = (
+  rolling: RollingProgram,
+  account: string,
+  ref: Reference,
+  document: unknown,
+): Candidate | undefined => {
   const decoded = decodeRegisteredJevExecutionDecisionDocument(document, rolling.protocol)
   if (Result.isFailure(decoded)) return
   const decision = decoded.success
@@ -128,13 +137,14 @@ const selected = (account: string, ref: Reference, document: unknown): Candidate
   }
 }
 
+type SessionMark = RollingXenonSessionReturn & Pick<Candidate, 'symbol'>
 type Mark = { hash: string; cycle: string; payload: unknown }
-export const p2SessionMark = (
+export const rollingXenonSessionMark = (
   leg: Candidate,
   date: string,
   account: string,
   mark: Mark,
-): P2SessionReturn | undefined => {
+): SessionMark | undefined => {
   const observed = Result.getOrUndefined(reproduceJevCandidateObservation(mark.payload))
   const endMs = leg.signalEndMs + markMinutes * minuteMs
   if (
@@ -156,21 +166,30 @@ export const p2SessionMark = (
   if (bars.length !== 1 || bar === undefined || !bar.final || feeBps === null) return
   return {
     sessionDate: date,
+    symbol: leg.symbol,
     grossBps: (((leg.side === 'LONG' ? 1 : -1) * (bar.close - leg.signalClose)) / leg.signalClose) * 10_000,
     feeBps,
   }
 }
 
-export const scoreP2Selection = (leg: Candidate, date: string, hash: string, history: readonly P2SessionReturn[]) => {
+export const scoreRollingXenonSelection = (
+  leg: Candidate,
+  date: string,
+  hash: string,
+  history: readonly SessionMark[],
+) => {
   const complete = history
     .filter((row) => row.sessionDate < date)
     .toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
     .slice(-20)
-  const { grossEdgeBps, uncertaintyBps, sampleSize } = estimateP2Edge(complete, date)
+  const { grossEdgeBps, uncertaintyBps, sampleSize } = estimateRollingXenonEdge(complete, date)
+  const priorFirstSelectionsBySymbol: Record<string, number> = {}
+  for (const { symbol } of complete)
+    priorFirstSelectionsBySymbol[symbol] = (priorFirstSelectionsBySymbol[symbol] ?? 0) + 1
   const costs = {
     grossEdgeBps,
     uncertaintyBps,
-    ...p2QuoteCosts(leg, date),
+    ...rollingXenonQuoteCosts(leg, date),
     slippageBps: 6,
   }
   return {
@@ -181,26 +200,39 @@ export const scoreP2Selection = (leg: Candidate, date: string, hash: string, his
     pricedAt: leg.pricedAt,
     signalEndAt: utcInstantFromEpochMillis(leg.signalEndMs),
     sampleSize,
+    priorFirstSelectionsBySymbol,
     costs,
-    ...evaluateP2CostShadow(costs),
+    ...evaluateRollingXenonCostShadow(costs),
   }
 }
 
-export interface P2CostShadowReport {
+export interface RollingXenonCostShadowReport {
   mode: 'OBSERVE_ONLY'
   basis: 'IEX_FIRST_SELECTED_15M_MARKOUT'
   status: 'UNAVAILABLE' | 'NO_SELECTIONS' | 'OBSERVED' | 'INCOMPLETE'
   missingDecisions: number
   missingMarks: number
-  selections: readonly ReturnType<typeof scoreP2Selection>[]
+  selections: readonly ReturnType<typeof scoreRollingXenonSelection>[]
 }
 
-export const readP2CostShadow = (
+const unavailable = (): RollingXenonCostShadowReport => ({
+  mode: 'OBSERVE_ONLY',
+  basis: 'IEX_FIRST_SELECTED_15M_MARKOUT',
+  status: 'UNAVAILABLE',
+  missingDecisions: 0,
+  missingMarks: 0,
+  selections: [],
+})
+
+export const readRollingXenonCostShadow = (
   sql: PgClient.PgClient,
   account: string,
   date: string,
-): Effect.Effect<P2CostShadowReport> =>
+  strategyProtocol: string | null,
+): Effect.Effect<RollingXenonCostShadowReport> =>
   Effect.gen(function* () {
+    const rolling = rollingXenonProgram(strategyProtocol)
+    if (rolling === undefined) return unavailable()
     const refs = yield* sql<Reference>`
       WITH selected AS MATERIALIZED (
         SELECT c.execution_session_date::text AS date, c.cycle_id AS cycle, d.decision_hash AS hash, d.created_at AS created, d.document
@@ -214,7 +246,7 @@ export const readP2CostShadow = (
       SELECT date,cycle,hash,created FROM matches
       WHERE date=${date} OR ordinal=1 ORDER BY date,created,cycle
     `
-    const report: P2CostShadowReport = {
+    const report: RollingXenonCostShadowReport = {
       mode: 'OBSERVE_ONLY',
       basis: 'IEX_FIRST_SELECTED_15M_MARKOUT',
       status: 'NO_SELECTIONS',
@@ -223,18 +255,18 @@ export const readP2CostShadow = (
       selections: [],
     }
     if (!refs.some((r) => r.date === date)) return report
-    const selections: ReturnType<typeof scoreP2Selection>[] = []
-    const history: P2SessionReturn[] = []
+    const selections: ReturnType<typeof scoreRollingXenonSelection>[] = []
+    const history: SessionMark[] = []
     for (const ref of refs) {
       const [row] = yield* sql<{ document: unknown }>`SELECT document FROM autonomous_cycle_shadow_decisions
         WHERE cycle_id=${ref.cycle} AND decision_hash=${ref.hash}`
-      const leg = selected(account, ref, row?.document)
+      const leg = selected(rolling, account, ref, row?.document)
       if (leg === undefined) {
         report.missingDecisions++
         continue
       }
       if (ref.date === date) {
-        selections.push(scoreP2Selection(leg, date, ref.hash, history))
+        selections.push(scoreRollingXenonSelection(leg, date, ref.hash, history))
         continue
       }
       const [mark] = yield* sql<Mark>`
@@ -245,7 +277,7 @@ export const readP2CostShadow = (
           AND o.observed_at>=${utcInstantFromEpochMillis(leg.signalEndMs + markMinutes * minuteMs)} AND o.observed_at<c.execution_close_at
         ORDER BY o.observed_at,o.content_hash LIMIT 1
       `
-      const result = mark === undefined ? undefined : p2SessionMark(leg, ref.date, account, mark)
+      const result = mark === undefined ? undefined : rollingXenonSessionMark(leg, ref.date, account, mark)
       if (result === undefined) report.missingMarks++
       else history.push(result)
     }
@@ -255,16 +287,4 @@ export const readP2CostShadow = (
         ? 'INCOMPLETE'
         : 'OBSERVED'
     return report
-  }).pipe(
-    Effect.timeout('30 seconds'),
-    Effect.orElseSucceed(
-      (): P2CostShadowReport => ({
-        mode: 'OBSERVE_ONLY',
-        basis: 'IEX_FIRST_SELECTED_15M_MARKOUT',
-        status: 'UNAVAILABLE',
-        missingDecisions: 0,
-        missingMarks: 0,
-        selections: [],
-      }),
-    ),
-  )
+  }).pipe(Effect.timeout('30 seconds'), Effect.orElseSucceed(unavailable))

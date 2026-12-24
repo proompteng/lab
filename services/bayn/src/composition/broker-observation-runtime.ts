@@ -61,7 +61,11 @@ import { IntentStoreLive } from '../execution/intents/postgres'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
-import type { BrokerObservationPoll, BrokerObservationRuntime } from '../restate/restate-broker-observations'
+import {
+  coalescingDelayMs,
+  type BrokerObservationPoll,
+  type BrokerObservationRuntime,
+} from '../restate/restate-broker-observations'
 import { verifyBrokerNotification } from '../broker/notifications'
 import {
   projectBrokerActivity,
@@ -726,13 +730,24 @@ export const acquireBrokerObservationRuntime = (
               const accountId = plan.config.alpaca.expectedAccountId
               const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
               if (retained !== undefined) return { proof: retained }
-              const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
-              if (basis === undefined) return undefined
-              const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(basis.acceptedAt)
-              if (elapsed < 0 || elapsed >= config.maxAgeMs) return undefined
-              const persistence = yield* store
               const maximumReadMs = Math.min(1_800, captureTimeoutMs)
-              const paidAtMs = yield* persistence.reserveProtectionRead(basis.command, claimId, maximumReadMs)
+              const basis = yield* readProtectionReleaseBasis(accountId, cycleId, {
+                coalescingDelayMs,
+                maximumReadMs,
+                maximumAgeMs: config.maxAgeMs,
+              })
+              if (basis === undefined) return undefined
+              const now = yield* Clock.currentTimeMillis
+              const elapsed = now - Date.parse(basis.acceptedAt)
+              if (elapsed < 0 || elapsed >= config.maxAgeMs || now >= Date.parse(basis.trigger.commitDeadlineAt))
+                return undefined
+              const persistence = yield* store
+              const paidAtMs = yield* persistence.reserveProtectionRead(
+                basis.command,
+                claimId,
+                maximumReadMs,
+                basis.retainedIntent !== undefined,
+              )
               if (paidAtMs === undefined) return undefined
               const brokerBackoff = yield* Ref.make(0)
               const readback = Effect.gen(function* () {
@@ -757,7 +772,7 @@ export const acquireBrokerObservationRuntime = (
               const observed = yield* Effect.promise((readSignal) =>
                 protectionHttp.runPromiseExit(readback, { signal: readSignal }),
               ).pipe(Effect.timeoutOption(maximumReadMs))
-              // Even a lost response is paid for by the durable reservation of all four requests.
+              // Even a lost response is paid for by the durable reservation of all requested reads.
               const nextPollNotBeforeMs = Math.ceil(Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
               yield* persistence.settleProtectionRead(claimId, nextPollNotBeforeMs)
               if (

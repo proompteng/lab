@@ -983,7 +983,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
     )
   })
 
-  test('write-throughput upgrade sets EXTERNAL payload storage, preserves retained chunks and keeps every guard rejection', async () => {
+  test('write-throughput upgrades pace only TOAST vacuum, preserve retained chunks and keep every guard rejection', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -995,8 +995,22 @@ describePostgres('PostgreSQL native arrival retention', () => {
         yield* store.append([first, second])
         const before = yield* sql`SELECT capture_id,ordinal,content_hash,header,compressed
           FROM native_arrival_chunks ORDER BY capture_id,ordinal`
+        const storage = sql`SELECT chunks.relfilenode AS chunks, payload.relfilenode AS payload
+          FROM pg_class chunks JOIN pg_class payload ON payload.oid = chunks.reltoastrelid
+          WHERE chunks.oid = 'native_arrival_chunks'::regclass`
+        const files = yield* storage
         yield* postgresMigrations
         yield* postgresMigrations
+        expect(yield* storage).toEqual(files)
+        expect(
+          yield* sql`SELECT chunks.reloptions AS main, option_name, option_value
+            FROM pg_class chunks JOIN pg_class payload ON payload.oid = chunks.reltoastrelid
+            CROSS JOIN pg_options_to_table(payload.reloptions)
+            WHERE chunks.oid = 'native_arrival_chunks'::regclass ORDER BY option_name`,
+        ).toEqual([
+          { main: null, option_name: 'autovacuum_vacuum_cost_limit', option_value: '40' },
+          { main: null, option_name: 'log_autovacuum_min_duration', option_value: '1000' },
+        ])
         expect(yield* sql`SELECT migration_id FROM schema_migrations WHERE migration_id=239`).toEqual([
           { migration_id: 239 },
         ])
