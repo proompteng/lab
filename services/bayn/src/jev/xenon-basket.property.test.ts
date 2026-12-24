@@ -8,6 +8,7 @@ import {
   type XenonOrderTag,
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
+import { checkProperty } from '../testing/property-test-support'
 import { applyV59BasketHedgePolicy, type V59XenonFilterDecision } from './v59-xenon-jev-questions'
 import { evaluateXenonGraceAntiChaseGuard } from './xenon-orders'
 
@@ -104,7 +105,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: applyV59BasketHedgePolicy never emits an orphan F1 hedge and caps unhedged F1 notional at 50% equity', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-basket-f1-hedge-and-cap',
       fc.property(
         fc.boolean(),
         fc.boolean(),
@@ -165,7 +167,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: applyV59BasketHedgePolicy enforces exact F3_W1A long/short pair balance', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-basket-f3-pair-balance',
       fc.property(fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), (l1, l2, s1, s2) => {
         const orders = [
           makeOrder('NVDA', 'LONG', 'F3_W1A_L', 20_000),
@@ -195,7 +198,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: evaluateXenonGraceAntiChaseGuard always admits favorable moves and enforces exact drift boundary', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-grace-anti-chase-drift-boundary',
       fc.property(
         fc.constantFrom<'LONG' | 'SHORT'>('LONG', 'SHORT'),
         fc.bigInt({ min: 1_000_000n, max: 500_000_000n }),
@@ -226,7 +230,8 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
   })
 
   test('property: isRollingXenonMinute honors flatten margin across all regular and early-close session lengths', () => {
-    fc.assert(
+    checkProperty(
+      'xenon-rolling-minute-flatten-margin',
       fc.property(fc.integer({ min: 0, max: 400 }), fc.constantFrom(210, 240, 300, 390), (minute, totalMinutes) => {
         const admitted = isRollingXenonMinute(minute, totalMinutes)
         if (admitted) {

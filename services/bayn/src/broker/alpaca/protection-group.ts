@@ -474,6 +474,12 @@ export const verifyRatchetedProtectionGroup = (
     const stopRemaining = stopQty - stopFilled
     const profitRemaining = profitQty - profitFilled
     const residual = original - stopFilled - profitFilled
+    if (residual < 0n) {
+      return yield* failGroupLineage(
+        'INSUFFICIENT_COVERAGE',
+        'broker protection legs over-filled the original position',
+      )
+    }
     if (residual > 0n && (stopRemaining < residual || profitRemaining < residual)) {
       return yield* failGroupLineage('INSUFFICIENT_COVERAGE', 'broker protection does not cover the remaining position')
     }
@@ -528,7 +534,8 @@ export const verifyProtectionGroup = (
   )
     return Result.fail('broker protection group does not match its parent identity, class, or quantity')
   for (const order of [stop, profit]) {
-    const quantity = BigInt(order.quantityAtoms ?? '0')
+    const quantity = parsePositiveMicros(order.quantityAtoms)
+    const filled = parseNonNegativeMicros(order.filledQuantityAtoms)
     if (
       order.accountId !== parent.accountId ||
       order.symbol !== expected.symbol ||
@@ -536,8 +543,10 @@ export const verifyProtectionGroup = (
       order.timeInForce !== TimeInForce.Day ||
       order.extendedHours ||
       order.notionalMicros !== undefined ||
-      quantity <= 0n ||
+      quantity === undefined ||
+      filled === undefined ||
       quantity > original ||
+      filled > quantity ||
       (order !== parent && order.parentBrokerOrderId !== parent.brokerOrderId)
     )
       return Result.fail('broker protection leg has invalid identity, side, duration, or quantity')
@@ -549,11 +558,17 @@ export const verifyProtectionGroup = (
     profit.stopPriceMicros !== undefined
   )
     return Result.fail('broker protection prices differ from the strategy plan')
-  const stopRemaining = BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms)
-  const profitRemaining = BigInt(profit.quantityAtoms ?? '0') - BigInt(profit.filledQuantityAtoms)
-  const residual = original - BigInt(stop.filledQuantityAtoms) - BigInt(profit.filledQuantityAtoms)
+  const stopQty = BigInt(stop.quantityAtoms ?? '0')
+  const profitQty = BigInt(profit.quantityAtoms ?? '0')
+  const stopFilled = BigInt(stop.filledQuantityAtoms)
+  const profitFilled = BigInt(profit.filledQuantityAtoms)
+  const stopRemaining = stopQty - stopFilled
+  const profitRemaining = profitQty - profitFilled
+  const residual = original - stopFilled - profitFilled
   // A partial take-profit changes the sibling stop quantity. During broker cancellation races
   // the group may already be terminal; current coverage is checked again before any replacement.
+  // Over-fills (dual-leg races or invalid filled quantities exceeding original) must always fail closed.
+  if (residual < 0n) return Result.fail('broker protection legs over-filled the original position')
   if (residual > 0n && (stopRemaining < residual || profitRemaining < residual))
     return Result.fail('broker protection does not cover the remaining position')
   return Result.succeed(legs)
