@@ -25,9 +25,10 @@ export const alpacaEntryProtectionMethod = (
   symbol: string,
   quantityAtoms: bigint,
   observedAt: string,
+  regularCloseAt?: string,
 ): Exclude<BrokerProtectionMethod, 'OCO'> => {
   if (instrumentMarket(symbol) === MarketKind.Crypto) return 'STOP_LIMIT'
-  if (equityClockSession(observedAt) !== 'regular') return 'APPLICATION'
+  if (equityClockSession(observedAt, regularCloseAt) !== 'regular') return 'APPLICATION'
   return quantityAtoms % quantityScale === 0n ? 'BRACKET' : 'STOP_LIMIT'
 }
 
@@ -74,6 +75,7 @@ export interface PositionProtectionObservation {
   readonly minimumProtectionQuantityAtoms?: bigint
   readonly fractionalProtectionSupported?: boolean
   readonly observedAt: string
+  readonly regularCloseAt?: string
   readonly prices?: Pick<
     FundedEntryExitPlan['levels'],
     'stopPriceMicros' | 'stopLimitPriceMicros' | 'profitLimitPriceMicros'
@@ -148,7 +150,8 @@ const nonViableProtection = (facts: PositionProtectionObservation, exposure: big
   }
   const prices = facts.prices ?? facts.plan.levels
   const limit = BigInt(
-    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt) === 'BRACKET'
+    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt) ===
+      'BRACKET'
       ? prices.profitLimitPriceMicros
       : prices.stopLimitPriceMicros,
   )
@@ -171,7 +174,8 @@ const coverageMatches = ({
   const methodMatches =
     protection.method === 'STOP_LIMIT'
       ? method === 'STOP_LIMIT'
-      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity && equityClockSession(facts.observedAt) === 'regular'
+      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity &&
+        equityClockSession(facts.observedAt, facts.regularCloseAt) === 'regular'
   if (verifiedRatchet !== undefined) {
     if (
       protection.method === 'STOP_LIMIT' ||
@@ -316,7 +320,7 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
     type: 'OBSERVE',
     facts,
     exposure,
-    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt),
+    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt),
   })
   switch (next.value) {
     case 'Recover':
@@ -382,8 +386,12 @@ export const entryBracketProtection = (
   quantityAtoms: string,
   observedAt: string,
   plan: FundedEntryExitPlan | undefined,
+  regularCloseAt?: string,
 ) => {
-  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET')
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  )
     return undefined
   return {
     _tag: isShortExitPlan(plan) ? ('EquityShortBracket' as const) : ('Bracket' as const),
@@ -405,8 +413,12 @@ export const resolveEntryBracketProtection = (
   observedAt: string,
   plan: FundedEntryExitPlan | undefined,
   adaptiveCollar?: AdaptiveStopCollarContext,
+  regularCloseAt?: string,
 ): Result.Result<ReturnType<typeof entryBracketProtection>, GuardedExitPricingError> => {
-  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET') {
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  ) {
     return Result.succeed(undefined)
   }
   return Result.map(

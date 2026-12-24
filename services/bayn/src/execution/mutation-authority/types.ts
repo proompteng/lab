@@ -228,6 +228,7 @@ export interface ExecutionCapitalLimitContext {
   readonly peakEquityMicros: string
   readonly maxDrawdownMicros: string
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
+  readonly regularEquityCloseAt?: string
 }
 
 export type PersistedCapitalGrantRefreshFailure =

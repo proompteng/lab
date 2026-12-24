@@ -669,6 +669,7 @@ describe('versioned schedule bootstrap', () => {
 
   test('retries old HTTP 200 and malformed acknowledgements until registered recovery code responds', async () => {
     const { ctx, sends } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
+    const observedKeys = new Set<string>()
     const incompatible = [
       Response.json({ ...bootstrapAcknowledgement, sourceRevision: 'b'.repeat(40) }),
       Response.json({ ...bootstrapAcknowledgement, sourceRevision: undefined }),
@@ -684,7 +685,10 @@ describe('versioned schedule bootstrap', () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
-          expect(new Headers(init.headers).has('idempotency-key')).toBe(false)
+          const key = new Headers(init.headers).get('idempotency-key')
+          if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+          expect(observedKeys.has(key)).toBe(false)
+          observedKeys.add(key)
           const old = incompatible[attempts++]
           if (old !== undefined) return old
           const acknowledgement = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
@@ -839,4 +843,38 @@ test('opening capture refuses a delayed invocation at or after 09:30 ET', async 
   await handlers.captureOpeningHistory(ctx, { scheduledFor })
   expect(mock.runCalls).toHaveLength(0)
   expect((await handlers.status(ctx)).openingCapture).toMatchObject({ status: 'LATE' })
+})
+
+test('timeouts and restarts attach to a single queued bootstrap until the lock clears', async () => {
+  const queued = new Set<string>()
+  let requests = 0
+  const request = async (_url: string, init: RequestInit) => {
+    const key = new Headers(init.headers).get('idempotency-key')
+    if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+    queued.add(key)
+    requests++
+    if (requests === 1) throw new Error('Request timed out after Restate accepted the invocation')
+    if (requests < 26) return new Response('busy', { status: 503 })
+    return Response.json(bootstrapAcknowledgement)
+  }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* bootstrapSchedule('http://ingress.test', sourceRevision, request).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust('1 second')
+      expect(requests).toBe(1)
+      yield* Fiber.interrupt(first)
+      const restarted = yield* bootstrapSchedule('http://ingress.test', sourceRevision, request).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      for (let i = 0; i < 23; i++) yield* TestClock.adjust('5 seconds')
+      expect(requests).toBe(25)
+      yield* TestClock.adjust('30 seconds')
+      yield* Fiber.join(restarted)
+      // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual retry clock
+    }).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(requests).toBe(26)
+  expect(queued.size).toBe(1)
 })

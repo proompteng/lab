@@ -7,7 +7,7 @@ import { equityShortIsEligible, type EquityShortEligibility } from '../execution
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { isContinuousMarket, regularEquitySessions } from '../market-hours'
+import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
 import { quantityFromNumber, quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -179,6 +179,7 @@ export const fundXenonEntry = (
     const { symbol, side, bracketMicros, maxHoldMinutes } = order
     const { protocol, snapshot, portfolio } = observation
     const { observedAt, rangeStartAt, rangeEndAt, snapshotId } = snapshot.manifest
+    const regularCloseAt = regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate)
     const quote = snapshot.latestQuotes[symbol]
     if (
       portfolio?.purpose !== JevPurpose.Entry ||
@@ -238,7 +239,7 @@ export const fundXenonEntry = (
       quantityAtoms = shares * quantityScale
       if (short) {
         if (
-          equityClockSession(observedAt) !== 'regular' ||
+          equityClockSession(observedAt, regularCloseAt) !== 'regular' ||
           !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
         )
           return null
@@ -433,7 +434,7 @@ export const fundXenonEntry = (
       quantityAtoms = shares * quantityScale
       if (short) {
         if (
-          equityClockSession(observedAt) !== 'regular' ||
+          equityClockSession(observedAt, regularCloseAt) !== 'regular' ||
           !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
         )
           return null
