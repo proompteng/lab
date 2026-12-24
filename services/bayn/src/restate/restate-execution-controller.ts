@@ -1398,7 +1398,9 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
-          await clearRecoveryWaiting(ctx)
+          if (tick.retryWindowHash !== undefined) {
+            await clearRecoveryWaiting(ctx)
+          }
           const retainProtectionRelease =
             result.observation?.result === 'SUCCESS' &&
             result.observation.recoveryAction === 'WAITING' &&
