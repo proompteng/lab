@@ -30,6 +30,7 @@ import { MutationStore } from '../execution/mutations/model'
 import {
   decidePositionProtection,
   protectionLookupAllowed,
+  selectProtectionCancelOrder,
   type ProtectionOrderState,
 } from '../execution/position-protection'
 import {
@@ -907,7 +908,7 @@ export const advancePositionProtection = (request: {
       // Even a terminal parent can leave children pending. Liquidation requires a new observation
       // proving no working protective child or a verified standalone residual release.
       if (action._tag === 'CancelProtection' || action._tag === 'ReanchorProtection') {
-        const order = open.find((candidate) => candidate.intentId === action.intentId)
+        const order = selectProtectionCancelOrder(open, action.intentId)
         if (order?.intentId === undefined || capability._tag === 'RecoveryOnly') {
           pushWait(symbol, { waitReason: 'PROTECTION_CANCEL_PENDING' })
           continue

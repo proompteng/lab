@@ -3570,4 +3570,73 @@ describe('native Restate execution controller', () => {
       }),
     ])
   })
+
+  test('retains lastProtectionRelease across transient tick retries and clears on completion or canonical observation', async () => {
+    const proofId = 'a'.repeat(64)
+    const cycleId = 'b'.repeat(64)
+    const checkedAt = '2026-08-13T18:00:00.000Z'
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 12,
+      nextSequence: 12,
+      lastProtectionRelease: { proofId, cycleId, checkedAt, sequence: 12 },
+    })
+    const seenReleases: (unknown | undefined)[] = []
+    const deliveries: Delivery[] = []
+    let pass = 0
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        date: { toJSON: async () => '2026-08-13T18:00:01.000Z' },
+        request: () => ({ id: `release-${pass}`, attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    const object = controllerFixture(config, {
+      advance: async (command) => {
+        seenReleases.push(command.protectionRelease)
+        pass += 1
+        return {
+          completedAt: `2026-08-13T18:00:0${pass}.000Z`,
+          observation: {
+            result: 'SUCCESS' as const,
+            outcome: 'RECOVERED' as const,
+            recoveryAction: 'WAITING' as const,
+            observedAt: `2026-08-13T18:00:0${pass}.000Z`,
+            waitReason: pass === 1 ? 'CLOSE_QUOTE_PENDING' : 'POST_MUTATION_RECONCILIATION',
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'f'.repeat(64),
+            nextDelayMs: 1_000,
+            nextWakeAt: `2026-08-13T18:00:0${pass + 1}.000Z`,
+          },
+        }
+      },
+    })
+
+    // First tick falls through on a transient quote miss: release hint is retained.
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 12 })
+    expect(seenReleases[0]).toEqual({ proofId, cycleId, checkedAt })
+    expect(state.lastProtectionRelease).toEqual({ proofId, cycleId, checkedAt, sequence: 12 })
+
+    // Second tick still receives the fresh release hint and completes the fast close, clearing the hint.
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 13 })
+    expect(seenReleases[1]).toEqual({ proofId, cycleId, checkedAt })
+    expect(state.lastProtectionRelease).toBeUndefined()
+
+    // A full canonical BrokerObservation wake also clears any retained release hint.
+    state = { ...state, lastProtectionRelease: { proofId, cycleId, checkedAt, sequence: 14 } }
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision: config.sourceRevision,
+      eventId: 'c'.repeat(64),
+      snapshotHash: 'd'.repeat(64),
+      observedAt: '2026-08-13T18:00:05.000Z',
+    })
+    expect(state.lastProtectionRelease).toBeUndefined()
+  })
 })

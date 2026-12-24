@@ -1234,7 +1234,7 @@ export const makeBaynExecutionController = (
                 try {
                   const release = state?.lastProtectionRelease
                   const protectionRelease =
-                    release?.sequence === tick.sequence
+                    release !== undefined && tick.sequence >= release.sequence
                       ? { proofId: release.proofId, cycleId: release.cycleId, checkedAt: release.checkedAt }
                       : undefined
                   return await runtime.advance(
@@ -1340,7 +1340,16 @@ export const makeBaynExecutionController = (
             type: 'TICK_COMPLETED',
           })
           applyTickRetryTransition(ctx, retryBeforeCompletion, retired)
-          ctx.set(stateKey, completed)
+          const nextState =
+            result.observation?.result === 'SUCCESS' &&
+            result.observation.waitReason === 'POST_MUTATION_RECONCILIATION' &&
+            completed.lastProtectionRelease !== undefined
+              ? (() => {
+                  const { lastProtectionRelease: _cleared, ...rest } = completed
+                  return rest
+                })()
+              : completed
+          ctx.set(stateKey, nextState)
 
           if (
             result.observation?.result === 'SUCCESS' &&
@@ -1458,7 +1467,8 @@ export const makeBaynExecutionController = (
           }
           if (event._tag === 'BrokerObservation') {
             if (event.snapshotHash === state.lastBrokerSnapshotHash) return
-            nextState = { ...state, lastBrokerSnapshotHash: event.snapshotHash }
+            const { lastProtectionRelease: _cleared, ...rest } = state
+            nextState = { ...rest, lastBrokerSnapshotHash: event.snapshotHash }
           }
           if (event._tag === 'ProtectionRelease') {
             if (event.eventId !== event.proofId) throw terminal('protection release identity differs')
