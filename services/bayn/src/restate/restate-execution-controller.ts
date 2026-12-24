@@ -910,7 +910,7 @@ const transitionTickRetry = async (
   const before = await readTickRetrySnapshot(ctx)
   const after = getNextSnapshot(controllerTickRetryMachine, before, event)
   applyTickRetryTransition(ctx, before, after)
-  if (event.type === 'ACTIVATE_FRESH' || event.type === 'ROTATE_FRESH' || event.type === 'DEACTIVATE') {
+  if (event.type === 'RETIRE_ALL') {
     await clearRecoveryWaiting(ctx)
   }
   return after
