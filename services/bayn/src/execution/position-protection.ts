@@ -1,6 +1,8 @@
 import { Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
+import { compareCodePoint } from '../compare'
+import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
@@ -349,6 +351,24 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
       return { _tag: 'Complete' }
   }
   return { _tag: 'Block', reason: 'UNBOUND_POSITION' }
+}
+
+export const selectProtectionCancelOrder = (open: readonly Order[], intentId: string): Order | undefined => {
+  const candidates = open.filter((candidate) => candidate.intentId === intentId)
+  if (candidates.length <= 1) return candidates[0]
+  const rank = (order: Order): number => {
+    const partial = BigInt(order.filledQuantityAtoms) > 0n || order.status === OrderStatus.PartiallyFilled
+    const isStop = order.orderType === OrderType.StopLimit
+    if (partial) return isStop ? 0 : 1
+    // When neither leg is partially filled, cancel the primary working LIMIT leg before a held STOP_LIMIT.
+    return isStop ? 3 : 2
+  }
+  return candidates.reduce((best, candidate) => {
+    const bestRank = rank(best)
+    const candidateRank = rank(candidate)
+    if (candidateRank !== bestRank) return candidateRank < bestRank ? candidate : best
+    return compareCodePoint(candidate.brokerOrderId, best.brokerOrderId) < 0 ? candidate : best
+  })
 }
 
 export const protectionLookupAllowed = (state: 'Unknown' | 'Canceling', due: boolean): boolean =>

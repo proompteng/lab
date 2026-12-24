@@ -19,8 +19,11 @@ import {
   positionProtectionMachine,
   protectionLookupAllowed,
   resolveEntryBracketProtection,
+  selectProtectionCancelOrder,
   type ProtectionOrderState,
 } from './position-protection'
+import { legacyOrderV2SchemaVersion } from './legacy-wire'
+import { OrderSide, OrderStatus, OrderType, TimeInForce, type Order } from './contracts'
 
 const fixture = nativeJevFixture(JevPurpose.Manage)
 if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected a held position')
@@ -461,4 +464,59 @@ test('breach-on-partial exits immediately to LiquidateResidual for long and shor
       observedAt,
     }),
   ).toEqual({ _tag: 'Liquidate', quantityAtoms: 2n * quantityScale })
+})
+
+test('selectProtectionCancelOrder deterministically prioritizes partial fills then LIMIT regardless of UUID order', () => {
+  const baseOrder = (overrides: Partial<Order> & Pick<Order, 'brokerOrderId' | 'orderType'>): Order => ({
+    schemaVersion: legacyOrderV2SchemaVersion,
+    accountId: 'paper-1',
+    clientOrderId: `client-${overrides.brokerOrderId}`,
+    intentId: 'intent-1',
+    symbol: 'AAPL',
+    side: OrderSide.Sell,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '5000000000',
+    filledQuantityAtoms: '0',
+    limitPriceMicros: '150000000',
+    status: OrderStatus.New,
+    observedAt,
+    ...overrides,
+  })
+  const limitLow = baseOrder({ brokerOrderId: '0000-limit', orderType: OrderType.Limit })
+  const stopHigh = baseOrder({
+    brokerOrderId: 'ffff-stop',
+    orderType: OrderType.StopLimit,
+    stopPriceMicros: '140000000',
+  })
+  expect(selectProtectionCancelOrder([limitLow, stopHigh], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+  expect(selectProtectionCancelOrder([stopHigh, limitLow], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+
+  const stopLow = baseOrder({
+    brokerOrderId: '0000-stop',
+    orderType: OrderType.StopLimit,
+    stopPriceMicros: '140000000',
+  })
+  const limitHigh = baseOrder({ brokerOrderId: 'ffff-limit', orderType: OrderType.Limit })
+  expect(selectProtectionCancelOrder([stopLow, limitHigh], 'intent-1')?.brokerOrderId).toBe('ffff-limit')
+  expect(selectProtectionCancelOrder([limitHigh, stopLow], 'intent-1')?.brokerOrderId).toBe('ffff-limit')
+
+  const partialLimit = {
+    ...limitLow,
+    status: OrderStatus.PartiallyFilled,
+    filledQuantityAtoms: '1000000000',
+  }
+  expect(selectProtectionCancelOrder([stopHigh, partialLimit], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+  expect(selectProtectionCancelOrder([partialLimit, stopHigh], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+
+  const partialStop = {
+    ...stopHigh,
+    status: OrderStatus.PartiallyFilled,
+    filledQuantityAtoms: '1000000000',
+  }
+  expect(selectProtectionCancelOrder([partialLimit, partialStop], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+  expect(selectProtectionCancelOrder([partialStop, partialLimit], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+
+  // Orphaned limit-only leg or unrelated intent.
+  expect(selectProtectionCancelOrder([limitLow], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+  expect(selectProtectionCancelOrder([limitLow, stopHigh], 'other-intent')).toBeUndefined()
 })
