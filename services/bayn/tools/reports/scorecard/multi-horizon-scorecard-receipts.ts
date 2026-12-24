@@ -142,6 +142,91 @@ const SkipAttribution = Schema.Struct({
   legs: Schema.Array(SkipLeg),
 })
 
+const XenonPhaseSummary = Schema.Struct({
+  entries: Count,
+  uniqueSignals: Count,
+  filledEntries: Count,
+  canceledZeroFillEntries: Count,
+  expiredZeroFillEntries: Count,
+  rejectedEntries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  tradedNotionalMicros: UnsignedMicros,
+})
+const XenonOpeningPhaseSummary = Schema.Struct({
+  ...XenonPhaseSummary.fields,
+  unhedgedOpeningLegs: symbols,
+})
+const XenonJevFilterSummary = Schema.Struct({
+  rawEvaluations: Count,
+  uniqueEvaluations: Count,
+  byDecisionStatus: Schema.Struct({
+    PLANNED: Count,
+    BLOCKED: Count,
+    NO_TRADE: Count,
+  }),
+  byPhase: Schema.Struct({
+    openingBasket: Count,
+    morningOverlay: Count,
+    rolling: Count,
+  }),
+  usableAnswers: Count,
+  unusableAnswers: Count,
+  activePolicy: Schema.Literals(['VETO_ONLY', 'CONVICTION', 'MIXED']),
+  activeAdmitted: Count,
+  activeRejected: Count,
+  activeRejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  counterfactualConvictionAdmitted: Count,
+  counterfactualConvictionRejected: Count,
+  counterfactualConvictionRejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  basketDropped: Count,
+  basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+})
+const XenonAttributionSummary = Schema.Struct({
+  byPhase: Schema.Struct({
+    openingBasket: XenonOpeningPhaseSummary,
+    morningOverlay: XenonPhaseSummary,
+    rolling: XenonPhaseSummary,
+  }),
+  concentration: Schema.Struct({
+    symbolsWithFills: Count,
+    topSymbol: Schema.NullOr(SymbolSchema),
+    topSymbolGrossMicros: money,
+    topSymbolShareOfGross: bps,
+    grossExcludingTopSymbolMicros: money,
+    netExcludingTopSymbolMicros: money,
+  }),
+  fees: Schema.Struct({
+    directFeesMicros: UnsignedMicros,
+    unallocatedPostedFeesMicros: Micros,
+    pendingFees: Count,
+    subScopeNetExcludesUnallocatedFees: Bool,
+    feeSettlementStatus: Schema.Literals(['PENDING', 'UNSETTLED_EOD', 'SETTLED_NO_POSTED_FEES', 'SETTLED_POSTED_FEES']),
+    modeledSessionDateFeesMicros: money,
+    modeledResumedTaf2027FeesMicros: money,
+    grossMinusModeled2027FeesMicros: money,
+  }),
+  jevFilter: Schema.NullOr(XenonJevFilterSummary),
+  cancellations: Schema.Struct({
+    submittedEntryOrders: Count,
+    filledEntryOrders: Count,
+    canceledZeroFillEntryOrders: Count,
+    expiredZeroFillEntryOrders: Count,
+    rejectedEntryOrders: Count,
+    bySymbol: Schema.Array(
+      Schema.Struct({
+        symbol: SymbolSchema,
+        submitted: Count,
+        filled: Count,
+        canceledZeroFill: Count,
+        expiredZeroFill: Count,
+        rejected: Count,
+      }),
+    ),
+  }),
+})
+
 const Entry = Schema.Struct({
   id: Id,
   sleeve: AuditEntrySleeve,
@@ -232,6 +317,7 @@ const AuditSession = Schema.Struct({
   byTag: Schema.optionalKey(Schema.Array(Schema.Struct({ tag: XenonEntryTagSchema, ...metrics }))),
   skipAttribution: Schema.optionalKey(SkipAttribution),
   executionLatency: Schema.optionalKey(ExecutionLatencySummary),
+  xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,

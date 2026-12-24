@@ -1,7 +1,12 @@
+import { Result } from 'effect'
+
+import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale, quantityToDecimal } from '@/src/quantity'
+import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
 import { IntradayAlphaPhase, intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
+import { intradayExecutionModel } from '@/src/strategy/intraday-market'
 import {
   EntrySkipReason,
   before,
@@ -903,6 +908,289 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   }
   const hasExecutionLatency = Object.values(executionLatency).some((stage) => stage.samples > 0)
 
+  const xenonPhaseForTag = (tag: XenonEntryTag): 'openingBasket' | 'morningOverlay' | 'rolling' =>
+    tag === 'F3_W1B_ETF'
+      ? 'morningOverlay'
+      : tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+        ? 'rolling'
+        : 'openingBasket'
+  const isXenonSession =
+    byTag.length > 0 ||
+    (session.jevEvaluations?.length ?? 0) > 0 ||
+    (session.skippedEntries?.some((skip) => skip.sleeve === 'JEV_V58' || skip.sleeve === 'JEV_V59') ?? false)
+  const buildXenonAttribution = () => {
+    const phaseEntries = {
+      openingBasket: [] as (typeof entryReports)[number][],
+      morningOverlay: [] as (typeof entryReports)[number][],
+      rolling: [] as (typeof entryReports)[number][],
+    }
+    const phaseFills = {
+      openingBasket: [] as Fill[],
+      morningOverlay: [] as Fill[],
+      rolling: [] as Fill[],
+    }
+    for (const entry of entryReports) {
+      if (entry.xenonTag !== undefined) phaseEntries[xenonPhaseForTag(entry.xenonTag)].push(entry)
+    }
+    for (const fill of fills) {
+      const tag = tagsByFill.get(fill.id)
+      if (tag !== undefined) phaseFills[xenonPhaseForTag(tag)].push(fill)
+    }
+    const summarizePhase = (phaseKey: keyof typeof phaseEntries) => {
+      const pEntries = phaseEntries[phaseKey]
+      const pFills = phaseFills[phaseKey]
+      const uniqueSignals = new Set(pEntries.map((e) => `${e.symbol}|${e.xenonTag}|${e.barCloseAt ?? e.id}`)).size
+      const filledEntries = pEntries.filter((e) => e.filledQuantityAtoms !== '0').length
+      const canceledZeroFillEntries = pEntries.filter(
+        (e) => e.filledQuantityAtoms === '0' && 'skipReason' in e && e.skipReason === EntrySkipReason.OrderCanceled,
+      ).length
+      const expiredZeroFillEntries = pEntries.filter(
+        (e) => e.filledQuantityAtoms === '0' && 'skipReason' in e && e.skipReason === EntrySkipReason.WindowExpiry,
+      ).length
+      const rejectedEntries = pEntries.filter(
+        (e) => e.filledQuantityAtoms === '0' && 'skipReason' in e && e.skipReason === EntrySkipReason.BrokerRejected,
+      ).length
+      const complete = pFills.every((f) => f.realizedMicros !== null) && session.missingFillEvents === 0
+      const gross = add(pFills.map((f) => BigInt(f.realizedMicros ?? '0')))
+      const directFees = add(pFills.map((f) => BigInt(f.feeMicros)))
+      const notional = usdMicros(add(pFills.map(fillNotional)))
+      return {
+        entries: pEntries.length,
+        uniqueSignals,
+        filledEntries,
+        canceledZeroFillEntries,
+        expiredZeroFillEntries,
+        rejectedEntries,
+        fills: pFills.length,
+        grossRealizedMicros: complete ? gross.toString() : null,
+        directFeesMicros: directFees.toString(),
+        tradedNotionalMicros: notional.toString(),
+      }
+    }
+    const openingFilled = phaseEntries.openingBasket.filter((e) => e.filledQuantityAtoms !== '0')
+    const f1DirFilled = openingFilled.filter((e) => e.xenonTag === 'F1_DIR_ETF' || e.xenonTag === 'F1_DIR_SEMI')
+    const f1HedgeFilled = openingFilled.some((e) => e.xenonTag === 'F1_MEGA_HEDGE')
+    const f3LongFilled = openingFilled.filter((e) => e.xenonTag === 'F3_W1A_L')
+    const f3ShortFilled = openingFilled.filter((e) => e.xenonTag === 'F3_W1A_S')
+    const unhedgedOpeningLegs = [
+      ...new Set([
+        ...(f1HedgeFilled ? [] : f1DirFilled.map((e) => e.symbol)),
+        ...(f3ShortFilled.length === 0 ? f3LongFilled.map((e) => e.symbol) : []),
+        ...(f3LongFilled.length === 0 ? f3ShortFilled.map((e) => e.symbol) : []),
+      ]),
+    ].sort()
+
+    const symbolStats = [...symbolFills.entries()]
+      .map(([symbol, sFills]) => ({
+        symbol,
+        complete: sFills.every((f) => f.realizedMicros !== null),
+        gross: add(sFills.map((f) => BigInt(f.realizedMicros ?? '0'))),
+        directFees: add(sFills.map((f) => BigInt(f.feeMicros))),
+      }))
+      .toSorted((a, b) => (a.gross > b.gross ? -1 : a.gross < b.gross ? 1 : byKey(a.symbol, b.symbol)))
+    const allFillsComplete =
+      session.missingFillEvents === 0 && symbolStats.every((row) => row.complete) && symbolStats.length > 0
+    const totalGrossBig = allFillsComplete ? add(symbolStats.map((row) => row.gross)) : null
+    const topSymbolRow = allFillsComplete ? (symbolStats[0] ?? null) : null
+    const grossExTop = topSymbolRow !== null && totalGrossBig !== null ? totalGrossBig - topSymbolRow.gross : null
+    const nonTopDirectFees = topSymbolRow !== null ? add(symbolStats.slice(1).map((row) => row.directFees)) : 0n
+    const canComputeNetExTop =
+      settledFlat && session.pendingFees === 0 && session.postedFeeDebitMicros === '0' && grossExTop !== null
+    const concentration = {
+      symbolsWithFills: symbolStats.length,
+      topSymbol: topSymbolRow?.symbol ?? null,
+      topSymbolGrossMicros: topSymbolRow?.gross.toString() ?? null,
+      topSymbolShareOfGross:
+        topSymbolRow !== null && totalGrossBig !== null && totalGrossBig !== 0n
+          ? round(Number(topSymbolRow.gross) / Number(totalGrossBig))
+          : null,
+      grossExcludingTopSymbolMicros: grossExTop?.toString() ?? null,
+      netExcludingTopSymbolMicros: canComputeNetExTop ? (grossExTop - nonTopDirectFees).toString() : null,
+    }
+
+    const feeInputs = fills.map((fill) => ({
+      symbol: fill.symbol,
+      side: (fill.side === OrderSide.Buy ? 'buy' : 'sell') as 'buy' | 'sell',
+      quantityAtoms: BigInt(fill.quantityAtoms),
+      notionalMicros: usdMicros(fillNotional(fill)),
+    }))
+    const modeledSessionFees = calculateSessionFees(
+      feeInputs,
+      intradayExecutionModel,
+      1_000_000n,
+      cryptoMaximumTakerFeeBps,
+      session.date,
+    )
+    const modeled2027Fees = calculateSessionFees(
+      feeInputs,
+      intradayExecutionModel,
+      1_000_000n,
+      cryptoMaximumTakerFeeBps,
+      '2027-01-04',
+    )
+    const feeSettlementStatus =
+      session.pendingFees > 0
+        ? ('PENDING' as const)
+        : !eodEvidence || reconciliation?.exact !== true
+          ? ('UNSETTLED_EOD' as const)
+          : session.postedFeeDebitMicros !== '0'
+            ? ('SETTLED_POSTED_FEES' as const)
+            : ('SETTLED_NO_POSTED_FEES' as const)
+    const modeled2027Micros = Result.isSuccess(modeled2027Fees) ? modeled2027Fees.success.totalMicros : null
+    const fees = {
+      directFeesMicros: all.directFeesMicros,
+      unallocatedPostedFeesMicros: session.postedFeeDebitMicros,
+      pendingFees: session.pendingFees,
+      subScopeNetExcludesUnallocatedFees: session.postedFeeDebitMicros !== '0' || session.pendingFees > 0,
+      feeSettlementStatus,
+      modeledSessionDateFeesMicros: Result.isSuccess(modeledSessionFees)
+        ? modeledSessionFees.success.totalMicros.toString()
+        : null,
+      modeledResumedTaf2027FeesMicros: modeled2027Micros?.toString() ?? null,
+      grossMinusModeled2027FeesMicros:
+        all.realizedMicros !== null && modeled2027Micros !== null
+          ? (BigInt(all.realizedMicros) - modeled2027Micros).toString()
+          : null,
+    }
+
+    const rawJevEvals = session.jevEvaluations ?? []
+    const buildJevFilter = () => {
+      if (rawJevEvals.length === 0) return null
+      const uniqueMap = new Map<string, (typeof rawJevEvals)[number]>()
+      for (const row of rawJevEvals) {
+        const key = `${row.symbol}|${row.xenonTag}|${row.barCloseAt ?? row.decidedAt}|${row.requestHash ?? ''}`
+        if (!uniqueMap.has(key)) uniqueMap.set(key, row)
+      }
+      const uniqueRows = [...uniqueMap.values()]
+      const byDecisionStatus = { PLANNED: 0, BLOCKED: 0, NO_TRADE: 0 }
+      const byPhase = { openingBasket: 0, morningOverlay: 0, rolling: 0 }
+      const modes = new Set<'VETO_ONLY' | 'CONVICTION'>()
+      const activeRejectionsByReason = new Map<string, number>()
+      const counterfactualConvictionRejectionsByReason = new Map<string, number>()
+      const basketDroppedByReason = new Map<string, number>()
+      let usableAnswers = 0
+      let unusableAnswers = 0
+      let activeAdmitted = 0
+      let activeRejected = 0
+      let counterfactualConvictionAdmitted = 0
+      let counterfactualConvictionRejected = 0
+      let basketDropped = 0
+      for (const row of uniqueRows) {
+        byDecisionStatus[row.decisionStatus] += 1
+        byPhase[xenonPhaseForTag(row.xenonTag)] += 1
+        modes.add(row.admissionMode)
+        if (row.usable) usableAnswers += 1
+        else unusableAnswers += 1
+        if (row.activeAdmitted) activeAdmitted += 1
+        else {
+          activeRejected += 1
+          const r = row.activeReason ?? 'UNKNOWN'
+          activeRejectionsByReason.set(r, (activeRejectionsByReason.get(r) ?? 0) + 1)
+        }
+        if (row.convictionAdmitted) counterfactualConvictionAdmitted += 1
+        else {
+          counterfactualConvictionRejected += 1
+          const r = row.convictionReason ?? 'UNKNOWN'
+          counterfactualConvictionRejectionsByReason.set(
+            r,
+            (counterfactualConvictionRejectionsByReason.get(r) ?? 0) + 1,
+          )
+        }
+        if (row.basketDroppedReason !== null) {
+          basketDropped += 1
+          basketDroppedByReason.set(
+            row.basketDroppedReason,
+            (basketDroppedByReason.get(row.basketDroppedReason) ?? 0) + 1,
+          )
+        }
+      }
+      const sortedRecord = (map: Map<string, number>) =>
+        Object.fromEntries([...map.entries()].toSorted(([a], [b]) => byKey(a, b)))
+      return {
+        rawEvaluations: rawJevEvals.length,
+        uniqueEvaluations: uniqueRows.length,
+        byDecisionStatus,
+        byPhase,
+        usableAnswers,
+        unusableAnswers,
+        activePolicy: modes.size === 1 ? ([...modes][0]! as 'VETO_ONLY' | 'CONVICTION') : ('MIXED' as const),
+        activeAdmitted,
+        activeRejected,
+        activeRejectionsByReason: sortedRecord(activeRejectionsByReason),
+        counterfactualConvictionAdmitted,
+        counterfactualConvictionRejected,
+        counterfactualConvictionRejectionsByReason: sortedRecord(counterfactualConvictionRejectionsByReason),
+        basketDropped,
+        basketDroppedByReason: sortedRecord(basketDroppedByReason),
+      }
+    }
+
+    const cancelBySymbol = new Map<
+      string,
+      {
+        symbol: string
+        submitted: number
+        filled: number
+        canceledZeroFill: number
+        expiredZeroFill: number
+        rejected: number
+      }
+    >()
+    let submittedEntryOrders = 0
+    let filledEntryOrders = 0
+    let canceledZeroFillEntryOrders = 0
+    let expiredZeroFillEntryOrders = 0
+    let rejectedEntryOrders = 0
+    for (const order of session.orders) {
+      if (entryFor(order) === undefined) continue
+      const row = cancelBySymbol.get(order.symbol) ?? {
+        symbol: order.symbol,
+        submitted: 0,
+        filled: 0,
+        canceledZeroFill: 0,
+        expiredZeroFill: 0,
+        rejected: 0,
+      }
+      const isFilled = quantity(orderFills(order)) > 0n
+      submittedEntryOrders += 1
+      row.submitted += 1
+      if (isFilled) {
+        filledEntryOrders += 1
+        row.filled += 1
+      } else if (order.status === OrderStatus.Canceled) {
+        canceledZeroFillEntryOrders += 1
+        row.canceledZeroFill += 1
+      } else if (order.status === OrderStatus.Expired) {
+        expiredZeroFillEntryOrders += 1
+        row.expiredZeroFill += 1
+      } else if (order.status === OrderStatus.Rejected) {
+        rejectedEntryOrders += 1
+        row.rejected += 1
+      }
+      cancelBySymbol.set(order.symbol, row)
+    }
+
+    return {
+      byPhase: {
+        openingBasket: { ...summarizePhase('openingBasket'), unhedgedOpeningLegs },
+        morningOverlay: summarizePhase('morningOverlay'),
+        rolling: summarizePhase('rolling'),
+      },
+      concentration,
+      fees,
+      jevFilter: buildJevFilter(),
+      cancellations: {
+        submittedEntryOrders,
+        filledEntryOrders,
+        canceledZeroFillEntryOrders,
+        expiredZeroFillEntryOrders,
+        rejectedEntryOrders,
+        bySymbol: [...cancelBySymbol.values()].toSorted((a, b) => byKey(a.symbol, b.symbol)),
+      },
+    }
+  }
+  const xenonAttribution = isXenonSession ? buildXenonAttribution() : undefined
+
   return {
     date: session.date,
     asOf: session.asOf,
@@ -952,6 +1240,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         }
       : {}),
     ...(hasExecutionLatency ? { executionLatency } : {}),
+    ...(xenonAttribution === undefined ? {} : { xenonAttribution }),
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,

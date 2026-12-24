@@ -473,7 +473,6 @@ export const applyV59BasketHedgePolicy = (input: {
 
     const hedge = admHedge[0]
     if (
-      input.reconciledFills !== undefined &&
       hedge !== undefined &&
       (admHedge.length !== 1 || admDir.some((dir) => dir.side === hedge.side || dir.symbol === hedge.symbol))
     ) {

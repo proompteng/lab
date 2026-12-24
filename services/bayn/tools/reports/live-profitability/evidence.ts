@@ -83,9 +83,32 @@ export enum EntrySkipReason {
   OrderCanceled = 'ORDER_CANCELED',
   InsufficientHeadroom = 'INSUFFICIENT_HEADROOM',
   AlreadyHeld = 'ALREADY_HELD',
+  JevVeto = 'JEV_VETO',
+  JevUnavailable = 'JEV_UNAVAILABLE',
+  BasketUnpaired = 'BASKET_UNPAIRED',
   OtherUnfunded = 'OTHER_UNFUNDED',
 }
 export const EntrySkipReasonSchema = Schema.Enum(EntrySkipReason)
+
+const JevEvaluation = Schema.Struct({
+  id: Id,
+  cycleId: Id,
+  decisionHash: Id,
+  decisionStatus: Schema.Literals(['PLANNED', 'BLOCKED', 'NO_TRADE']),
+  symbol: SymbolSchema,
+  side: Side,
+  xenonTag: XenonEntryTagSchema,
+  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  usable: Schema.Boolean,
+  activeAdmitted: Schema.Boolean,
+  activeReason: Schema.NullOr(Id),
+  convictionAdmitted: Schema.Boolean,
+  convictionReason: Schema.NullOr(Id),
+  basketDroppedReason: Schema.NullOr(Id),
+  barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  decidedAt: UtcSourceTimestampSchema,
+  requestHash: Schema.optionalKey(Id),
+})
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
@@ -245,6 +268,7 @@ const Session = Schema.Struct({
   reconciliation: Schema.NullOr(Reconciliation),
   entries: Schema.Array(Entry),
   skippedEntries: Schema.optionalKey(Schema.Array(SkippedEntry)),
+  jevEvaluations: Schema.optionalKey(Schema.Array(JevEvaluation)),
   orders: Schema.Array(Order),
   fills: Schema.Array(Fill),
   controller: Schema.Array(Controller),
@@ -279,6 +303,7 @@ const Session = Schema.Struct({
       ) &&
       unique(row.entries.map(({ id }) => id)) &&
       (row.skippedEntries === undefined || unique(row.skippedEntries.map(({ id }) => id))) &&
+      (row.jevEvaluations === undefined || unique(row.jevEvaluations.map(({ id }) => id))) &&
       unique(row.orders.map(({ id }) => id)) &&
       unique(row.fills.map(({ id }) => id)) &&
       unique(row.controller.map(({ id }) => id)) &&
@@ -299,3 +324,4 @@ export type AuditFill = typeof Fill.Type
 export type AuditOrder = typeof Order.Type
 export type AuditEntry = typeof Entry.Type
 export type AuditSkippedEntry = typeof SkippedEntry.Type
+export type AuditJevEvaluation = typeof JevEvaluation.Type

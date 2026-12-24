@@ -1,7 +1,13 @@
 import { expect, test } from 'bun:test'
 import type { V59XenonFilterDecision } from '../../src/jev/v59-xenon-jev-questions'
 import { planXenonProtectiveBracket, usdToNotionalMicros } from '../../src/strategy/xenon-intraday-core/signals'
-import { openingLegMark, openingOutcome, openingBasketStress } from './opening-outcomes'
+import {
+  openingLegDetail,
+  openingLegMark,
+  openingOutcome,
+  openingBasketReport,
+  openingBasketStress,
+} from './opening-outcomes'
 
 const pair = [
   { symbol: 'NVDA', side: 'LONG', tag: 'F3_W1A_L' },
@@ -111,4 +117,52 @@ test('charges the early stop and refuses to invent a fill through the stop limit
   expect(openingOutcome({ ...input, bars: stopped }).netUsd).toBeCloseTo(-212.3, 5)
   const gap = stopped.map((b) => (b.low === 96 ? { ...b, open: 96, close: 96, high: 96 } : b))
   expect(openingOutcome({ ...input, bars: gap }).netUsd).toBeNull()
+})
+
+test('distinguishes stop-limit gap-through from missing bars and reports resumed 2027 TAF fees', () => {
+  const [long, short] = orders
+  const detail = openingLegDetail(long, bars, '2026-12-23')
+  expect(detail.ok).toBe(true)
+  if (detail.ok) {
+    expect(detail.resumedTaf2027NetUsd).toBeLessThan(detail.netUsd)
+    expect(detail.sixBpsNetUsd).toBeLessThan(detail.netUsd)
+  }
+
+  const missingEntry = openingLegDetail(
+    long,
+    bars.filter((b) => b.symbol !== 'NVDA' || b.minute !== 3),
+    '2026-12-23',
+  )
+  expect(missingEntry).toEqual({ ok: false, reason: 'MISSING_ENTRY_BAR', gapOpenMarkUsd: null })
+
+  const missingMid = openingLegDetail(
+    short,
+    bars.filter((b) => b.symbol !== 'AAPL' || b.minute !== 15),
+    '2026-12-23',
+  )
+  expect(missingMid).toEqual({ ok: false, reason: 'MISSING_BAR', gapOpenMarkUsd: null })
+
+  const gapBars = bars.map((b) =>
+    b.symbol === 'NVDA' && b.minute === 4 ? { ...b, open: 95, low: 95, close: 95, high: 96 } : b,
+  )
+  const gapDetail = openingLegDetail(long, gapBars, '2026-12-23')
+  expect(gapDetail.ok).toBe(false)
+  if (!gapDetail.ok) {
+    expect(gapDetail.reason).toBe('STOP_LIMIT_GAP_THROUGH')
+    expect(gapDetail.gapOpenMarkUsd).not.toBeNull()
+    expect(gapDetail.gapOpenMarkUsd!).toBeLessThan(-450)
+  }
+
+  const report = openingBasketReport(orders, gapBars, '2026-12-23')
+  expect(report.netUsd).toBeNull()
+  expect(report.unpricedReasons).toEqual({ NVDA: 'STOP_LIMIT_GAP_THROUGH' })
+  expect(report.gapThroughSymbols).toEqual(['NVDA'])
+  expect(report.legNetUsdBySymbol['AAPL']).toBeCloseTo(93.8, 1)
+  expect(report.gapThroughOpenMarkUsd).not.toBeNull()
+  expect(report.gapThroughOpenMarkUsd!).toBeLessThan(-350)
+
+  const mixedBars = gapBars.filter((b) => b.symbol !== 'AAPL' || b.minute !== 15)
+  const mixedReport = openingBasketReport(orders, mixedBars, '2026-12-23')
+  expect(mixedReport.unpricedReasons).toEqual({ NVDA: 'STOP_LIMIT_GAP_THROUGH', AAPL: 'MISSING_BAR' })
+  expect(mixedReport.gapThroughOpenMarkUsd).toBeNull()
 })
