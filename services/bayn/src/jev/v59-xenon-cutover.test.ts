@@ -420,7 +420,7 @@ describe('offline F1 hedge research', () => {
   })
   test('resumes a partially filled direction without duplicating the position', () => {
     const { observation } = makeV59Fixture({ minute: 2, barVolume: 5000, filledSymbol: 'NVDA', filledSide: 'LONG' })
-    expect(replayOpeningHedge(observation).requests.map((r) => r.symbol)).toEqual(['AAPL', 'INTC', 'QQQ'])
+    expect(replayOpeningHedge(observation).requests.map((r) => r.symbol)).toEqual(['AAPL'])
   })
   test('rechecks scaled hedge quantity after partner veto and never reranks on model veto', () => {
     const { observation, observedAt } = blocked()
@@ -1140,6 +1140,93 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
         loaded.observation.payload.observedAt,
       ),
     ).toBe(true)
+  })
+
+  test('F1 prioritizes the missing F1_MEGA_HEDGE once a directional leg is filled', () => {
+    const base = makeV59Fixture({ trending: true, shortAllowed: true, barVolume: 5_000 })
+    const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
+    const dir = legs.find(({ order }) => order.tag !== 'F1_MEGA_HEDGE')
+    const hedge = legs.find(({ order }) => order.tag === 'F1_MEGA_HEDGE')
+    expect(dir).toBeDefined()
+    expect(hedge).toBeDefined()
+    const grace = makeV59Fixture({
+      minute: 2,
+      trending: true,
+      shortAllowed: true,
+      barVolume: 5_000,
+      filledSymbol: dir!.order.symbol,
+      filledSide: dir!.order.side,
+    })
+    const remaining = Result.getOrThrow(xenonEntryOrdersWithFeatures(grace.owned.verified, { graceMinutes: 2 }))
+    expect(remaining.map(({ order }) => order.tag)).toEqual(['F1_MEGA_HEDGE'])
+    expect(remaining.map(({ order }) => order.symbol)).toEqual([hedge!.order.symbol])
+  })
+
+  test('validateXenonFills rejects wrong-side and partially-filled stop orders', async () => {
+    const f = makeV59Fixture({ minute: 2, shortAllowed: true, filledSymbol: 'AAPL', filledSide: 'SHORT' })
+    const protectionIntentId = 'c'.repeat(64)
+    const aaplPos = f.portfolio.brokerState.positions.find((p) => p.symbol === 'AAPL')!
+    const absQty =
+      BigInt(aaplPos.quantityAtoms) < 0n ? (-BigInt(aaplPos.quantityAtoms)).toString() : aaplPos.quantityAtoms
+    const baseStop = {
+      ...f.portfolio.brokerState.orders[0]!,
+      brokerOrderId: 'broker-stop-check',
+      clientOrderId: 'client-stop-check',
+      intentId: protectionIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.New,
+      quantityAtoms: absQty,
+      filledQuantityAtoms: '0',
+    }
+    const decodeWithStop = (overrides: Partial<typeof baseStop>) => {
+      const baseState = { ...f.portfolio.brokerState, orders: [{ ...baseStop, ...overrides }] }
+      const hash = Result.getOrThrow(reconciledStateHash(baseState))
+      return decodeJevPortfolio({
+        ...f.portfolio,
+        brokerState: {
+          ...baseState,
+          reconciliation: { ...baseState.reconciliation, expectedHash: hash, observedHash: hash },
+        },
+      })
+    }
+    const runWithStop = (overrides: Partial<typeof baseStop>) => {
+      const portfolio = Result.getOrThrow(decodeWithStop(overrides))
+      return Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: 'b'.repeat(64),
+            protocol: f.protocol,
+            portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          f.snapshot.manifest.rangeEndAt,
+          Effect.succeed(f.snapshot),
+          Effect.succeed(f.observation.payload.equityShortEligibility!),
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.some(f.snapshot.manifest.rangeEndAt)),
+            readXenonWindow: () =>
+              Effect.succeed([
+                {
+                  cycleId: 'other-cycle-id',
+                  authorityGenerationHash: 'b'.repeat(64),
+                  symbol: 'AAPL',
+                  protectionIntentIds: [protectionIntentId],
+                },
+              ]),
+          }),
+          Effect.result,
+        ),
+      )
+    }
+    expect(Result.isSuccess(await runWithStop({}))).toBe(true)
+    expect(Result.isFailure(decodeWithStop({ side: OrderSide.Sell }))).toBe(true)
+    const partialFill = await runWithStop({ status: OrderStatus.PartiallyFilled, filledQuantityAtoms: '1000000000' })
+    expect(partialFill).toMatchObject({ _tag: 'Failure', failure: { _tag: 'JevAwaitingFreshWindow' } })
   })
 
   test('validateXenonFills accepts Alpaca Held/Accepted stops normalized to OrderStatus.Pending', async () => {

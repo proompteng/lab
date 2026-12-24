@@ -78,6 +78,31 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
     expect(twoPairs.admittedOrders.map((order) => order.symbol)).toEqual(['NVDA', 'GOOGL', 'AVGO', 'MSFT'])
   })
 
+  test('F1 preserves an already-filled hedge instead of dropping it on minimum scaled notional', () => {
+    const result = applyV59BasketHedgePolicy({
+      orders: [
+        makeOrder('NVDA', 'LONG', 'F1_DIR_SEMI', 36_000),
+        makeOrder('AMD', 'LONG', 'F1_DIR_SEMI', 36_000),
+        makeOrder('SMH', 'LONG', 'F1_DIR_ETF', 45_000),
+        makeOrder('AAPL', 'SHORT', 'F1_MEGA_HEDGE', 4_000),
+      ],
+      decisionsBySymbol: {
+        NVDA: makeFilterDecision(true, 850_000n),
+        AMD: makeFilterDecision(false),
+        SMH: makeFilterDecision(false),
+      },
+      reconciledFills: new Set(['AAPL']),
+      equityUsd: 100_000,
+      minOrderNotionalUsd: 3_000,
+      mode: 'STRICT_HEDGE_PRESERVING',
+    })
+    expect(result.admittedOrders.map((order) => order.symbol)).toEqual(['AAPL', 'NVDA'])
+    expect(result.admittedOrders.find((order) => order.symbol === 'AAPL')?.notionalMicros).toBe(
+      usdToNotionalMicros(4_000),
+    )
+    expect(result.droppedReasons['AAPL']).toBeUndefined()
+  })
+
   test('property: applyV59BasketHedgePolicy never emits an orphan F1 hedge and caps unhedged F1 notional at 50% equity', () => {
     fc.assert(
       fc.property(
