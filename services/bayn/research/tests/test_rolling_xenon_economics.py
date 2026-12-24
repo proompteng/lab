@@ -16,16 +16,21 @@ from bayn_research.jev.rolling_xenon_economics import (
     ARM_NAMES,
     DEFAULT_EQUITY_USD,
     RollingXenonSessionReturn,
+    _select_hft_quote,
     _session_open_utc_ms,
     _try_hft_entry,
+    calculate_historical_regulatory_fees,
     circular_block_bootstrap_ci,
     compute_dec23_and_jev_breakeven,
+    compute_signal_ic,
     deflated_sharpe_ratio,
     estimate_rolling_xenon_edge,
+    evaluate_challenger_gates,
     evaluate_rolling_xenon_cost_shadow,
     is_rolling_xenon_minute,
     max_rolling_xenon_minute_exclusive,
     paired_block_sign_flip_p,
+    replay_5m_standalone,
     replay_arm_1m,
     summarize_panel,
 )
@@ -197,8 +202,9 @@ def test_hft_5s_entry_quote_crossing_and_guards() -> None:
     open_ms = _session_open_utc_ms(ds)
     sig_m = 45
     dec_ms = open_ms + (sig_m + 1) * 60_000
-    anchor_b = ((dec_ms + 2_000) // 5_000) * 5_000
-    exec_b = ((dec_ms + 20_000) // 5_000) * 5_000
+    # Latest COMPLETED 5s buckets (bucket_start_ms + 5_000 <= target_ms)
+    anchor_b = (((dec_ms + 2_000) - 5_000) // 5_000) * 5_000
+    exec_b = (((dec_ms + 20_000) - 5_000) // 5_000) * 5_000
 
     def _mk_q(b_ms: int, bid: float, ask: float, bsz: int = 200, asz: int = 50) -> HftQuoteBucket5s:
         return HftQuoteBucket5s(
@@ -231,6 +237,11 @@ def test_hft_5s_entry_quote_crossing_and_guards() -> None:
             )
         }
     }
+
+    # 0. In-progress 5s bucket (bucket_start_ms + 5_000 > target_ms) must NOT be returned.
+    in_progress_ms = ((dec_ms + 2_000) // 5_000) * 5_000
+    assert in_progress_ms + 5_000 > dec_ms + 2_000
+    assert _select_hft_quote({in_progress_ms: _mk_q(in_progress_ms, 100.0, 100.02)}, dec_ms + 2_000) is None
 
     # 1. Valid LONG fill capped by displayed ask depth (50 shares).
     qp_ok = {("NVDA", ds): {anchor_b: _mk_q(anchor_b, 100.00, 100.02), exec_b: _mk_q(exec_b, 100.03, 100.05, asz=50)}}
@@ -323,6 +334,22 @@ def test_hft_5s_entry_quote_crossing_and_guards() -> None:
     )
     assert res_sh == "hft-short-gate:TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP"
 
+    # 5. Missing recent completed trade bucket for SHORT entry rejects explicitly (no fabricated trade).
+    res_missing_t = _try_hft_entry(
+        sym="NVDA",
+        side="SHORT",
+        sig_minute=sig_m,
+        signal_close=100.00,
+        prior_1m_vol=50_000.0,
+        notional_usd=36_000.0,
+        sess_date=ds,
+        open_ms=open_ms,
+        q_panels=qp_sh,
+        t_panels={},
+        enforce_short_gate=True,
+    )
+    assert res_missing_t == "hft-short-gate:MISSING_RECENT_TRADE"
+
 
 def test_dec23_power_and_jev_breakeven_math() -> None:
     res = compute_dec23_and_jev_breakeven([0.0, 100.0, -100.0, 50.0, -50.0], gross_bps=0.0, round_trip_cost_bps=6.0)
@@ -352,7 +379,8 @@ def test_hft_5s_rejection_still_evaluates_next_rolling_minute() -> None:
     def _put_q(sym: str, sig_m: int, bid: float, ask: float, bsz: int = 500, asz: int = 500) -> None:
         dec_ms = open_ms + (sig_m + 1) * 60_000
         for off in (2_000, 20_000):
-            b_ms = ((dec_ms + off) // 5_000) * 5_000
+            # Completed 5s bucket (bucket_start_ms + 5_000 <= target_ms)
+            b_ms = (((dec_ms + off) - 5_000) // 5_000) * 5_000
             q_panels.setdefault((sym, ds), {})[b_ms] = HftQuoteBucket5s(
                 symbol=sym,
                 bucket_start_ms=b_ms,
@@ -383,15 +411,172 @@ def test_hft_5s_rejection_still_evaluates_next_rolling_minute() -> None:
         c45 = sess.bars_by_sym[sym][45].close
         # Wide 20bp spread at m=45 -> must reject.
         _put_q(sym, 45, c45 * 0.9990, c45 * 1.0010)
-        # Tight 2bp spread at m=60 and later rolling windows -> must evaluate and fill m=60 with zero missing quotes.
-        for sm in range(60, 329, 15):
+        # Tight 2bp spread at every minute from m=60 onward so entries and exits have completed 5s quotes.
+        for sm in range(60, 389):
             cm = sess.bars_by_sym[sym][sm].close
             _put_q(sym, sm, cm * 0.9999, cm * 1.0001)
 
     out = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", include_opening=False, q_panels=q_panels, t_panels=t_panels)
     assert out.rejections.get("hft-wide-spread", 0) >= 1
     assert out.rejections.get("hft-missing-anchor-quote", 0) == 0
+    assert out.hft_unpriced_exits == 0
+    assert out.incomplete_sessions == ()
     assert any(t.signal_minute == 60 for t in out.trades)
+
+
+def test_post_stop_cooldown_and_preserved_stop_price() -> None:
+    """Stop exits trigger session-long same-side cooldown and planner stop_price is preserved."""
+    sessions = _make_synthetic_sessions(n_days=1)
+    sess = sessions[0]
+    qbars = sess.bars_by_sym["QQQ"]
+    # Detect direction at m=45 so the synthetic gap and stop shock match the actual signal side.
+    side = 1 if qbars[45].close > qbars[15].close else -1
+    side_str = "LONG" if side == 1 else "SHORT"
+    new_syms: dict[str, dict[int, MinuteBar]] = {}
+    for sym, bmap in sess.bars_by_sym.items():
+        nb: dict[int, MinuteBar] = {}
+        c45 = bmap[45].close
+        for m, bar in bmap.items():
+            if m == 46:
+                # Gap fill +1% in trade direction: planner stop must remain anchored to c45, NOT ent_px.
+                gap = c45 * (1.0 + side * 0.01)
+                nb[m] = MinuteBar(
+                    open=gap,
+                    high=gap * 1.001,
+                    low=gap * 0.999,
+                    close=gap,
+                    volume=50_000.0,
+                    vwap=gap,
+                )
+            elif m == 47:
+                # Open between entry and preserved stop (1-side*1%), wick past stop (1-side*2%).
+                op = c45 * (1.0 - side * 0.010)
+                ext = c45 * (1.0 - side * 0.020)
+                nb[m] = MinuteBar(
+                    open=op,
+                    high=max(op, ext),
+                    low=min(op, ext),
+                    close=op,
+                    volume=50_000.0,
+                    vwap=op,
+                )
+            else:
+                nb[m] = bar
+        new_syms[sym] = nb
+    mod = [XenonSessionData(date=sess.date, total_minutes=sess.total_minutes, bars_by_sym=new_syms)]
+    out = replay_arm_1m(mod, "A2_ROLLING_CURRENT", include_opening=False)
+    stopped = [t for t in out.trades if t.exit_reason == "STOP" and t.signal_minute == 45]
+    assert len(stopped) >= 1
+    for t in stopped:
+        c45 = sess.bars_by_sym[t.symbol][45].close
+        expected_stop = round(c45 * (1.0 - side * 0.015), 4)
+        assert math.isclose(t.exit_price, expected_stop, abs_tol=1e-2)
+        assert t.side == side_str
+    # Ensure no symbol re-entered the exact same side after stopping out.
+    stopped_keys: set[tuple[str, str]] = set()
+    for t in sorted(out.trades, key=lambda x: (x.entry_minute, x.symbol)):
+        assert (t.symbol, t.side) not in stopped_keys
+        if t.exit_reason == "STOP":
+            stopped_keys.add((t.symbol, t.side))
+    assert out.rejections.get("post-stop-cooldown", 0) >= 1
+
+    # Filling across planner stop (5% adverse gap) must reject with invalid-bracket.
+    bad_syms: dict[str, dict[int, MinuteBar]] = {}
+    for sym, bmap in sess.bars_by_sym.items():
+        nb = dict(bmap)
+        c45 = bmap[45].close
+        px_bad = c45 * (1.0 - side * 0.05)
+        nb[46] = MinuteBar(
+            open=px_bad,
+            high=px_bad * 1.005,
+            low=px_bad * 0.995,
+            close=px_bad,
+            volume=50_000.0,
+            vwap=px_bad,
+        )
+        bad_syms[sym] = nb
+    bad_out = replay_arm_1m(
+        [XenonSessionData(date=sess.date, total_minutes=sess.total_minutes, bars_by_sym=bad_syms)],
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+    )
+    assert bad_out.rejections.get("invalid-bracket", 0) >= 1
+
+
+def test_incomplete_session_unclosed_position_and_gate_fail_closed() -> None:
+    """Missing exit bars leave open_pos non-empty, mark session incomplete, and fail challenger gate."""
+    sessions = _make_synthetic_sessions(n_days=2)
+    sess = sessions[0]
+    truncated_syms = {sym: {m: b for m, b in bmap.items() if m <= 50} for sym, bmap in sess.bars_by_sym.items()}
+    trunc = [XenonSessionData(date=sess.date, total_minutes=sess.total_minutes, bars_by_sym=truncated_syms)]
+    out = replay_arm_1m(trunc, "A2_ROLLING_CURRENT", include_opening=False)
+    assert out.incomplete_sessions == (sess.date,)
+    assert out.rejections.get("unclosed-position-at-session-end", 0) >= 1
+    assert out.p2_session_returns == {}
+
+    # Fail-closed gate check when any panel has incompleteSessionsCount > 0.
+    fake_arm_ok = {
+        "incompleteSessionsCount": 0,
+        "costSurface": {
+            "0bp": {"netUsd": 100.0},
+            "3bp": {"netUsd": 100.0, "exTop5Usd": 50.0},
+            "5bp": {"netUsd": 100.0},
+        },
+        "incrementalVsA0At3bp": {"totalUsd": 10.0, "ci95LowUsd": 1.0, "pairedBlockSignFlipP": 0.01},
+        "dsrAt3bp": 0.99,
+    }
+    fake_arm_bad = {**fake_arm_ok, "incompleteSessionsCount": 1}
+    fake_metrics = {
+        "panels": {
+            "DEV_SIP_1M_2024_2025": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
+            "OOS_SIP_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_bad}},
+            "OOS_IEX_1M_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
+            "OOS_HFT_5S_2026": {"arms": {"A0_RETIRE_OFF": fake_arm_ok, "A5_NOISE_AREA_QQQ_K15": fake_arm_ok}},
+        }
+    }
+    verdict, gates = evaluate_challenger_gates(fake_metrics)
+    assert gates["zero_incomplete_sessions"] is False
+    assert verdict == "NO_PROMOTION"
+
+
+def test_single_order_per_decision_and_session_clustered_ic() -> None:
+    sessions = _make_synthetic_sessions(n_days=28)
+    multi = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=False)
+    single = replay_arm_1m(sessions, "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    # Multi-leg opens >1 leg per decision window; single-order admits at most 1.
+    per_decision_single: dict[tuple[str, int], int] = {}
+    for t in single.trades:
+        k = (t.session_date, t.signal_minute)
+        per_decision_single[k] = per_decision_single.get(k, 0) + 1
+    assert per_decision_single
+    assert max(per_decision_single.values()) == 1
+    assert len(multi.trades) > len(single.trades)
+
+    ic_rows = compute_signal_ic(sessions)
+    assert ic_rows
+    for row in ic_rows:
+        assert "nSessions" in row
+        assert "sessionClusteredTStat" in row
+        assert row["nSessions"] <= row["n"]
+        assert row["tStat"] == row["sessionClusteredTStat"]
+
+
+def test_historical_fees_and_5m_fixed_early_close_guard() -> None:
+    # Pre-2024 historical schedules have zero CAT charge.
+    f_2016 = calculate_historical_regulatory_fees(1_000, 100_000.0, 100_000.0, 1, "2016-01-10")
+    assert math.isclose(f_2016, 100_000.0 * (0.184 / 10_000.0) + 1_000 * 0.000119, rel_tol=1e-9)
+    f_2022 = calculate_historical_regulatory_fees(1_000, 100_000.0, 100_000.0, 1, "2022-06-01")
+    assert math.isclose(f_2022, 100_000.0 * (0.229 / 10_000.0) + 1_000 * 0.000130, rel_tol=1e-9)
+    f_2023 = calculate_historical_regulatory_fees(1_000, 100_000.0, 100_000.0, 1, "2023-03-01")
+    assert math.isclose(f_2023, 100_000.0 * (0.080 / 10_000.0) + 1_000 * 0.000145, rel_tol=1e-9)
+    with pytest.raises(ValueError, match="Unsupported historical fee date"):
+        calculate_historical_regulatory_fees(100, 10_000.0, 10_000.0, 1, "2015-12-31")
+
+    # Early-close 210m session must be skipped by fixed 5m variant (flatten_m=205, 180 >= 205-30=175).
+    early = _make_synthetic_sessions(n_days=2, total_minutes=210)
+    res_fixed = replay_5m_standalone(early, variant="fixed")
+    assert res_fixed["trades"] == 0
+    assert res_fixed["incompleteSessionsCount"] == 0
 
 
 def test_a3_transitions_out_of_insufficient_evidence_after_20_sessions() -> None:
@@ -411,6 +596,11 @@ def test_synthetic_panel_determinism_and_schema(tmp_path: Path) -> None:
     p2 = summarize_panel("SYNTH_TEST", sessions, run_loso=True)
     assert json.dumps(p1, sort_keys=True) == json.dumps(p2, sort_keys=True)
     assert set(p1["arms"].keys()) == set(ARM_NAMES)
+    assert set(p1["singleOrderPerDecisionComparison"].keys()) == {
+        "A0_RETIRE_OFF",
+        "A2_ROLLING_CURRENT",
+        "A5_NOISE_AREA_QQQ_K15",
+    }
     assert "dec23AndJevBreakEven" in p1
     assert "rollingDecomposition" in p1
     assert "signalIc" in p1
