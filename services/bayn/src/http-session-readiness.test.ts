@@ -267,12 +267,64 @@ test.each(['2026-10-01T13:20:00.000Z', '2026-10-01T13:30:00.000Z'])(
     expect(executionSessionPreflightReady(state)).toBe(true)
     const blocked: RuntimeState = {
       ...state,
-      broker: { ...state.broker, readAvailable: false, observationFailure: 'CASH_FEES_PENDING' },
+      broker: { ...state.broker, accountBound: true, readAvailable: false, observationFailure: 'CASH_FEES_PENDING' },
     }
     expect(executionSessionPreflightReady(blocked)).toBe(false)
     expectSession(blocked, 'BLOCKED', false)
   },
 )
+
+test('kill switch, unbound broker, and dependency outages take precedence over cash fee waits', () => {
+  const state = sessionState('2026-10-01T13:20:00.000Z')
+  if (state.broker === null || state.cycle.authority === null) throw new Error('Missing fixture')
+  const feeWaitBroker = {
+    ...state.broker,
+    accountBound: true,
+    readAvailable: false,
+    observationFailure: 'CASH_FEES_PENDING' as const,
+  }
+  expectSession(
+    {
+      ...state,
+      broker: feeWaitBroker,
+      cycle: { ...state.cycle, authority: { ...state.cycle.authority, kill: KillState.Active } },
+    },
+    'RECOVERY_ONLY',
+    false,
+  )
+  expectSession(
+    {
+      ...state,
+      broker: { ...feeWaitBroker, accountBound: false },
+    },
+    'UNAVAILABLE',
+    false,
+  )
+  expectSession(
+    {
+      ...state,
+      broker: feeWaitBroker,
+      health: {
+        ...state.health,
+        dependencies: {
+          ...state.health.dependencies,
+          postgresql: { status: 'UNAVAILABLE', checkedAt: state.health.checkedAt, error: 'db down' },
+        },
+      },
+    },
+    'UNAVAILABLE',
+    false,
+  )
+  expectSession(
+    {
+      ...state,
+      broker: feeWaitBroker,
+      cycle: { ...state.cycle, condition: CycleOperationsCondition.Unknown },
+    },
+    'UNAVAILABLE',
+    false,
+  )
+})
 
 test.each([
   ['2026-10-01T13:30:00.000Z', 'WARMUP', true],
