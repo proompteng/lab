@@ -1013,6 +1013,15 @@ describe('durable AgentRun recovery orchestration', () => {
       },
     )
     expect(fx.applyStatus).toHaveBeenCalledTimes(1)
+
+    // Normal NeedsReconciliation commit patches ttlSecondsAfterFinished onto the failed Job.
+    const fxTtl = makeRecoveryFixture()
+    const ttlStore = typeof store === 'function' ? store(fxTtl.specHash) : store
+    expect(await reconcileExecution(fxTtl.kube, ['agents'], id, invocationId, { checkpointStore: ttlStore })).toEqual({
+      kind: 'NeedsReconciliation',
+      reason: expectedReason,
+    })
+    expect((fxTtl.jobs.get('example-job')?.spec as Record<string, unknown>)?.ttlSecondsAfterFinished).toBeGreaterThan(0)
   })
 
   it('transitions to NeedsReconciliation when stop proof is unavailable, retry budget is exhausted, or workspace PVC is broken', async () => {

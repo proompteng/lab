@@ -153,13 +153,13 @@ spec:
               memory: 1536Mi
           startupProbe:
             httpGet:
-              path: /
+              path: /up
               port: http
             periodSeconds: 5
             failureThreshold: 60
           readinessProbe:
             httpGet:
-              path: /
+              path: /up
               port: http
             periodSeconds: 10
             timeoutSeconds: 5

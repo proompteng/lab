@@ -945,7 +945,7 @@ const buildAgentRunnerSpec = (
 }
 
 export const applyJobTtlAfterStatus = async (
-  kube: ReturnType<typeof createKubernetesClient>,
+  kube: Pick<ReturnType<typeof createKubernetesClient>, 'patch'>,
   job: Record<string, unknown>,
   namespace: string,
   runtimeConfig: Record<string, unknown>,

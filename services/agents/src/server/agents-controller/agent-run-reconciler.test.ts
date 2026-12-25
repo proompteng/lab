@@ -1349,6 +1349,75 @@ describe('agents controller agent-run reconciler', () => {
       }),
     )
     expect(applyJobTtlAfterStatus).toHaveBeenCalledTimes(1)
+
+    // 3. Interrupted turn -> NeedsReconciliation + TTL applied so the failed Job does not linger forever.
+    const needsReconSetStatus = vi.fn(async () => undefined)
+    const needsReconApplyTtl = vi.fn(async () => undefined)
+    const needsReconReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: needsReconSetStatus,
+        applyJobTtlAfterStatus: needsReconApplyTtl,
+        isJobFailed: () => true,
+      }),
+    )
+    const interruptedJob = {
+      metadata: { name: 'durable-fail-class-job', namespace: 'agents', uid: 'job-uid-1' },
+      status: {
+        failed: 1,
+        conditions: [
+          {
+            type: 'Failed',
+            status: 'True',
+            reason: 'PodFailurePolicy',
+            message: 'Container agent-runner failed with exit code 1 matching FailJob rule at index 1',
+          },
+        ],
+      },
+    }
+    const interruptedRunnerStatusJson = JSON.stringify({
+      status: 'failed',
+      exitCode: 1,
+      provider: 'agy-ultra',
+      adapter: 'agy-cli',
+      reconciliationReason: 'unresolved_tool_calls',
+      error: 'Native agy-cli session has 1 unresolved tool call(s); refusing to repeat unknown writes',
+    })
+    const interruptedPod = {
+      metadata: {
+        name: 'durable-fail-class-job-pod-2',
+        uid: 'pod-uid-2',
+        labels: { 'job-name': 'durable-fail-class-job', 'agents.proompteng.ai/run-uid': runUid },
+        ownerReferences: [{ kind: 'Job', name: 'durable-fail-class-job', uid: 'job-uid-1' }],
+      },
+      status: {
+        phase: 'Failed',
+        containerStatuses: [
+          {
+            name: 'agent-runner',
+            state: { terminated: { exitCode: 1, reason: 'Error', message: interruptedRunnerStatusJson } },
+          },
+        ],
+      },
+    }
+    const interruptedRun = structuredClone(baseRun)
+    await reconcileRun(
+      needsReconReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? interruptedJob : null)),
+        list: vi.fn(async () => ({ items: [interruptedPod] })),
+        logs: vi.fn(async () => ''),
+      },
+      interruptedRun,
+    )
+    expect(needsReconSetStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      interruptedRun,
+      expect.objectContaining({
+        phase: DURABLE_NEEDS_RECONCILIATION_PHASE,
+        reason: 'InterruptedTurnNeedsReconciliation',
+      }),
+    )
+    expect(needsReconApplyTtl).toHaveBeenCalledTimes(1)
   })
 
   it('orchestrates full end-to-end replacement recovery across controller and Restate, survives lost replacement ACK, and preserves NeedsReconciliation/cancellation', async () => {

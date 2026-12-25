@@ -4,7 +4,12 @@ import { reconcileSwarmDurableActivation } from '../../swarm/durable'
 import { SWARM_LABEL } from '../../swarm/schema'
 import { deriveStandardConditionUpdates, normalizeConditions, upsertCondition } from '../agents-controller/conditions'
 import { hashAgentRunImmutableSpec } from '../agents-controller/immutable-spec'
-import { getJobAcceptanceSpecHash, isJobOwnedByAgentRun, makeName } from '../agents-controller/job-runtime'
+import {
+  applyJobTtlAfterStatus,
+  getJobAcceptanceSpecHash,
+  isJobOwnedByAgentRun,
+  makeName,
+} from '../agents-controller/job-runtime'
 import { parseRunnerTerminalStatus, runnerStatusForAgentRunStatus } from '../agents-controller/runner-status'
 import {
   WORKFLOW_INPUT_DIGEST_ANNOTATION,
@@ -288,6 +293,30 @@ const commitAgentRunStatus = async (
   }
 }
 
+const applyDurableFinishedJobTtl = async (
+  kube: DurableExecutionKubeClient,
+  run: Record<string, unknown>,
+  ref: Record<string, unknown>,
+  job: Record<string, unknown> | null | undefined,
+) => {
+  if (!job || (!isDurableJobFailed(job) && !isDurableJobComplete(job))) return
+  const jobNamespace = asString(ref.namespace) ?? asString(readNested(run, ['metadata', 'namespace'])) ?? ''
+  if (!jobNamespace) return
+  const runtimeConfig = asRecord(readNested(run, ['spec', 'runtime', 'config'])) ?? {}
+  try {
+    await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!/\b404\b|not\s*found/i.test(message)) {
+      console.warn('[agents] durable finished job ttl patch failed', {
+        job: asString(readNested(job, ['metadata', 'name'])) ?? 'unknown',
+        namespace: jobNamespace,
+        error: message,
+      })
+    }
+  }
+}
+
 const commitNeedsReconciliation = async (
   kube: DurableExecutionKubeClient,
   run: Record<string, unknown>,
@@ -297,6 +326,7 @@ const commitNeedsReconciliation = async (
   message: string,
   nowIso: () => string,
   runnerStatus?: ReturnType<typeof parseRunnerTerminalStatus>,
+  job?: Record<string, unknown> | null,
 ): Promise<DurableExecutionOutcome> => {
   let conditions = normalizeConditions(status.conditions, nowIso)
   conditions = upsertCondition(
@@ -330,6 +360,7 @@ const commitNeedsReconciliation = async (
     nowIso,
   )
   if (committed === 'conflict') return 1000
+  await applyDurableFinishedJobTtl(kube, run, ref, job)
   return { kind: 'NeedsReconciliation', reason }
 }
 
@@ -346,6 +377,7 @@ const commitTerminalOutcome = async (
     runnerStatus?: ReturnType<typeof parseRunnerTerminalStatus>
   },
   nowIso: () => string,
+  job?: Record<string, unknown> | null,
 ): Promise<DurableExecutionOutcome> => {
   let conditions = normalizeConditions(status.conditions, nowIso)
   conditions = upsertCondition(
@@ -383,6 +415,7 @@ const commitTerminalOutcome = async (
     nowIso,
   )
   if (committed === 'conflict') return 1000
+  await applyDurableFinishedJobTtl(kube, run, ref, job)
   return input.phase
 }
 
@@ -440,6 +473,7 @@ const reconcileRecovery = async ({
       classification.message,
       nowIso,
       classification.runnerStatus,
+      job,
     )
   }
 
@@ -457,6 +491,7 @@ const reconcileRecovery = async ({
         runnerStatus: classification.runnerStatus,
       },
       nowIso,
+      job,
     )
   }
 
@@ -471,7 +506,17 @@ const reconcileRecovery = async ({
   )
   if (stopProof.status === 'pending') return 2000
   if (stopProof.status === 'unproven') {
-    return commitNeedsReconciliation(kube, run, status, ref, 'StopProofUnavailable', stopProof.message, nowIso)
+    return commitNeedsReconciliation(
+      kube,
+      run,
+      status,
+      ref,
+      'StopProofUnavailable',
+      stopProof.message,
+      nowIso,
+      undefined,
+      job,
+    )
   }
 
   let maxRecoveryAttempts: number
@@ -486,6 +531,8 @@ const reconcileRecovery = async ({
       'CheckpointInputConflict',
       error instanceof Error ? error.message : String(error),
       nowIso,
+      undefined,
+      job,
     )
   }
   const usedRecoveries = attemptGeneration - 1
@@ -498,6 +545,8 @@ const reconcileRecovery = async ({
       'RecoveryBudgetExhausted',
       `Durable recovery retry budget exhausted (${usedRecoveries}/${maxRecoveryAttempts}) after ${classification.reason}`,
       nowIso,
+      undefined,
+      job,
     )
   }
 
@@ -515,6 +564,8 @@ const reconcileRecovery = async ({
       'WorkspaceBindingBroken',
       error instanceof Error ? error.message : String(error),
       nowIso,
+      undefined,
+      job,
     )
   }
 
@@ -527,6 +578,8 @@ const reconcileRecovery = async ({
       'NoCommittedCheckpoint',
       'No durable checkpoint store is wired; cannot resume without a committed checkpoint',
       nowIso,
+      undefined,
+      job,
     )
   }
 
@@ -552,6 +605,7 @@ const reconcileRecovery = async ({
         message: inspection.message ?? `Provider reported terminal failure: ${inspection.reason}`,
       },
       nowIso,
+      job,
     )
   }
   if (inspection.kind === 'interrupted_turn') {
@@ -563,10 +617,22 @@ const reconcileRecovery = async ({
       'InterruptedTurnNeedsReconciliation',
       inspection.reason,
       nowIso,
+      undefined,
+      job,
     )
   }
   if (inspection.kind === 'unknown_write_outcome') {
-    return commitNeedsReconciliation(kube, run, status, ref, 'UnknownWriteOutcome', inspection.reason, nowIso)
+    return commitNeedsReconciliation(
+      kube,
+      run,
+      status,
+      ref,
+      'UnknownWriteOutcome',
+      inspection.reason,
+      nowIso,
+      undefined,
+      job,
+    )
   }
   if (inspection.kind === 'conflict') {
     return commitNeedsReconciliation(
@@ -577,6 +643,8 @@ const reconcileRecovery = async ({
       'CheckpointInputConflict',
       inspection.message ?? inspection.reason,
       nowIso,
+      undefined,
+      job,
     )
   }
   if (inspection.kind === 'none') {
@@ -588,6 +656,8 @@ const reconcileRecovery = async ({
       'NoCommittedCheckpoint',
       'Infrastructure loss occurred with no committed checkpoint available to resume',
       nowIso,
+      undefined,
+      job,
     )
   }
 
@@ -601,7 +671,17 @@ const reconcileRecovery = async ({
     currentResumeCheckpointId,
   })
   if (!validated.ok) {
-    return commitNeedsReconciliation(kube, run, status, ref, validated.reason, validated.message, nowIso)
+    return commitNeedsReconciliation(
+      kube,
+      run,
+      status,
+      ref,
+      validated.reason,
+      validated.message,
+      nowIso,
+      undefined,
+      job,
+    )
   }
 
   if (checkpointStore.verifyResultBody) {
@@ -620,6 +700,8 @@ const reconcileRecovery = async ({
         'CheckpointBodyMissing',
         'Committed checkpoint receipt cannot resume because its result body is missing or failed digest verification',
         nowIso,
+        undefined,
+        job,
       )
     }
   }
@@ -656,6 +738,8 @@ const reconcileRecovery = async ({
       'AttemptFenceConflict',
       fenceResult.ok ? 'Checkpoint store returned a mismatched attempt generation fence' : fenceResult.message,
       nowIso,
+      undefined,
+      job,
     )
   }
 

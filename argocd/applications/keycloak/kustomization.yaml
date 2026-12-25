@@ -24,6 +24,9 @@ resources:
   - tengri
 configMapGenerator:
   - name: keycloak-tengri-login-theme
+    options:
+      annotations:
+        argocd.argoproj.io/sync-options: ServerSideApply=true
     files:
       - theme.properties=tengri/theme/login/theme.properties
       - webauthnRegister.js=tengri/theme/login/resources/js/webauthnRegister.js
@@ -38,6 +41,9 @@ configMapGenerator:
       - OFL.txt=tengri/theme/login/resources/fonts/OFL.txt
       - pictogrammers-LICENSE.txt=tengri/theme/login/resources/img/pictogrammers-LICENSE.txt
   - name: keycloak-proompteng-login-theme
+    options:
+      annotations:
+        argocd.argoproj.io/sync-options: ServerSideApply=true
     files:
       - theme.properties=proompteng/theme/login/theme.properties
       - template.ftl=proompteng/theme/login/template.ftl

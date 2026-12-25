@@ -20,6 +20,7 @@ resources:
   - jangar-audit-ro-db-sealedsecret.yaml
   - auto-ontology-db-networkpolicy.yaml
   - postgres-scheduled-backup.yaml
+  - openwebui-redis-config.yaml
   - openwebui-redis.yaml
   - openwebui-secret-key-sealedsecret.yaml
   - openwebui-agents-shell-oauth-sealedsecret.yaml

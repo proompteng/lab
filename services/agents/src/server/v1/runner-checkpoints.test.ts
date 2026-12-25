@@ -493,7 +493,13 @@ describe('durable runner checkpoint transport & recovery wiring', () => {
       },
       list: async () => ({ items: [failedPod] }),
       logs: async () => '',
-      patch: async (_kind: string, _name: string, _ns: string, body: Record<string, unknown>) => {
+      patch: async (kind: string, _name: string, _ns: string, body: Record<string, unknown>) => {
+        if (kind === 'job') {
+          if (body.spec && typeof body.spec === 'object') {
+            Object.assign(failedJob.spec, body.spec)
+          }
+          return failedJob
+        }
         storedRun = { ...storedRun, status: body.status }
         return storedRun
       },
@@ -521,5 +527,6 @@ describe('durable runner checkpoint transport & recovery wiring', () => {
     expect(((storedRun.status as Record<string, unknown>).runner as Record<string, unknown>).reconciliationReason).toBe(
       'unresolved_tool_calls',
     )
+    expect((failedJob.spec as Record<string, unknown>).ttlSecondsAfterFinished).toBeGreaterThan(0)
   })
 })
