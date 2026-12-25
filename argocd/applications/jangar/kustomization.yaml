@@ -12,6 +12,7 @@ resources:
   - discord-codex-bot-sealedsecret.yaml
   - discord-success-channel-sealedsecret.yaml
   - app-tailscale-service.yaml
+  - tailscale-ingress.yaml
   - ingressroute-jangar-k8s-private.yaml
   - ingressroute-openwebui-k8s-private.yaml
   - postgres-upgrade-final-backup.yaml
