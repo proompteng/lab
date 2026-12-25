@@ -186,11 +186,15 @@
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:mcp-confidential/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell-openwebui/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell/callback",
+        "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:mcp-confidential/callback",
         "https://agent.meta.ai/api/hatch/oauth/callback"
       ],
       "webOrigins": [
         "https://chatgpt.com",
         "https://openwebui.k8s.proompteng.ai",
+        "https://openwebui.ide-newton.ts.net",
         "https://agent.meta.ai"
       ],
       "pkceRequired": false,
@@ -282,6 +286,7 @@
         "*.github.com",
         "*.github.dev",
         "*.proompteng.ai",
+        "*.ide-newton.ts.net",
         "*.modelcontextprotocol.io",
         "*.meta.ai",
         "*.meta.com",
