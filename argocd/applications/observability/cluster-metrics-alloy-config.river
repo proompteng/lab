@@ -1256,7 +1256,7 @@ prometheus.relabel "scheduled_job_metrics" {
 	rule {
 		action        = "keep"
 		source_labels = ["__name__", "namespace", "cronjob", "job_name"]
-		regex         = "kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+"
+		regex         = "kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+|kube_job_(owner|status_start_time|status_succeeded);bayn;;bayn-jev-rehearsal-[0-9]+"
 	}
 }
 

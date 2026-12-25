@@ -5,6 +5,7 @@ import { canonicalHashV1Result } from '../hash'
 import { hashLedgerPlanResult, type LedgerPlan } from '../ledger-plan'
 import { PositiveMicrosSchema, UnsignedMicrosSchema } from '../execution/contracts'
 import { Sha256Schema, StrictNonEmptyStringSchema, UtcInstantSchema, UtcOrderTimestampSchema } from '../schemas'
+import { accountTradingDate } from '../time'
 import { brokerFeeLedgerPlan, coinFeeLedgerPlan } from './domain'
 
 export const FeeReadEvidenceSchema = Schema.Struct({
@@ -221,13 +222,6 @@ export const verifyBrokerFeeRecord = (
     }
   })
 
-const feeDateFormatter = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
-
 export const brokerFeePredatesOpeningCash = (
   fee: {
     readonly date: string
@@ -240,5 +234,5 @@ export const brokerFeePredatesOpeningCash = (
   const crypto = fee.cryptoCashFee === true || fee.coinDebit !== undefined
   if (crypto && fee.sourceCreatedAt !== undefined)
     return fee.sourceCreatedAt < `${openingObservedAt.slice(0, -1)}000000Z`
-  return fee.date < (crypto ? openingObservedAt.slice(0, 10) : feeDateFormatter.format(new Date(openingObservedAt)))
+  return fee.date < (crypto ? openingObservedAt.slice(0, 10) : accountTradingDate(openingObservedAt))
 }

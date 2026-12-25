@@ -26,10 +26,49 @@ const imageJobs = ['image', 'research-image', 'broker-feed-image']
 
 test('one cohort publisher prepares all indexes without weakening terminal or discovery gates', () => {
   const cohort = workflow.jobs['publish-cohort']
-  expect(cohort.needs).toEqual(['validation', 'broker-feed-validation', ...imageJobs])
+  expect(cohort.needs).toEqual(['changes', 'validation', 'broker-feed-validation', ...imageJobs])
   expect(cohort['runs-on']).toBe('arc-amd64')
   expect(cohort['timeout-minutes']).toBe(15)
   expect(cohort.env).toEqual({ KARGO_TAG: 'kargo-sha-${{ github.sha }}-run-${{ github.run_id }}' })
+  const cohortIfExpression = String(cohort.if).replace(/\bneeds\.([a-z0-9-]+)\b/g, "needs['$1']")
+  const evaluateCohortIf = (
+    overrides: Partial<{
+      failure: boolean
+      cancelled: boolean
+      image: string
+      brokerFeed: string
+      validation: string
+      brokerFeedValidation: string
+      imageResult: string
+      researchResult: string
+      brokerFeedImageResult: string
+    }> = {},
+  ) =>
+    Boolean(
+      runInNewContext(cohortIfExpression, {
+        failure: () => overrides.failure ?? false,
+        cancelled: () => overrides.cancelled ?? false,
+        needs: {
+          changes: { outputs: { image: overrides.image ?? 'true', broker_feed: overrides.brokerFeed ?? 'true' } },
+          validation: { result: overrides.validation ?? 'success' },
+          'broker-feed-validation': { result: overrides.brokerFeedValidation ?? 'success' },
+          image: { result: overrides.imageResult ?? 'success' },
+          'research-image': { result: overrides.researchResult ?? 'success' },
+          'broker-feed-image': { result: overrides.brokerFeedImageResult ?? 'success' },
+        },
+      }),
+    )
+  expect(evaluateCohortIf()).toBe(true)
+  expect(evaluateCohortIf({ brokerFeed: 'false', brokerFeedValidation: 'skipped' })).toBe(true)
+  expect(evaluateCohortIf({ brokerFeed: 'true', brokerFeedValidation: 'skipped' })).toBe(false)
+  expect(evaluateCohortIf({ brokerFeedValidation: 'failure' })).toBe(false)
+  expect(evaluateCohortIf({ validation: 'failure' })).toBe(false)
+  expect(evaluateCohortIf({ imageResult: 'failure' })).toBe(false)
+  expect(evaluateCohortIf({ researchResult: 'failure' })).toBe(false)
+  expect(evaluateCohortIf({ brokerFeedImageResult: 'failure' })).toBe(false)
+  expect(evaluateCohortIf({ image: 'false' })).toBe(false)
+  expect(evaluateCohortIf({ failure: true })).toBe(false)
+  expect(evaluateCohortIf({ cancelled: true })).toBe(false)
   const prepareIndex = steps.findIndex((step: { id?: string }) => step.id === 'indexes')
   const preparation = steps[prepareIndex]
   expect(preparation.run).toBe('bun run packages/scripts/src/bayn/prepare-image-cohort.ts')
@@ -59,7 +98,8 @@ test('one cohort publisher prepares all indexes without weakening terminal or di
   }
   expect(verification.env).toEqual(outputs)
   expect(discovery.env).toEqual(outputs)
-  for (const gate of [cohort, preparation, verification, artifact, sourceGuard, discovery]) {
+  expect(cohort['continue-on-error']).toBeUndefined()
+  for (const gate of [preparation, verification, artifact, sourceGuard, discovery]) {
     expect(gate.if).toBeUndefined()
     expect(gate['continue-on-error']).toBeUndefined()
   }
@@ -68,7 +108,7 @@ test('one cohort publisher prepares all indexes without weakening terminal or di
 test('native image jobs prepare only platform tags', () => {
   expect(workflow.jobs['broker-feed-validation']).toEqual({
     needs: 'changes',
-    if: "needs.changes.outputs.image == 'true'",
+    if: "needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'",
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
   for (const member of imageJobs) {

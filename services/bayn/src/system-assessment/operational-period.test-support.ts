@@ -2,7 +2,7 @@ import { Result, Schema } from 'effect'
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { makeStrategyProtocolHashResult } from '../contracts'
-import { jevBehaviorHash } from '../jev/protocol'
+import { JevProtocolSchema, jevBehaviorHash } from '../jev/protocol'
 import { Authority, makeResearchCapitalGrantGenerationResult } from '../execution/contracts'
 import {
   makeResearchCapitalActivationRequest,
@@ -94,17 +94,7 @@ export const operationalRegistrationFixture = (
   if (sourceConfiguration.schemaVersion !== 'bayn.qualification-runtime.v1')
     throw new Error('Operational fixture must start from its retained financial registration')
   const { schemaVersion: _version, cyclePollIntervalMs: _poll, ...common } = sourceConfiguration
-  const configuration = [
-    'bayn.jev.protocol.v40',
-    'bayn.jev.protocol.v41',
-    'bayn.jev.protocol.v42',
-    'bayn.jev.protocol.v43',
-    'bayn.jev.protocol.v44',
-    'bayn.jev.protocol.v45',
-    'bayn.jev.protocol.v46',
-    'bayn.jev.protocol.v47',
-    'bayn.jev.protocol.v49',
-  ].includes(sourceConfiguration.protocol.schemaVersion)
+  const configuration = Schema.is(JevProtocolSchema.fields.schemaVersion)(sourceConfiguration.protocol.schemaVersion)
     ? {
         ...common,
         schemaVersion: 'bayn.qualification-runtime.v2' as const,

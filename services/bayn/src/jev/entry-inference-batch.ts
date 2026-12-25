@@ -3,19 +3,21 @@ import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { utcInstantFromEpochMillis } from '../time'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { JevClient, type JevError } from './client'
 import { decodeJevResponse, JevFailure, JevResponseSchema } from './contract'
 import {
   deriveEntryHandoffDisposition,
   EntryInferenceError,
   EntryInferenceJournal,
+  type CurrentEntryHandoff,
   type EntryHandoff,
   type EntryInferenceClaim,
   type EntryInferenceCompletion,
   type EntryStageTransition,
 } from './entry-inference'
 import { logCommittedEntryHandoff } from './entry-inference-diagnostics'
+import { authenticateEntryInferenceCompletion } from './entry-inference-evidence'
 import { makeStagedTerminalReceipt, type StagedDispatchClaim, type StagedTerminalReceipt } from './staged-checkpoint'
 
 type PreparedEntry = Effect.Success<JevDispatch['consume']>
@@ -33,8 +35,15 @@ export interface EntryInferenceEvaluationOptions {
   readonly admissionDeadlineAt?: number
 }
 
-const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) =>
-  Math.min(Date.parse(requestExpiresAt), admissionDeadlineAt ?? Date.parse(requestExpiresAt))
+const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) => {
+  const expiresAtMs = parseUtcMillis(requestExpiresAt)
+  if (expiresAtMs === undefined) return Number.NaN
+  return Math.min(expiresAtMs, admissionDeadlineAt ?? expiresAtMs)
+}
+
+const decodeRejectedResponseUsage = Schema.decodeUnknownResult(
+  Schema.Struct({ model: JevResponseSchema.fields.model, usage: JevResponseSchema.fields.usage }),
+)
 
 const parallel = <A, B, E, R>(values: readonly A[], run: (value: A) => Effect.Effect<B, E, R>) =>
   Effect.gen(function* () {
@@ -53,14 +62,15 @@ const parallel = <A, B, E, R>(values: readonly A[], run: (value: A) => Effect.Ef
 const visual = (
   work: Work,
   claim: StagedDispatchClaim,
-  request: PreparedEntry['visualRequest'],
+  request: NonNullable<PreparedEntry['visualRequest']>,
   options: EntryInferenceEvaluationOptions,
 ) =>
   Effect.gen(function* () {
     const checkedAt = yield* Clock.currentTimeMillis
-    const expires = Date.parse(work.claim.expiresAt)
+    const expires = parseUtcMillis(work.claim.expiresAt)
+    const claimedAtMs = parseUtcMillis(claim.claimedAt)
     const deadlineAt = effectiveDeadlineAt(work.claim.expiresAt, options.admissionDeadlineAt)
-    if (checkedAt < Date.parse(claim.claimedAt))
+    if (expires === undefined || !Number.isFinite(deadlineAt) || claimedAtMs === undefined || checkedAt < claimedAtMs)
       return yield* new EntryInferenceError({
         category: 'DEADLINE',
         message: 'Entry inference clock regressed after admission',
@@ -134,12 +144,7 @@ const visual = (
                 usage:
                   failure.requestHash === request.requestHash && failure.rejectedResponse !== undefined
                     ? (() => {
-                        const decoded = Schema.decodeUnknownResult(
-                          Schema.Struct({
-                            model: JevResponseSchema.fields.model,
-                            usage: JevResponseSchema.fields.usage,
-                          }),
-                        )(Redacted.value(failure.rejectedResponse))
+                        const decoded = decodeRejectedResponseUsage(Redacted.value(failure.rejectedResponse))
                         return Result.isSuccess(decoded) ? decoded.success.usage : null
                       })()
                     : null,
@@ -148,12 +153,16 @@ const visual = (
     } else {
       const received = response.success
       const responseHash = yield* Effect.fromResult(canonicalHashV1Result(received.response))
+      const receivedStartedAtMs = parseUtcMillis(received.startedAt)
+      const receivedCompletedAtMs = parseUtcMillis(received.completedAt)
       if (
         received.requestHash !== request.requestHash ||
         received.responseHash !== responseHash ||
-        Date.parse(received.startedAt) < dispatchAt ||
+        receivedStartedAtMs === undefined ||
+        receivedCompletedAtMs === undefined ||
+        receivedStartedAtMs < dispatchAt ||
         received.completedAt < received.startedAt ||
-        Date.parse(received.completedAt) > returnedAt
+        receivedCompletedAtMs > returnedAt
       )
         return yield* new EntryInferenceError({
           category: 'INPUT',
@@ -190,13 +199,28 @@ const handoff = (
   terminal: Extract<StagedTerminalReceipt, { readonly schemaVersion: 'bayn.staged-terminal-receipt.v1' }> | null,
 ) =>
   Effect.gen(function* () {
-    let disposition: EntryHandoff['disposition']
+    if (work.xenonPrepared !== null) {
+      const material = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: work.claim.requestId,
+        inputHash: work.prepared.requestHash,
+        visualRequestHash: work.xenonPrepared.chartHash,
+        recordedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+        disposition: {
+          status: 'READY' as const,
+          jevRequest: work.xenonPrepared.jevRequest,
+          jevRequestHash: work.xenonPrepared.jevRequestHash,
+        },
+      }
+      return { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
+    }
+    let disposition: CurrentEntryHandoff['disposition']
     if (terminal === null) disposition = { status: 'SOURCE_INFEASIBLE' }
     else if (terminal.outcome.status === 'FAILED')
       disposition = { status: 'VISUAL_FAILED', failure: terminal.outcome.failure }
     else {
       const derived = deriveEntryHandoffDisposition(
-        { input: work.prepared.input, chart: work.chart, visualRequest: work.visualRequest },
+        { input: work.prepared.input, chart: work.chart, visualRequest: work.visualRequest! },
         terminal.outcome.inference,
       )
       disposition = Result.isSuccess(derived)
@@ -211,7 +235,7 @@ const handoff = (
       schemaVersion: 'bayn.entry-handoff.v5' as const,
       requestId: work.claim.requestId,
       inputHash: work.prepared.requestHash,
-      visualRequestHash: work.visualRequest.requestHash,
+      visualRequestHash: work.visualRequest!.requestHash,
       recordedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
       disposition,
     }
@@ -232,18 +256,24 @@ export const evaluateClaimedEntryInferences = (
         terminalCommitted: false,
       })),
     )
+    const workByRequestId = new Map(work.map((entry) => [entry.claim.requestId, entry]))
     const commit = (transitions: readonly EntryStageTransition[]) =>
       Effect.gen(function* () {
         if (transitions.length === 0) return
         const admissions = yield* journal.recordTransitions(transitions)
+        const admissionsByRequestId = new Map(admissions.map((entry) => [entry.requestId, entry]))
+        // Record every durably committed terminal BEFORE checking dispatchAllowed so onExit
+        // never attempts to double-commit terminals from an already-committed batch.
+        for (const transition of transitions) {
+          if (transition.terminal !== null) {
+            const owner = workByRequestId.get(transition.terminal.requestId)
+            if (owner !== undefined) owner.terminalCommitted = true
+          }
+        }
         for (const transition of transitions) {
           const requestId =
             transition.terminal === null ? transition.successor.handoff.requestId : transition.terminal.requestId
-          if (transition.terminal !== null) {
-            const owner = work.find((entry) => entry.claim.requestId === requestId)
-            if (owner !== undefined) owner.terminalCommitted = true
-          }
-          if (admissions.find((entry) => entry.requestId === requestId)?.dispatchAllowed !== true)
+          if (admissionsByRequestId.get(requestId)?.dispatchAllowed !== true)
             return yield* new EntryInferenceError({
               category: 'EXISTING_HANDOFF',
               message: 'An existing stage admission cannot be dispatched again',
@@ -254,7 +284,7 @@ export const evaluateClaimedEntryInferences = (
         for (const transition of transitions) {
           if (transition.successor.kind !== 'HANDOFF') continue
           const committed = transition.successor.handoff
-          const owner = work.find((entry) => entry.claim.requestId === committed.requestId)
+          const owner = workByRequestId.get(committed.requestId)
           if (owner !== undefined)
             yield* logCommittedEntryHandoff(owner.request.cycleId, committed, owner.sourceFeasibility)
         }
@@ -278,30 +308,110 @@ export const evaluateClaimedEntryInferences = (
           yield* Deferred.await(completed)
         }),
       )
+    const deferredNonReady: {
+      readonly transition: EntryStageTransition
+      readonly completed: Deferred.Deferred<void, Effect.Error<ReturnType<typeof commit>>>
+    }[] = []
+    const flushGate = yield* Deferred.make<void>()
+    let remainingStage1 = work.length
+    let activeReadyCommits = 0
+    let nonReadyFlushing = false
+    const maybeOpenFlushGate = () => {
+      if (remainingStage1 === 0 && activeReadyCommits === 0) Deferred.doneUnsafe(flushGate, Exit.void)
+    }
+    const commitDeferredNonReady = (transition: EntryStageTransition, markStage1Done: () => void) =>
+      Effect.gen(function* () {
+        const completed = yield* Deferred.make<void, Effect.Error<ReturnType<typeof commit>>>()
+        const queued = { transition, completed }
+        deferredNonReady.push(queued)
+        markStage1Done()
+        // Wait until all Stage-1 derivations and active READY commits finish so
+        // non-READY transitions coalesce into one journal tx without delaying Stage-2.
+        yield* Deferred.await(flushGate).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              const index = deferredNonReady.indexOf(queued)
+              if (index >= 0) deferredNonReady.splice(index, 1)
+            }),
+          ),
+        )
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (!nonReadyFlushing) {
+              nonReadyFlushing = true
+              const batch = deferredNonReady.splice(0)
+              if (batch.length > 0) {
+                const result = yield* Effect.exit(commit(batch.map((entry) => entry.transition)))
+                yield* Effect.forEach(batch, (entry) => Deferred.done(entry.completed, result), { discard: true })
+              }
+            }
+            yield* Deferred.await(completed)
+          }),
+        )
+      })
     return yield* Effect.gen(function* () {
       yield* parallel(work, (entry) =>
         Effect.gen(function* () {
-          const terminal =
-            entry.visualClaim === null ? null : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
-          if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
-            const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
-            if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)
-              return yield* new EntryInferenceError({
-                category: 'INPUT',
-                message: 'Visual non-dispatch terminal was not durably acknowledged',
-              })
-            entry.terminalCommitted = true
-            return yield* new EntryInferenceError({
-              category: 'DEADLINE',
-              message:
-                terminal.outcome.reason === 'ADMISSION_EXPIRY'
-                  ? 'Entry admission expired before visual dispatch'
-                  : 'Original evidence window expired before visual dispatch',
-            })
+          let stage1Marked = false
+          const markStage1Done = () => {
+            if (stage1Marked) return
+            stage1Marked = true
+            remainingStage1--
+            maybeOpenFlushGate()
           }
-          const ready = yield* handoff(entry, terminal)
-          yield* commitReady({ terminal, successor: { kind: 'HANDOFF', handoff: ready } })
-          entry.completion = yield* evaluateHandedOffEntry(entry.claim, ready, options)
+          const ready = yield* Effect.gen(function* () {
+            const terminal =
+              entry.visualClaim === null || entry.visualRequest === null
+                ? null
+                : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
+            if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
+              const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
+              if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)
+                return yield* new EntryInferenceError({
+                  category: 'INPUT',
+                  message: 'Visual non-dispatch terminal was not durably acknowledged',
+                })
+              entry.terminalCommitted = true
+              return yield* new EntryInferenceError({
+                category: 'DEADLINE',
+                message:
+                  terminal.outcome.reason === 'ADMISSION_EXPIRY'
+                    ? 'Entry admission expired before visual dispatch'
+                    : 'Original evidence window expired before visual dispatch',
+              })
+            }
+            return { terminal, handoff: yield* handoff(entry, terminal) }
+          }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Effect.sync(markStage1Done) : Effect.void)))
+          const transition: EntryStageTransition = {
+            terminal: ready.terminal,
+            successor: { kind: 'HANDOFF', handoff: ready.handoff },
+          }
+          if (ready.handoff.disposition.status === 'READY') {
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => {
+                activeReadyCommits++
+                markStage1Done()
+              }),
+              () => commitReady(transition),
+              () =>
+                Effect.sync(() => {
+                  activeReadyCommits--
+                  maybeOpenFlushGate()
+                }),
+            )
+          } else {
+            yield* commitDeferredNonReady(transition, markStage1Done)
+          }
+          const completed = yield* evaluateHandedOffEntry(entry.claim, ready.handoff, options)
+          entry.completion = authenticateEntryInferenceCompletion(
+            {
+              requestId: entry.claim.requestId,
+              observedAt: entry.claim.observedAt,
+              expiresAt: entry.claim.expiresAt,
+              inputHash: entry.prepared.requestHash,
+            },
+            completed,
+          )
         }),
       )
       return yield* Effect.forEach(work, (entry) =>
@@ -373,9 +483,7 @@ const rejectedJevUsage = (error: JevError, expectedRequestHash: string) => {
     return null
   const raw = Redacted.value(error.rejectedResponse)
   const hash = canonicalHashV1Result(raw)
-  const metering = Schema.decodeUnknownResult(
-    Schema.Struct({ model: JevResponseSchema.fields.model, usage: JevResponseSchema.fields.usage }),
-  )(raw)
+  const metering = decodeRejectedResponseUsage(raw)
   return Result.isSuccess(hash) && hash.success === error.responseHash && Result.isSuccess(metering)
     ? metering.success.usage
     : null
@@ -387,7 +495,7 @@ const evaluateHandedOffEntry = (
   options: EntryInferenceEvaluationOptions,
 ) =>
   Effect.gen(function* () {
-    const expires = Date.parse(claim.expiresAt)
+    const expires = parseUtcMillis(claim.expiresAt)
     const deadlineAt = effectiveDeadlineAt(claim.expiresAt, options.admissionDeadlineAt)
     const omitJev = claim.input.schemaVersion === 'bayn.entry-ablation-input.v1'
     const disposition = handoff.disposition
@@ -398,7 +506,8 @@ const evaluateHandedOffEntry = (
       )
     if (disposition.status !== 'READY') return yield* completed({ status: 'NOT_REQUESTED' })
     const jevNow = yield* Clock.currentTimeMillis
-    if (jevNow < Date.parse(handoff.recordedAt))
+    const recordedAtMs = parseUtcMillis(handoff.recordedAt)
+    if (expires === undefined || !Number.isFinite(deadlineAt) || recordedAtMs === undefined || jevNow < recordedAtMs)
       return yield* new EntryInferenceError({
         category: 'DEADLINE',
         message: 'Entry inference clock regressed after the committed provider handoff',
@@ -455,14 +564,18 @@ const evaluateHandedOffEntry = (
     const responseHash = canonicalHashV1Result(received.response)
     const returnedAt = yield* Clock.currentTimeMillis
     const bound = received.requestHash === disposition.jevRequestHash
+    const receivedStartedAtMs = parseUtcMillis(received.startedAt)
+    const receivedCompletedAtMs = parseUtcMillis(received.completedAt)
     if (
       !bound ||
       Result.isFailure(responseHash) ||
       responseHash.success !== received.responseHash ||
       Result.isFailure(decodeJevResponse(disposition.jevRequest, received.response)) ||
-      Date.parse(received.startedAt) < dispatchAt ||
+      receivedStartedAtMs === undefined ||
+      receivedCompletedAtMs === undefined ||
+      receivedStartedAtMs < dispatchAt ||
       received.completedAt < received.startedAt ||
-      Date.parse(received.completedAt) > returnedAt
+      receivedCompletedAtMs > returnedAt
     )
       return yield* completed({
         status: 'FAILED',

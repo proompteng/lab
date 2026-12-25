@@ -93,6 +93,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.plan.outputs.image }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      broker_feed: ${{ steps.plan.outputs.broker_feed }}
     steps:
       - name: Require main publication ref
         run: test "$GITHUB_REF" = 'refs/heads/main'
@@ -117,11 +119,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/bayn-ci.yml
+    with:
+      base_sha: ${{ needs.changes.outputs.base_sha }}
     secrets: inherit
 
   broker-feed-validation:
     needs: changes
-    if: needs.changes.outputs.image == 'true'
+    if: needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
@@ -180,7 +184,16 @@ jobs:
     secrets: inherit
 
   publish-cohort:
-    needs: [validation, broker-feed-validation, image, research-image, broker-feed-image]
+    needs: [changes, validation, broker-feed-validation, image, research-image, broker-feed-image]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.changes.outputs.image == 'true' &&
+      needs.validation.result == 'success' &&
+      needs.image.result == 'success' &&
+      needs.research-image.result == 'success' &&
+      needs.broker-feed-image.result == 'success' &&
+      (needs.broker-feed-validation.result == 'success' ||
+       (needs.changes.outputs.broker_feed == 'false' && needs.broker-feed-validation.result == 'skipped'))
     runs-on: arc-amd64
     timeout-minutes: 15
     env:

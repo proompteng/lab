@@ -322,6 +322,15 @@ spec:
           - '^kargo-sha-[0-9a-f]{40}$'
         platform: linux/amd64
         cacheByTag: true
+    - image:
+        repoURL: ghcr.io/actions/actions-runner
+        imageSelectionStrategy: SemVer
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^2\.[0-9]+\.[0-9]+$'
+        platform: linux/amd64
+        cacheByTag: true
 ---
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Warehouse
@@ -421,6 +430,8 @@ spec:
           - flake.lock
           - flake.nix
           - nix/images/hermes-toolchain.nix
+          - nix/images/openresearch-cli.nix
+          - nix/images/openresearch.json
           - nix/packages.nix
           - argocd/applications/hermes
     - image:
@@ -669,6 +680,8 @@ spec:
           - nix/images/agents.nix
           - patches/effect@4.1.4.patch
           - nix/images/antigravity-cli.nix
+          - nix/images/openresearch-cli.nix
+          - nix/images/openresearch.json
           - nix/images/openai-codex-cli.nix
           - nix/images/agentrun-tools.nix
           - nix/images/agentrun-bayn-uv.sh

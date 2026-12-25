@@ -10,11 +10,6 @@ resources:
 - upgrade/cassandra-4112-v2-backup.yaml
 - upgrade/cassandra-4112-backup.yaml
 - upgrade/elasticsearch-preparation.yaml
-- upgrade/retained-rf3-snapshots.yaml
-- upgrade/retained-31119-v2-snapshots.yaml
-- upgrade/retained-31119-v3-snapshots.yaml
-- upgrade/retained-31119-v4-snapshots.yaml
-- upgrade/retained-31119-v5-snapshots.yaml
 - upgrade/cassandra-31119-backup.yaml
 - upgrade/cassandra-31119-rollout.yaml
 - load-balancer.yaml
@@ -261,7 +256,7 @@ images:
   digest: sha256:182cf87609221e4629beb63e81642c04933b4527681f2ac0a669188e4cd2901a
 - name: temporal-worker-runtime
   newName: registry.ide-newton.ts.net/lab/temporal-worker
-  digest: sha256:65a57eb012d82b349eca5043fb330e66044554e9bd205656edfe9be1337372db
+  digest: sha256:3d3b62c8f4ce52953eb04bffdd1bf102fbf6e779a28131c88282fabb2ee01e84
 configMapGenerator:
 - name: temporal-cassandra-upgrade-scripts
   files:

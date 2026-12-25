@@ -10,6 +10,7 @@ import {
   type StoredHistoricalCapture,
   type VendorHistoricalRow,
 } from './model'
+import { compareCodePoint } from '../../compare'
 
 export class RestArrivalFailure extends Data.TaggedError('RestArrivalFailure')<{
   readonly message: string
@@ -77,8 +78,8 @@ export const restCaptureArrivals = (input: {
     pending.sort(
       (a, b) =>
         a.availableAtMs - b.availableAtMs ||
-        a.row.eventAt.localeCompare(b.row.eventAt) ||
-        a.row.symbol.localeCompare(b.row.symbol) ||
+        compareCodePoint(a.row.eventAt, b.row.eventAt) ||
+        compareCodePoint(a.row.symbol, b.row.symbol) ||
         a.ordinal - b.ordinal,
     )
     return {

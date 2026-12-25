@@ -22,7 +22,11 @@ export class ChartImageCache {
   }
 
   get(key: string): ChartImage | undefined {
-    return this.#images.get(key)?.value
+    const entry = this.#images.get(key)
+    if (entry === undefined) return undefined
+    this.#images.delete(key)
+    this.#images.set(key, entry)
+    return entry.value
   }
 
   set(key: string, value: ChartImage): void {

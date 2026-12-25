@@ -37,7 +37,7 @@ import {
 } from '../broker/alpaca/model'
 import { BrokerObservations, observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { makeBrokerObservationCapture, makeProjectedBrokerRead } from '../broker/alpaca/snapshot-cache'
-import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
+import { readStableBrokerSnapshot } from '../reconciliation/broker-history'
 import { canonicalHashV1Result } from '../hash'
 import {
   Authority,

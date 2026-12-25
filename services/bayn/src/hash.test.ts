@@ -13,6 +13,7 @@ import {
   stableU64,
   type CanonicalJsonFailure,
 } from './hash'
+import { freezeEvidence } from './immutable-evidence'
 import { checkProperty } from './testing/property-test-support'
 
 const failureOf = <A>(result: Result.Result<A, CanonicalJsonFailure>): CanonicalJsonFailure => {
@@ -681,6 +682,167 @@ describe('canonical hashing', () => {
     for (const [parts, u128, u64] of cases) {
       expect(stableU128(...parts)).toBe(u128)
       expect(stableU64(...parts)).toBe(u64)
+    }
+  })
+
+  test('frozen-evidence canonical fast path matches full serialization and still rejects invalid frozen values', () => {
+    const valid = freezeEvidence({ z: [1, { b: 'ok', a: true }], a: 'hello' })
+    const expectedJson = '{"a":"hello","z":[1,{"a":true,"b":"ok"}]}'
+    const expectedHash = sha256(expectedJson)
+    expect(canonicalHashV1Result(valid)).toEqual(Result.succeed(expectedHash))
+    expect(canonicalHashV1Result(valid)).toEqual(Result.succeed(expectedHash))
+    expect(canonicalJsonV1Result(valid)).toEqual(Result.succeed(expectedJson))
+    expect(canonicalJsonWithHashV1Result(valid)).toEqual(Result.succeed({ body: expectedJson, hash: expectedHash }))
+    expect(canonicalJsonEqualV1(valid, valid)).toBe(true)
+
+    const frozenNaN = freezeEvidence({ nested: { value: Number.NaN } })
+    const frozenSymbol = freezeEvidence({ value: 1, [Symbol('secret')]: 2 })
+    const frozenHidden = freezeEvidence(Object.defineProperty({ visible: 1 }, 'hidden', { value: 2 }))
+    const frozenGetter = freezeEvidence(
+      Object.defineProperty({}, 'value', {
+        enumerable: true,
+        get() {
+          throw new Error('getter must not run')
+        },
+      }),
+    )
+    for (const bad of [frozenNaN, frozenSymbol, frozenHidden, frozenGetter]) {
+      expect(Result.isFailure(canonicalHashV1Result(bad))).toBe(true)
+      expect(Result.isFailure(canonicalJsonV1Result(bad))).toBe(true)
+      expect(canonicalJsonEqualV1(bad, bad)).toBe(false)
+    }
+  })
+
+  test('property: matches naive reference canonical JSON and SHA-256 across unfrozen, frozen, and wrapped row arrays', () => {
+    const referenceCanonicalJsonV1 = (value: unknown): string => {
+      if (value === null) return 'null'
+      if (typeof value === 'string') return JSON.stringify(value)
+      if (typeof value === 'boolean') return value ? 'true' : 'false'
+      if (typeof value === 'number') return String(value)
+      if (Array.isArray(value)) return `[${value.map(referenceCanonicalJsonV1).join(',')}]`
+      const record = value as Record<string, unknown>
+      const keys = Object.keys(record).sort()
+      return `{${keys.map((key) => `${JSON.stringify(key)}:${referenceCanonicalJsonV1(record[key])}`).join(',')}}`
+    }
+    const rowArbitrary = fc.record({
+      symbol: fc.constantFrom('NVDA', 'AAPL', 'MSFT', 'META'),
+      event_at: fc.constant('2026-12-18T14:35:00.123456Z'),
+      bid_price: fc.double({ min: 1, max: 1000, noNaN: true, noDefaultInfinity: true }),
+      ask_price: fc.double({ min: 1, max: 1000, noNaN: true, noDefaultInfinity: true }),
+      bid_size: fc.integer({ min: 0, max: 10_000 }),
+      note: fc.fullUnicodeString({ maxLength: 16 }),
+    })
+
+    checkProperty(
+      'canonical-reference-parity-jsonvalue',
+      fc.property(fc.jsonValue(), (value) => {
+        const expectedBody = referenceCanonicalJsonV1(value)
+        const expectedHash = sha256(expectedBody)
+        expect(canonicalJsonV1Result(value)).toEqual(Result.succeed(expectedBody))
+        expect(canonicalHashV1Result(value)).toEqual(Result.succeed(expectedHash))
+        expect(canonicalJsonWithHashV1Result(value)).toEqual(Result.succeed({ body: expectedBody, hash: expectedHash }))
+        const frozen = freezeEvidence(structuredClone(value))
+        expect(canonicalJsonV1Result(frozen)).toEqual(Result.succeed(expectedBody))
+        expect(canonicalHashV1Result(frozen)).toEqual(Result.succeed(expectedHash))
+        expect(canonicalJsonWithHashV1Result(frozen)).toEqual(
+          Result.succeed({ body: expectedBody, hash: expectedHash }),
+        )
+      }),
+      500,
+    )
+
+    checkProperty(
+      'canonical-reference-parity-row-arrays',
+      fc.property(fc.array(rowArbitrary, { minLength: 0, maxLength: 64 }), (rows) => {
+        const expectedRowsBody = referenceCanonicalJsonV1(rows)
+        const expectedRowsHash = sha256(expectedRowsBody)
+        expect(canonicalJsonV1Result(rows)).toEqual(Result.succeed(expectedRowsBody))
+        expect(canonicalHashV1Result(rows)).toEqual(Result.succeed(expectedRowsHash))
+        expect(canonicalJsonWithHashV1Result(rows)).toEqual(
+          Result.succeed({ body: expectedRowsBody, hash: expectedRowsHash }),
+        )
+        const frozenRows = freezeEvidence(structuredClone(rows))
+        expect(canonicalHashV1Result(frozenRows)).toEqual(Result.succeed(expectedRowsHash))
+        const wrapped = { z: frozenRows, a: 'outer' }
+        const expectedWrappedBody = referenceCanonicalJsonV1(wrapped)
+        const expectedWrappedHash = sha256(expectedWrappedBody)
+        expect(canonicalHashV1Result(wrapped)).toEqual(Result.succeed(expectedWrappedHash))
+        expect(canonicalJsonV1Result(wrapped)).toEqual(Result.succeed(expectedWrappedBody))
+        expect(canonicalJsonWithHashV1Result(wrapped)).toEqual(
+          Result.succeed({ body: expectedWrappedBody, hash: expectedWrappedHash }),
+        )
+      }),
+      200,
+    )
+  })
+
+  test('never caches mutable or shallowly frozen graphs and observes subsequent mutations', () => {
+    const mutableRows = Array.from({ length: 24 }, (_, index) => ({ symbol: 'NVDA', price: 100 + index }))
+    const mutableFirst = Result.getOrThrow(canonicalHashV1Result(mutableRows))
+    mutableRows[0]!.price = 999
+    const mutableSecond = Result.getOrThrow(canonicalHashV1Result(mutableRows))
+    expect(mutableSecond).not.toBe(mutableFirst)
+    expect(mutableSecond).toBe(sha256(Result.getOrThrow(canonicalJsonV1Result(mutableRows))))
+
+    const shallowFrozen = Object.freeze({
+      rows: Array.from({ length: 24 }, (_, index) => ({ symbol: 'AAPL', size: index + 1 })),
+    })
+    const shallowFirst = Result.getOrThrow(canonicalHashV1Result(shallowFrozen))
+    shallowFrozen.rows[5]!.size = 12_345
+    const shallowSecond = Result.getOrThrow(canonicalHashV1Result(shallowFrozen))
+    expect(shallowSecond).not.toBe(shallowFirst)
+    expect(shallowSecond).toBe(sha256(Result.getOrThrow(canonicalJsonV1Result(shallowFrozen))))
+  })
+
+  test('preserves key validation failure ordering even after warming the key-shape cache', () => {
+    // Warm the key-shape cache with a valid object sharing the exact key order.
+    expect(canonicalJsonV1Result({ a: 1, z: true })).toEqual(Result.succeed('{"a":1,"z":true}'))
+    expect(failureOf(canonicalJsonV1Result({ a: Number.NaN, ['z\ud800']: true }))).toEqual({
+      _tag: 'CanonicalJsonFailure',
+      path: '$.a',
+      reason: 'non-finite-number',
+      actualType: 'number',
+    })
+  })
+
+  test('canonicalJsonEqualV1 fast path matches shared and distinct frozen arrays of length >= 16', () => {
+    const makeRows = (offset: number) =>
+      Array.from({ length: 32 }, (_, index) => ({
+        symbol: 'NVDA',
+        source_offset: String(10_000 + index + offset),
+        bid_price: 135.25 + index * 0.01,
+        ask_price: 135.27 + index * 0.01,
+      }))
+    const frozenA = freezeEvidence(makeRows(0))
+    const frozenB = freezeEvidence(makeRows(0))
+    const frozenC = freezeEvidence(makeRows(1))
+    // Populate verifiedFrozenCanonical and frozenCanonicalBytes on all three.
+    expect(Result.isSuccess(canonicalHashV1Result(frozenA))).toBe(true)
+    expect(Result.isSuccess(canonicalHashV1Result(frozenB))).toBe(true)
+    expect(Result.isSuccess(canonicalHashV1Result(frozenC))).toBe(true)
+    expect(canonicalJsonEqualV1(frozenA, frozenA)).toBe(true)
+    expect(canonicalJsonEqualV1(frozenA, frozenB)).toBe(true)
+    expect(canonicalJsonEqualV1(frozenA, frozenC)).toBe(false)
+    expect(canonicalJsonEqualV1({ rows: frozenA }, { rows: frozenB })).toBe(true)
+    expect(canonicalJsonEqualV1({ rows: frozenA }, { rows: frozenC })).toBe(false)
+  })
+
+  test('canonicalJsonWithHashV1Result preserves valid uncorrupted JSON across multi-chunk payloads (>200 KB)', () => {
+    const rows = Array.from({ length: 1_500 }, (_, index) => ({
+      symbol: 'NVDA',
+      event_at: '2026-12-18T14:35:00.123456Z',
+      source_offset: String(100_000 + index),
+      bid_price: 135.25 + (index % 50) * 0.01,
+      ask_price: 135.27 + (index % 50) * 0.01,
+      note: 'chunk-boundary-check-é-🚀',
+    }))
+    for (const candidate of [{ rows }, { outer: freezeEvidence(rows), tail: 'ok' }]) {
+      const { body, hash } = Result.getOrThrow(canonicalJsonWithHashV1Result(candidate))
+      expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(200_000)
+      expect(JSON.parse(body)).toEqual(candidate)
+      expect(body).toBe(Result.getOrThrow(canonicalJsonV1Result(candidate)))
+      expect(hash).toBe(sha256(body))
+      expect(hash).toBe(Result.getOrThrow(canonicalHashV1Result(candidate)))
     }
   })
 })
