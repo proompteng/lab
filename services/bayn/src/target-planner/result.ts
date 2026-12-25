@@ -270,6 +270,9 @@ const targetPlanExecutionTermsIssues = (result: typeof TargetPlanResultBase.Type
     }
   }
   if (result.schemaVersion === legacyReferenceTargetPlanSchemaVersion) {
+    if (result.targets.some((target) => Math.abs(target.targetWeight) > 1)) {
+      return [{ path: ['targets'], issue: 'legacy target plans must bound target weights within [-1, 1]' }]
+    }
     return result.executionTerms === undefined
       ? []
       : [{ path: ['executionTerms'], issue: 'legacy target plans must not claim quote-bound execution evidence' }]

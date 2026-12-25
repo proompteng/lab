@@ -18,7 +18,7 @@ import { canonicalHashV1Result } from '../hash'
 import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
 import { readPreparedExecutionIntents } from './mutation-intent-interpreter'
 import { advancePositionProtection } from './position-protection-interpreter'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 
 /** Continue a real bound PostgreSQL closure with isolated broker and mutation observations. */
 export const checkResidualClose = (

@@ -22,7 +22,7 @@ import {
   decodeDatabaseInstant,
   type AuthorityGenerationRow,
   type AuthorityStateRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 export const authorityStateFromRow = (
   row: AuthorityStateRow,

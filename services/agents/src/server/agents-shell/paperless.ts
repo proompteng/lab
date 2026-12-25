@@ -276,6 +276,13 @@ const verifyHandle = async (handle: FileHandle, root: string) => {
   return info
 }
 
+// Some filesystems use inode numbers above Number.MAX_SAFE_INTEGER.
+const isDownloadDestination = async (handle: FileHandle, path: string) => {
+  const opened = await handle.stat({ bigint: true })
+  const current = await lstat(path, { bigint: true })
+  return current.dev === opened.dev && current.ino === opened.ino
+}
+
 const withSession = async <T>(
   context: EffectToolContext,
   sessionId: string,
@@ -662,8 +669,7 @@ export const createPaperlessTools = (): EffectTool[] => [
               hash.update(chunk)
             })
             const saved = await verifyHandle(handle, target.canonicalRoot)
-            const current = await lstat(anchoredPath)
-            if (saved.dev !== current.dev || saved.ino !== current.ino || saved.size !== bytes)
+            if (saved.size !== bytes || !(await isDownloadDestination(handle, anchoredPath)))
               throw new Error('Download destination changed during transfer.')
             const savedPath = await realpath('/proc/self/fd/' + handle.fd)
             complete = true
@@ -677,10 +683,8 @@ export const createPaperlessTools = (): EffectTool[] => [
           } finally {
             try {
               if (!complete) {
-                const opened = await handle.stat()
-                const current = await lstat(anchoredPath).catch(() => undefined)
                 // Preserve a replacement file and the original transfer error during best-effort cleanup.
-                if (current?.dev === opened.dev && current.ino === opened.ino)
+                if (await isDownloadDestination(handle, anchoredPath).catch(() => false))
                   await unlink(anchoredPath).catch(() => undefined)
               }
             } finally {

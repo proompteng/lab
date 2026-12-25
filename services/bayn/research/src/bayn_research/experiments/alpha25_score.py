@@ -3,20 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
-
-from bayn_research.experiments.alpha25_data import HEDGE, STOCKS, load_payload
-from bayn_research.experiments.alpha25_gpu import EMBARGO, PURGE
-from bayn_research.experiments.discovery import discovery_paths
-from bayn_research.models.intraday_deep_loggrowth import EXCLUSIONS, HOLD, MAX_VARIANCE_SHARE, REFIT, TRIAL_GRID, WINDOW
-from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
+from bayn_research.models.intraday_deep_loggrowth import TRIAL_GRID
+from bayn_research.playground.dev_pack import sha256_file
 
 ROOT = Path(__file__).resolve().parents[6]
 CLI = ("bun", str(ROOT / "services/bayn/tools/run-recursive-discovery.ts"))
@@ -62,119 +55,11 @@ def validate_results(results: Path, data_path: Path) -> str:
 
 
 def score(pack_path: Path, data_path: Path, results: Path, registration: Path) -> None:
-    selected = validate_results(results, data_path)
-    pack = open_pack(pack_path, pack_path.name)
-    data = load_payload(data_path / "equity.npz")
-    canonical = load_daily(pack)
-    if not np.array_equal(canonical["equity_dates"], data["dates"]):
-        raise ValueError("GPU and canonical calendars disagree")
-    roster = (*STOCKS, HEDGE)
-    symbols = [symbol for symbol in roster if symbol in data["daily_symbols"]]
-
-    env = {**os.environ, "BAYN_ALPHA25_RUN": str(results.resolve()), "BAYN_ALPHA25_DATA": str(data_path.resolve())}
-    subprocess.run(
-        [
-            "bayn-playground",
-            "evaluate",
-            "--pack",
-            pack_path,
-            "--strategy",
-            Path(__file__).with_name("alpha25_strategy.py"),
-            "--selected",
-            selected,
-            "--experiment-id",
-            "ALPHA-25",
-            "--hypothesis",
-            HYPOTHESIS,
-            "--cpcv-test-groups",
-            "3",
-            "--phase-period",
-            str(HOLD),
-            "--output",
-            results / "canonical.json",
-            "--symbols",
-            *symbols,
-        ],
-        check=True,
-        cwd=ROOT,
-        env=env,
+    del pack_path, data_path, results, registration
+    raise RuntimeError(
+        "ALPHA-25 score requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
     )
-    with np.load(results / "folds.npz", allow_pickle=False) as paths:
-        if list(paths["names"]) != list(TRIAL_GRID) or not np.array_equal(paths["dates"], data["dates"]):
-            raise ValueError("recursive-discovery paths do not bind the registered roster and calendar")
-        returns, traded = paths["gross"], paths["daily_turnover"]
-    if returns.shape != (len(TRIAL_GRID), len(data["dates"])) or not np.isfinite(returns).all():
-        raise ValueError("invalid development return paths")
-
-    registered = json.loads((registration / "cohort.json").read_bytes())["cohort"]
-    bound = json.loads((registration / "registration.json").read_bytes())
-    if registered["memberIds"] != list(TRIAL_GRID):
-        raise ValueError("recursive discovery cohort omits a trial")
-    # First development year only; take the smallest median quoted daily notional in each candidate roster.
-    candidates = [list(data["symbols"]).index(s) for s in roster]
-    dol = np.nansum(data["volume"][:252, candidates].clip(min=0) * data["close"][:252, candidates], axis=-1)
-    adv = dict(zip(roster, np.median(dol, axis=0).tolist(), strict=True))
-    base = canonical["baseline"]
-    folder = results / "formal"
-    folder.mkdir(mode=0o700)
-    package = Path(__file__).resolve().parents[1]
-    source = hashlib.sha256()
-    for name in (
-        "experiments/alpha25_data.py",
-        "experiments/alpha25_gpu.py",
-        "experiments/alpha25_replay.py",
-        "kernels/intraday_loggrowth_ops.py",
-        "models/intraday_deep_loggrowth.py",
-    ):
-        source.update(bytes.fromhex(sha256_file(package / name)))
-    born = now()
-    for i, (name, (track, architecture, subset)) in enumerate(TRIAL_GRID.items()):
-        universe = [s for s in roster if s not in EXCLUSIONS[subset] and (track == "B" or s != HEDGE)]
-        manifest = {
-            "schemaVersion": "bayn.recursive-candidate-manifest.v1",
-            "candidateId": name,
-            "cohortId": registered["cohortId"],
-            "cohortDigest": bound["cohortDigest"],
-            "generation": 1,
-            "family": "intraday-loggrowth",
-            "universe": universe,
-            "parameters": {
-                "architecture": architecture,
-                "track": track,
-                "holdingsSessions": 1 if track == "B" else HOLD,
-                "rollingFitSessions": WINDOW,
-                "refitEverySessions": REFIT,
-                "varianceShareCapBps": int(MAX_VARIANCE_SHARE * 10_000),
-                "strategySourceSha256": source.hexdigest(),
-                "packSha256": pack.sha256,
-            },
-            # Charge the 5 bp base fee and 0.5 bp stress once on actual trades.
-            "oneWaySlippageBps": 5.5,
-            "impactCoeffBps": 10,
-            "targetAumUsd": 100_000,
-            "referenceAdvUsd": min(adv[s] for s in universe),
-            "cohortAlphaNumerator": registered["alphaNumerator"],
-            "cohortAlphaDenominator": registered["alphaDenominator"],
-            "bornAt": born,
-        }
-        path = folder / f"{name}.input.json"
-        save(
-            path,
-            {
-                "manifest": manifest,
-                "registeredCohort": registered,
-                **discovery_paths(returns, traded, i),
-                "incumbentSleeveReturns": base.T.tolist(),
-                "incumbentPortfolioReturns": base.mean(axis=1).tolist(),
-                "totalTrialsEvaluated": len(TRIAL_GRID),
-                "cpcvDesign": {"testGroups": 3, "purgeBars": PURGE, "embargoBars": EMBARGO},
-            },
-        )
-        response = subprocess.check_output([*CLI, path, "--registry", registration / "registry.json"], cwd=ROOT)
-        checked = json.loads(response)
-        if checked["grantsLiveCapitalAuthority"] is not False or checked["cpcvPbo"]["splitCount"] != 20:
-            raise ValueError("unexpected recursive discovery result")
-        save(folder / f"{name}.json", checked)
 
 
 def main() -> None:

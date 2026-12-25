@@ -6,6 +6,8 @@ const money = (micros: string | null) => (micros === null ? '—' : (Number(micr
 const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
 
+const ms = (value: number | null) => (value === null ? '—' : value.toFixed(1))
+
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
     '# Bayn live profitability audit',
@@ -81,6 +83,76 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 .join('; ')
             : 'unavailable (no same-symbol, same-minute pairs)'
         }.`,
+        ...(session.byTag !== undefined && session.byTag.length > 0
+          ? [
+              '',
+              '### Xenon v2d Per-Tag Attribution',
+              '',
+              '| Tag | Gross $ | Net $ | Fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
+              '| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |',
+              ...session.byTag.map(
+                (row) =>
+                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
+              ),
+            ]
+          : []),
+        ...(session.skipAttribution !== undefined
+          ? [
+              `- Skip/rejection attribution (${session.skipAttribution.totalSkipped} legs): ${
+                session.skipAttribution.byTagAndReason.length === 0
+                  ? 'none'
+                  : session.skipAttribution.byTagAndReason
+                      .map(
+                        (row) =>
+                          `${row.tag ?? 'UNTAGGED'}/${row.reason}: ${row.count} ($${money(row.plannedNotionalMicros)})`,
+                      )
+                      .join('; ')
+              }.`,
+            ]
+          : []),
+        ...(session.executionLatency !== undefined
+          ? [
+              `- Execution latency (median / p95 ms): barClose→decision ${ms(session.executionLatency.barCloseToDecisionMs.medianMs)}/${ms(session.executionLatency.barCloseToDecisionMs.p95Ms)} (n=${session.executionLatency.barCloseToDecisionMs.samples}), decision→submit ${ms(session.executionLatency.decisionToSubmitMs.medianMs)}/${ms(session.executionLatency.decisionToSubmitMs.p95Ms)} (n=${session.executionLatency.decisionToSubmitMs.samples}), submit→ack ${ms(session.executionLatency.submitToAckMs.medianMs)}/${ms(session.executionLatency.submitToAckMs.p95Ms)} (n=${session.executionLatency.submitToAckMs.samples}), ack→fill ${ms(session.executionLatency.ackToFirstFillMs.medianMs)}/${ms(session.executionLatency.ackToFirstFillMs.p95Ms)} (n=${session.executionLatency.ackToFirstFillMs.samples}), fill→protectionAck ${ms(session.executionLatency.fillToProtectionAckMs.medianMs)}/${ms(session.executionLatency.fillToProtectionAckMs.p95Ms)} (n=${session.executionLatency.fillToProtectionAckMs.samples}), barClose→fill ${ms(session.executionLatency.barCloseToFirstFillMs.medianMs)}/${ms(session.executionLatency.barCloseToFirstFillMs.p95Ms)} (n=${session.executionLatency.barCloseToFirstFillMs.samples}).`,
+            ]
+          : []),
+        ...(session.xenonAttribution !== undefined
+          ? (() => {
+              const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution
+              const phaseRow = (label: string, p: typeof byPhase.morningOverlay) =>
+                `| ${label} | ${money(p.grossRealizedMicros)} | ${p.fills} | ${p.filledEntries} / ${p.canceledZeroFillEntries} / ${p.expiredZeroFillEntries} | ${p.uniqueSignals} (${p.entries}) | ${money(p.tradedNotionalMicros)} |`
+              const unhedged = byPhase.openingBasket.unhedgedOpeningLegs
+              const concText =
+                concentration.topSymbol === null
+                  ? 'unavailable'
+                  : `${concentration.topSymbol} $${money(concentration.topSymbolGrossMicros)} (${pct(concentration.topSymbolShareOfGross)} of gross); ex-${concentration.topSymbol} gross $${money(concentration.grossExcludingTopSymbolMicros)}`
+              const feeText = `direct $${money(fees.directFeesMicros)}, unallocated posted $${money(fees.unallocatedPostedFeesMicros)}, pending ${fees.pendingFees} (${fees.feeSettlementStatus}); modeled session fees $${money(fees.modeledSessionDateFeesMicros)}, 2027 resumed-TAF fees $${money(fees.modeledResumedTaf2027FeesMicros)}, gross minus 2027 fees $${money(fees.grossMinusModeled2027FeesMicros)}${fees.subScopeNetExcludesUnallocatedFees ? ' — note: symbol/tag/phase rows exclude unallocated posted/pending fees' : ''}`
+              const cancelText = `${cancellations.submittedEntryOrders} submitted, ${cancellations.filledEntryOrders} filled, ${cancellations.canceledZeroFillEntryOrders} canceled zero-fill, ${cancellations.expiredZeroFillEntryOrders} expired, ${cancellations.rejectedEntryOrders} rejected${
+                cancellations.bySymbol.length === 0
+                  ? ''
+                  : ` (${cancellations.bySymbol.map((r) => `${r.symbol}: ${r.filled}/${r.submitted} filled, ${r.canceledZeroFill} canceled`).join('; ')})`
+              }`
+              const jevText =
+                jevFilter === null
+                  ? 'no Jev evaluations recorded'
+                  : `${jevFilter.uniqueEvaluations} unique (${jevFilter.rawEvaluations} raw), ${jevFilter.usableAnswers} usable / ${jevFilter.unusableAnswers} unusable; active ${jevFilter.activePolicy}: ${jevFilter.activeAdmitted} admitted / ${jevFilter.activeRejected} rejected; counterfactual CONVICTION: ${jevFilter.counterfactualConvictionAdmitted} admitted / ${jevFilter.counterfactualConvictionRejected} rejected; basket-hedge dropped: ${jevFilter.basketDropped}`
+              return [
+                '',
+                '### Xenon Matched-Decision Attribution',
+                '',
+                '| Phase | Gross $ | Fills | Entries filled / canceled / expired | Unique signals (raw) | Traded $ |',
+                '| --- | ---: | ---: | --- | ---: | ---: |',
+                phaseRow('Opening basket (F1/F3_W1A)', byPhase.openingBasket),
+                phaseRow('Morning overlay (F3_W1B)', byPhase.morningOverlay),
+                phaseRow('Rolling (P2_MID)', byPhase.rolling),
+                '',
+                ...(unhedged.length > 0 ? [`- **Unhedged opening legs filled:** ${unhedged.join(', ')}.`] : []),
+                `- **Concentration:** ${concText}.`,
+                `- **Fees & later settlement:** ${feeText}.`,
+                `- **Jev filter (matched decisions):** ${jevText}.`,
+                `- **Entry order cancellations:** ${cancelText}.`,
+              ]
+            })()
+          : []),
       ]
     }),
     ...(sessions.length === 0 ? ['', 'No sessions in the selected evidence.'] : []),

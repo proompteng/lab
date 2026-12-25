@@ -11,6 +11,8 @@ import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
+import { createBoundedLruMap } from '../lru'
+import { parseUtcMillis } from '../time'
 import type { LedgerPlan } from '../ledger-plan'
 import {
   Authority,
@@ -37,7 +39,7 @@ import {
   legacyReconciliationIdSchemaVersion,
   legacyReconciliationSchemaVersion,
 } from '../execution/legacy-wire'
-import { compareReconciliation } from '../simulation-reconciliation/broker-compare'
+import { compareReconciliation } from './broker-compare'
 import {
   reconciledStateHash,
   renderReconciliationDecisionError,
@@ -47,7 +49,7 @@ import {
   type ReconciliationComparison,
   type ReconciliationDecisionError,
   type ReconciliationRiskContext,
-} from '../simulation-reconciliation/broker-model'
+} from './broker-model'
 import { strictParseOptions, type IsoDate } from '../schemas'
 
 import { reportedCashMicros, type CashReportingQuantum } from '../broker/alpaca/cash-reporting'
@@ -475,6 +477,7 @@ export const makeAccountingReceiptVerifier = (config: AccountingLedgerIdentity) 
 }
 
 const MAX_CACHED_ACCOUNTING_STATES = 32
+// Memoization tracker for already-frozen plain graphs (cannot attach own properties post-freeze).
 const verifiedDeeplyFrozen = new WeakSet<object>()
 
 const isDeeplyFrozenPlain = (value: unknown): boolean => {
@@ -652,15 +655,9 @@ interface CachedAccountingState {
   readonly accountingHash: string
 }
 
-const accountingStateCache = new Map<string, CachedAccountingState>()
+const accountingStateCache = createBoundedLruMap<string, CachedAccountingState>(MAX_CACHED_ACCOUNTING_STATES)
 
 const touchAccountingStateCache = (accountId: string, entry: CachedAccountingState): void => {
-  if (accountingStateCache.has(accountId)) {
-    accountingStateCache.delete(accountId)
-  } else if (accountingStateCache.size >= MAX_CACHED_ACCOUNTING_STATES) {
-    const oldest = accountingStateCache.keys().next().value
-    if (oldest !== undefined) accountingStateCache.delete(oldest)
-  }
   accountingStateCache.set(accountId, entry)
 }
 
@@ -1100,7 +1097,13 @@ export const riskContextFromRow = (
     )
     const authorityObservedAt = yield* timestamp('authority_observed_at', row.authority_observed_at)
     // Observation clocks remain millisecond-resolution; the unmodified timestamp still binds exact SQL identity.
-    if (Date.parse(authority.updatedAt) > Date.parse(authorityObservedAt)) {
+    const authorityUpdatedAtMs = parseUtcMillis(authority.updatedAt)
+    const authorityObservedAtMs = parseUtcMillis(authorityObservedAt)
+    if (
+      authorityUpdatedAtMs === undefined ||
+      authorityObservedAtMs === undefined ||
+      authorityUpdatedAtMs > authorityObservedAtMs
+    ) {
       return yield* fail({
         _tag: 'InvalidRiskContext',
         reason: 'authority-update-after-observation',

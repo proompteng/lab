@@ -22,10 +22,6 @@ if [[ ! -d "$repo/.git" ]]; then
   mv "$stage" "$repo"
   trap - EXIT
 fi
-if [[ ! -f /home/codex/.codex/AGENTS.md ]]; then
-  printf 'poteto mode and pstack. no subagents\n' > /home/codex/.codex/AGENTS.md
-  chown codex:codex /home/codex/.codex/AGENTS.md
-fi
 if [[ ! -f /home/codex/.devbox-initialized ]]; then
   runuser -l codex -c 'cd ~/src/lab && devbox-install-deps'
   runuser -l codex -c 'cd ~/src/lab && nix develop --command toolchain-doctor'

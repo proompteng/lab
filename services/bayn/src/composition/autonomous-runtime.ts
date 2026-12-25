@@ -21,6 +21,7 @@ import { autonomousRuntimeServices, makeAutonomousCycleResources } from './auton
 import { AutonomousRuntimeResourcesLive, type JevRuntimeServices } from './resources'
 import { observeCycleGenerationHash } from '../execution/capital-grant-algebra'
 import { makeObserveAutonomousCycleStartup } from '../observe-composition/startup'
+import { startXenonHistoryPrewarm } from '../observe-composition/xenon-prewarm'
 import { BrokerMutationError } from '../broker/alpaca-mutations/model'
 import { makeTradingEngine } from './trading-engine'
 import { makeGenerationCycleDriver, makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
@@ -54,6 +55,7 @@ export const makeExecutionCycleDriver = (
     const services = yield* autonomousRuntimeServices.pipe(Effect.provideContext(runtimeContext))
     const cycleResources = makeAutonomousCycleResources(services, marketData, plan.config.operationTimeoutMs)
     const context = Context.merge(yield* Layer.build(cycleResources), runtimeContext)
+    yield* startXenonHistoryPrewarm(plan.strategy).pipe(Effect.provideContext(context))
     const reconcile = runOnce.pipe(Effect.provideContext(context))
     const settle = recoverTerminalGenerationToObserve({
       accountId: plan.config.alpaca.expectedAccountId,
@@ -109,6 +111,7 @@ export const makeExecutionCycleDriver = (
         )
         const start = yield* makeObserveAutonomousCycleStartup({
           accountId: observePlan.config.alpaca.expectedAccountId,
+          brokerEnvironment: observePlan.config.alpaca.identity.environment,
           authorityGenerationHash: generationHash,
           reconciliationIntervalMs: observePlan.config.alpaca.reconciliationIntervalMs,
           reconciliationPassTimeoutMs: observePlan.config.operationTimeoutMs,

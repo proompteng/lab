@@ -1,14 +1,15 @@
 import { equityClockSession } from '../../equity-hours'
+import { isUtcSourceTimestamp } from '../../schemas'
 
 const nanosPerMillisecond = 1_000_000n
 interface ParsedSecond {
   readonly milliseconds: number
   nanos?: bigint
   canonical?: boolean
+  session?: ReturnType<typeof equityClockSession>
 }
 const parsedSeconds = new Map<string, ParsedSecond>()
 const minuteNanos = new Map<string, bigint>()
-const minuteSessions = new Map<string, ReturnType<typeof equityClockSession>>()
 
 const remember = <A>(cache: Map<string, A>, key: string, value: A, limit: number): A => {
   if (cache.size === limit) {
@@ -35,14 +36,10 @@ export const isCanonicalIntradaySecond = (value: string): boolean => {
 }
 
 export const intradayEquityClockSession = (value: string): ReturnType<typeof equityClockSession> => {
-  // Memoize exact minute stamps shared by symbols, not the high-cardinality quote/trade clock.
-  if (
-    !(value.length === 30 && value.endsWith(':00.000000000Z')) &&
-    !(value.length === 24 && value.endsWith(':00.000Z'))
-  )
-    return equityClockSession(value)
-  const session = minuteSessions.get(value)
-  return session === undefined ? remember(minuteSessions, value, equityClockSession(value), 2048) : session
+  if (!isUtcSourceTimestamp(value)) return equityClockSession(value)
+  const second = parseSecond(value.slice(0, 19))
+  if (second.session === undefined) second.session = equityClockSession(value)
+  return second.session
 }
 
 export const intradayInstantNanos = (value: string): bigint => {

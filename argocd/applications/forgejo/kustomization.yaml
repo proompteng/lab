@@ -2,9 +2,6 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: forgejo
 resources:
-- server-upgrade-backup.yaml
-- kargo-upgrade-backup.yaml
-- server-17-backup.yaml
 - postgres-upgrade-backup.yaml
 - admin-sealedsecret.yaml
 - forgejo-oidc-sealedsecret.yaml
@@ -20,4 +17,4 @@ helmCharts:
 images:
 - name: code.forgejo.org/forgejo/forgejo
   newName: registry.ide-newton.ts.net/lab/forgejo
-  digest: sha256:328ef582143d7632f3fc8251c3750379049021366c74347afd00975f21780159
+  digest: sha256:0fa89f5219e30f4b206f9de9c4d3260cfd6283513e434ffc0757ec23e2eda4dc

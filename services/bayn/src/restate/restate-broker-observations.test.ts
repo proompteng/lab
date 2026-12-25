@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import type { ObjectContext, ObjectSharedContext, RunOptions } from '@restatedev/restate-sdk'
+import { TerminalError, type ObjectContext, type ObjectSharedContext, type RunOptions } from '@restatedev/restate-sdk'
 import { Effect, Redacted, Result, Schema } from 'effect'
 
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../broker/identity'
@@ -9,6 +9,8 @@ import { type BrokerSourceProjectionReceipt, BrokerStreamReconciliationReason } 
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { settleCompletedBrokerObservationPoll } from '../composition/broker-observation-runtime'
 import {
+  brokerObservationMaximumQuotaWaitRetries,
+  brokerProtectionWaitMaximumAttempts,
   brokerSourceProjectionContract,
   makeBaynBrokerObservations,
   makeBaynBrokerSourceProjector,
@@ -706,7 +708,7 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.timers()).toEqual([])
   })
-  test('coalesces a hundred unique queued wakeups into one quota-paced capture', async () => {
+  test('coalesces a hundred unique queued wakeups into one quota-paced capture plus one dirty-requeue follow-up', async () => {
     const h = harness({ state: active({ nextCaptureNotBeforeMs: initialNow + 16_800 }) })
     for (let i = 0; i < 100; i++) await h.handlers.reconcile(h.context, { eventId: i.toString(16).padStart(64, '0') })
     expect(h.calls().polls).toBe(0)
@@ -719,9 +721,223 @@ describe('event-driven Restate broker observation owner', () => {
     h.advance(16_800)
     await h.handlers.capture(h.context, capture.parameter)
     expect(h.calls().polls).toBe(1)
-    expect(h.state()?.captureScheduled).toBe(false)
+    // Latest notification arriving behind pendingNotificationId promotes to a single follow-up capture instead of being dropped.
+    expect(h.state()).toMatchObject({
+      captureScheduled: true,
+      pendingNotificationId: (99).toString(16).padStart(64, '0'),
+    })
     await h.handlers.capture(h.context, capture.parameter)
     expect(h.calls().polls).toBe(1)
+    const followUp = h.timers().at(-1)
+    if (followUp === undefined || followUp.method !== 'capture') throw new Error('missing follow-up capture')
+    h.advance(100)
+    await h.handlers.capture(h.context, followUp.parameter)
+    expect(h.calls().polls).toBe(2)
+    expect(h.state()?.captureScheduled).toBe(false)
+  })
+
+  test('reconcile arriving while pendingNotificationId is occupied records dirtyRequeue and schedules follow-up on publish', async () => {
+    const notif1 = '1'.repeat(64)
+    const notif2 = '2'.repeat(64)
+    const notif3 = '3'.repeat(64)
+    const h = harness({ state: active() })
+    await h.handlers.reconcile(h.context, { eventId: notif1 })
+    await h.handlers.reconcile(h.context, { eventId: notif2 })
+    await h.handlers.reconcile(h.context, { eventId: notif3 })
+    expect(h.invalidations()).toBe(1)
+    expect(h.timers()).toHaveLength(1)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif1 })
+    expect(h.durable.get('dirty-requeue')).toEqual({ notificationId: notif3, sequence: 2 })
+
+    const firstCapture = h.timers()[0]!
+    h.advance(100)
+    await h.handlers.capture(h.context, firstCapture.parameter)
+    expect(h.calls().polls).toBe(1)
+    expect(h.durable.has('dirty-requeue')).toBe(false)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif3 })
+    const secondCapture = h.timers().at(-1)
+    expect(secondCapture).toMatchObject({ method: 'capture', delay: { milliseconds: 100 } })
+
+    h.advance(100)
+    await h.handlers.capture(h.context, secondCapture!.parameter)
+    expect(h.calls().polls).toBe(2)
+    expect(h.state()?.captureScheduled).toBe(false)
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.timers().at(-1)?.method).toBe('freshness')
+
+    // Duplicate of the same pending notification id does not trigger a dirty requeue.
+    const dup = harness({ state: active() })
+    await dup.handlers.reconcile(dup.context, { eventId: notif1 })
+    await dup.handlers.reconcile(dup.context, { eventId: notif1 })
+    expect(dup.durable.has('dirty-requeue')).toBe(false)
+    dup.advance(100)
+    await dup.handlers.capture(dup.context, dup.timers()[0]!.parameter)
+    expect(dup.calls().polls).toBe(1)
+    expect(dup.state()?.captureScheduled).toBe(false)
+  })
+
+  test('activation bounds QuotaWait retries, releases exclusive lock, and schedules delayed capture', async () => {
+    let pollCalls = 0
+    const h = harness({
+      runtime: {
+        poll: async () => {
+          pollCalls += 1
+          return {
+            poll: { _tag: 'QuotaWait', nextPollNotBeforeMs: initialNow + pollCalls * 1_000 },
+            startedAtMs: initialNow + (pollCalls - 1) * 1_000,
+            completedAtMs: initialNow + (pollCalls - 1) * 1_000,
+          }
+        },
+      },
+    })
+    const state = await h.handlers.activate(h.context, { sourceRevision })
+    expect(pollCalls).toBe(brokerObservationMaximumQuotaWaitRetries + 1)
+    expect(h.sleeps).toHaveLength(brokerObservationMaximumQuotaWaitRetries)
+    expect(state.captureScheduled).toBe(true)
+    expect(state.lastSnapshotHash).toBeUndefined()
+    expect(h.timers()).toHaveLength(1)
+    expect(h.timers()[0]).toMatchObject({ method: 'capture' })
+  })
+
+  test('projector bounds AwaitingProtection retries even when deadlineAt is far in the future', async () => {
+    let calls = 0
+    const shortTimeoutMs = 3_000
+    const h = harness({
+      ownerConfig: { operationTimeoutMs: shortTimeoutMs },
+      runtime: {
+        project: async (_signal, eventId) => {
+          calls += 1
+          return {
+            _tag: 'AwaitingProtection',
+            eventId,
+            observedAt: new Date(initialNow).toISOString(),
+            deadlineAt: new Date(initialNow + 24 * 60 * 60_000).toISOString(),
+          }
+        },
+      },
+    })
+    const failure = await h.projectorHandlers.project(h.context, receipt).catch((cause: unknown) => cause)
+    expect(failure).toBeInstanceOf(TerminalError)
+    expect(calls).toBeLessThanOrEqual(brokerProtectionWaitMaximumAttempts(shortTimeoutMs) + 1)
+  })
+
+  test('rethrows 4xx TerminalError while recovering from exhausted-retry 500 TerminalError and transient errors', async () => {
+    const warnings: unknown[][] = []
+    const fatalPoll = new TerminalError('fatal broker credentials', { errorCode: 403 })
+    const hPoll = harness({
+      runtime: {
+        poll: async () => {
+          throw fatalPoll
+        },
+      },
+    })
+    expect(await hPoll.handlers.activate(hPoll.context, { sourceRevision }).catch((cause: unknown) => cause)).toBe(
+      fatalPoll,
+    )
+
+    const fatalProbe = new TerminalError('fatal protection contract error', { errorCode: 400 })
+    const hProbe = harness({
+      state: active(),
+      runtime: {
+        probeProtection: async () => {
+          throw fatalProbe
+        },
+      },
+    })
+    expect(
+      await hProbe.handlers
+        .refresh(hProbe.context, { sourceRevision, cycleId: '2'.repeat(64) })
+        .catch((e: unknown) => e),
+    ).toBe(fatalProbe)
+
+    // Restate converts exhausted finite-retry ctx.run errors into a 500 TerminalError; recovery must still schedule.
+    const exhaustedPoll = harness({
+      runtime: {
+        poll: async () => {
+          throw new TerminalError('Broker observation dependency is temporarily unavailable', { errorCode: 500 })
+        },
+      },
+    })
+    exhaustedPoll.context.console = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args)
+      },
+    } as typeof exhaustedPoll.context.console
+    const exhaustedState = await exhaustedPoll.handlers.activate(exhaustedPoll.context, { sourceRevision })
+    expect(exhaustedState.lastSnapshotHash).toBeUndefined()
+    expect(exhaustedState.captureScheduled).toBe(true)
+
+    const recoverable = harness({
+      runtime: {
+        poll: async () => {
+          throw new Error('transient socket reset')
+        },
+      },
+    })
+    recoverable.context.console = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args)
+      },
+    } as typeof recoverable.context.console
+    const state = await recoverable.handlers.activate(recoverable.context, { sourceRevision })
+    expect(state.lastSnapshotHash).toBeUndefined()
+    expect(warnings).toEqual([
+      [
+        'Broker observation capture failed before publication; the durable claim retains quota',
+        {
+          captureId: 'test-capture-0',
+          reason: 'handoff',
+          errorMessage: 'Broker observation dependency is temporarily unavailable',
+        },
+      ],
+      [
+        'Broker observation capture failed before publication; the durable claim retains quota',
+        { captureId: 'test-capture-0', reason: 'handoff', errorMessage: 'transient socket reset' },
+      ],
+    ])
+  })
+
+  test('schedule computes delayed send interval from journaled ctx.date.now instead of drifted transportClock', async () => {
+    const deliveries: Delivery[] = []
+    const durable = new Map<string, unknown>([['observation', active({ nextCaptureNotBeforeMs: initialNow + 5_000 })]])
+    const object = (
+      makeBaynBrokerObservations(
+        config,
+        {
+          verifyNotification: (candidate, nowMs) => verifyBrokerNotification(candidate, connection, nowMs),
+          probeProtection: async () => undefined,
+          recordNotification: async () => ({ covered: false }),
+          isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
+          project: async () => {
+            throw new Error('unused')
+          },
+          invalidate: async () => undefined,
+          activate: async () => undefined,
+          poll: async () => pollResult({ _tag: 'Unavailable', nextPollNotBeforeMs: 0 }),
+        },
+        [],
+        // Deliberately drifted transportClock (+500s) must not affect schedule() delay calculation.
+        { currentTimeMillisUnsafe: () => initialNow + 500_000 },
+      ) as unknown as { object: { reconcile: (ctx: ObjectContext, input: unknown) => Promise<void> } }
+    ).object
+    const ctx = {
+      key: controllerKey,
+      date: { now: async () => initialNow },
+      console: { warn: () => undefined },
+      request: () => ({ id: 'clock-check', attemptCompletedSignal: new AbortController().signal }),
+      get: async (k: string) => durable.get(k) ?? null,
+      clear: (k: string) => durable.delete(k),
+      set: (k: string, v: unknown) => durable.set(k, v),
+      run: async (_name: string, action: () => Promise<unknown>) => action(),
+      sleep: async () => undefined,
+      genericSend: (d: Delivery) => deliveries.push(d),
+    } as unknown as ObjectContext
+
+    await object.reconcile(ctx, receipt)
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0]?.delay).toEqual({ milliseconds: 5_000 })
   })
   test('a burst preempts the retained freshness timer and fences its stale delivery', async () => {
     const h = harness()

@@ -360,9 +360,6 @@ export const computeCanonicalInputDigest = (input: unknown): string =>
 
 export const computeSha256Hex = (body: Uint8Array | string): string => createHash('sha256').update(body).digest('hex')
 
-export const formatReplayIdentity = (identity: Pick<LogicalOperationIdentity, 'agentRunUid' | 'operationId'>): string =>
-  `${identity.agentRunUid}:${identity.operationId}`
-
 export const validateWriterFence = (fence: DurableWriterFence): DurableWriterFence => {
   const agentRunUid = fence.agentRunUid.trim()
   const workspaceUid = fence.workspaceUid.trim()
@@ -571,9 +568,11 @@ const hasNativeBlockingState = (nativeState: NativeSessionInspection): SessionRe
     )
   }
   if (nativeState.unresolvedToolCallIds.length > 0) {
+    const sample = nativeState.unresolvedToolCallIds.slice(0, 5).join(', ')
+    const suffix = nativeState.unresolvedToolCallIds.length > 5 ? ', ...' : ''
     return refuse(
       'unresolved_tool_calls',
-      `Native ${nativeState.provider} session has ${nativeState.unresolvedToolCallIds.length} unresolved tool call(s); refusing to repeat unknown writes`,
+      `Native ${nativeState.provider} session has ${nativeState.unresolvedToolCallIds.length} unresolved tool call(s) (${sample}${suffix}); refusing to repeat unknown writes`,
     )
   }
   if (nativeState.threadStatus === 'active' || nativeState.lastTurn?.status === 'in_progress') {

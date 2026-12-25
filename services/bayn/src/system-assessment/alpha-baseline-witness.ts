@@ -8,6 +8,7 @@ import {
 } from '../observe-composition/alpha-baseline-preparation'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { SystemAssessmentError } from './economics'
+import { compareCodePoint } from '../compare'
 
 export const PreparedAlphaBaselineSourceSchema = Schema.Struct({
   preparationHash: Sha256Schema,
@@ -100,7 +101,8 @@ export const derivePreparedAlphaBaselineSources = (cut: PreparedAlphaBaselineCut
         new SystemAssessmentError({ message: 'Prepared baseline witness has no retained source payload' }),
       )
     return sources.toSorted(
-      (a, b) => a.availableAt.localeCompare(b.availableAt) || a.preparationHash.localeCompare(b.preparationHash),
+      (a, b) =>
+        compareCodePoint(a.availableAt, b.availableAt) || compareCodePoint(a.preparationHash, b.preparationHash),
     )
   }).pipe(
     Result.mapError(

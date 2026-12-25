@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import zipfile
-from datetime import date, datetime, time
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -155,89 +154,11 @@ def write_payload(output: Path, data: dict[str, np.ndarray]) -> None:
 
 
 def prepare_payload(pack_path: Path, output: Path, ranges_output: Path) -> None:
-    import pyarrow.compute as pc
-    import pyarrow.parquet as pq
-
-    from bayn_research.playground.dev_pack import load_daily, open_pack
-
-    pack = open_pack(pack_path, pack_path.name)
-    if pack.manifest["kind"] != "archive":
-        raise ValueError("ALPHA-25 requires the registered SIP archive")
-    data = load_daily(pack)
-    dates = data["equity_dates"]
-    check_calendar(dates)
-    symbols = np.asarray(pack.manifest["coverage"]["intraday_5m_rth"]["symbols"])
-    # DAQ timestamps are UTC bar starts. Session clocks follow Eastern DST and explicit half days.
-    eastern = ZoneInfo("America/New_York")
-    start = np.array(
-        [int(datetime.combine(date.fromisoformat(day), time(9, 30), eastern).timestamp()) for day in dates]
+    del pack_path, output, ranges_output
+    raise RuntimeError(
+        "ALPHA-25 prepare_payload requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
     )
-    shape = (len(dates), len(symbols), SLOTS)
-    close = np.full(shape, np.nan, dtype=np.float32)
-    vwap = close.copy()
-    volume = np.full(shape, -1, dtype=np.int32)
-    opens = np.full(shape[:2], np.nan, dtype=np.float32)
-    highs = np.full(shape[:2], -np.inf, dtype=np.float64)
-    lows = np.full(shape[:2], np.inf, dtype=np.float64)
-    with pq.ParquetFile(pack.path / "intraday.parquet") as tape:
-        for batch in tape.iter_batches(
-            columns=["symbol", "timestamp", "open", "high", "low", "close", "volume", "vwap"], batch_size=262_144
-        ):
-            stamps = pc.strptime(batch.column("timestamp"), format="%Y-%m-%dT%H:%M:%SZ", unit="s")
-            epoch = stamps.to_numpy().astype("int64")
-            session = np.searchsorted(start, epoch, side="right") - 1
-            names = batch.column("symbol").to_numpy(zero_copy_only=False)
-            asset = np.searchsorted(symbols, names)
-            offset = epoch - start[session]
-            slot = offset // 300
-            values = batch.column("volume").to_numpy()
-            if (
-                np.any(session < 0)
-                or np.any(asset >= len(symbols))
-                or np.any(symbols[asset] != names)
-                or np.any((slot < 0) | (slot >= SLOTS) | (offset % 300 != 0))
-                or np.any((values < 0) | (values > np.iinfo(np.int32).max))
-                or np.any(volume[session, asset, slot] != -1)
-            ):
-                raise ValueError("unexpected price row in the verified SIP pack")
-            close[session, asset, slot] = batch.column("close").to_numpy()
-            vwap[session, asset, slot] = batch.column("vwap").to_numpy()
-            volume[session, asset, slot] = values
-            np.maximum.at(highs, (session, asset), batch.column("high").to_numpy())
-            np.minimum.at(lows, (session, asset), batch.column("low").to_numpy())
-            first = slot == 0
-            opens[session[first], asset[first]] = batch.column("open").to_numpy()[first]
-    hedge = np.flatnonzero(symbols == HEDGE).item()
-    slots = np.where(volume[:, hedge] >= 0, np.arange(SLOTS) + 1, 0).max(axis=1)
-    if not np.isin(slots, (42, 78)).all() or np.any(
-        (volume >= 0) & (np.arange(SLOTS)[None, None, :] >= slots[:, None, None])
-    ):
-        raise ValueError("SIP bars do not fit the registered regular and early-close session clocks")
-    write_payload(
-        output,
-        {
-            "dates": dates,
-            "symbols": symbols,
-            "close": close,
-            "volume": volume,
-            "vwap": vwap,
-            "open": opens,
-            "slots": slots,
-            "daily_symbols": data["equity_symbols"],
-            "daily_stock_mask": data["stock_mask"],
-            "daily_bars": data["equity_bars"],
-        },
-    )
-    load_payload(output)
-    picks = np.searchsorted(symbols, (*STOCKS, HEDGE))
-    with ranges_output.open("xb") as handle:
-        np.savez_compressed(
-            handle,
-            dates=dates,
-            symbols=symbols[picks],
-            high=np.where(np.isfinite(highs[:, picks]), highs[:, picks], np.nan),
-            low=np.where(np.isfinite(lows[:, picks]), lows[:, picks], np.nan),
-        )
 
 
 def load_ranges(path: Path, dates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

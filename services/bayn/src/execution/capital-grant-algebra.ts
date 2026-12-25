@@ -2,6 +2,7 @@ import { DateTime, pipe, Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
 import type { RuntimeBuildMetadata } from '../config/model'
+import { parseUtcMillis } from '../time'
 
 import {
   Authority,
@@ -336,12 +337,14 @@ export const validateCurrentGenerationHistory = <History extends AuthorityGenera
     })
   }
   const historyActivatedAt = DateTime.formatIso(DateTime.makeUnsafe(historyActivatedAtEpochMillis))
+  const currentUpdatedAtMs = parseUtcMillis(current.updatedAt)
   // Historical observations remain millisecond-resolution; authority identity is not truncated for storage or binding.
   if (
     history.generationHash !== current.generationHash ||
     history.maximum !== current.maximum ||
     historyVersion > current.version ||
-    historyActivatedAtEpochMillis > Date.parse(current.updatedAt)
+    currentUpdatedAtMs === undefined ||
+    historyActivatedAtEpochMillis > currentUpdatedAtMs
   ) {
     return fail({
       _tag: 'CurrentGenerationHistoryMismatch',

@@ -134,7 +134,7 @@ def study(
         "providerCalls": 0,
         "spendUsd": "0",
         "protocol": "v44",
-        "model": MODEL,
+        "model": "jev-1.14.0",
         "native": {k: v for k, v in audit.items() if k != "rows"},
         "projected": {k: v for k, v in projection.items() if k != "rows"},
         "obstruction": obstruction_bounds(contribution_counts(contributions), proposals),

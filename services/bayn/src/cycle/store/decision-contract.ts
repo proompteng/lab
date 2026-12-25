@@ -1,3 +1,4 @@
+import { createInternalSlot } from '../../internal-brand'
 import type { CycleDecisionDocument } from '../../shadow-decision-contract'
 
 export interface CycleStoreDecisionFailure {
@@ -10,16 +11,16 @@ export interface CycleDecisionStoreEvidence {
   readonly executionGenerationIsSuperseded: boolean
 }
 
-const decisionStoreEvidence = new WeakMap<object, CycleDecisionStoreEvidence>()
+const decisionStoreEvidenceSlot = createInternalSlot<CycleDecisionStoreEvidence>('bayn.cycle.decisionStoreEvidence')
 
 export const attachCycleDecisionStoreEvidence = (
   document: CycleDecisionDocument,
   evidence: CycleDecisionStoreEvidence,
 ): CycleDecisionDocument => {
-  const attached = Object.freeze({ ...document }) satisfies CycleDecisionDocument
-  decisionStoreEvidence.set(attached, evidence)
-  return attached
+  const attached = { ...document } satisfies CycleDecisionDocument
+  decisionStoreEvidenceSlot.attach(attached, evidence)
+  return Object.freeze(attached)
 }
 
 export const cycleDecisionStoreEvidence = (document: CycleDecisionDocument): CycleDecisionStoreEvidence | undefined =>
-  decisionStoreEvidence.get(document)
+  decisionStoreEvidenceSlot.get(document)

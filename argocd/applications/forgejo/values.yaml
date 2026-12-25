@@ -43,10 +43,10 @@ service:
 
 gitea:
   podAnnotations:
-    delivery.proompteng.ai/source-revision: 3a850019c1d57222e5cf00db843f1f105a995a64
-    delivery.proompteng.ai/image-digest: sha256:328ef582143d7632f3fc8251c3750379049021366c74347afd00975f21780159
+    delivery.proompteng.ai/source-revision: 7d679d9285361e2330ec4cede5e223bb7fd36b36
+    delivery.proompteng.ai/image-digest: sha256:0fa89f5219e30f4b206f9de9c4d3260cfd6283513e434ffc0757ec23e2eda4dc
     delivery.proompteng.ai/upstream-digest: sha256:e35dcbe7539384afe5e90c42bb2a59c03763cfd971c0e4c46691638fc9415bcd
-    delivery.proompteng.ai/created: 2026-12-15T22:36:02-08:00
+    delivery.proompteng.ai/created: 2026-12-25T14:13:31-08:00
   admin:
     existingSecret: forgejo-admin
     username: kalmyk

@@ -2,6 +2,7 @@ import { Result } from 'effect'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { quantityScale } from '@/src/quantity'
 import { before, type AuditSession } from '@/tools/reports/live-profitability/evidence'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 
 // Previous position direction, then new direction. Only a known, negative same-name
@@ -10,8 +11,8 @@ const groups = ['BUY-BUY', 'BUY-SELL', 'SELL-BUY', 'SELL-SELL'] as const
 type Group = (typeof groups)[number]
 const rule = {
   version: 'bayn.jev.reentry.v1',
-  sleeve: 'JEV_V49',
-  strategyProtocol: '25b8842766f47968a77b9780804f9510c7c7ff6d68fde885d990a862806897cd',
+  sleeve: jevPrograms.JEV_V50.cohort,
+  strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
   groups,
   historySessions: 20,
   maxSkippedPercent: 10,
