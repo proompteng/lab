@@ -8,6 +8,7 @@ metadata:
     tier: node
     app: whereabouts-reconciler
 spec:
+  revisionHistoryLimit: 5
   # replicas must not be set to more than 1; there is no leader election, so running multiple replicas would cause duplicate reconciliation.
   replicas: 1
   selector:
