@@ -5,6 +5,32 @@ const workflow = '.github/workflows/bayn-build-push.yml'
 const productApplicationSet = 'argocd/applicationsets/product.yaml'
 const pageSize = 100
 
+const brokerFeedPaths = [
+  'services/dorvud/gradle/**',
+  'services/dorvud/gradlew',
+  'services/dorvud/gradle.properties',
+  'services/dorvud/settings.gradle.kts',
+  'services/dorvud/build.gradle.kts',
+  'services/dorvud/platform/**',
+  '!services/dorvud/platform/src/test/**',
+  '!services/dorvud/platform/README.md',
+  'services/dorvud/websockets/**',
+  '!services/dorvud/websockets/src/test/**',
+  '!services/dorvud/websockets/README.md',
+  'nix/images/bayn-broker-feed.nix',
+  'nix/images/dorvud-jvm-service.nix',
+  'nix/packages.nix',
+  'flake.nix',
+  'flake.lock',
+  '.github/workflows/bayn-broker-feed-validation.yml',
+]
+
+type PublicationPlan = {
+  readonly image: boolean
+  readonly baseSha: string
+  readonly brokerFeed: boolean
+}
+
 const matrixGeneratorKeys = new Set(['matrix', 'selector', 'template'])
 const listGeneratorKeys = new Set(['list', 'selector', 'template'])
 const matrixAllowedKeys = new Set(['generators', 'template'])
@@ -275,9 +301,11 @@ const commonAncestor = (head: string, source: string): string | undefined => {
   return result.stdout.toString().trim()
 }
 
-const planPublication = (env: NodeJS.ProcessEnv): boolean => {
+const planPublication = (env: NodeJS.ProcessEnv): PublicationPlan => {
+  const fullCohort: PublicationPlan = { image: true, baseSha: '', brokerFeed: true }
+  const skipCohort: PublicationPlan = { image: false, baseSha: '', brokerFeed: false }
   // The workflow's source guard admits explicit recovery before reaching this planner.
-  if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return true
+  if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return fullCohort
   const head = env.GITHUB_SHA
   const repository = env.GITHUB_REPOSITORY
   if (env.GITHUB_EVENT_NAME !== 'push' || !isCommit(head) || !repository)
@@ -314,7 +342,7 @@ const planPublication = (env: NodeJS.ProcessEnv): boolean => {
         continue
 
       console.log(`Verified Bayn publication base: ${source} (run ${id}, attempt ${attempt})`)
-      if (ancestor === head) return false // Already published or superseded by a published descendant.
+      if (ancestor === head) return skipCohort // Already published or superseded by a published descendant.
       const targets = parseTargets("image: ['', 'services/bayn']", '', workflow, 'push')
       const imageTarget = targets.image
       if (!imageTarget) throw new Error('Missing Bayn publication target')
@@ -328,8 +356,11 @@ const planPublication = (env: NodeJS.ProcessEnv): boolean => {
           }
         : targets
       const { files, affected } = selectAffectedRange('push', source, head, nonApplicationSetTargets, true)
-      if (affected.image === true) return true
-      if (!watchesProductApplicationSet || !files.includes(productApplicationSet)) return false
+      if (affected.image === true) {
+        const brokerFeed = files.some((file) => matchesPaths(file, brokerFeedPaths))
+        return { image: true, baseSha: source, brokerFeed }
+      }
+      if (!watchesProductApplicationSet || !files.includes(productApplicationSet)) return skipCohort
 
       const decision = evaluateProductApplicationSetChange(
         readGitFile(source, productApplicationSet),
@@ -337,27 +368,30 @@ const planPublication = (env: NodeJS.ProcessEnv): boolean => {
       )
       if (decision === 'unchanged') {
         console.log(`${productApplicationSet} changed outside Bayn scope; skipping cohort publication.`)
-        return false
+        return skipCohort
       }
       if (decision === 'indeterminate') {
         console.warn(
           `::warning::Could not prove ${productApplicationSet} unchanged for Bayn between ${source} and ${head}; building the full cohort.`,
         )
+        return fullCohort
       }
-      return true
+      return { image: true, baseSha: source, brokerFeed: false }
     }
     if (runs.length < pageSize) break
   }
 
   // Never use the previous push as a substitute: coalescing may have dropped that run.
   console.warn('::warning::No verified Bayn cohort in available main history; building the full cohort.')
-  return true
+  return fullCohort
 }
 
 if (import.meta.main) {
   const output = process.env.GITHUB_OUTPUT
   if (!output) throw new Error('Bayn publication planning requires GITHUB_OUTPUT')
-  const image = planPublication(process.env)
-  console.log(`Bayn cohort affected: ${image}`)
-  appendFileSync(output, `image=${image}\n`)
+  const plan = planPublication(process.env)
+  console.log(
+    `Bayn cohort affected: ${plan.image} (base_sha=${plan.baseSha || 'none'}, broker_feed=${plan.brokerFeed})`,
+  )
+  appendFileSync(output, `image=${plan.image}\nbase_sha=${plan.baseSha}\nbroker_feed=${plan.brokerFeed}\n`)
 }
