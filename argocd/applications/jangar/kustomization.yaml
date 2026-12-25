@@ -12,6 +12,7 @@ resources:
   - discord-codex-bot-sealedsecret.yaml
   - discord-success-channel-sealedsecret.yaml
   - app-tailscale-service.yaml
+  - tailscale-ingress.yaml
   - ingressroute-jangar-k8s-private.yaml
   - ingressroute-openwebui-k8s-private.yaml
   - postgres-upgrade-final-backup.yaml
@@ -45,5 +46,5 @@ images:
     newTag: v0.14.0
     digest: sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10
   - name: registry.ide-newton.ts.net/lab/jangar
-    newTag: kargo-sha-fe4284f8baafec46050f33fddac294992fa2b8ea-run-51856813002
-    digest: sha256:aad2675b24086b0a36f9a7128fcca0dec18a7c1f223e4e733acac4ced2fb6585
+    newTag: kargo-sha-7097511e7113cba7ed670d928884a089dfd637a5-run-51859655343
+    digest: sha256:022195d3356fa79927b43dfecc645ef6783cc1ad019c7d363947a2292830d0e6
