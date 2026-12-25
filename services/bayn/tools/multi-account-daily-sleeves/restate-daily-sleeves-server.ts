@@ -135,7 +135,7 @@ export const bootstrapSchedule = (
             method: 'POST',
             headers: {
               'content-type': 'application/json',
-              'idempotency-key': `bayn-daily-sleeves-${sourceRevision}-${generation}`,
+              'idempotency-key': `bayn-intraday-shadow-${sourceRevision}-${generation}`,
             },
             body: '{}',
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
@@ -185,7 +185,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     })
   }
   const identityKeys = yield* Effect.fromResult(decodeRestateRequestIdentityKeys(config.identityKeys))
-  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-daily-sleeves')
+  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-intraday-shadow')
   const telemetry = yield* acquireRestateTelemetry({
     ...telemetryConfig,
     serviceVersion: config.sourceRevision,
@@ -240,12 +240,12 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
 }).pipe(Effect.scoped)
 
 if (import.meta.main) {
-  initializeErrorTracking('bayn-daily-sleeves')
+  initializeErrorTracking('bayn-intraday-shadow')
   NodeRuntime.runMain(
     Layer.effectDiscard(dailySleevesServerProgram).pipe(
-      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-daily-sleeves')),
+      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-intraday-shadow')),
       Layer.launch,
-      reportTerminalFailure('bayn-daily-sleeves'),
+      reportTerminalFailure('bayn-intraday-shadow'),
     ),
   )
 }

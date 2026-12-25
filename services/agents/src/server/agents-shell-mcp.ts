@@ -7,6 +7,8 @@ export {
   normalizeMcpAcceptHeader,
   oauthIdentityAllowed,
   oauthProtectedResourceMetadata,
+  protectedResourceMetadataPath,
+  protectedResourceMetadataUrl,
   resolveWorkspacePath,
   startAgentsShellServer,
   type AgentsShellConfig,

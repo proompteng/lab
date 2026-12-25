@@ -1,8 +1,8 @@
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 
 export const AGENTS_SHELL_VERSION = '0.4.0'
-export const DEFAULT_RESOURCE = 'https://agents-shell.proompteng.ai'
-export const DEFAULT_ISSUER = 'https://auth.proompteng.ai/realms/master'
+export const DEFAULT_RESOURCE = 'https://agents-shell.proompteng.ai/mcp'
+export const DEFAULT_ISSUER = 'https://auth.proompteng.ai/realms/platform'
 export const PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource'
 export const DEFAULT_REPO_BASE_BRANCH = 'main'
 export const DEFAULT_TIMEOUT_SECONDS = 60
