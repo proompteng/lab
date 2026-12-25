@@ -3,7 +3,7 @@ import { allocateMetaPortfolio } from '@/src/compounding/meta-allocator'
 import { canonicalHashV1Result } from '@/src/hash'
 import { v48EquityMarketProfile } from '@/src/jev/markets'
 import { intradayRisk } from '@/src/strategy/deterministic-intraday-core/model'
-import { defaultSequentialEProcessConfig, runCohortSequentialEBh } from '@/src/system-assessment/sequential-confidence'
+import { defaultSequentialEProcessConfig, runCohortSequentialEBh } from '@/src/stats/sequential-confidence'
 import { entryScreen, shadowSleeves } from './book'
 
 const digest = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
@@ -12,12 +12,12 @@ const members = shadowSleeves.flatMap((sleeve) => [
   { sleeve, id: sleeve + '-tight', spreadBps: entryScreen.maxSpreadBps },
 ])
 const policy = {
-  version: 'bayn.shadow.paired.v2',
+  version: 'bayn.shadow.paired.v3',
   members,
   market: v48EquityMarketProfile.universeSymbolHash,
   risk: intradayRisk,
   entryScreen,
-  indication: 'latest-unambiguous-pre-cut',
+  indication: 'latest-iex-snapshot-confirmed-at-event-time',
   coverage: 'complete-dependencies-by-sleeve',
   control: 'same-sleeve-same-admission',
   sessions: intradayRisk.annualSessions,

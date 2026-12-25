@@ -1,11 +1,11 @@
 import { Effect, Option, Result, Schema, Stream } from 'effect'
 
 import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
-import { MarketCalendarObservationSchema, OrderSide as AlpacaOrderSide } from '../broker/alpaca/model'
+import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { alpacaOrderSideToContract } from '../broker/alpaca/wire-adapters'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
-import { BrokerEnvironment } from '../broker/identity'
 import { replayOrderReceipts } from './replay-order-receipts'
 import { fillObservation } from '../broker/observations'
 import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
@@ -38,7 +38,7 @@ import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-r
 import {
   ControlStudyOpeningSchema,
   ControlStudyPlanSchema,
-  verifyControlStudyOpening,
+  bindControlStudyOpeningRisk,
 } from '../intraday-replay/control-binding'
 import { registeredStrategyReplayInferenceTariff } from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
@@ -107,6 +107,7 @@ import {
   validateResearchStrategyBinding,
   type ResearchStrategyBinding,
 } from './strategy-binding'
+import { compareCodePoint } from '../compare'
 
 const { Candidate, Incumbent } = JevResearchPolicy
 const SizeOnly = 'SIZE_ONLY_JEV'
@@ -219,34 +220,6 @@ type SizingArm = typeof ArmSchema.Type
 type ReproducedSizingBacktest = Result.Result.Success<ReturnType<typeof reproduceRegisteredJevBacktest>>
 
 const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
-const bindOpeningRisk = (
-  expected: typeof RegistrationSchema.Type.opening,
-  opening: typeof ControlStudyOpeningSchema.Type,
-  evidenceSha256: string,
-  openAt: string,
-) =>
-  Result.gen(function* () {
-    const { inputs } = opening
-    const { policyHash } = yield* verifyControlStudyOpening(opening, expected, openAt)
-    if (
-      opening.broker.environment !== BrokerEnvironment.Sandbox ||
-      !canonicalJsonEqualV1(opening.build, expected.build) ||
-      inputs.portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n) ||
-      BigInt(inputs.dayStartEquityMicros) <= 0n ||
-      BigInt(inputs.peakEquityMicros) < BigInt(inputs.dayStartEquityMicros)
-    )
-      return yield* fail('Sizing research requires the preregistered, reconciled physical opening and risk budgets')
-    return {
-      accountId: expected.broker.accountId,
-      policyHash,
-      evidenceSha256,
-      observedAt: inputs.observedAt,
-      dayStartEquityMicros: inputs.dayStartEquityMicros,
-      peakEquityMicros: inputs.peakEquityMicros,
-      dailyTradedNotionalMicros: '0',
-    }
-  })
-
 const expectedPlanRequestHash = (plan: ExecutionOrderPlan, clientOrderId: string) =>
   Result.gen(function* () {
     const notionalLimitMicros =
@@ -772,7 +745,7 @@ const verifyReplayOrderAuthority = (input: {
     // The validated ledger preserves execution order within a shared timestamp.
     for (const fill of fills) {
       const verified = verifiedOrdersById.get(fill.brokerOrderId)
-      const fillSide = fill.side === AlpacaOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell
+      const fillSide = alpacaOrderSideToContract(fill.side)
       if (
         verified === undefined ||
         fill.clientOrderId !== verified.entry.order.clientOrderId ||
@@ -981,7 +954,7 @@ const verifyReplayOrderAuthority = (input: {
             }),
         )
         const normalizedFill = normalizedFillEvent.fill
-        const fillSide = ledgerFill.side === AlpacaOrderSide.Buy ? 'BUY' : 'SELL'
+        const fillSide = alpacaOrderSideToContract(ledgerFill.side)
         const priceAtoms = (BigInt(ledgerFill.priceMicros) * 1000n).toString()
         if (
           normalizedFill.accountId !== prepared.identity.accountId ||
@@ -1159,13 +1132,13 @@ const verifyReplayOrderAuthority = (input: {
         const expectedPositions = obsBroker.positions
           .filter((position) => BigInt(position.quantityAtoms) !== 0n)
           .map((position) => ({ symbol: position.symbol, quantityAtoms: position.quantityAtoms }))
-          .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+          .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
         const observedPositions =
           observedRec === undefined
             ? []
             : observedRec.positions
                 .filter((position) => BigInt(position.quantityAtoms) !== 0n)
-                .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+                .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
         if (
           observedRec === undefined ||
           observedRec.contentHash !== obsBroker.reconciliation.contentHash ||
@@ -1463,8 +1436,14 @@ export const assessSizingResearch = <ObserverDependencies = never>(
       Schema.fromJsonString(ControlStudyOpeningSchema),
       strictParseOptions,
     )(yield* readText(data.openingFileHash))
-    const opening = yield* Effect.fromResult(
-      bindOpeningRisk(registration.opening, physical, data.openingFileHash, first.openAt),
+    const { retainedOpeningRisk: opening } = yield* Effect.fromResult(
+      bindControlStudyOpeningRisk(
+        physical,
+        registration.opening,
+        registration.opening.build,
+        data.openingFileHash,
+        first.openAt,
+      ),
     )
     const allocationRuleHash = yield* Effect.fromResult(canonicalHashV1Result(costAttributionRule))
     const verifiedSources = new Set([...artifacts.keys(), allocationRuleHash])
@@ -1544,7 +1523,7 @@ export const assessSizingResearch = <ObserverDependencies = never>(
         cut.source.coverageEndMs < Date.parse(last.closeAt) ||
         !canonicalJsonEqualV1(cut.interval, interval) ||
         !canonicalJsonEqualV1(cut.retainedOpeningRisk, opening) ||
-        cut.openingCashMicros !== opening.dayStartEquityMicros ||
+        cut.openingCashMicros !== physical.inputs.portfolio.brokerState.account.cashMicros ||
         (cut.equityExecutionTape !== undefined) !== registration.scenario.usesEquityExecutionTape ||
         !canonicalJsonEqualV1(cut.assumptions, registration.scenario.assumptions) ||
         !canonicalJsonEqualV1(cut.cadence, registration.scenario.cadence) ||
@@ -1705,7 +1684,7 @@ export const assessSizingResearch = <ObserverDependencies = never>(
           {
             sessions,
             costAllocationPlans: registration.costAllocationPlans,
-            allocationMicros: opening.dayStartEquityMicros,
+            allocationMicros: physical.inputs.portfolio.brokerState.account.cashMicros,
             accountBindingHash: arm.accountBindingHash,
             allocationRuleHash,
             tariff,

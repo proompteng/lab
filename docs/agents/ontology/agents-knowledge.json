@@ -80,6 +80,10 @@
   "ruleTag": "agents canonical rule",
   "rules": [
     {
+      "description": "Use inspect_trajectories for caller-scoped Loki receipts. Check gaps and terminal job outcomes before counting failures. Re-read mismatched patch ranges, verify executables and PostgreSQL columns with target_probe, and resume jobs with read before retrying immutable request keys. Share only reviewed fixes and synthetic regression cases.",
+      "name": "Agents Shell trajectory recovery"
+    },
+    {
       "description": "Use Conventional Commits and matching PR titles in the form <type>(<scope>): <summary>. Stage only owned paths and link the issue if there is one. Follow AGENTS.md and the repository PR template.",
       "name": "Conventional Commits"
     },

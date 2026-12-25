@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { PgClient } from '@effect/sql-pg'
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, Result, Schema, Stream } from 'effect'
 import { ConnectionError, SqlError, StatementTimeoutError } from 'effect/sql/SqlError'
 import { TestClock } from 'effect/testing'
@@ -28,10 +28,10 @@ import {
 import { makeNativeArrivalStore, streamNativeArrivalChunkPage, readNativeArrivalEpoch } from './native-arrival-postgres'
 import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
 import { PostgresClientLive } from './postgres-client'
-import { migrationLoader } from './migrations'
 import { postgresMigrations } from './postgres-migrations'
 import { readValuationQuotes } from '../system-assessment/valuation-quotes'
 import { registrationFixture } from '../system-assessment/fixtures.test-support'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afterOrdinal: number) =>
   Effect.gen(function* () {
@@ -552,12 +552,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 142))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 142)
         const store = makeNativeArrivalStore(sql)
         const first = chunk(0, null)
         const second = chunk(1, first.contentHash)
@@ -988,16 +983,11 @@ describePostgres('PostgreSQL native arrival retention', () => {
     )
   })
 
-  test('write-throughput upgrade sets EXTERNAL payload storage, preserves retained chunks and keeps every guard rejection', async () => {
+  test('write-throughput upgrades pace only TOAST vacuum, preserve retained chunks and keep every guard rejection', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 239))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 239)
         const store = makeNativeArrivalStore(sql)
         const first = chunk(0, null)
         const second = chunk(1, first.contentHash)
@@ -1005,8 +995,22 @@ describePostgres('PostgreSQL native arrival retention', () => {
         yield* store.append([first, second])
         const before = yield* sql`SELECT capture_id,ordinal,content_hash,header,compressed
           FROM native_arrival_chunks ORDER BY capture_id,ordinal`
+        const storage = sql`SELECT chunks.relfilenode AS chunks, payload.relfilenode AS payload
+          FROM pg_class chunks JOIN pg_class payload ON payload.oid = chunks.reltoastrelid
+          WHERE chunks.oid = 'native_arrival_chunks'::regclass`
+        const files = yield* storage
         yield* postgresMigrations
         yield* postgresMigrations
+        expect(yield* storage).toEqual(files)
+        expect(
+          yield* sql`SELECT chunks.reloptions AS main, option_name, option_value
+            FROM pg_class chunks JOIN pg_class payload ON payload.oid = chunks.reltoastrelid
+            CROSS JOIN pg_options_to_table(payload.reloptions)
+            WHERE chunks.oid = 'native_arrival_chunks'::regclass ORDER BY option_name`,
+        ).toEqual([
+          { main: null, option_name: 'autovacuum_vacuum_cost_limit', option_value: '40' },
+          { main: null, option_name: 'log_autovacuum_min_duration', option_value: '1000' },
+        ])
         expect(yield* sql`SELECT migration_id FROM schema_migrations WHERE migration_id=239`).toEqual([
           { migration_id: 239 },
         ])

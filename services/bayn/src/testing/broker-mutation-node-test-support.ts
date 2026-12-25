@@ -12,7 +12,9 @@ import { HttpClient } from 'effect/http'
 import { makeMutation } from '../broker/alpaca-mutations/interpreter'
 import { MutationFailure, MutationOperation, type BrokerMutationError } from '../broker/alpaca-mutations/model'
 import { alpacaHttpLayer } from '../broker/alpaca/http'
-import { AccountStatus, type BrokerReadShape, type ReadPreflight } from '../broker/alpaca/model'
+import { type BrokerReadShape, type ReadPreflight } from '../broker/alpaca/model'
+import { contractAccountStatusToAlpaca } from '../broker/alpaca/wire-adapters'
+import { AccountStatus } from '../execution/contracts'
 import { type BrokerSessionShape } from '../broker/alpaca/session'
 import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connection'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
@@ -166,7 +168,7 @@ const preflight: ReadPreflight = {
   environment: BrokerEnvironment.Sandbox,
   baseUrl: alpacaSandboxBaseUrl,
   accountId,
-  accountStatus: AccountStatus.Active,
+  accountStatus: contractAccountStatusToAlpaca(AccountStatus.Active),
   accountBlocked: false,
   tradingBlocked: false,
   tradeSuspendedByUser: false,

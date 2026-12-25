@@ -11,7 +11,12 @@ import {
   maxShadowQuoteWindowMs,
   shadowQuotePageLimit,
   shadowQuotes,
+  shadowIndications,
   shadowAuditQuotes,
+  v4AllowedSymbols,
+  v4ShadowIndications,
+  v4ShadowQuotes,
+  v4ShadowAuditQuotes,
   paperFillQuotes,
   type ShadowQuote,
 } from './quotes'
@@ -23,12 +28,12 @@ const verifySignature: (
 ) => Effect.Effect<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> = shadowQuotes
 void verifySignature
 
-const testKey = 'fixture-macro-core-key-id-9f3a'
-const testSecret = 'fixture-macro-core-secret-key-8c2d'
+const testKey = 'fixture-alpaca-key-id-9f3a'
+const testSecret = 'fixture-alpaca-secret-key-8c2d'
 
 const defaultCredentials = ConfigProvider.fromUnknown({
-  BAYN_MACRO_CORE_ALPACA_KEY_ID: testKey,
-  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: testSecret,
+  BAYN_ALPACA_KEY_ID: testKey,
+  BAYN_ALPACA_SECRET_KEY: testSecret,
 })
 
 const afterMs = Date.UTC(2026, 11, 10, 14, 35, 0, 0)
@@ -132,6 +137,74 @@ const makeMockHttp = (steps: readonly ScriptedStep[]) => {
   return { client, recorded }
 }
 
+const latestAt = (mock: ReturnType<typeof makeMockHttp>, names: readonly string[]) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(throughMs)
+      return yield* shadowIndications(names).pipe(Effect.provideService(Clock.Clock, clock))
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+
+test('the live screen reads one IEX snapshot and cannot replace stale, missing, withdrawn or future prices', async () => {
+  const t = new Date(throughMs - 15).toISOString()
+  const mock = makeMockHttp([
+    {
+      body: {
+        quotes: {
+          AMD: wireQuote(t),
+          NVDA: wireQuote(new Date(throughMs - 1001).toISOString()),
+          MU: wireQuote(t, { bs: 0 }),
+          QQQ: wireQuote('2026-12-10T14:35:10.000000001Z'),
+          AVGO: wireQuote(t, { bx: 'Q' }),
+          META: wireQuote(t, { c: ['H', 'C'] }),
+        },
+      },
+    },
+  ])
+  const q = await latestAt(mock, ['AMD', 'NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA', 'AMD'])
+  expect(q['AMD']?.at).toBe(t)
+  for (const name of ['NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA']) expect(q[name]).toBeNull()
+  expect(mock.recorded).toHaveLength(1)
+  const [call] = mock.recorded
+  expect(call?.url.origin + call!.url.pathname).toBe('https://data.alpaca.markets/v2/stocks/quotes/latest')
+  expect(call?.url.searchParams.get('feed')).toBe('iex')
+  expect(call?.url.searchParams.get('symbols')?.split(',').sort()).toEqual(Object.keys(q).sort())
+  expect(call?.url.searchParams.has('start')).toBe(false)
+  expect(call?.method).toBe('GET')
+  expect(call?.redirect).toBe('error')
+})
+
+test.each([
+  { quotes: { AMD: [wireQuote(new Date(throughMs).toISOString())] } },
+  { quotes: { MU: wireQuote(new Date(throughMs).toISOString()) } },
+  { quotes: {}, next_page_token: 'partial' },
+])('refuses a misrouted or partial snapshot %#', async (body) => {
+  const mock = makeMockHttp([{ body }])
+  await expect(latestAt(mock, ['AMD'])).rejects.toThrow()
+  expect(mock.recorded).toHaveLength(1)
+})
+
+test('a later quote cannot supply or change a frozen indication when the archive catches up', async () => {
+  const t = '2026-12-10T14:35:09.800Z'
+  const one = wireQuote(t)
+  const other = wireQuote('2026-12-10T14:35:09.900Z')
+  const mock = makeMockHttp([{ body: { quotes: { AMD: [one, other], QQQ: [other], MU: [one, one] } } }])
+  const confirmed = await Effect.runPromise(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: t, QQQ: t, MU: t }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+    ),
+  )
+  expect(confirmed['AMD']?.at).toBe(t)
+  expect(confirmed['QQQ']).toBeNull()
+  expect(confirmed['MU']).toBeNull()
+})
+
 test('the indication uses the last update across pages, including a withdrawal; a forward mark uses the first', async () => {
   const first = wireQuote('2026-12-10T14:35:00.200Z')
   const next = wireQuote('2026-12-10T14:35:00.700Z', { ap: 121 })
@@ -142,7 +215,7 @@ test('the indication uses the last update across pages, including a withdrawal; 
   ]
   const mock = makeMockHttp(steps)
   const latest = await Effect.runPromise(
-    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, 'indication').pipe(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: next.t, QQQ: invalid.t, MU: next.t }).pipe(
       Effect.provideService(HttpClient.HttpClient, mock.client),
       Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
     ),
@@ -904,7 +977,7 @@ describe('shadowQuotes IEX reader', () => {
     ])
 
     const latest = await Effect.runPromise(
-      shadowQuotes(['AMD', 'NVDA', 'QQQ', 'TSLA'], afterMs, throughMs, 'indication').pipe(
+      shadowQuotes(['AMD', 'NVDA', 'QQQ', 'TSLA'], afterMs, throughMs, { AMD: t1, NVDA: t2, QQQ: t2, TSLA: t2 }).pipe(
         Effect.provideService(HttpClient.HttpClient, mock.client),
         Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
       ),
@@ -1015,22 +1088,16 @@ describe('shadowQuotes IEX reader', () => {
     }
   })
 
-  test('requires BAYN_MACRO_CORE_ALPACA_KEY_ID and BAYN_MACRO_CORE_ALPACA_SECRET_KEY without falling back', async () => {
+  test('requires non-empty BAYN_ALPACA_KEY_ID and BAYN_ALPACA_SECRET_KEY', async () => {
     for (const provider of [
       ConfigProvider.fromUnknown({}),
       ConfigProvider.fromUnknown({
-        BAYN_ALPACA_KEY_ID: 'wrong-key',
-        BAYN_ALPACA_SECRET_KEY: 'wrong-secret',
-        BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
-        BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
+        BAYN_ALPACA_KEY_ID: '   ',
+        BAYN_ALPACA_SECRET_KEY: testSecret,
       }),
       ConfigProvider.fromUnknown({
-        BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
-        BAYN_MACRO_CORE_ALPACA_SECRET_KEY: testSecret,
-      }),
-      ConfigProvider.fromUnknown({
-        BAYN_MACRO_CORE_ALPACA_KEY_ID: testKey,
-        BAYN_MACRO_CORE_ALPACA_SECRET_KEY: '',
+        BAYN_ALPACA_KEY_ID: testKey,
+        BAYN_ALPACA_SECRET_KEY: '',
       }),
     ]) {
       const mock = makeMockHttp([])
@@ -1038,7 +1105,6 @@ describe('shadowQuotes IEX reader', () => {
       const { error, rendered } = expectShadowQuoteError(exit)
       expect(error.reason).toBe('config')
       expect(mock.recorded).toHaveLength(0)
-      expect(rendered).not.toContain('wrong-secret')
       expect(rendered).not.toContain(testSecret)
     }
   })
@@ -1457,5 +1523,116 @@ describe('consolidated paper fill benchmark', () => {
       expect(Exit.isFailure(exit)).toBe(true)
       expect(recorded).toHaveLength(1)
     }
+  })
+})
+
+describe('v4 shadow quote allowlist and 10s indication freshness', () => {
+  test('v4ShadowIndications accepts all 20 v4 symbols with 10s default max age and rejects non-v4 symbols', async () => {
+    const v4Only = ['AAPL', 'AMZN', 'COHR', 'GOOGL', 'LITE', 'MSFT', 'SNDK', 'WDC'] as const
+    expect(v4AllowedSymbols.size).toBe(20)
+    for (const sym of v4Only) expect(v4AllowedSymbols.has(sym)).toBe(true)
+
+    const nowMs = Date.parse('2026-12-21T18:30:05.000Z')
+    const sixSecOld = '2026-12-21T18:29:59.000Z'
+    const elevenSecOld = '2026-12-21T18:29:54.000Z'
+    const mock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            AAPL: wireQuote(sixSecOld, { bp: 250.1, ap: 250.15 }),
+            COHR: wireQuote(sixSecOld, { bp: 100.2, ap: 100.3 }),
+            SNDK: wireQuote(elevenSecOld, { bp: 45.0, ap: 45.1 }),
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const clock = yield* TestClock.make()
+        yield* clock.setTime(nowMs)
+        return yield* v4ShadowIndications(['AAPL', 'COHR', 'SNDK']).pipe(Effect.provideService(Clock.Clock, clock))
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, mock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+        Effect.scoped,
+      ),
+    )
+    expect(result['AAPL']).toEqual({ at: sixSecOld, bid: 250.1, ask: 250.15, bidSize: 3, askSize: 7 })
+    expect(result['COHR']).toEqual({ at: sixSecOld, bid: 100.2, ask: 100.3, bidSize: 3, askSize: 7 })
+    // 11s-old quote exceeds 10s maxAgeMs -> null
+    expect(result['SNDK']).toBeNull()
+
+    const badMock = makeMockHttp([])
+    const badExit = await Effect.runPromiseExit(
+      v4ShadowIndications(['XOM']).pipe(
+        Effect.provideService(HttpClient.HttpClient, badMock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      ),
+    )
+    expect(expectShadowQuoteError(badExit).error.reason).toBe('invalid-input')
+    expect(badMock.recorded).toHaveLength(0)
+  })
+
+  test('v4ShadowQuotes and v4ShadowAuditQuotes support v4-only symbols and enforce SIP embargo', async () => {
+    const t1 = '2026-12-10T14:35:00.500Z'
+    const t2 = '2026-12-10T14:35:01.000Z'
+    const iexMock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            COHR: [wireQuote(t1, { bp: 101.0, ap: 101.05 }), wireQuote(t2, { bp: 101.1, ap: 101.15 })],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+    const iexRes = await Effect.runPromise(
+      v4ShadowQuotes(['COHR'], afterMs, throughMs).pipe(
+        Effect.provideService(HttpClient.HttpClient, iexMock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      ),
+    )
+    expect(iexRes['COHR']).toEqual({ at: t1, bid: 101.0, ask: 101.05, bidSize: 3, askSize: 7 })
+
+    const sipMock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            WDC: [
+              wireQuote(t1, { bp: 72.1, ap: 72.12, bx: 'Q', ax: 'P' }),
+              wireQuote(t2, { bp: 72.11, ap: 72.13, bx: 'Q', ax: 'P' }),
+            ],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+    const tooRecentExit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const clock = yield* TestClock.make()
+        yield* clock.setTime(throughMs + 5 * 60_000)
+        return yield* v4ShadowAuditQuotes(['WDC'], afterMs, throughMs).pipe(Effect.provideService(Clock.Clock, clock))
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, sipMock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+        Effect.scoped,
+      ),
+    )
+    expect(expectShadowQuoteError(tooRecentExit).error.reason).toBe('invalid-input')
+    expect(sipMock.recorded).toHaveLength(0)
+
+    const sipOk = await Effect.runPromise(
+      Effect.gen(function* () {
+        const clock = yield* TestClock.make()
+        yield* clock.setTime(throughMs + 16 * 60_000)
+        return yield* v4ShadowAuditQuotes(['WDC'], afterMs, throughMs).pipe(Effect.provideService(Clock.Clock, clock))
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, sipMock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+        Effect.scoped,
+      ),
+    )
+    expect(sipOk['WDC']).toEqual({ at: t1, bid: 72.1, ask: 72.12, bidSize: 3, askSize: 7 })
   })
 })

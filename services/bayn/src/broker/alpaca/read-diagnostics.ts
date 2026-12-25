@@ -4,6 +4,7 @@ import { canonicalHashV1Result } from '../../hash'
 import { IsoDateSchema, UtcSourceTimestampSchema } from '../../schemas'
 import { BrokerEnvironment, type BrokerIdentity } from '../identity'
 import type { ReadEvidence } from './model'
+import { compareCodePoint } from '../../compare'
 
 export const diagnosticLimits = { identities: 128, records: 32, bytes: 16_384, intervalMs: 60_000 } as const
 export const diagnosticLogPrefix = 'Broker response diagnostic evidence '
@@ -179,8 +180,8 @@ export interface DiagnosticEvent {
   readonly retentionTruncated: boolean
 }
 const newestFirst = (left: Entry<FeeMetadata>, right: Entry<FeeMetadata>): number =>
-  right.metadata.reportedDate.localeCompare(left.metadata.reportedDate) ||
-  left.metadata.activityHash.localeCompare(right.metadata.activityHash)
+  compareCodePoint(right.metadata.reportedDate, left.metadata.reportedDate) ||
+  compareCodePoint(left.metadata.activityHash, right.metadata.activityHash)
 
 interface Emission {
   readonly event: DiagnosticEvent

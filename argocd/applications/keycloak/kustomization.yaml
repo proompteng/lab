@@ -4,10 +4,6 @@ namespace: keycloak
 resources:
   - postgres-upgrade-backup.yaml
   - server-upgrade-backup.yaml
-  - agents-shell-client-bootstrap-job.yaml
-  - agents-shell-client-sealedsecret.yaml
-  - agents-shell-openwebui-client-sealedsecret.yaml
-  - agents-shell-user-sealedsecret.yaml
   - headlamp-client-bootstrap-job.yaml
   - headlamp-client-sealedsecret.yaml
   - ingressroute.yaml

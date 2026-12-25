@@ -1,16 +1,20 @@
 import { Clock, Context, Data, Effect, Exit } from 'effect'
 
 import type { OperationalError } from '../errors'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import {
   JevCandidatePlanStatus,
   JevCandidateResultStatus,
   makeJevBatchResult,
+  preserveVerifiedJevBatchResult,
   type JevBatchPlan,
   type JevBatchResult,
 } from './batch'
 import { JevEvaluationStore, type JevDispatch, type JevEvaluationRecord } from './evaluation'
 import { evaluateClaimedEntryInferences, type EntryInferenceEvaluationOptions } from './entry-inference-batch'
+
+export type JevBatchAdmissionKind = 'DeferredToDurableWorker' | 'ClaimedForLocalEvaluation' | 'AlreadyCompleted'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { JevEvidenceError } from './evidence'
@@ -23,37 +27,87 @@ export interface JevBatchEvidence {
   readonly result: JevBatchResult | null
 }
 
-const batchPreparations = new WeakMap<JevBatchEvidence, PreparedJevBatch>()
+const batchPreparationSlot = createInternalSlot<PreparedJevBatch>('bayn.jev.batchPreparation')
 
 export const retainJevBatchPreparation = (evidence: JevBatchEvidence, prepared: PreparedJevBatch) => {
-  if (isPreparedJevBatch(prepared) && evidence.plan.batchId === prepared.plan.batchId)
-    batchPreparations.set(evidence, prepared)
-  return evidence
+  if (!isPreparedJevBatch(prepared) || evidence.plan.batchId !== prepared.plan.batchId) return evidence
+  if (batchPreparationSlot.get(evidence) === prepared) return evidence
+  const target = Object.isExtensible(evidence) ? evidence : { ...evidence }
+  batchPreparationSlot.attach(target, prepared)
+  return target === evidence ? evidence : Object.freeze(target)
 }
 
-export const retainedJevBatchPreparation = (evidence: JevBatchEvidence) => batchPreparations.get(evidence)
+export const retainedJevBatchPreparation = (evidence: JevBatchEvidence) => batchPreparationSlot.get(evidence)
 
 const ClaimedJevSourceTypeId: unique symbol = Symbol('ClaimedJevSource')
 export type ClaimedJevSource = { readonly [ClaimedJevSourceTypeId]: true }
 
-const claimedSources = new WeakMap<object, { readonly plan: JevBatchPlan; readonly seal: string }>()
-const verifiedCompletions = new WeakMap<JevBatchResult, JevBatchPlan>()
+const claimedSourceSlot = createInternalSlot<{ readonly plan: JevBatchPlan; readonly seal: string }>(
+  'bayn.jev.claimedSource',
+)
+const verifiedCompletionSlot = createInternalSlot<JevBatchPlan>('bayn.jev.verifiedCompletion')
 
 export const makeClaimedJevSource = (plan: JevBatchPlan, seal: string): ClaimedJevSource => {
-  const source = Object.freeze<ClaimedJevSource>({ [ClaimedJevSourceTypeId]: true })
-  claimedSources.set(source, { plan: freezeEvidence(plan), seal })
-  return source
+  const source: ClaimedJevSource = { [ClaimedJevSourceTypeId]: true }
+  claimedSourceSlot.attach(source, { plan: freezeEvidence(plan), seal })
+  return Object.freeze(source)
 }
 
-export const readClaimedJevSource = (input: unknown) =>
-  typeof input === 'object' && input !== null ? claimedSources.get(input) : undefined
+export const readClaimedJevSource = (input: unknown) => claimedSourceSlot.get(input)
 
 export const isVerifiedJevCompletion = (plan: JevBatchPlan, result: JevBatchResult) =>
-  verifiedCompletions.get(result) === plan
+  isFrozenEvidence(result) && verifiedCompletionSlot.get(result) === plan
+
+const attachVerifiedJevCompletion = (plan: JevBatchPlan, result: JevBatchResult): JevBatchResult => {
+  if (Object.isExtensible(result)) {
+    verifiedCompletionSlot.attach(result, plan)
+    return freezeEvidence(result)
+  }
+  const copy = { ...result }
+  verifiedCompletionSlot.attach(copy, plan)
+  preserveVerifiedJevBatchResult(plan, result, copy)
+  return freezeEvidence(copy)
+}
 
 export interface JevBatchAdmission extends JevBatchEvidence {
   /** Null means admitted for durable inference; an empty array retains claimed-work recovery. */
   readonly dispatches: readonly JevDispatch[] | null
+  readonly admissionKind?: JevBatchAdmissionKind
+}
+
+export type JevBatchAdmissionDisposition =
+  | {
+      readonly kind: 'AlreadyCompleted'
+      readonly plan: JevBatchPlan
+      readonly result: JevBatchResult
+    }
+  | {
+      readonly kind: 'DeferredToDurableWorker'
+      readonly plan: JevBatchPlan
+    }
+  | {
+      readonly kind: 'ClaimedForLocalEvaluation'
+      readonly plan: JevBatchPlan
+      readonly dispatches: readonly JevDispatch[]
+      readonly requiresFinishRecovery: boolean
+    }
+
+export const classifyJevBatchAdmission = (saved: JevBatchAdmission): JevBatchAdmissionDisposition => {
+  if (saved.result !== null) {
+    return { kind: 'AlreadyCompleted', plan: saved.plan, result: saved.result }
+  }
+  if (saved.dispatches === null) {
+    return { kind: 'DeferredToDurableWorker', plan: saved.plan }
+  }
+  const requestedCount = saved.plan.candidates.filter(
+    (candidate) => candidate.status === JevCandidatePlanStatus.Requested,
+  ).length
+  return {
+    kind: 'ClaimedForLocalEvaluation',
+    plan: saved.plan,
+    dispatches: saved.dispatches,
+    requiresFinishRecovery: saved.dispatches.length !== requestedCount,
+  }
 }
 
 export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions
@@ -97,7 +151,8 @@ export const evaluateJevBatch = (batch: PreparedJevBatch, options: JevBatchEvalu
   Effect.gen(function* () {
     const store = yield* JevBatchStore
     const saved = yield* store.begin(batch, options)
-    if (saved.result !== null) return { plan: saved.plan, result: saved.result }
+    const disposition = classifyJevBatchAdmission(saved)
+    if (disposition.kind === 'AlreadyCompleted') return { plan: disposition.plan, result: disposition.result }
     return yield* evaluateAdmittedJevBatch(saved, batch.source.payload, options)
   })
 
@@ -109,16 +164,23 @@ export const evaluateAdmittedJevBatch = (
 ) =>
   Effect.gen(function* () {
     const store = yield* JevBatchStore
-    if (saved.result !== null) return { plan: saved.plan, result: saved.result }
-    const dispatches = saved.dispatches
-    if (dispatches === null) return { plan: saved.plan, result: null }
-    const requested = saved.plan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
-    if (dispatches.length !== requested.length) return yield* store.finish(saved.plan.batchId)
+    const disposition = classifyJevBatchAdmission(saved)
+    switch (disposition.kind) {
+      case 'AlreadyCompleted':
+        return { plan: disposition.plan, result: disposition.result }
+      case 'DeferredToDurableWorker':
+        return { plan: disposition.plan, result: null }
+      case 'ClaimedForLocalEvaluation':
+        break
+    }
+    const { dispatches, requiresFinishRecovery } = disposition
+    if (requiresFinishRecovery) return yield* store.finish(saved.plan.batchId)
     const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
     if (completions === null) return yield* store.finish(saved.plan.batchId)
     const byRequest = new Map(completions.map((completion) => [completion.handoff.requestId, completion]))
+    const dispatchByRequest = new Map(dispatches.map((item) => [item.request.requestId, item]))
     const records: JevEvaluationRecord[] = []
     return yield* Effect.gen(function* () {
       const candidates: JevBatchResult['candidates'][number][] = []
@@ -129,7 +191,7 @@ export const evaluateAdmittedJevBatch = (
         }
         const request = candidate.request
         const completion = byRequest.get(request.requestId)
-        const dispatch = dispatches.find((item) => item.request.requestId === request.requestId)
+        const dispatch = dispatchByRequest.get(request.requestId)
         if (completion === undefined || dispatch === undefined)
           return yield* new JevEvidenceError({ message: 'Completed evaluations do not cover the admitted batch' })
         const receipt = yield* Effect.fromResult(
@@ -166,9 +228,12 @@ export const evaluateAdmittedJevBatch = (
           candidates,
         }),
       )
-      if (readClaimedJevSource(observation)?.plan === saved.plan)
-        verifiedCompletions.set(freezeEvidence(result), saved.plan)
-      return yield* store.complete(saved.plan, observation, result)
+      const verifiedResult =
+        readClaimedJevSource(observation)?.plan === saved.plan
+          ? attachVerifiedJevCompletion(saved.plan, result)
+          : result
+      const completed = yield* store.complete(saved.plan, observation, verifiedResult)
+      return completed
     }).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && records.length > 0

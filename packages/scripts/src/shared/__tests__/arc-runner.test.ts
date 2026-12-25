@@ -580,6 +580,25 @@ fi
     }
   })
 
+  it('avoids package repositories when xz is installed and surfaces apt errors when it is missing', () => {
+    const steps = YAML.parse(setupAction).runs.steps as { name: string; run?: string }[]
+    const install = steps.find((step) => step.name === 'Install xz for fallback Nix installer')?.run
+    if (!install) throw new Error('Missing xz setup step')
+
+    for (const installed of [true, false]) {
+      const script = `
+        PATH=/nonexistent
+        apt-get() { return 100; }
+        sudo() { echo "$*"; "$@"; }
+        ${installed ? 'xz() { :; }' : ''}
+        ${install}
+      `
+      const result = spawnSync('bash', ['-c', script], { encoding: 'utf8' })
+      expect(result.status, result.stderr).toBe(installed ? 0 : 100)
+      expect(result.stdout.trim()).toBe(installed ? '' : 'apt-get update')
+    }
+  })
+
   it('uses a shared setup action so Nix jobs validate preinstalled tools before falling back', () => {
     expect(setupAction).toContain('Detect preinstalled Nix')
     expect(setupAction).toContain('require-preinstalled:')

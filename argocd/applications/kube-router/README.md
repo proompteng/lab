@@ -1,14 +1,14 @@
 # kube-router NetworkPolicy controller
 
-This manual Argo CD application runs kube-router v2.12.0 only as a Kubernetes NetworkPolicy controller. Flannel remains
+This manual Argo CD application runs kube-router v2.12.1 only as a Kubernetes NetworkPolicy controller. Flannel remains
 the CNI and kube-proxy remains the nftables service proxy. Routing, service proxying, load-balancer allocation, CNI
 installation, and IPv6 are explicitly disabled.
 
 The image is pinned to the multi-architecture index
-`sha256:e1da38f71e2f1521e7a74c5cdaa511fdee9d2ee76972b25c9b5785b030b96fe4`. Its expected Linux platform manifests are:
+`sha256:42e2ba1d1b112c472d7762086967a03c8cb64491ca5fcaa84611d6599d3bd23b`. Its expected Linux platform manifests are:
 
-- amd64: `sha256:29034446e59a9e984a8a720c03f2ba1ce4e61ebb938d1a88c8f40b08bdb06c78`
-- arm64: `sha256:c9b534a88b5a09abe452ba5a20d528e106c640416de95f4e9b6cc308fd24c54a`
+- amd64: `sha256:136cbadf90cb0114d8b929dbc9c8cc5538dc4d974d43cf4bdb792e49acd255be`
+- arm64: `sha256:bc0534aec8ec0a70019df12dfd8f56265b1f05ee8bd8119c60f9ffe9a3cdf874`
 
 ## Activation safety
 

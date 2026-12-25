@@ -254,7 +254,7 @@ export const prepareDevCubeExport = (
         )
       }
       let rowHasAnySeries = false
-      for (const series of [BaselineSeries.B0, BaselineSeries.F4, BaselineSeries.O1] as const) {
+      for (const series of [BaselineSeries.B0] as const) {
         if (row[series] !== undefined) {
           seenBaselineSeries.add(series)
           rowHasAnySeries = true
@@ -275,9 +275,7 @@ export const prepareDevCubeExport = (
     baselineRows.sort((a, b) => a.date.localeCompare(b.date))
   }
 
-  const baselineSeries = ([BaselineSeries.B0, BaselineSeries.F4, BaselineSeries.O1] as const).filter((series) =>
-    seenBaselineSeries.has(series),
-  )
+  const baselineSeries = ([BaselineSeries.B0] as const).filter((series) => seenBaselineSeries.has(series))
   const hasBaselines = baselineRows.length > 0 && baselineSeries.length > 0
   if (options.requireBaselines === true && !hasBaselines) {
     return Result.fail(

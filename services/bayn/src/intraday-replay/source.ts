@@ -39,6 +39,7 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from '../schemas'
+import { compareCodePoint } from '../compare'
 
 const SourcePositionSchema = Schema.Struct({
   topic: StrictNonEmptyStringSchema,
@@ -289,7 +290,7 @@ export const backtestSourcePartitions = (manifest: BacktestSourceManifest) =>
             ),
           ),
         )
-        .sort((a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition)
+        .sort((a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition)
 
 export const validateBacktestSourceManifest = (input: unknown) =>
   Result.gen(function* () {
@@ -345,7 +346,7 @@ export const validateBacktestSourceManifest = (input: unknown) =>
     if (manifest.transport !== 'archive-reconstruction' && manifest.archiveUnobservedPartitions !== undefined)
       return yield* Result.fail(fail('Only archive reconstruction can declare unobserved partitions'))
     const suppliedTopology = [...manifest.positions, ...unobserved].sort(
-      (a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition,
+      (a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition,
     )
     if (
       suppliedTopology.length !== expected.length ||

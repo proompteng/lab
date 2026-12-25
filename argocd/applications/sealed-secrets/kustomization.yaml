@@ -23,7 +23,7 @@ helmCharts:
           memory: 256Mi
   - name: sealed-secrets-web
     repo: https://charts.bakito.net
-    version: 3.3.2
+    version: 3.3.3
     releaseName: sealed-secrets-web
     namespace: sealed-secrets
     valuesInline:
@@ -47,4 +47,5 @@ images:
     newTag: 0.41.2
   - name: ghcr.io/bakito/sealed-secrets-web
     newName: ghcr.io/bakito/sealed-secrets-web
-    newTag: v3.3.2
+    newTag: v3.3.3
+    digest: sha256:4bfe2ca8356753c1ba0dd6390ee79d554ef09246b1331926f7d1bc008ac0ba16

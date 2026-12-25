@@ -16,7 +16,7 @@ data:
             keyFile: /etc/traefik/tls.key
     http:
       serversTransports:
-        traefik-stash:
+        traefik-internal:
           disableHTTP2: true
           maxIdleConnsPerHost: 64
           forwardingTimeouts:
@@ -29,12 +29,12 @@ data:
             dialTimeout: 5s
             idleConnTimeout: 90s
       routers:
-        stash-h3:
+        library-h3:
           entryPoints:
             - websecure
-          rule: Host(`stash.k8s.proompteng.ai`)
+          rule: Host(`library.k8s.proompteng.ai`) || Host(`appropriate.k8s.proompteng.ai`)
           priority: 20
-          service: traefik-stash
+          service: traefik-internal
           tls: {}
         k8s-lan-h3:
           entryPoints:
@@ -44,10 +44,10 @@ data:
           service: traefik-k8s-lan
           tls: {}
       services:
-        traefik-stash:
+        traefik-internal:
           loadBalancer:
             passHostHeader: true
-            serversTransport: traefik-stash
+            serversTransport: traefik-internal
             responseForwarding:
               flushInterval: "-1ms"
             servers:
@@ -103,7 +103,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: traefik-h3
-          image: docker.io/traefik:v3.8.0
+          image: docker.io/traefik:v3.8.2
           imagePullPolicy: IfNotPresent
           args:
             - --global.checkNewVersion=false

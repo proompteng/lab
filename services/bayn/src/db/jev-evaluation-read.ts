@@ -13,6 +13,7 @@ import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
 import { decodeJevResolution, type JevEvaluationEvidence } from '../jev/resolution'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
+import { ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 
 const StoredRow = Schema.Struct({
   request_id: Sha256Schema,
@@ -65,12 +66,12 @@ export const requireJevCandidateObservations = (sql: PgClient.PgClient, requests
       yield* sql`
         WITH scoped_observations AS MATERIALIZED (
           SELECT observation.content_hash, observation.cycle_id, observation.observed_at,
-            observation.payload->>'authorityGenerationHash' AS authority_generation_hash,
-            observation.payload->>'observedAt' AS payload_observed_at,
-            observation.payload->'manifest'->>'observedAt' AS manifest_observed_at,
-            observation.payload->'manifest'->>'snapshotId' AS snapshot_id,
-            observation.payload->'manifest'->'candidateSymbols' AS candidate_symbols,
-            observation.payload->'manifest'->'candidateExclusions' AS candidate_exclusions
+            ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)} AS authority_generation_hash,
+            ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)} AS payload_observed_at,
+            ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} AS manifest_observed_at,
+            ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} AS snapshot_id,
+            ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)} AS candidate_symbols,
+            ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)} AS candidate_exclusions
           FROM intraday_candidate_observations AS observation
           WHERE ${scope}
         ), matched AS (

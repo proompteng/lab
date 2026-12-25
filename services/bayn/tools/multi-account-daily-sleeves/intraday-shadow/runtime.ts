@@ -208,6 +208,53 @@ const hydrate = async (ctx: Context, warm: Warm) => {
   return days
 }
 
+// The delayed IEX tape can only invalidate an indication, never choose a price or
+// admission. The control's forward marks are already journaled before this check.
+const confirmScreen = async (ctx: Context, market: Market, signal: AbortSignal, cut: Cut) => {
+  if (cut.screen === null) return null
+  const frozen = cut.screen.quotes
+  const pins = Object.fromEntries(Object.entries(frozen).flatMap(([s, q]) => (q === null ? [] : [[s, q.at]])))
+  const names = Object.keys(pins)
+  if (names.length === 0) return cut.screen
+  const end = cut.at - 1
+  const check = await ctx.run(
+    'confirm-screen',
+    async () => {
+      try {
+        return await market.quotes(
+          names,
+          end - entryScreen.maxAgeMs,
+          end,
+          AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
+          pins,
+        )
+      } catch (error) {
+        if (signal.aborted) throw error
+        return null
+      }
+    },
+    noRetry,
+  )
+  const verified = Object.fromEntries(
+    Object.entries(frozen).map(([s, q]) => {
+      const seen = check?.[s]
+      return [
+        s,
+        q !== null &&
+        seen != null &&
+        q.at === seen.at &&
+        q.bid === seen.bid &&
+        q.ask === seen.ask &&
+        q.bidSize === seen.bidSize &&
+        q.askSize === seen.askSize
+          ? q
+          : null,
+      ]
+    }),
+  )
+  return screenEntries(cut.entries, cut.at, verified)
+}
+
 const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal: Journal, cut: Cut, close: number) => {
   const names = quoteSymbols(journal, cut)
   if (names.length === 0) return settleCut(journal, cut, {})
@@ -230,8 +277,9 @@ const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal
           noRetry,
         )
       : null
+  const screen = await confirmScreen(ctx, market, signal, cut)
   ctx.clear('pending')
-  return settleCut(journal, cut, quotes)
+  return settleCut(journal, { ...cut, screen }, quotes)
 }
 
 // Consolidated quotes are fetched only after close. Retry the identical time range on a
@@ -263,7 +311,7 @@ const consolidated = async (
             ctx.console.warn('Consolidated quote read rejected', at, symbol, error.reason, error.status)
             return null
           }
-          throw new Error('Consolidated quote read failed')
+          throw new Error('Consolidated quote read failed', { cause: error })
         }
       },
       { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },
@@ -313,7 +361,19 @@ export const shadowHandlers = (market: Market) => {
           }
           const key = resultKey(day.session)
           const warm = await ctx.get<Warm>('warm')
-          const recorded = await ctx.get<Journal>(key)
+          let recorded = await ctx.get<Journal>(key)
+          const pendingBeforeAudit = await ctx.get<Cut>('pending')
+          if (
+            pendingBeforeAudit !== null &&
+            recorded !== null &&
+            warm?.key === key &&
+            recorded.historyHash === warm.hash
+          ) {
+            stage = 'settlement'
+            recorded = await settle(ctx, market, signal, recorded, pendingBeforeAudit, closeTime(day))
+            ctx.set(key, recorded)
+            ctx.set('latest', day.session)
+          }
           const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
             const prices = await auditPrices(result, async (at, names) => {
@@ -358,12 +418,19 @@ export const shadowHandlers = (market: Market) => {
         const key = resultKey(day.session)
         const savedJournal = await ctx.get<Journal>(key)
         const warm = current === null && savedJournal === null ? await prepare(ctx, market, window, signal) : current
-        const journal = savedJournal ?? (await ctx.get<Journal>(key))
+        let journal = savedJournal ?? (await ctx.get<Journal>(key))
         if (warm?.key !== key || journal === null || journal.historyHash !== warm.hash) {
           // A retry cannot restore a different frozen history. Never overwrite its journal.
           ctx.set('fault', { at: now, stage: 'history' } satisfies Fault)
           await arm(ctx, closeTime(day))
           return
+        }
+        const pendingCut = await ctx.get<Cut>('pending')
+        if (pendingCut !== null) {
+          stage = 'settlement'
+          journal = await settle(ctx, market, signal, journal, pendingCut, closeTime(day))
+          ctx.set(key, journal)
+          ctx.set('latest', day.session)
         }
         const after = journal.cuts.at(-1)?.through ?? -1
         const through = cutAt(day, await ctx.date.now())
@@ -409,17 +476,13 @@ export const shadowHandlers = (market: Market) => {
             : entryNames(decisions.entries.filter((s) => decisions.gaps[s.sleeve] === undefined))
         let indications = null
         if (names.length > 0) {
-          const throughMs = await ctx.date.now()
           indications = await ctx.run(
             'entry-screen',
             async () => {
               try {
-                return await market.quotes(
+                return await market.indications(
                   names,
-                  throughMs - entryScreen.maxAgeMs,
-                  throughMs,
                   AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
-                  'indication',
                 )
               } catch (error) {
                 if (signal.aborted) throw error
@@ -428,7 +491,7 @@ export const shadowHandlers = (market: Market) => {
             },
             noRetry,
           )
-          if (indications === null) ctx.console.warn('Shadow spread screen unavailable', throughMs)
+          if (indications === null) ctx.console.warn('Shadow spread screen unavailable', through)
         }
         // The clock is millisecond-granular. Start at the next whole millisecond to exclude the decision bucket.
         const at = (await ctx.date.now()) + 1
@@ -444,8 +507,10 @@ export const shadowHandlers = (market: Market) => {
           late: at > day.openMs + (through + 1) * minuteMs + 30_000,
         }
         stage = 'settlement'
-        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
+        // Persist the bar prefix before settlement so draining a deferred pending cut on a later tick
+        // always finds the matching bar prefix and never triggers RangeError('Broken shadow series').
         ctx.set('prefix', encoded)
+        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
         ctx.set(resultKey(day.session), result)
         ctx.set('latest', day.session)
         ctx.clear('fault')

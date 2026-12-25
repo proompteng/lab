@@ -13,32 +13,33 @@ let
   pythonPackages = pkgs.python312Packages;
   antigravityCli = import ./antigravity-cli.nix { inherit pkgs; };
   openaiCodexCli = import ./openai-codex-cli.nix { inherit pkgs; };
+  openresearch = import ./openresearch-cli.nix { inherit pkgs; };
   runnerTools = import ./agentrun-tools.nix { inherit pkgs lib; };
-  pstackVersion = "0.9.159";
-  pstackCommit = "6d25df69f0baf6600807d82975d75139f3b1ab92";
-
-  pstackArchive = pkgs.fetchurl {
-    url = "https://github.com/michael-denyer/pstack-claude/archive/${pstackCommit}.tar.gz";
-    hash = "sha256-dtC7o5ombOIT+Zbow5730fShruncV/YJMZzXVTEXotY=";
-  };
-
-  pstackBundle = pkgs.stdenvNoCC.mkDerivation {
+  pstackDir = repoRoot + "/services/agents/scripts/pstack";
+  pstack = lib.importJSON (pstackDir + "/source.json");
+  pstackFiles = pkgs.stdenvNoCC.mkDerivation {
     pname = "agents-shell-pstack";
-    version = pstackVersion;
-    src = pstackArchive;
-    sourceRoot = "pstack-claude-${pstackCommit}";
+    inherit (pstack) version;
+    src = pkgs.fetchurl {
+      inherit (pstack) url sha256;
+      name = "cursor-plugins.tar.gz";
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
     dontConfigure = true;
     dontBuild = true;
     installPhase = ''
       runHook preInstall
-      mkdir -p "$out/opt/agents-shell"
-      cp -R plugins/pstack "$out/opt/agents-shell/pstack"
-      test -f "$out/opt/agents-shell/pstack/skills/poteto-mode/SKILL.md"
-      test -f "$out/opt/agents-shell/pstack/skills/poteto-mode/references/codex-tools.md"
-      test "$(find "$out/opt/agents-shell/pstack/skills" -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/SKILL.md' ';' -print | wc -l)" = 68
+      python3 ${pstackDir}/build.py pstack "$out/opt/agents-shell/pstack"
+      test -s "$out/opt/agents-shell/pstack/skills/poteto-mode/SKILL.md"
       runHook postInstall
     '';
   };
+
+  # dockerTools uses symlinkJoin. Codex follows skill directories but skips symlinked SKILL.md files.
+  pstackBundle = pkgs.runCommand "pstack-directory" { } ''
+    mkdir -p "$out/opt/agents-shell"
+    ln -s ${pstackFiles}/opt/agents-shell/pstack "$out/opt/agents-shell/pstack"
+  '';
 
   mkPyWheel =
     {
@@ -360,6 +361,7 @@ let
     "services/agents/src/runner-status.ts"
     "services/agents/src/runner-telemetry.ts"
     "services/agents/src/server/primitives.ts"
+    "services/agents/src/server/projected-mcp-bridge.ts"
     "services/agents/src/server/retry-after.ts"
     "services/agents/src/steering/schema.ts"
     "services/agents/src/workspace-cache.ts"
@@ -406,6 +408,7 @@ let
     ''bun build services/agents/scripts/codex/agent-runner.ts --target bun --outfile "$TMPDIR/agents-runner/agent-runner.js"''
     ''bun build services/agents/scripts/codex/auto-ontology-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/memory-mcp-bridge.js"''
+    ''bun build services/agents/scripts/codex/agents-shell-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/agents-shell-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/colab-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/colab-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/deployment-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/deployment-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/linear-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/linear-mcp-bridge.js"''
@@ -543,11 +546,15 @@ let
 
   agentsShellContents = commonContents ++ [
     agentsShellIdentity
+    openresearch
     exact.talosctl
     exact.omnictl
     pkgs.ipmitool
     agentsShellInterpreterCompat
     applyPatch
+    (pkgs.writeShellScriptBin "pstack-eval" ''
+      exec ${pkgs.python3}/bin/python3 -I /app/services/agents/scripts/practice.py "$@"
+    '')
     pstackBundle
     pkgs.gh
     pkgs.openssh
@@ -569,6 +576,7 @@ let
     nodejs
     antigravityCli
     openaiCodexCli
+    openresearch
     pstackBundle
     pkgs.bash
     pkgs.cacert
@@ -660,6 +668,7 @@ let
     cp "$TMPDIR/agents-runner/agent-runner.js" "$out/app/services/agents/scripts/codex/agent-runner.js"
     cp "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js" "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/memory-mcp-bridge.js" "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js"
+    cp "$TMPDIR/agents-runner/agents-shell-mcp-bridge.js" "$out/app/services/agents/scripts/codex/agents-shell-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/colab-mcp-bridge.js" "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/deployment-mcp-bridge.js" "$out/app/services/agents/scripts/codex/deployment-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/linear-mcp-bridge.js" "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js"
@@ -671,6 +680,14 @@ let
 
     cat > "$out/usr/local/bin/agent-runner" <<'EOF'
     #!${pkgs.bash}/bin/bash
+    # Antigravity mounts a writable home over the image at launch.
+    if [ -d "''${HOME:-/root}/.gemini/antigravity-cli" ]; then
+      skills="''${HOME:-/root}/.gemini/antigravity-cli/skills"
+      mkdir -p "$skills" || exit 1
+      if [ ! -e "$skills/orx" ] && [ ! -L "$skills/orx" ]; then
+        ln -s ${openresearch}/share/openresearch/orx "$skills/orx" || exit 1
+      fi
+    fi
     if [ "$$" -eq 1 ]; then
       exec ${pkgs.tini}/bin/tini -- ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
     fi
@@ -692,6 +709,10 @@ let
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/memory-mcp-bridge.js "$@"
     EOF
+    cat > "$out/usr/local/bin/agents-shell-mcp-bridge" <<'EOF'
+    #!${pkgs.bash}/bin/bash
+    exec ${bun}/bin/bun /app/services/agents/scripts/codex/agents-shell-mcp-bridge.js "$@"
+    EOF
     cat > "$out/usr/local/bin/colab-mcp-bridge" <<'EOF'
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/colab-mcp-bridge.js "$@"
@@ -700,6 +721,11 @@ let
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/deployment-mcp-bridge.js "$@"
     EOF
+    mkdir -p "$out/root/.agents/skills"
+    ln -s ${openresearch}/share/openresearch/orx "$out/root/.agents/skills/orx"
+    ln -s ${openresearch}/bin/orx "$out/usr/local/bin/orx"
+    # The runner needs process trees (ps -axo), which BusyBox ps cannot list.
+    ln -s ${pkgs.procps}/bin/ps "$out/usr/local/bin/ps"
     ln -s ${antigravityCli}/bin/agy "$out/usr/local/bin/agy"
     ln -s ${antigravityCli}/bin/agy "$out/usr/bin/agy"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/local/bin/codex"
@@ -709,6 +735,7 @@ let
       "$out/usr/local/bin/agent-runner" \
       "$out/usr/local/bin/auto-ontology-mcp-bridge" \
       "$out/usr/local/bin/agents-memory-mcp-bridge" \
+      "$out/usr/local/bin/agents-shell-mcp-bridge" \
       "$out/usr/local/bin/colab-mcp-bridge" \
       "$out/usr/local/bin/deployment-mcp-bridge" \
       "$out/usr/local/bin/linear-mcp-bridge" \
@@ -716,6 +743,7 @@ let
       "$out/app/services/agents/scripts/codex/agent-runner.js" \
       "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js" \
+      "$out/app/services/agents/scripts/codex/agents-shell-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/deployment-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
@@ -833,6 +861,7 @@ in
   "agents-control-plane-image" = mkImage {
     serviceName = "agents-control-plane";
     imageName = "agents-control-plane";
+    extraContents = commonContents ++ [ openresearch ];
     command = [
       "bun"
       "run"
@@ -887,8 +916,8 @@ in
       "AGENTS_RUNTIME_SERVICE=agents-shell"
       "AGENTS_SHELL_WORKSPACE_ROOT=/workspace"
       "AGENTS_SHELL_AUDIT_LOG_PATH="
-      "AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai"
-      "AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/master"
+      "AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai/mcp"
+      "AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/platform"
       "AGENTS_SHELL_ALLOWED_K8S_NAMESPACES=agents"
       "HOME=/workspace/.agents-shell/home"
     ];

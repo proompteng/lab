@@ -133,6 +133,8 @@ export const verifyChartCheckpointHandoff = (checkpoint: ChartCheckpoint, handof
     const terminal = checkpoint.terminal
     if (terminal === null || terminal.recordedAt > handoff.recordedAt)
       return yield* invalid('Chart handoff has no preceding committed terminal checkpoint')
+    if (handoff.schemaVersion === 'bayn.entry-handoff.v6')
+      return yield* invalid('Xenon v59 single-stage handoff has no chart checkpoint')
     const disposition = handoff.disposition
     if (terminal.outcome.status === 'RECEIVED') {
       if (

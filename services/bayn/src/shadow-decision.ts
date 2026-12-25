@@ -1,5 +1,6 @@
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
+import { regularEquitySessionCloseAt } from './market-hours'
 import { intentPlanSchemaVersion } from './execution/contracts'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { instrumentMarket } from './instruments'
@@ -40,7 +41,7 @@ import {
   type ReferenceIntent,
 } from './execution/contracts'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { evaluate, isAuthorityNotGrantedReason, PolicySchema, StateSchema, type Policy, type State } from './risk'
 import {
   ExecutionMarketDataBindingSchema,
@@ -74,6 +75,7 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from './schemas'
+import { compareCodePoint } from './compare'
 
 export interface ShadowSnapshotBinding {
   readonly snapshotId: string
@@ -352,7 +354,7 @@ const validateBindings = (
         ({ symbol, quantityAtoms }) =>
           isFlatExecutionTarget(decision) && decision.symbols.includes(symbol) && BigInt(quantityAtoms) !== 0n,
       )
-      .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+      .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
     const bindingMatchesReconciliation =
       executionMarketData.reconciliationId === plannerInput.brokerState.reconciliation.reconciliationId &&
       executionMarketData.reconciliationHash === plannerInput.brokerState.reconciliation.contentHash &&
@@ -560,6 +562,10 @@ const reduceShadowDelta = (
     isProtectedEntryTarget(context.input.compiledDecision)
       ? context.input.compiledDecision.exitPolicy.plans[targetIntent.symbol]
       : undefined,
+    regularEquitySessionCloseAt(
+      provided.state.executionSession.calendar,
+      provided.state.executionSession.executionSession.date,
+    ),
   )
   const intent = makeRiskIntent(
     {

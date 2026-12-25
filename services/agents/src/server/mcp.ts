@@ -16,7 +16,9 @@ import {
   parseRetrieveMemoryNotesInput,
   resolveAgentsServiceBaseUrl,
   submitAgentRunRerunToAgentsService,
-  submitAgentRunToAgentsService,
+  makeAgentsHttpClientLayer,
+  runAgentsJsonPromise,
+  submitAgentRunToAgentsServiceEffect,
   type AgentsAgentRunGetInput,
   type AgentsAgentRunListInput,
   type AgentsAgentRunLogsInput,
@@ -32,6 +34,8 @@ import {
   type EnvSource,
 } from '@proompteng/agent-contracts'
 
+import { createProjectedIdentityFetch } from '../linear-mcp/bridge-auth'
+import { asString, normalizeNamespace } from './primitives'
 import { createPostgresMemoriesStore, type MemoriesStore, type MemoryRetrievalResult } from './memory-notes-store'
 import { SteeringError } from '../steering/store'
 import { invokeSteeringMcp, steeringMcpDefinitions, type SteeringMcpActor } from './v1/steering-mcp'
@@ -64,7 +68,7 @@ export type MemoryNotesMcpService = {
 }
 
 export type AgentRunsMcpService = {
-  create: (input: AgentsAgentRunSubmitInput) => Effect.Effect<unknown, Error>
+  create: (input: AgentsAgentRunSubmitInput, actor?: SteeringMcpActor) => Effect.Effect<unknown, Error>
   list: (input: AgentsAgentRunListInput) => Effect.Effect<unknown, Error>
   get: (input: AgentsAgentRunGetInput) => Effect.Effect<unknown, Error>
   cancel: (input: AgentsAgentRunGetInput) => Effect.Effect<unknown, Error>
@@ -695,7 +699,7 @@ const handleToolCallEffect = (
   id: JsonRpcId,
   toolName: string,
   args: Record<string, unknown>,
-  steeringActor?: SteeringMcpActor,
+  actor?: SteeringMcpActor,
 ) =>
   Effect.gen(function* () {
     const memories = yield* MemoryNotesMcp
@@ -751,7 +755,7 @@ const handleToolCallEffect = (
     if (toolName === 'create_agent_run') {
       const parsed = parseCreateAgentRunInput(args)
       if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
-      const result = yield* Effect.result(agents.create(parsed.value))
+      const result = yield* Effect.result(agents.create(parsed.value, actor))
       if (result._tag === 'Failure') return toolError(id, result.failure.message, { tool: toolName })
       return successToolResponse(id, baseUrl, toolName, result.success)
     }
@@ -783,7 +787,7 @@ const handleToolCallEffect = (
     if (toolName === 'inspect_agent_run' || toolName === 'steer_agent_run') {
       const result = yield* Effect.result(
         Effect.tryPromise({
-          try: () => invokeSteeringMcp(toolName, args, request, steeringActor),
+          try: () => invokeSteeringMcp(toolName, args, request, actor),
           catch: (error) =>
             error instanceof SteeringError ? error : new SteeringError(502, 'Steering could not reach Kubernetes'),
         }),
@@ -961,8 +965,20 @@ export const MemoryNotesMcpLive = Layer.succeed(MemoryNotesMcp, {
 } satisfies MemoryNotesMcpService)
 
 export const AgentRunsMcpLive = Layer.succeed(AgentRunsMcp, {
-  create: (input) =>
-    agentsResultEffect('create_agent_run', () => submitAgentRunToAgentsService(input, resolveAgentsMcpEnv())),
+  create: (input, actor) =>
+    agentsResultEffect('create_agent_run', async () => {
+      const request = submitAgentRunToAgentsServiceEffect(input, resolveAgentsMcpEnv())
+      // Only the authenticated MCP adapter supplies an actor. Client arguments cannot opt in.
+      if (!actor) return runAgentsJsonPromise(request)
+      if (actor.namespaces.size && !actor.namespaces.has(normalizeNamespace(asString(input.payload.namespace)))) {
+        throw new Error('Namespace is outside the Agents Shell scope')
+      }
+      const tokenPath = process.env.AGENTS_SUBMISSION_TOKEN_PATH?.trim()
+      if (!tokenPath) return runAgentsJsonPromise(request)
+      const send = createProjectedIdentityFetch({ tokenPath })
+      const client = makeAgentsHttpClientLayer({ fetch: (url, init) => send(url, { ...init, redirect: 'error' }) })
+      return runAgentsJsonPromise(request.pipe(Effect.provide(client)))
+    }),
   list: (input) =>
     agentsResultEffect('list_agent_runs', () => fetchAgentRunsFromAgentsService(input, resolveAgentsMcpEnv())),
   get: (input) =>
@@ -999,14 +1015,12 @@ export const invokeAgentRunMcpTool = async (
   name: string,
   args: Record<string, unknown>,
   requestUrl: string,
-  steeringActor?: SteeringMcpActor,
+  actor?: SteeringMcpActor,
 ): Promise<CallToolResult> => {
   if (!getAgentRunMcpToolDefinitions().some((tool) => tool.name === name)) {
     throw new Error(`Unknown AgentRun tool: ${name}`)
   }
-  const response = await handlerRuntime.runPromise(
-    handleToolCallEffect(new Request(requestUrl), 1, name, args, steeringActor),
-  )
+  const response = await handlerRuntime.runPromise(handleToolCallEffect(new Request(requestUrl), 1, name, args, actor))
   if (response.error) throw new Error(response.error.message)
   return CallToolResultSchema.parse(response.result)
 }

@@ -1,8 +1,6 @@
 """ALPHA-24: registered ETF development trials. No sealed-input or trading path."""
 
 import argparse
-import gzip
-import json
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -10,7 +8,7 @@ from typing import NamedTuple
 import numpy as np
 
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
-from bayn_research.playground.dev_pack import check_dates, load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import check_dates
 from bayn_research.validation.cpcv import (
     ANNUAL_SESSIONS,
     annualized_sharpe,
@@ -407,27 +405,18 @@ def develop(dates, bars, benchmarks) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path, help="hash-named registered archive dev pack")
-    parser.add_argument("benchmarks", type=Path, help="alpha14-inputs.ts alpha24 output")
+    parser.add_argument(
+        "benchmarks",
+        type=Path,
+        help="precomputed bayn.alpha24.benchmarks.v1 JSON from the archived ALPHA-24 revision",
+    )
     parser.add_argument("output", type=Path, help="new aggregate dev-only JSON receipt")
     args = parser.parse_args()
-    pack = open_pack(args.pack.resolve(), args.pack.resolve().name)
-    if pack.manifest["kind"] != "archive":
-        raise ValueError("ALPHA-24 requires the registered SIP archive, not the synthetic smoke pack")
-    data = load_daily(pack)
-    dates = data["equity_dates"]
-    with gzip.open(args.benchmarks, "rt", encoding="utf-8") as handle:
-        benchmarks = _read_benchmarks(json.load(handle), dates, data["baseline"])
-    roster = data["equity_symbols"].tolist()
-    etf_columns = [roster.index(symbol) for symbol in SYMBOLS]
-    if data["stock_mask"][etf_columns].any():
-        raise ValueError("ALPHA-24 may trade only registered ETFs")
-    result = develop(dates, data["equity_bars"][:, etf_columns], benchmarks)
-    result["pack_sha256"] = pack.sha256
-    result["benchmarks_sha256"] = sha256_file(args.benchmarks)
-    result["strategy_sha256"] = sha256_file(Path(__file__))
-    with args.output.open("x", encoding="utf-8") as handle:
-        json.dump(result, handle, indent=2, allow_nan=False)
-        handle.write("\n")
+    del args
+    raise RuntimeError(
+        "ALPHA-24 main requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 if __name__ == "__main__":
