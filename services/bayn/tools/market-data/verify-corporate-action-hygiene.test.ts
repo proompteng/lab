@@ -17,7 +17,6 @@ import {
   verifyCorporateActionHygiene,
   type CorporateActionHygieneEvidence,
 } from '@/tools/market-data/corporate-action-hygiene-core'
-import { BarAdjustment } from '@/tools/macro-canary-runner/alpaca'
 import { runCorporateActionHygiene } from '@/tools/market-data/verify-corporate-action-hygiene'
 
 const previousSession = '2026-11-20'
@@ -28,9 +27,7 @@ const decisionAt = `${session}T15:00:00.000Z`
 const observedAt = `${session}T14:59:50.000Z`
 const eligibility = shortEligibilityFixture(accountId, 'QQQ', observedAt)
 
-type Observation = CorporateActionHygieneEvidence['observations'][number]
-type Daily = Exclude<Observation, { sleeve: Sleeve.B0 }>
-type Intraday = Extract<Observation, { sleeve: Sleeve.B0 }>
+type Intraday = CorporateActionHygieneEvidence['observations'][number]
 type CorporateAction = CorporateActionHygieneEvidence['corporateActions'][number]
 const window = {
   symbol: 'QQQ',
@@ -39,24 +36,6 @@ const window = {
   rawPreviousCloseMicros: 100_000_000,
   rawOpenMicros: 101_000_000,
 } as const
-
-const daily = (sleeve: Daily['sleeve'] = Sleeve.F4): Daily => ({
-  ...window,
-  sleeve,
-  signal: {
-    basis: BarAdjustment.All,
-    previousCloseMicros: 50_000_000,
-    openMicros: 50_500_000,
-    closeMicros: 51_000_000,
-  },
-  sizing: {
-    basis: BarAdjustment.Raw,
-    priceMicros: 102_000_000,
-    rawCloseMicros: 102_000_000,
-    executionSession,
-    referenceSession: session,
-  },
-})
 
 const intraday = (overrides: Partial<Intraday> = {}): Intraday => ({
   ...window,
@@ -93,11 +72,11 @@ const withAction = (
 const verify = (input: CorporateActionHygieneEvidence) =>
   verifyCorporateActionHygiene(Result.getOrThrow(decodeCorporateActionHygieneEvidence(JSON.stringify(input))))
 
-test('accepts both daily sleeves with all-adjusted signals and raw sizing, and B0 with fresh account-bound ETB', () => {
-  expect(verify(evidence(daily(), daily(Sleeve.O1), intraday()))).toEqual({
+test('accepts B0 intraday observations with fresh account-bound ETB', () => {
+  expect(verify(evidence(intraday()))).toEqual({
     schemaVersion: 'bayn.corporate-action-hygiene-report.v1',
     status: HygieneStatus.Pass,
-    checkedBySleeve: { B0: 1, F4: 1, O1: 1 },
+    checkedBySleeve: { B0: 1 },
     flags: [],
     anomalies: [],
   })
@@ -108,156 +87,64 @@ test('blocks both directions of unexplained overnight discontinuities strictly b
     expect(verify(evidence(intraday({ rawOpenMicros: openMicros }))).status).toBe(HygieneStatus.Pass)
   }
   for (const openMicros of [79_999_999, 120_000_001]) {
-    const macro = daily()
-    const report = verify(
-      evidence(
-        {
-          ...macro,
-          rawOpenMicros: openMicros,
-          signal: { ...macro.signal, previousCloseMicros: 100_000_000, openMicros, closeMicros: 102_000_000 },
-        },
-        intraday({ rawOpenMicros: openMicros, overnightGapUse: OvernightGapUse.Excluded }),
-      ),
-    )
+    const report = verify(evidence(intraday({ rawOpenMicros: openMicros, overnightGapUse: OvernightGapUse.Excluded })))
     expect(report.status).toBe(HygieneStatus.Fail)
-    expect(report.anomalies).toEqual([
-      { observation: 0, code: Anomaly.OvernightDiscontinuity },
-      { observation: 1, code: Anomaly.OvernightDiscontinuity },
-    ])
+    expect(report.anomalies).toEqual([{ observation: 0, code: Anomaly.OvernightDiscontinuity }])
   }
 })
 
-test('forward and reverse splits need adjusted signal marks and exclusion from B0 gap inputs', () => {
+test('forward and reverse splits require exclusion from B0 gap inputs', () => {
   for (const [fromShares, toShares, postSplitMicros] of [
     [1, 2, 50_000_000],
     [2, 1, 200_000_000],
   ]) {
     const raw = { rawOpenMicros: postSplitMicros }
     const split = action({ split: { fromShares, toShares } })
-    const macro = daily()
-    const adjusted = {
-      ...macro,
-      ...raw,
-      signal: {
-        ...macro.signal,
-        previousCloseMicros: postSplitMicros,
-        openMicros: postSplitMicros,
-        closeMicros: postSplitMicros,
-      },
-      sizing: { ...macro.sizing, priceMicros: postSplitMicros, rawCloseMicros: postSplitMicros },
-    }
     const skipped = intraday({ ...raw, overnightGapUse: OvernightGapUse.Excluded })
-    expect(verify(withAction(evidence(adjusted, skipped), split))).toMatchObject({
+    expect(verify(withAction(evidence(skipped), split))).toMatchObject({
       status: HygieneStatus.Pass,
-      flags: [
-        { observation: 0, code: Flag.SplitGap },
-        { observation: 1, code: Flag.SplitGap },
-      ],
+      flags: [{ observation: 0, code: Flag.SplitGap }],
       anomalies: [],
     })
-    const mislabeled = {
-      ...adjusted,
-      signal: { ...adjusted.signal, previousCloseMicros: window.rawPreviousCloseMicros },
-    }
-    expect(verify(withAction(evidence(mislabeled, intraday(raw)), split)).anomalies).toEqual([
-      { observation: 0, code: Anomaly.SignalAdjustmentMismatch },
-      { observation: 0, code: Anomaly.OvernightDiscontinuity },
-      { observation: 1, code: Anomaly.CorporateActionGapUsedForAlpha },
+    expect(verify(withAction(evidence(intraday(raw)), split)).anomalies).toEqual([
+      { observation: 0, code: Anomaly.CorporateActionGapUsedForAlpha },
     ])
   }
 })
 
 test('flags even an up-open on the ex-date and blocks it if B0 used it for alpha', () => {
   const dividend = action({ cashDividendMicros: 500_000 })
-  const macro = daily(Sleeve.O1)
-  const adjusted = { ...macro, signal: { ...macro.signal, previousCloseMicros: 49_750_000 } }
   const otherSymbol = intraday({ symbol: 'SMH', shortEntries: [] })
-  const report = verify(withAction(evidence(adjusted, intraday(), otherSymbol), dividend))
-  expect(report.flags).toEqual([
-    { observation: 0, code: Flag.ExDividendGap },
-    { observation: 1, code: Flag.ExDividendGap },
-  ])
-  expect(report.anomalies).toEqual([{ observation: 1, code: Anomaly.CorporateActionGapUsedForAlpha }])
-  expect(verify(withAction(evidence(macro), dividend)).anomalies).toEqual([
-    { observation: 0, code: Anomaly.SignalAdjustmentMismatch },
-  ])
-  expect(verify(withAction(evidence(macro), action({ cashDividendMicros: 1_000 }))).anomalies).toEqual([
-    { observation: 0, code: Anomaly.SignalAdjustmentMismatch },
-  ])
+  const report = verify(withAction(evidence(intraday(), otherSymbol), dividend))
+  expect(report.flags).toEqual([{ observation: 0, code: Flag.ExDividendGap }])
+  expect(report.anomalies).toEqual([{ observation: 0, code: Anomaly.CorporateActionGapUsedForAlpha }])
   const excluded = intraday({ overnightGapUse: OvernightGapUse.Excluded })
-  expect(verify(withAction(evidence(adjusted, excluded), dividend)).status).toBe(HygieneStatus.Pass)
+  expect(verify(withAction(evidence(excluded), dividend)).status).toBe(HygieneStatus.Pass)
   expect(verify(withAction(evidence({ ...excluded, rawOpenMicros: 50_000_000 }), dividend)).anomalies).toEqual([
     { observation: 0, code: Anomaly.OvernightDiscontinuity },
   ])
 })
 
 test('uses post-split shares for simultaneous cash dividends and rejects impossible or unavailable action evidence', () => {
-  const macro = daily()
+  const skipped = intraday({ rawOpenMicros: 32_000_000, overnightGapUse: OvernightGapUse.Excluded })
   expect(
     verify(
-      withAction(
-        evidence({
-          ...macro,
-          rawOpenMicros: 32_000_000,
-          signal: { ...macro.signal, previousCloseMicros: 32_333_333, openMicros: 32_000_000, closeMicros: 32_000_000 },
-          sizing: { ...macro.sizing, priceMicros: 32_000_000, rawCloseMicros: 32_000_000 },
-        }),
-        action({ split: { fromShares: 1, toShares: 3 }, cashDividendMicros: 1_000_000 }),
-      ),
+      withAction(evidence(skipped), action({ split: { fromShares: 1, toShares: 3 }, cashDividendMicros: 1_000_000 })),
     ),
   ).toMatchObject({ status: HygieneStatus.Pass, flags: [{ code: Flag.ExDividendGap }, { code: Flag.SplitGap }] })
   expect(
-    verify(withAction(evidence(macro), action({ cashDividendMicros: window.rawPreviousCloseMicros }))).anomalies,
+    verify(
+      withAction(
+        evidence(intraday({ overnightGapUse: OvernightGapUse.Excluded })),
+        action({ cashDividendMicros: window.rawPreviousCloseMicros }),
+      ),
+    ).anomalies,
   ).toEqual([{ observation: 0, code: Anomaly.InvalidCorporateAction }])
-  const missing = evidence({ ...macro, rawOpenMicros: 50_000_000, signal: { ...macro.signal, openMicros: 25_000_000 } })
+  const missing = evidence(intraday({ rawOpenMicros: 50_000_000 }))
   expect(verify({ ...missing, corporateActions: missing.corporateActions.slice(1) }).anomalies).toEqual([
     { observation: 0, code: Anomaly.MissingCorporateActionEvidence },
     { observation: 0, code: Anomaly.OvernightDiscontinuity },
   ])
-})
-
-test('rejects a raw close leaked into the adjusted signal bar even with a clean overnight transition', () => {
-  const macro = daily()
-  expect(
-    verify(evidence({ ...macro, signal: { ...macro.signal, closeMicros: macro.sizing.rawCloseMicros } })).anomalies,
-  ).toEqual([{ observation: 0, code: Anomaly.SignalAdjustmentMismatch }])
-})
-
-test('rejects swapped bases, a mislabeled raw sizing price, stale references and a next-open share change', () => {
-  for (const sleeve of [Sleeve.F4, Sleeve.O1] as const) {
-    const macro = daily(sleeve)
-    const { signal, sizing } = macro
-    expect(
-      verify(
-        evidence({
-          ...macro,
-          signal: { ...signal, basis: BarAdjustment.Raw },
-          sizing: { ...sizing, basis: BarAdjustment.All },
-        }),
-      ).anomalies,
-    ).toEqual([
-      { observation: 0, code: Anomaly.SignalPriceBasisMismatch },
-      { observation: 0, code: Anomaly.SizingPriceBasisMismatch },
-    ])
-    expect(
-      verify(
-        withAction(
-          evidence({
-            ...macro,
-            sizing: { ...sizing, priceMicros: signal.openMicros, referenceSession: previousSession },
-          }),
-          action({ session: executionSession, split: { fromShares: 1, toShares: 2 } }),
-        ),
-      ).anomalies,
-    ).toEqual([
-      { observation: 0, code: Anomaly.SizingPriceBasisMismatch },
-      { observation: 0, code: Anomaly.InvalidSizingSession },
-      { observation: 0, code: Anomaly.NextOpenSplit },
-    ])
-    expect(verify({ ...evidence(macro), corporateActions: [action()] }).anomalies).toEqual([
-      { observation: 0, code: Anomaly.MissingNextOpenCorporateActionEvidence },
-    ])
-  }
 })
 
 test('checks every B0 short for missing, negative, stale, future or misbound broker observations', () => {
@@ -270,7 +157,7 @@ test('checks every B0 short for missing, negative, stale, future or misbound bro
       { shortable: false },
       { shortingEnabled: null },
       { noShorting: true },
-      { assetObservedAt: `${session}T14:59:45.000Z` }, // The 15 s limit is exclusive.
+      { assetObservedAt: `${session}T14:59:45.000Z` },
       { configurationObservedAt: `${session}T15:00:00.001Z` },
       { accountId: 'another-account' },
       { symbol: 'SMH' },
@@ -289,15 +176,11 @@ test('checks every B0 short for missing, negative, stale, future or misbound bro
   ])
 })
 
-test('rejects repeated observations, nonadjacent bars and a sizing session missing from the calendar', () => {
-  const macro = daily()
-  expect(verify(evidence(macro, macro)).anomalies).toEqual([{ observation: 1, code: Anomaly.DuplicateObservation }])
+test('rejects repeated observations and nonadjacent bars', () => {
+  const obs = intraday()
+  expect(verify(evidence(obs, obs)).anomalies).toEqual([{ observation: 1, code: Anomaly.DuplicateObservation }])
   expect(verify(evidence(intraday({ previousSession: '2026-11-19' }))).anomalies).toEqual([
     { observation: 0, code: Anomaly.InvalidSessionPair },
-  ])
-  expect(verify({ ...evidence(macro), calendar: [previousSession, session] }).anomalies).toEqual([
-    { corporateAction: 1, code: Anomaly.InvalidCorporateActionSession },
-    { observation: 0, code: Anomaly.InvalidSizingSession },
   ])
 })
 
@@ -326,7 +209,7 @@ test('requires a nonempty, strictly decoded evidence slice and explicit gap and 
     { ...input, observations: [{ ...intraday(), shortEntries: undefined }] },
     { ...input, corporateActions: undefined },
     { ...input, corporateActions: [action({ split: { fromShares: 2, toShares: 2 } })] },
-    { ...input, observations: [{ ...daily(), signal: { ...daily().signal, basis: 'split' } }] },
+    { ...input, observations: [{ ...intraday(), sleeve: 'F4' }] },
   ]) {
     const error = Result.getOrThrow(Result.flip(decodeCorporateActionHygieneEvidence(JSON.stringify(bad))))
     expect(error.code).toBe(HygieneErrorCode.InvalidEvidence)
@@ -345,7 +228,7 @@ test('CLI exits nonzero on anomalies and redacts both malformed evidence and fil
       stderr: 'pipe',
     })
   try {
-    for (const input of [evidence(daily(), intraday()), { ...evidence(intraday()), corporateActions: [] }]) {
+    for (const input of [evidence(intraday()), { ...evidence(intraday()), corporateActions: [] }]) {
       const bytes = JSON.stringify(input)
       await writeFile(path, bytes)
       const expected = verify(input)
@@ -359,7 +242,7 @@ test('CLI exits nonzero on anomalies and redacts both malformed evidence and fil
 
     for (const bytes of [
       `{"${privateMarker}":`,
-      JSON.stringify({ ...evidence(daily()), [privateMarker]: privateMarker }),
+      JSON.stringify({ ...evidence(intraday()), [privateMarker]: privateMarker }),
     ]) {
       await writeFile(path, bytes)
       const invalid = run(['--input', path])

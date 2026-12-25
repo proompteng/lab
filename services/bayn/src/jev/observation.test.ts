@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { nativeJevFixture } from './native.test-support'
 import { makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'

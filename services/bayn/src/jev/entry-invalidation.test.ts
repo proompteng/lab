@@ -115,3 +115,40 @@ test.each([
     ),
   ).toBe(crossed)
 })
+
+test('v52 wide-quote boundary invalidation triggers only when both sides cross stop or target', () => {
+  const quote = short.snapshot.latestQuotes['AAPL']
+  if (quote === undefined) throw new Error('Expected quote fixture')
+  const longLevels = { short: false, stopPriceMicros: '100000000', profitLimitPriceMicros: '102000000' }
+  const shortLevels = { short: true, stopPriceMicros: '102000000', profitLimitPriceMicros: '100000000' }
+
+  // Wide quote straddling stop (bid 99.50 <= 100.00, ask 100.50 > 100.00): NOT invalidated
+  expect(
+    Result.getOrThrow(jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 99.5, askPrice: 100.5 }, true)),
+  ).toBe(false)
+  // Wide quote with BOTH sides <= stop (bid 99.00, ask 99.90): invalidated in v52, ignored in legacy v50
+  expect(
+    Result.getOrThrow(jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 99.0, askPrice: 99.9 }, false)),
+  ).toBe(false)
+  expect(
+    Result.getOrThrow(jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 99.0, askPrice: 99.9 }, true)),
+  ).toBe(true)
+  // Wide quote with BOTH sides >= target (bid 102.10, ask 103.00): invalidated in v52
+  expect(
+    Result.getOrThrow(
+      jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 102.1, askPrice: 103.0 }, true),
+    ),
+  ).toBe(true)
+  // Wide short quote with BOTH sides >= stop (bid 102.10, ask 103.00): invalidated in v52
+  expect(
+    Result.getOrThrow(
+      jevEligibleEntryBoundaryCrossed(shortLevels, { ...quote, bidPrice: 102.1, askPrice: 103.0 }, true),
+    ),
+  ).toBe(true)
+  // Zero displayed size fails closed (not invalidated by empty book)
+  expect(
+    Result.getOrThrow(
+      jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 99.0, askPrice: 99.9, bidSize: 0 }, true),
+    ),
+  ).toBe(false)
+})

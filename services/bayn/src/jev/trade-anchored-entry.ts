@@ -16,6 +16,7 @@ import {
   strictParseOptions,
 } from '../schemas'
 import { BPS, MICROS } from '../strategy/execution-model/model'
+import { EXCLUDED_SPARSE_IEX_SYMBOLS, MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 
 export const DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS = 5
 
@@ -47,6 +48,9 @@ export enum TradeAnchoredEntryRejectionReason {
   EntryLimitCrossesTakeProfit = 'ENTRY_LIMIT_CROSSES_TAKE_PROFIT',
   EntryLimitCrossesStop = 'ENTRY_LIMIT_CROSSES_STOP',
   EffectiveStopDistanceBelowMinimum = 'EFFECTIVE_STOP_DISTANCE_BELOW_MINIMUM',
+  SymbolExcludedFromSpreadBypass = 'SYMBOL_EXCLUDED_FROM_SPREAD_BYPASS',
+  Prior1mVolumeBelowMinimumForBypass = 'PRIOR_1M_VOLUME_BELOW_MINIMUM_FOR_BYPASS',
+  Trailing5sTradeRangeExceedsCap = 'TRAILING_5S_TRADE_RANGE_EXCEEDS_CAP',
 }
 
 const PositiveSafeAgeMsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER))
@@ -100,6 +104,92 @@ export const defaultTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicy = Object.
   maximumQuoteAgeMs: 10_000,
 })
 
+export const TradeAnchoredEntryPolicyV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-trade-anchored-entry-policy.v2'),
+  feed: Schema.Literal(EquityCutFeed.Iex),
+  megaCapAdvTierSymbols: Schema.Array(SignalRowSymbolSchema).check(Schema.isMinLength(1), Schema.isUnique()),
+  excludedSparseSymbols: Schema.Array(SignalRowSymbolSchema).check(Schema.isUnique()),
+  baselineFlatSpreadCapBps: SpreadCeilingBpsSchema,
+  maximumDisplayedIexSpreadBps: SpreadCeilingBpsSchema,
+  allowSpreadBypassOnActiveTape: Schema.Boolean,
+  allowTradeOutsideQuoteEnvelope: Schema.Boolean,
+  maximumTradeAgeMs: PositiveSafeAgeMsSchema,
+  maximumQuoteAgeMs: PositiveSafeAgeMsSchema,
+  maximumTradeToBarCloseDriftBps: DriftBpsSchema,
+  maximum5sTradeRangeBps: DriftBpsSchema,
+  minimumPrior1mVolumeSharesForBypass: PositiveIntegerSchema,
+  maximumEntryLimitOffsetBps: OffsetBpsSchema,
+  minimumEffectiveStopDistanceBps: MinimumStopDistanceBpsSchema,
+}).check(
+  Schema.makeFilter((policy) => {
+    const issues: Schema.FilterIssue[] = []
+    if (policy.baselineFlatSpreadCapBps > policy.maximumDisplayedIexSpreadBps) {
+      issues.push({
+        path: ['baselineFlatSpreadCapBps'],
+        issue: 'baselineFlatSpreadCapBps must be less than or equal to maximumDisplayedIexSpreadBps',
+      })
+    }
+    const excluded = new Set(policy.excludedSparseSymbols)
+    for (const symbol of policy.megaCapAdvTierSymbols) {
+      if (excluded.has(symbol)) {
+        issues.push({
+          path: ['megaCapAdvTierSymbols'],
+          issue: `${symbol} cannot appear in both megaCapAdvTierSymbols and excludedSparseSymbols`,
+        })
+      }
+    }
+    return issues
+  }),
+)
+export type TradeAnchoredEntryPolicyV2 = typeof TradeAnchoredEntryPolicyV2Schema.Type
+
+export const AnyTradeAnchoredEntryPolicySchema = Schema.Union([
+  TradeAnchoredEntryPolicySchema,
+  TradeAnchoredEntryPolicyV2Schema,
+])
+export type AnyTradeAnchoredEntryPolicy = typeof AnyTradeAnchoredEntryPolicySchema.Type
+
+export const isTradeAnchoredEntryPolicyV2 = (
+  policy: AnyTradeAnchoredEntryPolicy,
+): policy is TradeAnchoredEntryPolicyV2 => policy.schemaVersion === 'bayn.jev-trade-anchored-entry-policy.v2'
+
+/**
+ * Wave 6/7 (`#17500`) free-plan (`feed=iex`) trade-anchored entry policy v2 for `bayn.jev.protocol.v57`:
+ * - Keeps fresh tight quotes (`<= 5bp` with positive displayed size) passing natively.
+ * - Allows active-tape wide-IEX spread bypass up to 250 bp ONLY for the 16 mega-cap / ETF symbols
+ *   and NEVER for sparse symbols (`COHR`, `CRDO`, `LITE`, `WDC`, `SNDK`) or non-tier symbols.
+ * - Active-tape recovery requires fresh trade (`<= 30s`), `|trade - barClose| <= 25bp`,
+ *   `prior1mVolumeShares >= 100` (when provided), and trailing completed 5s trade bucket range `<= 35bp`
+ *   with `tradeCount >= 1` (when provided; does not fail closed when 5s buckets are absent on 1m replay).
+ * - Anchors marketable limit strictly to `freshTrade +/- 5bp` (penny-UP LONG / penny-DOWN SHORT) with
+ *   15bp minimum effective protective stop distance.
+ */
+export const defaultTradeAnchoredEntryPolicyV2: TradeAnchoredEntryPolicyV2 = Object.freeze({
+  schemaVersion: 'bayn.jev-trade-anchored-entry-policy.v2',
+  feed: EquityCutFeed.Iex,
+  megaCapAdvTierSymbols: MEGA_CAP_ADV_TIER_SYMBOLS,
+  excludedSparseSymbols: EXCLUDED_SPARSE_IEX_SYMBOLS,
+  baselineFlatSpreadCapBps: 5,
+  maximumDisplayedIexSpreadBps: 250,
+  allowSpreadBypassOnActiveTape: true,
+  allowTradeOutsideQuoteEnvelope: true,
+  maximumTradeAgeMs: 30_000,
+  maximumQuoteAgeMs: 10_000,
+  maximumTradeToBarCloseDriftBps: 25,
+  maximum5sTradeRangeBps: 35,
+  minimumPrior1mVolumeSharesForBypass: 100,
+  maximumEntryLimitOffsetBps: 5,
+  minimumEffectiveStopDistanceBps: 15,
+})
+
+export const Trailing5sTradeBucketSchema = Schema.Struct({
+  highPriceMicros: PositiveMicrosSchema,
+  lowPriceMicros: PositiveMicrosSchema,
+  closePriceMicros: PositiveMicrosSchema,
+  tradeCount: NonNegativeIntegerSchema,
+})
+export type Trailing5sTradeBucket = typeof Trailing5sTradeBucketSchema.Type
+
 export const TradeAnchoredProposalContextSchema = Schema.Struct({
   feed: Schema.String,
   observedAt: UtcSourceTimestampSchema,
@@ -115,6 +205,8 @@ export const TradeAnchoredProposalContextSchema = Schema.Struct({
     ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
   }),
   completedBarClosePriceMicros: Schema.optionalKey(SignedMicrosSchema),
+  prior1mVolumeShares: Schema.optionalKey(UnsignedMicrosSchema),
+  trailing5sTradeBucket: Schema.optionalKey(Trailing5sTradeBucketSchema),
 })
 export type TradeAnchoredProposalContext = typeof TradeAnchoredProposalContextSchema.Type
 
@@ -134,6 +226,8 @@ export const TradeAnchoredQuoteAnchorObservationSchema = Schema.Struct({
     ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
   }),
   completedBarClosePriceMicros: SignedMicrosSchema,
+  prior1mVolumeShares: Schema.optionalKey(UnsignedMicrosSchema),
+  trailing5sTradeBucket: Schema.optionalKey(Trailing5sTradeBucketSchema),
 })
 export type TradeAnchoredQuoteAnchorObservation = typeof TradeAnchoredQuoteAnchorObservationSchema.Type
 
@@ -165,6 +259,8 @@ export const TradeAnchoredEntryObservationSchema = Schema.Struct({
     ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
   }),
   completedBarClosePriceMicros: SignedMicrosSchema,
+  prior1mVolumeShares: Schema.optionalKey(UnsignedMicrosSchema),
+  trailing5sTradeBucket: Schema.optionalKey(Trailing5sTradeBucketSchema),
   stopPriceMicros: SignedMicrosSchema,
   takeProfitPriceMicros: SignedMicrosSchema,
 })
@@ -208,7 +304,7 @@ export const TradeAnchoredEntryDecisionSchema = Schema.Struct({
 )
 export type TradeAnchoredEntryDecision = typeof TradeAnchoredEntryDecisionSchema.Type
 
-const decodePolicySync = Schema.decodeUnknownSync(TradeAnchoredEntryPolicySchema, strictParseOptions)
+const decodePolicySync = Schema.decodeUnknownSync(AnyTradeAnchoredEntryPolicySchema, strictParseOptions)
 const decodeObservationSync = Schema.decodeUnknownSync(TradeAnchoredEntryObservationSchema, strictParseOptions)
 const decodeQuoteAnchorObservationSync = Schema.decodeUnknownSync(
   TradeAnchoredQuoteAnchorObservationSchema,
@@ -302,7 +398,7 @@ type PreBracketAnchorEvaluation =
 
 const evaluatePreBracketAnchor = (
   observation: TradeAnchoredQuoteAnchorObservation,
-  policy: TradeAnchoredEntryPolicy,
+  policy: AnyTradeAnchoredEntryPolicy,
 ): PreBracketAnchorEvaluation => {
   if (observation.feed !== policy.feed) {
     return {
@@ -349,6 +445,28 @@ const evaluatePreBracketAnchor = (
   const displayedIexSpreadBpsMicros = asBpsMicrosString(2n * spread, twiceMidpoint)
   const baselineSpreadBps = policy.baselineFlatSpreadCapBps ?? DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS
   const wideIexSpread = spread * 2n * BPS > BigInt(baselineSpreadBps) * twiceMidpoint
+
+  if (isTradeAnchoredEntryPolicyV2(policy) && wideIexSpread) {
+    if (
+      policy.excludedSparseSymbols.includes(observation.symbol) ||
+      !policy.megaCapAdvTierSymbols.includes(observation.symbol)
+    ) {
+      return {
+        admitted: false,
+        rejectionReason: TradeAnchoredEntryRejectionReason.SymbolExcludedFromSpreadBypass,
+        metrics: { displayedIexSpreadBpsMicros },
+        baselineStarved: wideIexSpread,
+      }
+    }
+    if (!policy.allowSpreadBypassOnActiveTape) {
+      return {
+        admitted: false,
+        rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
+        metrics: { displayedIexSpreadBpsMicros },
+        baselineStarved: wideIexSpread,
+      }
+    }
+  }
 
   if (spread * 2n * BPS > BigInt(policy.maximumDisplayedIexSpreadBps) * twiceMidpoint) {
     return {
@@ -419,6 +537,38 @@ const evaluatePreBracketAnchor = (
     }
   }
 
+  if (isTradeAnchoredEntryPolicyV2(policy) && wideIexSpread) {
+    if (
+      observation.prior1mVolumeShares !== undefined &&
+      BigInt(observation.prior1mVolumeShares) < BigInt(policy.minimumPrior1mVolumeSharesForBypass)
+    ) {
+      return {
+        admitted: false,
+        rejectionReason: TradeAnchoredEntryRejectionReason.Prior1mVolumeBelowMinimumForBypass,
+        metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
+        baselineStarved: wideIexSpread,
+      }
+    }
+    const bucket = observation.trailing5sTradeBucket
+    if (bucket !== undefined) {
+      const bucketHigh = BigInt(bucket.highPriceMicros)
+      const bucketLow = BigInt(bucket.lowPriceMicros)
+      const bucketClose = BigInt(bucket.closePriceMicros)
+      if (
+        bucket.tradeCount < 1 ||
+        bucketHigh < bucketLow ||
+        (bucketHigh - bucketLow) * BPS > BigInt(policy.maximum5sTradeRangeBps) * bucketClose
+      ) {
+        return {
+          admitted: false,
+          rejectionReason: TradeAnchoredEntryRejectionReason.Trailing5sTradeRangeExceedsCap,
+          metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
+          baselineStarved: wideIexSpread,
+        }
+      }
+    }
+  }
+
   return {
     admitted: true,
     bid,
@@ -462,9 +612,110 @@ export const evaluateTradeAnchoredQuoteAnchor = (input: {
   }
 }
 
+const cachedTradeAnchoredPolicies = new WeakMap<
+  object,
+  { readonly policy: AnyTradeAnchoredEntryPolicy; readonly policyHash: string }
+>()
+
+const decodeCachedPolicySync = (
+  input: unknown,
+): { readonly policy: AnyTradeAnchoredEntryPolicy; readonly policyHash: string } => {
+  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+    const cached = cachedTradeAnchoredPolicies.get(input)
+    if (cached !== undefined) return cached
+  }
+  const policy = decodePolicySync(input)
+  const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+  const entry = { policy, policyHash }
+  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+    cachedTradeAnchoredPolicies.set(input, entry)
+  }
+  return entry
+}
+
+const computeTradeAnchoredEntryLimit = (
+  symbol: string,
+  side: TradeAnchoredEntrySide,
+  bid: bigint,
+  ask: bigint,
+  anchor: bigint,
+  policy: AnyTradeAnchoredEntryPolicy,
+): { readonly entryLimit: bigint; readonly clampedToDisplayedQuote: boolean } => {
+  const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
+  if (side === TradeAnchoredEntrySide.Long) {
+    const rawLimit = (anchor * (BPS + offsetBps)) / BPS
+    const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'UP')
+    if (ask >= anchor && quantizedLimit > ask) {
+      return {
+        entryLimit: quantizeInstrumentPriceMicros(symbol, ask, 'DOWN'),
+        clampedToDisplayedQuote: true,
+      }
+    }
+    return { entryLimit: quantizedLimit, clampedToDisplayedQuote: false }
+  }
+  const rawLimit = (anchor * (BPS - offsetBps)) / BPS
+  const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'DOWN')
+  if (bid <= anchor && quantizedLimit < bid) {
+    return {
+      entryLimit: quantizeInstrumentPriceMicros(symbol, bid, 'UP'),
+      clampedToDisplayedQuote: true,
+    }
+  }
+  return { entryLimit: quantizedLimit, clampedToDisplayedQuote: false }
+}
+
+const evaluateTradeAnchoredBracketPrices = (
+  side: TradeAnchoredEntrySide,
+  anchor: bigint,
+  entryLimit: bigint,
+  policy: AnyTradeAnchoredEntryPolicy,
+  stop: bigint,
+  takeProfit: bigint,
+):
+  | {
+      readonly admitted: false
+      readonly rejectionReason: TradeAnchoredEntryRejectionReason
+      readonly effectiveStopDistanceBpsMicros?: string
+    }
+  | {
+      readonly admitted: true
+      readonly effectiveStopDistanceBpsMicros: string
+    } => {
+  const validBracketOrder =
+    stop > 0n && takeProfit > 0n && (side === TradeAnchoredEntrySide.Long ? stop < takeProfit : stop > takeProfit)
+  if (!validBracketOrder) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.InvalidBracketPrices }
+  }
+  const crossesTakeProfit =
+    side === TradeAnchoredEntrySide.Long
+      ? entryLimit >= takeProfit || anchor >= takeProfit
+      : entryLimit <= takeProfit || anchor <= takeProfit
+  if (crossesTakeProfit) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit }
+  }
+  const stopDistAtLimit = side === TradeAnchoredEntrySide.Long ? entryLimit - stop : stop - entryLimit
+  const stopDistAtAnchor = side === TradeAnchoredEntrySide.Long ? anchor - stop : stop - anchor
+  if (stopDistAtLimit <= 0n || stopDistAtAnchor <= 0n) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop }
+  }
+  // Enforce the minimum stop distance at the tightest (worst-case) fill across [anchor, entryLimit].
+  const limitStopIsTighter = stopDistAtLimit * anchor <= stopDistAtAnchor * entryLimit
+  const worstStopDistance = limitStopIsTighter ? stopDistAtLimit : stopDistAtAnchor
+  const worstStopReference = limitStopIsTighter ? entryLimit : anchor
+  const effectiveStopDistanceBpsMicros = asBpsMicrosString(worstStopDistance, worstStopReference)
+  if (worstStopDistance * BPS < BigInt(policy.minimumEffectiveStopDistanceBps) * worstStopReference) {
+    return {
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum,
+      effectiveStopDistanceBpsMicros,
+    }
+  }
+  return { admitted: true, effectiveStopDistanceBpsMicros }
+}
+
 const evaluateDecoded = (
   observation: TradeAnchoredEntryObservation,
-  policy: TradeAnchoredEntryPolicy,
+  policy: AnyTradeAnchoredEntryPolicy,
   policyHash: string,
 ): EvaluatedObservation => {
   const preBracket = evaluatePreBracketAnchor(observation, policy)
@@ -493,31 +744,14 @@ const evaluateDecoded = (
   }
 
   const anchorPriceMicros = anchor.toString()
-  const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
-
-  let entryLimit: bigint
-  let clampedToDisplayedQuote: boolean
-  if (observation.side === TradeAnchoredEntrySide.Long) {
-    const rawLimit = (anchor * (BPS + offsetBps)) / BPS
-    const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'UP')
-    if (ask >= anchor && quantizedLimit > ask) {
-      entryLimit = quantizeInstrumentPriceMicros(observation.symbol, ask, 'DOWN')
-      clampedToDisplayedQuote = true
-    } else {
-      entryLimit = quantizedLimit
-      clampedToDisplayedQuote = false
-    }
-  } else {
-    const rawLimit = (anchor * (BPS - offsetBps)) / BPS
-    const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'DOWN')
-    if (bid <= anchor && quantizedLimit < bid) {
-      entryLimit = quantizeInstrumentPriceMicros(observation.symbol, bid, 'UP')
-      clampedToDisplayedQuote = true
-    } else {
-      entryLimit = quantizedLimit
-      clampedToDisplayedQuote = false
-    }
-  }
+  const { entryLimit, clampedToDisplayedQuote } = computeTradeAnchoredEntryLimit(
+    observation.symbol,
+    observation.side,
+    bid,
+    ask,
+    anchor,
+    policy,
+  )
 
   if (entryLimit <= 0n) {
     return {
@@ -532,60 +766,19 @@ const evaluateDecoded = (
   }
 
   const entryLimitPriceMicros = entryLimit.toString()
-
-  const crossesTakeProfit =
-    observation.side === TradeAnchoredEntrySide.Long
-      ? entryLimit >= takeProfit || anchor >= takeProfit
-      : entryLimit <= takeProfit || anchor <= takeProfit
-  if (crossesTakeProfit) {
+  const bracket = evaluateTradeAnchoredBracketPrices(observation.side, anchor, entryLimit, policy, stop, takeProfit)
+  if (!bracket.admitted) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit, {
+      decision: rejectDecision(policyHash, observation, bracket.rejectionReason, {
         anchorPriceMicros,
         entryLimitPriceMicros,
+        ...(bracket.effectiveStopDistanceBpsMicros === undefined
+          ? {}
+          : { effectiveStopDistanceBpsMicros: bracket.effectiveStopDistanceBpsMicros }),
         displayedIexSpreadBpsMicros,
         tradeToCloseDriftBpsMicros,
         clampedToDisplayedQuote,
       }),
-      baselineStarved: wideIexSpread,
-    }
-  }
-
-  const stopDistAtLimit = observation.side === TradeAnchoredEntrySide.Long ? entryLimit - stop : stop - entryLimit
-  const stopDistAtAnchor = observation.side === TradeAnchoredEntrySide.Long ? anchor - stop : stop - anchor
-  if (stopDistAtLimit <= 0n || stopDistAtAnchor <= 0n) {
-    return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop, {
-        anchorPriceMicros,
-        entryLimitPriceMicros,
-        displayedIexSpreadBpsMicros,
-        tradeToCloseDriftBpsMicros,
-        clampedToDisplayedQuote,
-      }),
-      baselineStarved: wideIexSpread,
-    }
-  }
-
-  // Enforce the minimum stop distance at the tightest (worst-case) fill across [anchor, entryLimit].
-  const limitStopIsTighter = stopDistAtLimit * anchor <= stopDistAtAnchor * entryLimit
-  const worstStopDistance = limitStopIsTighter ? stopDistAtLimit : stopDistAtAnchor
-  const worstStopReference = limitStopIsTighter ? entryLimit : anchor
-  const effectiveStopDistanceBpsMicros = asBpsMicrosString(worstStopDistance, worstStopReference)
-
-  if (worstStopDistance * BPS < BigInt(policy.minimumEffectiveStopDistanceBps) * worstStopReference) {
-    return {
-      decision: rejectDecision(
-        policyHash,
-        observation,
-        TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum,
-        {
-          anchorPriceMicros,
-          entryLimitPriceMicros,
-          effectiveStopDistanceBpsMicros,
-          displayedIexSpreadBpsMicros,
-          tradeToCloseDriftBpsMicros,
-          clampedToDisplayedQuote,
-        },
-      ),
       baselineStarved: wideIexSpread,
     }
   }
@@ -600,13 +793,82 @@ const evaluateDecoded = (
       rejectionReason: null,
       anchorPriceMicros,
       entryLimitPriceMicros,
-      effectiveStopDistanceBpsMicros,
+      effectiveStopDistanceBpsMicros: bracket.effectiveStopDistanceBpsMicros,
       displayedIexSpreadBpsMicros,
       tradeToCloseDriftBpsMicros,
       recoveredFromWideIexSpread: wideIexSpread,
       clampedToDisplayedQuote,
     }),
     baselineStarved: wideIexSpread,
+  }
+}
+
+export interface TradeAnchoredBracketEvaluation {
+  readonly admitted: boolean
+  readonly rejectionReason: TradeAnchoredEntryRejectionReason | null
+  readonly anchorPriceMicros: string | null
+  readonly entryLimitPriceMicros: string | null
+}
+
+/**
+ * Prepares a per-symbol bracket evaluator by validating policy, feed, quote/trade freshness,
+ * spread ceiling, trade-to-bar-close drift, and clamped entry limit once, avoiding repeated
+ * schema decoding and policy hashing across candidate (stop, takeProfit) pairs.
+ */
+export const prepareTradeAnchoredBracketEvaluator = (input: {
+  readonly observation: unknown
+  readonly side: TradeAnchoredEntrySide
+  readonly policy?: unknown
+}): ((stop: bigint, takeProfit: bigint) => TradeAnchoredBracketEvaluation) => {
+  const { policy } = decodeCachedPolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
+  const observation = decodeQuoteAnchorObservationSync(input.observation)
+  const preBracket = evaluatePreBracketAnchor(observation, policy)
+  if (!preBracket.admitted) {
+    const failed: TradeAnchoredBracketEvaluation = {
+      admitted: false,
+      rejectionReason: preBracket.rejectionReason,
+      anchorPriceMicros: null,
+      entryLimitPriceMicros: null,
+    }
+    return () => failed
+  }
+  const { bid, ask, anchor } = preBracket
+  const anchorPriceMicros = anchor.toString()
+  const { entryLimit } = computeTradeAnchoredEntryLimit(observation.symbol, input.side, bid, ask, anchor, policy)
+  if (entryLimit <= 0n) {
+    return (stop: bigint, takeProfit: bigint) => {
+      const validBracketOrder =
+        stop > 0n &&
+        takeProfit > 0n &&
+        (input.side === TradeAnchoredEntrySide.Long ? stop < takeProfit : stop > takeProfit)
+      return {
+        admitted: false,
+        rejectionReason: validBracketOrder
+          ? TradeAnchoredEntryRejectionReason.EntryLimitNonPositive
+          : TradeAnchoredEntryRejectionReason.InvalidBracketPrices,
+        anchorPriceMicros: validBracketOrder ? anchorPriceMicros : null,
+        entryLimitPriceMicros: null,
+      }
+    }
+  }
+  const entryLimitPriceMicros = entryLimit.toString()
+  return (stop: bigint, takeProfit: bigint) => {
+    const bracket = evaluateTradeAnchoredBracketPrices(input.side, anchor, entryLimit, policy, stop, takeProfit)
+    if (!bracket.admitted) {
+      const isInvalidBracket = bracket.rejectionReason === TradeAnchoredEntryRejectionReason.InvalidBracketPrices
+      return {
+        admitted: false,
+        rejectionReason: bracket.rejectionReason,
+        anchorPriceMicros: isInvalidBracket ? null : anchorPriceMicros,
+        entryLimitPriceMicros: isInvalidBracket ? null : entryLimitPriceMicros,
+      }
+    }
+    return {
+      admitted: true,
+      rejectionReason: null,
+      anchorPriceMicros,
+      entryLimitPriceMicros,
+    }
   }
 }
 
@@ -619,8 +881,7 @@ export const evaluateTradeAnchoredEntryPrice = (input: {
   readonly observation: unknown
   readonly policy?: unknown
 }): TradeAnchoredEntryDecision => {
-  const policy = decodePolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
+  const { policy, policyHash } = decodeCachedPolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
   const observation = decodeObservationSync(input.observation)
-  const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
   return evaluateDecoded(observation, policy, policyHash).decision
 }

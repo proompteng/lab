@@ -8,8 +8,8 @@ bun run --filter @proompteng/bayn verify:tla
 
 The command requires Bun, Java 21 and curl. It downloads the official
 [TLC 1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), verifies the SHA-256 in
-`toolchain.json`, checks every reachable state of all eight configurations, checks temporal properties, injects twenty-three
-deliberate defects, and compares the checked state dumps with production TypeScript (plus fifteen production mutation controls). Any download, checksum,
+`toolchain.json`, checks every reachable state of all eight configurations, checks temporal properties, injects deliberate
+defects, and compares the checked state dumps with production TypeScript (plus isolated production mutation controls). Any download, checksum,
 checker, fault-detection, parsing or conformance failure fails the command. Java and TLC are offline verification
 dependencies and do not enter the trading image or decision path.
 
@@ -47,7 +47,7 @@ Each must produce its expected invariant or temporal violation.
 A parser error, checker crash or successful check does not count as detecting the defect. The reviewed model files
 remain unchanged.
 
-After the unchanged production code passes conformance, ten child processes independently remove the controller
+After the unchanged production code passes conformance, isolated child processes independently remove the controller
 completion guard, delay expired-work continuation, shift an original eligibility timer, reintroduce unknown-source polling,
 bypass mutation start replay, remove maximum-authority enforcement and
 omit transfer amount comparison, or truncate the recovery counter below its declared saturation point in the actual

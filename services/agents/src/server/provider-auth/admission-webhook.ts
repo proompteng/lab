@@ -22,12 +22,14 @@ import {
   KUBE_GC_SA,
   KUBE_JOB_CONTROLLERS,
   parseProviderAuthorization,
+  parseProviderWorkloadIsolation,
   PROVIDER_AUTH_LEASE_ANNOTATION,
   PROVIDER_AUTH_MODEL_ANNOTATION,
   PROVIDER_AUTH_RECEIPT_ANNOTATION,
   ProviderAuthorizationError,
   resolveEffectiveProviderModel,
   type AgentProviderAuthorizationConfig,
+  type AgentProviderWorkloadIsolationConfig,
 } from './contract'
 import {
   AgentProviderStage,
@@ -88,6 +90,54 @@ export type AdmissionWebhookDeps = {
   gitopsPrincipals?: ReadonlySet<string>
   managedNamespaces?: ReadonlySet<string>
   checkReady?: () => Promise<void>
+  isShuttingDown?: () => boolean
+}
+
+const DEFAULT_SHUTDOWN_DRAIN_MS = 2_000
+const MAX_SHUTDOWN_DRAIN_MS = 15_000
+
+export const parseShutdownDrainMs = (raw: string | undefined): number => {
+  const trimmed = raw?.trim()
+  if (!trimmed) return DEFAULT_SHUTDOWN_DRAIN_MS
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SHUTDOWN_DRAIN_MS
+  return Math.min(Math.trunc(parsed), MAX_SHUTDOWN_DRAIN_MS)
+}
+
+export const createProviderAdmissionShutdownController = (options: {
+  stopServer: (closeActiveConnections?: boolean) => void | Promise<void>
+  drainGraceMs?: number
+  sleep?: (ms: number) => Promise<void>
+  log?: (message: string) => void
+  onStopped?: () => void
+  onError?: (error: unknown) => void
+}) => {
+  const drainGraceMs = options.drainGraceMs ?? DEFAULT_SHUTDOWN_DRAIN_MS
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms))
+  const log = options.log ?? ((message: string) => console.info(message))
+  let shuttingDown = false
+  let shutdownPromise: Promise<void> | null = null
+
+  return {
+    isShuttingDown: () => shuttingDown,
+    shutdown: (): Promise<void> => {
+      if (shutdownPromise) return shutdownPromise
+      shuttingDown = true
+      log(`[agents] provider admission webhook draining for ${drainGraceMs}ms before stopping`)
+      shutdownPromise = (async () => {
+        try {
+          if (drainGraceMs > 0) {
+            await sleep(drainGraceMs)
+          }
+          await options.stopServer(false)
+          options.onStopped?.()
+        } catch (error) {
+          options.onError?.(error)
+        }
+      })()
+      return shutdownPromise
+    },
+  }
 }
 
 const reviewResponse = (
@@ -132,22 +182,33 @@ const ownerRefs = (resource: Record<string, unknown> | null | undefined): Record
   return Array.isArray(raw) ? raw.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== null) : []
 }
 
-const listProtectedProviders = async (
+const listProviderSecurityPolicies = async (
   kube: Pick<KubernetesClient, 'list'>,
   namespace: string,
-): Promise<Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>> => {
+): Promise<{
+  protectedProviders: Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>
+  isolatedProviders: Map<string, { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }>
+}> => {
   const list = await kube.list(RESOURCE_MAP.AgentProvider, namespace)
   const items = Array.isArray(list.items) ? list.items : []
-  const result = new Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>()
+  const protectedProviders = new Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>()
+  const isolatedProviders = new Map<
+    string,
+    { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }
+  >()
   for (const item of items) {
     const raw = asRecord(item)
     if (!raw) continue
     const auth = parseProviderAuthorization(raw, namespace)
     if (auth) {
-      result.set(auth.providerName, { raw, auth })
+      protectedProviders.set(auth.providerName, { raw, auth })
+    }
+    const isolation = parseProviderWorkloadIsolation(raw, namespace)
+    if (isolation) {
+      isolatedProviders.set(isolation.providerName, { raw, isolation })
     }
   }
-  return result
+  return { protectedProviders, isolatedProviders }
 }
 
 const resolveAgentProviderChain = async (
@@ -159,6 +220,7 @@ const resolveAgentProviderChain = async (
   provider: Record<string, unknown>
   providerName: string
   auth: AgentProviderAuthorizationConfig | null
+  isolation: AgentProviderWorkloadIsolationConfig | null
 }> => {
   const agent = await kube.get(RESOURCE_MAP.Agent, agentName, namespace)
   if (!agent) {
@@ -173,7 +235,8 @@ const resolveAgentProviderChain = async (
     throw new ProviderAuthorizationError(403, `Referenced AgentProvider "${providerName}" not found`, 'MissingProvider')
   }
   const auth = parseProviderAuthorization(provider, namespace)
-  return { agent, provider, providerName, auth }
+  const isolation = parseProviderWorkloadIsolation(provider, namespace)
+  return { agent, provider, providerName, auth, isolation }
 }
 
 const collectPodClaimNames = (podSpec: Record<string, unknown>): { claimName: string; readOnly: boolean }[] => {
@@ -228,6 +291,28 @@ const findMatchingProtectedProvidersForPodSpec = (
   return matched
 }
 
+const findMatchingWorkloadIsolatedProvidersForPodSpec = (
+  podSpec: Record<string, unknown>,
+  isolatedProviders: Map<string, { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }>,
+) => {
+  const serviceAccountName = asString(podSpec.serviceAccountName)?.trim() || ''
+  const claims = collectPodClaimNames(podSpec)
+  const matched: { isolation: AgentProviderWorkloadIsolationConfig; writableProtectedClaims: string[] }[] = []
+  for (const { isolation } of isolatedProviders.values()) {
+    const usesSa = Boolean(
+      isolation.protectedServiceAccount && serviceAccountName === isolation.protectedServiceAccount,
+    )
+    const mountedProtected = claims.filter((claim) => isolation.protectedVolumes.includes(claim.claimName))
+    if (usesSa || mountedProtected.length > 0) {
+      matched.push({
+        isolation,
+        writableProtectedClaims: mountedProtected.filter((claim) => !claim.readOnly).map((claim) => claim.claimName),
+      })
+    }
+  }
+  return matched
+}
+
 const authorizePrincipalPermission = async (
   deps: AdmissionWebhookDeps,
   stage: typeof AgentProviderStage.INTERACTIVE_ACCESS | typeof AgentProviderStage.PROVIDER_ADMIN,
@@ -274,8 +359,19 @@ const handleAgentProviderReview = async (
   const newAuth = req.object ? parseProviderAuthorization(req.object, namespace) : null
   const oldAuth = req.oldObject ? parseProviderAuthorization(req.oldObject, namespace) : null
   const affected = [newAuth, oldAuth].filter((item): item is AgentProviderAuthorizationConfig => item !== null)
-  if (affected.length === 0) return
+  const newIsolation = req.object ? parseProviderWorkloadIsolation(req.object, namespace) : null
+  const oldIsolation = req.oldObject ? parseProviderWorkloadIsolation(req.oldObject, namespace) : null
+  const affectedIsolated = [newIsolation, oldIsolation].filter(
+    (item): item is AgentProviderWorkloadIsolationConfig => item !== null,
+  )
+  if (affected.length === 0 && affectedIsolated.length === 0) return
   if (gitops.has(username)) return
+  if (affected.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(403, 'Service accounts cannot mutate workload-isolated AgentProviders')
+    }
+    return
+  }
   if (username === AGENTS_CONTROLLER_SA) {
     throw new ProviderAuthorizationError(403, 'Agents controller cannot mutate Ofz-authorized AgentProviders')
   }
@@ -306,14 +402,26 @@ const handleAgentReview = async (req: AdmissionReviewRequest, namespace: string,
     if (name) providerNames.add(name)
   }
   const protectedAuths: AgentProviderAuthorizationConfig[] = []
+  const isolatedConfigs: AgentProviderWorkloadIsolationConfig[] = []
   for (const providerName of providerNames) {
     const provider = await deps.kube.get(RESOURCE_MAP.AgentProvider, providerName, namespace)
     if (!provider) continue
     const auth = parseProviderAuthorization(provider, namespace)
     if (auth) protectedAuths.push(auth)
+    const isolation = parseProviderWorkloadIsolation(provider, namespace)
+    if (isolation) isolatedConfigs.push(isolation)
   }
-  if (protectedAuths.length === 0) return
+  if (protectedAuths.length === 0 && isolatedConfigs.length === 0) return
   if (gitops.has(username)) return
+  if (protectedAuths.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts cannot mutate Agents bound to workload-isolated providers',
+      )
+    }
+    return
+  }
   if (username === AGENTS_CONTROLLER_SA) {
     throw new ProviderAuthorizationError(403, 'Agents controller cannot mutate Agents bound to protected providers')
   }
@@ -596,7 +704,40 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       oldChain = await resolveAgentProviderChain(deps.kube, namespace, oldAgentName)
     }
   }
-  if (!chain.auth && !oldChain?.auth) return
+  if (!chain.auth && !oldChain?.auth) {
+    const isolation = chain.isolation ?? oldChain?.isolation ?? null
+    if (!isolation) return
+    if (req.operation === 'UPDATE') {
+      const oldObj = asRecord(req.oldObject)
+      if (!oldObj || !isDeepStrictEqual(targetObj.spec ?? null, oldObj.spec ?? null)) {
+        throw new ProviderAuthorizationError(403, 'Workload-isolated AgentRun spec is immutable after admission')
+      }
+    }
+    if (req.operation !== 'DELETE') {
+      const runtimeType = asString(readNested(targetObj, ['spec', 'runtime', 'type']))?.trim()
+      if (runtimeType !== 'job') {
+        throw new ProviderAuthorizationError(
+          403,
+          `Workload-isolated provider "${isolation.providerName}" requires spec.runtime.type=job`,
+        )
+      }
+      const workloadImageOverride = asString(readNested(targetObj, ['spec', 'workload', 'image']))?.trim()
+      if (workloadImageOverride) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Workload-isolated provider "${isolation.providerName}" requires the pinned runner image and rejects spec.workload.image overrides`,
+        )
+      }
+    }
+    if (username === AGENTS_CONTROLLER_SA) return
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        `Service accounts may not manage AgentRuns for workload-isolated provider "${isolation.providerName}"`,
+      )
+    }
+    return
+  }
 
   const auth = (chain.auth ?? oldChain!.auth)!
   const runName = asString(readNested(targetObj, ['metadata', 'name'])) || req.name || ''
@@ -837,8 +978,9 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     }
   }
 
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matchedByPodSpec = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
+  const matchedIsolatedByPodSpec = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
   const runOwner = ownerRefs(obj).find(
     (ref) => ref.apiVersion === 'agents.proompteng.ai/v1alpha1' && ref.kind === 'AgentRun',
   )
@@ -849,6 +991,11 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     agentName: string
     provider: Record<string, unknown>
     auth: AgentProviderAuthorizationConfig
+  } | null = null
+  let isolatedRunChain: {
+    runName: string
+    agentName: string
+    isolation: AgentProviderWorkloadIsolationConfig
   } | null = null
 
   if (runOwner) {
@@ -869,14 +1016,21 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
             auth: chain.auth,
           }
         }
+        if (chain.isolation) {
+          isolatedRunChain = {
+            runName,
+            agentName,
+            isolation: chain.isolation,
+          }
+        }
       }
     }
   }
 
-  if (matchedByPodSpec.length === 0 && !runChain) return
+  if (matchedByPodSpec.length === 0 && !runChain && matchedIsolatedByPodSpec.length === 0 && !isolatedRunChain) return
 
-  // Enforce read-only mounts for EVERY protected provider volume.
-  for (const match of matchedByPodSpec) {
+  // Enforce read-only mounts for EVERY protected and workload-isolated provider volume regardless of caller.
+  for (const match of [...matchedByPodSpec, ...matchedIsolatedByPodSpec]) {
     if (match.writableProtectedClaims.length > 0) {
       throw new ProviderAuthorizationError(
         403,
@@ -896,6 +1050,51 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     return
   }
 
+  // Workload-isolated provider with mode: none (no Ofz launch authorization required).
+  if (matchedByPodSpec.length === 0 && !runChain) {
+    if (username === AGENTS_CONTROLLER_SA) {
+      if (!isolatedRunChain) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Controller-created workload-isolated provider Jobs require a verified AgentRun ownerReference',
+        )
+      }
+      if (matchedIsolatedByPodSpec.some((m) => m.isolation.providerName !== isolatedRunChain!.isolation.providerName)) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Job mounts credentials or uses service account of a different workload-isolated provider',
+        )
+      }
+      if (
+        isolatedRunChain.isolation.protectedServiceAccount &&
+        sa !== isolatedRunChain.isolation.protectedServiceAccount
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Job must use provider serviceAccountName "${isolatedRunChain.isolation.protectedServiceAccount}"`,
+        )
+      }
+      if (
+        asString(podLabels['agents.proompteng.ai/agent-run']) !== isolatedRunChain.runName ||
+        asString(podLabels['agents.proompteng.ai/agent']) !== isolatedRunChain.agentName ||
+        asString(podLabels['agents.proompteng.ai/provider']) !== isolatedRunChain.isolation.providerName
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Workload-isolated provider Job labels must match its owning AgentRun, Agent, and AgentProvider',
+        )
+      }
+      return
+    }
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts may not directly create Jobs for workload-isolated providers',
+      )
+    }
+    return
+  }
+
   if (username === AGENTS_CONTROLLER_SA) {
     if (!runChain) {
       throw new ProviderAuthorizationError(
@@ -903,7 +1102,10 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
         'Controller-created protected provider Jobs require a verified AgentRun ownerReference',
       )
     }
-    if (matchedByPodSpec.some((m) => m.auth.providerName !== runChain!.auth.providerName)) {
+    if (
+      matchedByPodSpec.some((m) => m.auth.providerName !== runChain!.auth.providerName) ||
+      matchedIsolatedByPodSpec.some((m) => m.isolation.providerName !== runChain!.auth.providerName)
+    ) {
       throw new ProviderAuthorizationError(
         403,
         'Job mounts credentials or uses service account of a different protected provider',
@@ -1036,12 +1238,13 @@ const handlePodReview = async (req: AdmissionReviewRequest, namespace: string, d
     }
   }
 
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matched = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
-  if (matched.length === 0) return
+  const matchedIsolated = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
+  if (matched.length === 0 && matchedIsolated.length === 0) return
 
   if (KUBE_JOB_CONTROLLERS.has(username)) {
-    for (const match of matched) {
+    for (const match of [...matched, ...matchedIsolated]) {
       if (match.writableProtectedClaims.length > 0) {
         throw new ProviderAuthorizationError(
           403,
@@ -1061,11 +1264,23 @@ const handlePodReview = async (req: AdmissionReviewRequest, namespace: string, d
     if (!liveJob || asString(readNested(liveJob, ['metadata', 'uid'])) !== jobUid) {
       throw new ProviderAuthorizationError(403, 'Owning Job for protected provider Pod could not be verified')
     }
-    const receiptId = asString(
-      readNested(liveJob, ['metadata', 'annotations', PROVIDER_AUTH_RECEIPT_ANNOTATION]),
-    )?.trim()
-    if (!receiptId) {
-      throw new ProviderAuthorizationError(403, 'Owning Job lacks a verified Ofz provider launch receipt')
+    if (matched.length > 0) {
+      const receiptId = asString(
+        readNested(liveJob, ['metadata', 'annotations', PROVIDER_AUTH_RECEIPT_ANNOTATION]),
+      )?.trim()
+      if (!receiptId) {
+        throw new ProviderAuthorizationError(403, 'Owning Job lacks a verified Ofz provider launch receipt')
+      }
+    }
+    return
+  }
+
+  if (matched.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts may not directly create Pods for workload-isolated providers',
+      )
     }
     return
   }
@@ -1101,10 +1316,11 @@ const handlePodSubresourceReview = async (
   }
   const podSpec = asRecord(pod.spec) ?? {}
   const sa = asString(podSpec.serviceAccountName)?.trim()
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matched = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
+  const matchedIsolated = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
 
-  // Also trace Pod -> Job -> AgentRun -> Agent -> AgentProvider in case a protected provider has no dedicated SA/PVC.
+  // Also trace Pod -> Job -> AgentRun -> Agent -> AgentProvider in case a protected or isolated provider has no dedicated SA/PVC.
   const jobOwner = ownerRefs(pod).find((ref) => ref.apiVersion === 'batch/v1' && ref.kind === 'Job')
   const jobName = asString(jobOwner?.name)?.trim()
   if (jobName) {
@@ -1121,13 +1337,25 @@ const handlePodSubresourceReview = async (
         if (chain.auth && !matched.some((entry) => entry.auth.providerName === chain.auth!.providerName)) {
           matched.push({ auth: chain.auth, writableProtectedClaims: [] })
         }
+        if (
+          chain.isolation &&
+          !matchedIsolated.some((entry) => entry.isolation.providerName === chain.isolation!.providerName)
+        ) {
+          matchedIsolated.push({ isolation: chain.isolation, writableProtectedClaims: [] })
+        }
       }
     }
   }
 
   if (isReservedControlPlaneServiceAccount(sa)) {
     if (protectedProviders.size === 0) {
-      throw new ProviderAuthorizationError(403, 'Interactive access to Agents control-plane Pods is restricted')
+      if (!username || username.startsWith('system:')) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Service accounts may not interactively access Agents control-plane Pods',
+        )
+      }
+      return
     }
     for (const entry of protectedProviders.values()) {
       await authorizePrincipalPermission(
@@ -1144,7 +1372,7 @@ const handlePodSubresourceReview = async (
     return
   }
 
-  if (matched.length === 0) return
+  if (matched.length === 0 && matchedIsolated.length === 0) return
 
   for (const match of matched) {
     await authorizePrincipalPermission(
@@ -1158,6 +1386,16 @@ const handlePodSubresourceReview = async (
       req.dryRun === true,
     )
   }
+
+  const isolatedOnly = matchedIsolated.filter(
+    (entry) => !matched.some((authMatch) => authMatch.auth.providerName === entry.isolation.providerName),
+  )
+  if (isolatedOnly.length > 0 && (!username || username.startsWith('system:'))) {
+    throw new ProviderAuthorizationError(
+      403,
+      `Service accounts may not interactively access Pods for workload-isolated provider "${isolatedOnly[0]!.isolation.providerName}"`,
+    )
+  }
 }
 
 const handleStorageCopyReview = async (
@@ -1169,7 +1407,7 @@ const handleStorageCopyReview = async (
   const username = req.userInfo?.username ?? ''
   const obj = asRecord(req.object)
   if (!obj) return
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const sourceClaims = new Set<string>()
   if (resource === 'persistentvolumeclaims') {
     const ds = asString(readNested(obj, ['spec', 'dataSource', 'name']))?.trim()
@@ -1193,6 +1431,17 @@ const handleStorageCopyReview = async (
         username,
         req.dryRun === true,
       )
+    }
+  }
+  for (const { isolation } of isolatedProviders.values()) {
+    if (protectedProviders.has(isolation.providerName)) continue
+    if (isolation.protectedVolumes.some((claim) => sourceClaims.has(claim))) {
+      if (!username || username.startsWith('system:')) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Service accounts may not copy or snapshot protected volumes for provider "${isolation.providerName}"`,
+        )
+      }
     }
   }
 }
@@ -1279,6 +1528,9 @@ export const createProviderAdmissionHttpHandler =
       return new Response('ok', { status: 200 })
     }
     if (request.method === 'GET' && pathname === '/readyz') {
+      if (deps.isShuttingDown?.()) {
+        return new Response('shutting down', { status: 503 })
+      }
       const checkReady = deps.checkReady ?? deps.authorizer.checkReady?.bind(deps.authorizer)
       if (checkReady) {
         try {
@@ -1343,14 +1595,25 @@ export const startProviderAdmissionServer = () => {
   )
   const authorizer = getProviderAuthorizer()
   void authorizer.checkReady?.().catch(() => undefined)
+  let server: ReturnType<typeof Bun.serve>
+  const shutdownController = createProviderAdmissionShutdownController({
+    drainGraceMs: parseShutdownDrainMs(process.env.AGENTS_PROVIDER_ADMISSION_SHUTDOWN_DRAIN_MS),
+    stopServer: (closeActiveConnections) => server.stop(closeActiveConnections),
+    onStopped: () => process.exit(0),
+    onError: (error) => {
+      console.error('[agents] provider admission webhook failed to stop cleanly', error)
+      process.exit(1)
+    },
+  })
   const handler = createProviderAdmissionHttpHandler({
     kube: createKubernetesClient(),
     authorizer,
     managedNamespaces,
     gitopsPrincipals,
     checkReady: authorizer.checkReady ? () => authorizer.checkReady!() : undefined,
+    isShuttingDown: shutdownController.isShuttingDown,
   })
-  const server = Bun.serve({
+  server = Bun.serve({
     port,
     hostname: '0.0.0.0',
     maxRequestBodySize: MAX_ADMISSION_BODY_BYTES,
@@ -1362,7 +1625,7 @@ export const startProviderAdmissionServer = () => {
   })
   console.info(`[agents] provider admission webhook listening on https://0.0.0.0:${server.port}`)
   const stop = () => {
-    void server.stop(true)
+    void shutdownController.shutdown()
   }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)

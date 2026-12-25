@@ -1,40 +1,56 @@
+import { jevProtocolDescriptor, jevProtocolSessionSchedule } from './protocol-registry'
+
 type Version = { readonly schemaVersion: string }
+
+const versionNumber = (protocol: Version): number => jevProtocolDescriptor(protocol)?.versionNumber ?? -1
 
 export const isJevProtocolV45 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v45'
 export const isJevProtocolV46 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v46'
 export const isJevProtocolV50 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v50'
 export const isJevProtocolV51 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v51'
 export const isJevProtocolV52 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v52'
-export const usesJev116 = (protocol: Version) =>
-  isJevProtocolV50(protocol) || isJevProtocolV51(protocol) || isJevProtocolV52(protocol)
+export const isJevProtocolV53 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v53'
+export const isJevProtocolV54 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v54'
+export const isJevProtocolV55 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v55'
+export const isJevProtocolV56 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v56'
+export const isJevProtocolV57 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v57'
+export const isJevProtocolV58 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v58'
+export const isJevProtocolV59 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v59'
+
+export const usesRollingXenon = (protocol: Version & { readonly entryMaxMinutesFromOpen?: number }) =>
+  jevProtocolSessionSchedule(protocol) === 'ROLLING_15M'
+
+export const isXenonProtocol = (protocol: Version) => jevProtocolDescriptor(protocol)?.capabilities.xenon === true
+export const usesXenonJevSystemOneFilter = (protocol: Version) =>
+  jevProtocolDescriptor(protocol)?.capabilities.xenonJevSystemOneFilter === true
+export const usesXenonExecutionParityV2 = (protocol: Version) =>
+  jevProtocolDescriptor(protocol)?.capabilities.xenonExecutionParityV2 === true
+
+export const isJevProtocolV57OrNewer = (protocol: Version) => versionNumber(protocol) >= 57
+export const isJevProtocolV56OrNewer = (protocol: Version) => versionNumber(protocol) >= 56
+export const isJevProtocolV55OrNewer = (protocol: Version) => versionNumber(protocol) >= 55
+export const isJevProtocolV54OrNewer = (protocol: Version) => versionNumber(protocol) >= 54
+export const isJevProtocolV53OrNewer = (protocol: Version) => versionNumber(protocol) >= 53
+export const isJevProtocolV52OrNewer = (protocol: Version) => versionNumber(protocol) >= 52
+
+export const usesJev116 = (protocol: Version) => jevProtocolDescriptor(protocol)?.capabilities.jev116 === true
 export const hasVerifiedStopProtocol = (protocol: Version) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v49' || usesJev116(protocol)
+  jevProtocolDescriptor(protocol)?.capabilities.verifiedStop === true
 export const hasCompositeEntryProtocol = (protocol: Version) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v47' || hasVerifiedStopProtocol(protocol)
-
-export const isJevProtocolV48 = (protocol: Version): protocol is { readonly schemaVersion: 'bayn.jev.protocol.v48' } =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v48'
-
+  jevProtocolDescriptor(protocol)?.capabilities.compositeEntry === true
+export const hasBreakevenRatchetProtocol = (protocol: Version) =>
+  jevProtocolDescriptor(protocol)?.capabilities.breakevenRatchet === true
 export const usesTimedAlphaFilter = (protocol: Version) =>
-  isJevProtocolV46(protocol) || hasCompositeEntryProtocol(protocol)
-
+  jevProtocolDescriptor(protocol)?.capabilities.timedAlphaFilter === true
 export const hasPostStopCooldownProtocol = (protocol: Version) =>
-  isJevProtocolV45(protocol) || usesTimedAlphaFilter(protocol)
-
-export const hasShortBidDepthGateProtocol = hasPostStopCooldownProtocol
-
+  jevProtocolDescriptor(protocol)?.capabilities.postStopCooldown === true
+export const hasShortBidDepthGateProtocol = (protocol: Version) =>
+  jevProtocolDescriptor(protocol)?.capabilities.shortBidDepthGate === true
 export const hasRiskSymmetryProtocol = (protocol: Version) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-  protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-  protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-  hasPostStopCooldownProtocol(protocol)
-
+  jevProtocolDescriptor(protocol)?.capabilities.riskSymmetry === true
 export const usesRetainedObstructionNoul = (protocol: Version) =>
-  hasRiskSymmetryProtocol(protocol) && !hasCompositeEntryProtocol(protocol)
-
+  jevProtocolDescriptor(protocol)?.capabilities.retainedObstructionNoul === true
 export const hasEquityShortProtocol = (protocol: Version) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v41' || hasRiskSymmetryProtocol(protocol) || isJevProtocolV48(protocol)
-
+  jevProtocolDescriptor(protocol)?.capabilities.equityShort === true
 export const hasBoxChartProtocol = (protocol: Version) =>
-  !isJevProtocolV48(protocol) &&
-  (protocol.schemaVersion === 'bayn.jev.protocol.v40' || hasEquityShortProtocol(protocol))
+  jevProtocolDescriptor(protocol)?.capabilities.boxChart === true

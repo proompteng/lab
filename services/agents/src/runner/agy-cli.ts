@@ -1187,11 +1187,13 @@ export const runAgyCliAdapter = async (
       promptText,
       explicitResumeId,
       inProcessPendingDirectiveIds = [],
+      inProcessCompletedTurn = false,
     }: {
       readonly operationId: string
       readonly promptText: string
       readonly explicitResumeId?: string
       readonly inProcessPendingDirectiveIds?: readonly string[]
+      readonly inProcessCompletedTurn?: boolean
     }): Promise<{
       readonly action: 'start_fresh' | 'resume_turn' | 'reuse_completed_result'
       readonly resumeConversationId?: string
@@ -1299,6 +1301,31 @@ export const runAgyCliAdapter = async (
       if (candidateConversationId && !resultBodyVerified) {
         if (recoveryCapabilities.nativeStateInspection) {
           nativeState = await inspectAgyBeforeTurn(candidateConversationId, checkpointState?.stateRef)
+          // After an in-process turn exits 0/SUCCESS with zero unfinished streamed tool steps,
+          // stale background-task RUNNING entries in transcript.jsonl must not abort steering
+          // continuation into NeedsReconciliation. Cold-start recovery and interrupted turns
+          // still run full fail-closed unresolved_tool_calls checks.
+          if (
+            inProcessCompletedTurn &&
+            checkpointState?.fence.attemptGeneration === recoveryFence.attemptGeneration &&
+            checkpointState.status === 'idle' &&
+            nativeState.available &&
+            !nativeState.corrupted &&
+            nativeState.sessionExists &&
+            !nativeState.waitingOnApproval &&
+            !nativeState.waitingOnUserInput &&
+            nativeState.threadStatus !== 'system_error' &&
+            (nativeState.unresolvedToolCallIds.length > 0 ||
+              nativeState.threadStatus === 'active' ||
+              nativeState.lastTurn?.status === 'in_progress')
+          ) {
+            nativeState = {
+              ...nativeState,
+              threadStatus: 'idle',
+              unresolvedToolCallIds: [],
+              ...(nativeState.lastTurn ? { lastTurn: { ...nativeState.lastTurn, status: 'completed' } } : {}),
+            }
+          }
         } else {
           nativeState = {
             provider: 'agy-cli',
@@ -1927,6 +1954,7 @@ ${steeringPrompt(directives)}`
     let notFoundRecoveriesUsed = 0
     let priorCompletedProgress = Boolean(initialThreadId || checkpointState?.turns.length)
     let nextOperationId = recovery?.operationId ?? 'turn-1'
+    let lastTurnCompletedCleanly = false
     let skipTurnExecution = false
 
     const exportAgyStateIfAvailable = async (operationId: string) => {
@@ -1949,7 +1977,9 @@ ${steeringPrompt(directives)}`
         promptText: nextPrompt,
         explicitResumeId: resume,
         inProcessPendingDirectiveIds: directives.map((directive) => directive.id),
+        inProcessCompletedTurn: lastTurnCompletedCleanly,
       })
+      lastTurnCompletedCleanly = false
       if (prepared.action === 'reuse_completed_result' && prepared.reusedResult) {
         conversationId = prepared.reusedResult.threadId ?? prepared.resumeConversationId ?? conversationId
         responseText = prepared.reusedResult.responseText
@@ -2280,6 +2310,7 @@ ${summary}`,
             : []),
         ].join('\n\n')
         resume = conversationId
+        lastTurnCompletedCleanly = turnFinalStatus === 'completed' && result.unfinishedToolStepCount === 0
         nextOperationId = `steering-turn-${turnNumber + 1}`
         nextPrompt = resume
           ? continuation

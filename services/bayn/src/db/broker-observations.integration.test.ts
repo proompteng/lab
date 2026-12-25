@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import type { ObjectContext, ObjectSharedContext } from '@restatedev/restate-sdk'
 import { NodeServices } from '@effect/platform-node'
-import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { PgClient } from '@effect/sql-pg'
 import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
@@ -49,7 +49,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { Authority, KillState, ReconciliationStatus } from '../execution/contracts'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { Journal } from '../ledger'
-import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import { persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import type { BrokerNotification } from '../broker/notifications'
 import {
@@ -72,13 +72,13 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
 import { postgresHealthCheck, PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
-import { migrationLoader } from './migrations'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { restrictAuthority } from './reconciliation'
 import { makeBaynBrokerActivities } from '../restate/restate-broker-activities'
 import { makeBaynBrokerObservations, makeBaynBrokerSourceProjector } from '../restate/restate-broker-observations'
 import { captureBrokerObservationWithActivity } from '../composition/broker-observation-runtime'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 let cacheFixture = valkeyFixture()
 const accountId = 'broker-observations-test-account'
@@ -1973,6 +1973,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq1.current.health.sequence).toBe(1)
       expect(seq1.status.status).toBe(200)
       expect(seq1.trading.status).toBe(503)
+      expect(seq1.facts.broker.accountBound).toBe(true)
+      expect(seq1.facts.broker.readAvailable).toBe(false)
       expect(seq1.facts.broker.reasonCode).toBe('BROKER_CASH_FEES_PENDING')
       expect(seq1.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(seq1.facts.cycle.reason).toBe(CycleOperationsReason.CashFeesPending)
@@ -2016,6 +2018,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq2.current.health.sequence).toBe(2)
       expect(seq2.status.status).toBe(200)
       expect(seq2.trading.status).toBe(503)
+      expect(seq2.facts.broker.accountBound).toBe(false)
       expect(seq2.facts.broker.reasonCode).toBe('BROKER_READ_UNAVAILABLE')
       expect(seq2.facts.cycle).toMatchObject({
         condition: CycleOperationsCondition.Waiting,
@@ -2038,6 +2041,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(seq3.current.health.sequence).toBe(3)
       expect(seq3.status.status).toBe(200)
       expect(seq3.trading.status).toBe(503)
+      expect(seq3.facts.broker.accountBound).toBe(true)
+      expect(seq3.facts.broker.readAvailable).toBe(false)
       expect(seq3.facts.broker.reasonCode).toBe('BROKER_CASH_FEES_PENDING')
       expect(seq3.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(seq3.facts.cycle.reason).toBe(CycleOperationsReason.CashFeesPending)
@@ -2057,6 +2062,8 @@ describePostgres('Durable per-account broker observations', () => {
       expect(preopen.status.status).toBe(200)
       expect(preopen.trading.status).toBe(200)
       expect(preopen.current.status).toBe('READY')
+      expect(preopen.facts.broker.accountBound).toBe(true)
+      expect(preopen.facts.broker.readAvailable).toBe(true)
       expect(preopen.facts.broker.reasonCode).toBeNull()
       expect(preopen.facts.cycle.condition).toBe(CycleOperationsCondition.Waiting)
       expect(preopen.facts.cycle.reason).toBe(CycleOperationsReason.LastCycleNoTrade)
@@ -2067,12 +2074,7 @@ describePostgres('Durable per-account broker observations', () => {
     runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 206))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 206)
         const event = sourceEvent('5'.repeat(64), '2026-11-01T00:00:00.000Z')
         yield* sql`INSERT INTO broker_notification_receipts(account_id,event_id,source_revision,received_at)
           VALUES (${accountId},${event.eventId},${revision},${event.receivedAt}::timestamptz)`
@@ -2111,7 +2113,7 @@ describePostgres('Durable per-account broker observations', () => {
               [],
               undefined,
             )
-            yield* postgresMigrations
+            yield* migratePostgresSchemaWhere((id) => id <= 206)
 
             const predecessorInsert = (
               eventId: string,
@@ -2185,6 +2187,7 @@ describePostgres('Durable per-account broker observations', () => {
               WHERE account_id = ${accountId} AND event_id = ${drainingEventId}`.pipe(Effect.result),
           ),
         ).toBe(true)
+        yield* postgresMigrations
         expect(yield* store.recordNotification(event)).toEqual({ covered: false })
         expect(yield* store.readSourceProjection(event.eventId)).toEqual({
           _tag: 'ReconcileRequired',
@@ -2620,6 +2623,7 @@ describePostgres('Durable per-account broker observations', () => {
       const readiness = yield* rolloutReadiness(sql, restarted)
       expect(readiness.status.status).toBe(200)
       expect(readiness.trading.status).toBe(503)
+      expect(readiness.current.broker?.accountBound).toBe(true)
       expect(readiness.current.broker?.readAvailable).toBe(false)
       expect(yield* Effect.flip(restarted.read)).toMatchObject({
         kind: BrokerReadErrorKind.ObservationPending,
@@ -2676,6 +2680,8 @@ describePostgres('Durable per-account broker observations', () => {
         expect(yield* restarted.readState).toEqual({ ...observedBrokerState(cut), pendingCashFeeCount: 1 })
         const readiness = yield* rolloutReadiness(sql, restarted)
         expect(readiness.trading.status).toBe(503)
+        expect(readiness.current.broker?.accountBound).toBe(true)
+        expect(readiness.current.broker?.readAvailable).toBe(false)
         expect(readiness.current.broker?.observationFailure).toBe('CASH_FEES_PENDING')
         const intentId = 'd'.repeat(64)
         if (action === 'submit') {
@@ -4460,7 +4466,7 @@ describePostgres('Durable per-account broker observations', () => {
             project: () => Promise.reject(new Error('unexpected project')),
             invalidate: () => runEffect(store.invalidate),
             probeProtection: async (_signal, _cycleId, claimId) => {
-              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800))
+              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, false))
               if (paidAtMs === undefined) return undefined
               observedPaidAtMs = paidAtMs
               await runEffect(store.settleProtectionRead(claimId, paidAtMs))

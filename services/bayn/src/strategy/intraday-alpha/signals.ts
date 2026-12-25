@@ -17,6 +17,7 @@ import {
 } from './policy'
 
 import type { IntradayAlphaPolicyV21 } from './policy-v2-1'
+import { compareCodePoint } from '../../compare'
 
 type AlphaSignalPolicy = IntradayAlphaPolicyMaterial | IntradayAlphaPolicyV21
 
@@ -269,7 +270,7 @@ const symbolSessionStats = (
       const at = Date.parse(bar.eventAt)
       return at >= sessionOpenMs && at < rangeEndMs
     })
-    .toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+    .toSorted((left, right) => compareCodePoint(left.eventAt, right.eventAt))
   const first = ordered[0]
   const latest = ordered.at(-1)
   if (first === undefined || latest === undefined || Date.parse(latest.eventAt) !== expectedLatestEventMs) return null
@@ -339,7 +340,7 @@ export const allocateInverseAtrSideWeights = (
       fractions.push({ index, frac: exact - floored, symbol: valid[index]!.symbol })
     }
     let leftover = remaining - allocated
-    fractions.sort((a, b) => b.frac - a.frac || a.symbol.localeCompare(b.symbol))
+    fractions.sort((a, b) => b.frac - a.frac || compareCodePoint(a.symbol, b.symbol))
     for (const item of fractions) {
       if (leftover <= 0) break
       if (bpsByIndex[item.index]! < maxBps) {
@@ -562,8 +563,8 @@ export const extractIntradayAlphaCandidates = (input: {
       }
 
       if (pureEtf || longPool.length > 0 || shortPool.length > 0) {
-        longPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
-        shortPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
+        longPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
+        shortPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
         return { context: initialContext, spyVwapDevBps: spy.vwapDevBps, longPool, shortPool }
       }
 
@@ -607,6 +608,211 @@ export const extractIntradayAlphaCandidates = (input: {
     })
   })
 
+export interface V4ReversionRankingConfig {
+  readonly minimumSessionBars: number
+  readonly minimumRecent15MinBars: number
+  readonly weightPrevClose: number
+  readonly weightPrev2Close: number
+  readonly weightSessionOpen: number
+}
+
+export interface V4ReversionSelectionConfig {
+  readonly targetPairs: number
+  readonly sideGrossWeight: number
+  readonly maximumWeightPerLeg: number
+  readonly protectiveStopBps: number
+  readonly profitTargetBps: number
+  readonly flattenMinuteFromOpen: number
+}
+
+export const rankV4ReversionCandidates = (input: {
+  readonly context: AlphaSessionContext
+  readonly snapshot: Pick<StrategyMarketSnapshot, 'bars' | 'latestQuotes'>
+  readonly trailingBaseline: IntradayAlphaTrailingBaseline
+  readonly equitySymbols: readonly string[]
+  readonly minimumBaselineSessions: number
+  readonly spyVwapDevBps: number
+  readonly excluded: ReadonlySet<string>
+  readonly occupied: ReadonlySet<string>
+  readonly canShort: (symbol: string) => boolean
+  readonly config: V4ReversionRankingConfig
+}): { readonly longPool: readonly AlphaRankedCandidate[]; readonly shortPool: readonly AlphaRankedCandidate[] } => {
+  const { context, excluded, occupied, canShort, config } = input
+  const expectedLatestEventMs = context.rangeEndMs - 60_000
+  const ranked: {
+    readonly stats: SessionBarStats
+    readonly atr14Ratio: number
+    readonly compositeExtension: number
+    readonly relVwapDevBps: number
+    readonly shortable: boolean
+  }[] = []
+  for (const symbol of input.equitySymbols) {
+    if (excluded.has(symbol) || occupied.has(symbol)) continue
+    const quote = input.snapshot.latestQuotes[symbol]
+    if (quote === undefined) continue
+    const baseline = input.trailingBaseline.symbols[symbol]
+    if (
+      baseline === undefined ||
+      baseline.priorSessions < input.minimumBaselineSessions ||
+      baseline.prevClose <= 0 ||
+      baseline.prev2Close === undefined ||
+      baseline.prev2Close <= 0 ||
+      baseline.atr14Ratio <= 0
+    )
+      continue
+    const stats = symbolSessionStats(
+      input.snapshot.bars,
+      symbol,
+      context.sessionOpenMs,
+      context.rangeEndMs,
+      expectedLatestEventMs,
+    )
+    if (
+      stats === null ||
+      Date.parse(stats.bars[0]?.eventAt ?? '') !== context.sessionOpenMs ||
+      stats.sessionOpenPrice <= 0 ||
+      stats.bars.length < config.minimumSessionBars ||
+      countRecentBars(stats.bars, context.rangeEndMs, 15) < config.minimumRecent15MinBars
+    )
+      continue
+    const close = stats.latestBar.close
+    const r1d = (close / baseline.prevClose - 1) / baseline.atr14Ratio
+    const r2d = (close / baseline.prev2Close - 1) / (Math.SQRT2 * baseline.atr14Ratio)
+    const rOpen = (close / stats.sessionOpenPrice - 1) / baseline.atr14Ratio
+    const compositeExtension =
+      config.weightPrevClose * r1d + config.weightPrev2Close * r2d + config.weightSessionOpen * rOpen
+    if (!Number.isFinite(compositeExtension)) continue
+    ranked.push({
+      stats,
+      atr14Ratio: baseline.atr14Ratio,
+      compositeExtension,
+      relVwapDevBps: stats.vwapDevBps - input.spyVwapDevBps,
+      shortable: canShort(symbol),
+    })
+  }
+  const longPool: AlphaRankedCandidate[] = []
+  for (const entry of ranked.toSorted(
+    (a, b) => a.compositeExtension - b.compositeExtension || compareCodePoint(a.stats.symbol, b.stats.symbol),
+  )) {
+    longPool.push({
+      symbol: entry.stats.symbol,
+      setup: IntradayAlphaSetup.MiddayVwapReversionLong,
+      direction: 'LONG',
+      phase: IntradayAlphaPhase.MiddayReversion,
+      scoreBps: -entry.compositeExtension * 10_000,
+      relVwapDevBps: entry.relVwapDevBps,
+      sessionOpenPrice: entry.stats.sessionOpenPrice,
+      sessionVwap: entry.stats.sessionVwap,
+      latestClose: entry.stats.latestBar.close,
+      atr14Ratio: entry.atr14Ratio,
+      bars: entry.stats.bars,
+    })
+  }
+  const shortPool: AlphaRankedCandidate[] = []
+  for (const entry of ranked
+    .filter((item) => item.shortable)
+    .toSorted(
+      (a, b) => b.compositeExtension - a.compositeExtension || compareCodePoint(a.stats.symbol, b.stats.symbol),
+    )) {
+    shortPool.push({
+      symbol: entry.stats.symbol,
+      setup: IntradayAlphaSetup.MiddayVwapReversionShort,
+      direction: 'SHORT',
+      phase: IntradayAlphaPhase.MiddayReversion,
+      scoreBps: entry.compositeExtension * 10_000,
+      relVwapDevBps: entry.relVwapDevBps,
+      sessionOpenPrice: entry.stats.sessionOpenPrice,
+      sessionVwap: entry.stats.sessionVwap,
+      latestClose: entry.stats.latestBar.close,
+      atr14Ratio: entry.atr14Ratio,
+      bars: entry.stats.bars,
+    })
+  }
+  return { longPool, shortPool }
+}
+
+export const selectV4ReversionLegs = (input: {
+  readonly context: AlphaSessionContext
+  readonly longs: readonly AlphaRankedCandidate[]
+  readonly shorts: readonly AlphaRankedCandidate[]
+  readonly maximumHoldingMinutes: number
+  readonly config: V4ReversionSelectionConfig
+}): readonly SelectedAlphaLeg[] => {
+  const { context, longs, shorts, maximumHoldingMinutes, config } = input
+  const entryMinute = context.completedMinuteFromOpen + 1
+  const holdMinutes = clamp(config.flattenMinuteFromOpen - entryMinute, 15, maximumHoldingMinutes)
+  const used = new Set<string>()
+  const chosenLongs: AlphaRankedCandidate[] = []
+  const chosenShorts: AlphaRankedCandidate[] = []
+  for (let pair = 0; pair < config.targetPairs; pair++) {
+    const longPick = longs.find(
+      (candidate) => !used.has(candidate.symbol) && candidate.atr14Ratio !== undefined && candidate.atr14Ratio > 0,
+    )
+    if (longPick === undefined) break
+    const shortPick = shorts.find(
+      (candidate) =>
+        !used.has(candidate.symbol) &&
+        candidate.symbol !== longPick.symbol &&
+        candidate.atr14Ratio !== undefined &&
+        candidate.atr14Ratio > 0 &&
+        candidate.scoreBps > -longPick.scoreBps,
+    )
+    if (shortPick === undefined) break
+    used.add(longPick.symbol)
+    used.add(shortPick.symbol)
+    chosenLongs.push(longPick)
+    chosenShorts.push(shortPick)
+  }
+  if (chosenLongs.length === 0 || chosenLongs.length !== chosenShorts.length) return []
+  const effectiveSideGross = Math.min(config.sideGrossWeight, chosenLongs.length * config.maximumWeightPerLeg)
+  const longWeights = allocateInverseAtrSideWeights(
+    chosenLongs.map((candidate) => ({ symbol: candidate.symbol, atr14Ratio: candidate.atr14Ratio! })),
+    effectiveSideGross,
+    config.maximumWeightPerLeg,
+  )
+  const shortWeights = allocateInverseAtrSideWeights(
+    chosenShorts.map((candidate) => ({ symbol: candidate.symbol, atr14Ratio: candidate.atr14Ratio! })),
+    effectiveSideGross,
+    config.maximumWeightPerLeg,
+  )
+  const legs: SelectedAlphaLeg[] = []
+  for (const candidate of chosenLongs) {
+    const weight = longWeights.get(candidate.symbol)
+    if (weight === undefined || weight <= 0) return []
+    legs.push({
+      symbol: candidate.symbol,
+      setup: candidate.setup,
+      direction: candidate.direction,
+      phase: IntradayAlphaPhase.MiddayReversion as const,
+      atr14Ratio: candidate.atr14Ratio!,
+      targetWeight: weight,
+      protectiveStopBps: config.protectiveStopBps,
+      profitTargetBps: config.profitTargetBps,
+      maximumHoldingMinutes: holdMinutes,
+      scoreBps: candidate.scoreBps,
+      relVwapDevBps: candidate.relVwapDevBps,
+    })
+  }
+  for (const candidate of chosenShorts) {
+    const weight = shortWeights.get(candidate.symbol)
+    if (weight === undefined || weight <= 0) return []
+    legs.push({
+      symbol: candidate.symbol,
+      setup: candidate.setup,
+      direction: candidate.direction,
+      phase: IntradayAlphaPhase.MiddayReversion as const,
+      atr14Ratio: candidate.atr14Ratio!,
+      targetWeight: weight,
+      protectiveStopBps: config.protectiveStopBps,
+      profitTargetBps: config.profitTargetBps,
+      maximumHoldingMinutes: holdMinutes,
+      scoreBps: candidate.scoreBps,
+      relVwapDevBps: candidate.relVwapDevBps,
+    })
+  }
+  return legs.toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
+}
+
 const extractEquityAlphaCandidates = (input: {
   readonly snapshot: StrategyMarketSnapshot
   readonly policy: IntradayAlphaV2PolicyMaterial | IntradayAlphaPolicyV21 | IntradayAlphaV4PolicyMaterial
@@ -639,96 +845,19 @@ const extractEquityAlphaCandidates = (input: {
 
   // v4 Afternoon Multi-Horizon Cross-Sectional Reversal (13:30–13:35 ET -> 15:55 ET, 17 single-name equities)
   if (isIntradayAlphaV4Policy(policy)) {
-    const rev = policy.afternoonReversion
-    const ranked: {
-      readonly stats: SessionBarStats
-      readonly atr14Ratio: number
-      readonly compositeExtension: number
-      readonly relVwapDevBps: number
-      readonly shortable: boolean
-    }[] = []
-    for (const symbol of policy.equitySymbols) {
-      if (excluded.has(symbol) || occupied.has(symbol)) continue
-      const quote = input.snapshot.latestQuotes[symbol]
-      if (quote === undefined) continue
-      const baseline = input.trailingBaseline.symbols[symbol]
-      if (
-        baseline === undefined ||
-        baseline.priorSessions < policy.trailingBaseline.minimumSessions ||
-        baseline.prevClose <= 0 ||
-        baseline.prev2Close === undefined ||
-        baseline.prev2Close <= 0 ||
-        baseline.atr14Ratio <= 0
-      )
-        continue
-      const stats = symbolSessionStats(
-        input.snapshot.bars,
-        symbol,
-        context.sessionOpenMs,
-        context.rangeEndMs,
-        expectedLatestEventMs,
-      )
-      if (
-        stats === null ||
-        Date.parse(stats.bars[0]?.eventAt ?? '') !== context.sessionOpenMs ||
-        stats.sessionOpenPrice <= 0 ||
-        stats.bars.length < rev.minimumSessionBars ||
-        countRecentBars(stats.bars, context.rangeEndMs, 15) < rev.minimumRecent15MinBars
-      )
-        continue
-      const close = stats.latestBar.close
-      const r1d = (close / baseline.prevClose - 1) / baseline.atr14Ratio
-      const r2d = (close / baseline.prev2Close - 1) / (Math.SQRT2 * baseline.atr14Ratio)
-      const rOpen = (close / stats.sessionOpenPrice - 1) / baseline.atr14Ratio
-      const compositeExtension = rev.weightPrevClose * r1d + rev.weightPrev2Close * r2d + rev.weightSessionOpen * rOpen
-      if (!Number.isFinite(compositeExtension)) continue
-      ranked.push({
-        stats,
-        atr14Ratio: baseline.atr14Ratio,
-        compositeExtension,
-        relVwapDevBps: stats.vwapDevBps - spy.vwapDevBps,
-        shortable: canShort(symbol),
-      })
-    }
-    // Most oversold (lowest compositeExtension) -> Long
-    for (const entry of ranked.toSorted(
-      (a, b) => a.compositeExtension - b.compositeExtension || a.stats.symbol.localeCompare(b.stats.symbol),
-    )) {
-      longPool.push({
-        symbol: entry.stats.symbol,
-        setup: IntradayAlphaSetup.MiddayVwapReversionLong,
-        direction: 'LONG',
-        phase: IntradayAlphaPhase.MiddayReversion,
-        scoreBps: -entry.compositeExtension * 10_000,
-        relVwapDevBps: entry.relVwapDevBps,
-        sessionOpenPrice: entry.stats.sessionOpenPrice,
-        sessionVwap: entry.stats.sessionVwap,
-        latestClose: entry.stats.latestBar.close,
-        atr14Ratio: entry.atr14Ratio,
-        bars: entry.stats.bars,
-      })
-    }
-    // Most overbought (highest compositeExtension) -> Short (borrow-eligible only)
-    for (const entry of ranked
-      .filter((item) => item.shortable)
-      .toSorted(
-        (a, b) => b.compositeExtension - a.compositeExtension || a.stats.symbol.localeCompare(b.stats.symbol),
-      )) {
-      shortPool.push({
-        symbol: entry.stats.symbol,
-        setup: IntradayAlphaSetup.MiddayVwapReversionShort,
-        direction: 'SHORT',
-        phase: IntradayAlphaPhase.MiddayReversion,
-        scoreBps: entry.compositeExtension * 10_000,
-        relVwapDevBps: entry.relVwapDevBps,
-        sessionOpenPrice: entry.stats.sessionOpenPrice,
-        sessionVwap: entry.stats.sessionVwap,
-        latestClose: entry.stats.latestBar.close,
-        atr14Ratio: entry.atr14Ratio,
-        bars: entry.stats.bars,
-      })
-    }
-    return Result.succeed({ context, spyVwapDevBps: spy.vwapDevBps, longPool, shortPool })
+    const { longPool: rankedLongs, shortPool: rankedShorts } = rankV4ReversionCandidates({
+      context,
+      snapshot: input.snapshot,
+      trailingBaseline: input.trailingBaseline,
+      equitySymbols: policy.equitySymbols,
+      minimumBaselineSessions: policy.trailingBaseline.minimumSessions,
+      spyVwapDevBps: spy.vwapDevBps,
+      excluded,
+      occupied,
+      canShort,
+      config: policy.afternoonReversion,
+    })
+    return Result.succeed({ context, spyVwapDevBps: spy.vwapDevBps, longPool: rankedLongs, shortPool: rankedShorts })
   }
 
   // Engine 1 — Morning ATR-Scaled ORB30 (10:00–10:50 ET, 18 single-name equities)
@@ -829,8 +958,8 @@ const extractEquityAlphaCandidates = (input: {
         })
       }
     }
-    longPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
-    shortPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
+    longPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
+    shortPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
     return Result.succeed({ context, spyVwapDevBps: spy.vwapDevBps, longPool, shortPool })
   }
 
@@ -865,7 +994,7 @@ const extractEquityAlphaCandidates = (input: {
   }
   // Cross-sectional laggards vs SPY -> Long (lowest relVwapDevBps first)
   for (const entry of ranked.toSorted(
-    (a, b) => a.relVwapDevBps - b.relVwapDevBps || a.stats.symbol.localeCompare(b.stats.symbol),
+    (a, b) => a.relVwapDevBps - b.relVwapDevBps || compareCodePoint(a.stats.symbol, b.stats.symbol),
   )) {
     longPool.push({
       symbol: entry.stats.symbol,
@@ -883,7 +1012,7 @@ const extractEquityAlphaCandidates = (input: {
   // Cross-sectional leaders vs SPY -> Short (highest relVwapDevBps first, borrow-eligible)
   for (const entry of ranked
     .filter((item) => item.shortable)
-    .toSorted((a, b) => b.relVwapDevBps - a.relVwapDevBps || a.stats.symbol.localeCompare(b.stats.symbol))) {
+    .toSorted((a, b) => b.relVwapDevBps - a.relVwapDevBps || compareCodePoint(a.stats.symbol, b.stats.symbol))) {
     shortPool.push({
       symbol: entry.stats.symbol,
       setup: IntradayAlphaSetup.MiddayVwapReversionShort,
@@ -914,7 +1043,7 @@ export const selectIntradayAlphaLegs = (input: {
   const shorts = input.shortPool.filter((candidate) => !vetoedSymbols.has(candidate.symbol))
 
   if (context.phase === IntradayAlphaPhase.NoiseAreaTrend) {
-    const combined = [...longs, ...shorts].toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+    const combined = [...longs, ...shorts].toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
     const pureEtf = isPureEtfPolicy(policy)
     const v4 = isIntradayAlphaV4Policy(policy)
     const flattenMinute =
@@ -940,84 +1069,18 @@ export const selectIntradayAlphaLegs = (input: {
   if (isPureEtfPolicy(policy)) return []
 
   if (isIntradayAlphaV4Policy(policy)) {
-    const rev = policy.afternoonReversion
-    const entryMinute = context.completedMinuteFromOpen + 1
-    const holdMinutes = clamp(rev.flattenMinuteFromOpen - entryMinute, 15, policy.maximumHoldingMinutes)
-    const used = new Set<string>()
-    const chosenLongs: AlphaRankedCandidate[] = []
-    const chosenShorts: AlphaRankedCandidate[] = []
-    for (let pair = 0; pair < rev.targetPairs; pair++) {
-      const longPick = longs.find(
-        (candidate) => !used.has(candidate.symbol) && candidate.atr14Ratio !== undefined && candidate.atr14Ratio > 0,
-      )
-      if (longPick === undefined) break
-      const shortPick = shorts.find(
-        (candidate) =>
-          !used.has(candidate.symbol) &&
-          candidate.symbol !== longPick.symbol &&
-          candidate.atr14Ratio !== undefined &&
-          candidate.atr14Ratio > 0 &&
-          candidate.scoreBps > -longPick.scoreBps,
-      )
-      if (shortPick === undefined) break
-      used.add(longPick.symbol)
-      used.add(shortPick.symbol)
-      chosenLongs.push(longPick)
-      chosenShorts.push(shortPick)
-    }
-    if (chosenLongs.length === 0 || chosenLongs.length !== chosenShorts.length) return []
-    const effectiveSideGross = Math.min(rev.sideGrossWeight, chosenLongs.length * rev.maximumWeightPerLeg)
-    const longWeights = allocateInverseAtrSideWeights(
-      chosenLongs.map((candidate) => ({ symbol: candidate.symbol, atr14Ratio: candidate.atr14Ratio! })),
-      effectiveSideGross,
-      rev.maximumWeightPerLeg,
-    )
-    const shortWeights = allocateInverseAtrSideWeights(
-      chosenShorts.map((candidate) => ({ symbol: candidate.symbol, atr14Ratio: candidate.atr14Ratio! })),
-      effectiveSideGross,
-      rev.maximumWeightPerLeg,
-    )
-    const legs: SelectedAlphaLeg[] = []
-    for (const candidate of chosenLongs) {
-      const weight = longWeights.get(candidate.symbol)
-      if (weight === undefined || weight <= 0) return []
-      legs.push({
-        symbol: candidate.symbol,
-        setup: candidate.setup,
-        direction: candidate.direction,
-        phase: IntradayAlphaPhase.MiddayReversion as const,
-        atr14Ratio: candidate.atr14Ratio!,
-        targetWeight: weight,
-        protectiveStopBps: rev.protectiveStopBps,
-        profitTargetBps: rev.profitTargetBps,
-        maximumHoldingMinutes: holdMinutes,
-        scoreBps: candidate.scoreBps,
-        relVwapDevBps: candidate.relVwapDevBps,
-      })
-    }
-    for (const candidate of chosenShorts) {
-      const weight = shortWeights.get(candidate.symbol)
-      if (weight === undefined || weight <= 0) return []
-      legs.push({
-        symbol: candidate.symbol,
-        setup: candidate.setup,
-        direction: candidate.direction,
-        phase: IntradayAlphaPhase.MiddayReversion as const,
-        atr14Ratio: candidate.atr14Ratio!,
-        targetWeight: weight,
-        protectiveStopBps: rev.protectiveStopBps,
-        profitTargetBps: rev.profitTargetBps,
-        maximumHoldingMinutes: holdMinutes,
-        scoreBps: candidate.scoreBps,
-        relVwapDevBps: candidate.relVwapDevBps,
-      })
-    }
-    return legs.toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+    return selectV4ReversionLegs({
+      context,
+      longs,
+      shorts,
+      maximumHoldingMinutes: policy.maximumHoldingMinutes,
+      config: policy.afternoonReversion,
+    })
   }
 
   if (context.phase === IntradayAlphaPhase.MorningOrb) {
     const combined = [...longs, ...shorts].toSorted(
-      (a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol),
+      (a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol),
     )
     const entryMinute = context.completedMinuteFromOpen + 1
     const remainingBeforeHardExit = Math.max(1, policy.morningOrb.hardExitMinuteFromOpen - entryMinute)
@@ -1081,7 +1144,7 @@ export const selectIntradayAlphaLegs = (input: {
         scoreBps: candidate.scoreBps,
         relVwapDevBps: candidate.relVwapDevBps,
       }))
-      .toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+      .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
   }
 
   // Anti-starvation fallback if one side has no sign-gated or borrow-eligible candidates.

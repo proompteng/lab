@@ -601,6 +601,7 @@ describe('scheduled AgentRun templates', () => {
           mcpServers: {
             auto_ontology: {
               command: '/usr/local/bin/auto-ontology-mcp-bridge',
+              timeoutSeconds: 120,
               env: {
                 AGENTS_MCP_IDENTITY_TOKEN_PATH: '/var/run/secrets/agents-auto-ontology-mcp/token',
               },

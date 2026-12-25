@@ -1,0 +1,377 @@
+import { PgClient } from '@effect/sql-pg'
+import { Effect, Schema } from 'effect'
+
+import {
+  CryptoFeeTierSchema,
+  cryptoTakerFeeBps,
+  effectiveCryptoFeeTier,
+  type CryptoTakerFeeBps,
+} from '../../broker/crypto-fees'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
+import { Authority, KillState, SignedMicrosSchema, UnsignedMicrosSchema } from '../../execution/contracts'
+import {
+  isExecutionMandateFailureRestriction,
+  isExecutionMandateRecoveryRestriction,
+  isRetiredOneShotMandateRestriction,
+} from '../../execution/mandate'
+import { JEV_PROTOCOL_VERSIONS } from '../../jev/protocol-registry'
+import { riskContextFromRow } from '../../reconciliation/algebra'
+import {
+  IsoDateSchema,
+  Sha256Schema as Sha256,
+  StrictNonEmptyStringSchema as NonEmptyString,
+  UtcDatabaseInstantSchema,
+  UtcInstantSchema as UtcInstant,
+  strictParseOptions,
+} from '../../schemas'
+import type { ReconciliationRiskContext } from '../../reconciliation/broker-model'
+import { brokerActivitySourceContentIsConsistent } from '../broker-activity-conflicts'
+import { databaseUtcInstant, type DatabaseClock } from '../clock'
+import { feeActivitiesCovered } from '../fee-posting'
+import {
+  DecisionDocumentPaths,
+  FeeDataJsonbPaths,
+  jsonbInteger,
+  jsonbText,
+  jsonbTimestamptz,
+  jsonbValue,
+} from '../jsonb-paths'
+import { firstSessionEquityQuery, peakEquityQuery, type ReplayOpeningEquity } from '../risk-valuation-query'
+import {
+  fromDecision,
+  runStore,
+  storeError,
+  type FinalExecutionRiskContext,
+  type ReconciliationStoreError,
+} from './types'
+
+const FinalExecutionRiskContextRow = Schema.Tuple([
+  Schema.Struct({
+    daily_traded_notional_micros: UnsignedMicrosSchema,
+    peak_equity_micros: Schema.NullOr(SignedMicrosSchema),
+  }),
+])
+
+const ReconciliationRiskContextRow = Schema.Tuple([
+  Schema.Struct({
+    trading_date: IsoDateSchema,
+    authority_schema_version: Schema.NullOr(Schema.Literal('bayn.paper-authority.v1')),
+    authority_generation_hash: Schema.NullOr(Sha256),
+    authority_maximum: Schema.NullOr(Schema.Enum(Authority)),
+    authority_effective: Schema.NullOr(Schema.Enum(Authority)),
+    authority_kill: Schema.NullOr(Schema.Enum(KillState)),
+    authority_reason: Schema.NullOr(NonEmptyString),
+    authority_version: Schema.NullOr(Schema.String),
+    authority_updated_at: Schema.NullOr(UtcDatabaseInstantSchema),
+    authority_observed_at: Schema.NullOr(Schema.Date),
+    daily_traded_notional_micros: UnsignedMicrosSchema,
+    day_start_equity_micros: SignedMicrosSchema,
+    peak_equity_micros: SignedMicrosSchema,
+  }),
+])
+
+const decodeFinalExecutionRiskContext = Schema.decodeUnknownEffect(FinalExecutionRiskContextRow, strictParseOptions)
+const decodeRiskContext = Schema.decodeUnknownEffect(ReconciliationRiskContextRow, strictParseOptions)
+
+const isTransientReconciliationRestriction = (reason: string | null): boolean =>
+  reason === 'reconciliation pass incomplete' ||
+  (reason?.startsWith('reconciliation discrepancy ') === true && isExecutionMandateFailureRestriction(reason))
+
+const isRecoverableRestriction = (reason: string | null): boolean =>
+  isExecutionMandateRecoveryRestriction(reason ?? undefined) || isRetiredOneShotMandateRestriction(reason ?? undefined)
+
+const shouldPromoteRestrictionReason = (currentReason: string | null, nextReason: string): boolean =>
+  (isRecoverableRestriction(currentReason) && !isRecoverableRestriction(nextReason)) ||
+  (currentReason === 'reconciliation pass incomplete' && nextReason.startsWith('reconciliation discrepancy ')) ||
+  (isTransientReconciliationRestriction(currentReason) &&
+    !isTransientReconciliationRestriction(nextReason) &&
+    isExecutionMandateFailureRestriction(nextReason))
+
+const archivedCryptoFeeTierJevProtocolVersions = [
+  'bayn.jev.protocol.v33',
+  'bayn.jev.protocol.v34',
+  'bayn.jev.protocol.v35',
+  'bayn.jev.protocol.v36',
+  'bayn.jev.protocol.v37',
+  'bayn.jev.protocol.v38',
+  'bayn.jev.protocol.v39',
+] as const
+
+const cryptoFeeTierJevProtocolVersions = [
+  ...archivedCryptoFeeTierJevProtocolVersions,
+  ...JEV_PROTOCOL_VERSIONS,
+] as const
+
+export const restrictAuthority = (
+  sql: PgClient.PgClient,
+  reason: string,
+  updatedAt: string,
+): Effect.Effect<void, ReconciliationStoreError> =>
+  runStore(
+    'restrict-authority',
+    sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
+          SELECT pg_advisory_xact_lock(
+            hashtextextended('bayn.paper-authority-generation.v1', 0)
+          )
+        `
+        const existing = yield* sql<{
+          effective: Authority
+          kill_state: KillState
+          reason: string | null
+        }>`
+          SELECT effective, kill_state, reason
+          FROM authority_state
+          WHERE singleton
+          FOR UPDATE
+        `
+        const state = existing[0]
+        if (state === undefined) {
+          return yield* storeError(
+            'restrict-authority',
+            'invariant',
+            'authority restriction requires initialized durable authority state',
+          )
+        }
+        const isRestricted = state.effective === Authority.Observe && state.kill_state === KillState.Active
+        const promoteReason = isRestricted && shouldPromoteRestrictionReason(state.reason, reason)
+        if (isRestricted && !promoteReason) return
+
+        const restricted = yield* sql<Record<string, unknown>>`
+          UPDATE authority_state
+          SET
+            effective = 'OBSERVE',
+            kill_state = 'ACTIVE',
+            reason = ${reason},
+            version = version + 1,
+            updated_at = greatest(
+              ${updatedAt}::timestamptz,
+              updated_at + interval '1 millisecond'
+            )
+          WHERE singleton
+          RETURNING singleton
+        `
+        if (restricted.length !== 1) {
+          return yield* storeError('restrict-authority', 'invariant', 'authority restriction was not durably applied')
+        }
+      }),
+    ),
+  )
+
+export const readFinalExecutionRiskContext = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observedAt: string,
+  replayOpeningPeakMicros?: string,
+): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
+  runStore(
+    'risk-context',
+    Effect.gen(function* () {
+      const [row] = yield* sql<Record<string, unknown>>`
+        WITH boundary AS (
+          SELECT (${observedAt}::timestamptz AT TIME ZONE 'America/New_York')::date AS trading_date
+        )
+        SELECT coalesce((
+          SELECT sum(transaction.notional_micros)::text
+          FROM accounting_transactions AS transaction
+          WHERE transaction.account_id = ${accountId}
+            AND transaction.occurred_at <= ${observedAt}
+            AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
+        ), '0') AS daily_traded_notional_micros,
+        (
+          ${peakEquityQuery(sql, accountId, observedAt, replayOpeningPeakMicros)}
+        ) AS peak_equity_micros
+        FROM boundary
+      `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
+      if (row.peak_equity_micros === null) {
+        return yield* storeError(
+          'risk-context',
+          'invariant',
+          'durable peak equity is unavailable for final execution authorization',
+        )
+      }
+      return {
+        dailyTradedNotionalMicros: row.daily_traded_notional_micros,
+        peakEquityMicros: row.peak_equity_micros,
+      }
+    }),
+  )
+
+// Both ordinary submissions and protection releases depend on the same posted cash and activity evidence.
+export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: string, reconciledAt: string) =>
+  sql`NOT EXISTS (SELECT 1 FROM broker_fee_accruals WHERE account_id = ${accountId} AND posted_at IS NULL)
+      AND ${feeActivitiesCovered(sql, accountId, sql`${reconciledAt}::timestamptz`)}
+      AND NOT EXISTS (SELECT 1 FROM broker_cash_settlements WHERE account_id = ${accountId}
+        AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
+      AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
+        AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
+          OR ${jsonbTimestamptz('data', FeeDataJsonbPaths.readEvidenceObservedAt)} > ${reconciledAt}::timestamptz))
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
+        AND status = 'POISONED')`
+
+/** A candidate check has no reserved start. Final submission may exclude only its own. */
+export const brokerReconciliationVersionMatches = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+  intentId: string | null,
+) => sql`(
+      (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) = ${version.reconciliationId}
+      AND EXISTS (SELECT 1 FROM reconciliations WHERE account_id = ${accountId}
+        AND reconciliation_id = ${version.reconciliationId}
+        AND reconciled_at = ${version.reconciledAt}::timestamptz AND status = 'EXACT')
+      AND EXISTS (SELECT 1 FROM authority_state WHERE generation_hash = ${version.authorityGenerationHash}
+        AND version = ${version.authorityVersion}::bigint)
+      AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.account_id = ${accountId}
+        AND c.requested_at >= ${version.reconciledAt}::timestamptz)
+      AND NOT EXISTS (
+        SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+        WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
+          AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
+            AND mutation.event_type = 'SUBMIT_STARTED')
+      )
+      AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
+      AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
+        AND observed_at > ${version.reconciledAt}::timestamptz)
+    )`
+
+export const brokerReconciliationVersionIsCurrent = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+) =>
+  runStore(
+    'risk-context',
+    sql`SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, null)} IS TRUE AS valid`.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ valid: Schema.Boolean })]), strictParseOptions),
+      ),
+      Effect.map(([row]) => row.valid),
+    ),
+  )
+
+/** Called under the account writer fence; the current durable start reserves this cache version. */
+export const verifyBrokerStateVersion = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+  intentId: string,
+  requireCryptoEntryFeeBound: boolean,
+): Effect.Effect<CryptoTakerFeeBps | null, ReconciliationStoreError> =>
+  runStore(
+    'risk-context',
+    Effect.gen(function* () {
+      const [row] = yield* sql<Record<string, unknown>>`
+        SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, intentId)} AS valid
+  `.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Tuple([Schema.Struct({ valid: Schema.NullOr(Schema.Boolean) })]),
+            strictParseOptions,
+          ),
+        ),
+      )
+      if (row.valid !== true)
+        return yield* storeError(
+          'risk-context',
+          'invariant',
+          'cached broker reconciliation version changed before submit',
+        )
+      if (!requireCryptoEntryFeeBound) return null
+      const [fee] = yield* sql`
+        SELECT
+          ${jsonbInteger('d.document', DecisionDocumentPaths.strategyObservationAccountCryptoFeeTier)} AS tier,
+          ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountObservedAt)} AS account_observed_at,
+          ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationObservedAt)} AS priced_at
+        FROM intents i
+        JOIN autonomous_cycles c ON c.cycle_id = i.cycle_id
+        JOIN autonomous_cycle_shadow_decisions d ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
+        WHERE i.intent_id = ${intentId} AND i.account_id = ${accountId} AND i.side = 'BUY'
+          AND i.decision_hash = ${jsonbText('d.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
+          AND ${jsonbText('d.document', DecisionDocumentPaths.bindingsAccountId)} = ${accountId}
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} IN ${sql.in(cryptoFeeTierJevProtocolVersions)}
+          AND (
+            ${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.entry-ablation-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.entry-ablation-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.repeated-momentum-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.repeated-momentum-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.intraday-alpha-target.v1'
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} = 'bayn.intraday-alpha-policy.v1')
+            OR (${jsonbText('d.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+              AND ${jsonbText('d.document', DecisionDocumentPaths.strategyPolicySchemaVersion)} IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4'))
+          )
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountSchemaVersion)} = 'bayn.paper-account-snapshot.v2'
+          AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationAccountId)} = ${accountId}
+          AND (${jsonbValue('d.document', DecisionDocumentPaths.strategyObservationAccount)}) ? 'cryptoFeeTier'
+          AND (${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)}) @> ${JSON.stringify([intentId])}::jsonb
+      `.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Tuple([
+              Schema.Struct({
+                tier: Schema.NullOr(CryptoFeeTierSchema),
+                account_observed_at: UtcInstant,
+                priced_at: UtcInstant,
+              }),
+            ]),
+            strictParseOptions,
+          ),
+        ),
+      )
+      return cryptoTakerFeeBps(effectiveCryptoFeeTier(fee.tier, fee.account_observed_at, fee.priced_at))
+    }),
+  )
+
+export const readReconciliationRiskContext = (
+  sql: PgClient.PgClient,
+  clock: DatabaseClock,
+  accountId: string,
+  reconciledAt: string,
+  unknownMutationCount: number,
+  replayOpening?: ReplayOpeningEquity,
+): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
+  runStore(
+    'reconcile',
+    Effect.gen(function* () {
+      const [riskContextRow] = yield* sql<Record<string, unknown>>`
+        WITH boundary AS (
+          SELECT (${reconciledAt}::timestamptz AT TIME ZONE 'America/New_York')::date AS trading_date
+        )
+        SELECT
+          boundary.trading_date::text AS trading_date,
+          authority.schema_version AS authority_schema_version,
+          authority.generation_hash AS authority_generation_hash,
+          authority.maximum AS authority_maximum,
+          authority.effective AS authority_effective,
+          authority.kill_state AS authority_kill,
+          authority.reason AS authority_reason,
+          authority.version::text AS authority_version,
+          ${databaseUtcInstant(sql, sql`authority.updated_at`)} AS authority_updated_at,
+          CASE WHEN authority.singleton IS NULL THEN NULL ELSE ${clock.now} END AS authority_observed_at,
+          coalesce((
+            SELECT sum(transaction.notional_micros)::text
+            FROM accounting_transactions AS transaction
+            WHERE transaction.account_id = ${accountId}
+              AND transaction.occurred_at <= ${reconciledAt}
+              AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
+          ), '0') AS daily_traded_notional_micros,
+          (
+            ${firstSessionEquityQuery(sql, accountId, reconciledAt, replayOpening?.firstSession)}
+          ) AS day_start_equity_micros,
+          (
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpening?.peakEquityMicros)}
+          ) AS peak_equity_micros
+        FROM boundary
+        LEFT JOIN authority_state AS authority ON authority.singleton
+      `.pipe(Effect.flatMap(decodeRiskContext))
+      return yield* fromDecision('risk-context', riskContextFromRow(riskContextRow, unknownMutationCount))
+    }),
+  )

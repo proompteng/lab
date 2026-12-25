@@ -9,6 +9,7 @@ import {
 } from '../market-data/streaming/webull-projection'
 import { WebullSession, webullPriceFields } from '../market-data/webull-contract'
 import { NonNegativeIntegerSchema, SymbolSchema, UtcInstantSchema, UtcOrderTimestampSchema } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { JevContractError } from './contract'
 
 export const webullEntryContextPolicy = {
@@ -103,21 +104,32 @@ export const verifyWebullEntryContext = (
   observedAt: string | undefined,
 ) => {
   if (context === null) return true
-  const end = Date.parse(windowEndAt)
-  const available = Date.parse(context.availableAt)
+  if (observedAt === undefined) return false
+  const end = parseUtcMillis(windowEndAt)
+  const available = parseUtcMillis(context.availableAt)
+  const observedAtMs = parseUtcMillis(observedAt)
+  const windowStartMs = parseUtcMillis(context.windowStartAt)
+  const receivedAtMs = parseUtcMillis(context.receivedAt)
+  if (
+    end === undefined ||
+    available === undefined ||
+    observedAtMs === undefined ||
+    windowStartMs === undefined ||
+    receivedAtMs === undefined
+  )
+    return false
   const open = BigDecimal.fromStringUnsafe(context.open)
   const high = BigDecimal.fromStringUnsafe(context.high)
   const low = BigDecimal.fromStringUnsafe(context.low)
   const close = BigDecimal.fromStringUnsafe(context.close)
   return (
-    observedAt !== undefined &&
-    Math.floor(Date.parse(observedAt) / 60_000) * 60_000 === end &&
+    Math.floor(observedAtMs / 60_000) * 60_000 === end &&
     context.symbol === symbol &&
     context.windowEndAt === windowEndAt &&
-    Date.parse(context.windowStartAt) === end - 60_000 &&
-    available <= Date.parse(observedAt) &&
+    windowStartMs === end - 60_000 &&
+    available <= observedAtMs &&
     available - end === context.availabilityLagMs &&
-    Date.parse(context.receivedAt) <= available + marketFeatureClockSkewAllowanceMs &&
+    receivedAtMs <= available + marketFeatureClockSkewAllowanceMs &&
     BigDecimal.isLessThanOrEqualTo(low, high) &&
     BigDecimal.isLessThanOrEqualTo(low, open) &&
     BigDecimal.isLessThanOrEqualTo(low, close) &&

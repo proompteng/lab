@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { ConfigProvider, Context, Effect, Exit, Layer } from 'effect'
+import { ConfigProvider, Context, DateTime, Effect, Exit, Layer } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import {
@@ -12,23 +12,40 @@ import { replayIntradayCore } from '@/src/strategy/deterministic-intraday-core/r
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
 
-import { ShadowMarketError, shadowBars, shadowCalendar, shadowCloses, type ShadowSession } from './market'
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 
-const coreKey = 'SENTINEL_CORE_KEY_ID_9f82c'
-const coreSecret = 'SENTINEL_CORE_SECRET_7b31a'
-const v47Key = 'SENTINEL_V47_KEY_SHOULD_NOT_BE_USED'
-const v47Secret = 'SENTINEL_V47_SECRET_SHOULD_NOT_BE_USED'
+import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
+import {
+  ShadowMarketError,
+  openingHistory,
+  paperSessionSipBars,
+  shadowBars,
+  shadowCalendar,
+  shadowCloses,
+  v4ShadowDailyOhlc,
+  v4ShadowNoiseHistory,
+  v4ShadowOneMinBars,
+  v4ShadowShortableAssets,
+  v53ShadowOneMinBars,
+  xenonParityOneMinBars,
+  xenonParityPriorHistory,
+  type ShadowSession,
+} from './market'
+import { TestClock } from 'effect/testing'
+
+const coreKey = 'SENTINEL_MARKET_DATA_KEY_ID_9f82c'
+const coreSecret = 'SENTINEL_MARKET_DATA_SECRET_7b31a'
 
 const expectedOneSymbols = [...new Set([...openingStocks, ...intradayLimits.benchmarks])]
 const expectedFiveSymbols = [...new Set(catchupGroups.flatMap((group) => [...group.leaders, ...group.followers]))]
 
 const defaultEnv: Readonly<Record<string, string>> = {
-  BAYN_MACRO_CORE_ALPACA_KEY_ID: coreKey,
-  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
-  BAYN_ALPACA_KEY_ID: v47Key,
-  BAYN_ALPACA_SECRET_KEY: v47Secret,
+  BAYN_ALPACA_KEY_ID: coreKey,
+  BAYN_ALPACA_SECRET_KEY: coreSecret,
   BAYN_ALPACA_BASE_URL: 'https://api.alpaca.markets',
 }
 
@@ -778,29 +795,24 @@ test('shadowBars rejects invalid sessions, invalid indices, future/incomplete/of
 })
 
 test('enforces credential, endpoint, method, redirect isolation and leaks no secrets or response bodies in errors', async () => {
-  // Missing BAYN_MACRO_CORE_ALPACA_* must NOT fall back to active PAPER v47 BAYN_ALPACA_* credentials
-  const noFallback = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {
-    BAYN_ALPACA_KEY_ID: v47Key,
-    BAYN_ALPACA_SECRET_KEY: v47Secret,
-    BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
-    BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
-  })
-  expect(noFallback.error.stage).toBe('config')
-  expect(noFallback.requests).toHaveLength(0)
+  // Missing BAYN_ALPACA_* credentials fail closed before HTTP
+  const missingCreds = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {})
+  expect(missingCreds.error.stage).toBe('config')
+  expect(missingCreds.requests).toHaveLength(0)
 
-  // Blank core credentials fail before HTTP
+  // Blank credentials fail before HTTP
   const blankCreds = await expectFailure(
     shadowBars(regularDay, 3, 4),
     () => Response.json({ bars: {}, next_page_token: null }),
     {
-      BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
-      BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
+      BAYN_ALPACA_KEY_ID: '   ',
+      BAYN_ALPACA_SECRET_KEY: coreSecret,
     },
   )
   expect(blankCreds.error.stage).toBe('config')
   expect(blankCreds.requests).toHaveLength(0)
 
-  // Verify fixed GET-only origins, redirect='error', header redaction, and CORE credential usage
+  // Verify fixed GET-only origins, redirect='error', header redaction, and credential usage
   const ok = await runWithMock(shadowCalendar('2026-03-09', '2026-03-09'), () =>
     Response.json([{ date: '2026-03-09', open: '09:30', close: '16:00' }]),
   )
@@ -832,4 +844,448 @@ test('enforces credential, endpoint, method, redirect isolation and leaks no sec
     expect(rendered).not.toContain(coreSecret)
     expect(rendered).not.toContain(bodySecret)
   }
+})
+
+test.each([regularDay, halfDay])('v53 reads unadjusted IEX minutes only through the flatten close', async (day) => {
+  const last = day.minutes - 6
+  const t = utcInstantFromEpochMillis(day.openMs + last * 60_000)
+  const { requests, exit } = await runWithMock(v53ShadowOneMinBars(day, ['NVDA', 'IWM', 'NVDA']), () =>
+    Response.json({ bars: { IWM: [wireBar(t, 100)] }, adjustment: 'raw', feed: 'iex', next_page_token: null }),
+  )
+  expect(requests).toHaveLength(1)
+  const request = requests[0]!
+  expect(request.method).toBe('GET')
+  expect(request.url.pathname).toBe('/v2/stocks/bars')
+  expect(Object.fromEntries(request.url.searchParams)).toMatchObject({
+    symbols: 'IWM,NVDA',
+    adjustment: 'raw',
+    feed: 'iex',
+    timeframe: '1Min',
+    start: utcInstantFromEpochMillis(day.openMs),
+    end: t,
+  })
+  if (!Exit.isSuccess(exit)) throw new Error('Expected v53 bars')
+  expect(exit.value['IWM']).toHaveLength(last + 1)
+  expect(exit.value['IWM']?.[last - 1]).toBeNull()
+  expect(exit.value['IWM']?.[last]).toEqual(toIntradayBar(wireBar(t, 100)))
+})
+
+test('v53 retries a transient read with the same range and without partial pages from the first attempt', async () => {
+  const t = utcInstantFromEpochMillis(regularDay.openMs)
+  let attempt = 0
+  const { requests, exit } = await runWithMock(v53ShadowOneMinBars(regularDay, ['IWM']), (url) => {
+    if (url.searchParams.has('page_token')) return new Response(null, { status: 503 })
+    attempt++
+    return Response.json({
+      bars: { IWM: [wireBar(t, 100 + attempt)] },
+      next_page_token: attempt === 1 ? 'next' : null,
+    })
+  })
+  expect(requests).toHaveLength(3)
+  expect(requests[2]!.url.href).toBe(requests[0]!.url.href)
+  if (!Exit.isSuccess(exit)) throw new Error('Expected v53 retry to succeed')
+  expect(exit.value['IWM']?.[0]).toEqual(toIntradayBar(wireBar(t, 102)))
+})
+
+test('v53 and v4 retain separate symbol lists and adjustment rules', async () => {
+  for (const invalid of [
+    v53ShadowOneMinBars(regularDay, []),
+    v53ShadowOneMinBars(regularDay, ['SPY']),
+    v4ShadowOneMinBars(regularDay, ['IWM'], -1, 0),
+  ]) {
+    expect((await expectFailure(invalid)).requests).toHaveLength(0)
+  }
+  const { error, requests } = await expectFailure(v53ShadowOneMinBars(regularDay, ['NVDA']), () =>
+    Response.json({ bars: {}, adjustment: 'split', next_page_token: null }),
+  )
+  expect(requests).toHaveLength(1)
+  expect(error.stage).toBe('bars')
+})
+
+test('v4ShadowDailyOhlc, v4ShadowOneMinBars, v4ShadowNoiseHistory, and v4ShadowShortableAssets enforce allowlist, half-day scaling, and read-only GETs', async () => {
+  // 1. v4ShadowDailyOhlc accepts v4-only symbols and returns sorted PriorSessionDailySummary rows
+  const daily = await runWithMock(v4ShadowDailyOhlc(['COHR', 'AAPL'], '2026-03-09', '2026-03-10'), (url) => {
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('symbols')).toBe('AAPL,COHR')
+    return Response.json({
+      bars: {
+        AAPL: [
+          { t: '2026-03-09T04:00:00Z', o: 220, h: 225, l: 219, c: 224, v: 100000 },
+          { t: '2026-03-10T04:00:00Z', o: 224, h: 226, l: 222, c: 225, v: 120000 },
+        ],
+        COHR: [{ t: '2026-03-09T04:00:00Z', o: 90, h: 93, l: 89, c: 92, v: 50000 }],
+      },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(daily.exit)).toBe(true)
+  if (Exit.isSuccess(daily.exit)) {
+    expect(daily.exit.value).toHaveLength(3)
+    expect(daily.exit.value[0]).toEqual({
+      symbol: 'AAPL',
+      sessionDate: '2026-03-09',
+      open: 220,
+      high: 225,
+      low: 219,
+      close: 224,
+    })
+  }
+
+  // 2. v4ShadowOneMinBars fetches afternoon minutes > 120 without any opening-window truncation
+  const afternoonBars = await runWithMock(v4ShadowOneMinBars(regularDay, ['COHR', 'QQQ'], 238, 239), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('symbols')).toBe('COHR,QQQ')
+    const barTime = utcInstantFromEpochMillis(regularDay.openMs + 239 * 60_000)
+    return Response.json({
+      bars: {
+        COHR: [wireBar(barTime, 105)],
+        QQQ: [wireBar(barTime, 500)],
+      },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(afternoonBars.exit)).toBe(true)
+  if (Exit.isSuccess(afternoonBars.exit)) {
+    expect(afternoonBars.exit.value['COHR']?.length).toBe(1)
+    expect(afternoonBars.exit.value['COHR']?.[0]?.close).toBe(106)
+  }
+
+  // 3. v4ShadowNoiseHistory handles 210m half-day proportional bar threshold (107 bars) and emits only checkpoints <= 210
+  const christmasEveHalfDay: ShadowSession = {
+    session: '2026-12-24',
+    openMs: nyTime('2026-12-24', '09:30'),
+    minutes: 210,
+  }
+  const noiseHalf = await runWithMock(v4ShadowNoiseHistory([christmasEveHalfDay]), () => {
+    const qqqBars = Array.from({ length: 120 }, (_, i) => {
+      const m = i === 0 ? 0 : i
+      return wireBar(utcInstantFromEpochMillis(christmasEveHalfDay.openMs + m * 60_000), 500 + m * 0.1)
+    })
+    const smhBars = Array.from({ length: 120 }, (_, i) =>
+      wireBar(utcInstantFromEpochMillis(christmasEveHalfDay.openMs + i * 60_000), 240 + i * 0.05),
+    )
+    return Response.json({ bars: { QQQ: qqqBars, SMH: smhBars }, next_page_token: null })
+  })
+  expect(Exit.isSuccess(noiseHalf.exit)).toBe(true)
+  if (Exit.isSuccess(noiseHalf.exit)) {
+    expect(noiseHalf.exit.value.dailyRows).toHaveLength(2)
+    expect(noiseHalf.exit.value.checkpointRows.every((row) => row.minuteFromOpen <= 210)).toBe(true)
+    expect(noiseHalf.exit.value.checkpointRows.some((row) => row.minuteFromOpen === 180)).toBe(true)
+  }
+
+  // 4. v4ShadowShortableAssets reads /v2/assets/{symbol} strictly via GET and rejects unknown symbols before HTTP
+  const assets = await runWithMock(v4ShadowShortableAssets(['COHR', 'QQQ']), (url) => {
+    expect(url.origin).toBe('https://paper-api.alpaca.markets')
+    const sym = url.pathname.split('/').at(-1)!
+    return Response.json({
+      symbol: sym,
+      status: 'active',
+      class: 'us_equity',
+      tradable: true,
+      marginable: true,
+      shortable: true,
+      easy_to_borrow: sym === 'QQQ',
+    })
+  })
+  expect(Exit.isSuccess(assets.exit)).toBe(true)
+  if (Exit.isSuccess(assets.exit)) {
+    expect(assets.exit.value['QQQ']?.easyToBorrow).toBe(true)
+    expect(assets.exit.value['COHR']?.easyToBorrow).toBe(false)
+    expect(assets.exit.value['QQQ']?.assetHash).toMatch(/^[a-f0-9]{64}$/)
+  }
+
+  const rejectedAsset = await expectFailure(v4ShadowShortableAssets(['XOM']))
+  expect(rejectedAsset.error.stage).toBe('assets')
+  expect(rejectedAsset.requests).toHaveLength(0)
+})
+
+test('paperSessionSipBars enforces the 16-minute SIP embargo, skips HTTP without credentials, and fetches raw SIP 1m bars', async () => {
+  const calendar = { openAt: '2026-12-18T14:30:00.000Z', closeAt: '2026-12-18T21:00:00.000Z' }
+  const session = {
+    date: '2026-12-18',
+    calendar,
+    market: {
+      bars: [
+        { symbol: 'QQQ', feed: 'iex' as const },
+        { symbol: 'AAPL', feed: 'iex' as const },
+        { symbol: 'QQQ', feed: 'iex' as const },
+        { symbol: 'BTC/USD', feed: 'iex' as const },
+      ],
+    },
+  }
+  const runAt = async (nowIso: string, handler: MockHandler, env: Readonly<Record<string, string>> = defaultEnv) =>
+    runWithMock(
+      TestClock.setTime(Date.parse(nowIso)).pipe(
+        Effect.andThen(paperSessionSipBars(session)),
+        // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+        Effect.provide(TestClock.layer()),
+      ),
+      handler,
+      env,
+    )
+
+  const embargoed = await runAt('2026-12-18T21:15:59.000Z', () => {
+    throw new Error('must not request embargoed SIP bars')
+  })
+  expect(Exit.isSuccess(embargoed.exit)).toBe(true)
+  if (Exit.isSuccess(embargoed.exit)) expect(embargoed.exit.value).toEqual([])
+  expect(embargoed.requests).toHaveLength(0)
+
+  const unconfigured = await runAt(
+    '2026-12-18T21:20:00.000Z',
+    () => {
+      throw new Error('must not contact network without credentials')
+    },
+    {},
+  )
+  expect(Exit.isFailure(unconfigured.exit)).toBe(true)
+  expect(unconfigured.requests).toHaveLength(0)
+
+  const fetched = await runAt('2026-12-18T21:20:00.000Z', (url) => {
+    expect(url.origin).toBe('https://data.alpaca.markets')
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('symbols')).toBe('AAPL,QQQ')
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('feed')).toBe('sip')
+    expect(url.searchParams.get('adjustment')).toBe('raw')
+    expect(url.searchParams.get('start')).toBe('2026-12-18T14:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-18T20:59:00.000Z')
+    return Response.json({
+      bars: {
+        AAPL: [{ t: '2026-12-18T14:30:00Z', o: 330, h: 333, l: 330, c: 331.25, vw: 331.5, v: 50000 }],
+        QQQ: [{ t: '2026-12-18T14:30:00Z', o: 660, h: 662, l: 659, c: 661.5, vw: 660.75, v: 80000 }],
+      },
+      next_page_token: null,
+      feed: 'sip',
+      adjustment: 'raw',
+      timeframe: '1Min',
+    })
+  })
+  expect(Exit.isSuccess(fetched.exit)).toBe(true)
+  if (Exit.isSuccess(fetched.exit)) {
+    expect(fetched.exit.value).toEqual([
+      { symbol: 'AAPL', at: '2026-12-18T14:30:00.000Z', feed: 'sip', closeMicros: '331250000' },
+      { symbol: 'QQQ', at: '2026-12-18T14:30:00.000Z', feed: 'sip', closeMicros: '661500000' },
+    ])
+  }
+})
+
+test('xenonParityOneMinBars fetches full raw IEX 1m bars for all 17 v52CandidateSymbols and retries transient 503', async () => {
+  let attempt = 0
+  const lastMinute = regularDay.minutes - 1
+  const t = utcInstantFromEpochMillis(regularDay.openMs + lastMinute * 60_000)
+  const { requests, exit } = await runWithMock(xenonParityOneMinBars(regularDay), () => {
+    attempt += 1
+    if (attempt === 1) return new Response(null, { status: 503 })
+    return Response.json({
+      bars: { NVDA: [wireBar(t, 120)] },
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.url.pathname).toBe('/v2/stocks/bars')
+  expect(requests[1]!.url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+  expect(requests[1]!.url.searchParams.get('feed')).toBe('iex')
+  expect(requests[1]!.url.searchParams.get('adjustment')).toBe('raw')
+  expect(requests[1]!.url.searchParams.get('end')).toBe(t)
+  expect(Exit.isSuccess(exit)).toBe(true)
+  if (Exit.isSuccess(exit)) {
+    expect(exit.value['NVDA']).toHaveLength(regularDay.minutes)
+    expect(exit.value['NVDA']?.[lastMinute]).toEqual(toIntradayBar(wireBar(t, 120)))
+  }
+
+  const half = await runWithMock(xenonParityOneMinBars(halfDay), () =>
+    Response.json({ bars: {}, feed: 'iex', adjustment: 'raw', timeframe: '1Min', next_page_token: null }),
+  )
+  expect(Exit.isSuccess(half.exit)).toBe(true)
+  if (Exit.isSuccess(half.exit)) {
+    expect(half.exit.value['QQQ']).toHaveLength(halfDay.minutes)
+  }
+})
+
+test('xenonParityPriorHistory builds exact 10-session history snapshot from raw regular-session 1m bars and fails closed', async () => {
+  const priorDates = [
+    '2026-12-07',
+    '2026-12-08',
+    '2026-12-09',
+    '2026-12-10',
+    '2026-12-11',
+    '2026-12-14',
+    '2026-12-15',
+    '2026-12-16',
+    '2026-12-17',
+    '2026-12-18',
+  ]
+  const calendarRows = priorDates.map((date) => ({ date, open: '09:30', close: '16:00' }))
+  const makeSessionMinuteBars = (
+    date: string,
+    symIdx: number,
+    dayIdx: number,
+    dropLastMinute: boolean,
+    includePreMarket: boolean,
+    includeAfterHours: boolean,
+  ) => {
+    const openMs = nyTime(date, '09:30')
+    const baseOpen = 100 + symIdx + dayIdx
+    const rows = []
+    if (includePreMarket) {
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs - 60_000),
+        o: baseOpen,
+        h: baseOpen + 50,
+        l: baseOpen - 50,
+        c: baseOpen + 25,
+        vw: baseOpen,
+        v: 999_999,
+      })
+    }
+    for (let m = 0; m < 200; m += 1) {
+      const minute = m === 199 ? 389 : m
+      if (dropLastMinute && minute === 389) continue
+      const o = baseOpen
+      const c = minute === 389 ? baseOpen + 1 : baseOpen
+      const h = m === 1 ? baseOpen + 2 : minute === 389 ? baseOpen + 1.5 : baseOpen + 0.5
+      const l = m === 2 ? baseOpen - 1 : baseOpen - 0.5
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs + minute * 60_000),
+        o,
+        h,
+        l,
+        c,
+        vw: (o + c) / 2,
+        v: 100,
+      })
+    }
+    if (includeAfterHours) {
+      rows.push({
+        t: utcInstantFromEpochMillis(openMs + 390 * 60_000),
+        o: baseOpen,
+        h: baseOpen + 50,
+        l: baseOpen - 50,
+        c: baseOpen - 25,
+        vw: baseOpen,
+        v: 999_999,
+      })
+    }
+    return rows
+  }
+  const makeChunkBars = (dates: readonly string[], omitLastClose: boolean, chunkDates: readonly string[]) =>
+    Object.fromEntries(
+      v52CandidateSymbols.map((symbol, i) => [
+        symbol,
+        dates.flatMap((date) => {
+          const dayIdx = priorDates.indexOf(date)
+          const posInChunk = chunkDates.indexOf(date)
+          const drop = omitLastClose && symbol === v52CandidateSymbols.at(-1) && date === priorDates.at(-1)
+          return makeSessionMinuteBars(date, i, dayIdx, drop, posInChunk > 0, posInChunk < chunkDates.length - 1)
+        }),
+      ]),
+    )
+
+  let firstChunkPage1Calls = 0
+  const ok = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('adjustment')).toBe('raw')
+    expect(url.searchParams.get('symbols')).toBe(v52CandidateSymbols.join(','))
+    const startParam = url.searchParams.get('start') ?? ''
+    const isFirstChunk = startParam.startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    // Simulate transient 503 on page 2 of chunk 1 to verify retry resets accumulators cleanly.
+    if (isFirstChunk) {
+      if (url.searchParams.has('page_token')) {
+        if (firstChunkPage1Calls === 1) return new Response(null, { status: 503 })
+        return Response.json({
+          bars: makeChunkBars(chunkDates.slice(2), false, chunkDates),
+          feed: 'iex',
+          adjustment: 'raw',
+          timeframe: '1Min',
+          next_page_token: null,
+        })
+      }
+      firstChunkPage1Calls += 1
+      return Response.json({
+        bars: makeChunkBars(chunkDates.slice(0, 2), false, chunkDates),
+        feed: 'iex',
+        adjustment: 'raw',
+        timeframe: '1Min',
+        next_page_token: 'page-2',
+      })
+    }
+    return Response.json({
+      bars: makeChunkBars(chunkDates, false, chunkDates),
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(firstChunkPage1Calls).toBe(2)
+  expect(Exit.isSuccess(ok.exit)).toBe(true)
+  if (Exit.isSuccess(ok.exit)) {
+    expect(ok.exit.value.lastSymbols).toEqual([...v52CandidateSymbols])
+    expect(ok.exit.value.histCloses).toHaveLength(10)
+    // Extended-hours 999,999 volume and +/-50 high/low on interior days (e.g. index 1) must be excluded completely.
+    expect(ok.exit.value.histCloses[1]![0]).toBe(102)
+    expect(ok.exit.value.histRanges[1]![0]).toBeCloseTo((10_000 * (103 - 100)) / 101, 10)
+    expect(ok.exit.value.histDvols[1]![0]).toBe(200 * 100 * 102)
+  }
+
+  const missingSession = await runWithMock(xenonParityPriorHistory('2026-12-21'), () =>
+    Response.json(calendarRows.slice(1)),
+  )
+  expect(Exit.isFailure(missingSession.exit)).toBe(true)
+
+  const missingCloseMinute = await runWithMock(xenonParityPriorHistory('2026-12-21'), (url) => {
+    if (url.pathname === '/v2/calendar') return Response.json(calendarRows)
+    const isFirstChunk = (url.searchParams.get('start') ?? '').startsWith('2026-12-07')
+    const chunkDates = isFirstChunk ? priorDates.slice(0, 5) : priorDates.slice(5)
+    return Response.json({
+      bars: makeChunkBars(chunkDates, !isFirstChunk, chunkDates),
+      feed: 'iex',
+      adjustment: 'raw',
+      timeframe: '1Min',
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isFailure(missingCloseMinute.exit)).toBe(true)
+})
+
+test('opening history uses raw IEX and the previous regular close across a shortened day and weekend', async () => {
+  const { exit, requests } = await runWithMock(openingHistory('2026-11-30'), (url) =>
+    url.pathname === '/v2/calendar'
+      ? Response.json([
+          { date: '2026-11-27', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' },
+          { date: '2026-11-30', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+        ])
+      : Response.json({
+          bars: { NVDA: [wireBar('2026-11-27T17:59:00Z', 100)] },
+          next_page_token: null,
+        }),
+  )
+  expect(requests).toHaveLength(2)
+  expect(Object.fromEntries(requests[1]!.url.searchParams)).toMatchObject({
+    feed: 'iex',
+    adjustment: 'raw',
+    timeframe: '1Min',
+    start: '2026-11-27T17:30:00.000Z',
+    end: '2026-11-27T17:59:00.000Z',
+  })
+  if (Exit.isFailure(exit)) throw new Error('opening history failed')
+  expect(exit.value?.prior).toEqual([
+    expect.objectContaining({ symbol: 'NVDA', minute: -1, eventAt: '2026-11-27T17:59:00.000Z' }),
+  ])
+})
+
+test('a holiday does not fetch opening bars for the previous trading day', async () => {
+  const { requests, exit } = await runWithMock(openingHistory('2026-12-25'), () =>
+    Response.json([{ date: '2026-12-24', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' }]),
+  )
+  expect(requests).toHaveLength(1)
+  expect(Exit.isSuccess(exit) && exit.value).toBeNull()
 })

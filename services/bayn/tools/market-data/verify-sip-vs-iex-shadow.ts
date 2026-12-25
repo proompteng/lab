@@ -3,22 +3,25 @@ import {
   Cause,
   Clock,
   Config,
+  type Duration,
   Effect,
   FileSystem,
   Layer,
   Logger,
+  Option,
   Redacted,
   Schema,
   SchemaIssue,
   Stdio,
   Stream,
 } from 'effect'
-import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
+import { HttpClient, HttpClientRequest } from 'effect/http'
+
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { parseArgs } from 'node:util'
 
-import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { alpacaLiveBaseUrl, alpacaSandboxBaseUrl } from '@/src/broker/connection'
+import { fetchAlpacaCalendar, loadAlpacaRestCredentials, withAlpacaHttpRedaction } from '@/src/market-data/alpaca-rest'
 import { intradayInstantNanos } from '@/src/market-data/intraday/time'
 import { sipTopics } from '@/src/market-data/sip/provenance'
 import { IsoDateSchema, type IsoDate, strictParseOptions } from '@/src/schemas'
@@ -36,6 +39,7 @@ import {
   maxBars,
   maxQuotes,
   renderShadowReport,
+  type ShadowParityReport,
 } from '@/tools/market-data/sip-vs-iex-shadow-core'
 
 const usage =
@@ -90,21 +94,21 @@ const readSession = (date: IsoDate) =>
     const origin = yield* Config.String('BAYN_ALPACA_BASE_URL').pipe(Config.withDefault(alpacaSandboxBaseUrl))
     if (origin !== alpacaSandboxBaseUrl && origin !== alpacaLiveBaseUrl)
       return yield* failure('BAYN_ALPACA_BASE_URL must be an approved Alpaca API origin')
-    const key = yield* Config.Redacted('BAYN_ALPACA_KEY_ID')
-    const secret = yield* Config.Redacted('BAYN_ALPACA_SECRET_KEY')
-    const request = HttpClientRequest.get(`${origin}/v2/calendar`).pipe(
-      HttpClientRequest.setUrlParams({ start: date, end: date, date_type: 'TRADING' }),
-      HttpClientRequest.setHeaders({
-        'APCA-API-KEY-ID': Redacted.value(key),
-        'APCA-API-SECRET-KEY': Redacted.value(secret),
-      }),
+    const credentials = yield* loadAlpacaRestCredentials.pipe(Effect.mapError((error) => failure(error.message)))
+    const calendar = yield* fetchAlpacaCalendar({
+      credentials,
+      start: date,
+      end: date,
+      origin,
+      allowedTradingOrigins: [alpacaSandboxBaseUrl, alpacaLiveBaseUrl],
+      requestTimeoutMs: 15_000,
+    }).pipe(
+      Effect.mapError((error) =>
+        error.reason === 'timeout'
+          ? failure('Alpaca calendar read exceeded 15 seconds')
+          : failure(error.message, error.detail),
+      ),
     )
-    const response = yield* readOnlyHttp(request, 'Alpaca calendar')
-    const json = yield* response.json.pipe(Effect.mapError(() => failure('Alpaca calendar: invalid JSON response')))
-    const raw = yield* Schema.decodeUnknownEffect(MarketCalendarResponseSchema)(json).pipe(
-      Effect.mapError(() => failure('Alpaca calendar: invalid calendar rows')),
-    )
-    const calendar = yield* Effect.fromResult(normalizeMarketCalendarResult(raw, { start: date, end: date }))
     const day = calendar.providerSessions[0]
     if (day === undefined) return yield* failure(`No Alpaca regular session for ${date}`)
     const session = yield* decodeSession({ date, openAt: day.regularOpenAt, closeAt: day.regularCloseAt })
@@ -112,16 +116,12 @@ const readSession = (date: IsoDate) =>
     if (intradayInstantNanos(session.closeAt) > BigInt(now) * 1_000_000n)
       return yield* failure(`Regular session ${date} has not closed`)
     return session
-  }).pipe(
-    Effect.scoped,
-    Effect.timeout('15 seconds'),
-    Effect.catchTag('TimeoutError', () => failure('Alpaca calendar read exceeded 15 seconds')),
-  )
+  })
 
 // Use HTTP GET and fixed parameterized SELECTs. The SQL client's interruption path sends KILL QUERY;
 // this verifier never sends command-mode SQL, including on cancellation.
 const identityColumns = `provider, feed, delay_class, source_topic, universe_id, universe_symbol_hash, symbol, schema_version`
-const utcColumn = (column: string) => `concat(replaceOne(toString(${column}), ' ', 'T'), 'Z')`
+const utcColumn = (column: string) => `concat(replaceOne(toString(${column}, 'UTC'), ' ', 'T'), 'Z')`
 const interval = (column: string, precision: 3 | 9) => `
   ${column} >= parseDateTime64BestEffort({open:String}, ${precision}, 'UTC')
   AND ${column} < parseDateTime64BestEffort({close:String}, ${precision}, 'UTC')`
@@ -147,7 +147,7 @@ const queries = {
     FORMAT JSONEachRow`,
 } as const
 
-const readArchive = (session: typeof ShadowSessionSchema.Type) =>
+const readArchive = (session: typeof ShadowSessionSchema.Type, timeout: Duration.Input = '20 minutes') =>
   Effect.gen(function* () {
     const endpoint = yield* Config.Redacted('BAYN_CLICKHOUSE_URL')
     const username = yield* Config.Redacted('BAYN_CLICKHOUSE_USERNAME')
@@ -207,14 +207,69 @@ const readArchive = (session: typeof ShadowSessionSchema.Type) =>
         )
       }).pipe(
         Effect.scoped,
-        Effect.timeout('20 minutes'),
-        Effect.catchTag('TimeoutError', () => failure(`ClickHouse ${kind} read exceeded 20 minutes`)),
+        Effect.timeout(timeout),
+        Effect.catchTag('TimeoutError', () => failure(`ClickHouse ${kind} read exceeded timeout`)),
       )
     }
     yield* query('bars')
     yield* query('quotes')
     return yield* Effect.fromResult(comparison.finish())
   })
+
+const redactHttpHeaders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  withAlpacaHttpRedaction(effect, ['x-clickhouse-user', 'x-clickhouse-key'])
+
+const hasClickhouseConfig = Effect.gen(function* () {
+  const endpoint = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_URL'))
+  const username = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_USERNAME'))
+  const password = yield* Config.option(Config.Redacted('BAYN_CLICKHOUSE_PASSWORD'))
+  return (
+    Option.isSome(endpoint) &&
+    Option.isSome(username) &&
+    Option.isSome(password) &&
+    Redacted.value(endpoint.value).trim() !== '' &&
+    Redacted.value(username.value).trim() !== '' &&
+    Redacted.value(password.value).trim() !== ''
+  )
+})
+
+export const readSipShadowParityReport = (
+  session: typeof ShadowSessionSchema.Type,
+  options?: { readonly timeout?: Duration.Input },
+) =>
+  Effect.gen(function* () {
+    const validated = yield* decodeSession(session).pipe(
+      Effect.mapError((error) => schemaFailure('Invalid SIP shadow session', error)),
+    )
+    return yield* readArchive(validated, options?.timeout ?? '20 minutes')
+  }).pipe(redactHttpHeaders)
+
+export type OptionalSipShadowParityResult =
+  | { readonly status: 'unconfigured' }
+  | { readonly status: 'ok'; readonly report: ShadowParityReport }
+  | { readonly status: 'unavailable'; readonly reason: string }
+
+export const tryReadSipShadowParityReport = (
+  session: typeof ShadowSessionSchema.Type,
+  options?: { readonly timeout?: Duration.Input },
+): Effect.Effect<OptionalSipShadowParityResult, never, HttpClient.HttpClient> =>
+  hasClickhouseConfig.pipe(
+    Effect.flatMap((configured) =>
+      configured
+        ? readSipShadowParityReport(session, { timeout: options?.timeout ?? '45 seconds' }).pipe(
+            Effect.map((report): OptionalSipShadowParityResult => ({ status: 'ok', report })),
+          )
+        : Effect.succeed<OptionalSipShadowParityResult>({ status: 'unconfigured' }),
+    ),
+    Effect.catch(
+      (error): Effect.Effect<OptionalSipShadowParityResult> =>
+        Effect.succeed({
+          status: 'unavailable',
+          reason:
+            error._tag === 'ShadowParityError' ? error.message : `SIP shadow parity reader failed (${error._tag})`,
+        }),
+    ),
+  )
 
 const maxFixtureBytes = 64 * 1024 * 1024
 const parseFixture = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown), { reportInput: false })
@@ -265,18 +320,7 @@ export const runShadowVerifier = (argv: readonly string[]) =>
         : yield* readFixture(args.fixture, args.session)
     yield* print(renderShadowReport(report, args.format ?? ReportFormat.Markdown))
     if (!report.gate.pass) return yield* failure('SIP shadow promotion gate failed; see scorecard on stdout')
-  }).pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-    Effect.provideService(Headers.CurrentRedactedNames, [
-      'authorization',
-      'cookie',
-      'set-cookie',
-      'apca-api-key-id',
-      'apca-api-secret-key',
-      'x-clickhouse-user',
-      'x-clickhouse-key',
-    ]),
-  )
+  }).pipe(redactHttpHeaders)
 
 if (import.meta.main)
   NodeRuntime.runMain(
@@ -287,7 +331,7 @@ if (import.meta.main)
       Effect.provide(
         Layer.mergeAll(
           NodeServices.layer,
-          FetchHttpClient.layer,
+          envProxyHttpClientLayer,
           Logger.layer([Logger.withConsoleError(Logger.formatJson)]),
         ),
       ),

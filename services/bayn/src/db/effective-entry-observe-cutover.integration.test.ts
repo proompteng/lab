@@ -17,7 +17,29 @@ import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
 import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
+import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
+import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
+import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
+import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
+import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
+import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import {
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV54Document,
+  candidateJevProtocolV55Document,
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -40,6 +62,7 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { migrationLoader } from './migrations'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
@@ -502,12 +525,7 @@ for (const {
       await Effect.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
           yield* sql.withTransaction(effectiveEntryObserveCutover)
           const broker = Result.getOrThrow(
             makeBrokerIdentity({
@@ -617,6 +635,72 @@ const protocolCutovers = [
     successor: defaultJevProtocolDocument,
     cutover: v50ProtocolCutover,
   },
+  {
+    migrationId: 253,
+    predecessor: defaultJevProtocolDocument,
+    successor: candidateJevProtocolV52Document,
+    cutover: v52ProtocolCutover,
+  },
+  {
+    migrationId: 254,
+    predecessor: candidateJevProtocolV52Document,
+    successor: candidateJevProtocolV53Document,
+    cutover: v53ProtocolCutover,
+  },
+  {
+    migrationId: 255,
+    predecessor: candidateJevProtocolV53Document,
+    successor: candidateJevProtocolV54Document,
+    cutover: v54ProtocolCutover,
+  },
+  {
+    migrationId: 256,
+    predecessor: candidateJevProtocolV54Document,
+    successor: candidateJevProtocolV55Document,
+    cutover: v55ProtocolCutover,
+  },
+  {
+    migrationId: 257,
+    predecessor: candidateJevProtocolV55Document,
+    successor: candidateJevProtocolV56Document,
+    cutover: v56ProtocolCutover,
+  },
+  {
+    migrationId: 258,
+    predecessor: candidateJevProtocolV56Document,
+    successor: candidateJevProtocolV57Document,
+    cutover: v57ProtocolCutover,
+  },
+  {
+    migrationId: 259,
+    predecessor: candidateJevProtocolV57Document,
+    successor: candidateJevProtocolV58Document,
+    cutover: v58ProtocolCutover,
+  },
+  {
+    migrationId: 260,
+    predecessor: candidateJevProtocolV58Document,
+    successor: retainedMorningV59Document,
+    cutover: v59ProtocolCutover,
+  },
+  {
+    migrationId: 261,
+    predecessor: retainedMorningV59Document,
+    successor: retainedRollingV59Document,
+    cutover: v59SessionSchedule,
+  },
+  {
+    migrationId: 264,
+    predecessor: retainedRollingV59Document,
+    successor: retainedVetoV59Document,
+    cutover: xenonPaperVetoes,
+  },
+  {
+    migrationId: 265,
+    predecessor: retainedVetoV59Document,
+    successor: candidateJevProtocolV59Document,
+    cutover: xenonReconciledBaskets,
+  },
 ] as const
 
 const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: (typeof protocolCutovers)[number]) => {
@@ -655,15 +739,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
     Layer.provideMerge(NodeServices.layer),
   )
 
-  const migrateToPrevious = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-      table: 'schema_migrations',
-    })
-  })
+  const migrateToPrevious = resetAndMigratePostgresSchemaWhere((id) => id < migrationId)
 
   const makeBroker = (accountId: string) =>
     Result.getOrThrow(
@@ -750,6 +826,35 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
+      if (successor.schemaVersion === 'bayn.jev.protocol.v58' || successor.schemaVersion === 'bayn.jev.protocol.v59') {
+        const [guard] = yield* sql<{
+          readonly request: string
+          readonly ratchet: string
+          readonly stagedClaim: string
+          readonly handoffFn: string
+          readonly checkpointFn: string
+          readonly expenseCountFn: string
+        }>`
+          SELECT pg_get_constraintdef(oid) AS request,
+            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet,
+            pg_get_functiondef('enforce_staged_dispatch_claim()'::regprocedure) AS "stagedClaim",
+            pg_get_functiondef('enforce_entry_inference_handoff()'::regprocedure) AS "handoffFn",
+            pg_get_functiondef('enforce_staged_checkpoint_handoff()'::regprocedure) AS "checkpointFn",
+            pg_get_functiondef('inference_expense_source_needs_quotes(text)'::regprocedure) AS "expenseCountFn"
+          FROM pg_constraint WHERE conrelid='jev_evaluation_requests'::regclass
+            AND conname='jev_evaluation_requests_check'`
+        expect(guard?.request).toContain(
+          `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
+        )
+        expect(guard?.ratchet).not.toContain(successor.schemaVersion)
+        if (successor.schemaVersion === 'bayn.jev.protocol.v59') {
+          expect(guard?.request).toContain(`'10'::jsonb`)
+          expect(guard?.stagedClaim).not.toContain(successor.schemaVersion)
+          expect(guard?.handoffFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.checkpointFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.expenseCountFn).toContain(successor.schemaVersion)
+        }
+      }
       const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(successor))
       const registrationJson = JSON.stringify({
         obligations: {
@@ -807,12 +912,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 240))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 240)
         const root = hash('cutover-live-root')
         const v44Paper = hash('cutover-live-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-blocked-live', root)

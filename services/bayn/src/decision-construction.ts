@@ -2,7 +2,7 @@ import { types } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
-import { isOwnedJevEntryTarget } from './jev/decision'
+import { isOwnedJevEntryTarget, type JevEntryTarget } from './jev/decision'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -19,7 +19,11 @@ export type DecisionConstructionRequest =
 
 export type DecisionConstructionResponse =
   | { readonly _tag: 'Observed'; readonly document: ObserveShadowDecisionDocument }
-  | { readonly _tag: 'Executed'; readonly document: ExecutionDecisionDocument }
+  | {
+      readonly _tag: 'Executed'
+      readonly document: ExecutionDecisionDocument
+      readonly omittedOwnedStrategyDecision?: true
+    }
   | {
       readonly _tag: 'Failure'
       readonly failure: ShadowDecisionError['failure']
@@ -48,9 +52,12 @@ export type DecisionConstructionShape = {
 
 const failed = (message: string, cause?: unknown) => new ShadowDecisionError({ failure: 'contract', message, cause })
 
-const prepareWorkerJob = (id: number, request: DecisionConstructionRequest): DecisionConstructionJob => {
+const prepareWorkerJob = (
+  id: number,
+  request: DecisionConstructionRequest,
+): { readonly job: DecisionConstructionJob; readonly ownedTarget?: JevEntryTarget } => {
   const input: unknown = request.input
-  if (typeof input !== 'object' || input === null || types.isProxy(input)) return { id, request }
+  if (typeof input !== 'object' || input === null || types.isProxy(input)) return { job: { id, request } }
   const descriptor = Object.getOwnPropertyDescriptor(input, 'compiledDecision')
   if (
     descriptor === undefined ||
@@ -58,13 +65,13 @@ const prepareWorkerJob = (id: number, request: DecisionConstructionRequest): Dec
     !('value' in descriptor) ||
     !isOwnedJevEntryTarget(descriptor.value)
   )
-    return { id, request }
+    return { job: { id, request } }
   const compiledDecision = descriptor.value
   const safeRequest: DecisionConstructionRequest =
     request._tag === 'Observe'
       ? { _tag: 'Observe', input: { ...request.input, compiledDecision } }
       : { _tag: 'Execution', input: { ...request.input, compiledDecision } }
-  return { id, request: safeRequest, ownedEntryTarget: true }
+  return { job: { id, request: safeRequest, ownedEntryTarget: true }, ownedTarget: compiledDecision }
 }
 
 export const makeDecisionConstruction = (
@@ -135,8 +142,9 @@ export const makeDecisionConstruction = (
       permit.withPermit(
         Effect.acquireUseRelease(
           acquire,
-          (worker) =>
-            Effect.callback<DecisionConstructionResponse, ShadowDecisionError>((resume) => {
+          (worker) => {
+            const preparedRef: { ownedTarget?: JevEntryTarget } = {}
+            return Effect.callback<DecisionConstructionResponse, ShadowDecisionError>((resume) => {
               const id = nextId++
               const cleanup = () => {
                 worker.off('message', onMessage)
@@ -165,7 +173,11 @@ export const makeDecisionConstruction = (
               try {
                 if (unhealthy || worker.threadId === -1)
                   settle(Effect.fail(failed('Decision construction worker is unavailable')))
-                else worker.postMessage(prepareWorkerJob(id, request))
+                else {
+                  const prepared = prepareWorkerJob(id, request)
+                  if (prepared.ownedTarget !== undefined) preparedRef.ownedTarget = prepared.ownedTarget
+                  worker.postMessage(prepared.job)
+                }
               } catch (cause) {
                 settle(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
               }
@@ -177,15 +189,28 @@ export const makeDecisionConstruction = (
                     Effect.fail(new ShadowDecisionError({ failure, message, cause })),
                   ),
                   Match.tag('Defect', ({ cause }) => Effect.die(cause)),
-                  Match.orElse((success) =>
-                    (request._tag === 'Observe' && success._tag === 'Observed') ||
-                    (request._tag === 'Execution' && success._tag === 'Executed')
-                      ? Effect.succeed(success)
-                      : Effect.fail(failed('Decision construction worker returned the wrong mode')),
-                  ),
+                  Match.orElse((success) => {
+                    if (request._tag === 'Observe' && success._tag === 'Observed') return Effect.succeed(success)
+                    if (request._tag === 'Execution' && success._tag === 'Executed') {
+                      if (success.omittedOwnedStrategyDecision === true) {
+                        if (preparedRef.ownedTarget === undefined || success.document.strategyDecision !== undefined) {
+                          return Effect.fail(
+                            failed('Decision construction worker omitted an unowned strategy decision'),
+                          )
+                        }
+                        return Effect.succeed<DecisionConstructionResponse>({
+                          _tag: 'Executed',
+                          document: { ...success.document, strategyDecision: preparedRef.ownedTarget },
+                        })
+                      }
+                      return Effect.succeed(success)
+                    }
+                    return Effect.fail(failed('Decision construction worker returned the wrong mode'))
+                  }),
                 ),
               ),
-            ),
+            )
+          },
           // Never reuse a worker after interruption, failure or defect. Termination
           // finishes before the sole permit is released to the next request.
           (_, exit) => (Exit.isFailure(exit) ? dispose() : Effect.void),

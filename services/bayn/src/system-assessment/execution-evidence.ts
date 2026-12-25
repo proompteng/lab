@@ -18,6 +18,7 @@ import { Sha256Schema, UtcInstantSchema } from '../schemas'
 import { executionOrderPlans, executionPositionDirections, type ExecutionOrderPlan } from './execution-plans'
 import type { ObservedExecutionFillSchema } from './execution-capture'
 import { resolveExecutionOrderTerms } from './execution-order-terms'
+import { compareCodePoint } from '../compare'
 
 export const ObservedExecutionOrderSchema = Schema.Struct({
   eventId: Sha256Schema,
@@ -179,12 +180,12 @@ export const bindExecutionEvidence = (
     const inventory = new Map<string, bigint>()
     for (const actual of cut.fills.toSorted(
       (a, b) =>
-        a.occurredAt.localeCompare(b.occurredAt) ||
+        compareCodePoint(a.occurredAt, b.occurredAt) ||
         (BigInt(a.sourceSequence) < BigInt(b.sourceSequence)
           ? -1
           : BigInt(a.sourceSequence) > BigInt(b.sourceSequence)
             ? 1
-            : a.fillId.localeCompare(b.fillId)),
+            : compareCodePoint(a.fillId, b.fillId)),
     )) {
       if (actual.occurredAt > cut.asOf)
         return yield* Result.fail(

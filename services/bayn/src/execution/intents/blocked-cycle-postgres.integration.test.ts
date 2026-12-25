@@ -60,6 +60,7 @@ import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { BlockedCycleIntentStore } from './blocked-cycle'
 import { BlockedCycleIntentStoreLive } from './blocked-cycle-postgres'
+import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -1882,8 +1883,7 @@ const makeExpiryRuntime = () =>
 // These tables retain only the columns those adapters read; the preceding suite validates the migrated schema.
 const seedUntouchedExpiry = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
+  yield* resetPublicSchema(sql)
   yield* sql`CREATE TABLE autonomous_cycles (
     cycle_id text PRIMARY KEY, state text, decision_hash text, submission_cutoff_at timestamptz, terminal_at timestamptz
   )`
@@ -2026,7 +2026,7 @@ describePostgres('PostgreSQL untouched approval expiry safety', () => {
     await contender?.dispose()
   })
 
-  test('commits submission admission with six SQL statements and preserves the exact stored request', async () => {
+  test('commits submission admission with five SQL statements and preserves the exact stored request', async () => {
     let statements = 0
     let commits = 0
     const receipt = await owner.runPromise(
@@ -2056,7 +2056,7 @@ describePostgres('PostgreSQL untouched approval expiry safety', () => {
     )
     expect(receipt.started).toBe(true)
     // Counts actual adapter statements; the writer lease's BEGIN/check/COMMIT protocol is separate and unchanged.
-    expect(statements).toBe(6)
+    expect(statements).toBe(5)
     expect(commits).toBe(1)
     const durable = await contender.runPromise(readExpiryState)
     expect(durable.intents[0]).toMatchObject({ state: 'IO_STARTED', state_version: 2 })

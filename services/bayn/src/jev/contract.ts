@@ -2,6 +2,8 @@ import { Data, Result, Schema } from 'effect'
 import type { JevObservationCheck, JevObservationField } from './observation-diagnostics'
 
 import { canonicalJsonWithHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
@@ -49,7 +51,7 @@ const Question = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('score'),
     instructions: Instructions,
-    criteria: Schema.Array(StrictNonEmptyStringSchema).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
+    criteria: Schema.Array(Instructions).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
   }),
 ])
 
@@ -86,7 +88,7 @@ const Answer = Schema.Union([
       left: UnitIntervalSchema,
       right: UnitIntervalSchema,
     }).check(Schema.makeFilter((box) => box.left <= box.right && box.top <= box.bottom)),
-    confidence: UnitIntervalSchema,
+    confidence: Schema.NullOr(UnitIntervalSchema),
   }),
   Schema.Struct({ type: Schema.Literal('noul'), noul: UnitIntervalSchema }),
   Schema.Struct({
@@ -100,7 +102,7 @@ const Answer = Schema.Union([
     score: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 9 })),
     confidence: UnitIntervalSchema,
     probabilities: Schema.Record(QuestionName, UnitIntervalSchema),
-    legend: Schema.Record(QuestionName, Schema.String),
+    legend: Schema.Record(QuestionName, Schema.Json),
   }),
 ])
 
@@ -128,11 +130,21 @@ export class JevContractError extends Data.TaggedError('JevContractError')<{
   readonly observationField?: JevObservationField
 }> {}
 
-export const prepareJevRequest = (input: unknown) =>
-  Schema.decodeUnknownResult(
-    JevRequestSchema,
-    strictParseOptions,
-  )(input).pipe(
+export interface PreparedJevRequest {
+  readonly request: JevRequest
+  readonly requestHash: string
+  readonly body: string
+}
+
+const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
+const preparedJevRequestByRequestSlot = createInternalSlot<PreparedJevRequest>('bayn.jev.preparedJevRequestByRequest')
+
+export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
+  if (isFrozenEvidence(input)) {
+    const existing = preparedJevRequestByRequestSlot.get(input)
+    if (existing !== undefined && existing.request === input) return Result.succeed(existing)
+  }
+  return decodeJevRequest(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev request violates its contract', cause })),
     Result.flatMap((request) =>
       Object.values(request.questions).some((question) => question.type === 'box') &&
@@ -143,16 +155,37 @@ export const prepareJevRequest = (input: unknown) =>
     Result.flatMap((request) =>
       canonicalJsonWithHashV1Result(request).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Jev request cannot be serialized', cause })),
-        Result.flatMap(({ hash: requestHash, body }) =>
-          new TextEncoder().encode(body).byteLength > 128_000
-            ? Result.fail(new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }))
-            : Result.succeed({ request, requestHash, body }),
-        ),
+        Result.flatMap(({ hash: requestHash, body }) => {
+          if (Buffer.byteLength(body, 'utf8') > 128_000)
+            return Result.fail(
+              new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }),
+            )
+          // Detach with `structuredClone` rather than parsing canonical `body` so caller key insertion
+          // order is preserved (e.g. permutation probes and retained serialized target snapshots).
+          const detached = structuredClone(request)
+          const prepared: PreparedJevRequest = Object.freeze({ request: detached, requestHash, body })
+          preparedJevRequestByRequestSlot.attach(detached, prepared)
+          freezeEvidence(detached)
+          return Result.succeed(prepared)
+        }),
       ),
     ),
   )
+}
 
-const sameKeys = (left: object, right: object): boolean => {
+const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false
+  const leftCanonical = canonicalJsonWithHashV1Result(left)
+  const rightCanonical = canonicalJsonWithHashV1Result(right)
+  return (
+    Result.isSuccess(leftCanonical) &&
+    Result.isSuccess(rightCanonical) &&
+    leftCanonical.success.hash === rightCanonical.success.hash
+  )
+}
+
+export const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()
   const rightKeys = Object.keys(right).sort()
   return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index])
@@ -161,7 +194,7 @@ const sameKeys = (left: object, right: object): boolean => {
 // Bayn bounds the SDK's approximate probabilities without changing the retained provider values.
 const reportingHalfStep = 0.005
 
-const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
+export const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boolean => {
   let lowerMass = 0
   let upperMass = 0
   for (const probability of probabilities) {
@@ -171,7 +204,7 @@ const probabilitiesMatchUnitMass = (probabilities: ReadonlyArray<number>): boole
   return lowerMass <= 1 + 1e-9 && upperMass >= 1 - 1e-9
 }
 
-const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
+export const scoreMatchesProbabilities = (score: number, probabilities: Readonly<Record<string, number>>): boolean => {
   const levels = Object.entries(probabilities)
     .map(([level, probability]) => ({
       level: Number(level),
@@ -237,7 +270,7 @@ export const decodeJevResponse = (request: JevRequest, input: unknown): Result.R
             question.type !== 'score' ||
             answer.score > question.criteria.length - 1 ||
             !sameKeys(expected, answer.legend) ||
-            Object.entries(expected).some(([level, description]) => answer.legend[level] !== description)
+            Object.entries(expected).some(([level, description]) => !jsonValuesEqual(answer.legend[level], description))
           ) {
             return Result.fail(
               new JevContractError({ message: 'Jev score levels differ from the request', question: name }),

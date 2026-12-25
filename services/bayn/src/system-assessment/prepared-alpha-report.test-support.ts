@@ -4,7 +4,7 @@ import { sha256 } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { preparedReplayAlphaObservationFixture } from '../intraday-replay/alpha-prepared-baseline.test-support'
 import { BacktestInputV13Schema, prepareBacktest } from '../intraday-replay/backtest'
-import { gapFixture, gapSourceFixture } from '../intraday-replay/gap-recovery.test-support'
+import { gapSourceFixture, gapTodayFixture } from '../intraday-replay/six-bar-features.test-support'
 import { registeredStrategyReplayInferenceTariff } from '../intraday-replay/inference-costs'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -126,7 +126,7 @@ export const preparedAlphaReportFixture = (
   const baseline = alphaBaselinePreparations[0]
   if (baseline === undefined) throw new Error('Missing synthetic prepared source witness')
   const configuration = registration.obligations.configuration
-  const captured = gapSourceFixture(gapFixture().today, Date.parse(first.openAt), Date.parse(last.closeAt))
+  const captured = gapSourceFixture(gapTodayFixture(), Date.parse(first.openAt), Date.parse(last.closeAt))
   const marketSources = Schema.decodeUnknownSync(MarketSourcesSchema)(
     configuration.protocol.marketProfiles.map((profile) => ({
       universeId: profile.universeId,

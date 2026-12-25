@@ -25,16 +25,7 @@ import {
   type NativeEntryProposal,
 } from './native-entry-proposal'
 import type { JevProtocolMaterial } from './protocol'
-import { shortQuestionNames } from './short-entry-questions'
-
-const questionNames = (setup: EntrySetup, market: MarketKind, includeEquityObstruction = false) => {
-  const setupName = setup === EntrySetup.SupportRecovery ? 'support_recovery' : 'base_breakout'
-  const prefix = `${market === MarketKind.Equity ? 'equity' : 'crypto'}_${setupName}`
-  const common = { setup: `${prefix}_confirmed`, stop: `${prefix}_stop_invalidates` }
-  return market === MarketKind.Equity && !includeEquityObstruction
-    ? ({ market: MarketKind.Equity, ...common } as const)
-    : ({ market, ...common, obstruction: `${prefix}_target_obstructed` } as const)
-}
+import { questionNames, shortQuestionNames } from './entry-question-shared'
 
 const entryJudgmentDefinitions = (setup: EntrySetup) => ({
   setup: {

@@ -214,6 +214,12 @@ const pinnedJevClient = (
                 rejectedResponse: Redacted.make(raw),
               })
             }
+            yield* Effect.annotateCurrentSpan({
+              'jev.model': decoded.model,
+              'jev.input_tokens': decoded.usage.input_tokens,
+              'jev.output_tokens': decoded.usage.output_tokens,
+              'jev.latency_ms': completed - started,
+            })
             return {
               requestHash,
               responseHash,
@@ -250,6 +256,3 @@ export const JevClientForModelLive = (
 
 export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
   pinnedJevClient(key, timeoutMs, jevModel)
-
-export const V48ShadowJevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
-  pinnedJevClient(key, timeoutMs, retainedJevModelV49)

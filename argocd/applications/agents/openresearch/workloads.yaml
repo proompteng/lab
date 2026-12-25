@@ -17,6 +17,9 @@ kind: Deployment
 metadata:
   name: openresearch
   namespace: openresearch
+  annotations:
+    # The workspace cache pulls this same image on the GPU node in wave 0.
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   replicas: 1
   strategy:
@@ -29,6 +32,11 @@ spec:
       labels:
         app.kubernetes.io/name: openresearch
     spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: turin
+        nvidia.com/gpu.present: "true"
+      serviceAccountName: openresearch-colab
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -36,20 +44,37 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: dashboard
           image: agents-codex-runner
-          command: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
+          # Turin mounts its driver libraries here. Preserve the runner image's Nix library paths.
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"
+              bridge=(/usr/local/bin/agents-shell-mcp-bridge http://agents-shell.agents.svc.cluster.local/mcp /var/run/secrets/agents-shell/token)
+              agy mcp add agents-shell "${bridge[@]}"
+              codex mcp add agents-shell -- "${bridge[@]}"
+              exec tini -- "$@"
+            - --
+          args: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
           workingDir: /workspace
           env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
             - name: HOME
               value: /workspace
             - name: SHELL
               value: /bin/bash
             - name: ORX_DATA_DIR
               value: /workspace/data
+            # Synchronous workspace writes can block a runtime thread per active chat.
+            - name: TOKIO_WORKER_THREADS
+              value: "16"
           ports:
             - name: dashboard
               containerPort: 4791
@@ -57,10 +82,12 @@ spec:
             httpGet:
               path: /api/health
               port: dashboard
-            timeoutSeconds: 5
+            timeoutSeconds: 12
+            periodSeconds: 15
+            failureThreshold: 3
           resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {cpu: "2", memory: 4Gi}
+            requests: {cpu: "1", memory: 4Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "8", memory: 12Gi, nvidia.com/gpu: "1"}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -68,8 +95,31 @@ spec:
               drop: [ALL]
           volumeMounts:
             - {name: workspace, mountPath: /workspace}
+            - {name: agents-shell, mountPath: /var/run/secrets/agents-shell, readOnly: true}
+            - {name: colab, mountPath: /var/run/secrets/agents-colab-mcp, readOnly: true}
+            - {name: compute, mountPath: /usr/local/bin/orx-colab, subPath: orx-colab, readOnly: true}
             - {name: tmp, mountPath: /tmp}
       volumes:
+        - name: agents-shell
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: https://agents-shell.proompteng.ai/mcp
+                  expirationSeconds: 3600
+                  path: token
+        - name: colab
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: agents.proompteng.ai/colab-mcp
+                  expirationSeconds: 3600
+                  path: token
+        - name: compute
+          configMap:
+            name: openresearch-compute
+            defaultMode: 0555
         - name: workspace
           persistentVolumeClaim:
             claimName: research-workspace
@@ -83,17 +133,14 @@ metadata:
   name: openresearch
   namespace: openresearch
   annotations:
-    tailscale.com/hostname: openresearch
-    tailscale.com/tags: tag:private
+    argocd.argoproj.io/sync-wave: "-2"
 spec:
-  type: LoadBalancer
-  loadBalancerClass: tailscale
-  allocateLoadBalancerNodePorts: false
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: openresearch
   ports:
     - name: dashboard
-      port: 443
+      port: 4791
       targetPort: dashboard
       protocol: TCP
 ---

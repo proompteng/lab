@@ -35,17 +35,37 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: openresearch
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-colab-mcp-gateway
+              app.kubernetes.io/instance: agents
+      ports:
+        - {port: 8080, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-shell
+              app.kubernetes.io/instance: agents
+              app.kubernetes.io/component: agents-shell
+      ports:
+        - {port: 8080, protocol: TCP}
   ingress:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: tailscale
+              kubernetes.io/metadata.name: traefik
           podSelector:
             matchLabels:
-              tailscale.com/managed: "true"
-              tailscale.com/parent-resource: openresearch
-              tailscale.com/parent-resource-ns: openresearch
-              tailscale.com/parent-resource-type: svc
+              app.kubernetes.io/name: traefik
+              app.kubernetes.io/instance: traefik-traefik
       ports:
         - {port: 4791, protocol: TCP}

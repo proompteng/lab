@@ -4,8 +4,14 @@ import { makeJevDefinition, type JevDecisionEvidence } from './jev/decision'
 import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
-import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, type JevProtocol } from './jev/protocol'
-import { isJevProtocolV52 } from './jev/protocol-features'
+import {
+  candidateJevProtocolV59Document,
+  decodeJevProtocol,
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  type JevProtocol,
+} from './jev/protocol'
+import { isJevProtocolV52OrNewer } from './jev/protocol-features'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
 import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
@@ -36,7 +42,7 @@ export const loadIntradayAlphaV4Policy = () =>
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
 export const activeStrategyBehaviorHash = jevBehaviorHash
-export const loadActiveStrategyProtocol = loadSharedJevProtocol
+export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV59Document)
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<
@@ -73,4 +79,9 @@ export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol =
 }
 
 export const supportsConcurrentDisjointPositions = (runtime: StrategyRuntime): boolean =>
-  isIntradayAlphaRuntime(runtime) || isJevProtocolV52(strategyTradingProtocol(runtime))
+  isIntradayAlphaRuntime(runtime) || isJevProtocolV52OrNewer(strategyTradingProtocol(runtime))
+
+export const maximumConcurrentCycles = (runtime: StrategyRuntime): number => {
+  if (!supportsConcurrentDisjointPositions(runtime)) return 1
+  return isIntradayAlphaRuntime(runtime) ? Number.POSITIVE_INFINITY : strategyTradingProtocol(runtime).maximumPositions
+}

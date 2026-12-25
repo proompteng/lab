@@ -6,6 +6,7 @@ import { verifyProtectionGroup } from '../../../broker/alpaca/protection-group'
 import { orderObservation } from '../../../broker/observations'
 import { makeBrokerEventInterpreter } from '../../../db/execution-store/broker-events'
 import { strictParseOptions, UtcInstantSchema } from '../../../schemas'
+import { parseUtcMillis } from '../../../time'
 import { isStopProtection, NativeProtectionSchema } from '../../contracts'
 import type { WriterFenceService } from '../../writer-fence'
 import { storeError } from '../decisions'
@@ -35,9 +36,13 @@ export const retainMutationOrder = (
     // A known acceptance can precede the provider's first versioned order observation. Keep the acknowledgement
     // durable, while canonical reconciliation owns any group whose actual provider version is still absent.
     if (order.updatedAt === undefined || responseChildren.some((child) => child.updatedAt === undefined)) return
+    const orderObservedMs = parseUtcMillis(order.observedAt)
+    const evidenceObservedMs = parseUtcMillis(evidence.observedAt)
     if (
       !Schema.is(UtcInstantSchema)(order.observedAt) ||
-      Date.parse(order.observedAt) > Date.parse(evidence.observedAt) ||
+      orderObservedMs === undefined ||
+      evidenceObservedMs === undefined ||
+      orderObservedMs > evidenceObservedMs ||
       responseChildren.some((child) => child.observedAt !== order.observedAt)
     )
       return yield* invalid('mutation order observation must precede completion and share its nested response clock')

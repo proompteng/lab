@@ -3,6 +3,7 @@ import { Context, Data, type Effect, Option, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { parseUtcMillis } from '../time'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import type { PreparedChartRequest } from './chart-questions'
 import {
@@ -11,7 +12,7 @@ import {
   type StagedDispatchClaim,
   type StagedTerminalReceipt,
   type BaseStartEvidence,
-} from './staged-checkpoint'
+} from './staged-checkpoint-schema'
 import { type ChartAssessments, type ChartAssessmentsMaterial } from './chart-assessments'
 import { assessPreparedChart, makeInitialChartStageRequest } from './staged-chart-questions'
 import type { JevInference } from './client'
@@ -30,13 +31,16 @@ import {
 } from './entry-inference-input'
 import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
-import { makeCompositeEntryJudgmentRequest } from './composite-questions'
+import { evaluateCompositeProposalStructure, makeCompositeEntryJudgmentRequest } from './composite-questions'
 import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
+  isJevProtocolV54OrNewer,
   usesTimedAlphaFilter,
+  usesXenonJevSystemOneFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
@@ -77,6 +81,24 @@ type HandoffDispositionFor<A extends ChartAssessmentsMaterial> =
 
 type HandoffDisposition = HandoffDispositionFor<ChartAssessments>
 
+export type XenonV59HandoffDisposition =
+  | { readonly status: 'SOURCE_INFEASIBLE' }
+  | {
+      readonly status: 'READY'
+      readonly jevRequest: JevRequest
+      readonly jevRequestHash: string
+    }
+
+export interface XenonV59EntryHandoff {
+  readonly schemaVersion: 'bayn.entry-handoff.v6'
+  readonly requestId: string
+  readonly inputHash: string
+  readonly visualRequestHash: string
+  readonly recordedAt: string
+  readonly disposition: XenonV59HandoffDisposition
+  readonly handoffHash: string
+}
+
 export interface CurrentEntryHandoff {
   readonly schemaVersion: 'bayn.entry-handoff.v5'
   readonly requestId: string
@@ -87,22 +109,25 @@ export interface CurrentEntryHandoff {
   readonly handoffHash: string
 }
 export type EntryHandoff =
+  | XenonV59EntryHandoff
   | CurrentEntryHandoff
   | (Omit<CurrentEntryHandoff, 'schemaVersion'> & {
       readonly schemaVersion: 'bayn.entry-handoff.v4'
       readonly baseStart: BaseStartEvidence
     })
 
-export type EntryHandoffMaterial = Omit<EntryHandoff, 'disposition' | 'schemaVersion' | 'baseStart'> & {
-  readonly schemaVersion:
-    | 'bayn.entry-handoff.v1'
-    | 'bayn.entry-handoff.v2'
-    | 'bayn.entry-handoff.v3'
-    | 'bayn.entry-handoff.v4'
-    | 'bayn.entry-handoff.v5'
-  readonly disposition: HandoffDispositionFor<ChartAssessmentsMaterial>
-  readonly baseStart?: BaseStartEvidence
-}
+export type EntryHandoffMaterial =
+  | XenonV59EntryHandoff
+  | (Omit<CurrentEntryHandoff, 'disposition' | 'schemaVersion'> & {
+      readonly schemaVersion:
+        | 'bayn.entry-handoff.v1'
+        | 'bayn.entry-handoff.v2'
+        | 'bayn.entry-handoff.v3'
+        | 'bayn.entry-handoff.v4'
+        | 'bayn.entry-handoff.v5'
+      readonly disposition: HandoffDispositionFor<ChartAssessmentsMaterial>
+      readonly baseStart?: BaseStartEvidence
+    })
 
 export type VisualTransition = {
   readonly terminal: StagedTerminalReceipt
@@ -136,14 +161,19 @@ export interface EntryInferenceClaim {
 export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
   Result.gen(function* () {
     const prepared = yield* prepareEntryInferenceInput(claim.input)
-    const observed = Date.parse(claim.observedAt)
-    const expires = Date.parse(claim.expiresAt)
-    const started = Date.parse(claim.claimedAt)
+    const observed = parseUtcMillis(claim.observedAt)
+    const expires = parseUtcMillis(claim.expiresAt)
+    const started = parseUtcMillis(claim.claimedAt)
+    const windowEnd = parseUtcMillis(prepared.input.chartSource.windowEndAt)
     if (
-      ![observed, expires, started].every(Number.isSafeInteger) ||
+      observed === undefined ||
+      expires === undefined ||
+      started === undefined ||
+      windowEnd === undefined ||
+      ![observed, expires, started, windowEnd].every(Number.isSafeInteger) ||
       started < observed ||
       started >= expires ||
-      Date.parse(prepared.input.chartSource.windowEndAt) > observed ||
+      windowEnd > observed ||
       expires - observed !== prepared.input.protocol.inferenceValidityMs
     )
       return yield* Result.fail(
@@ -153,6 +183,24 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     const chart = yield* makeNativeChartEvidence(prepared.input.chartSource)
+    if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+      const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
+      return {
+        claim,
+        prepared,
+        chart,
+        visualRequest: null,
+        visualClaim: null,
+        xenonPrepared,
+        sourceFeasibility: {
+          feasible: true,
+          reason: EntrySourceFeasibilityReason.Feasible,
+          supportBarCount: prepared.input.chartSource.bars.length,
+          resistanceBarCount: prepared.input.chartSource.bars.length,
+          baseWindowCount: 1,
+        },
+      }
+    }
     const visualRequest = yield* makeInitialChartStageRequest({
       chart,
       protocol: prepared.input.protocol,
@@ -171,7 +219,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           expiresAt: claim.expiresAt,
         })
       : null
-    return { claim, prepared, chart, visualRequest, visualClaim, sourceFeasibility }
+    return { claim, prepared, chart, visualRequest, visualClaim, xenonPrepared: null, sourceFeasibility }
   })
 
 export class EntryInferenceError extends Data.TaggedError('EntryInferenceError')<{
@@ -179,6 +227,9 @@ export class EntryInferenceError extends Data.TaggedError('EntryInferenceError')
   readonly category: 'INPUT' | 'DEADLINE' | 'EXISTING_HANDOFF'
   readonly cause?: unknown
 }> {}
+
+const decodeMacroContext = Schema.decodeUnknownResult(MacroContextSchema)
+const decodeSessionObservedAt = Schema.decodeUnknownOption(Schema.Struct({ observedAt: Schema.String }))
 
 export type EntryInferenceCompletion = {
   readonly handoff: EntryHandoff
@@ -235,7 +286,7 @@ export const evaluateEntrySourceFeasibility = (
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
     const macro = hasCompositeEntryProtocol(input.protocol)
-      ? yield* Schema.decodeUnknownResult(MacroContextSchema)(input.numericalState?.['macro'])
+      ? yield* decodeMacroContext(input.numericalState?.['macro'])
       : undefined
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
@@ -345,9 +396,7 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
     const observedAt = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Schema.Struct({ observedAt: Schema.String }))(input.numericalState['session']).pipe(
-        Option.map((session) => session.observedAt),
-      ),
+      decodeSessionObservedAt(input.numericalState['session']).pipe(Option.map((session) => session.observedAt)),
     )
     const cooldownSides = hasPostStopCooldownProtocol(input.protocol) ? (input.funding.postStopCooldownSides ?? []) : []
     const longBlocked = cooldownSides.includes('LONG')
@@ -410,7 +459,34 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
               : {}),
           })
         : []
-    const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }
+    const combinedProposals = [...evaluation.proposals, ...shortProposals]
+    let proposalsForStage2: readonly NativeEntryProposal[] = combinedProposals
+    let rejectionsForStage2 = evaluation.rejections
+    if (composite !== undefined && isJevProtocolV54OrNewer(input.protocol) && combinedProposals.length > 0) {
+      const kept: NativeEntryProposal[] = []
+      const extraRejections: { readonly setup: EntrySetup; readonly reason: ProposalRejection }[] = []
+      for (const proposal of combinedProposals) {
+        const structure = yield* evaluateCompositeProposalStructure(
+          chart,
+          proposal,
+          composite.candidate.priceWindow.expectedBarCount,
+        )
+        if (structure.structurallyValid) {
+          kept.push(proposal)
+        } else if (isLongEntryProposal(proposal)) {
+          extraRejections.push({
+            setup: proposal.source.setup,
+            reason:
+              !structure.stopBeyondStructure || structure.stopTouchedSinceStructure
+                ? ProposalRejection.InvalidPrices
+                : ProposalRejection.IncoherentStructure,
+          })
+        }
+      }
+      proposalsForStage2 = kept
+      rejectionsForStage2 = [...evaluation.rejections, ...extraRejections]
+    }
+    const nativeEvaluation = { ...evaluation, proposals: proposalsForStage2, rejections: rejectionsForStage2 }
     const requestInput = {
       model: input.protocol.model,
       numericalState: input.numericalState,

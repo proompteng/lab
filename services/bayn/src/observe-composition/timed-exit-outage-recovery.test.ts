@@ -12,6 +12,7 @@ import {
 } from '../broker/alpaca/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import {
@@ -24,6 +25,11 @@ import {
 } from '../db/execution-store/contract'
 import type { ExecutionCycleClosure, ExecutionCycleClosureStoreShape } from '../db/execution-cycle-closure'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
+import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
+import { bindCycleExecutionSession } from '../execution-session'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import {
   Authority,
   IntentState,
@@ -63,7 +69,7 @@ import {
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import type { ReconciliationPassResult } from '../reconciler'
 import { strictParseOptions } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
@@ -1626,6 +1632,192 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     // 3. Even v52 fails closed when an unknown non-universe symbol is held.
     const nonUniverseResult = await runWith(v52Document, 'ZZZ', decodedV52)
     expect(nonUniverseResult._tag).toBe('Failure')
+
+    // 4. recoverBoundExecutionContext matches v52's 240m executionModel (and rejects legacy v50's 5m model)
+    const v52ExecPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
+    if (v52ExecPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+      throw new Error('Expected v3 cycle execution policy')
+    }
+    const v52BoundCycle: AutonomousCycle = {
+      ...f.baseCycle,
+      identity: {
+        ...f.baseCycle.identity,
+        executionPolicy: v52ExecPolicy,
+      },
+    }
+    const v52RecoveryDoc = {
+      ...(f.document as Record<string, unknown>),
+      bindings: { policyHash: Result.getOrThrow(canonicalHashV1Result(policy)) },
+    } as never
+    const legacyMismatch = await Effect.runPromise(
+      Effect.result(executionCycleModule.recoverBoundExecutionContext(policy, v52BoundCycle, v52RecoveryDoc)),
+    )
+    expect(legacyMismatch._tag).toBe('Failure')
+    const v52Recovered = await Effect.runPromise(
+      Effect.result(
+        executionCycleModule.recoverBoundExecutionContext(
+          policy,
+          v52BoundCycle,
+          v52RecoveryDoc,
+          undefined,
+          decodedV52.executionModel,
+        ),
+      ),
+    )
+    expect(v52Recovered._tag).toBe('Success')
+    if (v52Recovered._tag === 'Success') {
+      expect(v52Recovered.success.preparation.executionModel).toEqual(decodedV52.executionModel)
+    }
+  })
+
+  test('v52 standalone 20 bps STOP_LIMIT protection passes risk evaluation while out-of-policy collars fail closed', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const nowAt = utcInstantFromEpochMillis(Date.parse(entryFillAt) + 5_000)
+    const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+    const baseRecon = makeReconciliationAt(entryFillAt)
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: f.baseCycle,
+        executionSessionDate: f.baseCycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: f.native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryFillAt,
+          contentHash: baseRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const { unknownOrderCount: _unknownOrderCount, ...baseRiskBrokerState } = baseRecon.brokerState
+    const baseDocument = f.document as unknown as {
+      readonly strategyDecision: {
+        readonly exitPolicy: { readonly plans: Record<string, { readonly levels: Record<string, unknown> }> }
+      }
+    } & Record<string, unknown>
+    const runArmWithCollar = async (stopLimitPriceMicros: string) => {
+      const target = baseDocument.strategyDecision
+      const plan = target.exitPolicy.plans['AAPL']!
+      const stopPriceMicros = String(plan.levels['stopPriceMicros'])
+      const v52Doc = {
+        ...baseDocument,
+        bindings: {
+          strategyDecisionHash: f.entryDecisionHash,
+          policyHash,
+        },
+        executionSession,
+        deltaRisk: [
+          {
+            facts: {
+              state: {
+                schemaVersion: legacyRiskStateSchemaVersion,
+                ...baseRiskBrokerState,
+                executionSession,
+              },
+            },
+          },
+        ],
+        strategyDecision: {
+          ...target,
+          exitPolicy: {
+            ...target.exitPolicy,
+            plans: {
+              ...target.exitPolicy.plans,
+              AAPL: {
+                ...plan,
+                levels: {
+                  ...plan.levels,
+                  stopPriceMicros,
+                  stopLimitPriceMicros,
+                },
+              },
+            },
+          },
+        },
+      } as unknown as typeof f.document
+      // Residual fractional position with zero active protection orders forces standalone STOP_LIMIT arming
+      // (non-whole shares cannot arm OCO).
+      const recon = makeReconciliationAt(nowAt, {
+        positions: [{ ...makePosition(nowAt), quantityAtoms: '500000000' }],
+        orders: [{ ...f.entryOrder, observedAt: nowAt }],
+      })
+      const portfolio = f.makePortfolio(recon, {
+        armed: false,
+        exitRequestedAt: null,
+        disposalQty: String(BigInt(qtyAtoms) - 500_000_000n),
+      })
+      let committed = 0
+      const armMarketData: IntradayMarketDataService = {
+        check: Effect.void,
+        verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+        loadSnapshot: (query) =>
+          Effect.succeed(
+            streamingFixtureFromRaw(
+              makeIntradayMomentumTestSnapshot(decodedV52, { ...query, archiveWatermarks: [] }, { AAPL: 0.05 }),
+              query,
+            ).snapshot,
+          ),
+      }
+      const res = await Effect.runPromise(
+        Effect.result(
+          TestClock.setTime(Date.parse(nowAt)).pipe(
+            Effect.andThen(
+              advancePositionProtection({
+                input: makeDriverInput(armMarketData),
+                cycle: f.baseCycle,
+                document: v52Doc,
+                protocol: decodedV52,
+                policy,
+                reconciliation: recon,
+                capability: {
+                  _tag: 'Mutation',
+                  executionProgram: makeTestProgram({}),
+                },
+                closeDue: false,
+                closeExpiresAt: f.baseCycle.window.executionCloseAt,
+              }),
+            ),
+            withFixtureIntentStore({
+              read: () => Effect.succeed(Option.some(f.storedEntry)),
+              protectionForCycle: () => Effect.succeed([]),
+              commitClosing: (planned, risk) =>
+                Effect.sync(() => {
+                  committed += 1
+                  return {
+                    record: {
+                      intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                      decision: risk,
+                      stateVersion: 1,
+                      updatedAt: nowAt,
+                    },
+                    deduplicated: false,
+                  }
+                }),
+            }),
+            withFixtureMutationStore({
+              latest: () => Effect.as(Effect.void, undefined),
+            }),
+            Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+      )
+      return { res, committed }
+    }
+
+    const baseStop = BigInt(String(baseDocument.strategyDecision.exitPolicy.plans['AAPL']!.levels['stopPriceMicros']))
+    const twentyBpLimit = quantizeInstrumentPriceMicros('AAPL', (baseStop * 9_980n + 9_999n) / 10_000n, 'UP').toString()
+    const fiftyBpLimit = quantizeInstrumentPriceMicros('AAPL', (baseStop * 9_950n) / 10_000n, 'DOWN').toString()
+
+    const allowed = await runArmWithCollar(twentyBpLimit)
+    expect(allowed.res._tag).toBe('Success')
+    expect(allowed.committed).toBe(1)
+
+    const blocked = await runArmWithCollar(fiftyBpLimit)
+    expect(blocked.res._tag).toBe('Failure')
+    if (Result.isFailure(blocked.res)) {
+      expect(blocked.res.failure.message).toContain('ADVERSE_SLIPPAGE_EXCEEDED')
+    }
+    expect(blocked.committed).toBe(0)
   })
 
   test('retry after durable cancel acceptance awaits publication without duplicate broker cancel', async () => {
@@ -2360,5 +2552,142 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       recoveredAfterDeadline: true,
       deadlineOverrunMs: 6_000,
     })
+  })
+
+  test('tracks timed-exit missed windows independently per cycleId across concurrent held cycles', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    const logs = makeLogCapture()
+    const restrictions: string[] = []
+    const cycleA = f.baseCycle
+    const cycleB = {
+      ...f.baseCycle,
+      identity: { ...f.baseCycle.identity, cycleId: 'b'.repeat(64) },
+    }
+    let unavailable = false
+    let currentAt = utcInstantFromEpochMillis(exitWindowMs - 5_000)
+    let passCalls = 0
+
+    const passSpy = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+      Effect.sync(() => {
+        passCalls += 1
+        const activeCycle = passCalls === 1 || passCalls === 3 ? cycleA : cycleB
+        return {
+          outcome: 'RECOVERED' as const,
+          action: 'WAITING' as const,
+          waitReason: 'JEV_POSITION_HELD' as const,
+          observedAt: currentAt,
+          cycle: activeCycle,
+          maximumHoldCycleId: activeCycle.identity.cycleId,
+          maximumHoldDueAt: f.maximumHoldDueAt,
+          ...(f.schedule.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: f.schedule.maximumHoldExitAt }),
+          maximumHoldEvaluatedAt: currentAt,
+        }
+      }),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const driver = yield* Effect.fromResult(
+            makeRecoveryFirstCycleDriver(
+              makeDriverInput(noMarketData),
+              { cycleBindingId: generationHash, recordPass: () => Effect.void },
+              makePreparation(),
+              policy,
+              { _tag: 'Mutation', executionProgram: makeTestProgram() },
+              () => Effect.die(new Error('unexpected buildDecision')),
+              'mutation autonomous cycle loop',
+            ),
+          ).pipe(Effect.flatten)
+
+          // Observe cycle A, then cycle B before exit window opens.
+          yield* driver.advance
+          currentAt = utcInstantFromEpochMillis(exitWindowMs - 4_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          yield* driver.advance
+
+          // Outage hits during exit window: BOTH cycle A and cycle B log missed-window ONCE each.
+          unavailable = true
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 2_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          yield* driver.advance
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 4_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          yield* driver.advance
+
+          // Recovery on cycle A emits recovery for A without clobbering B's recovery log.
+          unavailable = false
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 6_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          yield* driver.advance
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 7_000)
+          yield* TestClock.setTime(Date.parse(currentAt))
+          yield* driver.advance
+        }).pipe(
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => currentAt,
+              (at) =>
+                unavailable
+                  ? Effect.fail(
+                      new BrokerReadError({
+                        operation: 'preflight',
+                        kind: BrokerReadErrorKind.Timeout,
+                        retryable: true,
+                        message: 'no admissible cut',
+                        observationFailure: 'NO_ADMISSIBLE_CUT',
+                      }),
+                    )
+                  : Effect.succeed({
+                      value: makeBrokerAccount(at),
+                      evidence: {
+                        requestId: `req-${at}`,
+                        status: 200,
+                        contentHash: Result.getOrThrow(canonicalHashV1Result(at)),
+                        observedAt: at,
+                      },
+                    }),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [cycleA, cycleB]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              (at) => Effect.succeed(makeReconciliationAt(at)),
+              (reason) => restrictions.push(reason),
+            )(() => currentAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          withFixtureIntentStore({}),
+          withFixtureMutationStore({}),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.die(new Error('unexpected JevPositionStore.read')),
+          }),
+          Effect.provide(logs.layer),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+    } finally {
+      passSpy.mockRestore()
+    }
+
+    const windowMisses = logs.entries.filter(
+      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+    )
+    const recoveries = logs.entries.filter(
+      (e) => e.message === 'Jev timed exit observation recovered after missed window',
+    )
+    expect(windowMisses.map((e) => e.annotations['cycleId']).sort()).toEqual(
+      [cycleA.identity.cycleId, cycleB.identity.cycleId].sort(),
+    )
+    expect(recoveries.map((e) => e.annotations['cycleId']).sort()).toEqual(
+      [cycleA.identity.cycleId, cycleB.identity.cycleId].sort(),
+    )
+    expect(restrictions).toEqual([])
   })
 })

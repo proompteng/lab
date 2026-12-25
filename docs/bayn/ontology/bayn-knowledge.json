@@ -11,21 +11,6 @@
       ]
     },
     {
-      "name": "F4",
-      "description": "Frozen Wave 5C macro ETF ensemble: blend desired allocations 50% F1 inverse-vol (RV20, 10% reference vol), 25% F2 (HYG/LQD primary, EMA100, 10-session weight smoothing), and 25% F3 (both RV compression ratios, 50% cut). Review every 42 sessions; the Wave 5C standalone representative stayed below 0.91 times one-way turnover per year in each split. Research comparator, not capital authority.",
-      "sources": ["https://github.com/proompteng/lab/pull/16379", "https://github.com/proompteng/lab/pull/16391"]
-    },
-    {
-      "name": "F2",
-      "description": "Frozen Wave 5C credit and defensive ETF selector: HYG/IEF primary and HYG/LQD secondary, weighted credit votes 2:1 above the 100-session EMA; 10-session EMA target smoothing and 42-session review. Remaining weight selects an eligible positively trending haven or stays idle. At 10 bp round trip the SHY-idle Holdout beat SHY by 61.34 percentage points and traded 2.20 times one-way per year. Research comparator.",
-      "sources": ["https://github.com/proompteng/lab/pull/16379"]
-    },
-    {
-      "name": "O1",
-      "description": "Frozen Wave 5D research canary: panel A EEM/HYG/IEF/TLT breadth, top 3 offense and top 2 defense, with inverse-vol offense weights; combine with long-only 8%-target TSMOM and 63-session macro EMA by equal ex-ante risk contribution. The registered ensemble reviews every 21 sessions with a 5-percentage-point drift band after 252 returns. The later shadow runner uses a separate 10-point band. No live grant.",
-      "sources": ["https://github.com/proompteng/lab/pull/16376", "https://github.com/proompteng/lab/pull/16388"]
-    },
-    {
       "name": "OCO",
       "description": "One-Cancels-the-Other: one linked protective stop-limit and one profit-taking limit. A filled leg cancels its sibling; any partial or uncertain outcome still needs exact broker reconciliation. The v2.1 stop-limit collar is max(50 bp, 0.25 times ATR14 in bp), capped at 150 bp. A trigger is not proof of fill.",
       "sources": [
@@ -121,14 +106,6 @@
       ]
     },
     {
-      "name": "MacroV3",
-      "description": "Macro V3 is the cash-only F4 and O1 portfolio. Its research replay preserves F4 review dates, reviews O1 every 42 sessions, discounts positive variance overlap, uses a 7% volatility target and a 12 percentage point drift band, and parks residual capital in SHY. Historical results do not confer live authority.",
-      "sources": [
-        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/tools/multi-account-daily-sleeves/cash-v3-targets.ts",
-        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/tools/multi-account-daily-sleeves/walk-forward-v3.ts"
-      ]
-    },
-    {
       "name": "PassiveNBBO",
       "description": "PASSIVE_NBBO is stepped passive execution at the national best bid and offer. It uses depth-weighted microprice, spread guards, minimum dwell, and marketable escalation before the close deadline. Replay fill savings are not observed live slippage.",
       "sources": [
@@ -148,7 +125,7 @@
     },
     {
       "name": "ResearchExperiment",
-      "description": "Structured Bayn alpha research record persisted in PostgreSQL public.research_experiments rather than a Git-contended JSONL file. Stores experiment identity, hypothesis, universe, compute target, CPCV PBO, DSR, correlations vs B0 and Macro V3, verdict (PROMOTED, NO_PROMOTION, or RUNNING), cost surface JSONB, git commit, and content-addressed S3 artifact URI and SHA-256.",
+      "description": "Structured Bayn alpha research record persisted in PostgreSQL public.research_experiments rather than a Git-contended JSONL file. Stores experiment identity, hypothesis, universe, compute target, CPCV PBO, DSR, correlation vs B0 (plus the immutable nullable legacy corr_vs_macro_v3 column), verdict (PROMOTED, NO_PROMOTION, or RUNNING), cost surface JSONB, git commit, and content-addressed S3 artifact URI and SHA-256.",
       "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ],

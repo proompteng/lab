@@ -1,4 +1,4 @@
-import { mean, quantile } from './midday-research-statistics'
+import { mean, quantile, sum } from './research-lib/statistics'
 
 export const baskets = {
   B0: ['QQQ', 'SMH'],
@@ -435,4 +435,35 @@ export const createReplay = (day: Prepared) => {
     }
     return { base, slope, trades, unresolved, missingEntries, missingHeld, grossUpperBound }
   }
+}
+
+export const base: Trial = {
+  id: 'B0/30/1.4/opposite_band/inverse_vol_parity',
+  basket: 'B0',
+  minutes: 30,
+  band: 1.4,
+  exit: 'opposite_band',
+  sizing: 'inverse_vol_parity',
+}
+
+const baselineBpGrid = [2, 5] as const
+// Wave 6A #16387, selected B0, official zero-cash results (cents).
+const baselineReference = {
+  train: [33107.45, 14806.0],
+  validation: [29982.77, 23345.9],
+  holdout: [40443.36, 31628.26],
+  full: [103533.58, 69780.16],
+} as const
+
+export const verifyBaseline = (rows: readonly Ledger[], window: keyof typeof baselineReference) => {
+  const expected = baselineReference[window]
+  const observed = baselineBpGrid.map((bp) => {
+    const values = rows.map((row) => netAt(row, bp))
+    return values.every((value): value is number => value !== null) ? sum(values) : null
+  })
+  if (observed.some((value, i) => value === null || Math.round(value * 100) !== Math.round(expected[i] * 100)))
+    throw new Error(
+      `Wave 6A baseline mismatch (${window}): expected ${expected.join('/')} USD, got ${observed.join('/')}`,
+    )
+  return { expectedUsd: expected, observedUsd: observed }
 }

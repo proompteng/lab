@@ -20,16 +20,16 @@ enum Format {
 const paths = Schema.optionalKey(Schema.Array(StrictNonEmptyStringSchema))
 const Options = Schema.Struct({
   audit: paths,
-  'sleeve-receipts': paths,
+  'settlement-receipts': paths,
   'sip-evidence': paths,
   policy: Schema.optionalKey(StrictNonEmptyStringSchema),
   format: Schema.Enum(Format),
 })
 const usage = [
   'Usage: bun services/bayn/tools/reports/live-graduation/evaluate-live-graduation.ts',
-  '  --audit <audit.json> ... --sleeve-receipts <portfolio-or-settlement.json> ...',
+  '  --audit <audit.json> ... --settlement-receipts <settlement.json> ...',
   '  --policy <policy.json> [--sip-evidence <parity.json> ...] [--format json|markdown]',
-  '  Repeat the flag for each audit, sleeve receipt, or SIP report.',
+  '  Repeat the flag for each audit, settlement receipt, or SIP report.',
 ].join('\n')
 
 const parseOptions = (args: readonly string[]) =>
@@ -41,7 +41,7 @@ const parseOptions = (args: readonly string[]) =>
           args: [...args],
           options: {
             audit: multiple,
-            'sleeve-receipts': multiple,
+            'settlement-receipts': multiple,
             'sip-evidence': multiple,
             policy: { type: 'string' },
             format: { type: 'string', default: Format.Json },
@@ -72,11 +72,14 @@ export const runLiveGraduation = Effect.fn('bayn.live-graduation.run')(function*
         .pipe(Effect.mapError((cause) => graduationInputError(`Cannot read ${flag} (input #${i + 1})`, cause))),
     )
   const audits = yield* read(options.audit ?? [], '--audit')
-  const sleeveReceipts = yield* read(options['sleeve-receipts'] ?? [], '--sleeve-receipts')
+  const settlementReceipts = yield* read(options['settlement-receipts'] ?? [], '--settlement-receipts')
   const sipEvidence = yield* read(options['sip-evidence'] ?? [], '--sip-evidence')
   const [policy] = yield* read(options.policy === undefined ? [] : [options.policy], '--policy')
   const report = yield* Effect.fromResult(
-    evaluateLiveGraduation({ audits, sleeveReceipts, sipEvidence, ...(policy === undefined ? {} : { policy }) }, now),
+    evaluateLiveGraduation(
+      { audits, settlementReceipts, sipEvidence, ...(policy === undefined ? {} : { policy }) },
+      now,
+    ),
   )
   yield* Console.log(
     options.format === Format.Json ? JSON.stringify(report, null, 2) : renderGraduationMarkdown(report),

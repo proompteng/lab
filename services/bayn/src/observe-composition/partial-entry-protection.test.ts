@@ -1,3 +1,4 @@
+import { Schema } from 'effect'
 import { describe, expect, test } from 'bun:test'
 import { Effect, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -50,17 +51,34 @@ import { decideRecoverySuccess } from '../execution/coordinator-decisions'
 import type { StoredIntent } from '../execution/intents/domain'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import { canonicalHashV1Result } from '../hash'
+import { DecisionConstruction } from '../decision-construction'
+import { bindCycleExecutionSession } from '../execution-session'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
+import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
+import { planExecutionIntent } from '../execution/intents/domain'
 import { JevExitReason } from '../jev/exit'
+import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPositionStore, JevPurpose, decodeJevPortfolio } from '../jev/portfolio'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { decidePositionProtection } from '../execution/position-protection'
 import { isIntradayAlphaExitPlan } from '../strategy/funded-exit-plan'
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import { nativeAlphaDecisionFixture } from '../strategy/intraday-alpha/alpha-decision.test-support'
+import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
+import { TimeInForce } from '../execution/contracts'
+import type { Policy } from '../risk'
+import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ensureExecutionCycleClosure } from './execution-cycle'
 import { decideExecutionIntentTerminalDisposition, decideExecutionPhaseCompletion } from './mutation-decisions'
 import {
   prepareExpiredEntryCancellation,
@@ -2249,5 +2267,1027 @@ describe('partial-entry recovery, protection and bracket evidence end-to-end', (
     })
     expect(pendingCancelDue.outcome._tag).toBe('PostMutationReconciliation')
     expect(pendingCancelCalls).toEqual([`${entryIntent.intentId}:${pendingCancelDue.fixture.profit.brokerOrderId}`])
+  })
+})
+
+describe('pure intraday Jev v7 partial-fill protection re-arm', () => {
+  const buildJevV7Fixture = async (params: {
+    readonly symbol: 'INTC' | 'NFLX'
+    readonly short: boolean
+    readonly totalShares: number
+    readonly partialShares: bigint
+  }) => {
+    const { symbol, short, totalShares, partialShares } = params
+    const accountId = short ? 'jev-v7-intc-short-acct' : 'jev-v7-nflx-long-acct'
+    const entryAt = '2026-09-04T14:30:32.000Z'
+    const baseAt = utcInstantFromEpochMillis(Date.parse(entryAt) + 11_000)
+    const native = nativeJevFixture(JevPurpose.Manage, entryAt, accountId)
+    const shortOpening = short ? Result.getOrThrow(shortNativeEntryFixture(accountId)) : undefined
+    const basePlan = short
+      ? shortOpening?.decision.exitPolicy.plans['AAPL']
+      : native.portfolio.purpose === JevPurpose.Manage
+        ? native.portfolio.exitPolicy.plans['AAPL']
+        : undefined
+    if (basePlan === undefined) throw new Error('Expected base Jev exit plan')
+    const maxQtyAtoms = (BigInt(totalShares) * quantityScale).toString()
+    const plan = {
+      ...basePlan,
+      maximumQuantityAtoms: maxQtyAtoms,
+      levels: { ...basePlan.levels, symbol },
+    }
+    const entryPriceMicros = short
+      ? (plan.levels as { readonly minimumEntryPriceMicros: string }).minimumEntryPriceMicros
+      : (plan.levels as { readonly maximumEntryPriceMicros: string }).maximumEntryPriceMicros
+    const entryNotionalMicros = (BigInt(totalShares) * BigInt(entryPriceMicros)).toString()
+    const basePolicy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, native.protocol.universe))
+    const policy: Policy = {
+      ...basePolicy,
+      maxOrderNotionalMicros: '250000000000',
+      maxSymbolExposureMicros: '250000000000',
+      maxGrossExposureMicros: '250000000000',
+      maxNetExposureMicros: '250000000000',
+      ...(basePolicy.maxDailyTradedNotionalMicros === null
+        ? { maxDailyTradedNotionalMicros: null }
+        : { maxDailyTradedNotionalMicros: '500000000000' }),
+    } as Policy
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const generationHash = native.draft.identity.qualificationRunId
+    const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(native.protocol.executionModel))
+    const entryDecisionHash = Result.getOrThrow(
+      canonicalHashV1Result({ symbol, short, totalShares, partialShares: partialShares.toString() }),
+    )
+    const cycle: AutonomousCycle = Schema.decodeUnknownSync(AutonomousCycleSchema)({
+      ...native.draft,
+      identity: { ...native.draft.identity, accountId, executionPolicy },
+      window: {
+        ...native.draft.window,
+        executionCloseAt: '2026-09-04T20:00:00.000Z',
+      },
+      bindings: {
+        snapshotId: native.snapshot.manifest.snapshotId,
+        decisionHash: entryDecisionHash,
+      },
+      state: CycleState.Active,
+      stateVersion: 1,
+      createdAt: entryAt,
+      updatedAt: baseAt,
+    })
+    const makeRecon = (observedAt: string, positions: readonly Position[], orders: readonly Order[]) => {
+      const account = {
+        ...native.portfolio.brokerState.account,
+        accountId,
+        cashMicros: '500000000000',
+        equityMicros: '500000000000',
+        buyingPowerMicros: '500000000000',
+        observedAt,
+      }
+      const accountingHash = 'e'.repeat(64)
+      const sortedOrders = orders.toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
+      const stateHash = Result.getOrThrow(
+        reconciledStateHash({
+          account,
+          positions,
+          positionsObservedAt: observedAt,
+          orders: sortedOrders,
+          ordersObservedAt: observedAt,
+          accountingHash,
+        }),
+      )
+      const reconciliation = {
+        schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+        reconciliationId: Result.getOrThrow(canonicalHashV1Result({ observedAt, stateHash })),
+        accountId,
+        expectedHash: stateHash,
+        observedHash: stateHash,
+        contentHash: Result.getOrThrow(canonicalHashV1Result({ stateHash, observedAt })),
+        status: ReconciliationStatus.Exact,
+        discrepancies: [],
+        reconciledAt: observedAt,
+      }
+      return {
+        report: {
+          schemaVersion: 'bayn.paper-reconciliation-report.v1' as const,
+          reconciliation,
+          metrics: { accountingExact: true, orderCount: sortedOrders.length, fillCount: 0, discrepancyCount: 0 },
+        },
+        brokerState: {
+          account,
+          positions,
+          positionsObservedAt: observedAt,
+          orders: sortedOrders,
+          ordersObservedAt: observedAt,
+          reconciliation,
+          accountingHash,
+          unknownOrderCount: 0,
+        },
+        riskContext: {
+          tradingDate: cycle.identity.executionSessionDate,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: '500000000000',
+          peakEquityMicros: '500000000000',
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1' as const,
+            generationHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+          authorityObservedAt: observedAt,
+        },
+      } as unknown as ReconciliationPassResult
+    }
+    const baseRecon = makeRecon(entryAt, [], [])
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle,
+        executionSessionDate: cycle.identity.executionSessionDate,
+        calendar: native.snapshot.manifest.calendar,
+        executionModel: native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryAt,
+          contentHash: baseRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const entryProtection = short
+      ? ({
+          _tag: 'EquityShortBracket',
+          stopPriceMicros: plan.levels.stopPriceMicros,
+          stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+        } as const)
+      : ({
+          _tag: 'Bracket',
+          stopPriceMicros: plan.levels.stopPriceMicros,
+          stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+        } as const)
+    const entryIntent = await Effect.runPromise(
+      planExecutionIntent(
+        {
+          schemaVersion: 'bayn.intent-plan.v3',
+          strategyName: 'jev',
+          cycleId: cycle.identity.cycleId,
+          decisionHash: cycle.bindings.decisionHash!,
+          policyHash,
+          accountId,
+          symbol,
+          side: short ? OrderSide.Sell : OrderSide.Buy,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: maxQtyAtoms,
+          limitPriceMicros: entryPriceMicros,
+          notionalLimitMicros: entryNotionalMicros,
+          protection: entryProtection,
+          createdAt: entryAt,
+        },
+        { authority: baseRecon.riskContext.authority! },
+      ),
+    )
+    const exitPolicy = {
+      ...(native.portfolio.purpose === JevPurpose.Manage ? native.portfolio.exitPolicy : {}),
+      plans: { [symbol]: plan },
+    }
+    const { unknownOrderCount: _u, ...baseRiskState } = baseRecon.brokerState
+    const document = {
+      contentHash: entryDecisionHash,
+      createdAt: entryAt,
+      submissionCutoffAt: utcInstantFromEpochMillis(Date.parse(entryAt) + 10_000),
+      orderedIntentIds: [entryIntent.intentId],
+      bindings: {
+        cycleId: cycle.identity.cycleId,
+        qualificationRunId: cycle.identity.qualificationRunId,
+        accountId,
+        strategyProtocolHash: cycle.identity.strategyProtocolHash,
+        authorityGenerationHash: generationHash,
+        strategyDecisionHash: cycle.bindings.decisionHash!,
+        policyHash,
+        snapshotId: native.snapshot.manifest.snapshotId,
+      },
+      executionSession,
+      targetPlan: {
+        intentTargets: [{ symbol, side: entryIntent.side, quantityAtoms: entryIntent.quantityAtoms }],
+      },
+      strategyDecision: {
+        schemaVersion: 'bayn.jev-entry-target.v7',
+        exitPolicy,
+      },
+      deltaRisk: [
+        {
+          facts: {
+            state: {
+              schemaVersion: legacyRiskStateSchemaVersion,
+              ...baseRiskState,
+              executionSession,
+            },
+          },
+        },
+      ],
+    } as unknown as ExecutionDecisionDocument
+    const signedPartialAtoms = short ? -partialShares : partialShares
+    const absPartialValueMicros = (partialShares * BigInt(entryPriceMicros)) / quantityScale
+    const signedPartialValueMicros = short ? -absPartialValueMicros : absPartialValueMicros
+    const makePosition = (observedAt: string): Position => ({
+      schemaVersion: 'bayn.position.v2',
+      accountId,
+      symbol,
+      quantityAtoms: signedPartialAtoms.toString(),
+      averageEntryPriceMicros: entryPriceMicros,
+      costBasisMicros: signedPartialValueMicros.toString(),
+      marketPriceMicros: entryPriceMicros,
+      marketValueMicros: signedPartialValueMicros.toString(),
+      unrealizedPnlMicros: '0',
+      observedAt,
+    })
+    const makeEntryOrder = (observedAt: string, status: OrderStatus, filledAtoms: bigint): Order => ({
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: `${symbol.toLowerCase()}-entry-parent`,
+      clientOrderId: entryIntent.clientOrderId,
+      intentId: entryIntent.intentId,
+      symbol,
+      side: entryIntent.side,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: entryIntent.quantityAtoms,
+      filledQuantityAtoms: filledAtoms.toString(),
+      limitPriceMicros: entryPriceMicros,
+      status,
+      observedAt,
+    })
+    const makePortfolio = (recon: ReconciliationPassResult, qty: bigint) => {
+      const absQty = qty < 0n ? -qty : qty
+      const decoded = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Manage,
+          brokerState: recon.brokerState,
+          entryDecisionHash,
+          exitPolicy,
+          protectionIntentIds: [],
+          exitRequestedAt: null,
+          profitExitRequested: false,
+          entryIntentIds: [entryIntent.intentId],
+          entryFills: [
+            {
+              schemaVersion: 'bayn.fill.v2',
+              accountId,
+              fillId: `${symbol.toLowerCase()}-partial-fill`,
+              brokerOrderId: `${symbol.toLowerCase()}-entry-parent`,
+              clientOrderId: entryIntent.clientOrderId,
+              intentId: entryIntent.intentId,
+              symbol,
+              side: entryIntent.side,
+              quantityAtoms: absQty.toString(),
+              priceAtoms: (BigInt(entryPriceMicros) * 1_000n).toString(),
+              feeMicros: '0',
+              occurredAt: entryAt,
+            },
+          ],
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+        }),
+      )
+      if (decoded.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+      return decoded
+    }
+    const makeMarketData = (bidPrice: number, askPrice: number): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeIntradayMomentumTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { [symbol]: 0 },
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => ({
+                ...quote,
+                feed: 'iex' as const,
+                bidPrice,
+                askPrice,
+                bidSize: 500,
+                askSize: 500,
+                eventAt: baseAt,
+                ingestedAt: baseAt,
+              })),
+            },
+            query,
+          ).snapshot
+        }),
+    })
+    const entryMid = Number(entryPriceMicros) / 1_000_000
+    const stopNum = Number(plan.levels.stopPriceMicros) / 1_000_000
+    const targetNum = Number(plan.levels.profitLimitPriceMicros) / 1_000_000
+    const entryDecision = {
+      decisionId: '1'.repeat(64),
+      intentId: entryIntent.intentId,
+      outcome: 'APPROVED' as const,
+      reasonCodes: [],
+      evaluatedAt: entryAt,
+      expiresAt: utcInstantFromEpochMillis(Date.parse(entryAt) + 10_000),
+      policyHash,
+      inputHash: '2'.repeat(64),
+      metrics: {
+        orderNotionalMicros: entryNotionalMicros,
+        postTradeSymbolExposureMicros: entryNotionalMicros,
+        postTradeGrossExposureMicros: entryNotionalMicros,
+        postTradeNetExposureMicros: short ? `-${entryNotionalMicros}` : entryNotionalMicros,
+        postTradeDailyTradedNotionalMicros: entryNotionalMicros,
+        dailyLossMicros: '0',
+        drawdownMicros: '0',
+        openOrderCount: 0,
+        intentAgeMs: 0,
+        brokerStateAgeMs: 0,
+        marketDataAgeMs: 0,
+        adverseSlippageBps: 0,
+      },
+      contentHash: '3'.repeat(64),
+      schemaVersion: 'bayn.risk-decision.v2' as const,
+    }
+    return {
+      accountId,
+      generationHash,
+      entryAt,
+      baseAt,
+      native,
+      policy,
+      cycle,
+      document,
+      plan,
+      entryIntent,
+      entryDecision,
+      entryMid,
+      stopNum,
+      targetNum,
+      makeRecon,
+      makePosition,
+      makeEntryOrder,
+      makePortfolio,
+      makeMarketData,
+    }
+  }
+
+  test.each([
+    { label: 'INTC short partial fill (297 sh)', symbol: 'INTC' as const, short: true, total: 500, partial: 297n },
+    { label: 'NFLX long partial fill (277 sh)', symbol: 'NFLX' as const, short: false, total: 500, partial: 277n },
+  ])(
+    '$label: cancels parent on filledQuantityAtoms > 0 before position lag and immediately arms exact-qty OCO',
+    async ({ symbol, short, total, partial }) => {
+      const fx = await buildJevV7Fixture({
+        symbol,
+        short,
+        totalShares: total,
+        partialShares: partial * quantityScale,
+      })
+      const partialAtoms = partial * quantityScale
+
+      // 1. Real prepareMutationIntent emits CANCEL on filledQuantityAtoms > 0 BEFORE position propagates (positions: []).
+      const lagFixture = await setupFixture(short)
+      const lagIntent = lagFixture.entryIntent
+      const lagSubmit = submitAcceptedEvent(
+        lagIntent,
+        '11111111-1111-4111-8111-111111111111',
+        lagFixture.f.document.createdAt,
+      )
+      const lagAck: StoredIntent = {
+        intent: {
+          ...lagIntent,
+          state: IntentState.Acknowledged,
+          riskDecisionId: lagFixture.preparedEntry.riskBinding.evaluation.decision.decisionId,
+        },
+        decision: lagFixture.preparedEntry.riskBinding.evaluation.decision,
+        stateVersion: 2,
+        updatedAt: lagFixture.f.document.createdAt,
+      }
+      const lagRecords = lagFixture.recordsFor(lagAck)
+      const lagAt = utcInstantFromEpochMillis(Date.parse(lagFixture.f.document.createdAt) + 1_000)
+      const lagOrder: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: lagFixture.f.cycle.identity.accountId,
+        brokerOrderId: '11111111-1111-4111-8111-111111111111',
+        clientOrderId: lagIntent.clientOrderId,
+        intentId: lagIntent.intentId,
+        symbol: lagIntent.symbol,
+        side: lagIntent.side,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: lagIntent.quantityAtoms,
+        filledQuantityAtoms: quantityScale.toString(),
+        limitPriceMicros: lagIntent.limitPriceMicros,
+        status: OrderStatus.PartiallyFilled,
+        observedAt: lagAt,
+      }
+      // Positions intentionally EMPTY to prove filledQuantityAtoms > 0 triggers immediate CANCEL before position lag.
+      const lagRecon = exactReconciliation(
+        lagFixture.f.reconciliation,
+        lagAt,
+        [],
+        [...lagFixture.siblingZeroFillOrders, lagOrder],
+      )
+      const cancelStep = await Effect.runPromise(
+        prepareMutationIntent(
+          {
+            accountId: lagFixture.f.cycle.identity.accountId,
+            authorityGenerationHash: lagFixture.f.document.bindings.authorityGenerationHash,
+            mutationPhase: 'ENTRY',
+          },
+          lagFixture.f.prepared,
+          lagFixture.f.riskPolicy,
+          lagFixture.f.cycle,
+          lagFixture.f.document,
+          Effect.succeed(lagRecon),
+          true,
+          false,
+          {
+            now: Effect.succeed(lagAt),
+            readFacts: () =>
+              Effect.succeed({
+                snapshot: {
+                  contentHash: lagFixture.f.document.bindings.snapshotContentHash,
+                  finalizedAt: lagFixture.f.document.bindings.snapshotFinalizedAt,
+                },
+                reconciliation: lagRecon,
+                authority: lagRecon.riskContext.authority!,
+                evaluatedAt: lagAt,
+              }),
+            restrictAuthority: () => Effect.die('unexpected authority restriction'),
+          },
+        ).pipe(
+          withFixtureIntentStore({ read: (id) => Effect.succeed(Option.fromUndefinedOr(lagRecords.get(id))) }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === lagIntent.intentId
+                    ? lagSubmit
+                    : lagFixture.siblingSubmits.get(id)
+                  : undefined,
+              ),
+          }),
+        ),
+      )
+      expect(cancelStep).toEqual({
+        _tag: 'Execute',
+        action: 'CANCEL',
+        intentId: lagIntent.intentId,
+        observedAt: lagAt,
+      })
+
+      // 2. After parent & bracket legs cancel with final partial fill, pure intraday Jev v7 arms exact-qty OCO.
+      const ackEntry: StoredIntent = {
+        intent: { ...fx.entryIntent, state: IntentState.Acknowledged, riskDecisionId: fx.entryDecision.decisionId },
+        decision: fx.entryDecision as never,
+        stateVersion: 2,
+        updatedAt: fx.entryAt,
+      }
+      const terminalEntry: StoredIntent = {
+        ...ackEntry,
+        intent: { ...ackEntry.intent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+        stateVersion: 4,
+        updatedAt: fx.baseAt,
+      }
+      const canceledOrder = fx.makeEntryOrder(fx.baseAt, OrderStatus.Canceled, partialAtoms)
+      const disposition = decideExecutionIntentTerminalDisposition({
+        phase: 'ENTRY',
+        intent: terminalEntry.intent,
+        acceptedBrokerOrderId: canceledOrder.brokerOrderId,
+        orders: [canceledOrder],
+      })
+      expect(disposition).toBe('PARTIAL_FILL_LIMIT')
+      const postCancelRecon = fx.makeRecon(fx.baseAt, [fx.makePosition(fx.baseAt)], [canceledOrder])
+      const portfolio = fx.makePortfolio(postCancelRecon, partialAtoms)
+      let committed: Intent | undefined
+      const armResult = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(fx.baseAt))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+            },
+            cycle: fx.cycle,
+            document: fx.document,
+            protocol: fx.native.protocol,
+            policy: fx.policy,
+            reconciliation: postCancelRecon,
+            capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+            closeDue: false,
+            closeExpiresAt: fx.cycle.window.executionCloseAt,
+            minimumProtectionQuantityAtoms: quantityScale,
+            fractionalProtectionSupported: false,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: () => Effect.succeed(Option.some(terminalEntry)),
+            protectionForCycle: () => Effect.succeed([terminalEntry]),
+            commitClosing: (planned, risk) =>
+              Effect.sync(() => {
+                committed = planned
+                return {
+                  record: {
+                    intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                    decision: risk,
+                    stateVersion: 1,
+                    updatedAt: fx.baseAt,
+                  },
+                  deduplicated: false,
+                }
+              }),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(committed).toBeDefined()
+      if (committed === undefined) throw new Error('expected committed OCO')
+      expect(committed.symbol).toBe(symbol)
+      expect(committed.quantityAtoms).toBe(partialAtoms.toString())
+      expect(committed.side).toBe(short ? OrderSide.Buy : OrderSide.Sell)
+      expect(committed.protection).toMatchObject({
+        _tag: short ? 'EquityShortOco' : 'Oco',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        stopLimitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        profitLimitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+      })
+      expect(armResult).toEqual({
+        _tag: 'Step',
+        step: {
+          _tag: 'Execute',
+          action: 'SUBMIT',
+          intentId: committed.intentId,
+          observedAt: fx.baseAt,
+          submitExpiresAt: fx.cycle.window.executionCloseAt,
+        },
+      })
+    },
+  )
+
+  test('duplicate-OCO idempotency: Acknowledged OCO missing from orders waits then recovers without duplicate commit', async () => {
+    const fx = await buildJevV7Fixture({
+      symbol: 'INTC',
+      short: true,
+      totalShares: 500,
+      partialShares: 297n * quantityScale,
+    })
+    const partialAtoms = 297n * quantityScale
+    const terminalEntry: StoredIntent = {
+      intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+      decision: fx.entryDecision as never,
+      stateVersion: 4,
+      updatedAt: fx.baseAt,
+    }
+    const existingOco: StoredIntent = {
+      intent: {
+        ...fx.entryIntent,
+        intentId: '9'.repeat(64),
+        clientOrderId: 'intc-ack-oco',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        quantityAtoms: partialAtoms.toString(),
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        notionalLimitMicros: (
+          (partialAtoms * BigInt(fx.plan.levels.profitLimitPriceMicros)) /
+          quantityScale
+        ).toString(),
+        state: IntentState.Acknowledged,
+        protection: {
+          _tag: 'EquityShortOco',
+          stopPriceMicros: fx.plan.levels.stopPriceMicros,
+          stopLimitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+          entryDecisionHash: fx.document.contentHash,
+        },
+      },
+      stateVersion: 2,
+      updatedAt: fx.baseAt,
+    }
+    const submitEvent: MutationEvent = {
+      ...submitAcceptedEvent(existingOco.intent, 'intc-oco-broker-id', fx.baseAt),
+      consistencyDelayMs: 5_000,
+    }
+    const postCancelRecon = fx.makeRecon(
+      fx.baseAt,
+      [fx.makePosition(fx.baseAt)],
+      [fx.makeEntryOrder(fx.baseAt, OrderStatus.Canceled, partialAtoms)],
+    )
+    const portfolio = fx.makePortfolio(postCancelRecon, partialAtoms)
+    const runAt = async (at: string) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+            },
+            cycle: fx.cycle,
+            document: fx.document,
+            protocol: fx.native.protocol,
+            policy: fx.policy,
+            reconciliation: postCancelRecon,
+            capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+            closeDue: false,
+            closeExpiresAt: fx.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: () => Effect.succeed(Option.some(terminalEntry)),
+            protectionForCycle: () => Effect.succeed([terminalEntry, existingOco]),
+            commitClosing: () => Effect.die('must not commit duplicate OCO'),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                id === existingOco.intent.intentId && op === MutationOperation.Submit ? submitEvent : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+    expect(await runAt(utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 1_000))).toEqual({
+      _tag: 'Step',
+      step: {
+        _tag: 'Wait',
+        observedAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 1_000),
+        waitReason: 'PROTECTION_AWAITING_RECONCILIATION',
+      },
+    })
+    expect(await runAt(utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 5_000))).toEqual({
+      _tag: 'Step',
+      step: {
+        _tag: 'Execute',
+        action: 'RECOVER_SUBMIT',
+        intentId: existingOco.intent.intentId,
+        observedAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 5_000),
+      },
+    })
+  })
+
+  test('expired Approved OCO is skipped for fresh re-arm, and closeDue skips unsubmitted Approved OCO', async () => {
+    const fx = await buildJevV7Fixture({
+      symbol: 'NFLX',
+      short: false,
+      totalShares: 500,
+      partialShares: 277n * quantityScale,
+    })
+    const partialAtoms = 277n * quantityScale
+    const terminalEntry: StoredIntent = {
+      intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+      decision: fx.entryDecision as never,
+      stateVersion: 4,
+      updatedAt: fx.baseAt,
+    }
+    const expiredApprovedOco: StoredIntent = {
+      intent: {
+        ...fx.entryIntent,
+        intentId: '8'.repeat(64),
+        clientOrderId: 'nflx-expired-approved-oco',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        quantityAtoms: partialAtoms.toString(),
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        notionalLimitMicros: (
+          (partialAtoms * BigInt(fx.plan.levels.profitLimitPriceMicros)) /
+          quantityScale
+        ).toString(),
+        state: IntentState.Approved,
+        protection: {
+          _tag: 'Oco',
+          stopPriceMicros: fx.plan.levels.stopPriceMicros,
+          stopLimitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+          entryDecisionHash: fx.document.contentHash,
+        },
+      },
+      decision: { ...fx.entryDecision, expiresAt: fx.baseAt } as never,
+      stateVersion: 1,
+      updatedAt: fx.entryAt,
+    }
+    const postCancelRecon = fx.makeRecon(
+      fx.baseAt,
+      [fx.makePosition(fx.baseAt)],
+      [fx.makeEntryOrder(fx.baseAt, OrderStatus.Canceled, partialAtoms)],
+    )
+    const portfolio = fx.makePortfolio(postCancelRecon, partialAtoms)
+    let committed: Intent | undefined
+    const rearmed = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fx.baseAt))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: fx.accountId,
+            authorityGenerationHash: fx.generationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+            intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+          },
+          cycle: fx.cycle,
+          document: fx.document,
+          protocol: fx.native.protocol,
+          policy: fx.policy,
+          reconciliation: postCancelRecon,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: fx.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(terminalEntry)),
+          protectionForCycle: () => Effect.succeed([terminalEntry, expiredApprovedOco]),
+          commitClosing: (planned, risk) =>
+            Effect.sync(() => {
+              committed = planned
+              return {
+                record: {
+                  intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                  decision: risk,
+                  stateVersion: 1,
+                  updatedAt: fx.baseAt,
+                },
+                deduplicated: false,
+              }
+            }),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(committed?.intentId).toBeDefined()
+    expect(committed?.intentId).not.toBe(expiredApprovedOco.intent.intentId)
+    expect(rearmed._tag).toBe('Step')
+
+    const freshApprovedOco: StoredIntent = {
+      ...expiredApprovedOco,
+      decision: {
+        ...fx.entryDecision,
+        expiresAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 60_000),
+      } as never,
+    }
+    const closeDueResult = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fx.baseAt))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: fx.accountId,
+            authorityGenerationHash: fx.generationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+          },
+          cycle: fx.cycle,
+          document: fx.document,
+          protocol: fx.native.protocol,
+          policy: fx.policy,
+          reconciliation: postCancelRecon,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: true,
+          closeExpiresAt: fx.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(terminalEntry)),
+          protectionForCycle: () => Effect.succeed([terminalEntry, freshApprovedOco]),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(closeDueResult).toEqual({ _tag: 'Ready' })
+  })
+
+  test.each([
+    { label: 'INTC short stop breached', symbol: 'INTC' as const, short: true, breach: 'stop' as const },
+    { label: 'INTC short target breached', symbol: 'INTC' as const, short: true, breach: 'target' as const },
+    { label: 'NFLX long stop breached', symbol: 'NFLX' as const, short: false, breach: 'stop' as const },
+    { label: 'NFLX long target breached', symbol: 'NFLX' as const, short: false, breach: 'target' as const },
+  ])('$label: fails closed to Ready exitTarget with zero OCO commit', async ({ symbol, short, breach }) => {
+    const partialShares = (short ? 297n : 277n) * quantityScale
+    const fx = await buildJevV7Fixture({ symbol, short, totalShares: 500, partialShares })
+    const terminalEntry: StoredIntent = {
+      intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+      decision: fx.entryDecision as never,
+      stateVersion: 4,
+      updatedAt: fx.baseAt,
+    }
+    const postCancelRecon = fx.makeRecon(
+      fx.baseAt,
+      [fx.makePosition(fx.baseAt)],
+      [fx.makeEntryOrder(fx.baseAt, OrderStatus.Canceled, partialShares)],
+    )
+    const portfolio = fx.makePortfolio(postCancelRecon, partialShares)
+    const breachedPrice =
+      breach === 'stop'
+        ? short
+          ? fx.stopNum + 0.5
+          : fx.stopNum - 0.5
+        : short
+          ? fx.targetNum - 0.5
+          : fx.targetNum + 0.5
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fx.baseAt))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: fx.accountId,
+            authorityGenerationHash: fx.generationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+            intradayMarketData: fx.makeMarketData(breachedPrice - 0.01, breachedPrice + 0.01),
+          },
+          cycle: fx.cycle,
+          document: fx.document,
+          protocol: fx.native.protocol,
+          policy: fx.policy,
+          reconciliation: postCancelRecon,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: fx.cycle.window.executionCloseAt,
+          minimumProtectionQuantityAtoms: quantityScale,
+          fractionalProtectionSupported: false,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(terminalEntry)),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm OCO after breach-on-partial'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(result._tag).toBe('Ready')
+    if (result._tag === 'Ready') {
+      expect(result.exitTarget).toBeDefined()
+      expect(result.exitTarget?.reason).toBe(
+        breach === 'stop' ? JevExitReason.ProtectiveStop : JevExitReason.ProfitTarget,
+      )
+    }
+  })
+
+  test('non-viable fractional partial fill fails closed to liquidationRequired and forceLiquidate bypasses AWAITING_CLOSE_WINDOW', async () => {
+    for (const cfg of [
+      { symbol: 'INTC' as const, short: true },
+      { symbol: 'NFLX' as const, short: false },
+    ]) {
+      const fractionalAtoms = 500_000_000n
+      const fx = await buildJevV7Fixture({
+        symbol: cfg.symbol,
+        short: cfg.short,
+        totalShares: 500,
+        partialShares: fractionalAtoms,
+      })
+      const terminalEntry: StoredIntent = {
+        intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+        decision: fx.entryDecision as never,
+        stateVersion: 4,
+        updatedAt: fx.baseAt,
+      }
+      const postCancelRecon = fx.makeRecon(
+        fx.baseAt,
+        [fx.makePosition(fx.baseAt)],
+        [fx.makeEntryOrder(fx.baseAt, OrderStatus.Canceled, fractionalAtoms)],
+      )
+      const portfolio = fx.makePortfolio(postCancelRecon, fractionalAtoms)
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(fx.baseAt))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+            },
+            cycle: fx.cycle,
+            document: fx.document,
+            protocol: fx.native.protocol,
+            policy: fx.policy,
+            reconciliation: postCancelRecon,
+            capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+            closeDue: false,
+            closeExpiresAt: fx.cycle.window.executionCloseAt,
+            minimumProtectionQuantityAtoms: quantityScale,
+            fractionalProtectionSupported: false,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: () => Effect.succeed(Option.some(terminalEntry)),
+            protectionForCycle: () => Effect.succeed([terminalEntry]),
+            commitClosing: () => Effect.die('must not arm OCO for non-viable fractional residual'),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(result).toEqual({ _tag: 'Ready', liquidationRequired: true })
+
+      // Verify ensureExecutionCycleClosure waits without forceLiquidate and bypasses AWAITING_CLOSE_WINDOW with forceLiquidate: true.
+      const closeWindow = {
+        startAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 600_000),
+        submitCutoffAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 900_000),
+        expiresAt: utcInstantFromEpochMillis(Date.parse(fx.baseAt) + 1_200_000),
+      }
+      const closureStore = {
+        read: () => Effect.void,
+        bind: () => Effect.die('unexpected bind'),
+        readLatestReplan: () => Effect.void,
+        bindReplan: () => Effect.die('unexpected bindReplan'),
+      }
+      let closureReconcileCalls = 0
+      const waitClosure = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(fx.baseAt))
+          return yield* ensureExecutionCycleClosure({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              executionCycleClosureStore: closureStore as never,
+            },
+            preparation: {} as never,
+            policy: fx.policy,
+            cycle: fx.cycle,
+            entryDocument: fx.document,
+            closeWindow,
+            reconcile: Effect.sync(() => {
+              closureReconcileCalls += 1
+              return postCancelRecon
+            }),
+            refreshReconciliation: unexpected(),
+            existing: undefined,
+          })
+        }).pipe(
+          withFixtureIntentStore({ read: () => Effect.succeed(Option.some(terminalEntry)) }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(DecisionConstruction, {} as never),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(waitClosure).toEqual({ _tag: 'Wait', observedAt: fx.baseAt, waitReason: 'AWAITING_CLOSE_WINDOW' })
+      expect(closureReconcileCalls).toBe(0)
+
+      // With forceLiquidate: true, execution proceeds past AWAITING_CLOSE_WINDOW into close reconciliation.
+      const forcedExit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(fx.baseAt))
+          return yield* ensureExecutionCycleClosure({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              executionCycleClosureStore: closureStore as never,
+            },
+            preparation: {} as never,
+            policy: fx.policy,
+            cycle: fx.cycle,
+            entryDocument: fx.document,
+            closeWindow,
+            reconcile: Effect.sync(() => {
+              closureReconcileCalls += 1
+              return postCancelRecon
+            }),
+            refreshReconciliation: unexpected(),
+            existing: undefined,
+            forceLiquidate: true,
+          })
+        }).pipe(
+          withFixtureIntentStore({ read: () => Effect.succeed(Option.some(terminalEntry)) }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(DecisionConstruction, {} as never),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(closureReconcileCalls).toBeGreaterThanOrEqual(1)
+      expect(forcedExit._tag).toBe('Failure')
+    }
   })
 })

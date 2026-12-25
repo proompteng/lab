@@ -1,5 +1,5 @@
-import { Clock, Duration, Effect, FileSystem, Option, Redacted, Ref, Result, Schema, Semaphore } from 'effect'
-import { HttpClient, HttpClientRequest } from 'effect/http'
+import { Clock, Duration, Effect, FileSystem, Option, Ref, Result, Schema, Semaphore } from 'effect'
+import type { HttpClient } from 'effect/http'
 
 import { canonicalHashV1Result, canonicalJsonV1Result, renderCanonicalJsonFailure, sha256 } from '../../hash'
 import { utcInstantFromEpochMillis } from '../../time'
@@ -14,7 +14,13 @@ import {
   strictParseOptions,
 } from '../../schemas'
 import {
-  alpacaHistoricalDataOrigin,
+  advanceAlpacaPagination,
+  buildAlpacaDataUrl,
+  executeAlpacaGetTextWithClient,
+  validateAlpacaRestCredentials,
+  type AlpacaRestError,
+} from '../alpaca-rest'
+import {
   alpacaHistoricalFeed,
   alpacaHistoricalMaximumPages,
   alpacaHistoricalMaximumRetryAttempts,
@@ -198,38 +204,45 @@ const parseJson = (
     : Result.succeed(parsed.success)
 }
 
-const retryAfterMillis = (header: string | undefined, now: number): number | undefined => {
-  if (header === undefined || header.trim() === '') return undefined
-  const value = header.trim()
-  if (/^\d+(?:\.\d+)?$/.test(value)) {
-    const seconds = Number(value)
-    return Number.isFinite(seconds) ? Math.max(0, Math.ceil(seconds * 1_000)) : undefined
-  }
-  const dateMillis = Date.parse(value)
-  return Number.isFinite(dateMillis) ? Math.max(0, dateMillis - now) : undefined
-}
+const makeHistoricalUrl = (query: AlpacaHistoricalQuery, pageToken: string | null): URL =>
+  buildAlpacaDataUrl({
+    kind: query.kind,
+    symbols: query.symbols,
+    start: query.startAt,
+    end: query.endAt,
+    asof: query.sessionDate,
+    feed: alpacaHistoricalFeed,
+    sort: 'asc',
+    limit: alpacaHistoricalPageLimit,
+    ...(query.kind === 'bars' ? { timeframe: '1Min' as const, adjustment: 'raw' as const } : {}),
+    pageToken,
+  })
 
-const makeHistoricalUrl = (query: AlpacaHistoricalQuery, pageToken: string | null): URL => {
-  const url = new URL(endpointPath(query.kind), alpacaHistoricalDataOrigin)
-  url.searchParams.set('symbols', query.symbols.join(','))
-  url.searchParams.set('start', query.startAt)
-  url.searchParams.set('end', query.endAt)
-  url.searchParams.set('asof', query.sessionDate)
-  url.searchParams.set('feed', alpacaHistoricalFeed)
-  url.searchParams.set('sort', 'asc')
-  url.searchParams.set('limit', String(alpacaHistoricalPageLimit))
-  if (query.kind === 'bars') {
-    url.searchParams.set('timeframe', '1Min')
-    url.searchParams.set('adjustment', 'raw')
-  }
-  if (pageToken !== null) url.searchParams.set('page_token', pageToken)
-  return url
+const mapRestErrorToHistorical = (
+  kind: AlpacaHistoricalKind,
+  error: AlpacaRestError,
+  pageIndex: number,
+): VendorHistoricalFailure => {
+  const reason: ConstructorParameters<typeof VendorHistoricalFailure>[0]['reason'] =
+    error.reason === 'config'
+      ? 'invalid-credentials'
+      : error.reason === 'timeout'
+        ? 'timeout'
+        : error.reason === 'status' || error.reason === 'redirect'
+          ? 'status'
+          : error.reason === 'pagination'
+            ? 'pagination'
+            : 'request'
+  return failure(
+    reason,
+    error.reason === 'transport' ? `Alpaca historical ${kind} request failed` : error.message,
+    error.retryable,
+    {
+      ...(error.status === undefined ? {} : { status: error.status }),
+      pageIndex: error.pageIndex ?? pageIndex,
+    },
+  )
 }
-
-const validateDataOrigin = (url: URL): Result.Result<URL, VendorHistoricalFailure> =>
-  url.protocol === 'https:' && url.hostname === 'data.alpaca.markets' && url.port === ''
-    ? Result.succeed(url)
-    : Result.fail(failure('request', 'historical request target is outside the Alpaca data allowlist', false))
 
 const pathForPage = (
   queryDirectory: string,
@@ -519,9 +532,8 @@ export const makeAlpacaHistoricalClient = (
     const validatedOptions = validateOptions(options)
     if (Result.isFailure(validatedOptions)) return yield* validatedOptions.failure
     const config = validatedOptions.success
-    const key = Redacted.value(credentials.key)
-    const secret = Redacted.value(credentials.secret)
-    if (key.length === 0 || secret.length === 0) {
+    const validatedCreds = validateAlpacaRestCredentials(credentials)
+    if (Result.isFailure(validatedCreds)) {
       return yield* failure('invalid-credentials', 'historical Alpaca credentials are empty', false)
     }
     const querySemaphores = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>()
@@ -531,98 +543,24 @@ export const makeAlpacaHistoricalClient = (
       query: AlpacaHistoricalQuery,
       pageIndex: number,
       requestPageToken: string | null,
-    ): Effect.Effect<string, VendorHistoricalFailure> => {
-      const retryDelayMillis = (attemptNumber: number): number =>
-        Math.min(config.maximumRetryDelayMs, minimumRetryDelayMs * 2 ** (attemptNumber - 1))
-      const urlResult = validateDataOrigin(makeHistoricalUrl(query, requestPageToken))
-      if (Result.isFailure(urlResult)) return Effect.fail(urlResult.failure)
-      return Effect.gen(function* () {
-        let attemptNumber = 1
-        while (attemptNumber <= config.maximumAttempts) {
-          yield* reserveRateLimitSlot(recentRequests)
-          const request = HttpClientRequest.get(urlResult.success, {
-            acceptJson: true,
-            headers: {
-              'APCA-API-KEY-ID': key,
-              'APCA-API-SECRET-KEY': secret,
-            },
-          })
-          const responseWithBodyOutcome = yield* Effect.gen(function* () {
-            const response = yield* httpClient.execute(request)
-            const raw = yield* response.text
-            return { response, raw }
-          }).pipe(
-            Effect.mapError(() =>
-              failure('request', `Alpaca historical ${query.kind} request failed`, true, { pageIndex }),
-            ),
-            Effect.timeoutOption(Duration.millis(config.requestTimeoutMs)),
-            Effect.match({
-              onFailure: (error) => ({ _tag: 'failure' as const, error }),
-              onSuccess: (value) => ({ _tag: 'success' as const, value }),
-            }),
-          )
-          if (responseWithBodyOutcome._tag === 'failure') {
-            if (attemptNumber >= config.maximumAttempts) return yield* responseWithBodyOutcome.error
-            yield* Effect.sleep(Duration.millis(retryDelayMillis(attemptNumber)))
-            attemptNumber += 1
-            continue
-          }
-          if (Option.isNone(responseWithBodyOutcome.value)) {
-            const timeout = failure(
-              'timeout',
-              `Alpaca historical ${query.kind} request or response body timed out`,
-              true,
-              { pageIndex },
-            )
-            if (attemptNumber >= config.maximumAttempts) return yield* timeout
-            yield* Effect.sleep(Duration.millis(retryDelayMillis(attemptNumber)))
-            attemptNumber += 1
-            continue
-          }
-          const { response, raw } = responseWithBodyOutcome.value.value
-          const retryableStatus = response.status === 429 || (response.status >= 500 && response.status <= 599)
-          if (retryableStatus) {
-            if (attemptNumber >= config.maximumAttempts) {
-              return yield* failure(
-                'status',
-                `Alpaca historical ${query.kind} request returned HTTP ${response.status}`,
-                true,
-                {
-                  status: response.status,
-                  pageIndex,
-                },
-              )
-            }
-            const now = yield* Clock.currentTimeMillis
-            const delay = retryAfterMillis(response.headers['retry-after'], now) ?? retryDelayMillis(attemptNumber)
-            if (delay > config.maximumRetryDelayMs) {
-              return yield* failure('status', `Alpaca historical Retry-After exceeds the bounded retry delay`, true, {
-                status: response.status,
-                pageIndex,
-              })
-            }
-            yield* Effect.sleep(Duration.millis(delay))
-            attemptNumber += 1
-            continue
-          }
-          if (response.status !== 200) {
-            return yield* failure(
-              'status',
-              `Alpaca historical ${query.kind} request returned HTTP ${response.status}`,
-              false,
-              {
-                status: response.status,
-                pageIndex,
-              },
-            )
-          }
-          return raw
-        }
-        return yield* failure('request', `Alpaca historical ${query.kind} request attempts were exhausted`, false, {
-          pageIndex,
-        })
-      })
-    }
+    ): Effect.Effect<string, VendorHistoricalFailure> =>
+      executeAlpacaGetTextWithClient(httpClient, {
+        url: makeHistoricalUrl(query, requestPageToken),
+        credentials,
+        requestTimeoutMs: config.requestTimeoutMs,
+        pageIndex,
+        label: `Alpaca historical ${query.kind}`,
+        beforeAttempt: reserveRateLimitSlot(recentRequests),
+        retry: {
+          maxAttempts: config.maximumAttempts,
+          baseDelayMs: minimumRetryDelayMs,
+          maxRetryDelayMs: config.maximumRetryDelayMs,
+          honorRetryAfter: true,
+          retryableStatus: (status) => status === 408 || status === 429 || (status >= 500 && status <= 599),
+          retryOnTransport: true,
+          retryOnTimeout: true,
+        },
+      }).pipe(Effect.mapError((error) => mapRestErrorToHistorical(query.kind, error, pageIndex)))
 
     // Hold the entry for both the writer and any duplicates waiting on it.
     const withQueryPermit = <A, E, R>(queryHash: string, effect: Effect.Effect<A, E, R>) =>
@@ -715,13 +653,20 @@ export const makeAlpacaHistoricalClient = (
                 rowCountsBySymbol[symbol] = (rowCountsBySymbol[symbol] ?? 0) + (page.rowCountsBySymbol[symbol] ?? 0)
               }
               pageReceipts.push(receipt)
-              const nextPageToken = page.nextPageToken
-              if (nextPageToken === undefined) break
-              if (seenPageTokens.has(nextPageToken) || nextPageToken === requestPageToken) {
-                return yield* failure('pagination', 'historical next_page_token loop detected', false, { pageIndex })
+              const step = advanceAlpacaPagination({
+                seenTokens: seenPageTokens,
+                currentToken: requestPageToken,
+                nextToken: page.nextPageToken ?? null,
+                pageIndex,
+                maxPages: config.maximumPages,
+                itemCount: page.rows.length,
+                label: 'Alpaca historical',
+              })
+              if (Result.isFailure(step)) {
+                return yield* failure('pagination', step.failure.message, false, { pageIndex })
               }
-              seenPageTokens.add(nextPageToken)
-              requestPageToken = nextPageToken
+              if (step.success.done) break
+              requestPageToken = step.success.nextToken
               pageIndex += 1
             }
             const normalizedHash = yield* Effect.fromResult(normalizedRowsHashResult(rows))

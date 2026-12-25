@@ -3,7 +3,9 @@ kind: Kustomization
 transformers:
   - namespace-transformer.yaml
 resources:
+  - openresearch/colab.yaml
   - openresearch/workloads.yaml
+  - openresearch/ingress.yaml
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
   - agents-ci-audit-writer-db-sealedsecret.yaml
@@ -122,6 +124,22 @@ replacements:
 patches:
   - target:
       kind: Deployment
+      name: agents-colab-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-colab-mcp-gateway
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: MCP_DEPLOYMENT_BINDINGS
+                    value: '{"openresearch":{"openresearch-colab":"openresearch"}}'
+  - target:
+      kind: Deployment
       name: agents-memory-mcp-gateway
     patch: |
       apiVersion: apps/v1
@@ -177,6 +195,9 @@ patches:
             containers:
               - name: agents-shell
                 volumeMounts:
+                  - name: agent-run-submit
+                    mountPath: /var/run/secrets/agent-run-submit
+                    readOnly: true
                   - name: omni
                     mountPath: /var/run/secrets/agents-shell-omni
                     readOnly: true
@@ -187,6 +208,14 @@ patches:
                     mountPath: /var/run/secrets/agents-shell-paperless
                     readOnly: true
             volumes:
+              - name: agent-run-submit
+                projected:
+                  defaultMode: 0440
+                  sources:
+                    - serviceAccountToken:
+                        audience: agents.proompteng.ai/agent-run-submit
+                        expirationSeconds: 600
+                        path: token
               - name: omni
                 secret:
                   secretName: agents-shell-omni
@@ -212,6 +241,10 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: openresearch-compute
+    namespace: openresearch
+    files:
+      - orx-colab=openresearch/orx_colab.py
   - name: agents-observability-query
     files:
       - nginx.conf=observability-query.nginx.conf

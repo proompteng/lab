@@ -1,9 +1,11 @@
 import { Result, Schema } from 'effect'
 
-import { OrderType, PositionSide, type Order } from '../broker/alpaca/model'
+import { PositionSide, type Order } from '../broker/alpaca/model'
 import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
+import { alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
+import { OrderType } from './contracts'
 import { canonicalHashV1Result } from '../hash'
-import { isJevProtocolV51, isJevProtocolV52 } from '../jev/protocol-features'
+import { isJevProtocolV51, isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   be30BufferBps,
   be30LimitSlippageBps,
@@ -46,7 +48,7 @@ export const v52Be20Config = Object.freeze({
 } as const)
 
 export const be30ConfigForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV52(protocol) ? v52Be20Config : isJevProtocolV51(protocol) ? v51Be30Config : be30Config
+  isJevProtocolV52OrNewer(protocol) ? v52Be20Config : isJevProtocolV51(protocol) ? v51Be30Config : be30Config
 
 export const be30CostBuffer = (price: bigint) => (price * BigInt(be30BufferBps) + 9_999n) / 10_000n
 
@@ -189,4 +191,4 @@ export const be30ProtectionMatches = (
   snapshot.protection.identity?.currentClientOrderId === stop.clientOrderId &&
   snapshot.protection.stopPriceMicros.toString() === stop.stopPriceMicros &&
   snapshot.protection.stopLimitPriceMicros.toString() === stop.limitPriceMicros &&
-  stop.orderType === OrderType.StopLimit
+  alpacaOrderTypeToContract(stop.orderType) === OrderType.StopLimit

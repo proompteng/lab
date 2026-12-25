@@ -4,7 +4,7 @@ import { Data, Schema } from 'effect'
 import type { AccountingTransaction } from '../../accounting/schema'
 import { FinalizedSnapshotProvenanceSchema } from '../../contracts'
 import { DiscrepancySchema, OrderSchema, type AccountingReceipt } from '../../execution/contracts'
-import { AccountingReceiptRowSchema, AccountingTransactionRowSchema } from '../../db/accounting-rows'
+import { AccountingReceiptRowSchema, AccountingTransactionRowSchema } from '../../reconciliation/accounting-rows'
 import {
   ImageDigestSchema,
   IsoDateSchema,

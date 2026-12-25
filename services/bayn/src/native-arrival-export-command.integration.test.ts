@@ -3,7 +3,6 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { ConfigProvider, Effect, FileSystem, Layer, ManagedRuntime, Redacted, Result, Schedule, Schema } from 'effect'
 
-import { postgresMigrations } from './db/postgres-migrations'
 import { makeNativeArrivalStore } from './db/native-arrival-postgres'
 import { PostgresClientLive } from './db/postgres-client'
 import { nativeArrivalExportFixture } from './intraday-replay/native-arrival-export.test-support'
@@ -14,6 +13,7 @@ import {
   standbyDnsServerName,
   startPostgresTlsListener,
 } from './testing/postgres-tls-fixture.test-support'
+import { resetAndMigratePostgresSchema } from './testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -47,16 +47,7 @@ describePostgres('read-only native prefix command lifecycle', () => {
       throw new Error('Native export integration requires a local _test database')
     runtime = makeRuntime()
   })
-  beforeEach(async () =>
-    runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
-      }),
-    ),
-  )
+  beforeEach(async () => runtime.runPromise(resetAndMigratePostgresSchema))
   afterAll(async () => runtime?.dispose())
 
   test('the archive reader overrides a writable URL and recovers from a rejected write without an open transaction', async () => {

@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence } from '../immutable-evidence'
 import {
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
@@ -54,11 +55,25 @@ export const PortfolioRiskSymbolSchema = Schema.String.pipe(
 )
 const SideSchema = Schema.Enum(RiskParitySide)
 const PositiveBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000))
+const PositiveGrossBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(20_000))
+const LeveragedWeightBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
+const LeveragedNetBps = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
 
-export const PortfolioRiskPolicySchema = Schema.Struct({
+const portfolioWeightBoundsFilter = Schema.makeFilter(
+  (policy: {
+    readonly maxPerPositionWeightBps: number
+    readonly maxPortfolioGrossWeightBps: number
+    readonly maxPortfolioNetDirectionalWeightBps: number
+  }) =>
+    policy.maxPerPositionWeightBps <= policy.maxPortfolioGrossWeightBps &&
+    policy.maxPortfolioNetDirectionalWeightBps <= policy.maxPortfolioGrossWeightBps,
+  { expected: 'position and directional weights bounded by the gross weight cap' },
+)
+
+export const PortfolioRiskPolicyV1Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v1'),
   maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
-  maxPortfolioGrossWeightBps: PositiveBps,
+  maxPortfolioGrossWeightBps: PositiveGrossBps,
   maxPortfolioNetDirectionalWeightBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
   maxAggregateOpenRiskBps: PositiveBps,
   maxPerPositionWeightBps: PositiveBps,
@@ -66,14 +81,22 @@ export const PortfolioRiskPolicySchema = Schema.Struct({
   maxSameDirectionPerCluster: Schema.Literals([1, 2]),
   riskBudgetBps: PositiveBps,
   hardHaltDrawdownBps: PositiveBps,
-}).check(
-  Schema.makeFilter(
-    (policy) =>
-      policy.maxPerPositionWeightBps <= policy.maxPortfolioGrossWeightBps &&
-      policy.maxPortfolioNetDirectionalWeightBps <= policy.maxPortfolioGrossWeightBps,
-    { expected: 'position and directional weights bounded by the gross weight cap' },
-  ),
-)
+}).check(portfolioWeightBoundsFilter)
+
+/** Versioned leveraged portfolio risk envelope (`bayn.jev-portfolio-risk-policy.v2`, up to 4x Reg-T DTBP). */
+export const PortfolioRiskPolicyV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v2'),
+  maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
+  maxPortfolioGrossWeightBps: LeveragedWeightBps,
+  maxPortfolioNetDirectionalWeightBps: LeveragedNetBps,
+  maxAggregateOpenRiskBps: PositiveBps,
+  maxPerPositionWeightBps: LeveragedWeightBps,
+  maxSameDirectionPerCluster: Schema.Literals([1, 2]),
+  riskBudgetBps: PositiveBps,
+  hardHaltDrawdownBps: PositiveBps,
+}).check(portfolioWeightBoundsFilter)
+
+export const PortfolioRiskPolicySchema = Schema.Union([PortfolioRiskPolicyV1Schema, PortfolioRiskPolicyV2Schema])
 export type PortfolioRiskPolicy = typeof PortfolioRiskPolicySchema.Type
 
 export const defaultPortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
@@ -151,7 +174,6 @@ const collateralBps = BigInt(portfolioShortCollateralBps)
 const shortCollateral = (notional: bigint): bigint => (notional * collateralBps + BPS - 1n) / BPS
 const min = (left: bigint, right: bigint): bigint => (left < right ? left : right)
 const max = (left: bigint, right: bigint): bigint => (left > right ? left : right)
-const abs = (value: bigint): bigint => (value < 0n ? -value : value)
 
 const balances = (book: PortfolioRiskBook) => {
   let grossNotionalMicros = 0n
@@ -212,13 +234,16 @@ export const evaluateIntradayDrawdownThrottle = (
     return observeDrawdown(previous, BigInt(equity), policy)
   })
 
-type AllocationDecision = {
+type AllocationEvidence = {
   readonly policyHash: string
   readonly throttle: ReturnType<typeof observeDrawdown>
-} & (
-  | { readonly admitted: false; readonly reason: AllocationRejection }
-  | { readonly admitted: true; readonly shares: string; readonly nextBook: PortfolioRiskBook }
-)
+}
+
+type AllocationDecision = AllocationEvidence &
+  (
+    | { readonly admitted: false; readonly reason: AllocationRejection }
+    | { readonly admitted: true; readonly shares: string; readonly nextBook: PortfolioRiskBook }
+  )
 
 type AllocationRejection =
   | 'SESSION_HALTED'
@@ -229,6 +254,121 @@ type AllocationRejection =
   | 'CLUSTER_LIMIT'
   | 'INVALID_STOP'
   | 'NO_WHOLE_SHARE_CAPACITY'
+
+type PositionDecision =
+  | { readonly admitted: false; readonly reason: AllocationRejection }
+  | { readonly admitted: true; readonly shares: string; readonly position: PortfolioRiskPosition }
+
+const allocationCut = (book: PortfolioRiskBook, previous: IntradayDrawdownState, policy: PortfolioRiskPolicy) =>
+  Result.gen(function* () {
+    const policyHash = yield* hashPolicy(policy)
+    const current = balances(book)
+    if (current.equityMicros <= 0n)
+      return yield* Result.fail(new JevContractError({ message: 'Portfolio equity must be positive' }))
+    const throttle = observeDrawdown(previous, current.equityMicros, policy)
+    return { book, policy, policyHash, current, throttle }
+  })
+
+type AllocationMode =
+  | { readonly kind: 'filled' }
+  | { readonly kind: 'pending'; readonly reservations: readonly PortfolioRiskPosition[] }
+
+const sizePosition = (
+  { book, policy, current, throttle }: Result.Result.Success<ReturnType<typeof allocationCut>>,
+  candidate: PortfolioRiskCandidate,
+  mode: AllocationMode,
+): PositionDecision => {
+  const reject = (reason: AllocationRejection): PositionDecision => ({ admitted: false, reason })
+  if (throttle.state.halted) return reject('SESSION_HALTED')
+
+  const equity = current.equityMicros
+  let gross = current.grossNotionalMicros
+  let risk = current.aggregateOpenRiskMicros
+  let funding = min(current.availableCashMicros, BigInt(book.buyingPowerMicros))
+  // Opposing pending orders may never fill. Bound the all-long and all-short fill subsets separately.
+  let longNet = current.netDirectionalNotionalMicros
+  let shortNet = -longNet
+  const pending = mode.kind === 'pending'
+  const reservations = pending ? mode.reservations : []
+  for (const position of reservations) {
+    const notional = BigInt(position.notionalMicros)
+    gross += notional
+    risk += BigInt(position.stopRiskMicros)
+    if (position.side === RiskParitySide.Short) {
+      shortNet += notional
+      funding -= shortCollateral(notional)
+    } else {
+      longNet += notional
+      funding -= notional
+    }
+  }
+  if (funding < 0n) return reject('COLLATERAL_DEFICIT')
+  const positions = pending ? [...book.positions, ...reservations] : book.positions
+  const grossLimit = (equity * BigInt(policy.maxPortfolioGrossWeightBps)) / BPS
+  const netLimit = (equity * BigInt(policy.maxPortfolioNetDirectionalWeightBps)) / BPS
+  const positionLimit = (equity * BigInt(policy.maxPerPositionWeightBps)) / BPS
+  const riskLimit = (equity * BigInt(policy.maxAggregateOpenRiskBps)) / BPS
+  const clusterCounts = new Map<string, number>()
+  for (const position of positions) {
+    const key = `${position.cluster}:${position.side}`
+    const count = (clusterCounts.get(key) ?? 0) + 1
+    if (count > policy.maxSameDirectionPerCluster || BigInt(position.notionalMicros) > positionLimit)
+      return reject('EXISTING_LIMIT_BREACH')
+    clusterCounts.set(key, count)
+  }
+  if (
+    positions.length > policy.maxConcurrentPositions ||
+    gross > grossLimit ||
+    max(longNet, shortNet) > netLimit ||
+    risk > riskLimit
+  )
+    return reject('EXISTING_LIMIT_BREACH')
+  if (positions.length === policy.maxConcurrentPositions) return reject('SLOT_LIMIT')
+  if (positions.some(({ symbol }) => symbol === candidate.symbol)) return reject('SYMBOL_ALREADY_OPEN')
+  const cluster = clusterBySymbol[candidate.symbol]
+  if ((clusterCounts.get(`${cluster}:${candidate.side}`) ?? 0) >= policy.maxSameDirectionPerCluster)
+    return reject('CLUSTER_LIMIT')
+
+  const effectivePrice = BigInt(candidate.effectiveEntryPriceMicros)
+  const stopPrice = BigInt(candidate.stopPriceMicros)
+  const plannedPrice = BigInt(candidate.plannedEntryPriceMicros)
+  const stop = evaluateEffectiveStopFloorGuard({
+    side: candidate.side,
+    plannedEntryPriceMicros: plannedPrice,
+    effectiveEntryPriceMicros: effectivePrice,
+    stopPriceMicros: stopPrice,
+    ...STOP_FLOORS,
+  })
+  if (!stop.admitted || stop.plannedStopDistanceMicros === null || stop.effectiveStopDistanceMicros === null)
+    return reject('INVALID_STOP')
+  const riskPerShare = max(BigInt(stop.plannedStopDistanceMicros), BigInt(stop.effectiveStopDistanceMicros))
+  const short = candidate.side === RiskParitySide.Short
+  const price = pending ? max(plannedPrice, effectivePrice) : effectivePrice
+  const requiredBps = short ? (pending ? collateralBps : collateralBps - BPS) : BPS
+  const fundingNotional = (funding * BPS) / requiredBps
+  const shares = [
+    BigInt(candidate.maximumShares),
+    positionLimit / price,
+    (grossLimit - gross) / price,
+    (netLimit - (short ? shortNet : longNet)) / price,
+    fundingNotional / price,
+    min(BigInt(throttle.riskBudgetMicros), riskLimit - risk) / riskPerShare,
+  ].reduce(min)
+  if (shares === 0n) return reject('NO_WHOLE_SHARE_CAPACITY')
+
+  const notional = shares * price
+  return {
+    admitted: true,
+    shares: shares.toString(),
+    position: {
+      symbol: candidate.symbol,
+      side: candidate.side,
+      cluster,
+      notionalMicros: notional.toString(),
+      stopRiskMicros: (shares * riskPerShare).toString(),
+    },
+  }
+}
 
 /**
  * Size and reserve one new whole-share position at its effective entry price. The caller must
@@ -246,93 +386,68 @@ export const allocatePortfolioRisk = (
     const candidate = yield* decode(PortfolioRiskCandidateSchema, candidateInput, 'Invalid portfolio risk candidate')
     const policy = yield* decode(PortfolioRiskPolicySchema, policyInput, 'Invalid portfolio risk policy')
     const previous = yield* decode(IntradayDrawdownStateSchema, drawdownInput, 'Invalid session drawdown state')
-    const policyHash = yield* hashPolicy(policy)
-    const current = balances(book)
-    const equity = current.equityMicros
-    if (equity <= 0n) return yield* Result.fail(new JevContractError({ message: 'Portfolio equity must be positive' }))
-    const throttle = observeDrawdown(previous, equity, policy)
-    const reject = (reason: AllocationRejection): AllocationDecision => ({
-      admitted: false,
-      reason,
-      policyHash,
-      throttle,
-    })
+    const cut = yield* allocationCut(book, previous, policy)
+    const { policyHash, throttle } = cut
+    const decision = sizePosition(cut, candidate, { kind: 'filled' })
+    if (!decision.admitted) return { ...decision, policyHash, throttle }
 
-    if (throttle.state.halted) return reject('SESSION_HALTED')
-    if (current.availableCashMicros < 0n) return reject('COLLATERAL_DEFICIT')
-
-    const grossLimit = (equity * BigInt(policy.maxPortfolioGrossWeightBps)) / BPS
-    const netLimit = (equity * BigInt(policy.maxPortfolioNetDirectionalWeightBps)) / BPS
-    const positionLimit = (equity * BigInt(policy.maxPerPositionWeightBps)) / BPS
-    const riskLimit = (equity * BigInt(policy.maxAggregateOpenRiskBps)) / BPS
-    const clusterCounts = new Map<string, number>()
-    for (const position of book.positions) {
-      const key = `${position.cluster}:${position.side}`
-      const count = (clusterCounts.get(key) ?? 0) + 1
-      if (count > policy.maxSameDirectionPerCluster || BigInt(position.notionalMicros) > positionLimit)
-        return reject('EXISTING_LIMIT_BREACH')
-      clusterCounts.set(key, count)
-    }
-    if (
-      book.positions.length > policy.maxConcurrentPositions ||
-      current.grossNotionalMicros > grossLimit ||
-      abs(current.netDirectionalNotionalMicros) > netLimit ||
-      current.aggregateOpenRiskMicros > riskLimit
-    )
-      return reject('EXISTING_LIMIT_BREACH')
-    if (book.positions.length === policy.maxConcurrentPositions) return reject('SLOT_LIMIT')
-    if (book.positions.some(({ symbol }) => symbol === candidate.symbol)) return reject('SYMBOL_ALREADY_OPEN')
-    const cluster = clusterBySymbol[candidate.symbol]
-    if ((clusterCounts.get(`${cluster}:${candidate.side}`) ?? 0) >= policy.maxSameDirectionPerCluster)
-      return reject('CLUSTER_LIMIT')
-
-    const price = BigInt(candidate.effectiveEntryPriceMicros)
-    const stopPrice = BigInt(candidate.stopPriceMicros)
-    const plannedPrice = BigInt(candidate.plannedEntryPriceMicros)
-    const stop = evaluateEffectiveStopFloorGuard({
-      side: candidate.side,
-      plannedEntryPriceMicros: plannedPrice,
-      effectiveEntryPriceMicros: price,
-      stopPriceMicros: stopPrice,
-      ...STOP_FLOORS,
-    })
-    if (!stop.admitted || stop.plannedStopDistanceMicros === null || stop.effectiveStopDistanceMicros === null)
-      return reject('INVALID_STOP')
-    const riskPerShare = max(BigInt(stop.plannedStopDistanceMicros), BigInt(stop.effectiveStopDistanceMicros))
+    const notional = BigInt(decision.position.notionalMicros)
     const short = candidate.side === RiskParitySide.Short
-    const availableFunding = min(current.availableCashMicros, BigInt(book.buyingPowerMicros))
-    const fundingNotional = short ? (availableFunding * BPS) / (collateralBps - BPS) : availableFunding
-    const shares = [
-      BigInt(candidate.maximumShares),
-      positionLimit / price,
-      (grossLimit - current.grossNotionalMicros) / price,
-      (netLimit - (short ? -current.netDirectionalNotionalMicros : current.netDirectionalNotionalMicros)) / price,
-      fundingNotional / price,
-      min(BigInt(throttle.riskBudgetMicros), riskLimit - current.aggregateOpenRiskMicros) / riskPerShare,
-    ].reduce(min)
-    if (shares === 0n) return reject('NO_WHOLE_SHARE_CAPACITY')
-
-    const notional = shares * price
     // Short proceeds stay in ledger cash and fund part of this slot's segregated collateral.
     const funding = short ? shortCollateral(notional) - notional : notional
     return {
       admitted: true,
       policyHash,
       throttle,
-      shares: shares.toString(),
+      shares: decision.shares,
       nextBook: {
         cashMicros: (BigInt(book.cashMicros) + (short ? notional : -notional)).toString(),
         buyingPowerMicros: (BigInt(book.buyingPowerMicros) - funding).toString(),
-        positions: [
-          ...book.positions,
-          {
-            symbol: candidate.symbol,
-            side: candidate.side,
-            cluster,
-            notionalMicros: notional.toString(),
-            stopRiskMicros: (shares * riskPerShare).toString(),
-          },
-        ],
+        positions: [...book.positions, decision.position],
       },
     }
+  })
+
+const ConcurrentAllocationSchema = Schema.Struct({
+  book: PortfolioRiskBookSchema,
+  reservations: Schema.Array(PortfolioRiskPositionSchema).check(Schema.isMaxLength(universeSize)),
+  candidates: Schema.Array(PortfolioRiskCandidateSchema),
+  drawdown: IntradayDrawdownStateSchema,
+  policy: PortfolioRiskPolicySchema,
+}).check(
+  Schema.makeFilter(
+    ({ book, reservations }) => {
+      const occupied = [...book.positions, ...reservations]
+      return new Set(occupied.map(({ symbol }) => symbol)).size === occupied.length
+    },
+    { expected: 'disjoint held and pending symbols' },
+  ),
+)
+
+export type ConcurrentPortfolioAllocation = AllocationEvidence & {
+  readonly decisions: readonly PositionDecision[]
+  readonly reservations: readonly PortfolioRiskPosition[]
+}
+
+/**
+ * Reserve ranked shadow candidates against one pre-order snapshot. Carry the returned reservations
+ * forward until reconciliation, not as filled positions. Cash and buying power are before reservations.
+ */
+export const allocateConcurrentPortfolioRisk = (
+  input: typeof ConcurrentAllocationSchema.Type,
+): Result.Result<ConcurrentPortfolioAllocation, JevContractError> =>
+  Result.gen(function* () {
+    const { book, drawdown, policy, reservations, candidates } = yield* decode(
+      ConcurrentAllocationSchema,
+      input,
+      'Invalid concurrent portfolio allocation',
+    )
+    const cut = yield* allocationCut(book, drawdown, policy)
+    const pending = [...reservations]
+    const decisions = candidates.map((candidate) => {
+      const decision = sizePosition(cut, candidate, { kind: 'pending', reservations: pending })
+      if (decision.admitted) pending.push(decision.position)
+      return decision
+    })
+    return freezeEvidence({ policyHash: cut.policyHash, throttle: cut.throttle, decisions, reservations: pending })
   })
