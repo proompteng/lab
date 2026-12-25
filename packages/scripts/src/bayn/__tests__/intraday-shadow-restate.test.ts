@@ -37,7 +37,7 @@ type RestateDeployment = {
 const baynDir = resolve(import.meta.dir, '../../../../../argocd/applications/bayn')
 const readManifest = (filename: string) => readFileSync(resolve(baynDir, filename), 'utf8')
 const read = (filename: string) => parse(readManifest(filename))
-const worker = read('daily-sleeves-worker.yaml') as RestateDeployment
+const worker = read('intraday-shadow-worker.yaml') as RestateDeployment
 const research = read('research-worker.yaml') as RestateDeployment
 const kustomization = read('kustomization.yaml') as { resources: string[] }
 const secretRefs = (container: Container) =>
@@ -66,10 +66,12 @@ test('retired legacy PVC manifests are removed after verified cold archival', ()
   }
 })
 
-test('daily sleeves and scorecard run on Restate without legacy CronJobs or storage mounts', () => {
-  expect(kustomization.resources).toContain('daily-sleeves-worker.yaml')
-  expect(kustomization.resources).toContain('daily-sleeves-networkpolicy.yaml')
+test('intraday shadow worker and scorecard run on Restate without legacy CronJobs, manifests, or storage mounts', () => {
+  expect(kustomization.resources).toContain('intraday-shadow-worker.yaml')
+  expect(kustomization.resources).toContain('intraday-shadow-networkpolicy.yaml')
   for (const removed of [
+    'daily-sleeves-worker.yaml',
+    'daily-sleeves-networkpolicy.yaml',
     'macro-daily-sleeves-cronjob.yaml',
     'daily-scorecard-cronjob.yaml',
     'daily-jobs-networkpolicy.yaml',
@@ -84,7 +86,7 @@ test('daily sleeves and scorecard run on Restate without legacy CronJobs or stor
   expect(worker).toMatchObject({
     apiVersion: 'restate.dev/v1beta1',
     kind: 'RestateDeployment',
-    metadata: { name: 'bayn-daily-sleeves' },
+    metadata: { name: 'bayn-intraday-shadow' },
     spec: {
       replicas: 1,
       restate: { register: { service: { name: 'restate', namespace: 'restate', port: 9070 } } },
@@ -133,11 +135,11 @@ test('daily sleeves and scorecard run on Restate without legacy CronJobs or stor
   ])
 })
 
-test('bayn-daily-sleeves network policy allows only Restate ingress and least-privilege egress', () => {
-  const docs = parseAllDocuments(readManifest('daily-sleeves-networkpolicy.yaml')).map((doc) => doc.toJSON())
+test('bayn-intraday-shadow network policy allows only Restate ingress and least-privilege egress', () => {
+  const docs = parseAllDocuments(readManifest('intraday-shadow-networkpolicy.yaml')).map((doc) => doc.toJSON())
   expect(docs).toHaveLength(1)
   const policy = docs[0]
-  expect(policy.metadata.name).toBe('bayn-daily-sleeves')
+  expect(policy.metadata.name).toBe('bayn-intraday-shadow')
   expect(policy.spec.policyTypes).toEqual(['Ingress', 'Egress'])
   expect(policy.spec.ingress).toEqual([
     {

@@ -1553,4 +1553,60 @@ describe('Codex durable session recovery boundary', () => {
       }),
     ).toBeNull()
   })
+
+  it('resolves background tasks with Duration lines or truncated RUNNING output via task-<stepIndex> fallback and reports unresolved IDs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-bg-fallback-'))
+    tempDirs.push(dir)
+    const home = join(dir, 'home')
+
+    await seedAgyNativeState(home, 'agy-bg-duration', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }],
+      },
+      // Truncated RUNNING entry without the explicit "Tool is running as a background task" marker
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        step_index: 40,
+        tool_name: 'run_command',
+        content: 'The tool output was truncated...',
+      },
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        step_index: 41,
+        content: 'Task id "agy-bg-duration/task-40" finished with result:\nDuration: 6s\nCommand exited with code 0.',
+      },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', step_index: 42, content: 'Done' },
+    ])
+    const resolved = await inspectAgyNativeSession({ homeDir: home, conversationId: 'agy-bg-duration' })
+    expect(resolved.unresolvedToolCallIds).toEqual([])
+    expect(resolved.threadStatus).toBe('idle')
+    expect(resolved.lastTurn?.status).toBe('completed')
+
+    // Cold-start recovery refusal includes the concrete unresolved step ID(s).
+    await seedAgyNativeState(home, 'agy-bg-still-running', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      { type: 'GENERIC', status: 'RUNNING', step_index: 458, tool_name: 'run_command' },
+    ])
+    const unresolved = await inspectAgyNativeSession({ homeDir: home, conversationId: 'agy-bg-still-running' })
+    expect(unresolved.unresolvedToolCallIds).toEqual(['step-458'])
+    const refusal = evaluateSessionRecovery({
+      capabilities: AGY_CLI_RECOVERY_CAPABILITIES,
+      fence: { agentRunUid: 'run-bg', workspaceUid: 'ws-bg', attemptGeneration: 2 },
+      operation: { agentRunUid: 'run-bg', operationId: 'op-2', inputDigest: 'a'.repeat(64) },
+      checkpoint: null,
+      explicitResumeConversationId: 'agy-bg-still-running',
+      nativeState: unresolved,
+    })
+    expect(refusal).toMatchObject({
+      action: 'refuse',
+      code: 'unresolved_tool_calls',
+      message: expect.stringContaining('step-458'),
+    })
+  })
 })

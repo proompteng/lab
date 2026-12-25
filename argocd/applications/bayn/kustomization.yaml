@@ -36,8 +36,8 @@ resources:
 - bayn-research-writer-db-sealedsecret.yaml
 - bayn-research-authority-sealedsecret.yaml
 - research-worker.yaml
-- daily-sleeves-worker.yaml
-- daily-sleeves-networkpolicy.yaml
+- intraday-shadow-worker.yaml
+- intraday-shadow-networkpolicy.yaml
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
 - research-writer-networkpolicy.yaml
@@ -55,10 +55,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:e5a238e7c58f92aa13821b5a719d40fb09d7a255d15911a2da70f3e6fa18f679
+  digest: sha256:0c8c8ae44b6fbd68ffa6accfa8ff8ae4979f7309f6d4ba265914c5c148c9bc53
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:92b8a1264f11a1daa745e9537f8be9a70a79d055497a09dbd67ccf0c421839a6
+  digest: sha256:fb37ee754e873f375bf58f266d23315ad9347b76910aeac7be9bbf15f54fff24
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:ec87f06ff93cdcc6589f8c67d2db52ceb2b3a598687fcc5ad8dda79828371660
+  digest: sha256:cc0931e14011abe426fbbd8e5065812d461f49d3b7514376840d14701ca21ea5
