@@ -41,6 +41,11 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertEqual(conf_doc["attributes"]["access.token.lifespan"], "28800")
         self.assertIn("https://agent.meta.ai/api/hatch/oauth/callback", conf_doc["redirectUris"])
         self.assertIn("https://chatgpt.com/connector_platform_oauth_redirect", conf_doc["redirectUris"])
+        self.assertIn("https://chatgpt.com/connector/oauth/*", conf_doc["redirectUris"])
+        self.assertIn(
+            "https://openwebui.ide-newton.ts.net/oauth/clients/mcp:agents-shell-openwebui/callback",
+            conf_doc["redirectUris"],
+        )
 
         pub_doc = self.bootstrap.build_client_doc(public, None)
         self.assertTrue(pub_doc["publicClient"])
@@ -48,6 +53,8 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertEqual(pub_doc["attributes"]["pkce.code.challenge.required"], "true")
         self.assertEqual(pub_doc["attributes"]["pkce.code.challenge.method"], "S256")
         self.assertIn("https://vertexaisearch.cloud.google.com/oauth-redirect", pub_doc["redirectUris"])
+        self.assertIn("https://agent.meta.ai/api/hatch/oauth/callback", pub_doc["redirectUris"])
+        self.assertIn("https://muse.ai/api/hatch/oauth/callback", pub_doc["redirectUris"])
 
     def test_cimd_policy_includes_resource_indicator_allow_list(self) -> None:
         mcp = self.realm["mcp"]
@@ -64,8 +71,22 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertFalse(cfg["cimd-allow-http-scheme"])
         self.assertEqual(cfg["cimd-resource-indicator-allow-list"], ["https://agents-shell.proompteng.ai/mcp"])
         self.assertIn("*.meta.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.muse.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.google", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google.com", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.chatgpt.com", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.oaistatic.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.claude.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.opencode.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.ide-newton.ts.net", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("127.0.0.1", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("localhost", cfg["cimd-allow-permitted-domains"])
+
+        cond_cfg = policy["conditions"][0]["configuration"]
+        self.assertIn("*.opencode.ai", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertIn("*.ide-newton.ts.net", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertNotIn("127.0.0.1", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertNotIn("localhost", cond_cfg["client-id-uri-allow-permitted-domains"])
 
         pkce_exec = next(e for e in profile["executors"] if e["executor"] == "pkce-enforcer")
         self.assertTrue(pkce_exec["configuration"]["auto-configure"])

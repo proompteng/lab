@@ -378,6 +378,15 @@ const expected = {
   'arc-runner': {
     creationCriteria: 'single',
     images: [imageRepo('arc-runner')],
+    externalImages: [
+      {
+        repoURL: 'ghcr.io/actions/actions-runner',
+        imageSelectionStrategy: 'SemVer',
+        allowTagsRegexes: ['^2\\.[0-9]+\\.[0-9]+$'],
+        platform: 'linux/amd64',
+        cacheByTag: true,
+      },
+    ],
     apps: ['arc'],
     includePaths: [
       'nix/images/arc-runner.nix',
@@ -808,8 +817,9 @@ describe('Kargo direct-push GitOps contract', () => {
         }
       }
 
+      const externalImages = 'externalImages' in contract ? contract.externalImages : []
       const subscriptions = warehouse?.spec?.subscriptions as Array<Record<string, any>>
-      expect(subscriptions).toHaveLength(contract.images.length + (sourceFromImage ? 0 : 1))
+      expect(subscriptions).toHaveLength(contract.images.length + externalImages.length + (sourceFromImage ? 0 : 1))
       const git = subscriptions.find((subscription) => subscription.git)?.git
       if (sourceFromImage) {
         expect(git).toBeUndefined()
@@ -830,8 +840,11 @@ describe('Kargo direct-push GitOps contract', () => {
       const imageSubscriptions = subscriptions
         .filter((subscription) => subscription.image)
         .map((subscription) => subscription.image)
-      expect(imageSubscriptions.map((image) => image.repoURL)).toEqual(contract.images)
-      for (const image of imageSubscriptions) {
+      expect(imageSubscriptions.map((image) => image.repoURL)).toEqual([
+        ...contract.images,
+        ...externalImages.map((image) => image.repoURL),
+      ])
+      for (const image of imageSubscriptions.slice(0, contract.images.length)) {
         expect(image.imageSelectionStrategy).toBe(contract.imageStrategy ?? 'NewestBuild')
         expect(image.discoveryLimit).toBe(stageName === 'proompteng' ? 1 : 20)
         expect(image.strictSemvers).toBe(true)
@@ -847,6 +860,13 @@ describe('Kargo direct-push GitOps contract', () => {
         } else {
           expect(image.allowTagsRegexes).toEqual([contract.tagRegex ?? '^kargo-sha-[0-9a-f]{40}$'])
         }
+      }
+      for (const [index, expectedExternal] of externalImages.entries()) {
+        expect(imageSubscriptions[contract.images.length + index]).toMatchObject({
+          ...expectedExternal,
+          discoveryLimit: 20,
+          strictSemvers: true,
+        })
       }
     }
   })
@@ -980,6 +1000,9 @@ describe('Kargo direct-push GitOps contract', () => {
       expect(vars.srcPath).toBe('./src')
       expect(vars.outPath).toBe('./out')
       for (const image of contract.images) expect(JSON.stringify(vars)).toContain(image)
+      if ('externalImages' in contract) {
+        for (const image of contract.externalImages) expect(JSON.stringify(vars)).toContain(image.repoURL)
+      }
 
       const requestedFreight = stage?.spec?.requestedFreight as Array<Record<string, any>>
       expect(requestedFreight).toHaveLength(1)
@@ -1179,6 +1202,23 @@ describe('Kargo direct-push GitOps contract', () => {
         ),
       ),
     )
+    const arcRunnerSteps = (stageMap.get('arc-runner')?.spec?.promotionTemplate?.spec?.steps ?? []) as Array<
+      Record<string, any>
+    >
+    const arcRunnerUpdate = arcRunnerSteps.find(
+      (candidate) =>
+        candidate.uses === 'yaml-update' && candidate.config?.path === './out/argocd/applications/arc/application.yaml',
+    )
+    for (const index of [1, 2, 3, 4, 5, 6]) {
+      expect(arcRunnerUpdate?.config?.updates).toContainEqual({
+        key: `spec.sources.${index}.helm.valuesObject.template.spec.initContainers.0.image`,
+        value: '${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}',
+      })
+      expect(arcRunnerUpdate?.config?.updates).toContainEqual({
+        key: `spec.sources.${index}.helm.valuesObject.template.spec.containers.0.image`,
+        value: '${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}',
+      })
+    }
     expectYamlUpdate('bumba', './out/argocd/applications/bumba/deployment.yaml', [
       'spec.template.spec.containers.0.env.6.value',
     ])
