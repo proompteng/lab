@@ -775,5 +775,59 @@ class CleanupTest(unittest.TestCase):
             self.prepare()
 
 
+    def test_auxiliary_build_tags_prune_independently_of_primary_and_human_tags(self):
+        for number in range(5):
+            self.tag("sha-" + format(number, "040x"), self.image)
+        auxiliary = [
+            "sha-" + format(10, "040x") + "-amd64",
+            "sha-" + format(11, "040x") + "-arm64",
+            format(12, "012x") + "-amd64",
+            "prepared-" + format(13, "040x") + "-arm64",
+            "receipt-kargo-sha-" + format(14, "040x") + "-run-42",
+            "build-" + format(15, "040x") + "-run-43-amd64",
+            "release-" + format(16, "040x") + "-run-44",
+            "kvm-tests-" + format(17, "040x") + "-amd64-100-1",
+            "cache-pr-15000-amd64",
+        ]
+        for index, tag in enumerate(auxiliary):
+            path = self.tag(tag, self.image)
+            stamp = time.time_ns() - (20 - index) * 86400 * 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+        human = [
+            "latest",
+            "latest-amd64",
+            "main",
+            "cache",
+            "0.594.0",
+            "sha256-" + "b" * 64 + ".sig",
+        ]
+        for tag in human:
+            self.tag(tag, self.image)
+        plan = self.prepare(prune=True)
+        names = {row["tag"] for row in plan["deleteTags"]}
+        self.assertEqual(names, set(auxiliary[:4]))
+        for tag in human:
+            self.assertNotIn(tag, names)
+        for number in range(5):
+            self.assertNotIn("sha-" + format(number, "040x"), names)
+        result = self.collect(plan)
+        self.assertEqual(result["deletedTags"], 4)
+
+    def test_prepare_bounds_tag_deletions_oldest_first(self):
+        ordered = [
+            "sha-" + format(number, "040x") + "-amd64" for number in range(10)
+        ]
+        for index, tag in enumerate(ordered):
+            path = self.tag(tag, self.image)
+            stamp = time.time_ns() - (30 - index) * 86400 * 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+        plan = self.store.prepare(
+            self.references, prune_tags=True, max_tags=2
+        )
+        self.assertEqual([row["tag"] for row in plan["deleteTags"]], ordered[:2])
+        result = self.collect({**plan, "pvcUid": "claim", "pv": "volume"})
+        self.assertEqual(result["deletedTags"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
