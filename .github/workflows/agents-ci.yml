@@ -686,6 +686,38 @@ jobs:
           kubectl -n agents-runner-ci wait --for=jsonpath='{.status.phase}'=Succeeded \
             pod/runner-toolchain-smoke --timeout=180s
 
+      - name: Pre-pull published Agents images into Kind
+        if: github.event_name != 'merge_group'
+        timeout-minutes: 25
+        env:
+          SMOKE_RUNNER_IMAGE: ${{ steps.smoke_runner.outputs.image }}
+          SMOKE_RUNNER_BUILD_LOCAL: ${{ steps.smoke_runner.outputs.build_local }}
+        run: |
+          set -euo pipefail
+          images=()
+          if [ -n "${BUILT_AGENTS_CONTROL_PLANE_IMAGE_DIGEST:-}" ]; then
+            images+=("${BUILT_AGENTS_CONTROL_PLANE_IMAGE_REPOSITORY}:${BUILT_AGENTS_CONTROL_PLANE_IMAGE_TAG}@${BUILT_AGENTS_CONTROL_PLANE_IMAGE_DIGEST}")
+          fi
+          if [ -n "${BUILT_AGENTS_CONTROLLER_IMAGE_DIGEST:-}" ]; then
+            images+=("${BUILT_AGENTS_CONTROLLER_IMAGE_REPOSITORY}:${BUILT_AGENTS_CONTROLLER_IMAGE_TAG}@${BUILT_AGENTS_CONTROLLER_IMAGE_DIGEST}")
+          fi
+          if [ "${SMOKE_RUNNER_BUILD_LOCAL}" != 'true' ] && [ -n "${SMOKE_RUNNER_IMAGE:-}" ]; then
+            images+=("${SMOKE_RUNNER_IMAGE}")
+          fi
+          for image in "${images[@]}"; do
+            echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Pre-pulling ${image} into ${KIND_CLUSTER_NAME}-control-plane"
+            for attempt in 1 2; do
+              if docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl pull "${image}"; then
+                break
+              fi
+              if [ "${attempt}" -eq 2 ]; then
+                exit 1
+              fi
+              echo "Retrying crictl pull for ${image} after transient error..." >&2
+              sleep 5
+            done
+          done
+
       - name: Run Agents integration smoke test
         env:
           AGENTS_NAMESPACE: agents-ci
