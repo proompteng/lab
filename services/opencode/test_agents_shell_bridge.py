@@ -1,5 +1,6 @@
 import http.server
 import json
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -69,8 +70,10 @@ class AgentsShellBridgeTest(unittest.TestCase):
                         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}),
                     ]
                 ) + "\n"
+                runtime = shutil.which("bun") or shutil.which("node")
+                self.assertIsNotNone(runtime, "expected bun or node in PATH")
                 proc = subprocess.run(
-                    ["bun", str(BRIDGE_PATH), f"http://127.0.0.1:{port}/mcp", str(token_file)],
+                    [runtime, str(BRIDGE_PATH), f"http://127.0.0.1:{port}/mcp", str(token_file)],
                     input=stdin_payload,
                     text=True,
                     capture_output=True,
