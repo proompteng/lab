@@ -434,7 +434,7 @@ class Store:
             list(map_work(verify, expected_sizes.items()))
         return marked, {digest: manifests[digest] for digest in visited}
 
-    def prepare(self, references, keep=5, days=7, prune_tags=True, max_tags=2000):
+    def prepare(self, references, keep=5, days=7, prune_tags=True, max_tags=1500):
         if not isinstance(keep, int) or keep < 5 or days < 7:
             raise ValueError("Retention requires keep>=5 and days>=7")
         started = time.monotonic()
@@ -477,12 +477,21 @@ class Store:
                     result.append({"digest": digest, "signature": value})
             return result
 
+        def warm_tag(row):
+            path = self.repository(row["repository"]) / "_manifests/tags" / row["tag"]
+            try:
+                tag_inventory(path)
+            except (FileNotFoundError, ValueError):
+                return
+
         with worker_pool(self.workers) as map_work:
             blobs = [
                 row
                 for rows in map_work(candidates, (self.root / "blobs/sha256").iterdir())
                 for row in rows
             ]
+            if deletes:
+                list(map_work(warm_tag, deletes))
         blobs.sort(key=lambda row: row["signature"][2], reverse=True)
         result = {
             "version": 2,
