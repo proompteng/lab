@@ -110,6 +110,9 @@ spec:
             - name: config
               mountPath: /etc/opencode
               readOnly: true
+            - name: agents-shell
+              mountPath: /var/run/secrets/agents-shell
+              readOnly: true
             - name: workload-api
               mountPath: /spiffe-workload-api
               readOnly: true
@@ -126,6 +129,14 @@ spec:
         - name: config
           configMap:
             name: opencode-config
+        - name: agents-shell
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: https://agents-shell.proompteng.ai/mcp
+                  expirationSeconds: 3600
+                  path: token
         - name: tmp
           emptyDir:
             sizeLimit: 4Gi
