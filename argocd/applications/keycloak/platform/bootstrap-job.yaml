@@ -84,6 +84,11 @@ spec:
                 secretKeyRef:
                   name: keycloak-platform-clients
                   key: PGADMIN_OIDC_CLIENT_SECRET
+            - name: MCP_CONFIDENTIAL_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-platform-mcp-client
+                  key: MCP_CONFIDENTIAL_OIDC_CLIENT_SECRET
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

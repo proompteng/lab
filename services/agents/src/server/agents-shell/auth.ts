@@ -43,9 +43,23 @@ export const oauthIdentityAllowed = (
   )
 }
 
-export const buildBearerChallenge = (config: AgentsShellConfig, error?: string, errorDescription?: string) => {
-  const metadataUrl = `${config.resource.replace(/\/$/, '')}${PROTECTED_RESOURCE_PATH}`
+export const protectedResourceMetadataPath = (resource: string) => {
+  const pathname = new URL(resource).pathname.replace(/\/+$/, '')
+  return pathname && pathname !== '/' ? `${PROTECTED_RESOURCE_PATH}${pathname}` : PROTECTED_RESOURCE_PATH
+}
+
+export const protectedResourceMetadataUrl = (resource: string) =>
+  `${new URL(resource).origin}${protectedResourceMetadataPath(resource)}`
+
+export const buildBearerChallenge = (
+  config: AgentsShellConfig,
+  error?: string,
+  errorDescription?: string,
+  scopes: readonly string[] = config.supportedScopes,
+) => {
+  const metadataUrl = protectedResourceMetadataUrl(config.resource)
   const parts = [`resource_metadata="${quoteAuthParam(metadataUrl)}"`]
+  if (scopes.length > 0) parts.push(`scope="${quoteAuthParam(scopes.join(' '))}"`)
   if (error) parts.push(`error="${error}"`)
   if (errorDescription) parts.push(`error_description="${quoteAuthParam(errorDescription)}"`)
   return `Bearer ${parts.join(', ')}`
@@ -205,12 +219,3 @@ export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
     })
   }
 }
-
-export const anonymousAuthContext = (authError?: OAuthChallenge): AuthContext => ({
-  subject: 'unauthenticated',
-  email: null,
-  username: null,
-  scopes: new Set(),
-  payload: {},
-  authError,
-})

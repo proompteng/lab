@@ -10,7 +10,8 @@ configMapGenerator:
 - name: opencode-config
   files:
   - opencode.json
+  - agents-shell-bridge.mjs
 images:
 - name: opencode-main
   newName: registry.ide-newton.ts.net/lab/opencode
-  digest: sha256:64abca7f96a48e8238d7dca7535ab492bd244059c93fa23f079d952a4a45c6a7
+  digest: sha256:b7c2a4d348769491c33ec438799aa0593b4d789c0d5e25942c2bca75399a5814

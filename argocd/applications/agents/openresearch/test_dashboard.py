@@ -176,7 +176,7 @@ def test_scoped_compute_and_shell_projections_and_network():
         audience = (
             "agents.proompteng.ai/colab-mcp"
             if name == "colab"
-            else "https://agents-shell.proompteng.ai"
+            else "https://agents-shell.proompteng.ai/mcp"
         )
         assert projections[name] == {
             "defaultMode": 0o440,

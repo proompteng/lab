@@ -388,8 +388,8 @@ ENV AGENTS_SERVER_PROFILE=agents-shell \
   AGENTS_RUNTIME_SERVICE=agents-shell \
   AGENTS_SHELL_WORKSPACE_ROOT=/workspace \
   AGENTS_SHELL_AUDIT_LOG_PATH=/workspace/.agents-shell/audit.jsonl \
-  AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai \
-  AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/master \
+  AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai/mcp \
+  AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/platform \
   AGENTS_SHELL_ALLOWED_K8S_NAMESPACES=agents
 
 CMD ["./scripts/agents-shell-entrypoint.sh"]
