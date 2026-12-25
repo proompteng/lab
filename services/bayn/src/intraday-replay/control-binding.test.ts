@@ -4,7 +4,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { AccountStatus, Authority } from '../execution/contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { prepareControlStudy } from './control-study'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { bindControlStudyInput, ControlStudyOpeningSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
 import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'

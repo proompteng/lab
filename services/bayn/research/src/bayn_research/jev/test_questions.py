@@ -64,6 +64,8 @@ def test_nested_state(issue, value):
 
 def test_strict_spec_and_request_budgets():
     request = build_request(STATE, BANK, image=PNG)
+    assert request["model"] == "jev-1.16.0"
+    assert lint_request({**request, "model": "jev-1.14.0"}) == ["model"]
     assert len(request["questions"]) == 14
     assert lint_request(request) == []
     assert lint_request({"model": MODEL, "state": STATE, "questions": {}}) == ["question_count"]
@@ -200,3 +202,13 @@ def test_cache_cannot_supply_unbound_or_contradictory_answers(name, field, value
     bad["answers"][name][field] = value
     with pytest.raises(ValueError):
         decode(q, bad)
+
+
+def test_decode_accepts_nullable_box_confidence():
+    q = build_request(STATE, FEATURES, image=PNG)
+    null_conf = deepcopy(example())
+    null_conf["answers"]["region"]["confidence"] = None
+    decoded = decode(q, null_conf)
+    assert decoded["ar.region.confidence"] is None
+    assert decoded.keys() == decode(q, example()).keys()
+    assert decoded["ar.shelf"] == 0.71

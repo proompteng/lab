@@ -2,18 +2,69 @@ import type { PgClient } from '@effect/sql-pg'
 import { Data, Effect, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
-import { OrderType } from '@/src/execution/contracts'
+import { equityClockSession } from '@/src/equity-hours'
+import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
-import { verifyPerformanceDecisionJson } from '@/src/forward-performance/postgres/projection'
+import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
+import type { V53ExitPlan } from '@/src/forward-performance/v53-ct50-shadow'
+import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from '@/src/jev/alpha-gates'
+import {
+  decodeJevBatchResult,
+  JevBatchPlanVersion,
+  JevBatchResultSchema,
+  JevCandidatePlanStatus,
+  JevCandidateResultStatus,
+  JevEntryExclusion,
+  JevSourceExclusion,
+  usablePreparedJevBatchInferences,
+} from '@/src/jev/batch'
+import { entryCapacity } from '@/src/jev/entry-capacity'
+import { entryInferenceAvailableAt } from '@/src/jev/evidence'
+import { JevResolutionStatus } from '@/src/jev/resolution'
+import { JevPurpose } from '@/src/jev/portfolio'
+import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
+import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
+import {
+  portfolioRiskPolicyForProtocol,
+  protectiveStopLimitSlippageBps,
+  shortLiquidityGatePolicyForProtocol,
+  v58SafetyTakeProfitBps,
+} from '@/src/jev/v47-equity-policy'
+import {
+  applyV59BasketHedgePolicy,
+  evaluateV59XenonJevFilter,
+  type V59XenonFilterDecision,
+  type V59XenonJevRequest,
+} from '@/src/jev/v59-xenon-jev-questions'
+import { fundV59Order } from '@/src/jev/xenon-basket'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
+import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
-import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
+import { quantityFromNumber, quantityScale } from '@/src/quantity'
+import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
+import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+import {
+  planXenonProtectiveBracket,
+  usdToMicros,
+  type XenonPlannedEnterOrder,
+} from '@/src/strategy/xenon-intraday-core/signals'
+import {
+  AuditInput,
+  EntrySkipReason,
+  jevAuditSleeve,
+  type AuditJevEvaluation,
+  type AuditSkippedEntry,
+} from '@/tools/reports/live-profitability/evidence'
+import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 // A different deflate implementation changes chart bytes and leaves verified trades unattributed.
 export const auditRuntimeIssue =
@@ -47,6 +98,25 @@ const DecisionRef = Schema.Struct({
   created_at: Schema.Date,
 })
 const DecisionRow = Schema.Struct({ ...DecisionRef.fields, document_json: CycleDecisionJsonRow.fields.document_json })
+const decodeDecisionJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown))
+const isXenonV59 = Schema.is(
+  Schema.Struct({
+    bindings: Schema.Struct({ strategyProtocolHash: Schema.Literals(xenonV59Protocols) }),
+  }),
+)
+
+const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_json }: typeof DecisionRow.Type) => {
+  const decoded = decodeDecisionJson(document_json)
+  if (Result.isFailure(decoded)) return undefined
+  const document = decoded.success
+  if (isXenonV59(document)) {
+    const program = jevProgramForHash(document.bindings.strategyProtocolHash)
+    if (program === undefined) return undefined
+    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, program.protocol))
+  }
+  return verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]?.document
+}
+
 const ControllerRef = Schema.Struct({ id: Id, version: Id })
 const ControllerPass = Session.fields.controller.value
 const ControllerRow = Schema.Struct({
@@ -62,9 +132,15 @@ const StoredOrder = Schema.Struct({
   intentId: nullableId,
   strategyDecisionHash: nullableId,
   protectionEntryHash: nullableId,
+  submitStartedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
+  brokerAckAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
 })
 const { positions: PositionRows, ...reconciliationFields } = Session.fields.reconciliation.members[0].fields
 const ReconciliationCut = Schema.Struct({ id: nullableId, ...reconciliationFields })
+const SessionCut = Schema.Struct({
+  ...ReconciliationCut.fields,
+  lateReplacementAt: Schema.NullOr(UtcSourceTimestampSchema),
+})
 type Calendar = NonNullable<typeof Calendar.Type>
 
 class AuditScopeError extends Data.TaggedError('AuditScopeError')<{ readonly message: string }> {}
@@ -93,26 +169,35 @@ const readCut = (sql: PgClient.PgClient, date: string) =>
 const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string, endAt: Date) =>
   sql`
     WITH cycles AS (
-      SELECT cycle_id,decision_hash,state FROM autonomous_cycles
+      SELECT cycle_id,decision_hash,state,strategy_protocol_hash FROM autonomous_cycles
       WHERE account_id=${account} AND execution_session_date=${date}::date
         AND execution_calendar_source='alpaca-v2-calendar'
     ),
     actionable_entries AS (
-      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at,c.strategy_protocol_hash
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state<>'NO_TRADE' AND d.created_at<${endAt}
     ),
-    fallback_entry AS (
-      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+    xenon_rejected_no_trades AS (
+      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at,c.strategy_protocol_hash
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
-        AND NOT EXISTS (SELECT 1 FROM actionable_entries)
-      ORDER BY d.cycle_id
-      LIMIT 1
+        AND c.strategy_protocol_hash=ANY(${xenonStrategyProtocols}::text[])
+    ),
+    no_trade_protocols AS (
+      SELECT DISTINCT ON (c.strategy_protocol_hash)
+        'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+      FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
+      WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
+        AND c.strategy_protocol_hash NOT IN (SELECT strategy_protocol_hash FROM actionable_entries)
+        AND c.cycle_id NOT IN (SELECT cycle_id FROM xenon_rejected_no_trades)
+      ORDER BY c.strategy_protocol_hash, d.cycle_id
     )
     SELECT source,key,cycle_id,decision_hash,created_at FROM actionable_entries
     UNION ALL
-    SELECT source,key,cycle_id,decision_hash,created_at FROM fallback_entry
+    SELECT source,key,cycle_id,decision_hash,created_at FROM xenon_rejected_no_trades
+    UNION ALL
+    SELECT source,key,cycle_id,decision_hash,created_at FROM no_trade_protocols
     UNION ALL
     SELECT 'closure',d.cycle_id,d.cycle_id,d.close_decision_hash,d.created_at
     FROM cycles c JOIN autonomous_cycle_paper_closures d USING (cycle_id) WHERE d.created_at<${endAt}
@@ -144,6 +229,657 @@ const batchSize = 4
 const marketBatchSize = 16
 const controllerBatchSize = 512
 
+const mapTargetPlanSkipReason = (reason: string | null): EntrySkipReason => {
+  switch (reason) {
+    case 'SUBMISSION_CUTOFF_REACHED':
+      return EntrySkipReason.WindowExpiry
+    case 'INSUFFICIENT_BUYING_POWER':
+    case 'BELOW_MINIMUM_BUY_NOTIONAL':
+      return EntrySkipReason.InsufficientHeadroom
+    case 'INPUT_STALE':
+    case 'INPUT_MISMATCH':
+      return EntrySkipReason.QuoteDrift
+    case 'INSUFFICIENT_SELL_LIQUIDITY':
+      return EntrySkipReason.ShortBidDepth
+    case 'INSUFFICIENT_BUY_LIQUIDITY':
+      return EntrySkipReason.DisplayedSize
+    case 'SHORT_POSITION_NOT_ALLOWED':
+      return EntrySkipReason.ShortIneligible
+    default:
+      return EntrySkipReason.OtherUnfunded
+  }
+}
+
+const mapBatchExclusionSkipReason = (reason: string, side: 'LONG' | 'SHORT'): EntrySkipReason => {
+  switch (reason) {
+    case JevSourceExclusion.Freshness:
+    case JevSourceExclusion.NotReady:
+      return EntrySkipReason.QuoteDrift
+    case JevEntryExclusion.Spread:
+      return EntrySkipReason.SpreadGate
+    case JevEntryExclusion.DisplayedSize:
+      return side === 'SHORT' ? EntrySkipReason.ShortBidDepth : EntrySkipReason.DisplayedSize
+    case JevEntryExclusion.PostStopCooldown:
+      return EntrySkipReason.PostStopCooldown
+    case JevEntryExclusion.ConcurrentPositionOccupied:
+      return EntrySkipReason.AlreadyHeld
+    default:
+      return EntrySkipReason.OtherUnfunded
+  }
+}
+
+interface V59DecisionAuditContext {
+  readonly jevEvaluations: readonly AuditJevEvaluation[]
+  readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
+  readonly usableBySymbol: ReadonlySet<string>
+  readonly basketDroppedReasons: Readonly<Record<string, string>>
+  readonly fullOrders: readonly XenonPlannedEnterOrder[]
+  readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
+  readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
+  readonly featureContextBySymbol: ReadonlyMap<
+    string,
+    Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>['featureContexts'][number]
+  >
+}
+
+const extractXenonV59DecisionAudit = (
+  cycleId: string,
+  decisionHash: string,
+  target: {
+    readonly selectedSymbols: readonly string[]
+    readonly decidedAt: string
+    readonly evidence: {
+      readonly observation: unknown
+      readonly batchPlan: unknown
+      readonly batchResult?: unknown
+    }
+  },
+  dispatchable: boolean,
+  targetPlanStatus: string,
+): V59DecisionAuditContext | null => {
+  const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  if (Result.isFailure(reproduced)) return null
+  const { observation, plan, preparedPlan } = reproduced.success
+  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+  if (Result.isFailure(evaluatedPlan)) return null
+  const fullOrders = evaluatedPlan.success.fullOriginatingOrders.filter(
+    (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
+  )
+  const featureContextBySymbol = new Map(evaluatedPlan.success.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
+  const reconciled = usesReconciledXenonBaskets(observation.protocol)
+  const admissionMode = usesXenonVetoes(observation.protocol) ? ('VETO_ONLY' as const) : ('CONVICTION' as const)
+  const filledSet = new Set(observation.xenonFilledSymbols ?? [])
+  const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
+  for (const position of observation.portfolio?.brokerState.positions ?? []) {
+    const qty = BigInt(position.quantityAtoms)
+    if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
+  }
+  const ordersForBasket = reconciled
+    ? fullOrders.filter((order) => filledSet.has(order.symbol) || featureContextBySymbol.has(order.symbol))
+    : fullOrders
+
+  const decodedResult =
+    target.evidence.batchResult === undefined
+      ? null
+      : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
+  const usableInferences =
+    decodedResult !== null && Result.isSuccess(decodedResult)
+      ? usablePreparedJevBatchInferences(
+          preparedPlan,
+          decodedResult.success,
+          Date.parse(target.decidedAt),
+          JevBatchPlanVersion.V8,
+        )
+      : null
+  const inferenceBySymbol = new Map<string, Result.Result.Success<ReturnType<typeof entryInferenceAvailableAt>>>()
+  if (usableInferences !== null && Result.isSuccess(usableInferences)) {
+    for (const entry of usableInferences.success) {
+      inferenceBySymbol.set(entry.symbol, entry.inference)
+    }
+  } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
+    const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
+    if (Result.isSuccess(verifiedBatch)) {
+      const decidedAtMs = Date.parse(target.decidedAt)
+      for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
+        const planned = plan.candidates[index]
+        if (
+          planned?.status !== JevCandidatePlanStatus.Requested ||
+          candidate.status !== JevCandidateResultStatus.Resolved ||
+          candidate.resolution.status !== JevResolutionStatus.Recorded ||
+          candidate.receipt === null
+        )
+          continue
+        const inf = entryInferenceAvailableAt(
+          planned.request,
+          candidate.receipt,
+          decidedAtMs,
+          'bayn.entry-inference-input.v8',
+        )
+        if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+      }
+    }
+  }
+  const requestHashBySymbol = new Map<string, string>()
+  for (const candidate of preparedPlan.requests) {
+    if (candidate === undefined) continue
+    requestHashBySymbol.set(candidate.request.symbol, candidate.input.requestHash)
+  }
+
+  const decisionStatus: AuditJevEvaluation['decisionStatus'] =
+    dispatchable && targetPlanStatus === 'PLANNED' && target.selectedSymbols.length > 0
+      ? 'PLANNED'
+      : targetPlanStatus === 'BLOCKED'
+        ? 'BLOCKED'
+        : 'NO_TRADE'
+  const barCloseAt = observation.snapshot.manifest.rangeEndAt
+  const activeBySymbol = new Map<string, V59XenonFilterDecision | null>()
+  const usableBySymbol = new Set<string>()
+  const decisionsBySymbol: Record<
+    string,
+    Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+  > = {}
+  const convictionBySymbol = new Map<string, V59XenonFilterDecision | null>()
+
+  for (const order of ordersForBasket) {
+    const held = heldDirectionBySymbol.get(order.symbol)
+    if (reconciled) {
+      if (held !== undefined || filledSet.has(order.symbol)) continue
+    } else if (filledSet.has(order.symbol) || held === order.side) {
+      decisionsBySymbol[order.symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
+      continue
+    }
+    const plannedCandidate = plan.candidates.find((c) => c.symbol === order.symbol)
+    if (plannedCandidate?.status === JevCandidatePlanStatus.Excluded) continue
+    const inf = inferenceBySymbol.get(order.symbol)
+    if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
+      activeBySymbol.set(order.symbol, null)
+      convictionBySymbol.set(order.symbol, null)
+      continue
+    }
+    usableBySymbol.add(order.symbol)
+    const activeDecision = evaluateV59XenonJevFilter({
+      admission: admissionMode,
+      request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+      rawResponse: inf.jev.inference.response,
+      symbol: order.symbol,
+      tag: order.tag,
+      side: order.side,
+    })
+    const convictionDecision =
+      admissionMode === 'CONVICTION'
+        ? activeDecision
+        : evaluateV59XenonJevFilter({
+            admission: 'CONVICTION',
+            request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+            rawResponse: inf.jev.inference.response,
+            symbol: order.symbol,
+            tag: order.tag,
+            side: order.side,
+          })
+    activeBySymbol.set(order.symbol, activeDecision)
+    convictionBySymbol.set(order.symbol, convictionDecision)
+    decisionsBySymbol[order.symbol] = activeDecision
+  }
+
+  const equityMicros =
+    observation.portfolio !== undefined ? BigInt(observation.portfolio.brokerState.account.equityMicros) : 0n
+  const basketResult = applyV59BasketHedgePolicy({
+    orders: ordersForBasket,
+    decisionsBySymbol,
+    mode: 'STRICT_HEDGE_PRESERVING',
+    equityMicros,
+    ...(reconciled ? { reconciledFills: filledSet } : {}),
+  })
+
+  const jevEvaluations: AuditJevEvaluation[] = []
+  for (const order of ordersForBasket) {
+    if (!activeBySymbol.has(order.symbol)) continue
+    const active = activeBySymbol.get(order.symbol) ?? null
+    const conviction = convictionBySymbol.get(order.symbol) ?? null
+    const usable = usableBySymbol.has(order.symbol)
+    const requestHash = requestHashBySymbol.get(order.symbol)
+    const activeAdmitted = active?.admitted ?? false
+    const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
+    jevEvaluations.push({
+      id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
+      cycleId,
+      decisionHash,
+      decisionStatus,
+      symbol: order.symbol,
+      side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
+      xenonTag: order.tag as NonNullable<AuditJevEvaluation['xenonTag']>,
+      admissionMode,
+      usable,
+      activeAdmitted,
+      activeReason: active === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : active.rejectionReason,
+      convictionAdmitted: conviction?.admitted ?? false,
+      convictionReason: conviction === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : conviction.rejectionReason,
+      basketDroppedReason,
+      barCloseAt,
+      decidedAt: target.decidedAt,
+      ...(requestHash === undefined ? {} : { requestHash }),
+    })
+  }
+
+  return {
+    jevEvaluations,
+    activeBySymbol,
+    usableBySymbol,
+    basketDroppedReasons: basketResult.droppedReasons,
+    fullOrders,
+    observation,
+    plan,
+    featureContextBySymbol,
+  }
+}
+
+const extractXenonSkippedEntries = (
+  decisionHash: string,
+  target: {
+    readonly selectedSymbols: readonly string[]
+    readonly entryPlanRejections: Readonly<Record<string, string>>
+    readonly decidedAt: string
+    readonly evidence: { readonly observation: unknown; readonly batchPlan: unknown }
+  },
+  targetPlanStatus: string,
+  targetPlanReason: string | null,
+  plannedSymbols: ReadonlySet<string>,
+  sleeve: 'JEV_V58' | 'JEV_V59' = 'JEV_V58',
+  v59Context?: V59DecisionAuditContext | null,
+): AuditSkippedEntry[] => {
+  const hasRejections = Object.keys(target.entryPlanRejections).length > 0
+  const isBlocked = targetPlanStatus === 'BLOCKED'
+  const isNoTrade = target.selectedSymbols.length === 0
+  if (!hasRejections && !isBlocked && !isNoTrade) return []
+
+  const reproduced =
+    v59Context != null
+      ? Result.succeed({ observation: v59Context.observation, plan: v59Context.plan })
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  if (Result.isFailure(reproduced)) return []
+  const { observation, plan } = reproduced.success
+  const plannedOrders =
+    v59Context != null
+      ? Result.succeed(v59Context.fullOrders)
+      : xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
+  if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
+
+  const portfolio = observation.portfolio
+  const { observedAt, rangeEndAt } = observation.snapshot.manifest
+  const barCloseAt = rangeEndAt
+  const riskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
+  const v59Capacity = sleeve === 'JEV_V59' ? entryCapacity(observation) : null
+  const shortLiquidityPolicyV2 =
+    sleeve === 'JEV_V59' ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
+  const positions =
+    portfolio !== undefined ? portfolio.brokerState.positions.filter((pos) => BigInt(pos.quantityAtoms) !== 0n) : []
+  const heldSymbols = new Set(positions.map((pos) => pos.symbol))
+  const equityMicros = portfolio !== undefined ? BigInt(portfolio.brokerState.account.equityMicros) : 0n
+  const buyingPowerMicros = portfolio !== undefined ? BigInt(portfolio.brokerState.account.buyingPowerMicros) : 0n
+  let heldGrossMicros = 0n
+  let heldNetMicros = 0n
+  let heldOpenRiskMicros = 0n
+  const heldClusterDirectionCounts = new Map<string, number>()
+  const openOrders = portfolio?.brokerState.orders ?? []
+  if (equityMicros > 0n) {
+    for (const position of positions) {
+      const mv = BigInt(position.marketValueMicros)
+      const absMv = mv < 0n ? -mv : mv
+      const qtyAtoms = BigInt(position.quantityAtoms)
+      const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
+      const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
+      const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
+      heldGrossMicros += absMv
+      heldNetMicros += direction === 'SHORT' ? -absMv : absMv
+      const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
+      const matchingStops = openOrders
+        .filter(
+          (order) =>
+            order.symbol === position.symbol &&
+            order.side === expectedExitSide &&
+            order.orderType === OrderType.StopLimit &&
+            (order.status === OrderStatus.New ||
+              order.status === OrderStatus.Pending ||
+              order.status === OrderStatus.PartiallyFilled),
+        )
+        .map((order) => {
+          const stopMarkStr = order.stopPriceMicros ?? order.limitPriceMicros
+          const remainingAtoms =
+            order.quantityAtoms === undefined
+              ? absQty
+              : BigInt(order.quantityAtoms) > BigInt(order.filledQuantityAtoms)
+                ? BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+                : 0n
+          if (stopMarkStr === undefined || stopMarkStr === null || remainingAtoms <= 0n || avgEntryMicros <= 0n)
+            return null
+          const stopMarkMicros = BigInt(stopMarkStr)
+          const perShareRisk =
+            direction === 'SHORT'
+              ? stopMarkMicros > avgEntryMicros
+                ? stopMarkMicros - avgEntryMicros
+                : 0n
+              : avgEntryMicros > stopMarkMicros
+                ? avgEntryMicros - stopMarkMicros
+                : 0n
+          return { remainingAtoms, perShareRisk }
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        .sort((left, right) =>
+          right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
+        )
+      const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
+      const underwaterLossMicros = unrealizedPnlMicros < 0n ? -unrealizedPnlMicros : 0n
+      let coveredAtoms = 0n
+      let remainingCoveredRiskMicros = 0n
+      for (const stop of matchingStops) {
+        if (coveredAtoms >= absQty) break
+        const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
+        coveredAtoms += allocAtoms
+        const allocEntryRiskMicros = (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
+        const allocUnderwaterLossMicros = underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
+        if (allocEntryRiskMicros > allocUnderwaterLossMicros) {
+          remainingCoveredRiskMicros += allocEntryRiskMicros - allocUnderwaterLossMicros
+        }
+      }
+      const uncoveredAtoms = absQty - coveredAtoms
+      const fallbackPositionRiskMicros = (equityMicros * BigInt(riskPolicy.riskBudgetBps)) / 10_000n
+      const uncoveredRiskMicros =
+        uncoveredAtoms > 0n ? (fallbackPositionRiskMicros * uncoveredAtoms + absQty - 1n) / absQty : 0n
+      heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
+      const cluster = portfolioRiskClusterForSymbol(position.symbol)
+      if (cluster !== undefined) {
+        const key = `${cluster}:${direction}`
+        heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
+      }
+    }
+  }
+  const maxAggregateOpenRiskMicros = (equityMicros * BigInt(riskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+  const remainingOpenRiskMicros =
+    maxAggregateOpenRiskMicros > heldOpenRiskMicros ? maxAggregateOpenRiskMicros - heldOpenRiskMicros : 0n
+  const maxPortfolioGrossMicros = (equityMicros * BigInt(riskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
+  const maxPortfolioNetMicros = (equityMicros * BigInt(riskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
+  const remainingGrossMicros =
+    maxPortfolioGrossMicros > heldGrossMicros ? maxPortfolioGrossMicros - heldGrossMicros : 0n
+
+  const availableSharesFor = (
+    direction: 'LONG' | 'SHORT',
+    entryPriceMicros: bigint,
+    stopPriceMicros: bigint,
+  ): bigint => {
+    const netHeadroomMicros =
+      direction === 'LONG'
+        ? maxPortfolioNetMicros > heldNetMicros
+          ? maxPortfolioNetMicros - heldNetMicros
+          : 0n
+        : maxPortfolioNetMicros + heldNetMicros > 0n
+          ? maxPortfolioNetMicros + heldNetMicros
+          : 0n
+    const bpNotionalHeadroomMicros =
+      buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
+    const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+    const exposureHeadroomMicros =
+      grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
+    if (exposureHeadroomMicros <= 0n) return 0n
+    const perShareRiskMicros =
+      direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
+    if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
+    const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
+    const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+    return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+  }
+
+  const results: AuditSkippedEntry[] = []
+  for (const order of plannedOrders.success) {
+    if (targetPlanStatus === 'PLANNED' && plannedSymbols.has(order.symbol)) continue
+    // On a PLANNED cycle that funded another symbol, non-rejected symbols are deferred to the next cycle.
+    const inRejections = Object.prototype.hasOwnProperty.call(target.entryPlanRejections, order.symbol)
+    const rejectionCode = target.entryPlanRejections[order.symbol]
+    const selectedAndBlocked = targetPlanStatus !== 'PLANNED' && target.selectedSymbols.includes(order.symbol)
+    if (!inRejections && !selectedAndBlocked && !(isNoTrade && !isBlocked)) continue
+
+    let reason: EntrySkipReason = EntrySkipReason.OtherUnfunded
+    let detail: string | undefined
+    if (selectedAndBlocked) {
+      reason = mapTargetPlanSkipReason(targetPlanReason)
+      detail = targetPlanReason ?? undefined
+    } else if (heldSymbols.has(order.symbol)) {
+      reason = EntrySkipReason.AlreadyHeld
+      detail = 'Position already open'
+    } else if (v59Context != null && rejectionCode === 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS') {
+      const candidate = plan.candidates.find((c) => c.symbol === order.symbol)
+      const activeDecision = v59Context.activeBySymbol.get(order.symbol)
+      const basketDropped = v59Context.basketDroppedReasons[order.symbol]
+      if (
+        !v59Context.usableBySymbol.has(order.symbol) &&
+        candidate?.status === JevCandidatePlanStatus.Excluded &&
+        candidate.reason !== JevEntryExclusion.DeterministicSignal
+      ) {
+        reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
+        detail = candidate.message
+      } else if (!v59Context.usableBySymbol.has(order.symbol)) {
+        reason = EntrySkipReason.JevUnavailable
+        detail = 'Missing or unusable Jev receipt'
+      } else if (activeDecision !== undefined && activeDecision !== null && !activeDecision.admitted) {
+        reason = EntrySkipReason.JevVeto
+        detail = activeDecision.rejectionReason ?? 'JEV_REJECTED'
+      } else if (basketDropped !== undefined) {
+        reason = EntrySkipReason.BasketUnpaired
+        detail = basketDropped
+      } else {
+        reason = EntrySkipReason.JevVeto
+        detail = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
+    } else {
+      const candidate = plan.candidates.find((c) => c.symbol === order.symbol)
+      if (
+        candidate?.status === JevCandidatePlanStatus.Excluded &&
+        candidate.reason !== JevEntryExclusion.DeterministicSignal
+      ) {
+        reason = mapBatchExclusionSkipReason(candidate.reason, order.side)
+        detail = candidate.message
+      } else if (v59Context != null && rejectionCode === 'NO_FUNDED_CANDIDATES') {
+        const basketDropped = v59Context.basketDroppedReasons[order.symbol]
+        const ctx = v59Context.featureContextBySymbol.get(order.symbol)
+        const selfFunded =
+          v59Capacity !== null && ctx !== undefined ? fundV59Order(observation, v59Capacity, order, ctx) : null
+        if (
+          basketDropped !== undefined &&
+          selfFunded !== null &&
+          Result.isSuccess(selfFunded) &&
+          selfFunded.success !== null
+        ) {
+          reason = EntrySkipReason.BasketUnpaired
+          detail = basketDropped
+        } else if (selfFunded !== null && Result.isSuccess(selfFunded) && selfFunded.success !== null) {
+          reason = EntrySkipReason.BasketUnpaired
+          detail = 'Partner leg could not be funded'
+        } else {
+          const cluster = portfolioRiskClusterForSymbol(order.symbol)
+          if (
+            cluster !== undefined &&
+            (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >= riskPolicy.maxSameDirectionPerCluster
+          ) {
+            reason = EntrySkipReason.ClusterCap
+            detail = `Cluster ${cluster}:${order.side} cap reached`
+          } else if (
+            portfolio?.purpose === JevPurpose.Entry &&
+            isSideInPostStopCooldown(
+              portfolio.sessionStoppedSides,
+              order.symbol,
+              order.side,
+              postStopCooldownWindowForProtocol(observation.protocol, observedAt),
+            )
+          ) {
+            reason = EntrySkipReason.PostStopCooldown
+            detail = 'Post-stop cooldown active'
+          } else {
+            const quote = observation.snapshot.latestQuotes[order.symbol]
+            const lastBar = observation.snapshot.bars.findLast(
+              (bar) =>
+                bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === Date.parse(rangeEndAt) - 60_000,
+            )
+            if (quote === undefined || lastBar === undefined) {
+              reason = EntrySkipReason.QuoteDrift
+              detail = quote === undefined ? 'Missing latest quote' : 'Missing completed signal bar'
+            } else if (order.side === 'SHORT') {
+              const accountId = portfolio?.brokerState.account.accountId ?? ''
+              if (
+                equityClockSession(observedAt) !== 'regular' ||
+                !equityShortIsEligible(
+                  observation.equityShortEligibility?.[order.symbol],
+                  accountId,
+                  order.symbol,
+                  observedAt,
+                )
+              ) {
+                reason = EntrySkipReason.ShortIneligible
+                detail = 'Equity short ineligible'
+              } else {
+                const bidAtoms = quantityFromNumber(quote.bidSize)
+                const refPriceMicros = usdToMicros(lastBar.close)
+                const plannedNotionalMicros = usdToMicros(order.notionalUsd)
+                const plannedShares = refPriceMicros > 0n ? plannedNotionalMicros / refPriceMicros : 0n
+                const gateV2 =
+                  shortLiquidityPolicyV2 !== undefined && plannedShares > 0n
+                    ? evaluateShortLiquidityGateV2(
+                        {
+                          symbol: order.symbol,
+                          side: 'SHORT',
+                          plannedQuantityAtoms: plannedShares * quantityScale,
+                          plannedNotionalMicros,
+                          prior1mVolumeShares: BigInt(Math.max(0, Math.floor(lastBar.volume))),
+                          displayedBidQuantityAtoms: Result.isSuccess(bidAtoms) ? bidAtoms.success : null,
+                          tightFreshQuoteConfirmed: true,
+                          completedBarClosePriceMicros: refPriceMicros,
+                        },
+                        shortLiquidityPolicyV2,
+                      )
+                    : null
+                if (gateV2 !== null && !gateV2.admitted) {
+                  reason = EntrySkipReason.ShortBidDepth
+                  detail = gateV2.rejectionReasons.join(', ')
+                } else {
+                  reason = EntrySkipReason.QuoteDrift
+                  detail = 'Trade-anchored entry or bracket check rejected candidate'
+                }
+              }
+            } else {
+              reason = EntrySkipReason.QuoteDrift
+              detail = 'Trade-anchored entry or bracket check rejected candidate'
+            }
+          }
+        }
+      } else if (candidate !== undefined && candidate.status !== JevCandidatePlanStatus.Excluded) {
+        // Preserve OTHER_UNFUNDED for requested candidates outside v59 NO_FUNDED_CANDIDATES.
+      } else {
+        const cluster = portfolioRiskClusterForSymbol(order.symbol)
+        if (
+          cluster !== undefined &&
+          (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >= riskPolicy.maxSameDirectionPerCluster
+        ) {
+          reason = EntrySkipReason.ClusterCap
+          detail = `Cluster ${cluster}:${order.side} cap reached`
+        } else if (
+          portfolio?.purpose === JevPurpose.Entry &&
+          isSideInPostStopCooldown(
+            portfolio.sessionStoppedSides,
+            order.symbol,
+            order.side,
+            postStopCooldownWindowForProtocol(observation.protocol, observedAt),
+          )
+        ) {
+          reason = EntrySkipReason.PostStopCooldown
+          detail = 'Post-stop cooldown active'
+        } else {
+          const quote = observation.snapshot.latestQuotes[order.symbol]
+          const lastBar = observation.snapshot.bars.findLast(
+            (bar) =>
+              bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === Date.parse(rangeEndAt) - 60_000,
+          )
+          if (quote === undefined || lastBar === undefined) {
+            reason = EntrySkipReason.QuoteDrift
+            detail = quote === undefined ? 'Missing latest quote' : 'Missing completed signal bar'
+          } else {
+            const bracket = planXenonProtectiveBracket({
+              symbol: order.symbol,
+              side: order.side,
+              refPriceMicros: usdToMicros(lastBar.close),
+              stopBps: order.bracketMicros.stopDistanceBps,
+              stopLimitSlippageBps: protectiveStopLimitSlippageBps(observation.protocol),
+              entryLimitSlippageBps: observation.protocol.maximumEntryLimitSlippageBps,
+              safetyTakeProfitBps: v58SafetyTakeProfitBps,
+            })
+            if (
+              bracket === null ||
+              bracket.safetyTakeProfitPriceMicros === null ||
+              bracket.stopPriceMicros !== order.bracketMicros.stopPriceMicros ||
+              bracket.stopLimitPriceMicros !== order.bracketMicros.stopLimitPriceMicros
+            ) {
+              reason = EntrySkipReason.QuoteDrift
+              detail = 'Protective bracket drift from planned bar'
+            } else {
+              const availableShares = availableSharesFor(
+                order.side,
+                bracket.entryLimitPriceMicros,
+                bracket.stopLimitPriceMicros,
+              )
+              const requestedShares = usdToMicros(order.notionalUsd) / bracket.entryLimitPriceMicros
+              const shares = requestedShares < availableShares ? requestedShares : availableShares
+              if (shares <= 0n || equityMicros <= 0n) {
+                reason = EntrySkipReason.InsufficientHeadroom
+                detail = 'Zero affordable shares under portfolio headroom'
+              } else if (order.side === 'SHORT') {
+                const accountId = portfolio?.brokerState.account.accountId ?? ''
+                if (
+                  equityClockSession(observedAt) !== 'regular' ||
+                  !equityShortIsEligible(
+                    observation.equityShortEligibility?.[order.symbol],
+                    accountId,
+                    order.symbol,
+                    observedAt,
+                  )
+                ) {
+                  reason = EntrySkipReason.ShortIneligible
+                  detail = 'Equity short ineligible'
+                } else {
+                  const bidAtoms = quantityFromNumber(quote.bidSize)
+                  if (Result.isSuccess(bidAtoms)) {
+                    const depth = evaluateShortDisplayedBidDepthGate({
+                      side: AlphaGateSide.Short,
+                      plannedTargetQuantityAtoms: shares * quantityScale,
+                      displayedBidQuantityAtoms: bidAtoms.success,
+                    })
+                    if (!depth.admitted) {
+                      reason = EntrySkipReason.ShortBidDepth
+                      detail = `Displayed bid depth below minimum (${depth.coverageBpsFloor ?? 'null'} bps / required ${depth.requiredCoverageBps} bps)`
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const plannedNotionalMicros = usdToMicros(order.notionalUsd)
+    const entryTag = order.tag as NonNullable<AuditSkippedEntry['xenonTag']>
+    results.push({
+      id: `${decisionHash}:${order.symbol}:${order.tag}`,
+      sleeve,
+      symbol: order.symbol,
+      side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
+      xenonTag: entryTag,
+      reason,
+      ...(plannedNotionalMicros > 0n ? { plannedNotionalMicros: plannedNotionalMicros.toString() } : {}),
+      barCloseAt,
+      decidedAt: target.decidedAt,
+      ...(detail === undefined ? {} : { detail }),
+    })
+  }
+  return results
+}
+
 const readDecisions = (
   sql: PgClient.PgClient,
   account: string,
@@ -152,8 +888,13 @@ const readDecisions = (
 ) =>
   Effect.gen(function* () {
     const entries: (typeof Entry.Type)[] = []
+    const skippedEntries: AuditSkippedEntry[] = []
+    const seenSkippedIds = new Set<string>()
+    const jevEvaluations: AuditJevEvaluation[] = []
+    const seenJevEvalIds = new Set<string>()
     const calendars: Calendar[] = []
     const decisions = new Map<string, string>()
+    const v53ExitPlans = new Map<string, V53ExitPlan>()
     const nextOpens = new Set<string>()
     const protocols = new Set<string>()
     const exits = new Map<string, string>()
@@ -166,9 +907,7 @@ const readDecisions = (
       for (const row of rows) {
         if (!pending.delete(decisionIdentity(row)))
           return yield* new AuditScopeError({ message: `Retained decision identity changed during audit for ${date}` })
-        const { cycle_id, decision_hash, document_json, created_at } = row
-        const document = verifyPerformanceDecisionJson({ cycle_id, decision_hash, document_json, created_at })
-          .verifiedRows[0]?.document
+        const document = verifyAuditDecision(row)
         if (
           document?.mode !== legacyExecutionAuthorityToken ||
           document.contentHash !== row.decision_hash ||
@@ -204,8 +943,7 @@ const readDecisions = (
           }
           continue
         }
-        if (!document.dispatchable || target === undefined || !('sessionDate' in target) || target.sessionDate !== date)
-          continue
+        if (target === undefined || !('sessionDate' in target) || target.sessionDate !== date) continue
         let sleeve: typeof Entry.fields.sleeve.Type
         if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
           const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
@@ -213,6 +951,7 @@ const readDecisions = (
           sleeve = version
         } else {
           if (
+            !document.dispatchable ||
             !('phase' in target) ||
             !auditableTargetVersions.has(target.schemaVersion) ||
             target.phase === IntradayAlphaPhase.OutsideWindow
@@ -220,6 +959,42 @@ const readDecisions = (
             continue
           sleeve = target.phase
         }
+        const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+        if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+          const v59Context =
+            sleeve === 'JEV_V59'
+              ? extractXenonV59DecisionAudit(
+                  document.bindings.cycleId,
+                  document.contentHash,
+                  target,
+                  document.dispatchable,
+                  document.targetPlan.status,
+                )
+              : null
+          if (v59Context !== null) {
+            for (const evaluation of v59Context.jevEvaluations) {
+              if (seenJevEvalIds.has(evaluation.id)) continue
+              seenJevEvalIds.add(evaluation.id)
+              jevEvaluations.push(evaluation)
+            }
+          }
+          const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
+          const skipped = extractXenonSkippedEntries(
+            document.contentHash,
+            target,
+            document.targetPlan.status,
+            document.targetPlan.reason,
+            plannedSymbols,
+            sleeve,
+            v59Context,
+          )
+          for (const skip of skipped) {
+            if (seenSkippedIds.has(skip.id)) continue
+            seenSkippedIds.add(skip.id)
+            skippedEntries.push(skip)
+          }
+        }
+        if (!document.dispatchable) continue
         const observation = target.evidence.observation
         const end = observation.manifest['rangeEndAt']
         const bars = decodeIntradayBarRows(observation.rows.bars)
@@ -242,6 +1017,35 @@ const readDecisions = (
           const key = JSON.stringify([document.contentHash, leg.symbol])
           entryBindings.set(key, entryBindings.has(key) ? null : id)
           decisions.set(id, document.createdAt)
+          const exitPlan = target.exitPolicy.plans[leg.symbol]
+          // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
+          if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
+            const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
+            v53ExitPlans.set(id, {
+              decisionHash: document.contentHash,
+              symbol: leg.symbol,
+              stopPriceMicros,
+              profitLimitPriceMicros,
+            })
+          }
+          const planEntryLimitMicros =
+            exitPlan === undefined
+              ? null
+              : 'minimumEntryPriceMicros' in exitPlan.levels
+                ? exitPlan.levels.minimumEntryPriceMicros
+                : exitPlan.levels.maximumEntryPriceMicros
+          const xenonTag =
+            isXenonSleeve &&
+            exitPlan !== undefined &&
+            'setup' in exitPlan.levels.source &&
+            exitPlan.levels.source.setup === 'XENON_V2D'
+              ? exitPlan.levels.source.tag
+              : undefined
+          const barCloseAt = isXenonSleeve
+            ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
+            : undefined
+          const decidedAt =
+            isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
           entries.push({
             id,
             sleeve,
@@ -251,7 +1055,11 @@ const readDecisions = (
             signalMicros: signal.get(leg.symbol) ?? null,
             referenceMicros:
               document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
-            holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes ?? null,
+            planEntryLimitMicros,
+            holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
+            ...(xenonTag === undefined ? {} : { xenonTag }),
+            ...(barCloseAt === undefined ? {} : { barCloseAt }),
+            ...(decidedAt === undefined ? {} : { decidedAt }),
           })
         }
       }
@@ -260,11 +1068,14 @@ const readDecisions = (
     }
     return {
       entries,
+      skippedEntries,
+      jevEvaluations,
       calendars,
       exits,
       unverifiedDecisions,
       entryBindings,
       decisions,
+      v53ExitPlans,
       strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
       nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
     }
@@ -332,6 +1143,109 @@ const readController = (
     }
   })
 
+const readReconciliationCut = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  { startAt, endAt }: typeof CutRow.Type,
+  closeAt: string | undefined,
+) =>
+  Effect.gen(function* () {
+    const [cut] = yield* sql`
+      WITH latest AS (
+        SELECT account_id, account_event_id, position_snapshot_id, reconciled_at, status, discrepancies
+        FROM reconciliations WHERE account_id=${account} AND reconciled_at>=${startAt} AND reconciled_at<${endAt}
+        ORDER BY reconciled_at DESC,reconciliation_id COLLATE "C" DESC LIMIT 1
+      )
+      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
+        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
+        p.position_count AS "positionCount",
+        (r.account_event_id IS NOT NULL AND gap.covered) AS "coversActivity",
+        CASE WHEN r.account_event_id IS NOT NULL AND gap.only_replacements
+          THEN to_char(gap.last_seen AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS "lateReplacementAt"
+      FROM latest r LEFT JOIN position_snapshots p
+        ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
+      CROSS JOIN LATERAL (
+        SELECT count(*)=0 AS covered, max(e.observed_at) AS last_seen,
+          bool_and((e.event_kind='ORDER' AND e.observed_at>=${endAt}
+            AND o.status='REPLACED' AND o.filled_quantity_atoms=0) IS TRUE) AS only_replacements
+        FROM broker_events e
+        LEFT JOIN accounting_receipts receipt ON receipt.broker_event_id=e.event_id
+        LEFT JOIN orders o USING (account_id,event_id)
+        WHERE e.account_id=r.account_id AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
+          AND (
+            (e.event_kind='FILL' AND (e.observed_at>r.reconciled_at OR e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at))
+            OR (e.event_kind='ORDER' AND e.observed_at>r.reconciled_at AND NOT EXISTS (
+              SELECT 1 FROM orders late_o
+              JOIN orders prior_o ON prior_o.account_id=late_o.account_id AND prior_o.broker_order_id=late_o.broker_order_id
+              JOIN broker_events prior_e ON prior_e.event_id=prior_o.event_id
+              WHERE late_o.event_id=e.event_id
+                AND prior_e.account_id=e.account_id AND prior_e.event_kind='ORDER' AND prior_e.observed_at<=r.reconciled_at
+                AND right(late_o.broker_updated_at, 4)='000Z' AND right(prior_o.broker_updated_at, 4)<>'000Z'
+                AND (prior_o.broker_updated_at::timestamptz=late_o.broker_updated_at::timestamptz
+                  OR left(prior_o.broker_updated_at, 26)=left(late_o.broker_updated_at, 26))
+                AND prior_o.schema_version=late_o.schema_version
+                AND prior_o.client_order_id=late_o.client_order_id
+                AND prior_o.intent_id IS NOT DISTINCT FROM late_o.intent_id
+                AND prior_o.symbol=late_o.symbol
+                AND prior_o.side=late_o.side
+                AND prior_o.order_type=late_o.order_type
+                AND prior_o.time_in_force=late_o.time_in_force
+                AND prior_o.quantity_atoms IS NOT DISTINCT FROM late_o.quantity_atoms
+                AND prior_o.notional_micros IS NOT DISTINCT FROM late_o.notional_micros
+                AND prior_o.filled_quantity_atoms=late_o.filled_quantity_atoms
+                AND prior_o.limit_price_micros IS NOT DISTINCT FROM late_o.limit_price_micros
+                AND prior_o.stop_price_micros IS NOT DISTINCT FROM late_o.stop_price_micros
+                AND prior_o.parent_broker_order_id IS NOT DISTINCT FROM late_o.parent_broker_order_id
+                AND prior_o.status=late_o.status
+            ))
+          )
+      ) gap
+    `.pipe(read(SessionCut))
+    if (cut === undefined) return undefined
+    const { lateReplacementAt, ...day } = cut
+    if (
+      lateReplacementAt === null ||
+      !day.exact ||
+      day.positionCount !== 0 ||
+      closeAt === undefined ||
+      day.positionsAt === null ||
+      day.positionsAt < closeAt ||
+      day.positionsAt > day.at
+    )
+      return day
+
+    const [proof] = yield* sql`
+      WITH latest AS (
+        SELECT account_id, account_event_id, position_snapshot_id, reconciled_at, status, discrepancies
+        FROM reconciliations WHERE account_id=${account}
+          AND reconciled_at >= ((${date}::date + 1)::timestamp AT TIME ZONE 'America/New_York')
+          AND reconciled_at < ((${date}::date + 1 + TIME '09:30') AT TIME ZONE 'America/New_York')
+          AND reconciled_at <= transaction_timestamp()
+        ORDER BY reconciled_at DESC,reconciliation_id COLLATE "C" DESC LIMIT 1
+      )
+      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
+        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
+        p.position_count AS "positionCount",
+        (p.observed_at BETWEEN ${lateReplacementAt}::timestamptz AND r.reconciled_at
+          AND NOT EXISTS (
+            SELECT 1 FROM broker_events e WHERE e.account_id=r.account_id AND e.event_kind IN ('ORDER','FILL')
+              AND e.occurred_at BETWEEN ${endAt} AND r.reconciled_at
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM broker_fee_accounting f WHERE f.account_id=r.account_id AND f.fee_date=${date}::date
+              AND (f.posted_at IS NULL OR f.posted_at>r.reconciled_at OR f.first_observed_at>r.reconciled_at)
+          )) AS "coversActivity"
+      FROM latest r
+      JOIN account_snapshots a ON a.account_id=r.account_id AND a.event_id=r.account_event_id
+      JOIN position_snapshots p ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
+      WHERE a.cash_micros=a.equity_micros AND p.position_count=0
+    `.pipe(read(ReconciliationCut))
+    return proof?.exact && proof.coversActivity ? proof : day
+  })
+
 const readSession = (
   sql: PgClient.PgClient,
   account: string,
@@ -339,7 +1253,15 @@ const readSession = (
   controllerKeys: readonly string[],
   { startAt, endAt }: typeof CutRow.Type,
   refs: readonly (typeof DecisionRef.Type)[],
-  { entries, calendars, exits, unverifiedDecisions, entryBindings }: Effect.Success<ReturnType<typeof readDecisions>>,
+  {
+    entries,
+    skippedEntries,
+    jevEvaluations,
+    calendars,
+    exits,
+    unverifiedDecisions,
+    entryBindings,
+  }: Effect.Success<ReturnType<typeof readDecisions>>,
 ) =>
   Effect.gen(function* () {
     // A delayed commit can add a decision stamped before the frozen cut. Do not mix that ledger with an older inventory.
@@ -407,7 +1329,9 @@ const readSession = (
       SELECT o.broker_order_id AS id, o.parent_broker_order_id AS "parentId", o.symbol,o.side,o.order_type AS type,
         o.status,o.quantity_atoms::text AS "quantityAtoms",f.limit_price_micros::text AS "limitMicros",
         o.stop_price_micros::text AS "stopMicros",NULL::text AS "exitReferenceMicros",NULL::text AS "entryId",
-        coalesce(to_char(submission.at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),f.broker_updated_at) AS "openedAt",
+        coalesce(to_char(submission.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),f.broker_updated_at) AS "openedAt",
+        to_char(submission.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submitStartedAt",
+        to_char(submission.accepted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "brokerAckAt",
         CASE WHEN o.status NOT IN ('NEW','PENDING','PARTIALLY_FILLED')
           THEN o.broker_updated_at END AS "terminalAt",
         (o.parent_broker_order_id IS NOT NULL OR coalesce(m.protection->>'_tag','') IN
@@ -418,25 +1342,31 @@ const readSession = (
       LEFT JOIN latest parent ON parent.broker_order_id=o.parent_broker_order_id
       LEFT JOIN intents m ON m.account_id=o.account_id AND m.intent_id=coalesce(o.intent_id,parent.intent_id)
       LEFT JOIN LATERAL (
-        SELECT min(occurred_at) AS at FROM mutation_events
-        WHERE intent_id=m.intent_id AND event_type='SUBMIT_STARTED' AND occurred_at<=f.occurred_at
-          AND o.parent_broker_order_id IS NULL
+        SELECT min(occurred_at) FILTER (WHERE event_type='SUBMIT_STARTED' AND occurred_at<=f.occurred_at) AS started_at,
+          min(occurred_at) FILTER (WHERE event_type='SUBMIT_ACCEPTED' AND occurred_at<${endAt}) AS accepted_at
+        FROM mutation_events
+        WHERE intent_id=m.intent_id AND event_type IN ('SUBMIT_STARTED','SUBMIT_ACCEPTED')
+          AND occurred_at<${endAt} AND o.parent_broker_order_id IS NULL
       ) submission ON true
       WHERE o.occurred_at>=${startAt} OR o.status IN ('NEW','PENDING','PARTIALLY_FILLED')
         OR o.broker_order_id=ANY(${fills.map(({ orderId }) => orderId)}::text[])
     `.pipe(read(StoredOrder))
     const entriesById = new Set(entries.map(({ id }) => id))
-    const orders = storedOrders.map(({ intentId, strategyDecisionHash, protectionEntryHash, ...order }) => ({
-      ...order,
-      entryId:
-        intentId !== null && entriesById.has(intentId)
-          ? intentId
-          : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
-      // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
-      exitReferenceMicros: order.protective
-        ? (order.stopMicros ?? order.limitMicros)
-        : (exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol])) ?? null),
-    }))
+    const orders = storedOrders.map(
+      ({ intentId, strategyDecisionHash, protectionEntryHash, submitStartedAt, brokerAckAt, ...order }) => ({
+        ...order,
+        ...(submitStartedAt === undefined || submitStartedAt === null ? {} : { submitStartedAt }),
+        ...(brokerAckAt === undefined || brokerAckAt === null ? {} : { brokerAckAt }),
+        entryId:
+          intentId !== null && entriesById.has(intentId)
+            ? intentId
+            : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
+        // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
+        exitReferenceMicros: order.protective
+          ? (order.stopMicros ?? order.limitMicros)
+          : (exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol])) ?? null),
+      }),
+    )
 
     const stopSymbols = [
       ...new Set(
@@ -472,22 +1402,7 @@ const readSession = (
         AND e.occurred_at>=${startAt}::timestamptz - interval '4 days'
       ORDER BY e.occurred_at DESC,e.source_sequence DESC LIMIT 1
     `.pipe(read(Schema.Struct({ equity: Session.fields.openingEquityMicros })))
-    const [reconciliationCut] = yield* sql`
-      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
-        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
-        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
-        p.position_count AS "positionCount",
-        (r.account_event_id IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM broker_events e LEFT JOIN accounting_receipts receipt ON receipt.broker_event_id=e.event_id
-          WHERE e.account_id=${account} AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
-            AND ((e.event_kind IN ('ORDER','FILL') AND e.observed_at>r.reconciled_at)
-              OR (e.event_kind='FILL' AND (e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at)))
-        )) AS "coversActivity"
-      FROM reconciliations r LEFT JOIN position_snapshots p
-        ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
-      WHERE r.account_id=${account} AND r.reconciled_at>=${startAt} AND r.reconciled_at<${endAt}
-      ORDER BY r.reconciled_at DESC,r.reconciliation_id COLLATE "C" DESC LIMIT 1
-    `.pipe(read(ReconciliationCut))
+    const reconciliationCut = yield* readReconciliationCut(sql, account, date, { startAt, endAt }, calendar?.closeAt)
     let reconciliation: typeof Session.fields.reconciliation.Type = null
     if (reconciliationCut !== undefined) {
       const { id, ...bound } = reconciliationCut
@@ -539,16 +1454,19 @@ const readSession = (
       ORDER BY o.content_hash
     `.pipe(readBrokerKeys)
 
+    const sessionEnd = endAt.toISOString()
     return {
       date,
       dayStartAt: startAt.toISOString(),
-      asOf: endAt.toISOString(),
+      asOf: reconciliation !== null && reconciliation.at > sessionEnd ? reconciliation.at : sessionEnd,
       calendar: calendar ?? null,
       openingEquityMicros: equity?.equity ?? null,
       openingPositions,
       positionMarks,
       reconciliation,
       entries,
+      ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
+      ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
       orders,
       fills,
       available,
@@ -586,7 +1504,8 @@ const readMarket = (
             return yield* new AuditScopeError({ message: `Retained market observations disappeared for ${date}` })
           // Observation payloads are append-only. Read the exact inventory captured with the ledger.
           const bars = yield* sql`
-      SELECT DISTINCT raw->>'symbol' AS symbol,substring(raw->>'event_at',1,23)||'Z' AS at,
+      SELECT DISTINCT raw->>'symbol' AS symbol,
+        to_char((raw->>'event_at')::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
         raw->>'feed' AS feed, round((raw->>'close')::numeric * 1000000)::text AS "closeMicros"
       FROM intraday_candidate_observations o
       CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,bars}','[]'::jsonb)) raw
@@ -683,6 +1602,7 @@ export const readTimedProfitability = (
           clocks: {
             available,
             decisions: decisions.decisions,
+            v53ExitPlans: decisions.v53ExitPlans,
             nextOpen: decisions.nextOpen,
             strategyProtocol: decisions.strategyProtocol,
           },

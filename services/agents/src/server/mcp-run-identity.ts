@@ -77,14 +77,16 @@ const kubernetesLabel = z
   .string()
   .max(63)
   .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/)
-const runnerBindingsSchema = z.record(kubernetesLabel, z.record(kubernetesLabel, kubernetesLabel))
+const bindingsSchema = z.record(kubernetesLabel, z.record(kubernetesLabel, kubernetesLabel))
+
+export const parseMcpBindings = (value = '{}') => bindingsSchema.parse(JSON.parse(value))
 
 export const resolveMcpRunnerBindings = (
   namespace: string,
   primary: Record<string, string>,
   additional = '{}',
 ): RunnerBindings => {
-  const bindings = runnerBindingsSchema.parse(JSON.parse(additional))
+  const bindings = parseMcpBindings(additional)
   const extra = bindings[namespace] ?? {}
   if (Object.keys(extra).some((provider) => Object.hasOwn(primary, provider)))
     throw new Error('MCP additional runner bindings cannot replace a primary provider')

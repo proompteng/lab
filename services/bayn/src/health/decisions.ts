@@ -353,10 +353,12 @@ export const deriveHealthTransition = (current: RuntimeState, input: HealthTrans
           checkedAt,
         )
   const health = deriveRuntimeHealth(current, { ...input.results, cycle: cycleObservation }, cycleRunner, checkedAt)
-  // Only classify healthy peers with a current cash fee wait as expected; don't mask another outage.
+  // Only classify healthy peers with a verified bound cash fee wait as expected; don't mask another outage.
   const awaitingCashFees =
-    input.results.broker?._tag === 'Unavailable' &&
-    input.results.broker.observationFailure === 'CASH_FEES_PENDING' &&
+    broker !== null &&
+    broker.accountBound === true &&
+    broker.readAvailable === false &&
+    broker.observationFailure === 'CASH_FEES_PENDING' &&
     current.status !== 'FAILED' &&
     current.capitalActivation?._tag !== 'Pending' &&
     Object.values(health.dependencies).every(({ status }) => status === 'AVAILABLE')

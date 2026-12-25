@@ -122,7 +122,72 @@ const bidDepthCoverage = (funding: Funding, proposal: NativeEntryProposal) => {
 
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
+export interface CompositeProposalStructure {
+  readonly start: number
+  readonly end: number
+  readonly low: number
+  readonly high: number
+  readonly stopBeyondStructure: boolean
+  readonly stopTouchedSinceStructure: boolean
+  readonly deterministicTargetObstruction: ReturnType<typeof labelTargetObstruction>['status']
+  readonly structurallyValid: boolean
+}
+
+export const evaluateCompositeProposalStructure = (
+  chart: NativeChartEvidence,
+  proposal: NativeEntryProposal,
+  expectedBarCount: number,
+): Result.Result<CompositeProposalStructure, JevContractError> => {
+  const short = isShortEntryProposal(proposal)
+  const { source } = proposal
+  if (source.setup === ShortEntrySetup.BaseBreakdown) return invalid('Composite entry excludes base breakdown')
+  const [startId, endId] =
+    'firstBarId' in source
+      ? [source.firstBarId, source.lastBarId]
+      : short
+        ? [source.resistanceBarId, source.resistanceBarId]
+        : [source.supportBarId, source.supportBarId]
+  const start = chart.bars.findIndex((bar) => bar.id === startId)
+  const end = chart.bars.findIndex((bar) => bar.id === endId)
+  const first = chart.bars[start]
+  const last = chart.bars[end]
+  if (
+    first === undefined ||
+    last === undefined ||
+    end < start ||
+    ('supportBarId' in source &&
+      !chart.bars.some((bar) => bar.id === (short ? source.supportBarId : source.resistanceBarId)))
+  )
+    return invalid('Composite judgment has a structure outside the chart')
+  const bars = chart.bars.slice(start, end + 1)
+  const low = Math.min(...bars.map((bar) => bar.low))
+  const high = Math.max(...bars.map((bar) => bar.high))
+  const stopPrice = BigDecimal.make(BigInt(proposal.stopPriceMicros), 6)
+  const stopBeyondStructure = short
+    ? BigDecimal.isGreaterThan(stopPrice, BigDecimal.fromNumberUnsafe(high))
+    : BigDecimal.isLessThan(stopPrice, BigDecimal.fromNumberUnsafe(low))
+  const stopTouchedSinceStructure = chart.bars
+    .slice(end + 1)
+    .some((bar) =>
+      short
+        ? BigDecimal.isGreaterThanOrEqualTo(BigDecimal.fromNumberUnsafe(bar.high), stopPrice)
+        : BigDecimal.isLessThanOrEqualTo(BigDecimal.fromNumberUnsafe(bar.low), stopPrice),
+    )
+  const deterministicTargetObstruction = labelTargetObstruction(chart, proposal, expectedBarCount).status
+  return Result.succeed({
+    start,
+    end,
+    low,
+    high,
+    stopBeyondStructure,
+    stopTouchedSinceStructure,
+    deterministicTargetObstruction,
+    structurallyValid: stopBeyondStructure && !stopTouchedSinceStructure && deterministicTargetObstruction === 'ABSENT',
+  })
+}
+
 export const makeCompositeEntryJudgmentRequest = (input: {
+  readonly model: JevRequest['model']
   readonly chart: NativeChartEvidence
   readonly assessments: ChartAssessmentsMaterial
   readonly proposals: readonly NativeEntryProposal[]
@@ -172,47 +237,18 @@ export const makeCompositeEntryJudgmentRequest = (input: {
       const { source } = proposal
       if (source.setup === ShortEntrySetup.BaseBreakdown)
         return yield* invalid('Composite entry excludes base breakdown')
-      const [startId, endId] =
-        'firstBarId' in source
-          ? [source.firstBarId, source.lastBarId]
-          : short
-            ? [source.resistanceBarId, source.resistanceBarId]
-            : [source.supportBarId, source.supportBarId]
-      const start = chart.bars.findIndex((bar) => bar.id === startId)
-      const end = chart.bars.findIndex((bar) => bar.id === endId)
-      const first = chart.bars[start]
-      const last = chart.bars[end]
-      if (
-        first === undefined ||
-        last === undefined ||
-        end < start ||
-        ('supportBarId' in source &&
-          !chart.bars.some((bar) => bar.id === (short ? source.supportBarId : source.resistanceBarId)))
-      )
-        return yield* invalid('Composite judgment has a structure outside the chart')
-      const bars = chart.bars.slice(start, end + 1)
-      const low = Math.min(...bars.map((bar) => bar.low))
-      const high = Math.max(...bars.map((bar) => bar.high))
-      const stopPrice = BigDecimal.make(BigInt(proposal.stopPriceMicros), 6)
-      const beyond = short
-        ? BigDecimal.isGreaterThan(stopPrice, BigDecimal.fromNumberUnsafe(high))
-        : BigDecimal.isLessThan(stopPrice, BigDecimal.fromNumberUnsafe(low))
-      const touched = chart.bars
-        .slice(end + 1)
-        .some((bar) =>
-          short
-            ? BigDecimal.isGreaterThanOrEqualTo(BigDecimal.fromNumberUnsafe(bar.high), stopPrice)
-            : BigDecimal.isLessThanOrEqualTo(BigDecimal.fromNumberUnsafe(bar.low), stopPrice),
-        )
+      const structure = yield* evaluateCompositeProposalStructure(chart, proposal, input.expectedBarCount)
+      const { start, end, low, high, stopBeyondStructure, stopTouchedSinceStructure, deterministicTargetObstruction } =
+        structure
       evidence[source.setup] = {
         positionSide: short ? 'SHORT' : 'LONG',
         structureSpan: [...new Set([structureBand(start), structureBand(end)])],
         stopGuide: imagePriceGuide(projection, proposal.stopPriceMicros),
         targetGuide: imagePriceGuide(projection, proposal.profitLimitPriceMicros),
-        stopBeyondStructure: beyond,
-        stopTouchedSinceStructure: touched,
+        stopBeyondStructure,
+        stopTouchedSinceStructure,
         macroLeadLagRegime: (short ? input.macro.short : input.macro.long).regime,
-        deterministicTargetObstruction: labelTargetObstruction(chart, proposal, input.expectedBarCount).status,
+        deterministicTargetObstruction,
         microstructureBuckets: {
           quoteSpread: tight ? 'TIGHT' : 'WIDE',
           bidDepthCoverage: bidDepthCoverage(funding, proposal),
@@ -234,7 +270,7 @@ export const makeCompositeEntryJudgmentRequest = (input: {
       }
     }
     return yield* prepareJevRequest({
-      model: jevModel,
+      model: input.model,
       state: {
         schemaVersion: compositeEvidenceVersion,
         symbol: chart.symbol,

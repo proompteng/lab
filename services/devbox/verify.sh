@@ -4,7 +4,9 @@ set -euo pipefail
 source /etc/profile.d/devbox.sh
 test "$(id -un)" = codex
 test -d "$HOME/src/lab/.git"
-test -d "$HOME/.codex/skills/poteto-mode"
+pstack-doctor
+agents-trajectories --help >/dev/null
+pstack-eval --help >/dev/null
 test -f "$HOME/.codex/memories/MEMORY.md"
 test -f /run/devbox-ready
 cd "$HOME/src/lab"

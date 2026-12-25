@@ -12,6 +12,7 @@ import {
 } from '../system-assessment/alpha-baseline-witness'
 import { isAlphaBinding, type ResearchStrategyBinding } from '../system-assessment/strategy-binding'
 import { ReplayBrokerFailure } from './broker'
+import { compareCodePoint } from '../compare'
 
 const canonicalQuery = (query: TrailingBaselineQuery) => ({
   ...query,
@@ -104,7 +105,8 @@ export const selectReplayAlphaBaselinePreparation = (
       if (sourceQueryHash === queryHash) available.push(source)
     }
     const source = available.toSorted(
-      (a, b) => b.availableAt.localeCompare(a.availableAt) || a.preparationHash.localeCompare(b.preparationHash),
+      (a, b) =>
+        compareCodePoint(b.availableAt, a.availableAt) || compareCodePoint(a.preparationHash, b.preparationHash),
     )[0]
     if (source === undefined)
       return yield* Result.fail(

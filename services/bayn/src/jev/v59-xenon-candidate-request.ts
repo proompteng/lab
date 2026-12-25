@@ -1,0 +1,179 @@
+import { Result, Schema } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
+import { strictParseOptions } from '../schemas'
+import { computeXenonBoundedExcursionPrice, renderXenonCandidateChart } from './annotated-chart-renderer'
+import { JevContractError, type JevRequest } from './contract'
+import type { EntryInferenceMaterial } from './entry-inference-input'
+import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesXenonVetoes } from './protocol-schema'
+import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
+import {
+  V59_XENON_ORDER_TAGS,
+  buildV59XenonJevRequest,
+  v59XenonJevPolicyHash,
+  type XenonFeatureInputs,
+} from './v59-xenon-jev-questions'
+
+export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
+  tag: Schema.Literals(V59_XENON_ORDER_TAGS),
+  side: Schema.Literals(['LONG', 'SHORT']),
+  stopBps: Schema.Finite.check(Schema.isGreaterThan(0)),
+  entryPriceMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  stopPriceMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  lookbackStartMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  lookbackEndMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  originatingMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  signalMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  openingHistory: Schema.optionalKey(ClosingBarsSchema),
+  visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(120),
+  ),
+  featureInputs: Schema.Struct({
+    symbol: Schema.NonEmptyString,
+    tag: Schema.Literals(V59_XENON_ORDER_TAGS),
+    side: Schema.Literals(['LONG', 'SHORT']),
+    rawSignalValue: Schema.Finite,
+    atr10Bps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    volScale: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    dvol10Usd: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    tobUsd: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    spreadBps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    wideRecovered: Schema.Boolean,
+    stopBps: Schema.Finite.check(Schema.isGreaterThan(0)),
+  }),
+})
+
+export type XenonV59CandidateNumericalContext = typeof XenonV59CandidateNumericalContextSchema.Type
+
+const decodeXenonV59CandidateNumericalContext = Schema.decodeUnknownResult(
+  XenonV59CandidateNumericalContextSchema,
+  strictParseOptions,
+)
+
+export interface BuiltV59XenonCandidateRequest {
+  readonly context: XenonV59CandidateNumericalContext
+  readonly jevRequest: JevRequest
+  readonly jevRequestHash: string
+  readonly chartHash: string
+  readonly policyHash: string
+}
+
+/**
+ * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
+ * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
+ */
+export const buildV59XenonJevRequestFromEntryInput = (
+  input: EntryInferenceMaterial,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
+  Result.gen(function* () {
+    if (!usesXenonJevSystemOneFilter(input.protocol)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
+      )
+    }
+    const rawContext = input.numericalState['xenonCandidate']
+    const context = yield* decodeXenonV59CandidateNumericalContext(rawContext).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
+      ),
+    )
+    const bars = input.chartSource.bars
+    if (bars.length < 1 || bars.length > 120) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 chart bars must contain between 1 and 120 bars' }),
+      )
+    }
+    if (context.visibleSessionVwap.length !== bars.length) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 visibleSessionVwap length must match chartSource.bars length' }),
+      )
+    }
+    if (context.featureInputs.symbol !== input.chartSource.symbol) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 featureInputs.symbol must match chartSource.symbol' }),
+      )
+    }
+    if (context.featureInputs.tag !== context.tag || context.featureInputs.side !== context.side) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 featureInputs tag/side must match candidate context' }),
+      )
+    }
+    if (context.lookbackEndMinute < context.lookbackStartMinute || context.lookbackEndMinute > context.signalMinute) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
+      )
+    }
+    const windowStartMinute = context.signalMinute - bars.length + 1
+    if (context.lookbackStartMinute < windowStartMinute) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Xenon v59 chart window does not cover signal lookbackStartMinute',
+        }),
+      )
+    }
+    const lookbackStartIndex = context.lookbackStartMinute - windowStartMinute
+    const lookbackEndIndex = context.lookbackEndMinute - windowStartMinute
+    const referencePrice = Number(context.entryPriceMicros) / 1_000_000
+    const stopPrice = Number(context.stopPriceMicros) / 1_000_000
+    const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
+    const history = context.openingHistory
+    if (
+      ('equityPolicyHash' in input.protocol && usesXenonVetoes(input.protocol) && context.originatingMinute === 1) !==
+      (history !== undefined)
+    )
+      return yield* Result.fail(
+        new JevContractError({ message: 'Xenon opening history does not match the entry policy' }),
+      )
+    const prior =
+      history?.map(([minutes, open, high, low, close, volume]) => ({
+        minuteBeforeWindowEnd: bars.length + minutes + 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      })) ?? []
+    const lastClose = prior.at(-1)?.close
+    if (
+      lastClose !== undefined &&
+      (windowStartMinute !== 0 ||
+        context.signalMinute > 3 ||
+        Math.abs(bars[0]!.open - lastClose) >= maximumUnverifiedGap * lastClose)
+    )
+      return yield* Result.fail(new JevContractError({ message: 'Discontinuous Xenon opening chart' }))
+    const rendered = yield* renderXenonCandidateChart([...prior, ...bars], {
+      referencePrice,
+      ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
+      direction: context.side,
+      stopPrice,
+      stopBps: context.stopBps,
+      lookbackStartIndex: prior.length + lookbackStartIndex,
+      lookbackEndIndex: prior.length + lookbackEndIndex,
+      favorableExcursionPrice,
+    })
+    const features: XenonFeatureInputs = context.featureInputs
+    const prepared = yield* buildV59XenonJevRequest({
+      features,
+      pngBase64: rendered.dataBase64,
+      pngHash: rendered.pngHash,
+    })
+    const chartHash = yield* canonicalHashV1Result({
+      schemaVersion: 'bayn.xenon-v59-chart-binding.v1',
+      pngHash: rendered.pngHash,
+      policyHash: v59XenonJevPolicyHash,
+      assetKey: prepared.assetKey,
+    }).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Xenon v59 chart binding', cause })),
+    )
+    return {
+      context,
+      jevRequest: prepared.request,
+      jevRequestHash: prepared.requestHash,
+      chartHash,
+      policyHash: v59XenonJevPolicyHash,
+    }
+  })

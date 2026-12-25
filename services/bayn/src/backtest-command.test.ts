@@ -23,7 +23,7 @@ import {
   Schema,
   Stream,
 } from 'effect'
-import { HttpClient } from 'effect/http'
+import { HttpClient, HttpClientResponse } from 'effect/http'
 import {
   BacktestCommandFailure,
   BacktestFailureSchema,
@@ -39,7 +39,7 @@ import { nativeReplayPolicyIdentity } from './intraday-replay/native-policy'
 import { strictParseOptions } from './schemas'
 import { JevResearchPolicy } from './jev/acceptance'
 import { JevClient } from './jev/client'
-import { jevModel } from './jev/contract'
+import { jevModel, retainedJevModelV49 } from './jev/contract'
 import { jevInstructions } from './jev/instructions'
 import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets'
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from './strategy'
@@ -83,6 +83,64 @@ test('candidate and ablation acquire only the existing Jev credential', async ()
     ),
   )
   expect(missing._tag).toBe('Failure')
+})
+test('measured replay binds explicit v49 and default v50 Jev models', async () => {
+  const environment = ConfigProvider.fromUnknown({ BAYN_JEV_API_KEY: 'synthetic-never-dispatched-key' })
+  const requestFor = (model: typeof jevModel | typeof retainedJevModelV49) => ({
+    model,
+    state: { check: 'ok' },
+    questions: { flag: { type: 'noul', instructions: 'Is the check ok?' } },
+  })
+  const responseFor = (model: typeof jevModel | typeof retainedJevModelV49) => ({
+    model,
+    answers: { flag: { type: 'noul', noul: 0.8 } },
+    usage: { input_tokens: 10, output_tokens: 0 },
+  })
+  const transportFor = (expected: typeof jevModel | typeof retainedJevModelV49) =>
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(responseFor(expected))))),
+      ),
+    )
+
+  const v49 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(retainedJevModelV49), 1000)),
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000, retainedJevModelV49).pipe(
+          Layer.provide(transportFor(retainedJevModelV49)),
+        ),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(v49.response.model).toBe(retainedJevModelV49)
+
+  const v49RejectsV50 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(jevModel), 1000)),
+      Effect.result,
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000, retainedJevModelV49).pipe(
+          Layer.provide(transportFor(retainedJevModelV49)),
+        ),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(Result.isFailure(v49RejectsV50)).toBe(true)
+
+  const defaultV50 = await Effect.runPromise(
+    JevClient.pipe(
+      Effect.flatMap((client) => client.evaluate(requestFor(jevModel), 1000)),
+      Effect.provide(
+        measuredReplayProviderLayer(JevResearchPolicy.Candidate, 1000).pipe(Layer.provide(transportFor(jevModel))),
+      ),
+      Effect.provideService(ConfigProvider.ConfigProvider, environment),
+    ),
+  )
+  expect(defaultV50.response.model).toBe(jevModel)
 })
 test('momentum acquires no provider credential and rejects all inference', async () => {
   const result = await Effect.runPromise(

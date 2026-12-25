@@ -3,7 +3,7 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { defaultJevProtocolDocument, JevProtocolSchema, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
@@ -18,19 +18,15 @@ import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import {
-  AssetClass,
-  MarketCalendarResponseSchema,
-  OrderType,
-  RetainedAssetResponseSchema,
-} from '../broker/alpaca/model'
+import { AssetClass, MarketCalendarResponseSchema, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import { alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
 import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
 import { resolveExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { researchCapitalGrantGenerationFromRow } from '../db/execution-store/authority-shared'
-import { decodeAuthorityGenerationRows } from '../db/execution-store/rows'
+import { decodeAuthorityGenerationRows } from '../execution/store-rows'
 import { readSystemDecisionAdmissions, readSystemMutationEvidence } from '../system-assessment/capture-queries'
 import { readSystemProtectionIntents } from '../system-assessment/execution-capture'
 import { causeSummary } from '../broker/alpaca-mutations/model'
@@ -89,7 +85,6 @@ import {
   reproduceIntradayAlphaObservation,
 } from '../strategy/intraday-alpha/observation'
 import { JevClient } from '../jev/client'
-import { jevModel } from '../jev/contract'
 import {
   makeReplayInferenceBudget,
   momentumReplayProviders,
@@ -130,8 +125,8 @@ import type { RuntimeConfig } from '../config/model'
 import type { RecordAutonomousCyclePass } from '../app'
 import { operationalError, type OperationalError } from '../errors'
 import { postgresMigrations } from '../db/postgres-migrations'
-import { ReconciliationStatus } from '../execution/contracts'
-import type { ReconciliationMetrics } from '../simulation-reconciliation/broker-model'
+import { OrderType, ReconciliationStatus } from '../execution/contracts'
+import type { ReconciliationMetrics } from '../reconciliation/broker-model'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { decodeExecutionCycleClosureResult } from '../db/execution-cycle-closure'
 import { observedQuoteAt } from '../market-data/streaming/projection'
@@ -140,6 +135,7 @@ import {
   prepareSystemLatencyReplay,
   SystemLatencyReplaySchema,
 } from '../system-assessment/latency-replay'
+import { compareCodePoint } from '../compare'
 
 export enum BacktestIssue {
   CycleFailure = 'cycle-failure',
@@ -167,7 +163,7 @@ export const equityStopEvidenceIssues = (
   orders.some(
     ({ order }) =>
       order.assetClass === AssetClass.UsEquity &&
-      order.orderType === OrderType.StopLimit &&
+      alpacaOrderTypeToContract(order.orderType) === OrderType.StopLimit &&
       order.firstArrivedAt !== undefined &&
       (through === undefined || order.firstArrivedAt <= through),
   )
@@ -209,7 +205,7 @@ export const assessBacktestSession = (input: {
 }
 
 const inferenceFields = {
-  models: Schema.Struct({ jev: Schema.Literal(jevModel) }),
+  models: Schema.Struct({ jev: JevProtocolSchema.fields.model }),
   inputDefinition: Schema.Literal(defaultJevProtocolDocument.inputDefinition),
   costs: InferenceRateCardSchema,
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
@@ -345,6 +341,10 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
     const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
+    if (supplied.inference.models.jev !== baselineProtocol.model)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay inference model differs from its protocol' }),
+      )
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
@@ -366,12 +366,7 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         ? supplied.policy !== JevResearchPolicy.Momentum
         : researchStrategyInferenceModels(strategyBinding).length !== 0
     const costs = yield* strategyBinding === null
-      ? registeredReplayInferenceTariff(
-          supplied.inference.costs,
-          supplied.interval,
-          supplied.policy,
-          defaultJevProtocolDocument,
-        )
+      ? registeredReplayInferenceTariff(supplied.inference.costs, supplied.interval, supplied.policy, baselineProtocol)
       : registeredStrategyReplayInferenceTariff(supplied.inference.costs, supplied.interval, strategyBinding)
     const decoded = {
       ...supplied,
@@ -1247,7 +1242,7 @@ export const runBacktest = (
     const brokerState = yield* broker.passSnapshot
     const decisionLatencyEvidence = yield* runtime.decisionLatencyEvidence
     const alphaBaselineGaps = [...baselineGaps.values()].sort(
-      (a, b) => a.observedAt.localeCompare(b.observedAt) || a.sessionDate.localeCompare(b.sessionDate),
+      (a, b) => compareCodePoint(a.observedAt, b.observedAt) || compareCodePoint(a.sessionDate, b.sessionDate),
     )
     const modelCosts = calculateReplayInferenceCosts(inferenceCalls, prepared.input.inference.costs)
     const dataCostMicros =

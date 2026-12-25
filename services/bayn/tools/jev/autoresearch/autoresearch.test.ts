@@ -43,6 +43,8 @@ test.each([
 
 test('checks nested state and byte budget, not just question syntax', () => {
   expect(lintRequest(valid)).toEqual([])
+  expect(valid.model).toBe('jev-1.16.0')
+  expect(lintRequest({ ...valid, model: 'jev-1.14.0' })).toContain('model')
   for (const [value, code] of [
     ['chart_' + 'ab'.repeat(32), 'hash'],
     ['ca11ca11ab', 'hash'],
@@ -89,6 +91,7 @@ test('does not count unknown charts as clear or relax either other gate', () => 
 test('replays native chart and entry builders without changing their evidence', () => {
   const { decision } = Result.getOrThrow(shortNativeEntryFixture('jev-test', retainedJevProtocolV44Document))
   const audit = auditTarget(decision, sha256('fixture'))
+  expect(audit.stages.flatMap((s) => s.issues)).not.toContain('model')
   expect(audit.stages.find((s) => s.kind === 'chart')?.issues).toContain('hash')
   expect(audit.stages.find((s) => s.kind === 'entry')?.issues).toContain('numeric_state')
   const selected = audit.rows.filter((r) => r.selected)
@@ -166,7 +169,8 @@ test('binds projected candles and prices to the canonical native proposal ID', (
     const result = batchResult.candidates.find((other) => other.symbol === candidate.symbol)
     if (result?.status !== 'RESOLVED' || result.receipt?.outcome.status !== 'COMPLETED') continue
     const { handoff, jev } = result.receipt.outcome.completion
-    if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED') continue
+    if (handoff.disposition.status !== 'READY' || !('evaluation' in handoff.disposition) || jev.status !== 'RECEIVED')
+      continue
     const proposal = handoff.disposition.evaluation.proposals[0]
     const source = candidate.request.request.chartSource
     const input = {
@@ -191,7 +195,7 @@ test('the retained v46 chart and entry builders preserve their lint verdict', ()
   expect(stages.some((s) => s.kind === 'entry' && s.issues.includes('numeric_state'))).toBeTrue()
 })
 
-test('v47 wire lint flags are confined to the content-addressed PNG reference substituted by Jev', () => {
+test('current wire lint flags are confined to the content-addressed PNG reference substituted by Jev', () => {
   const { batchPlan, batchResult } = Result.getOrThrow(shortNativeEntryFixture())
   let judgments = 0
   for (const candidate of batchPlan.candidates) {
@@ -199,7 +203,7 @@ test('v47 wire lint flags are confined to the content-addressed PNG reference su
     const result = batchResult.candidates.find((other) => other.symbol === candidate.symbol)
     if (result?.status !== 'RESOLVED' || result.receipt?.outcome.status !== 'COMPLETED') continue
     const disposition = result.receipt.outcome.completion.handoff.disposition
-    if (disposition.status !== 'READY') continue
+    if (disposition.status !== 'READY' || !('visual' in disposition)) continue
     const { chartSource, protocol, funding } = candidate.request.request
     const chart = Result.getOrThrow(makeNativeChartEvidence(chartSource))
     const visual = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding }))

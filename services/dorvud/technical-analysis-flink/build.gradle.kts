@@ -9,8 +9,8 @@ plugins {
 
 description = "Flink job for torghut technical analysis"
 
-val flinkVersion = "2.2.2"
-val kafkaConnectorVersion = "5.1.0-2.2"
+val flinkVersion = "2.3.1"
+val kafkaConnectorVersion = "5.1.0-2.3"
 val jdbcConnectorVersion = "4.1.0-2.2"
 val serializationVersion = "1.7.3"
 val logbackVersion = "1.5.12"

@@ -1,0 +1,557 @@
+import { Effect, Result, Schema } from 'effect'
+
+import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
+import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import {
+  decodeObservedBrokerSnapshot,
+  observationUnavailable,
+  observedBrokerState,
+  requireSettledCashFees,
+  validateObservedBrokerSnapshot,
+  validateObservedBrokerState,
+  type BrokerObservationCut,
+  type BrokerObservationTicket,
+  type ObservedBrokerSnapshot,
+} from '../../broker/alpaca/observed-snapshot'
+import type { ProtectionReadAllowance } from '../../broker/alpaca/poll-budget'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
+import { IntentState } from '../../execution/contracts'
+import { acquireExecutionWriterFence } from '../../execution/writer-fence'
+import { canonicalJsonWithHashV1Result } from '../../hash'
+import { UtcInstantSchema, strictParseOptions } from '../../schemas'
+import { withObservedStage } from '../../telemetry'
+import { currentUtcInstant } from '../../time'
+import type { ValkeyCache } from '../../valkey-cache'
+import { unreconciledCashFeeCount } from '../fee-posting'
+import { ClosureDocumentPaths, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
+import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
+import type { BrokerPayloadCache } from './payload-cache'
+import {
+  BrokerObservationClaimStatus,
+  availableProjection,
+  freshAvailableProjection,
+  quotaDeadline,
+  runBrokerObservationStore,
+  type BrokerObservationClaim,
+  type BrokerObservationStoreContext,
+} from './shared'
+
+const claimRows = Schema.Array(
+  Schema.Union([
+    Schema.Struct({
+      status: Schema.Literal(BrokerObservationClaimStatus.Reserved),
+      generation: Schema.Int.check(Schema.isGreaterThan(0)),
+      startedAt: UtcInstantSchema,
+      nextPollNotBeforeMs: quotaDeadline,
+    }),
+    Schema.Struct({
+      status: Schema.Union([
+        Schema.Literal(BrokerObservationClaimStatus.QuotaWait),
+        Schema.Literal(BrokerObservationClaimStatus.AlreadyClaimed),
+      ]),
+      generation: Schema.Null,
+      startedAt: Schema.Null,
+      nextPollNotBeforeMs: quotaDeadline,
+    }),
+  ]),
+).check(Schema.isMaxLength(1))
+
+const decodeProjectionRows = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      generation: Schema.Int,
+      snapshot_hash: Schema.String,
+      state_hash: Schema.String,
+      observedAt: UtcInstantSchema,
+      postedCashFeeCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    }),
+  ),
+  strictParseOptions,
+)
+
+const decodeLatestProjection = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      status: Schema.Literals([
+        'foreign-revision',
+        'unpublished',
+        'incomplete',
+        'invalid-clock',
+        'expired',
+        'invalidated',
+        'available',
+      ]),
+      generation: Schema.Int,
+      snapshot_hash: Schema.NullOr(Schema.String),
+      state_hash: Schema.NullOr(Schema.String),
+      observedAt: Schema.NullOr(UtcInstantSchema),
+      newerMutation: Schema.Boolean,
+      newerBrokerEvent: Schema.Boolean,
+      newerNotification: Schema.Boolean,
+    }),
+  ),
+  strictParseOptions,
+)
+
+const requireSettled = (pending: boolean) =>
+  pending
+    ? Effect.fail(
+        new BrokerReadError({
+          operation: 'preflight',
+          kind: BrokerReadErrorKind.ObservationPending,
+          retryable: true,
+          message: 'Broker observation is awaiting a fresh post-mutation cut',
+        }),
+      )
+    : Effect.void
+
+export const makeCaptureLeaseStore = (
+  ctx: BrokerObservationStoreContext,
+  payloads: BrokerPayloadCache,
+  cache: ValkeyCache['Service'],
+) => {
+  const { sql, accountId, sourceRevision, maximumAgeMs } = ctx
+
+  const activate = (nextPollNotBeforeMs: number) =>
+    runBrokerObservationStore(
+      sql.withTransaction(
+        Effect.gen(function* () {
+          yield* acquireExecutionWriterFence(sql)
+          yield* sql`
+            INSERT INTO broker_observations (account_id, source_revision, next_poll_not_before)
+            VALUES (${accountId}, ${sourceRevision}, to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0))
+            ON CONFLICT (account_id) DO UPDATE SET source_revision = EXCLUDED.source_revision,
+              generation = broker_observations.generation + 1, available = false,
+              poll_started_at = NULL, notification_fence_at = NULL, financial_reconciliation_fence_at = NULL,
+              observed_at = NULL, completed_at = NULL, snapshot_hash = NULL, state_hash = NULL,
+              protection_read_expires_at = NULL, protection_read_cost_ms = NULL, protection_read_claim_id = NULL,
+              next_poll_not_before = GREATEST(broker_observations.next_poll_not_before,
+                to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0))`
+        }),
+      ),
+    )
+
+  const invalidate = runBrokerObservationStore(
+    sql`
+    UPDATE broker_observations SET generation = generation + 1, available = false
+    WHERE account_id = ${accountId}
+  `.pipe(Effect.asVoid, Effect.ensuring(Effect.sync(payloads.advanceAndClear))),
+  )
+
+  const recoverUnfinished = (captureId: string) =>
+    runBrokerObservationStore(
+      sql`
+    WITH owner AS (
+      SELECT account_id, generation FROM broker_observations
+      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
+      FOR UPDATE
+    ), unfinished AS (
+      SELECT capture.generation FROM broker_observation_captures AS capture
+      JOIN owner ON owner.account_id = capture.account_id AND owner.generation = capture.generation
+      WHERE capture.capture_id = ${captureId} AND NOT capture.settled
+      FOR UPDATE OF capture
+    )
+    UPDATE broker_observations SET generation = generation + 1, available = false
+    WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
+      AND generation IN (SELECT generation FROM unfinished)
+  `.pipe(Effect.asVoid),
+    )
+
+  const begin = (
+    captureId: string,
+    interruptedNotBeforeMs: number,
+  ): Effect.Effect<BrokerObservationClaim, BrokerReadError> =>
+    runBrokerObservationStore(
+      sql.withTransaction(
+        Effect.gen(function* () {
+          // A fresh statement after taking this lock must see any just-committed scoped submit.
+          const [locked] = yield* sql`SELECT account_id FROM broker_observations
+          WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} FOR UPDATE`
+          if (locked === undefined)
+            return yield* observationUnavailable('Broker observation owner is not active for this revision')
+          return yield* sql`
+    WITH owner AS (
+      SELECT account_id, generation, source_revision, quota_generation,
+        GREATEST(
+          next_poll_not_before,
+          (
+            SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+            WHERE intent.account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM jev_be30_commands
+            WHERE account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(requested_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM native_protection_cancel_commands
+            WHERE account_id = broker_observations.account_id
+          )
+        ) AS next_poll_not_before,
+        clock_timestamp() AS checked_at FROM broker_observations
+      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
+    ), pending_protection AS (
+      SELECT max(active.deadline) AS deadline FROM owner
+      JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
+      JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
+      JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = cycle.cycle_id
+      JOIN protection_release_proofs AS proof
+        ON proof.proof_id = ${jsonbText('closure.document', ClosureDocumentPaths.protectionCloseProofId)}
+      JOIN risk_decisions AS risk ON risk.decision_id = intent.risk_decision_id AND risk.intent_id = intent.intent_id
+      CROSS JOIN LATERAL (SELECT LEAST(closure.expires_at, risk.expires_at,
+        ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
+        ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
+      ) AS deadline) AS active
+      WHERE intent.state = ${IntentState.IoStarted}
+        AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
+        AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
+        AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+        AND active.deadline > execution_account_commit_now(owner.account_id)
+    ), claimed AS (
+      INSERT INTO broker_observation_captures (account_id, capture_id, generation)
+      SELECT account_id, ${captureId}, generation + 1 FROM owner CROSS JOIN pending_protection
+      WHERE next_poll_not_before <= checked_at AND pending_protection.deadline IS NULL
+      ON CONFLICT DO NOTHING
+      RETURNING account_id, generation
+    ), reserved AS (
+    UPDATE broker_observations SET generation = claimed.generation, quota_generation = claimed.generation,
+      protection_read_expires_at = NULL, protection_read_cost_ms = NULL, protection_read_claim_id = NULL,
+      next_poll_not_before = GREATEST(broker_observations.next_poll_not_before,
+        to_timestamp(${interruptedNotBeforeMs}::double precision / 1000.0))
+    FROM claimed WHERE broker_observations.account_id = claimed.account_id
+    RETURNING broker_observations.generation,
+      to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "startedAt",
+      (EXTRACT(EPOCH FROM broker_observations.next_poll_not_before) * 1000)::double precision AS "nextPollNotBeforeMs"
+    )
+    SELECT 'RESERVED' AS status, generation, "startedAt", "nextPollNotBeforeMs" FROM reserved
+    UNION ALL
+    SELECT CASE WHEN EXISTS (
+      SELECT 1 FROM broker_observation_captures WHERE account_id = owner.account_id AND capture_id = ${captureId}
+    ) THEN 'ALREADY_CLAIMED' ELSE 'QUOTA_WAIT' END AS status,
+      NULL::integer AS generation, NULL::text AS "startedAt",
+      ceil(EXTRACT(EPOCH FROM GREATEST(next_poll_not_before, pending_protection.deadline)) * 1000)::double precision
+        AS "nextPollNotBeforeMs"
+    FROM owner CROSS JOIN pending_protection WHERE NOT EXISTS (SELECT 1 FROM reserved)
+  `.pipe(
+            Effect.flatMap(Schema.decodeUnknownEffect(claimRows, strictParseOptions)),
+            Effect.flatMap((rows) =>
+              Effect.gen(function* () {
+                const row = rows[0]
+                if (row === undefined)
+                  return yield* observationUnavailable('Broker observation owner is not active for this revision')
+                if (row.status === BrokerObservationClaimStatus.Reserved)
+                  return {
+                    status: row.status,
+                    ticket: { generation: row.generation, startedAt: row.startedAt },
+                    nextPollNotBeforeMs: row.nextPollNotBeforeMs,
+                  }
+                if (row.status === BrokerObservationClaimStatus.AlreadyClaimed) yield* recoverUnfinished(captureId)
+                return { status: row.status, nextPollNotBeforeMs: row.nextPollNotBeforeMs }
+              }),
+            ),
+          )
+        }),
+      ),
+    )
+
+  const publish = (
+    ticket: BrokerObservationTicket,
+    value: ObservedBrokerSnapshot,
+    nextPollNotBeforeMs: number,
+    protectionAllowance?: ProtectionReadAllowance,
+  ) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const decoded = decodeObservedBrokerSnapshot(value)
+        if (Result.isFailure(decoded))
+          return yield* observationUnavailable(
+            'Broker observation cannot be published because decoding failed',
+            decoded.failure,
+          )
+        yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
+        if (value.startedAt !== ticket.startedAt)
+          return yield* observationUnavailable('Broker poll start does not match its durable ticket')
+        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
+          canonicalJsonWithHashV1Result(value),
+        )
+        const state = { snapshotHash, state: observedBrokerState(value) }
+        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
+        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
+        yield* Effect.annotateCurrentSpan({
+          'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
+          'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
+        })
+        // Publish acknowledged immutable payloads before exposing their durable fenced references.
+        const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
+        const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
+        yield* cache.putAll([
+          { key: snapshotKey, value: snapshotJson, ttlMs },
+          { key: stateKey, value: stateJson, ttlMs },
+        ])
+        const rows = yield* sql`
+      WITH published AS (
+      UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
+        observed_at = ${value.observedAt}::timestamptz, completed_at = ${value.completedAt}::timestamptz,
+        snapshot_hash = ${snapshotHash}, state_hash = ${stateHash},
+        notification_fence_at = (SELECT claimed_at FROM broker_observation_captures
+          WHERE account_id = ${accountId} AND generation = ${ticket.generation}),
+        protection_read_expires_at = to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0),
+        protection_read_cost_ms = ${protectionAllowance?.requestCostMs ?? null}::integer,
+        next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
+      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
+        AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
+        AND NOT EXISTS (
+          SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+          WHERE intent.account_id = ${accountId}
+            AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM jev_be30_commands
+          WHERE account_id = ${accountId}
+            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_commands
+          WHERE account_id = ${accountId}
+            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
+          AND observed_at > ${ticket.startedAt}::timestamptz)
+        AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
+          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
+            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
+        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
+            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
+      RETURNING account_id
+      )
+      UPDATE broker_observation_captures SET settled = true
+      WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+        AND EXISTS (SELECT 1 FROM published)
+      RETURNING account_id
+    `
+        return rows.length === 1 ? snapshotHash : undefined
+      }),
+    )
+
+  const failed = (ticket: BrokerObservationTicket, nextPollNotBeforeMs: number) =>
+    runBrokerObservationStore(
+      sql`
+    WITH failed AS (
+    UPDATE broker_observations SET
+      available = CASE WHEN generation = ${ticket.generation} THEN false ELSE available END,
+      poll_started_at = CASE WHEN generation = ${ticket.generation} THEN ${ticket.startedAt}::timestamptz ELSE poll_started_at END,
+      completed_at = CASE WHEN generation = ${ticket.generation} THEN NULL ELSE completed_at END,
+      next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
+    WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND quota_generation = ${ticket.generation}
+    RETURNING account_id
+    )
+    UPDATE broker_observation_captures SET settled = true
+    WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+  `.pipe(Effect.asVoid),
+    )
+
+  const readProjection = (intentId: string | null, mode: 'history' | 'state') =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const rows = yield* sql`
+      SELECT generation, snapshot_hash, state_hash,
+        ${mode === 'state' ? unreconciledCashFeeCount(sql, accountId) : sql`0`} AS "postedCashFeeCount",
+        to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
+      FROM broker_observations
+      WHERE ${availableProjection(ctx, intentId)}
+    `.pipe(Effect.flatMap(decodeProjectionRows))
+        const row = rows[0]
+        if (row === undefined) {
+          const now = yield* currentUtcInstant
+          // This second snapshot can explain a rejection or prove a pending cut. It can never admit one.
+          // The ordered probe lets the time index rule out older mutations without scanning their entire history.
+          const [pending] = yield* sql`
+            WITH latest AS (
+              SELECT generation, snapshot_hash, state_hash, observed_at, poll_started_at, completed_at,
+                notification_fence_at, available,
+                CASE
+                  WHEN source_revision <> ${sourceRevision} THEN 'foreign-revision'
+                  WHEN poll_started_at IS NULL THEN 'unpublished'
+                  WHEN completed_at IS NULL OR observed_at IS NULL THEN 'incomplete'
+                  WHEN completed_at > ${now}::timestamptz OR completed_at < poll_started_at THEN 'invalid-clock'
+                  WHEN observed_at <= ${now}::timestamptz - ${maximumAgeMs} * interval '1 millisecond' THEN 'expired'
+                END AS rejected
+              FROM broker_observations WHERE account_id = ${accountId}
+            )
+            SELECT coalesce(rejected, CASE WHEN available THEN 'available' ELSE 'invalidated' END) AS status, generation,
+              CASE WHEN rejected IS NULL THEN snapshot_hash END AS snapshot_hash,
+              CASE WHEN rejected IS NULL THEN state_hash END AS state_hash,
+              CASE WHEN rejected IS NULL THEN to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS "observedAt",
+              rejected IS NULL AND (
+                COALESCE((
+                  SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                  WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
+                  ORDER BY mutation.occurred_at DESC LIMIT 1
+                ), false)
+                OR EXISTS (
+                  SELECT 1 FROM jev_be30_commands
+                  WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
+                )
+                OR EXISTS (
+                  SELECT 1 FROM native_protection_cancel_commands
+                  WHERE account_id = ${accountId} AND requested_at >= poll_started_at
+                )
+              ) AS "newerMutation",
+              rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
+                WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
+              rejected IS NULL AND (
+                COALESCE((SELECT max(recorded_at) FROM broker_source_events
+                  WHERE account_id = ${accountId}) > notification_fence_at, false)
+                OR COALESCE((SELECT max(recorded_at) FROM broker_activity_events
+                  WHERE account_id = ${accountId}) > notification_fence_at, false)
+              ) AS "newerNotification"
+            FROM latest
+          `.pipe(Effect.flatMap(decodeLatestProjection))
+          if (
+            pending === undefined ||
+            !(pending.newerMutation || pending.newerBrokerEvent || pending.newerNotification)
+          ) {
+            return yield* new BrokerReadError({
+              operation: 'preflight',
+              kind: BrokerReadErrorKind.Timeout,
+              retryable: true,
+              observationFailure: 'NO_ADMISSIBLE_CUT',
+              message:
+                pending?.status === 'foreign-revision'
+                  ? 'Broker observation source revision differs from this runtime'
+                  : `Broker observation rejected (latest projection: ${pending?.status ?? 'absent'})`,
+            })
+          }
+          if (pending.snapshot_hash === null || pending.state_hash === null || pending.observedAt === null)
+            return yield* observationUnavailable('Broker observation metadata is absent')
+          yield* Effect.annotateCurrentSpan({
+            'bayn.broker.observation.pending.newer_mutation': pending.newerMutation,
+            'bayn.broker.observation.pending.newer_broker_event': pending.newerBrokerEvent,
+            'bayn.broker.observation.pending.newer_notification': pending.newerNotification,
+          }).pipe(Effect.catchDefect(() => Effect.void))
+          return {
+            generation: pending.generation,
+            snapshot_hash: pending.snapshot_hash,
+            state_hash: pending.state_hash,
+            observedAt: pending.observedAt,
+            postedCashFeeCount: 0,
+            pending: true,
+          }
+        }
+        // Keep an expired available cut distinct from NO_ADMISSIBLE_CUT: recovery
+        // uses that marker to retain its post-mutation cadence. Its cache TTL has
+        // already elapsed, so reject before attempting either materialization.
+        const now = yield* currentUtcInstant
+        if (Date.parse(now) - Date.parse(row.observedAt) >= maximumAgeMs)
+          return yield* observationUnavailable('Broker observation rejected: stale-observation')
+        return { ...row, pending: false }
+      }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
+    )
+
+  const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(ctx, cut.snapshotHash, now)}
+              AND generation = ${cut.generation}
+              AND notification_fence_at IS NOT NULL
+              AND financial_reconciliation_fence_at = notification_fence_at
+              AND ${brokerReconciliationVersionMatches(sql, accountId, version, null)}
+          ) AS reusable
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ reusable: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.reusable
+      }),
+    )
+
+  const readObservation = runBrokerObservationStore(
+    Effect.gen(function* () {
+      const epoch = payloads.currentEpoch()
+      const row = yield* readProjection(null, 'history')
+      const value = yield* payloads.snapshotPayload.read(row.snapshot_hash, epoch)
+      const validated = yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
+      yield* requireSettled(row.pending)
+      yield* requireSettledCashFees(validated)
+      return { row, observation: validated }
+    }),
+  )
+
+  const read = readObservation.pipe(Effect.map(({ observation }) => observation))
+
+  const readForReconciliation = readObservation.pipe(
+    Effect.map(({ row, observation }) => ({
+      observation,
+      cut: { generation: row.generation, snapshotHash: row.snapshot_hash },
+      // The generation and materialization identity bind completion to the exact cut that reconciliation read.
+      // A concurrent source event rotates the generation in its insertion transaction, so this update then becomes
+      // a conservative no-op and the replacement capture must reconcile before its session can use the fast lane.
+      complete: runBrokerObservationStore(
+        sql`UPDATE broker_observations
+          SET financial_reconciliation_fence_at = notification_fence_at
+          WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
+            AND generation = ${row.generation} AND snapshot_hash = ${row.snapshot_hash}
+            AND available AND notification_fence_at IS NOT NULL`.pipe(Effect.asVoid),
+      ),
+    })),
+  )
+
+  const readState = (intentId: string | null) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const epoch = payloads.currentEpoch()
+        const row = yield* readProjection(intentId, 'state')
+        const value = yield* payloads.statePayload.read(row.state_hash, epoch)
+        if (value.snapshotHash !== row.snapshot_hash)
+          return yield* observationUnavailable('Broker state does not belong to the fenced snapshot')
+        const validated = yield* validateObservedBrokerState(
+          value.state,
+          accountId,
+          yield* currentUtcInstant,
+          maximumAgeMs,
+        )
+        yield* requireSettled(row.pending)
+        // Keep the hashed capture unchanged. Only readiness and submission wait for posted debits:
+        // full reconciliation must still read each new cash observation to detect drift or settlement.
+        const state =
+          row.postedCashFeeCount === 0
+            ? validated
+            : {
+                ...validated,
+                pendingCashFeeCount: validated.pendingCashFeeCount + row.postedCashFeeCount,
+              }
+        if (intentId !== null) yield* requireSettledCashFees(state)
+        return state
+      }),
+    )
+
+  return {
+    activate,
+    begin,
+    publish,
+    failed,
+    interrupt: recoverUnfinished,
+    invalidate,
+    isReconciliationCurrent,
+    read,
+    readForReconciliation,
+    readState: readState(null),
+    readForSubmit: readState,
+  }
+}

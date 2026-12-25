@@ -1,5 +1,5 @@
 import rules from '../../../research/src/bayn_research/jev/jaggedness.json' with { type: 'json' }
-import { jevModel } from '@/src/jev/contract'
+import { jevModel, type JevRequest } from '@/src/jev/contract'
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -10,10 +10,10 @@ const hash = new RegExp(rules.hash, 'i')
 const numeric = new RegExp(rules.numeric, 'i')
 
 // A conservative research profile, not a replacement decoder for historical Jev wire formats.
-export const lintRequest = (request: unknown): string[] => {
+export const lintRequest = (request: unknown, expectedModel: JevRequest['model'] = jevModel): string[] => {
   if (!record(request)) return ['request']
   const issues = new Set<string>()
-  if (request['model'] !== jevModel) issues.add('model')
+  if (request['model'] !== expectedModel) issues.add('model')
   if (Object.keys(request).some((key) => !['model', 'state', 'questions', 'assets'].includes(key)))
     issues.add('request')
   if (Buffer.byteLength(JSON.stringify(request)) > 128_000) issues.add('payload')

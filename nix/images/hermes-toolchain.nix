@@ -13,6 +13,7 @@
 
 let
   tools = [
+    (import ./openresearch-cli.nix { inherit pkgs; })
     nodejs
     bun
     go
@@ -31,8 +32,8 @@ let
   };
 
   exaWheel = pkgs.fetchurl {
-    url = "https://files.pythonhosted.org/packages/e2/bc/7a34e904a415040ba626948d0b0a36a08cd073f12b13342578a68331be3c/exa_py-2.10.2-py3-none-any.whl";
-    sha256 = "ecb2a7581f4b7a8aeb6b434acce1bbc40f92ed1d4126b2aa6029913acd904a47";
+    url = "https://files.pythonhosted.org/packages/d6/cf/6164cba916906fd0adfdcb42591a2d12a5fc187c5641a2d97ab97b88798a/exa_py-2.26.0-py3-none-any.whl";
+    sha256 = "010f9774642debce0b95ef6a69f4e9a36c3e9160f024f9f3d43ac6d0c98ee58f";
   };
 
   pythonDependencies =
@@ -78,7 +79,7 @@ pkgs.dockerTools.buildLayeredImage {
       "proompteng.ai/toolchain.node" = lib.getVersion nodejs;
       "proompteng.ai/toolchain.shellcheck" = lib.getVersion shellcheck;
       "proompteng.ai/toolchain.yq" = lib.getVersion yq;
-      "proompteng.ai/toolchain.exa-py" = "2.10.2";
+      "proompteng.ai/toolchain.exa-py" = "2.26.0";
     };
     User = "10000:10000";
   };

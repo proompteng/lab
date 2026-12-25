@@ -8,7 +8,7 @@ import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './chart-assessments'
 import {
   JevContractError,
-  jevModel,
+  retainedJevModelV49,
   retainedJevModel,
   prepareJevRequest,
   type JevRequest,
@@ -25,16 +25,7 @@ import {
   type NativeEntryProposal,
 } from './native-entry-proposal'
 import type { JevProtocolMaterial } from './protocol'
-import { shortQuestionNames } from './short-entry-questions'
-
-const questionNames = (setup: EntrySetup, market: MarketKind, includeEquityObstruction = false) => {
-  const setupName = setup === EntrySetup.SupportRecovery ? 'support_recovery' : 'base_breakout'
-  const prefix = `${market === MarketKind.Equity ? 'equity' : 'crypto'}_${setupName}`
-  const common = { setup: `${prefix}_confirmed`, stop: `${prefix}_stop_invalidates` }
-  return market === MarketKind.Equity && !includeEquityObstruction
-    ? ({ market: MarketKind.Equity, ...common } as const)
-    : ({ market, ...common, obstruction: `${prefix}_target_obstructed` } as const)
-}
+import { questionNames, shortQuestionNames } from './entry-question-shared'
 
 const entryJudgmentDefinitions = (setup: EntrySetup) => ({
   setup: {
@@ -109,7 +100,7 @@ export const retainedEntryJudgmentPolicy = {
 
 export const entryJudgmentPolicy = {
   ...retainedEntryJudgmentPolicy,
-  model: jevModel,
+  model: retainedJevModelV49,
   stateDefinition: entryEvidenceStateDefinition,
   evidenceInstructions:
     jevInstructions.entry +
@@ -139,7 +130,7 @@ export const symmetricEntryJudgmentPolicy = {
 }
 
 export const makeEntryJudgmentRequest = (input: {
-  readonly model?: JevRequest['model']
+  readonly model: JevRequest['model']
   readonly includeEquityObstruction?: boolean
   readonly numericalState: Readonly<Record<string, Schema.Json>>
   readonly chart: NativeChartEvidence
@@ -274,7 +265,7 @@ export const makeEntryJudgmentRequest = (input: {
         }
     }
     return yield* prepareJevRequest({
-      model: input.model ?? jevModel,
+      model: input.model,
       state: {
         schemaVersion:
           state.schemaVersion === 'bayn.jev-entry-state.v24'

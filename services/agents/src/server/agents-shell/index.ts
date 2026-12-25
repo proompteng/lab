@@ -5,6 +5,8 @@ export {
   normalizeMcpAcceptHeader,
   oauthIdentityAllowed,
   oauthProtectedResourceMetadata,
+  protectedResourceMetadataPath,
+  protectedResourceMetadataUrl,
   requireScopes,
   type AuthContext,
 } from './auth'
