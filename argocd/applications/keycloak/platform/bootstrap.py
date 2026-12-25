@@ -257,7 +257,7 @@ def build_cimd_profile_and_policy(cimd_config: dict, resource_urls: list[str]) -
 
 def reconcile_anonymous_dcr_policies(request, realm_path: str, token: str, trusted_domains: list[str]) -> None:
     """Allow anonymous DCR from CIMD-trusted domains (e.g. Muse registers via DCR, not CIMD)."""
-    policies_path = f"{realm_path}/client-registration-policies"
+    policies_path = f"{realm_path}/components?type=org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy"
     for policy in request("GET", policies_path, token) or []:
         if policy.get("providerId") == "trusted-hosts":
             config = dict(policy.get("config") or {})
@@ -268,7 +268,7 @@ def reconcile_anonymous_dcr_policies(request, realm_path: str, token: str, trust
             config["trusted-hosts"] = hosts
             config["host-sending-registration-request-must-match"] = False
             policy["config"] = config
-            request("PUT", f"{policies_path}/{policy['id']}", token, policy, expected=(204,))
+            request("PUT", f"{realm_path}/components/{policy['id']}", token, policy, expected=(204,))
         elif policy.get("providerId") == "allowed-client-scopes":
             config = dict(policy.get("config") or {})
             scopes = list(config.get("allowed-client-scopes") or [])
@@ -276,7 +276,7 @@ def reconcile_anonymous_dcr_policies(request, realm_path: str, token: str, trust
                 scopes.append("openid")
             config["allowed-client-scopes"] = scopes
             policy["config"] = config
-            request("PUT", f"{policies_path}/{policy['id']}", token, policy, expected=(204,))
+            request("PUT", f"{realm_path}/components/{policy['id']}", token, policy, expected=(204,))
 
 
 def reconcile_mcp_resources_and_cimd(request, realm_path: str, token: str, mcp_config: dict) -> dict[str, str]:
