@@ -105,7 +105,7 @@ spec:
             defaultMode: 0440
             sources:
               - serviceAccountToken:
-                  audience: https://agents-shell.proompteng.ai
+                  audience: https://agents-shell.proompteng.ai/mcp
                   expirationSeconds: 3600
                   path: token
         - name: colab
