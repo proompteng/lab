@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 
 import type { AuthContext } from './auth'
 import { AgentsShellRuntimeError } from './errors'
+import { requireWorkspaceDirectory, verifyCheckout, type Workspace } from './workspace'
 import { isInsidePath } from './workspace-policy'
 
 export type RepoSession = {
@@ -38,25 +39,26 @@ const slugify = (value: string) => {
   return (slug || 'session').slice(0, 40).replace(/-+$/g, '') || 'session'
 }
 
-export const createRepoSessionIdentity = (workspaceRoot: string, name?: string | null) => {
+export const createRepoSessionIdentity = (worktreeRoot: string, name?: string | null) => {
   const suffix = randomUUID().slice(0, 8)
   const slug = slugify(name ?? 'session')
   return {
     id: `repo-${slug}-${suffix}`,
     branch: `codex/${slug}-${suffix}`,
-    worktree: resolve(workspaceRoot, 'worktrees', 'lab', `${slug}-${suffix}`),
+    worktree: join(worktreeRoot, `${slug}-${suffix}`),
   }
 }
 
 export class RepoSessionStore {
   private readonly sessions = new Map<string, RepoSessionRecord>()
   private readonly metadataRoot: string
-  private readonly worktreeRoot: string
-
-  constructor(workspaceRoot: string) {
+  constructor(
+    private readonly workspaceRoot: string,
+    private readonly workspace: Workspace,
+  ) {
     this.metadataRoot = resolve(workspaceRoot, '.agents-shell', 'repo-sessions')
-    this.worktreeRoot = resolve(workspaceRoot, 'worktrees', 'lab')
     mkdirSync(this.metadataRoot, { recursive: true })
+    requireWorkspaceDirectory(workspaceRoot, this.metadataRoot)
     this.loadPersistedSessions()
   }
 
@@ -64,15 +66,29 @@ export class RepoSessionStore {
     return join(this.metadataRoot, `${sessionId}.json`)
   }
 
-  private parsePersistedSession(value: unknown): RepoSession | null {
-    if (typeof value !== 'object' || value === null) return null
+  private parsePersistedSession(value: unknown, path: string): RepoSession {
+    if (typeof value !== 'object' || value === null) throw new Error(`invalid persisted repo session: ${path}`)
     const record = value as Record<string, unknown>
+    if (
+      record.repository !== this.workspace.repository ||
+      record.origin !== this.workspace.origin ||
+      record.checkoutPath !== this.workspace.checkoutPath
+    ) {
+      throw new Error(`persisted repo session does not match the configured checkout: ${path}`)
+    }
     const fields = ['id', 'ownerSubject', 'baseBranch', 'baseSha', 'branch', 'worktree', 'createdAt'] as const
-    if (fields.some((field) => typeof record[field] !== 'string' || record[field].length === 0)) return null
+    if (fields.some((field) => typeof record[field] !== 'string' || record[field].length === 0)) {
+      throw new Error(`invalid persisted repo session: ${path}`)
+    }
     const session = record as RepoSession
-    const expectedMetadataPath = this.metadataPath(session.id)
-    if (!isInsidePath(this.metadataRoot, expectedMetadataPath)) return null
-    if (!isInsidePath(this.worktreeRoot, resolve(session.worktree))) return null
+    if (
+      !/^[\w-]+$/.test(session.id) ||
+      this.metadataPath(session.id) !== path ||
+      dirname(resolve(session.worktree)) !== this.workspace.worktreeRoot
+    ) {
+      throw new Error(`invalid persisted repo session paths: ${path}`)
+    }
+    requireWorkspaceDirectory(this.workspaceRoot, session.worktree)
     return session
   }
 
@@ -80,23 +96,19 @@ export class RepoSessionStore {
     for (const entry of readdirSync(this.metadataRoot, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const path = join(this.metadataRoot, entry.name)
-      try {
-        const session = this.parsePersistedSession(JSON.parse(readFileSync(path, 'utf8')))
-        if (!session || !existsSync(session.worktree)) {
-          unlinkSync(path)
-          continue
-        }
-        this.sessions.set(session.id, repoSessionRecord(session))
-      } catch (error) {
-        console.warn('[agents-shell] ignoring invalid persisted repo session', { path, error: String(error) })
-      }
+      const session = this.parsePersistedSession(JSON.parse(readFileSync(path, 'utf8')), path)
+      this.sessions.set(session.id, repoSessionRecord(session))
     }
+    if (this.sessions.size) verifyCheckout(this.workspaceRoot, this.workspace)
   }
 
   private persist(session: RepoSession) {
     const path = this.metadataPath(session.id)
     const temporaryPath = `${path}.${randomUUID()}.tmp`
-    writeFileSync(temporaryPath, `${JSON.stringify(session)}\n`, { mode: 0o600 })
+    const { repository, origin, checkoutPath } = this.workspace
+    writeFileSync(temporaryPath, `${JSON.stringify({ ...session, repository, origin, checkoutPath })}\n`, {
+      mode: 0o600,
+    })
     renameSync(temporaryPath, path)
   }
 
@@ -109,7 +121,7 @@ export class RepoSessionStore {
     if (record.session.ownerSubject !== auth.subject) {
       throw new AgentsShellRuntimeError({
         code: 'REPO_SESSION_FORBIDDEN',
-        message: `repo session is owned by another subject: ${record.session.id}. Use your own sessionId, or /workspace/lab for shared read-only inspection. Do not retry this worktree.`,
+        message: `repo session is owned by another subject: ${record.session.id}. Use your own sessionId, or ${this.workspace.checkoutPath} for shared read-only inspection. Do not retry this worktree.`,
       })
     }
     if (record.closing && !options.allowClosing) throw new Error(`repo session is closing: ${record.session.id}`)

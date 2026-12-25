@@ -28,6 +28,7 @@ import type { ExecInput } from './schemas'
 import { asPositiveInteger } from './limits'
 import { formatCommand, toProcessResult, type ProcessResult } from './process-runner'
 import { createRepoSessionIdentity, RepoSessionStore } from './repo-sessions'
+import { requireWorkspaceDirectory, verifyCheckoutArgs } from './workspace'
 import { isInsidePath, resolveExistingDirectory } from './workspace-policy'
 
 export const childEnv = () => {
@@ -53,7 +54,7 @@ export class AgentsShellRunner {
   constructor(config: AgentsShellConfig) {
     this.config = config
     mkdirSync(resolve(config.workspaceRoot), { recursive: true })
-    this.repoSessions = new RepoSessionStore(config.workspaceRoot)
+    this.repoSessions = new RepoSessionStore(config.workspaceRoot, config.workspace)
   }
 
   parseCommandInput(
@@ -94,7 +95,7 @@ export class AgentsShellRunner {
   }
 
   private repoSeedPath() {
-    return resolveExistingDirectory(this.config.workspaceRoot, 'lab')
+    return requireWorkspaceDirectory(this.config.workspaceRoot, this.config.workspace.checkoutPath)
   }
 
   resolveRoot(sessionId: string | undefined, auth: AuthContext) {
@@ -111,17 +112,28 @@ export class AgentsShellRunner {
     const seed = this.repoSeedPath()
     const baseBranch = args.baseBranch ?? this.config.repoBaseBranch
     if (baseBranch.startsWith('-')) throw new Error(`invalid base branch: ${baseBranch}`)
-    const identity = createRepoSessionIdentity(this.config.workspaceRoot, args.name)
-    mkdirSync(resolve(this.config.workspaceRoot, 'worktrees', 'lab'), { recursive: true })
-
-    const checkBranch = await this.runProcess({
-      command: 'git',
-      args: ['check-ref-format', '--branch', baseBranch],
-      cwd: seed,
-      auth,
-      auditEvent: 'repo_session_check_base',
-    })
+    const { workspace, workspaceRoot } = this.config
+    const [origin, checkBranch] = await Promise.all([
+      this.runProcess({
+        command: '/bin/sh',
+        args: verifyCheckoutArgs(workspace),
+        cwd: seed,
+        auth,
+        auditEvent: 'repo_session_check_origin',
+      }),
+      this.runProcess({
+        command: 'git',
+        args: ['check-ref-format', '--branch', baseBranch],
+        cwd: seed,
+        auth,
+        auditEvent: 'repo_session_check_base',
+      }),
+    ])
+    if (!origin.ok) throw new Error('checkout does not match the configured Git origin')
     if (!checkBranch.ok) throw new Error(`invalid base branch: ${baseBranch}`)
+    const identity = createRepoSessionIdentity(workspace.worktreeRoot, args.name)
+    mkdirSync(workspace.worktreeRoot, { recursive: true })
+    requireWorkspaceDirectory(workspaceRoot, workspace.worktreeRoot)
 
     const baseRef = `refs/agents-shell/repo-sessions/${identity.id}/base`
     let baseSha = ''
@@ -205,8 +217,11 @@ export class AgentsShellRunner {
         auditEvent: 'repo_session_status_head',
       }),
       this.runProcess({
-        command: '/bin/bash',
-        args: ['-lc', 'test -z "$(git status --porcelain=v1 --untracked-files=normal --ignored=matching)"'],
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'changes=$(git status --porcelain=v1 --untracked-files=normal --ignored=matching) || exit 2; test -z "$changes"',
+        ],
         sessionId,
         allowClosingSession: options.allowClosing,
         okExitCodes: [0, 1],
@@ -342,7 +357,7 @@ export class AgentsShellRunner {
     }
     readJobOutput(receipt, { jobId: id, stdoutOffset: 0, stderrOffset: 0, outputEncoding: 'utf8' }, input.maxBytes)
     listJobMetadata([receipt], undefined, 1)
-    const child = spawn('/bin/bash', ['-lc', input.command], {
+    const child = spawn('/bin/bash', ['-c', input.command], {
       cwd: input.cwd,
       env: childEnv(),
       detached: true,

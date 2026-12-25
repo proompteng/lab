@@ -12,7 +12,47 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.12.1`
+- [Current chart version](Chart.yaml)
+
+## Agents Shell
+
+Configure one Git checkout per deployment. This example uses a pre-mounted checkout at
+`/workspace/src/product` with a matching fetch and push origin.
+
+```yaml
+agentsShell:
+  enabled: true
+  workspace:
+    existingClaim: product-workspace
+    repository: example/product
+    origin: https://git.example.org/example/product.git
+    checkoutPath: /workspace/src/product
+    baseBranch: trunk
+  env:
+    vars:
+      AGENTS_SHELL_RESOURCE: https://shell.example.org/mcp
+      AGENTS_SHELL_OAUTH_ISSUER: https://id.example.org
+      AGENTS_SHELL_ALLOWED_SUBJECTS: example-operator
+```
+
+Set `workspace.bootstrap.enabled` to `true` to clone a repository on startup.
+Use `workspace.root` to move the volume mount. Keep `checkoutPath` inside that root and outside
+the reserved `worktrees` and `.agents-shell` directories. Set both `AGENTS_SHELL_GIT_USER_NAME`
+and `AGENTS_SHELL_GIT_USER_EMAIL` for Git commits.
+
+The default shell has no optional integrations, Kubernetes role bindings or mounted service account token.
+Enable tool groups with `AGENTS_SHELL_INTEGRATIONS` and supply their required configuration.
+Available groups are `memory`, `kubernetes` (including target probes), `infrastructure`, `bmc`,
+`paperless`, `agent-runs`, `diagnostics` (trajectory inspection) and `ontology`. Separate names with commas.
+Paperless requires `AGENTS_SHELL_PAPERLESS_URL` and an absolute `AGENTS_SHELL_PAPERLESS_TOKEN_FILE`.
+Its file transfer operations require Linux with procfs. The server reads the token on each request.
+
+Before upgrading to 0.14, finish active jobs and close sessions after saving their changes. The new
+session format binds records to a checkout, origin and repository. Startup rejects old records.
+Replacing a pod discards an emptyDir workspace. Back up work before replacing the pod.
+
+For Kubernetes access, configure `agentsShell.serviceAccount.automountServiceAccountToken` and
+the appropriate role bindings explicitly. Anyone with shell execution can use the credentials mounted in the pod.
 
 ## AgentRun memory
 

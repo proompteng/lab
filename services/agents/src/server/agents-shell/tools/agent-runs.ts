@@ -3,7 +3,7 @@ import { Effect, Schema } from 'effect'
 import { getAgentRunMcpToolDefinitions, invokeAgentRunMcpTool } from '../../mcp'
 import { READ_SCOPES, WRITE_SCOPES, openReadOnlyAnnotations, writeAnnotations } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 
 const toolNames = new Set([
   'create_agent_run',
@@ -36,7 +36,6 @@ export const createAgentRunTools = (): EffectTool[] =>
               openWorldHint: true,
             },
         scopes: readOnly ? READ_SCOPES : WRITE_SCOPES,
-        ...toolSecurityMeta([READ_SCOPES[0]]),
         handler: (args: Record<string, unknown>, { config, auth }) =>
           Effect.tryPromise({
             try: () =>

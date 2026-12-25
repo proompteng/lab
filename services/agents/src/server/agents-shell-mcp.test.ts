@@ -1,3 +1,4 @@
+import { testShellConfig } from './agents-shell/test-config'
 import { encodeOutputCursor } from './agents-shell/jobs'
 import childProcess, { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -18,7 +19,6 @@ import {
   buildBearerChallenge,
   createAgentsShellRequestHandler,
   createAgentsShellServer,
-  defaultAgentsShellConfigFromEnv,
   normalizeMcpAcceptHeader,
   oauthIdentityAllowed,
   oauthProtectedResourceMetadata,
@@ -51,7 +51,7 @@ const makeConfig = (): AgentsShellConfig => {
   const root = join(tmpdir(), `agents-shell-${crypto.randomUUID()}`)
   mkdirSync(root, { recursive: true })
   tempRoots.push(root)
-  return defaultAgentsShellConfigFromEnv({
+  return testShellConfig({
     AGENTS_SHELL_RESOURCE: 'https://agents-shell.example.test/mcp',
     AGENTS_SHELL_OAUTH_ISSUER: 'https://auth.example.test/realms/platform',
     AGENTS_SHELL_WORKSPACE_ROOT: root,
@@ -81,7 +81,7 @@ const randomListenPort = () => 30_000 + Math.floor(Math.random() * 20_000)
 
 const initializeRepoFixture = (config: AgentsShellConfig) => {
   const repo = join(config.workspaceRoot, 'lab')
-  const remote = join(config.workspaceRoot, 'origin.git')
+  const remote = config.workspace.origin
   mkdirSync(repo, { recursive: true })
   execFileSync('git', ['init', '--bare', remote])
   execFileSync('git', ['init', '-b', 'main', repo])
@@ -148,13 +148,13 @@ afterEach(async () => {
 describe('agents-shell MCP OAuth metadata', () => {
   it('ignores Kubernetes service AGENTS_SHELL_PORT env when selecting its listen port', () => {
     expect(
-      defaultAgentsShellConfigFromEnv({
+      testShellConfig({
         AGENTS_SHELL_PORT: 'tcp://10.96.0.1:80',
       }).port,
     ).toBe(8080)
 
     expect(
-      defaultAgentsShellConfigFromEnv({
+      testShellConfig({
         AGENTS_SHELL_PORT: 'tcp://10.96.0.1:80',
         AGENTS_SHELL_LISTEN_PORT: '8090',
       }).port,
@@ -187,7 +187,7 @@ describe('agents-shell MCP OAuth metadata', () => {
   })
 
   it('allows a configured Keycloak username when the token has no email claim', () => {
-    const config = defaultAgentsShellConfigFromEnv({
+    const config = testShellConfig({
       AGENTS_SHELL_ALLOWED_EMAILS: 'greg@proompteng.ai',
       AGENTS_SHELL_ALLOWED_USERNAMES: 'greg',
     })
@@ -367,6 +367,60 @@ describe('agents-shell MCP OAuth metadata', () => {
 })
 
 describe('agents-shell MCP tools', () => {
+  it('uses just the core tools and the configured repository with integrations disabled', async () => {
+    const root = makeConfig().workspaceRoot
+    const config = testShellConfig({
+      AGENTS_SHELL_WORKSPACE_ROOT: root,
+      AGENTS_SHELL_CHECKOUT_PATH: join(root, 'projects', 'sample'),
+      AGENTS_SHELL_REPOSITORY: 'other/sample',
+      AGENTS_SHELL_ORIGIN: 'https://git.example.test/other/sample.git',
+      AGENTS_SHELL_GIT_USER_NAME: '',
+      AGENTS_SHELL_REPO_BASE_BRANCH: 'trunk',
+      AGENTS_SHELL_INTEGRATIONS: '',
+      AGENTS_SHELL_PAPERLESS_URL: undefined,
+      AGENTS_SHELL_PAPERLESS_TOKEN_FILE: undefined,
+    })
+    const { client } = await connectServer(config)
+    const catalog = await client.listTools()
+    expect(catalog.tools.map((t) => t.name).sort()).toEqual([
+      'agent_guide',
+      'apply_patch',
+      'cancel',
+      'exec',
+      'git',
+      'git_write',
+      'read',
+      'read_file',
+      'repo_session_close',
+      'repo_session_open',
+      'repo_session_status',
+      'runtime_doctor',
+      'search',
+      'status',
+    ])
+    const guide = await client.callTool({ name: 'agent_guide', arguments: {} })
+    const instructions = client.getInstructions()
+    for (const text of [(guide.structuredContent as { guide: string }).guide, instructions]) {
+      expect(text).toContain('other/sample')
+      expect(text).toContain('origin/trunk')
+      expect(text).toContain(config.workspace.checkoutPath)
+      expect(text).not.toMatch(
+        /paperless|proompteng|Greg Konush|kubectl|retrieve_context|memory_get|auto_ontology|agent_run|inspect_trajectories|bmc/i,
+      )
+    }
+    const denied = await client.callTool({ name: 'paperless_status', arguments: {} })
+    expect(denied.isError).toBe(true)
+    expect(JSON.stringify(denied.content)).toContain('Tool paperless_status not found')
+    expect(guide._meta?.['agents-shell/catalog']).toEqual(catalog._meta?.['agents-shell/catalog'])
+  })
+
+  it('rejects unknown tool groups and incomplete integration settings at startup', () => {
+    expect(() => testShellConfig({ AGENTS_SHELL_INTEGRATIONS: 'kubernets' })).toThrow('kubernets')
+    expect(() => testShellConfig({ AGENTS_SHELL_PAPERLESS_TOKEN_FILE: undefined })).toThrow('TOKEN_FILE')
+    expect(() => testShellConfig({ AGENTS_SHELL_OAUTH_ISSUER: '' })).toThrow('OAUTH_ISSUER')
+    expect(() => testShellConfig({ AGENTS_SHELL_RESOURCE: '' })).toThrow('RESOURCE')
+  })
+
   it('rejects BMC controls and target overrides before invoking a process', async () => {
     const config = makeConfig()
     const runner = new AgentsShellRunner(config)
@@ -733,7 +787,7 @@ printf '%s\\n' "$@"
       helper,
       `#!${process.execPath}
 require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'invoked')
-const result = require('node:child_process').spawnSync('git-upload-pack', [${JSON.stringify(join(config.workspaceRoot, 'origin.git'))}], { stdio: 'inherit' })
+const result = require('node:child_process').spawnSync('git-upload-pack', [${JSON.stringify(config.workspace.origin)}], { stdio: 'inherit' })
 process.exit(result.status ?? 1)
 `,
     )
@@ -914,10 +968,11 @@ process.exit(result.status ?? 1)
       arguments: { name: 'ignored-file-test' },
     })
     const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
-    await client.callTool({
+    const write = await client.callTool({
       name: 'exec',
-      arguments: { requestKey: crypto.randomUUID(), sessionId, command: "printf '%s\\n' secret > .env" },
+      arguments: { requestKey: crypto.randomUUID(), sessionId, waitMs: 3000, command: "printf '%s\\n' secret > .env" },
     })
+    expect(write.structuredContent).toMatchObject({ state: 'exited', ok: true })
 
     const ordinaryGitStatus = await client.callTool({
       name: 'git',
@@ -969,7 +1024,7 @@ process.exit(result.status ?? 1)
 
     const process = runner.runProcess({
       command: '/bin/bash',
-      args: ['-lc', `printf ready > ${JSON.stringify(readyPath)}; sleep 0.2; printf late > late.txt`],
+      args: ['-c', `printf ready > ${JSON.stringify(readyPath)}; sleep 0.2; printf late > late.txt`],
       sessionId: opened.sessionId,
       auth,
       auditEvent: 'repo_session_process_close_test',
@@ -997,7 +1052,7 @@ process.exit(result.status ?? 1)
 
     const process = runner.runProcess({
       command: '/bin/bash',
-      args: ['-lc', `printf ready > ${JSON.stringify(readyPath)}; sleep 0.2; printf legacy > legacy.txt`],
+      args: ['-c', `printf ready > ${JSON.stringify(readyPath)}; sleep 0.2; printf legacy > legacy.txt`],
       cwd: opened.worktree,
       auth,
       auditEvent: 'repo_session_legacy_cwd_process_test',
@@ -1268,13 +1323,13 @@ process.exit(result.status ?? 1)
     expect(escape.isError).toBe(true)
   })
 
-  it('returns Codex-style operating guidance for the current ChatGPT model', async () => {
+  it('returns deployment-specific operating guidance', async () => {
     const config = makeConfig()
     const { client } = await connectServer(config)
 
     const result = await client.callTool({ name: 'agent_guide', arguments: {} })
     const content = result.structuredContent as { guide?: string }
-    expect(content.guide).toContain('current ChatGPT model')
+    expect(content.guide).toContain(config.workspace.checkoutPath)
     expect(content.guide).toContain('AGENTS.md')
     expect(content.guide).toContain('Respect dirty worktrees')
     expect(content.guide).toContain('repo_session_open')
@@ -1282,7 +1337,7 @@ process.exit(result.status ?? 1)
     expect(content.guide).toContain('repo_session_close')
     expect(content.guide).toContain('Delegated AgentRun work')
     expect(content.guide).toContain('apply_patch')
-    expect(content.guide).toContain('Commit as Greg Konush')
+    expect(content.guide).toContain('Commit as Fixture Author')
     expect(content.guide).toContain('create a pull request with gh')
   })
 

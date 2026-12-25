@@ -49,12 +49,10 @@ export type EffectTool<I = any, O = any> = {
   auditArguments?: boolean
   annotations: ToolAnnotations
   scopes: string[]
-  securitySchemes: OAuth2SecurityScheme[]
-  _meta: Record<string, unknown>
   handler: (input: I, context: EffectToolContext) => Effect.Effect<CallToolResult, unknown, AgentsShellServices>
 }
 
-export const toolSecurityMeta = (scopes: string[]) => {
+const toolSecurityMeta = (scopes: string[]) => {
   const requestedScopes = Array.from(new Set([...scopes, ...CONNECTOR_LINK_SCOPES]))
   const securitySchemes: OAuth2SecurityScheme[] = [
     {
@@ -166,8 +164,7 @@ export const installEffectToolHandlers = (
     description: tool.description,
     inputSchema: tool.inputJsonSchema ?? effectSchemaToJsonSchema(tool.inputSchema),
     annotations: tool.annotations,
-    securitySchemes: tool.securitySchemes,
-    _meta: tool._meta,
+    ...toolSecurityMeta([tool.scopes[0]]),
   }))
   const catalogReceipt = {
     version: context.config.version,

@@ -6,7 +6,7 @@ import { Effect } from 'effect'
 import { DEFAULT_WORKSPACE_SEARCH_EXCLUDES, READ_SCOPES, readOnlyAnnotations } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
 import { asPositiveInteger } from '../limits'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import {
   CommandResultSchema,
@@ -132,12 +132,11 @@ export const createFileTools = (): EffectTool[] => [
     name: 'search',
     title: 'Search files',
     description:
-      'Search text under /workspace with rg. Bounded output, default dependency/cache excludes, and optional globs.',
+      'Search text in the workspace with rg. Bounded output, default dependency/cache excludes, and optional globs.',
     inputSchema: SearchInputSchema,
     outputSchema: CommandResultSchema,
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: SearchInput, { config, runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -178,12 +177,11 @@ export const createFileTools = (): EffectTool[] => [
     name: 'read_file',
     title: 'Read file',
     description:
-      'Read a bounded UTF-8 file slice under /workspace with optional 1-based startLine/endLine or 0-based byteOffset.',
+      'Read a bounded UTF-8 file slice in the workspace with optional 1-based startLine/endLine or 0-based byteOffset.',
     inputSchema: ReadFileInputSchema,
     outputSchema: ReadFileOutputSchema,
     annotations: readOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: ReadFileInput, { config, runner, auth }) =>
       Effect.try({
         try: () => {

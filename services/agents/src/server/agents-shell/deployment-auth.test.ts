@@ -14,13 +14,15 @@ import { invokeAgentRunMcpTool } from '../mcp'
 import { connectProjectedMcpBridge } from '../projected-mcp-bridge'
 import { authorizeWorkloadIsolatedSubmissionRequest } from '../v1/agent-run-submit'
 import { AuthVerifier } from './auth'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { createAgentsShellRequestHandler } from './http'
 import { createAgentsShellTools } from './tools'
 
 const subject = 'system:serviceaccount:science:analyst'
-const env = { MCP_DEPLOYMENT_BINDINGS: '{"science":{"analyst":"lab"}}' }
-const shellAudience = defaultAgentsShellConfigFromEnv(env).resource
+const env = {
+  MCP_DEPLOYMENT_BINDINGS: '{"science":{"analyst":"lab"}}',
+}
+const shellAudience = testShellConfig(env).resource
 const gatewayUrl = new URL('http://shell.test/mcp')
 const token = (id: string, sub = subject) =>
   ['e30', Buffer.from(JSON.stringify({ sub, jti: id })).toString('base64url'), 'signature'].join('.')
@@ -66,7 +68,7 @@ const fixture = () => {
 
 it('continues to verify OAuth signatures and granted scopes independently of workload access', async () => {
   const { reviewToken, get } = fixture()
-  const config = defaultAgentsShellConfigFromEnv({ ...env, AGENTS_SHELL_ALLOWED_USERNAMES: 'owner' })
+  const config = testShellConfig({ ...env, AGENTS_SHELL_ALLOWED_USERNAMES: 'owner' })
   const { publicKey, privateKey } = await generateKeyPair('ES256')
   vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ keys: [await exportJWK(publicKey)] }))
   const bearer = await new SignJWT({ preferred_username: 'owner', scope: 'agents-shell.read' })
@@ -87,7 +89,7 @@ it('continues to verify OAuth signatures and granted scopes independently of wor
 
 it('requires a verified, current and explicitly bound workload for the resource audience', async () => {
   const { review, reviewToken, get } = fixture()
-  const verifier = new AuthVerifier(defaultAgentsShellConfigFromEnv(env))
+  const verifier = new AuthVerifier(testShellConfig(env))
   await expect(verifier.verify(token('active'))).resolves.toMatchObject({
     subject,
     scopes: new Set(['agents-shell.read', 'agents-shell.write', 'agents-shell.admin']),
@@ -102,16 +104,14 @@ it('requires a verified, current and explicitly bound workload for the resource 
   review.username = subject
   review.extra['authentication.kubernetes.io/pod-uid'] = ['stale']
   await expect(verifier.verify(token('retired'))).rejects.toThrow()
-  expect(defaultAgentsShellConfigFromEnv({}).deployments.size).toBe(0)
+  expect(testShellConfig({}).deployments.size).toBe(0)
 })
 
 it('delivers the complete Agents Shell tool catalog and a real call with a rotated pod token', async () => {
   const { reviewToken } = fixture()
   const root = await mkdtemp(join(tmpdir(), 'shell-auth-'))
   const tokenPath = join(root, 'token')
-  const handle = createAgentsShellRequestHandler(
-    defaultAgentsShellConfigFromEnv({ ...env, AGENTS_SHELL_WORKSPACE_ROOT: root }),
-  )
+  const handle = createAgentsShellRequestHandler(testShellConfig({ ...env, AGENTS_SHELL_WORKSPACE_ROOT: root }))
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
   const client = new Client({ name: 'test-worker', version: '1' })
   let stop: Awaited<ReturnType<typeof connectProjectedMcpBridge>> | undefined
@@ -127,14 +127,15 @@ it('delivers the complete Agents Shell tool catalog and a real call with a rotat
     await client.connect(clientSide)
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual(
-      createAgentsShellTools()
+      createAgentsShellTools(testShellConfig(env))
         .map((t) => t.name)
+        .concat('agent_guide')
         .sort(),
     )
     expect(reviewToken).toHaveBeenCalledWith(token('initial'), shellAudience)
     await writeFile(tokenPath, token('rotated'))
     const reply = await client.callTool({ name: 'agent_guide', arguments: {} }, CallToolResultSchema)
-    expect(reply).toMatchObject({ structuredContent: { guide: expect.stringContaining('/workspace/lab') } })
+    expect(reply).toMatchObject({ structuredContent: { guide: expect.stringContaining(join(root, 'lab')) } })
     expect(reviewToken).toHaveBeenCalledWith(token('rotated'), shellAudience)
   } finally {
     await client.close()
