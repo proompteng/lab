@@ -1,11 +1,11 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: bayn-daily-sleeves
+  name: bayn-intraday-shadow
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: bayn-daily-sleeves
+      app.kubernetes.io/name: bayn-intraday-shadow
   policyTypes: [Ingress, Egress]
   ingress:
     - from:

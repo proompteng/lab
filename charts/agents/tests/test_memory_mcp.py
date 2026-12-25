@@ -724,12 +724,12 @@ class MemoryMcpRenderTest(unittest.TestCase):
             )
             self.assertTrue(
                 _connection_allowed(
-                    policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", active_replica, 5432
+                    policies, "bayn", {"app.kubernetes.io/name": "bayn-intraday-shadow"}, "bayn", active_replica, 5432
                 )
             )
             self.assertFalse(
                 _connection_allowed(
-                    policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", active_primary, 5432
+                    policies, "bayn", {"app.kubernetes.io/name": "bayn-intraday-shadow"}, "bayn", active_primary, 5432
                 )
             )
             self.assertFalse(

@@ -20,7 +20,7 @@ explicit target configuration; the research service's scoped database identity i
 
 ## Intraday shadow worker and scorecard
 
-`bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
+`bayn-intraday-shadow` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
 `bayn-research` image alias selected by the Bayn Kargo Stage. Bayn is strictly a pure intraday high-frequency quant
 system; standalone macro strategies, macro ETF sleeves (`F4`, `O1`, `Macro V3`), and macro broker credentials have been
 removed. The worker hosts:
@@ -31,7 +31,7 @@ removed. The worker hosts:
 - `BaynIntradayShadow` — pure market-data intraday shadow evaluation (`iex`).
 - `BaynV4Shadow` — pure intraday Jev shadow evaluation.
 
-`bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
+`bayn-intraday-shadow` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
 handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
 
