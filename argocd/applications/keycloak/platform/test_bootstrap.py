@@ -49,6 +49,8 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertEqual(pub_doc["attributes"]["pkce.code.challenge.required"], "true")
         self.assertEqual(pub_doc["attributes"]["pkce.code.challenge.method"], "S256")
         self.assertIn("https://vertexaisearch.cloud.google.com/oauth-redirect", pub_doc["redirectUris"])
+        self.assertIn("https://agent.meta.ai/api/hatch/oauth/callback", pub_doc["redirectUris"])
+        self.assertIn("https://muse.ai/api/hatch/oauth/callback", pub_doc["redirectUris"])
 
     def test_cimd_policy_includes_resource_indicator_allow_list(self) -> None:
         mcp = self.realm["mcp"]
@@ -65,6 +67,7 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertFalse(cfg["cimd-allow-http-scheme"])
         self.assertEqual(cfg["cimd-resource-indicator-allow-list"], ["https://agents-shell.proompteng.ai/mcp"])
         self.assertIn("*.meta.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.muse.ai", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.chatgpt.com", cfg["cimd-allow-permitted-domains"])
