@@ -258,6 +258,7 @@
       "profileName": "platform-mcp-cimd",
       "policyName": "platform-mcp-cimd",
       "trustedDomains": [
+        "*.google",
         "*.google.com",
         "*.googleusercontent.com",
         "*.openai.com",
@@ -269,10 +270,15 @@
         "*.visualstudio.com",
         "*.vscode.dev",
         "*.github.com",
+        "*.github.dev",
         "*.proompteng.ai",
         "*.modelcontextprotocol.io",
         "*.meta.ai",
-        "*.meta.com"
+        "*.meta.com",
+        "*.opencode.ai",
+        "*.windsurf.com",
+        "*.codeium.com",
+        "*.zed.dev"
       ]
     },
     "offlineAccessUsers": [
