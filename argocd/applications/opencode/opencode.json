@@ -41,11 +41,19 @@
   "mcp": {
     "servers": {
       "agents-shell": {
-        "type": "remote",
-        "url": "https://agents-shell.proompteng.ai/mcp",
+        "type": "local",
+        "command": [
+          "bun",
+          "/etc/opencode/agents-shell-bridge.mjs",
+          "http://agents-shell.agents.svc.cluster.local/mcp",
+          "/var/run/secrets/agents-shell/token"
+        ],
         "timeout": {
-          "execution": 240000
-        }
+          "startup": 30000,
+          "catalog": 30000,
+          "execution": 1800000
+        },
+        "protocol": "legacy"
       },
       "auto-ontology": {
         "type": "remote",
