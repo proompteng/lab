@@ -40,6 +40,13 @@
   },
   "mcp": {
     "servers": {
+      "agents-shell": {
+        "type": "remote",
+        "url": "https://agents-shell.proompteng.ai/mcp",
+        "timeout": {
+          "execution": 240000
+        }
+      },
       "auto-ontology": {
         "type": "remote",
         "url": "https://auto-ontology-mcp.ide-newton.ts.net/mcp",

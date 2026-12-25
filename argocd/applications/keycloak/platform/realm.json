@@ -262,6 +262,10 @@
     "cimd": {
       "profileName": "platform-mcp-cimd",
       "policyName": "platform-mcp-cimd",
+      "redirectDomains": [
+        "127.0.0.1",
+        "localhost"
+      ],
       "trustedDomains": [
         "*.google",
         "*.google.com",
