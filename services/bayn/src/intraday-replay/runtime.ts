@@ -1,3 +1,4 @@
+import type { ReplayOpeningEquity } from '../db/risk-valuation-query'
 import { DecisionConstruction } from '../decision-construction'
 import {
   constructExecutionDecision as buildExecutionDecision,
@@ -79,8 +80,8 @@ import type { SimulatedSnapshotSourceSchema } from '../market-data/streaming/evi
 import type { HistoricalMarketCursor } from '../market-data/streaming/historical'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import type { StrategyRuntime } from '../strategy'
-import { runReconciliation } from '../simulation-reconciliation/broker-reconciler-program'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { runReconciliation } from '../reconciliation/broker-reconciler-program'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
@@ -231,7 +232,7 @@ export interface ReplayExecutionRuntimeInput {
   ) => ReturnType<ResearchAlphaBaselineLoader>
   readonly recordAlphaBaselineUse?: (use: AnyReplayAlphaBaselineUse) => Effect.Effect<void, OperationalError>
   readonly decisionTrigger?: 'polling' | 'streaming'
-  readonly openingRisk?: { readonly riskPolicyHash: string; readonly peakEquityMicros: string }
+  readonly openingRisk?: ReplayOpeningEquity & { readonly riskPolicyHash: string }
   readonly entrySizingControl?: ReplayEntrySizingControl
   readonly freshAnchorControl?: ReplayFreshAnchorControl
   readonly decisionLatencyStress: Parameters<typeof makeReplayDecisionLatency>[1]
@@ -288,7 +289,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
         alpaca: { expectedAccountId: identity.accountId, authorityGenerationHash: sourceGenerationHash },
       },
       input.clock,
-      input.openingRisk?.peakEquityMicros,
+      input.openingRisk,
     )
     const cycleStore = withWriterFenceCycleStore(
       yield* makeCycleStore(
@@ -495,12 +496,10 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             intradayMarketData: marketData,
             executionCycleClosureStore: closures,
             readProtectionClose: (reference, maxAgeMs) =>
-              readCurrentProtectionClose(
-                reference,
-                identity.accountId,
-                maxAgeMs,
-                input.openingRisk?.peakEquityMicros,
-              ).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.provideService(WriterFence, fence)),
+              readCurrentProtectionClose(reference, identity.accountId, maxAgeMs, input.openingRisk).pipe(
+                Effect.provideService(PgClient.PgClient, sql),
+                Effect.provideService(WriterFence, fence),
+              ),
             blockedCycleIntentStore,
             reconciliationIntervalMs: input.reconciliationIntervalMs,
             reconciliationPassTimeoutMs: input.reconciliationPassTimeoutMs,

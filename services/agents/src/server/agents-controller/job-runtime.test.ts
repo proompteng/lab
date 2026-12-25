@@ -37,6 +37,12 @@ import {
   WORKSPACE_UID,
 } from '~/server/durable-agent-run/launch'
 import { DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH, runWorkspaceClaimName } from '~/server/durable-agent-run/workspace'
+import {
+  AgentProviderStage,
+  PROVIDER_AUTH_RECEIPT_ANNOTATION,
+  ProviderAuthorizationError,
+  setProviderAuthorizerForTest,
+} from '~/server/provider-auth'
 import * as swarmResources from '~/swarm/resources'
 
 const captureJobManifests = () => {
@@ -1258,7 +1264,7 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
-  it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
+  it('renders the private Ultra session, triage Kubernetes token opt-in, and scoped MCP tokens without Google ADC credentials', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
     const namespace = 'agents'
     vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
@@ -1281,14 +1287,20 @@ describe('agents controller job-runtime module', () => {
       'registry.example/agents-codex-runner:standard',
       'job',
     )
-    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    const job = applied.find(({ kind }) => kind === 'Job')
+    expect(
+      (job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations?.[
+        PROVIDER_AUTH_RECEIPT_ANNOTATION
+      ],
+    ).toBeUndefined()
+    const pod = readJobPodSpec(job)
     const [runner] = pod.containers as {
       volumeMounts: { name: string; mountPath: string }[]
       env: { name: string }[]
     }[]
     const mounts = runner?.volumeMounts ?? []
     expect(pod.serviceAccountName).toBe('agy-ultra')
-    expect(pod.automountServiceAccountToken).toBe(false)
+    expect(pod.automountServiceAccountToken).toBe(true)
     expect(pod.volumes).toContainEqual({
       name: 'agy-session',
       persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
@@ -1317,8 +1329,13 @@ describe('agents controller job-runtime module', () => {
     expect(spec.adapter).toMatchObject({
       type: 'agy-cli',
       agy: {
-        model: 'gemini-4-neon',
+        model: 'gemini-pro-orchestrator-neon',
         effort: 'xhigh',
+        settings: {
+          orchestrator: {
+            planner: 'Gemini 4 Neon (XHigh)',
+          },
+        },
         adcAuth: false,
         cwd: '/workspace/lab',
         prompt: expect.stringMatching(/Task:\nReply OK$/),
@@ -1341,6 +1358,87 @@ describe('agents controller job-runtime module', () => {
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
+  })
+
+  it('fails closed before creating ConfigMaps or Jobs when Ofz denies or cannot verify Ultra launch recheck', async () => {
+    const namespace = 'agents'
+    const manifests = readFileSync(
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
+      'utf8',
+    )
+    const baseProvider = parseAllDocuments(manifests)
+      .map((document) => document.toJS())
+      .find(({ kind }) => kind === 'AgentProvider')
+    const provider = {
+      ...baseProvider,
+      spec: {
+        ...baseProvider.spec,
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+          protectedVolumes: ['agy-ultra-shared-session'],
+        },
+      },
+    }
+
+    const denied = captureJobManifests()
+    setProviderAuthorizerForTest({
+      authorize: vi.fn(async () => ({
+        allowed: false,
+        auditReceiptId: 'audit-denied-1',
+        revision: '1',
+        recoveryGeneration: 1,
+        grantId: '',
+        leaseId: '',
+        issuerHumanId: '',
+        expiresAtUnixMs: 0,
+        reason: 'grant revoked before launch',
+      })),
+      revoke: vi.fn(),
+    })
+    try {
+      await expect(
+        submitJobRun(
+          denied.kube as never,
+          { metadata: { name: 'revoked-ultra', uid: 'run-revoked', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(denied.applied).toHaveLength(0)
+
+      const unavailable = captureJobManifests()
+      setProviderAuthorizerForTest({
+        authorize: vi.fn(async () => {
+          throw new ProviderAuthorizationError(503, 'Ofz unavailable', 'ProviderAuthUnavailable')
+        }),
+        revoke: vi.fn(),
+      })
+      await expect(
+        submitJobRun(
+          unavailable.kube as never,
+          { metadata: { name: 'outage-ultra', uid: 'run-outage', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(unavailable.applied).toHaveLength(0)
+    } finally {
+      setProviderAuthorizerForTest(null)
+    }
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
@@ -2332,5 +2430,312 @@ describe('agents controller job-runtime module', () => {
       ).rejects.toThrow(error)
       expect(rejectKube.apply).not.toHaveBeenCalled()
     }
+  })
+
+  it('defaults subscription agy-cli providers to Orchestrator Neon XHigh and honors explicit parameter overrides', async () => {
+    const submitAgy = async (
+      agy: Record<string, unknown>,
+      parameters: Record<string, string> = {},
+    ): Promise<Record<string, unknown>> => {
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-orch-test', uid: 'uid-orch-test', namespace: 'agents' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: { type: 'agy-cli', agy },
+            workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+          },
+        },
+        { text: 'Verify settings' },
+        null,
+        'agents',
+        'registry.example/agents-codex-runner:standard',
+        'job',
+        { parameters },
+      )
+      const specMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const runnerSpec = JSON.parse(
+        ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+      ) as { adapter: { agy: Record<string, unknown> } }
+      return runnerSpec.adapter.agy
+    }
+
+    // 1. Default Orchestrator Neon XHigh without executor override
+    const defaultConfig = await submitAgy({ cwd: '/workspace/lab', adcAuth: false })
+    expect(defaultConfig).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      adcAuth: false,
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+        },
+      },
+    })
+    expect((defaultConfig.settings as { orchestrator?: Record<string, unknown> })?.orchestrator).not.toHaveProperty(
+      'executor',
+    )
+
+    // 2. Explicit effort override
+    const effortOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { effort: 'medium' },
+    )
+    expect(effortOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'medium',
+      settings: { orchestrator: { planner: 'Gemini 4 Neon (Medium)' } },
+    })
+
+    // 3. Explicit executor override preserves Neon XHigh planner
+    const execOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { orchestratorExecutor: 'gemini-4-hydrogen-medium' },
+    )
+    expect(execOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          executor: 'Gemini 4 Hydrogen (Medium)',
+        },
+      },
+    })
+
+    // 4. Explicit Carbon Orchestrator override drops incompatible Neon xhigh cleanly
+    const carbonOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-pro-orchestrator' },
+    )
+    expect(carbonOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator',
+      effort: 'high',
+      settings: { orchestrator: { planner: 'Gemini 4 Carbon (High)' } },
+    })
+
+    // 5. Explicit standalone model override strips orchestrator settings
+    const standaloneOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-4-neon', effort: 'high' },
+    )
+    expect(standaloneOverride).toMatchObject({
+      model: 'gemini-4-neon',
+      effort: 'high',
+    })
+    expect(standaloneOverride).not.toHaveProperty('settings')
+
+    // 6. Invalid explicit orchestrator effort rejects instead of silently downgrading
+    await expect(
+      submitAgy(
+        { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+        { model: 'gemini-pro-orchestrator', effort: 'xhigh' },
+      ),
+    ).rejects.toThrow('Effort "xhigh" is not supported')
+  })
+
+  it.each([
+    { name: 'standard 32Gi runner', memoryLimit: '32Gi', expected: { medium: 'Memory', sizeLimit: '4Gi' } },
+    { name: 'smaller 1.5Gi memory limit', memoryLimit: '1.5Gi', expected: { medium: 'Memory', sizeLimit: '1.5Gi' } },
+    { name: 'sub-GiB 500M memory limit', memoryLimit: '500M', expected: { medium: 'Memory', sizeLimit: '500M' } },
+  ])(
+    'mounts private AGY gemini-home as a bounded per-pod RAM tmpfs isolated from disk scratch ($name)',
+    async ({ memoryLimit, expected }) => {
+      const standardImage = 'registry.example/agents-codex-runner:standard'
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv(
+        'AGENTS_AGENT_RUNNER_RESOURCES',
+        JSON.stringify({
+          requests: { memory: '4Gi', 'ephemeral-storage': '8Gi' },
+          limits: { memory: memoryLimit, 'ephemeral-storage': '48Gi' },
+        }),
+      )
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-home-run', namespace: 'agents', uid: 'agy-home-uid' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: {
+              type: 'agy-cli',
+              agy: { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+            },
+          },
+        },
+        { summary: 'Run summary' },
+        null,
+        'agents',
+        standardImage,
+        'job',
+        {
+          vcs: {
+            ok: true,
+            skip: false,
+            mode: 'read-write',
+            requiredSecrets: [],
+            context: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' },
+          },
+        },
+      )
+
+      const job = applied.find(({ kind }) => kind === 'Job')
+      const podSpec = readJobPodSpec(job)
+      const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+      const [container] = podSpec.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+      const geminiMount = container.volumeMounts.find((entry) => entry.mountPath === '/root/.gemini')
+      const workspaceMount = container.volumeMounts.find((entry) => entry.mountPath === '/workspace')
+      expect(geminiMount?.name).toBe('agy-home-run-gemini-home')
+      expect(volumes.find((volume) => volume.name === geminiMount?.name)?.emptyDir).toEqual(expected)
+      // Private AGY state must never share the disk-backed /workspace scratch volume.
+      expect(geminiMount?.name).not.toBe(workspaceMount?.name)
+      expect(volumes.find((volume) => volume.name === workspaceMount?.name)?.emptyDir).toEqual({ sizeLimit: '16Gi' })
+    },
+  )
+
+  it('passes durableAttempt.attemptGeneration to Ofz LAUNCH_RECHECK on standalone durable Attempt 2 recovery', async () => {
+    vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc:8080')
+    const runUid = '11111111-1111-4111-8111-111111111111'
+    const expectedClaim = `agentrun-ws-${runUid.slice(0, 16)}`
+    let existingPvc: Record<string, unknown> | null = null
+    let existingJob: Record<string, unknown> | null = null
+    const kube = {
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'persistentvolumeclaims' && name === expectedClaim)
+          return existingPvc ? structuredClone(existingPvc) : null
+        if (kind === 'job' && name === 'agy-a2-run-job-a2') return existingJob ? structuredClone(existingJob) : null
+        return null
+      }),
+      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+      createManifest: vi.fn(async (manifestText: string) => {
+        const parsed = JSON.parse(manifestText) as Record<string, unknown>
+        if (parsed.kind === 'PersistentVolumeClaim') {
+          existingPvc = {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'pvc-a2-uid' },
+            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+            status: { phase: 'Bound' },
+          }
+          return structuredClone(existingPvc)
+        }
+        existingJob = {
+          ...parsed,
+          metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'job-a2-uid' },
+        }
+        return structuredClone(existingJob)
+      }),
+    }
+    const authorize = vi.fn(async () => ({
+      allowed: true,
+      auditReceiptId: 'audit-rec-a2',
+      revision: '1',
+      recoveryGeneration: 0,
+      grantId: 'grant-a2',
+      leaseId: 'lease-a2',
+      issuerHumanId: 'oidc:greg',
+      expiresAtUnixMs: Date.now() + 600_000,
+      reason: 'ok',
+    }))
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'agy-a2-run', namespace: 'agents', uid: '11111111-1111-4111-8111-111111111111' },
+        spec: {
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+          parameters: { prompt: 'Recover step 2' },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+          authorization: { mode: 'ofz', resourceId: 'agents/agy-ultra', account: 'personal-google-ai' },
+        },
+      },
+      { summary: 'Recover step 2' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+      {
+        specHash: 'a'.repeat(64),
+        providerAuthorizer: { authorize, revoke: vi.fn() },
+        durableAttempt: {
+          attemptGeneration: 2,
+          operationId: 'op-step-2',
+          inputDigest: 'a'.repeat(64),
+          restateInvocationId: 'inv_a2_test',
+          resumeCheckpoint: {
+            checkpointId: 'cp-1',
+            resultRef: 'agentruns/agents/agy-a2-run/11111111-1111-4111-8111-111111111111/cp-1.json',
+            resultDigest: 'b'.repeat(64),
+          },
+        },
+      },
+    )
+
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'launch',
+        attempt: 2,
+        runName: 'agy-a2-run',
+      }),
+    )
+  })
+
+  it('caps RAYON_NUM_THREADS, GOMAXPROCS, and UV_THREADPOOL_SIZE from CPU limits without overriding provider env', async () => {
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
+        spec: {
+          workload: { resources: { limits: { cpu: '4000m', memory: '8Gi' } } },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          envTemplate: { GOMAXPROCS: '2' },
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+        },
+      },
+      { summary: 'Run lint' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+    const job = applied.find((item) => item.kind === 'Job') as Record<string, unknown>
+    const podSpec = ((job.spec as Record<string, unknown>).template as Record<string, unknown>).spec as Record<
+      string,
+      unknown
+    >
+    const [runner] = podSpec.containers as Array<{ env: Array<{ name: string; value?: string }> }>
+    const envMap = Object.fromEntries(runner.env.map((entry) => [entry.name, entry.value]))
+    expect(envMap.RAYON_NUM_THREADS).toBe('4')
+    expect(envMap.GOMAXPROCS).toBe('2')
+    expect(envMap.UV_THREADPOOL_SIZE).toBe('4')
   })
 })

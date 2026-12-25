@@ -9,6 +9,16 @@ spec:
       cnpg.io/instanceRole: replica
   policyTypes: [Ingress]
   ingress:
+    # CNPG instance managers exchange status and primary-lease checks during
+    # switchovers. Keep this connection available between this cluster's peers.
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: jangar-db
+              cnpg.io/podRole: instance
+      ports:
+        - port: 8000
+          protocol: TCP
     - from:
         - podSelector: {}
       ports:

@@ -2062,4 +2062,179 @@ describe('native execution runtime', () => {
     })
     expect(released).toBe(1)
   })
+
+  test('AbortSignal cancellation does not dispose or rebuild a healthy ManagedRuntime', async () => {
+    let acquired = 0
+    let released = 0
+    let blockNextAdvance = false
+    const advanceStarted = Effect.runSync(Deferred.make<void>())
+    const blockingDriver: typeof driver = {
+      ...driver,
+      advance: Effect.suspend(() =>
+        blockNextAdvance
+          ? Deferred.succeed(advanceStarted, undefined).pipe(Effect.andThen(Effect.never))
+          : driver.advance,
+      ),
+    }
+    const prepare = Effect.acquireRelease(
+      Effect.sync(() => {
+        acquired += 1
+        return blockingDriver
+      }),
+      () =>
+        Effect.sync(() => {
+          released += 1
+        }),
+    )
+    await withExecutionRuntime(prepare, async (runtime) => {
+      // First warm the runtime
+      await runtime.advance(command, new AbortController().signal)
+      expect(acquired).toBe(1)
+      expect(released).toBe(0)
+
+      // 1. Pre-aborted signal rejects without disposing the runtime
+      const aborted = new AbortController()
+      aborted.abort()
+      const preAborted = await runtime.advance({ ...command, sequence: command.sequence + 1 }, aborted.signal).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      expect(preAborted).toBeDefined()
+      expect(acquired).toBe(1)
+      expect(released).toBe(0)
+
+      // 2. Mid-flight AbortSignal interrupts the in-flight fiber without disposing the runtime
+      blockNextAdvance = true
+      const inFlight = new AbortController()
+      const pending = runtime.advance({ ...command, sequence: command.sequence + 2 }, inFlight.signal).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      await Effect.runPromise(Deferred.await(advanceStarted))
+      inFlight.abort()
+      const midFlightAborted = await pending
+      expect(midFlightAborted).toBeDefined()
+      expect(acquired).toBe(1)
+      expect(released).toBe(0)
+
+      // Subsequent normal call reuses the exact same healthy ManagedRuntime
+      blockNextAdvance = false
+      await runtime.advance({ ...command, sequence: command.sequence + 3 }, new AbortController().signal)
+      expect(acquired).toBe(1)
+      expect(released).toBe(0)
+    })
+    expect(released).toBe(1)
+  })
+
+  test('concurrent initialization failures serialize replacement and never dispose a freshly rebuilt healthy runtime', async () => {
+    let acquired = 0
+    let released = 0
+    const firstFailed = Effect.runSync(Deferred.make<void>())
+    const allowFirstFail = Effect.runSync(Deferred.make<void>())
+    const failure = new Error('transient init failure')
+    const executionResources = Layer.merge(
+      Layer.effect(
+        ExecutionCycleDriver,
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            acquired += 1
+            return acquired
+          }),
+          () =>
+            Effect.sync(() => {
+              released += 1
+            }),
+        ).pipe(
+          Effect.flatMap((attempt) =>
+            attempt === 1
+              ? Deferred.succeed(firstFailed, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowFirstFail)),
+                  Effect.andThen(Effect.fail(failure)),
+                )
+              : Effect.succeed(driver),
+          ),
+        ),
+      ),
+      appliedStatusLayer,
+    )
+    const hostRunner = {
+      runPromise: <A, E>(effect: Effect.Effect<A, E>, options?: { readonly signal?: AbortSignal }) =>
+        Effect.runPromise(effect, options),
+    }
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const managed = yield* ScopedRef.fromAcquire(managedInScope(executionResources))
+          const projectionManaged = yield* managedInScope(appliedStatusLayer)
+          const runtime = makeRecoveringManagedNativeExecutionRuntimeAdapter(
+            managed,
+            executionResources,
+            projectionManaged,
+            hostRunner,
+            controllerPlanHash,
+            () => Promise.resolve(),
+          )
+          // Launch two concurrent advances that both grab the initial failing runtime
+          const first = runtime.advance(command, new AbortController().signal).then(
+            () => undefined,
+            (cause: unknown) => cause,
+          )
+          const second = runtime
+            .advance({ ...command, sequence: command.sequence + 1 }, new AbortController().signal)
+            .then(
+              () => undefined,
+              (cause: unknown) => cause,
+            )
+          yield* Deferred.await(firstFailed)
+          yield* Deferred.succeed(allowFirstFail, undefined)
+          const [e1, e2] = yield* Effect.promise(() => Promise.all([first, second]))
+          expect(e1).toBe(failure)
+          expect(e2).toBe(failure)
+          // Only ONE replacement happened; healthy runtime #2 was NOT disposed by the second failure!
+          const third = yield* Effect.promise(() =>
+            runtime.advance({ ...command, sequence: command.sequence + 2 }, new AbortController().signal),
+          )
+          expect(third.outcome._tag).toBe(ExecutionControllerOutcome.Waiting)
+          expect(acquired).toBe(2)
+          expect(released).toBe(1)
+        }),
+      ),
+    )
+    expect(released).toBe(2)
+  })
+
+  test('bindRecoveryFirstCycleDriver propagates dynamic nextDelayMs across rebinds', async () => {
+    let rebind = false
+    const rebinding = await Effect.runPromise(
+      makeRebindingCycleDriver(
+        {
+          driver: {
+            advance: Effect.sync(() => {
+              rebind = true
+              return { observation: windowClosedObservation }
+            }),
+            timeoutMs: 30_000,
+            onTimeout: (error) => Effect.fail(error),
+            nextDelayMs: 30_000,
+          },
+          needsRebind: Effect.sync(() => rebind),
+        },
+        Effect.succeed({
+          driver: {
+            advance: Effect.succeed({ observation: windowClosedObservation }),
+            timeoutMs: 30_000,
+            onTimeout: (error) => Effect.fail(error),
+            nextDelayMs: 4_000,
+          },
+          needsRebind: Effect.succeed(false),
+        }),
+      ),
+    )
+    const bound = await Effect.runPromise(bindPendingDriver(rebinding, Effect.succeed([])))
+    expect(bound.nextDelayMs).toBe(30_000)
+    await Effect.runPromise(bound.advance)
+    await Effect.runPromise(bound.advance)
+    expect(bound.nextDelayMs).toBe(4_000)
+  })
 })

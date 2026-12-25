@@ -160,7 +160,7 @@ export const createMemoryTools = (): EffectTool[] => [
     auditArguments: false,
     auditResult: false,
     description:
-      'Search code and notes together. Supply expectedCommit for freshness. Open note IDs with memory_get. Reports unavailable sources.',
+      'Search code and notes together. Supply expectedCommit for freshness. Open note IDs with memory_get. Reports degraded/unavailable sources.',
     inputSchema: Schema.Struct({
       query: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),
       repository: Schema.optionalKey(Schema.String),
@@ -176,12 +176,16 @@ export const createMemoryTools = (): EffectTool[] => [
     ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: RepoContextInput, { config }) =>
       Effect.tryPromise({
-        try: async () => {
+        try: async (signal) => {
           const body = responseBody(
-            await retrieveRepoContextFromAgentsService({
-              ...input,
-              maxBytes: Math.min(config.defaultOutputBytes, 64_000),
-            }),
+            await retrieveRepoContextFromAgentsService(
+              {
+                ...input,
+                maxBytes: Math.min(config.defaultOutputBytes, 64_000),
+              },
+              process.env,
+              { signal },
+            ),
           )
           return jsonTextResult(
             fitRepoContext(

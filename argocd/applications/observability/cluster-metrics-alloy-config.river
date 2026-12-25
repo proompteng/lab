@@ -1256,7 +1256,7 @@ prometheus.relabel "scheduled_job_metrics" {
 	rule {
 		action        = "keep"
 		source_labels = ["__name__", "namespace", "cronjob", "job_name"]
-		regex         = "kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+"
+		regex         = "kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+|kube_job_(owner|status_start_time|status_succeeded);bayn;;bayn-jev-rehearsal-[0-9]+"
 	}
 }
 
@@ -1305,5 +1305,27 @@ prometheus.relabel "flamingo_metrics" {
 		action        = "keep"
 		source_labels = ["__name__"]
 		regex         = "up|vllm:.*|process_.*"
+	}
+}
+
+prometheus.scrape "saigak" {
+	job_name = "saigak"
+	targets  = [{
+		"__address__" = "saigak.saigak.svc.cluster.local:11434",
+		"namespace"   = "saigak",
+		"service"     = "saigak",
+	}]
+	scrape_interval = "15s"
+	scrape_timeout  = "5s"
+	forward_to      = [prometheus.relabel.saigak_metrics.receiver]
+}
+
+prometheus.relabel "saigak_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|saigak_embedding_.*"
 	}
 }

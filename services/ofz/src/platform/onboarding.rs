@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use sha2::{Digest, Sha256};
 use tonic::Status;
 use uuid::Uuid;
@@ -85,21 +87,65 @@ pub(crate) async fn verify_configuration(database: &Database) -> Result<(), Stat
     verified_package(database).await.map(|_| ())
 }
 
+fn sha256_hex(input: &str) -> String {
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+fn principal_binding_seed_marker(issuer_namespace: &str, principal: &str) -> String {
+    format!(
+        "principal-binding-seed/{}",
+        sha256_hex(&format!("{issuer_namespace}\0{principal}"))
+    )
+}
+
+fn provider_grant_seed_marker(kind: &str, resource_id: &str, human_id: &str) -> String {
+    format!(
+        "provider-grant-seed/{}",
+        sha256_hex(&format!("{kind}\0{resource_id}\0{human_id}"))
+    )
+}
+
 async fn workspace_seed(
     client: &tokio_postgres::Client,
     native: &Native,
 ) -> Result<Vec<Update>, Status> {
     let members = client.query("SELECT m.human_id,m.role FROM ofz.memberships m WHERE EXISTS (SELECT 1 FROM ofz.memberships admitted WHERE admitted.human_id=m.human_id AND admitted.role=1) AND m.role IN (1,2) ORDER BY m.human_id,m.role", &[]).await.map_err(sql_error)?;
+    let admin_humans: BTreeSet<String> = members
+        .iter()
+        .filter(|row| row.get::<_, i32>(1) == 2)
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    let configured_registry = registry::configured()?;
+    let configured_catalog = catalog::configured()?;
+    let ofz_workload = crate::policy::workload_object_id(crate::policy::OFZ_ID);
     let mut changes = Vec::new();
-    for workspace in &registry::configured()?.workspaces {
+    for workspace in &configured_registry.workspaces {
         for resource in &workspace.resources {
-            if !catalog::configured()?
-                .resource(&resource.kind)?
-                .workspace_scoped
-            {
+            let definition = configured_catalog.resource(&resource.kind)?;
+            if !definition.workspace_scoped && !definition.admin_managed {
                 return Err(Status::failed_precondition(
-                    "workspace resource must use a scoped policy definition",
+                    "workspace resource must use a scoped or admin-managed policy definition",
                 ));
+            }
+            if !resource.initial_owner_grants.is_empty() {
+                if !definition.admin_managed {
+                    return Err(Status::failed_precondition(
+                        "initial owner grants require an admin-managed policy definition",
+                    ));
+                }
+                for grant in &resource.initial_owner_grants {
+                    for relation in &grant.relations {
+                        let allowed = definition.relations.iter().any(|candidate| {
+                            candidate.name == *relation
+                                && candidate.subjects.iter().any(|subject| subject == "human")
+                        });
+                        if !allowed {
+                            return Err(Status::failed_precondition(
+                                "initial owner grant relation must allow human subjects",
+                            ));
+                        }
+                    }
+                }
             }
         }
         let marker = format!("workspace-enrollment/{}", workspace.id);
@@ -126,7 +172,7 @@ async fn workspace_seed(
             }
         }
         for service in &workspace.initial_clients {
-            for identity in &registry::configured()?
+            for identity in &configured_registry
                 .by_id(service)
                 .ok_or_else(|| {
                     Status::failed_precondition("workspace client registration disappeared")
@@ -147,8 +193,63 @@ async fn workspace_seed(
             &marker,
             "committed",
             "workload",
-            &crate::policy::workload_object_id(crate::policy::OFZ_ID),
+            &ofz_workload,
         )));
+    }
+
+    // One-time, marker-guarded seeding for existing admitted platform administrators so initial
+    // owner principals and admin-managed provider grants survive cutover without recurring MFA
+    // while keeping any subsequent admin disable/revocation permanent across future onboardings.
+    for binding in &configured_registry.initial_principal_bindings {
+        let human_id = crate::policy::github_human_id(&binding.github_id)?;
+        if !admin_humans.contains(&human_id) {
+            continue;
+        }
+        let marker = principal_binding_seed_marker(&binding.issuer_namespace, &binding.principal);
+        if native.applied(&marker).await?.0 {
+            continue;
+        }
+        changes.push(Update::touch(Relationship::new(
+            "applied_command",
+            &marker,
+            "committed",
+            "workload",
+            &ofz_workload,
+        )));
+    }
+    for workspace in &configured_registry.workspaces {
+        for resource in &workspace.resources {
+            if resource.initial_owner_grants.is_empty() {
+                continue;
+            }
+            let definition = configured_catalog.resource(&resource.kind)?;
+            for grant in &resource.initial_owner_grants {
+                let human_id = crate::policy::github_human_id(&grant.github_id)?;
+                if !admin_humans.contains(&human_id) {
+                    continue;
+                }
+                let marker = provider_grant_seed_marker(&resource.kind, &resource.id, &human_id);
+                if native.applied(&marker).await?.0 {
+                    continue;
+                }
+                for relation in &grant.relations {
+                    changes.push(Update::touch(Relationship::new(
+                        &definition.native_type,
+                        &resource.id,
+                        relation,
+                        "human",
+                        &human_id,
+                    )));
+                }
+                changes.push(Update::touch(Relationship::new(
+                    "applied_command",
+                    &marker,
+                    "committed",
+                    "workload",
+                    &ofz_workload,
+                )));
+            }
+        }
     }
     if changes.len() > 512 {
         return Err(Status::failed_precondition(
@@ -325,6 +426,42 @@ pub async fn execute(database: &Database, native: &Native) -> Result<String, Sta
     tx.batch_execute("ALTER TABLE ofz.platform_executions ALTER COLUMN workspace_id SET NOT NULL")
         .await
         .map_err(sql_error)?;
+
+    tx.execute(
+        "UPDATE ofz.principal_bindings SET enabled=false, reason='remediated non-personal principal binding from onboarding seed', updated_by='ofz-onboarding', updated_at_ms=ofz.now_ms() WHERE updated_by='ofz-onboarding' AND enabled AND (principal LIKE 'system:%' OR lower(principal)='admin')",
+        &[],
+    )
+    .await
+    .map_err(sql_error)?;
+
+    let seeded_markers: BTreeSet<&str> = workspace_changes
+        .iter()
+        .filter(|update| update.relationship.resource.object_type == "applied_command")
+        .map(|update| update.relationship.resource.object_id.as_str())
+        .collect();
+    for binding in &registry::configured()?.initial_principal_bindings {
+        let marker = principal_binding_seed_marker(&binding.issuer_namespace, &binding.principal);
+        if !seeded_markers.contains(marker.as_str()) {
+            continue;
+        }
+        let human_id = crate::policy::github_human_id(&binding.github_id)?;
+        let reason = if binding.reason.trim().is_empty() {
+            "initial platform administrator principal binding"
+        } else {
+            binding.reason.trim()
+        };
+        tx.execute(
+            "INSERT INTO ofz.principal_bindings(issuer_namespace,principal,human_id,enabled,reason,updated_by,updated_at_ms) VALUES($1,$2,$3,true,$4,'ofz-onboarding',ofz.now_ms()) ON CONFLICT (issuer_namespace,principal) DO NOTHING",
+            &[
+                &binding.issuer_namespace,
+                &binding.principal,
+                &human_id,
+                &reason,
+            ],
+        )
+        .await
+        .map_err(sql_error)?;
+    }
 
     let context = crate::proto::RequestContext {
         actor: Some(crate::proto::Actor {

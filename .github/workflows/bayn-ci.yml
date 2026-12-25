@@ -7,6 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      base_sha:
+        description: Verified last published Bayn cohort SHA for push-range change detection (empty forces exact-revision validation)
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: bayn-validation-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -18,45 +24,53 @@ jobs:
     outputs:
       fast: ${{ github.event_name == 'pull_request' && steps.filter.outputs.only_paths == 'true' }}
       full: >-
-        ${{ github.event_name != 'pull_request' ||
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') ||
             (steps.filter.outputs.only_paths != 'true' &&
              (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image)) }}
       ledger: >-
-        ${{ github.event_name != 'pull_request' ||
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') ||
             (steps.filter.outputs.only_paths != 'true' && fromJSON(steps.filter.outputs.affected).full) }}
+      shadow_worker: >-
+        ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')) &&
+            steps.filter.outputs.only_paths != 'true' &&
+            !fromJSON(steps.filter.outputs.affected).full &&
+            !fromJSON(steps.filter.outputs.affected).image &&
+            fromJSON(steps.filter.outputs.affected).shadow_worker }}
       pr_checks: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
-             fromJSON(steps.filter.outputs.affected).contracts)) }}
+             fromJSON(steps.filter.outputs.affected).contracts || fromJSON(steps.filter.outputs.affected).shadow_worker)) }}
       postgres: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
              fromJSON(steps.filter.outputs.affected).postgres)) }}
       archive: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
              fromJSON(steps.filter.outputs.affected).archive)) }}
       formal: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).formal) }}
       gepa: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).gepa) }}
       research: >-
-        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+        ${{ (github.event_name != 'pull_request' && inputs.base_sha == '') || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).research) }}
     steps:
       - uses: actions/checkout@v5
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')
         with:
           fetch-depth: 0
           filter: blob:none
 
       - name: Detect Bayn release inputs
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')
         uses: ./.github/actions/affected-inputs
         with:
+          base-sha: ${{ inputs.base_sha }}
+          dependency-aware-push: 'true'
           only-paths: |
             - 'services/bayn/tools/**'
             - 'docs/bayn/**'
@@ -69,13 +83,13 @@ jobs:
             - '!services/bayn/tools/control/frozen-control-*.ts'
             - '!services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
             - '!services/bayn/tools/jev/*jev-instruction*.ts'
-            - '!services/bayn/tools/macro-*-runner/**'
             - '!services/bayn/tools/multi-account-daily-sleeves/**'
             # Bayn imports this retained acceptance protocol as source.
             - '!docs/bayn/jev-migration-acceptance-v2.json'
           workspaces: |
             full: ['', 'services/bayn']
             image: ['']
+            shadow_worker: ['']
             contracts: ['', 'packages/scripts']
             postgres: ['']
             archive: ['']
@@ -94,6 +108,7 @@ jobs:
               - 'services/bayn/src/**'
               - 'services/bayn/migrations/**'
               - 'services/bayn/tools/**'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**'
               - 'docs/bayn/**'
               - '.github/workflows/bayn-*.yml'
               - '.github/workflows/common-monorepo.yml'
@@ -123,6 +138,10 @@ jobs:
             image:
               # The shared packaging helper is not used by the source/DB ledger shards.
               - 'nix/images/bun-workspace-service.nix'
+            shadow_worker:
+              - 'services/bayn/tools/multi-account-daily-sleeves/**'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**/*.md'
+              - '!services/bayn/tools/multi-account-daily-sleeves/**/*.mdx'
             contracts:
               - 'services/bayn/**/*.md'
               - 'services/bayn/**/*.mdx'
@@ -203,6 +222,37 @@ jobs:
         --parallel=2 --timeout=15000 &&
         python3 -B -m unittest discover -s tools/research/equities
 
+  shadow-worker-tests:
+    needs: changes
+    if: needs.changes.outputs.shadow_worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.11.1
+      - name: Install focused dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/bayn
+      - name: Verify intraday shadow worker and scorecard tests without broker credentials
+        working-directory: services/bayn
+        run: >-
+          env -u BAYN_ALPACA_ACCOUNT_ID
+          -u BAYN_ALPACA_KEY_ID
+          -u BAYN_ALPACA_SECRET_KEY
+          bun test
+          tools/multi-account-daily-sleeves
+          tools/reports/scorecard/opening-observe.test.ts
+          tools/reports/live-profitability/live-profitability-audit-core.test.ts
+          src/forward-performance/v53-ct50-shadow.test.ts
+          src/architecture-dag.test.ts
+          --parallel=2 --timeout=15000
+
   formal-verification:
     needs: changes
     if: needs.changes.outputs.formal == 'true'
@@ -219,7 +269,7 @@ jobs:
       lint-command: bunx oxfmt --check services/bayn argocd/applications/bayn argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml
       oxlint-command: bun run --cwd services/bayn lint:oxlint
       oxlint-type-command: bun run --cwd services/bayn lint:oxlint:type
-      test-command: bun run --cwd services/bayn tsc && bun test packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
+      test-command: bun run --cwd services/bayn tsc && bun test services/bayn/scripts/bayn-readiness.test.mjs packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
       build-command: >-
         bun run --cwd services/bayn build &&
         bun services/bayn/tools/ci/verify-image-metadata.ts &&
@@ -333,6 +383,17 @@ jobs:
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - name: Replay equities through Dorvud, Flink and BAYN to a simulated fill
+        run: timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session
 
   streaming-integration:
     needs: changes
@@ -360,7 +421,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bayn-streaming-integration
-          path: .artifacts/bayn-streaming-integration/
+          path: ${{ runner.temp }}/bayn-streaming-integration/
 
   postgres-integration:
     needs: changes
@@ -720,6 +781,7 @@ jobs:
     needs:
       - changes
       - fast-checks
+      - shadow-worker-tests
       - pr-checks
       - formal-verification
       - gepa
@@ -735,12 +797,14 @@ jobs:
     steps:
       - name: Require every applicable Bayn release check
         env:
-          EXACT_REVISION: ${{ github.event_name != 'pull_request' }}
+          EXACT_REVISION: ${{ github.event_name != 'pull_request' && inputs.base_sha == '' }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FULL_RELEVANT: ${{ needs.changes.outputs.full }}
           LEDGER_RELEVANT: ${{ needs.changes.outputs.ledger }}
           FAST_RELEVANT: ${{ needs.changes.outputs.fast }}
           FAST_RESULT: ${{ needs.fast-checks.result }}
+          SHADOW_WORKER_RELEVANT: ${{ needs.changes.outputs.shadow_worker }}
+          SHADOW_WORKER_RESULT: ${{ needs.shadow-worker-tests.result }}
           PR_CHECKS_RELEVANT: ${{ needs.changes.outputs.pr_checks }}
           PR_CHECKS_RESULT: ${{ needs.pr-checks.result }}
           POSTGRES_RELEVANT: ${{ needs.changes.outputs.postgres }}
@@ -768,12 +832,16 @@ jobs:
             echo 'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.' >&2
             exit 1
           fi
-          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/true/true/true' ]]; then
-            echo 'The full Bayn tier must select every full-tier check and no fast checks.' >&2
+          if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/false/true/true/true' ]]; then
+            echo 'The full Bayn tier must select every full-tier check and no fast or shadow-worker-only checks.' >&2
             exit 1
           fi
-          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false' ]]; then
+          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${SHADOW_WORKER_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false/false' ]]; then
             echo 'The fast Bayn tier must not select full-tier checks.' >&2
+            exit 1
+          fi
+          if [[ "${SHADOW_WORKER_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}" != 'false/false/true' ]]; then
+            echo 'Shadow-worker validation requires pr-checks without full or fast tiers.' >&2
             exit 1
           fi
           require_check() {
@@ -794,6 +862,7 @@ jobs:
           fi
           require_check "${LEDGER_RELEVANT}" LEDGER_RESULT
           require_check "${FAST_RELEVANT}" FAST_RESULT
+          require_check "${SHADOW_WORKER_RELEVANT}" SHADOW_WORKER_RESULT
           require_check "${PR_CHECKS_RELEVANT}" PR_CHECKS_RESULT
           require_check "${POSTGRES_RELEVANT}" POSTGRES_RESULT
           require_check "${ARCHIVE_RELEVANT}" ARCHIVE_RESULT

@@ -14,6 +14,14 @@ import {
   type EntrySizingMode,
   type RiskParitySizingDecision,
 } from './risk-parity-sizing'
+import {
+  isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForAdvCap,
+  maxShortSharesForPrior1mVolumeCap,
+  shortLiquidityGateForSizingMode,
+  type ShortLiquidityGatePolicyV2,
+} from './short-liquidity-gate'
+import { compareCodePoint } from '../compare'
 
 export interface RiskParitySizingWiringOptions {
   /** Explicit opt-in sizing mode. Defaults to v45 equal-notional sizing when unset or `'equal-notional'`. */
@@ -22,6 +30,8 @@ export interface RiskParitySizingWiringOptions {
   readonly plannedEntryPriceMicros?: Readonly<Record<string, string>>
   /** Optional remaining gross exposure budget in micros for portfolio-level capping. */
   readonly remainingGrossExposureMicros?: string
+  /** When true (v52 concurrent headroom capping), bound risk-parity notional by targetWeights[symbol] * capitalMicros. */
+  readonly enforceTargetWeightCap?: boolean
 }
 
 export interface FundedSizingEvaluation {
@@ -46,10 +56,11 @@ export const maximumAllocatedBuyQuantities = (input: {
   readonly targetWeights: Readonly<Record<string, number>>
   readonly capitalMicros: string
   readonly precision: ExecutionModel['precision']
+  readonly maximumWeight?: number
 }) =>
   Result.gen(function* () {
     const quantities: Record<string, string> = {}
-    for (const [symbol, weight] of Object.entries(input.targetWeights).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [symbol, weight] of Object.entries(input.targetWeights).sort(([a], [b]) => compareCodePoint(a, b))) {
       quantities[symbol] =
         weight <= 0
           ? '0'
@@ -66,6 +77,7 @@ export const maximumAllocatedBuyQuantities = (input: {
                       : input.precision.quantityIncrementAtoms,
                 },
               },
+              input.maximumWeight === undefined ? undefined : { maximumWeight: input.maximumWeight },
             ).pipe(
               Result.mapError(
                 (cause) =>
@@ -75,6 +87,36 @@ export const maximumAllocatedBuyQuantities = (input: {
     }
     return Object.freeze(quantities)
   })
+
+const WEIGHT_SCALE = 1_000_000_000n
+
+const effectiveWeightCappedGrossExposureMicros = (
+  capitalMicros: string,
+  weight: number,
+  maxPositionNotionalBps: number,
+  plannedEntryPriceMicros: string,
+  effectiveEntryPriceMicros: string,
+  remainingGrossExposureMicros?: string,
+  enforceTargetWeightCap = false,
+): string | undefined => {
+  if (!enforceTargetWeightCap) return remainingGrossExposureMicros
+  const weightBillionths = BigInt(Math.round(weight * Number(WEIGHT_SCALE)))
+  const rawWeightCap =
+    weightBillionths > 0n && weightBillionths * 10_000n < BigInt(maxPositionNotionalBps) * WEIGHT_SCALE
+      ? (BigInt(capitalMicros) * weightBillionths) / WEIGHT_SCALE
+      : undefined
+  if (rawWeightCap === undefined) return remainingGrossExposureMicros
+  const planned = BigInt(plannedEntryPriceMicros)
+  const effective = BigInt(effectiveEntryPriceMicros)
+  // Preserve the integer share ceiling derived at plannedEntryPrice even when executable price moves lower
+  // (e.g., short bid dropping below minimumEntryPrice must not expand shares past remaining open-risk budget).
+  const sharePreservingCap =
+    planned > 0n && effective > 0n && effective < planned ? (rawWeightCap / planned) * effective : rawWeightCap
+  const capFromWeight = sharePreservingCap < rawWeightCap ? sharePreservingCap : rawWeightCap
+  if (remainingGrossExposureMicros === undefined) return capFromWeight.toString()
+  const existing = BigInt(remainingGrossExposureMicros)
+  return (capFromWeight < existing ? capFromWeight : existing).toString()
+}
 
 export const evaluateFundedBuySizing = (
   input: Parameters<typeof maximumAllocatedBuyQuantities>[0] &
@@ -109,7 +151,7 @@ export const evaluateFundedBuySizing = (
     const quantities: Record<string, string> = {}
     const riskParityDecisions: Record<string, RiskParitySizingDecision> = {}
 
-    for (const [symbol, weight] of Object.entries(input.targetWeights).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [symbol, weight] of Object.entries(input.targetWeights).sort(([a], [b]) => compareCodePoint(a, b))) {
       if (weight <= 0) {
         quantities[symbol] = '0'
         continue
@@ -137,6 +179,15 @@ export const evaluateFundedBuySizing = (
           ? quantityScale.toString()
           : input.precision.quantityIncrementAtoms
 
+      const effectiveRemainingGrossExposureMicros = effectiveWeightCappedGrossExposureMicros(
+        input.capitalMicros,
+        weight,
+        policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
+        input.remainingGrossExposureMicros,
+        input.enforceTargetWeightCap === true,
+      )
       const decision = yield* evaluateRiskParityEntrySizing(
         {
           side: RiskParitySide.Long,
@@ -145,9 +196,9 @@ export const evaluateFundedBuySizing = (
           effectiveEntryPriceMicros,
           stopPriceMicros: plan.levels.stopPriceMicros,
           quantityIncrementAtoms,
-          ...(input.remainingGrossExposureMicros === undefined
+          ...(effectiveRemainingGrossExposureMicros === undefined
             ? {}
-            : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+            : { remainingGrossExposureMicros: effectiveRemainingGrossExposureMicros }),
         },
         policy,
       )
@@ -182,10 +233,18 @@ export const evaluateFundedSellSizing = (
     readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
     readonly ignoreDisplayedBidSize?: boolean
     readonly minimumBidDepthCoverageBps?: number
+    /** Optional buying-power base for 150% Reg-T short collateral (defaults to capitalMicros for pre-v56). */
+    readonly collateralCapitalMicros?: string
+    /** Optional v57 short liquidity gate policy (defaults to `sizingMode.shortLiquidityGatePolicy`). */
+    readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
+    /** Optional prior 1m bar volume (whole shares) per symbol for direct callers enforcing 25% participation cap. */
+    readonly prior1mVolumeShares?: Readonly<Record<string, bigint>>
+    readonly maximumWeight?: number
   },
 ): Result.Result<FundedSizingEvaluation, JevContractError> =>
   Result.gen(function* () {
     if (input.sizingMode?.mode !== 'risk-parity') {
+      const shortLiquidityGate = input.shortLiquidityGatePolicy ?? shortLiquidityGateForSizingMode(input.sizingMode)
       const allocated = yield* maximumAllocatedBuyQuantities({
         ...input,
         askPriceMicros: input.bidPriceMicros,
@@ -194,11 +253,28 @@ export const evaluateFundedSellSizing = (
         ),
       })
       const quantities: Record<string, string> = {}
-      for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
+      for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => compareCodePoint(a, b))) {
         const quantity = BigInt(allocated[symbol] ?? '0')
         const maximum = isShortFundedExitPlan(plan) ? BigInt(plan.maximumQuantityAtoms) : 0n
-        const untruncated = quantity < maximum ? quantity : maximum
+        let untruncated = quantity < maximum ? quantity : maximum
         if (input.ignoreDisplayedBidSize === true) {
+          quantities[symbol] = untruncated.toString()
+          continue
+        }
+        if (shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)) {
+          const entryPrice = BigInt(input.bidPriceMicros[symbol] ?? '0')
+          const advMaxShares = maxShortSharesForAdvCap(symbol, entryPrice, shortLiquidityGate)
+          if (advMaxShares === null || advMaxShares <= 0n) {
+            quantities[symbol] = '0'
+            continue
+          }
+          const advMaxAtoms = advMaxShares * quantityScale
+          if (advMaxAtoms < untruncated) untruncated = advMaxAtoms
+          const prior1mVol = input.prior1mVolumeShares?.[symbol]
+          if (prior1mVol !== undefined) {
+            const volMaxAtoms = maxShortSharesForPrior1mVolumeCap(prior1mVol, shortLiquidityGate) * quantityScale
+            if (volMaxAtoms < untruncated) untruncated = volMaxAtoms
+          }
           quantities[symbol] = untruncated.toString()
           continue
         }
@@ -230,10 +306,11 @@ export const evaluateFundedSellSizing = (
     }
 
     const policy = input.sizingMode.policy ?? defaultRiskParitySizingPolicy
+    const shortLiquidityGate = input.shortLiquidityGatePolicy ?? shortLiquidityGateForSizingMode(input.sizingMode)
     const quantities: Record<string, string> = {}
     const riskParityDecisions: Record<string, RiskParitySizingDecision> = {}
 
-    for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => compareCodePoint(a, b))) {
       const shortWeight = Math.max(0, -(input.targetWeights[symbol] ?? 0))
       if (!isShortFundedExitPlan(plan) || shortWeight <= 0) {
         quantities[symbol] = '0'
@@ -246,6 +323,15 @@ export const evaluateFundedSellSizing = (
         )
       }
       const plannedEntryPriceMicros = input.plannedEntryPriceMicros?.[symbol] ?? fundedPlanEntryPriceMicros(plan)
+      const effectiveRemainingGrossExposureMicros = effectiveWeightCappedGrossExposureMicros(
+        input.capitalMicros,
+        shortWeight,
+        policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
+        input.remainingGrossExposureMicros,
+        input.enforceTargetWeightCap === true,
+      )
       const baseCandidate = {
         side: RiskParitySide.Short,
         equityMicros: input.capitalMicros,
@@ -253,9 +339,9 @@ export const evaluateFundedSellSizing = (
         effectiveEntryPriceMicros,
         stopPriceMicros: plan.levels.stopPriceMicros,
         quantityIncrementAtoms: quantityScale.toString(),
-        ...(input.remainingGrossExposureMicros === undefined
+        ...(effectiveRemainingGrossExposureMicros === undefined
           ? {}
-          : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+          : { remainingGrossExposureMicros: effectiveRemainingGrossExposureMicros }),
       }
 
       const untruncatedDecision = yield* evaluateRiskParityEntrySizing(baseCandidate, policy)
@@ -266,13 +352,33 @@ export const evaluateFundedSellSizing = (
       }
 
       const maximum = BigInt(plan.maximumQuantityAtoms)
+      const collateralBaseMicros = BigInt(input.collateralCapitalMicros ?? input.capitalMicros)
       const collateralCeilingAtoms =
-        ((BigInt(input.capitalMicros) * 2n) / (BigInt(effectiveEntryPriceMicros) * 3n)) * quantityScale
+        ((collateralBaseMicros * 2n) / (BigInt(effectiveEntryPriceMicros) * 3n)) * quantityScale
       let untruncated = BigInt(untruncatedDecision.targetQuantityAtoms)
       if (maximum < untruncated) untruncated = maximum
       if (collateralCeilingAtoms < untruncated) untruncated = collateralCeilingAtoms
 
       if (input.ignoreDisplayedBidSize === true) {
+        riskParityDecisions[symbol] = untruncatedDecision
+        quantities[symbol] = untruncated.toString()
+        continue
+      }
+
+      if (shortLiquidityGate !== undefined && isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGate)) {
+        const advMaxShares = maxShortSharesForAdvCap(symbol, BigInt(effectiveEntryPriceMicros), shortLiquidityGate)
+        if (advMaxShares === null || advMaxShares <= 0n) {
+          riskParityDecisions[symbol] = untruncatedDecision
+          quantities[symbol] = '0'
+          continue
+        }
+        const advMaxAtoms = advMaxShares * quantityScale
+        if (advMaxAtoms < untruncated) untruncated = advMaxAtoms
+        const prior1mVol = input.prior1mVolumeShares?.[symbol]
+        if (prior1mVol !== undefined) {
+          const volMaxAtoms = maxShortSharesForPrior1mVolumeCap(prior1mVol, shortLiquidityGate) * quantityScale
+          if (volMaxAtoms < untruncated) untruncated = volMaxAtoms
+        }
         riskParityDecisions[symbol] = untruncatedDecision
         quantities[symbol] = untruncated.toString()
         continue

@@ -59,6 +59,19 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
           connectionLimit: 6,
           passwordSecret: { name: 'bayn-research-writer-db' },
         },
+        {
+          name: 'greg',
+          ensure: 'present',
+          login: true,
+          inherit: true,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          disablePassword: true,
+          inRoles: ['bayn_app', 'pg_read_all_data', 'pg_read_all_stats'],
+        },
       ],
     },
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
@@ -98,7 +111,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   })
   expect(cluster.spec.minSyncReplicas).toBeUndefined()
   expect(cluster.spec.maxSyncReplicas).toBeUndefined()
-  expect(cluster.spec.managed.roles).toHaveLength(3)
+  expect(cluster.spec.managed.roles).toHaveLength(4)
   const writerRole = cluster.spec.managed.roles.find((role: { name: string }) => role.name === 'bayn_research_writer')
   expect(writerRole).toBeDefined()
   expect(writerRole.inRoles).toBeUndefined()
@@ -140,7 +153,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     'argocd/applications/bayn/execution-controller.yaml',
     'argocd/applications/bayn/execution-activation.yaml',
     'argocd/applications/bayn/research-worker.yaml',
-    'argocd/applications/bayn/daily-sleeves-worker.yaml',
+    'argocd/applications/bayn/intraday-shadow-worker.yaml',
     'argocd/applications/bayn/broker-feed.yaml',
   ]) {
     expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
@@ -168,7 +181,9 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     checkpoint_completion_target: '0.9',
     autovacuum_vacuum_scale_factor: '0.02',
     autovacuum_analyze_scale_factor: '0.01',
-    autovacuum_vacuum_cost_limit: '1000',
+    autovacuum_vacuum_cost_limit: '100',
+    autovacuum_vacuum_cost_delay: '10ms',
+    log_autovacuum_min_duration: '1000ms',
     'pg_stat_statements.track': 'top',
     log_lock_waits: 'on',
     deadlock_timeout: '1s',
@@ -501,7 +516,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
-        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } }],
+        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } }],
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
@@ -557,7 +572,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-research' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-broker-feed' } } },
-      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } },
+      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } },
     ],
     ports: [{ port: 3128, protocol: 'TCP' }],
   })

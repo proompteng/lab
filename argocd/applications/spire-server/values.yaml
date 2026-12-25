@@ -22,6 +22,8 @@ global:
   deleteHooks:
     enabled: false
 spire-server:
+  image:
+    tag: "1.16.1@sha256:8b10b89e4bde50ffb6ea9c0881e0a9de43d44cbfab597ef438c864801a2bafff"
   jwtIssuer: https://oidc.proompteng.ai
   defaultJwtSvidTTL: 5m
   replicaCount: 3
@@ -189,6 +191,51 @@ spire-server:
           workloadSelectorTemplates:
             - k8s:sa:ofz-api
             - k8s:container-name:ofz-api
+          ttl: 2m
+          fallback: false
+        agents-provider-admission:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-provider-admission
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-provider-admission
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-provider-admission
+            - k8s:container-name:provider-admission
+          ttl: 2m
+          fallback: false
+        agents-controllers:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-sa
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-sa
+            - k8s:container-name:agents-controllers
+          ttl: 2m
+          fallback: false
+        agents-swarm:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-swarm
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-swarm
+            - k8s:container-name:coordination
           ttl: 2m
           fallback: false
         tengri:

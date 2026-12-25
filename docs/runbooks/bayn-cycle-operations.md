@@ -371,9 +371,30 @@ Confirm the current Restate registration's label selector before comparing worke
   and do not infer a current outage from a resolved notification or a later healthy sample.
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
+- `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+  Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
+  Jev probe sends one synthetic request through the existing restricted proxy. Check `bayn-jev-rehearsal` logs
+  for the revision, outcome and duration. A valid veto passes. The deterministic replay uses a simulated broker.
+  The scheduled check joins the expected 08:40 Job to its CronJob owner, start, success and exact log pod.
+  A manually created Job can share the same owner, so verify the scheduled minute in its name and the
+  CronJob's last schedule timestamp. Check the Alloy scheduled Job allowlist if Mimir lacks these series.
+  A manual rerun requires a probe from the same build within 45 minutes and does not erase a missed schedule.
+- The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
+  Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
+  `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
+  V4 warm-up starts at 09:10 and intraday starts at 09:15. After close, verify the V4 audit and the intraday
+  `results` coverage and quote comparison for that session. Zero trades can be valid. These warnings do not
+  restrict execution or grant trading authority.
+- For an offline regression, download the private object named in
+  `services/bayn/tools/jev/opening-chart-study.sha256` outside the checkout. Run
+  `nix develop .#bayn-replay --command bash services/bayn/scripts/verify-stored-opening.sh /path/to/archive.tar.gz`
+  with `shasum` and `jq` available. The script verifies the archive, rebuilds the charts and questions,
+  matches their request hashes to stored receipts and compares both baskets with the frozen report twice.
+  Use the Nix Node build because other zlib versions can change the PNG hashes. The historical sample
+  measures replay consistency. A low admission rate alone does not fail the check.
 - `BaynExecutionDecisionLagging`: the session preflight is healthy, but the ACTIVE cycle remains unbound after
-  `bayn_cycle_decision_deadline_timestamp_seconds`. For the current Jev protocol, the first full observation is 30
-  minutes and two seconds after the exchange opens, bounded below by submission opening. Continuous crypto uses
+  `bayn_cycle_decision_deadline_timestamp_seconds`. For v59, the first observation is one minute and two seconds
+  after the exchange opens. The first entry window follows the second completed bar. Continuous crypto uses
   completed rolling history immediately at submission opening. Both use the persisted `executionCalendarSchemaVersion`.
   The deadline adds the protocol's maximum decision lag to the later
   of that observation and the attempt's creation time. Follow the current Restate tick trace through decision construction,

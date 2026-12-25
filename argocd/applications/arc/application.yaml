@@ -66,7 +66,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: &tmpfs-init-args
                     - |
@@ -97,7 +97,7 @@ spec:
                       # A terminated init can leave a partial staging tree on the same ephemeral volume.
                       # Remove old attempts before measuring/copying so retries cannot consume capacity.
                       find "$scratch" -mindepth 1 -maxdepth 1 -type d -name '.arc-bootstrap.*' -exec rm -rf -- {} +
-                      rm -rf "$scratch/nix" "$scratch/cache" "$scratch/tmp" "$scratch/var-tmp" "$scratch/work" "$scratch/.arc-bootstrap-complete"
+                      rm -rf "$scratch/nix" "$scratch/etc-nix" "$scratch/cache" "$scratch/tmp" "$scratch/var-tmp" "$scratch/work" "$scratch/.arc-bootstrap-complete"
                       read -r scratch_capacity_kib scratch_available_kib < <(df -P -k "$scratch" | awk 'NR == 2 {print $2, $4}') ||
                         fail "scratch volume has no readable capacity"
                       [[ "$scratch_capacity_kib" =~ ^[0-9]+$ && "$scratch_available_kib" =~ ^[0-9]+$ ]] ||
@@ -120,11 +120,12 @@ spec:
 
                       stage="$scratch/.arc-bootstrap.$$"
                       trap 'rm -rf "$stage"' EXIT
-                      mkdir -p "$stage/nix" "$stage/cache" "$stage/tmp" "$stage/var-tmp" "$stage/work"
+                      mkdir -p "$stage/nix" "$stage/etc-nix" "$stage/cache" "$stage/tmp" "$stage/var-tmp" "$stage/work"
 
                       # Keep /nix visible from the image while copying. The runner mounts the
                       # completed subdirectory only after this init container exits successfully.
                       cp -a /nix/. "$stage/nix/"
+                      cp -a /etc/nix/. "$stage/etc-nix/"
                       cp -a /home/runner/.cache/. "$stage/cache/"
 
                       stats="$(tree_stats "$stage/nix")"
@@ -145,12 +146,15 @@ spec:
                         fail "partial cache copy: $staged_cache_links symlinks copied, expected $cache_links"
                       [[ -d "$stage/nix/store" && -d "$stage/nix/var" ]] ||
                         fail "partial /nix copy: store or var is missing"
+                      [[ -L "$stage/nix/ci-toolchain/bin" && -L "$stage/nix/ci-toolchain/ca-bundle.crt" && -f "$stage/etc-nix/nix.conf" ]] ||
+                        fail "partial toolchain copy: /nix/ci-toolchain or /etc/nix/nix.conf is missing"
 
                       # The runner remains a single-user UID 1001 process after the mount. Preserve all
                       # copied modes and links while making writable Nix state owned by that user.
                       mkdir -p "$stage/cache/cargo" "$stage/cache/rustup"
                       chown -R 1001:1001 "$stage/nix" "$stage/cache"
-                      chmod 755 "$stage/nix" "$stage/nix/store" "$stage/nix/var" "$stage/cache"
+                      chmod 755 "$stage/nix" "$stage/nix/ci-toolchain" "$stage/nix/store" "$stage/nix/var" "$stage/etc-nix" "$stage/cache"
+                      chmod 644 "$stage/etc-nix/nix.conf"
                       chmod 00700 "$stage/cache/cargo" "$stage/cache/rustup"
                       # The leading zero clears fsGroup's inherited setgid bit before Nix builds use /tmp.
                       chmod 01777 "$stage/tmp"
@@ -167,13 +171,14 @@ spec:
 
                       # Install only after all validation and copies have succeeded. A failed init leaves
                       # no runnable main container and the next retry rebuilds from the image again.
-                      rm -rf "$scratch/nix" "$scratch/cache" "$scratch/tmp" "$scratch/var-tmp" "$scratch/work"
+                      rm -rf "$scratch/nix" "$scratch/etc-nix" "$scratch/cache" "$scratch/tmp" "$scratch/var-tmp" "$scratch/work"
                       mv "$stage/nix" "$scratch/nix"
+                      mv "$stage/etc-nix" "$scratch/etc-nix"
                       mv "$stage/cache" "$scratch/cache"
                       mv "$stage/tmp" "$scratch/tmp"
                       mv "$stage/var-tmp" "$scratch/var-tmp"
                       mv "$stage/work" "$scratch/work"
-                      printf 'version=7\nnix_file_bytes=%s\nnix_files=%s\nnix_symlinks=%s\ncache_file_bytes=%s\ncache_files=%s\ncache_symlinks=%s\n' \
+                      printf 'version=8\nnix_file_bytes=%s\nnix_files=%s\nnix_symlinks=%s\ncache_file_bytes=%s\ncache_files=%s\ncache_symlinks=%s\n' \
                         "$nix_file_bytes" "$nix_files" "$nix_links" "$cache_file_bytes" "$cache_files" "$cache_links" > "$scratch/.arc-bootstrap-complete"
                       chown 1001:1001 "$scratch/.arc-bootstrap-complete"
                       rm -rf "$stage"
@@ -193,7 +198,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -207,6 +212,16 @@ spec:
                       memory: "80Gi"
                       ephemeral-storage: "20Gi"
                   env: &tmpfs-env
+                    - name: PATH
+                      value: /nix/ci-toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                    - name: LAB_ARC_RUNNER_TOOLCHAIN
+                      value: "1"
+                    - name: NIX_PAGER
+                      value: cat
+                    - name: SSL_CERT_FILE
+                      value: /nix/ci-toolchain/ca-bundle.crt
+                    - name: NIX_SSL_CERT_FILE
+                      value: /nix/ci-toolchain/ca-bundle.crt
                     - name: ACTIONS_RUNNER_CONTAINER_HOOKS
                       value: /home/runner/k8s/index.js
                     - name: ARC_RUNNER_NODE_NAME
@@ -227,6 +242,9 @@ spec:
                     - name: scratch
                       mountPath: /nix
                       subPath: nix
+                    - name: scratch
+                      mountPath: /etc/nix
+                      subPath: etc-nix
                     - name: scratch
                       mountPath: /home/runner/.cache
                       subPath: cache
@@ -275,7 +293,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -293,7 +311,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -342,7 +360,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -360,7 +378,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -411,7 +429,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -429,7 +447,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -478,7 +496,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -496,7 +514,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -547,7 +565,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:33b6417b41a75e939fab0af0bd798837f1611ac467621266e77f4a31cf1b7bed
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -565,7 +583,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
+                  image: ghcr.io/actions/actions-runner@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]

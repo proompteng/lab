@@ -206,8 +206,6 @@ message CodexEvent {
 // Operation details preserve revision conflicts and bounded-resource failures
 // without leaking filesystem or credential details.
 message OperationFailure {
-  reserved 1;
-  reserved "http_status";
   string current_revision = 2;
   bool resource_too_large = 3;
   bool codex_operation_rejected = 4;

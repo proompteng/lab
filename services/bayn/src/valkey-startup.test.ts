@@ -1,5 +1,7 @@
+import { createServer } from 'node:net'
 import { describe, expect, test } from 'bun:test'
-import { Context, Effect, Exit, Fiber, Layer, Result } from 'effect'
+import { NodeRedis } from '@effect/platform-node'
+import { Context, Effect, Exit, Fiber, Layer, Logger, Result } from 'effect'
 import { RedisError } from 'effect/persistence/Redis'
 import { TestClock } from 'effect/testing'
 import { ConnectionTimeoutError } from 'redis'
@@ -21,9 +23,13 @@ const handshakeUntilAbort = (signal: AbortSignal) =>
 
 describe('Valkey startup acquisition', () => {
   test.each([false, true])(
-    'startup refusal retries at one-second intervals and closes every failed attempt; persistent=%s',
+    'refusal backs off to one second and closes every failed attempt; persistent=%s',
     async (persistent) => {
       const startupAttempts = persistent ? endpointAttempts : handshakeAttempts
+      const logs: unknown[] = []
+      const logger = Logger.map(Logger.formatStructured, ({ level, message, annotations }) =>
+        logs.push({ level, message, annotations }),
+      )
       let attempts = 0
       let active = 0
       let released = 0
@@ -58,20 +64,74 @@ describe('Valkey startup acquisition', () => {
           Effect.forkChild({ startImmediately: true }),
         )
         for (let attempt = 1; attempt < startupAttempts; attempt++) {
-          yield* TestClock.adjust('999 millis')
+          const delayMs = [100, 200, 400, 800][attempt - 1] ?? 1_000
+          yield* TestClock.adjust(delayMs - 1)
           expect(attempts).toBe(attempt)
           expect(active).toBe(0)
           yield* TestClock.adjust('1 millis')
+          expect(attempts).toBe(attempt + 1)
         }
         return yield* Fiber.join(fiber)
-      }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
+      }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([logger])), Effect.runPromise)
       expect(attempts).toBe(startupAttempts)
       expect(active).toBe(0)
       expect(released).toBe(startupAttempts)
       expect(Result.isFailure(result)).toBe(persistent)
       if (Result.isFailure(result)) expect(result.failure).toBe(refused)
+      const connection = { dependency: 'valkey', operation: 'connect' }
+      expect(logs).toEqual([
+        {
+          level: 'INFO',
+          message: 'Retrying Valkey startup connection',
+          annotations: { ...connection, code: 'ECONNREFUSED', attempt: 1, retryInMs: 100 },
+        },
+        persistent
+          ? {
+              level: 'WARN',
+              message: 'Valkey startup connection failed',
+              annotations: { ...connection, code: 'ECONNREFUSED', attempt: endpointAttempts },
+            }
+          : {
+              level: 'INFO',
+              message: 'Valkey startup connection recovered',
+              annotations: { ...connection, attempt: startupAttempts },
+            },
+      ])
     },
   )
+
+  test('a native refusal logs no raw socket error and keeps the client logger after recovery', async () => {
+    const server = createServer()
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP test listener')
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    const messages: unknown[] = []
+    const logger = Logger.make(({ message }) => messages.push(message))
+    const layer = withValkeyStartupRetry((signal) => {
+      signal.addEventListener('abort', () => server.listen(address.port, '127.0.0.1'), { once: true })
+      return NodeRedis.layer({
+        RESP: 2,
+        disableClientInfo: true,
+        socket: { host: '127.0.0.1', port: address.port, reconnectStrategy: false, signal },
+      })
+    })
+    const postStartup = new Error('post-startup failure')
+    try {
+      await Effect.gen(function* () {
+        const { client } = yield* NodeRedis.NodeRedis
+        expect(client.isReady).toBe(true)
+        client.emit('error', postStartup)
+      }).pipe(Effect.provide(layer), Effect.provide(Logger.layer([logger])), Effect.runPromise)
+      expect(messages).toEqual([
+        ['Retrying Valkey startup connection'],
+        ['Valkey startup connection recovered'],
+        ['NodeRedis client error', postStartup],
+      ])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 
   test('an endpoint missing through a rolling update can recover in the original process', async () => {
     let attempts = 0
@@ -113,7 +173,7 @@ describe('Valkey startup acquisition', () => {
     }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise)
 
     expect(Result.isSuccess(result)).toBe(true)
-    expect(attempts).toBe(42)
+    expect(attempts).toBe(44)
     expect(active).toBe(0)
   })
 
@@ -201,7 +261,7 @@ describe('Valkey startup acquisition', () => {
       )
       await Effect.gen(function* () {
         const fiber = yield* Connection.pipe(Effect.provide(layer), Effect.forkChild({ startImmediately: true }))
-        yield* TestClock.adjust('500 millis')
+        yield* TestClock.adjust('99 millis')
         expect(active).toBe(phase === 'acquisition' ? 1 : 0)
         yield* Fiber.interrupt(fiber)
         yield* TestClock.adjust('5 seconds')

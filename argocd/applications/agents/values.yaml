@@ -19,6 +19,8 @@ controlPlane:
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
+      AGENTS_SUBMISSION_AUDIENCE: agents.proompteng.ai/agent-run-submit
+      MCP_DEPLOYMENT_BINDINGS: '{"agents":{"agents-shell":"agents-shell"}}'
       AGENTS_RELAY_TARGETS_FILE: /etc/agents-relay/relay-targets.json
       AGENTS_CONTROL_PLANE_CACHE_ENABLED: "true"
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
@@ -88,6 +90,8 @@ memoryMcpGateway:
               app.kubernetes.io/name: saigak
       ports:
         - port: 11434
+          protocol: TCP
+        - port: 11436
           protocol: TCP
     - to:
         - namespaceSelector:
@@ -205,10 +209,12 @@ agentsShell:
     pullPolicy: IfNotPresent
   env:
     vars:
-      AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai
-      AGENTS_SHELL_OAUTH_ISSUER: https://auth.proompteng.ai/realms/master
-      AGENTS_SHELL_ALLOWED_EMAILS: greg@proompteng.ai,agents-shell-chatgpt@proompteng.ai
-      AGENTS_SHELL_ALLOWED_USERNAMES: admin,agents-shell-chatgpt
+      MCP_DEPLOYMENT_BINDINGS: '{"openresearch":{"openresearch-colab":"openresearch"},"opencode":{"opencode":"opencode"}}'
+      AGENTS_SUBMISSION_TOKEN_PATH: /var/run/secrets/agent-run-submit/token
+      AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai/mcp
+      AGENTS_SHELL_OAUTH_ISSUER: https://auth.proompteng.ai/realms/platform
+      AGENTS_SHELL_ALLOWED_EMAILS: greg@proompteng.ai
+      AGENTS_SHELL_ALLOWED_USERNAMES: greg
       AGENTS_SHELL_ALLOWED_K8S_NAMESPACES: ""
       AGENTS_SHELL_WORKSPACE_ROOT: /workspace
       AGENTS_SHELL_AUDIT_LOG_PATH: ""
@@ -353,6 +359,7 @@ controllers:
     serviceNamespace: restate
     requestIdentityKeys:
       - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+    managedEnabled: true
   enabled: true
   replicaCount: 2
   image:
@@ -383,6 +390,26 @@ swarm:
       enabled: true
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    registerValidatingWebhook: true
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
 resources:
   requests:
     cpu: 200m
@@ -537,7 +564,9 @@ env:
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
     AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
     AGENTS_HINDSIGHT_BANK: agents
+    AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS: "4000"
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
+    OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11436/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
     OPENAI_EMBEDDING_TIMEOUT_MS: "120000"

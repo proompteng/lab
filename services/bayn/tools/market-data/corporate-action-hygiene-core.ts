@@ -9,12 +9,10 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from '@/src/schemas'
-import { AccountId, BarAdjustment } from '@/tools/macro-canary-runner/alpaca'
+import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 export enum Sleeve {
   B0 = 'B0',
-  F4 = 'F4',
-  O1 = 'O1',
 }
 
 export enum OvernightGapUse {
@@ -35,38 +33,16 @@ const ShortEntry = Schema.Struct({
   decisionAt: UtcInstantSchema,
   eligibility: Schema.NullOr(EquityShortEligibilitySchema),
 })
-const Window = {
+const Intraday = Schema.Struct({
   symbol: SignalRowSymbolSchema,
   previousSession: IsoDateSchema,
   session: IsoDateSchema,
   rawPreviousCloseMicros: PositiveIntegerSchema,
   rawOpenMicros: PositiveIntegerSchema,
-}
-const Intraday = Schema.Struct({
-  ...Window,
   sleeve: Schema.Literal(Sleeve.B0),
   accountId: AccountId,
   overnightGapUse: Schema.Enum(OvernightGapUse),
   shortEntries: Schema.Array(ShortEntry),
-})
-const Signal = Schema.Struct({
-  basis: Schema.Enum(BarAdjustment),
-  previousCloseMicros: PositiveIntegerSchema,
-  openMicros: PositiveIntegerSchema,
-  closeMicros: PositiveIntegerSchema,
-})
-const Sizing = Schema.Struct({
-  basis: Schema.Enum(BarAdjustment),
-  priceMicros: PositiveIntegerSchema,
-  rawCloseMicros: PositiveIntegerSchema,
-  referenceSession: IsoDateSchema,
-  executionSession: IsoDateSchema,
-})
-const Daily = Schema.Struct({
-  ...Window,
-  sleeve: Schema.Enum(Sleeve).pipe(Schema.refine((sleeve) => sleeve !== Sleeve.B0)),
-  signal: Signal,
-  sizing: Sizing,
 })
 const Evidence = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.corporate-action-hygiene-evidence.v1'),
@@ -77,22 +53,14 @@ const Evidence = Schema.Struct({
     }),
   ),
   corporateActions: Schema.Array(CorporateActions),
-  observations: Schema.NonEmptyArray(Schema.Union([Daily, Intraday])),
+  observations: Schema.NonEmptyArray(Intraday),
 })
 export type CorporateActionHygieneEvidence = typeof Evidence.Type
 
 const evidenceFields = new Set(
-  [
-    Evidence,
-    Daily,
-    Intraday,
-    Signal,
-    Sizing,
-    CorporateActions,
-    Split,
-    ShortEntry,
-    EquityShortEligibilitySchema,
-  ].flatMap((schema) => Object.keys(schema.fields)),
+  [Evidence, Intraday, CorporateActions, Split, ShortEntry, EquityShortEligibilitySchema].flatMap((schema) =>
+    Object.keys(schema.fields),
+  ),
 )
 const formatIssue = SchemaIssue.makeFormatterStandardSchemaV1({
   leafHook: (issue) => issue._tag,
@@ -154,12 +122,6 @@ export enum Anomaly {
   MissingCorporateActionEvidence = 'MissingCorporateActionEvidence',
   InvalidCorporateAction = 'InvalidCorporateAction',
   OvernightDiscontinuity = 'OvernightDiscontinuity',
-  SignalPriceBasisMismatch = 'SignalPriceBasisMismatch',
-  SignalAdjustmentMismatch = 'SignalAdjustmentMismatch',
-  SizingPriceBasisMismatch = 'SizingPriceBasisMismatch',
-  InvalidSizingSession = 'InvalidSizingSession',
-  MissingNextOpenCorporateActionEvidence = 'MissingNextOpenCorporateActionEvidence',
-  NextOpenSplit = 'NextOpenSplit',
   CorporateActionGapUsedForAlpha = 'CorporateActionGapUsedForAlpha',
   InvalidShortDecisionSession = 'InvalidShortDecisionSession',
   MissingShortEligibility = 'MissingShortEligibility',
@@ -175,13 +137,6 @@ type ActionFinding = {
 const jumpsOver20Percent = (priorClose: bigint, open: bigint) =>
   open * 5n < priorClose * 4n || open * 5n > priorClose * 6n
 
-const matchesReturn = (signalFrom: bigint, signalTo: bigint, rawFrom: bigint, rawTo: bigint) => {
-  // Comparing returns cancels the common adjustment scale. Each signal mark may round by half a microdollar.
-  const delta = 2n * (signalTo * rawFrom - signalFrom * rawTo)
-  const rounding = rawFrom + rawTo
-  return -rounding <= delta && delta <= rounding
-}
-
 const actionKey = (symbol: string, session: string) => `${symbol}/${session}`
 
 export const verifyCorporateActionHygiene = ({
@@ -191,7 +146,7 @@ export const verifyCorporateActionHygiene = ({
 }: CorporateActionHygieneEvidence) => {
   const sessionIndexes = new Map(calendar.map((session, i) => [session, i]))
   const actionsByOpen = new Map<string, typeof CorporateActions.Type>()
-  const counts = { [Sleeve.B0]: 0, [Sleeve.F4]: 0, [Sleeve.O1]: 0 }
+  const counts = { [Sleeve.B0]: 0 }
   const seen = new Set<string>()
   const flags: Finding<Flag>[] = []
   const anomalies: (Finding<Anomaly> | ActionFinding)[] = []
@@ -229,46 +184,18 @@ export const verifyCorporateActionHygiene = ({
     const validAction = adjustedClose > 0n
     if (action === undefined) reject(Anomaly.MissingCorporateActionEvidence)
     else if (!validAction) reject(Anomaly.InvalidCorporateAction)
-    let discontinuity = validAction
+    const discontinuity = validAction
       ? jumpsOver20Percent(adjustedClose, adjustedOpen)
       : jumpsOver20Percent(rawPreviousClose, rawOpen)
 
-    if (sleeve === Sleeve.B0) {
-      if ((split !== null || dividend > 0) && row.overnightGapUse === OvernightGapUse.UsedForAlpha)
-        reject(Anomaly.CorporateActionGapUsedForAlpha)
-      for (const [shortEntry, { decisionAt, eligibility }] of row.shortEntries.entries()) {
-        if (decisionAt.slice(0, 10) !== session)
-          anomalies.push({ observation, shortEntry, code: Anomaly.InvalidShortDecisionSession })
-        if (eligibility === null) anomalies.push({ observation, shortEntry, code: Anomaly.MissingShortEligibility })
-        else if (!equityShortIsEligible(eligibility, row.accountId, symbol, decisionAt))
-          anomalies.push({ observation, shortEntry, code: Anomaly.IneligibleShort })
-      }
-    } else {
-      const { signal, sizing } = row
-      if (signal.basis !== BarAdjustment.All) reject(Anomaly.SignalPriceBasisMismatch)
-      if (sizing.basis !== BarAdjustment.Raw || sizing.priceMicros !== sizing.rawCloseMicros)
-        reject(Anomaly.SizingPriceBasisMismatch)
-      if (
-        sizing.referenceSession !== session ||
-        sessionIndex === undefined ||
-        calendar[sessionIndex + 1] !== sizing.executionSession
-      )
-        reject(Anomaly.InvalidSizingSession)
-      const nextOpen = actionsByOpen.get(actionKey(symbol, sizing.executionSession))
-      if (nextOpen === undefined) reject(Anomaly.MissingNextOpenCorporateActionEvidence)
-      // The batch is sized at the prior raw close, in pre-split shares. It cannot validate a post-split order.
-      else if (nextOpen.split !== null) reject(Anomaly.NextOpenSplit)
-
-      const signalPreviousClose = BigInt(signal.previousCloseMicros)
-      const signalOpen = BigInt(signal.openMicros)
-      discontinuity ||= jumpsOver20Percent(signalPreviousClose, signalOpen)
-      if (
-        !matchesReturn(signalOpen, BigInt(signal.closeMicros), rawOpen, BigInt(sizing.rawCloseMicros)) ||
-        (action !== undefined &&
-          validAction &&
-          !matchesReturn(signalPreviousClose, signalOpen, adjustedClose, adjustedOpen))
-      )
-        reject(Anomaly.SignalAdjustmentMismatch)
+    if ((split !== null || dividend > 0) && row.overnightGapUse === OvernightGapUse.UsedForAlpha)
+      reject(Anomaly.CorporateActionGapUsedForAlpha)
+    for (const [shortEntry, { decisionAt, eligibility }] of row.shortEntries.entries()) {
+      if (decisionAt.slice(0, 10) !== session)
+        anomalies.push({ observation, shortEntry, code: Anomaly.InvalidShortDecisionSession })
+      if (eligibility === null) anomalies.push({ observation, shortEntry, code: Anomaly.MissingShortEligibility })
+      else if (!equityShortIsEligible(eligibility, row.accountId, symbol, decisionAt))
+        anomalies.push({ observation, shortEntry, code: Anomaly.IneligibleShort })
     }
     if (discontinuity) reject(Anomaly.OvernightDiscontinuity)
   }

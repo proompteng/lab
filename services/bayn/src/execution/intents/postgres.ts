@@ -1,15 +1,22 @@
+import { alpacaOrderStatusToContract } from '../../broker/alpaca/wire-adapters'
+import { orderObservation } from '../../broker/observations'
 import { checkBe30Command } from './be30-postgres'
 import { PgClient, PgTypes } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
+import { JevExitReason, type JevExitTarget } from '../../jev/exit'
+import { onlyOpeningEntryFills } from '../../db/xenon-opening'
+import { DecisionDocumentPaths, jsonbText } from '../../db/jsonb-paths'
+import { v59EquityPolicyHash } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
-import { type Intent, type RiskDecision } from '../contracts'
+import { OrderStatus, type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
-import { WriterFence, WriterFenceError } from '../writer-fence'
+import { parseUtcMillis } from '../../time'
+import { protectionWrite, retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
 import {
   IntentStore,
@@ -50,6 +57,8 @@ const nativeProtectionCancelRowSchema = Schema.Struct({
   account_id: Schema.String,
   broker_order_id: Schema.String,
   requested_at: Schema.String,
+  exit_target: Schema.NullOr(Schema.Unknown),
+  reanchor: Schema.Boolean,
   request_hash: Schema.NullOr(Sha256),
   request_id: Schema.NullOr(Schema.String),
   response_status: Schema.NullOr(Schema.Int),
@@ -63,7 +72,49 @@ type NativeProtectionCancelRow = typeof nativeProtectionCancelRowSchema.Type
 
 type NativeProtectionCancelState = {
   readonly command: NativeProtectionCancelCommand
+  readonly exitTarget: unknown
+  readonly reanchor: boolean
   readonly receipt?: NativeProtectionCancelReceipt
+}
+
+const extractExitTargetScope = (
+  value: unknown,
+): {
+  readonly cycleId: string
+  readonly entryDecisionHash: string
+  readonly sessionDate: string
+  readonly symbol: string
+} | null => {
+  if (typeof value !== 'object' || value === null) return null
+  const candidate = value as Record<string, unknown>
+  const { cycleId, entryDecisionHash, sessionDate, symbols } = candidate
+  if (
+    typeof cycleId !== 'string' ||
+    typeof entryDecisionHash !== 'string' ||
+    typeof sessionDate !== 'string' ||
+    !Array.isArray(symbols) ||
+    typeof symbols[0] !== 'string'
+  ) {
+    return null
+  }
+  return { cycleId, entryDecisionHash, sessionDate, symbol: symbols[0] }
+}
+
+export const protectionCancelCommandScopeMatches = (
+  stored: { readonly exitTarget: unknown; readonly reanchor: boolean },
+  requested: { readonly exitTarget: JevExitTarget | undefined; readonly reanchor: boolean },
+): boolean => {
+  if (stored.reanchor !== requested.reanchor) return false
+  if (requested.reanchor) return stored.exitTarget === null && requested.exitTarget === undefined
+  if (requested.exitTarget === undefined) return true
+  const storedScope = extractExitTargetScope(stored.exitTarget)
+  if (storedScope === null) return false
+  return (
+    storedScope.cycleId === requested.exitTarget.cycleId &&
+    storedScope.entryDecisionHash === requested.exitTarget.entryDecisionHash &&
+    storedScope.sessionDate === requested.exitTarget.sessionDate &&
+    storedScope.symbol === requested.exitTarget.symbols[0]
+  )
 }
 
 const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
@@ -257,6 +308,8 @@ const protectionCancelStateQuery = (
     command.account_id,
     command.broker_order_id,
     to_char(command.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS requested_at,
+    command.exit_target,
+    command.reanchor,
     receipt.request_hash,
     receipt.request_id,
     receipt.response_status::integer AS response_status,
@@ -298,7 +351,8 @@ const decodeProtectionCancelState = (
     row.response_content_hash,
     row.observed_at,
   ]
-  if (receiptValues.every((value) => value === null)) return Result.succeed({ command })
+  if (receiptValues.every((value) => value === null))
+    return Result.succeed({ command, exitTarget: row.exit_target, reanchor: row.reanchor })
   if (receiptValues.some((value) => value === null))
     return Result.fail(storeError('decode', 'protection-cancel', 'native protection cancel receipt is incomplete'))
   const receiptResult = Schema.decodeUnknownResult(
@@ -335,11 +389,18 @@ const decodeProtectionCancelState = (
     )
   if (receiptResult.success.evidence.contentHash !== expectedContentHash.success)
     return Result.fail(storeError('conflict', 'protection-cancel', 'native protection cancel response hash mismatch'))
-  if (Date.parse(receiptResult.success.evidence.observedAt) < Date.parse(command.requestedAt))
+  const observedMs = parseUtcMillis(receiptResult.success.evidence.observedAt)
+  const requestedMs = parseUtcMillis(command.requestedAt)
+  if (observedMs === undefined || requestedMs === undefined || observedMs < requestedMs)
     return Result.fail(
       storeError('conflict', 'protection-cancel', 'native protection cancel receipt predates its command'),
     )
-  return Result.succeed({ command, receipt: receiptResult.success })
+  return Result.succeed({
+    command,
+    exitTarget: row.exit_target,
+    reanchor: row.reanchor,
+    receipt: receiptResult.success,
+  })
 }
 
 const readLatestProtectionCancel = (
@@ -395,7 +456,9 @@ const validateProtectionCancelReceipt = (
     )
   if (receipt.evidence.contentHash !== expectedContentHash.success)
     return Effect.fail(storeError('conflict', 'protection-cancel', 'native protection cancel response hash mismatch'))
-  if (Date.parse(receipt.evidence.observedAt) < Date.parse(command.requestedAt))
+  const observedMs = parseUtcMillis(receipt.evidence.observedAt)
+  const requestedMs = parseUtcMillis(command.requestedAt)
+  if (observedMs === undefined || requestedMs === undefined || observedMs < requestedMs)
     return Effect.fail(
       storeError('conflict', 'protection-cancel', 'native protection cancel receipt predates its command'),
     )
@@ -727,7 +790,12 @@ const makeStore = Effect.gen(function* () {
       runCommit(
         Effect.fromResult(validateCommitIdentity(intent, decision)).pipe(
           Effect.mapError(commitMaterialError),
-          Effect.flatMap((prepared) => fence.transaction(commitTransaction(sql, prepared, true))),
+          Effect.flatMap((prepared) =>
+            retryWriterAcquisition(fence, commitTransaction(sql, prepared, true), {
+              stage: 'bayn.execution.close-contention-backoff',
+              mapFenceError: (error) => error,
+            }),
+          ),
         ),
       ),
     read: (intentId) => runRead(readById(sql, 'read', intentId)),
@@ -750,28 +818,54 @@ const makeStore = Effect.gen(function* () {
           }),
         )
       }),
-    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false) =>
+    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false, retry) =>
       runProtectionCancel(
-        fence.transaction(
+        protectionWrite(
+          fence,
           Effect.gen(function* () {
             const portfolio = exitTarget?.evidence.portfolio
-            const rows = yield* sql`
+            const unmatched = exitTarget?.reason === JevExitReason.XenonUnmatchedOpening
+            const openingGuard =
+              unmatched && portfolio?.purpose === JevPurpose.Manage && portfolio.xenonOpeningEntryOnly === true
+                ? onlyOpeningEntryFills(sql, portfolio)
+                : undefined
+            // Only raw partially_filled is affirmative. pending_cancel normalizes to the same inventory state.
+            const read = retry?.read
+            const decoded =
+              read !== undefined &&
+              alpacaOrderStatusToContract(read.value.status) === OrderStatus.PartiallyFilled &&
+              read.evidence.status === 200
+                ? orderObservation(read.value, read.evidence, intentId)
+                : undefined
+            const working =
+              decoded !== undefined && Result.isSuccess(decoded) && decoded.success._tag === 'Order'
+                ? decoded.success
+                : undefined
+            const rows = yield* sql<{ readonly parent_broker_order_id: string | null; readonly inserted: boolean }>`
         WITH locked_intent AS MATERIALIZED (
           SELECT intent_id, account_id FROM intents WHERE intent_id = ${intentId} FOR UPDATE
         ), admission_clock AS MATERIALIZED (
           -- The account clock includes measured replay work. Lock acquisition precedes this sample.
           SELECT intent_id, execution_account_commit_now(account_id) AS admitted_at FROM locked_intent
-        )
-        INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
-        SELECT i.intent_id, i.account_id, latest.broker_order_id, date_trunc('milliseconds', clock.admitted_at),
-          ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
+        ), eligible AS MATERIALIZED (
+        SELECT i.intent_id, i.account_id, latest.broker_order_id, latest.parent_broker_order_id, latest.content_hash,
+          latest.observed_at, clock.admitted_at,
+          CASE WHEN latest.filled_quantity_atoms > 0 THEN prior.requested_at END AS verify_after
         FROM intents i JOIN admission_clock clock USING (intent_id) JOIN LATERAL (
-          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, e.observed_at
+          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id,
+            o.filled_quantity_atoms, e.occurred_at, e.observed_at, e.content_hash
           FROM orders o JOIN broker_events e USING (event_id)
           WHERE o.intent_id = i.intent_id AND o.broker_order_id = ${brokerOrderId}
           ORDER BY e.source_sequence DESC LIMIT 1
         ) latest ON true
+        JOIN LATERAL (
+          SELECT count(*) AS attempts, max(c.requested_at) AS requested_at, count(r.requested_at) AS receipts
+          FROM native_protection_cancel_commands c
+          LEFT JOIN native_protection_cancel_receipts r USING (intent_id, account_id, broker_order_id, requested_at)
+          WHERE c.broker_order_id = latest.broker_order_id
+        ) prior ON true
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
+          AND ${openingGuard ?? sql`${!unmatched}`}
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
           AND latest.side = CASE
@@ -781,6 +875,7 @@ const makeStore = Effect.gen(function* () {
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
             AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
               AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
               AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb)
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
@@ -791,12 +886,50 @@ const makeStore = Effect.gen(function* () {
             AND latest.parent_broker_order_id IS NOT NULL AND EXISTS (
               SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
                 AND d.document -> 'orderedIntentIds' ? i.intent_id
-                AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                  OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
+                    AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
-          AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.broker_order_id = latest.broker_order_id
-            AND (c.requested_at > clock.admitted_at - interval '5 seconds' OR c.requested_at > latest.observed_at))
-        RETURNING broker_order_id
+          AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')
+          AND CASE WHEN latest.filled_quantity_atoms > 0 THEN
+            -- Both event clocks are truncated to milliseconds. The source digest retains the full provider timestamp.
+            latest.status = 'PARTIALLY_FILLED' AND latest.occurred_at <= latest.observed_at
+              AND prior.attempts < 2 AND prior.receipts = 0
+            ELSE prior.requested_at IS NULL OR prior.requested_at <= latest.observed_at END
+        ), recorded AS (
+          INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+          SELECT intent_id, account_id, broker_order_id, date_trunc('milliseconds', admitted_at),
+            ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
+          FROM eligible
+          WHERE (verify_after IS NULL AND ${retry === undefined})
+             OR (verify_after = ${retry?.requestedAt ?? null}::timestamptz
+               AND EXISTS (
+                 SELECT 1 FROM native_protection_cancel_commands prior_cmd
+                 WHERE prior_cmd.intent_id = eligible.intent_id
+                   AND prior_cmd.broker_order_id = eligible.broker_order_id
+                   AND prior_cmd.requested_at = verify_after
+                   AND prior_cmd.reanchor = ${reanchor}
+                   AND (
+                     CASE
+                       WHEN ${reanchor} THEN prior_cmd.exit_target IS NULL AND ${exitTarget === undefined}
+                       WHEN ${exitTarget === undefined} THEN true
+                       ELSE prior_cmd.exit_target IS NOT NULL
+                         AND prior_cmd.exit_target ->> 'cycleId' = ${exitTarget?.cycleId ?? null}
+                         AND prior_cmd.exit_target ->> 'entryDecisionHash' = ${exitTarget?.entryDecisionHash ?? null}
+                         AND prior_cmd.exit_target ->> 'sessionDate' = ${exitTarget?.sessionDate ?? null}
+                         AND prior_cmd.exit_target -> 'symbols' ->> 0 = ${exitTarget?.symbols[0] ?? null}
+                     END
+                   )
+               )
+               AND content_hash = ${working?.contentHash ?? null}
+               AND ${working?.observedAt ?? null}::timestamptz >= greatest(verify_after + interval '5 seconds', observed_at, ${retry?.startedAt ?? observedAt}::timestamptz)
+               AND admitted_at >= ${working?.observedAt ?? null}::timestamptz
+               AND admitted_at < ${working?.observedAt ?? null}::timestamptz + interval '5 seconds')
+          RETURNING broker_order_id
+        )
+        SELECT eligible.parent_broker_order_id, recorded.broker_order_id IS NOT NULL AS inserted
+        FROM eligible LEFT JOIN recorded USING (broker_order_id)
       `
             if (rows.length > 1)
               return yield* storeError(
@@ -807,12 +940,24 @@ const makeStore = Effect.gen(function* () {
             const state = yield* readLatestProtectionCancel(sql, intentId, brokerOrderId)
             return Option.match(state, {
               onNone: () => ({ _tag: 'NotEligible' }) as const,
-              onSome: (current) =>
-                current.receipt === undefined
-                  ? rows.length === 1
-                    ? ({ _tag: 'New', command: current.command } as const)
-                    : ({ _tag: 'PendingUnknown', command: current.command } as const)
-                  : ({ _tag: 'Accepted', receipt: current.receipt } as const),
+              onSome: (current) => {
+                if (current.receipt !== undefined) {
+                  return { _tag: 'Accepted', receipt: current.receipt } as const
+                }
+                if (rows[0]?.inserted === true) {
+                  return { _tag: 'New', command: current.command } as const
+                }
+                if (!protectionCancelCommandScopeMatches(current, { exitTarget, reanchor })) {
+                  return { _tag: 'NotEligible' } as const
+                }
+                return {
+                  _tag: 'PendingUnknown',
+                  command: current.command,
+                  ...(retry === undefined && rows[0] !== undefined
+                    ? { verifyWorkingOrder: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
+                    : {}),
+                } as const
+              },
             }) satisfies ProtectionCancelAdmission
           }),
         ),
@@ -825,7 +970,8 @@ const makeStore = Effect.gen(function* () {
         Effect.flatMap((accepted) => {
           const write: Effect.Effect<ProtectionCancelAcceptance, IntentStoreError | WriterFenceError> =
             runProtectionCancel(
-              fence.transaction(
+              protectionWrite(
+                fence,
                 Effect.gen(function* () {
                   yield* sql`
                   INSERT INTO native_protection_cancel_receipts (
@@ -876,6 +1022,7 @@ const makeStore = Effect.gen(function* () {
                     )
                   return state.value.receipt
                 }),
+                'PersistReceipt',
               ),
             ).pipe(Effect.map((persisted) => ({ _tag: 'Accepted', receipt: persisted }) as const))
           return write.pipe(

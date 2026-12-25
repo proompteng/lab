@@ -94,10 +94,9 @@ files. When no build is ready, **Ask Codex to prepare** sends a build request an
 
 The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
 same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
-site online. To revoke the link, open **Live** or **Published apps** and confirm **Unpublish**. Publishing
-again after removal creates a different address. You can manage existing sites in Settings under
-the workspace details or from the sleeping workspace screen. Sleep preserves published sites. Deleting the
-workspace removes its sites and files.
+site online. To revoke the link, open **Live** or **Apps** and confirm **Unpublish**. Publishing
+again after removal creates a different address. The sleeping workspace screen also offers **Published apps**
+without waking the workspace. Sleep preserves published sites. Deleting the workspace removes its sites and files.
 
 For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
 For a multi-file app, run the production build and supply `buildDir` instead, for example
@@ -113,6 +112,26 @@ excluded from the accepted formats. Builds that contain them are rejected. Each 
 with an isolated browser origin. Backend processes, cookies, persistent browser storage, forms, workers
 and external network dependencies are unavailable. A live workspace preview can use features that the
 public host restricts. Test a self-contained build before sharing its link.
+
+### Manage apps and chat preferences
+
+Open **Apps** from Tengri’s chat sidebar or choose **Manage apps** from the new tab menu. Search by name
+or public address across chats. **Published** lists public sites. **Saved** lists build registrations grouped
+by entry file. Select a build to view its files, check whether it matches the public version, publish a
+private build or update a site. An earlier saved build can replace a newer publication at the same address.
+
+**Open preview** loads the selected standalone snapshot, even if a different server now owns that port.
+For multi-file builds, **Running** checks the common local server ports on request. Enter another address
+in a new tab. A server address alone cannot identify a saved project.
+
+Unpublish a site before using **Delete app**. Confirming removal deletes the listed saved registrations.
+You can also remove a single inactive build. Source files, shared assets, conversations and running servers
+stay in the workspace. Preparing a new build adds it to the list again.
+
+Open **Settings** in the chat sidebar or press Command-comma or Control-comma in the active window.
+Check your profile and Codex connection, choose how Enter sends messages and toggle the context ring.
+These chat preferences stay in this browser. **Back to app** returns to the draft and tools.
+Use the desktop’s **System Settings** for workspace power, storage and other OS preferences.
 
 ### Use the right pane
 
@@ -138,8 +157,9 @@ its tab. Use the outer **×** to close the pane and its sessions. Hide it from t
 In a checkout with dependencies installed, run `bun run --cwd apps/landing dev:preview`. The local UI
 preview binds to `127.0.0.1:4173`. Pass a different port as the last argument if needed. Wait for the first
 page to compile, then open `4173` in the outer chat's **Preview**. Codex can open it with
-`tengri_preview.show_app`. The general-purpose `inspect_app` tool blocks sockets and writes. For the local
-Tengri desktop, use `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --selector '[aria-label="New conversation"]'`.
+`tengri_preview.show_app`. The development server includes read-only samples in the first desktop response.
+The isolated `inspect_app` browser can render them without a live connection or permission to send writes.
+To save a full PNG locally, run `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --scale 2 --selector '[aria-label="New conversation"]'`.
 This starts an isolated browser, waits for the desktop, and prints a screenshot path, bounds and computed styles.
 Use `--x` and `--y` in place of the selector to check a point at the same viewport size as the comment.
 
@@ -154,7 +174,9 @@ To exercise real chat rendering with local sample history, start
 Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
 Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
 The special route and the three conversations exist only in this development mode. To inspect the
-first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
+The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
+`bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
 
 ## Interactive responses
 
@@ -173,12 +195,24 @@ a bundled outline from [Natural Earth](https://www.naturalearthdata.com/download
 
 ## Model and reasoning selection
 
-The chat defaults to `gpt-6.3-astra` with High reasoning. Its **Model** selector reads the signed-in guest's paginated
-`model/list` catalog. The **Reasoning effort** selector offers the advertised efforts, including Persistent when
-available. The browser saves both settings per agent and sends them on thread creation and every new turn.
+The chat defaults to `gpt-6.3-astra` with High reasoning. Click the model name to choose from the
+signed-in guest's paginated `model/list` catalog. Tengri excludes the retired Luna model. Saved Luna
+preferences return to the chat default. Click the effort label beside the model to adjust the slider.
+Arrow keys move between supported levels. Home and End move to the first and last levels. Use **∞** for
+Persistent when available, or the reset arrow for the selected model's default. The browser saves both settings per agent and sends them on thread creation and every new turn.
 Resuming history does not apply them.
 Changing models resets an incompatible effort to the selected model's default. New conversations keep the settings.
-An active turn keeps its original settings; the selectors become available after it finishes.
+An active turn keeps its original settings. The selectors become available after it finishes.
+
+Hover over or activate the ring beside the model to inspect context usage. It uses the most recent
+`thread/tokenUsage/updated` report for this thread and compares `last.totalTokens` with `modelContextWindow`.
+Until the guest reports both, the meter says no token count is available. Cumulative usage across the
+conversation is a separate measure.
+
+Tengri uses the regular arrow for links and controls, including menus outside the window.
+Keep specialized cursors for text, resizing, dragging and selecting preview targets. The desktop
+uses translucency for navigation, with an opaque reading pane. Turn on Reduce Transparency or
+Increase Contrast in the host operating system to use solid surfaces in browsers that report the preference.
 
 If the catalog fails to load, the chat displays the error with **Retry models** and blocks starting a new turn.
 Every supported guest exposes `model/list`; a missing RPC is a request failure, not a compatibility mode that drops

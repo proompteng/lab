@@ -1,4 +1,11 @@
-import { exchangeSessions } from '../market-hours'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } from './protocol-features'
+import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import { xenonOrders } from './xenon-signals'
+import { xenonEntryWindow } from './xenon-window'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
+import { usesReconciledXenonBaskets } from './protocol-schema'
+import { OrderStatus, OrderType } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
@@ -10,6 +17,7 @@ import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-basel
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { parseUtcMillis } from '../time'
 import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -17,11 +25,20 @@ import { JevContractError } from './contract'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevProfitTargetCrossed } from './profit-target'
 import { JevObservationSchema } from './observation-contract'
-import { type JevManagedPortfolio, JevPortfolioSchema, JevPurpose, jevManagedExitPlan } from './portfolio'
+import {
+  isTerminalJevOrder,
+  type JevManagedPortfolio,
+  JevPortfolioSchema,
+  JevPurpose,
+  jevManagedExitPlan,
+} from './portfolio'
 import type { JevStrategyExitPlan } from './strategy-exit-plan'
 import { JevProtocolSchema } from './protocol'
-import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
+import { isIntradayAlphaExitPlan, isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/constants'
+import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
+import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
+import { computeSnapshotBreadth } from './v55-gates'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -29,12 +46,24 @@ export enum JevExitReason {
   ProtectiveStop = 'PROTECTIVE_STOP',
   ProtectionReleased = 'PROTECTION_RELEASED',
   OppositeBandExit = 'OPPOSITE_BAND_EXIT',
+  RegimeFlipExit = 'REGIME_FLIP_EXIT',
+  XenonRebalance = 'F3_W1B_DROP',
+  XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
+  XenonPhaseClose = 'P2_EXIT',
 }
 
 const TriggerSchema = Schema.Union([
   Schema.Struct({ reason: Schema.Literals([JevExitReason.MaximumHold, JevExitReason.ProtectionReleased]) }),
   Schema.Struct({
-    reason: Schema.Literals([JevExitReason.ProtectiveStop, JevExitReason.ProfitTarget, JevExitReason.OppositeBandExit]),
+    reason: Schema.Literals([
+      JevExitReason.ProtectiveStop,
+      JevExitReason.ProfitTarget,
+      JevExitReason.OppositeBandExit,
+      JevExitReason.RegimeFlipExit,
+      JevExitReason.XenonRebalance,
+      JevExitReason.XenonUnmatchedOpening,
+      JevExitReason.XenonPhaseClose,
+    ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
   }),
@@ -47,6 +76,7 @@ export const JevPositionEvidenceSchema = Schema.Struct({
   portfolio: JevPortfolioSchema,
   observedAt: UtcInstantSchema,
   symbol: Schema.optionalKey(SymbolSchema),
+  maximumHoldExitAt: Schema.optionalKey(UtcInstantSchema),
 })
 export const JevExitEvidenceSchema = Schema.Struct({
   ...JevPositionEvidenceSchema.fields,
@@ -60,7 +90,12 @@ export type JevExitEvidenceMaterial = Omit<JevExitEvidence, 'protocol'> & {
     JevExitEvidence['protocol'],
     'candidateSymbols' | 'maximumHoldingMinutes' | 'maximumQuoteAgeMs'
   > &
-    Partial<Pick<JevExitEvidence['protocol'], 'marketProfiles'>> & { readonly schemaVersion?: string }
+    Partial<
+      Pick<
+        JevExitEvidence['protocol'],
+        'marketProfiles' | 'equityPolicyHash' | 'decisionDelaySeconds' | 'inferenceValidityMs'
+      >
+    > & { readonly schemaVersion?: string }
 }
 
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
@@ -83,6 +118,167 @@ export const jevProtectiveStopCrossed = (
 }
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
   new Date(Date.parse(firstFillAt) + maximumHoldingMinutes * 60_000).toISOString()
+
+const xenonRebalanceMinutes = 30
+
+export const xenonOpeningStartAt = (plan: FundedEntryExitPlan, observedAt: string) => {
+  const { source, sourceStartAt } = plan.levels
+  if (
+    !('setup' in source) ||
+    source.setup !== 'XENON_V2D' ||
+    !(source.tag.startsWith('F3_W1A_') || source.tag.startsWith('F1_')) ||
+    Date.parse(observedAt) >= Date.parse(sourceStartAt) + xenonRebalanceMinutes * jevSignalIntervalMs
+  )
+    return undefined
+  return sourceStartAt
+}
+
+const isolatedOpeningLeg = (portfolio: JevManagedPortfolio, symbol: string, deadlineMs: number) => {
+  const state = portfolio.brokerState
+  if (
+    portfolio.xenonOpeningEntryOnly !== true ||
+    portfolio.exitRequestedAt !== null ||
+    Date.parse(state.positionsObservedAt) < deadlineMs ||
+    Date.parse(state.ordersObservedAt) < deadlineMs ||
+    !portfolio.entryFills.every((fill) => fill.symbol === symbol)
+  )
+    return false
+  const held = state.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+  const position = held[0]
+  if (held.length !== 1 || position?.symbol !== symbol) return false
+  const quantity = BigInt(position.quantityAtoms)
+  // The portfolio decoder binds live protection to the entry plan, intent and exact exit side.
+  const open = state.orders.filter((order) => !isTerminalJevOrder(order.status))
+  if (open.some((order) => order.symbol !== symbol || order.status === OrderStatus.PartiallyFilled)) return false
+  const stops = open.filter((order) => order.orderType === OrderType.StopLimit)
+  return stops.length === 1 && BigInt(stops[0]?.quantityAtoms ?? '0') === (quantity < 0n ? -quantity : quantity)
+}
+
+/** The frozen planner observes zero-based, completed bars and acts at the next minute open. */
+export const xenonExitCheckpoint = (
+  protocol: Partial<JevExitEvidenceMaterial['protocol']>,
+  plan: FundedEntryExitPlan,
+  calendar: MarketHours,
+  sessionDate: string,
+  observedAt: string,
+  portfolio?: JevManagedPortfolio,
+) => {
+  const source = plan.levels.source
+  if (
+    protocol.schemaVersion === undefined ||
+    !isXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+    !('setup' in source) ||
+    source.setup !== 'XENON_V2D' ||
+    isContinuousMarket(calendar)
+  )
+    return undefined
+  const session = regularEquitySessions(calendar).find(({ date }) => date === sessionDate)
+  if (session === undefined || observedAt >= session.closeAt) return undefined
+  const open = Date.parse(session.openAt)
+  const minute = Math.floor((Date.parse(observedAt) - open) / 60_000) - 1
+  if (
+    portfolio !== undefined &&
+    xenonOpeningStartAt(plan, observedAt) === session.openAt &&
+    protocol.decisionDelaySeconds !== undefined &&
+    protocol.inferenceValidityMs !== undefined &&
+    protocol.maximumQuoteAgeMs !== undefined &&
+    usesReconciledXenonBaskets({ ...protocol, schemaVersion: protocol.schemaVersion })
+  ) {
+    const window = xenonEntryWindow(session, { schemaVersion: protocol.schemaVersion }, plan.levels.sourceEndAt)
+    if (window !== null && Date.parse(window.startAt) < open + xenonRebalanceMinutes * jevSignalIntervalMs) {
+      // A final grace observation can still finish inference and submit against its execution quote.
+      const deadline =
+        jevSignalDueAtMs(Date.parse(window.lastRangeEndAt) + jevSignalIntervalMs, {
+          decisionDelaySeconds: protocol.decisionDelaySeconds,
+        }) +
+        protocol.inferenceValidityMs +
+        protocol.maximumQuoteAgeMs
+      if (Date.parse(observedAt) >= deadline && isolatedOpeningLeg(portfolio, plan.levels.symbol, deadline))
+        return JevExitReason.XenonUnmatchedOpening
+    }
+  }
+  if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) return JevExitReason.XenonRebalance
+  const flatten =
+    (Date.parse(session.closeAt) - open) / 60_000 - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
+  if (source.tag.startsWith('P2_') && minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5))
+    return JevExitReason.XenonPhaseClose
+  return undefined
+}
+
+export const jevBasketExitReason = (
+  protocol: JevExitEvidenceMaterial['protocol'],
+  plan: FundedEntryExitPlan,
+  portfolio: JevManagedPortfolio,
+  snapshot: import('../market-data/streaming/snapshot').StrategyMarketSnapshot,
+) =>
+  Result.gen(function* () {
+    const { manifest } = snapshot
+    if (
+      xenonExitCheckpoint(protocol, plan, manifest.calendar, manifest.sessionDate, manifest.observedAt) ===
+      JevExitReason.XenonRebalance
+    ) {
+      if (portfolio.xenonHistory === undefined)
+        return yield* invalid('Xenon rebalance requires the original entry history')
+      const rangeEndAt = new Date(Date.parse(manifest.rangeStartAt) + xenonRebalanceMinutes * 60_000).toISOString()
+      if (
+        manifest.rangeEndAt < rangeEndAt ||
+        !portfolio.entryFills.some((fill) => fill.symbol === plan.levels.symbol && fill.occurredAt < rangeEndAt)
+      )
+        return undefined
+      // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
+      const orders = yield* xenonOrders({
+        snapshot: {
+          manifest: { ...manifest, rangeEndAt },
+          bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),
+        },
+        portfolio,
+        xenonHistory: portfolio.xenonHistory,
+      })
+      return orders.some(
+        (order) =>
+          order.action === 'EXIT' && order.tag === JevExitReason.XenonRebalance && order.symbol === plan.levels.symbol,
+      )
+        ? JevExitReason.XenonRebalance
+        : undefined
+    }
+    if (protocol.schemaVersion === undefined || isIntradayAlphaExitPlan(plan)) return undefined
+    const policy = intradayRegimePolicyForProtocol({ schemaVersion: protocol.schemaVersion })
+    if (policy === undefined) return undefined
+    const breadth = yield* computeSnapshotBreadth({
+      bars: snapshot.bars,
+      allowedSymbols: [...protocol.candidateSymbols].sort(),
+      sessionOpenAt: manifest.rangeStartAt,
+      observedAt: manifest.rangeEndAt,
+      policy,
+    })
+    const flip = yield* evaluateIntradayRegimeFlipExit({
+      side: isShortExitPlan(plan) ? IntradayRegimeSide.Short : IntradayRegimeSide.Long,
+      snapshot: breadth,
+      policy,
+    })
+    return flip.shouldExit ? JevExitReason.RegimeFlipExit : undefined
+  })
+
+const maximumHoldExecutionLeadMs = 30_000
+export const jevMaximumHoldSchedule = (
+  firstFillAt: string,
+  plan: FundedEntryExitPlan,
+  protocol: { readonly schemaVersion?: string },
+): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } => {
+  const maximumHoldDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
+  if (
+    protocol.schemaVersion === undefined ||
+    !hasVerifiedStopProtocol({ schemaVersion: protocol.schemaVersion }) ||
+    (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4' &&
+      plan.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1')
+  )
+    return { maximumHoldDueAt }
+  return {
+    maximumHoldDueAt,
+    maximumHoldExitAt: new Date(Date.parse(maximumHoldDueAt) - maximumHoldExecutionLeadMs).toISOString(),
+  }
+}
+
 export const jevBrokerEvidenceFreshUntilMs = (state: {
   readonly account: { readonly observedAt: string }
   readonly positionsObservedAt: string
@@ -170,9 +366,11 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
     if (portfolio.purpose !== JevPurpose.Manage) return yield* invalid('Exit requires an accounted held position')
     if (
       portfolio.be30Command !== undefined &&
-      (protocol.schemaVersion !== 'bayn.jev.protocol.v47' || portfolio.be30Command.cycleId !== evidence.cycleId)
+      (protocol.schemaVersion === undefined ||
+        !hasCompositeEntryProtocol({ schemaVersion: protocol.schemaVersion }) ||
+        portfolio.be30Command.cycleId !== evidence.cycleId)
     )
-      return yield* invalid('BE30 protection requires the bound v47 cycle')
+      return yield* invalid('BE30 protection requires the bound composite cycle')
     if (portfolio.managedSymbol !== undefined && portfolio.managedSymbol !== evidence.symbol)
       return yield* invalid('Position evidence must manage the exact bound ETF leg')
     const state = portfolio.brokerState
@@ -192,7 +390,8 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
     if (position === undefined || firstFill === undefined)
       return yield* invalid('Exit requires a long position with cost basis and its first fill')
     const market = jevMarketForSymbol(position.symbol)
-    const now = Date.parse(evidence.observedAt)
+    const now = parseUtcMillis(evidence.observedAt)
+    if (now === undefined) return yield* invalid('Exit requires current position evidence for its strategy session')
     const symbolAllowed = alphaPlan
       ? intradayAlphaCandidateSymbols.some((candidate) => candidate === position.symbol)
       : protocol.candidateSymbols.includes(position.symbol)
@@ -206,11 +405,23 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
         state.positionsObservedAt,
         state.ordersObservedAt,
         state.reconciliation.reconciledAt,
-      ].some((at) => Date.parse(at) > now) ||
+      ].some((at) => {
+        const atMs = parseUtcMillis(at)
+        return atMs === undefined || atMs > now
+      }) ||
       now >= jevBrokerEvidenceFreshUntilMs(state)
     )
       return yield* invalid('Exit requires current position evidence for its strategy session')
-    return { portfolio, position, firstFill, entryPlan, now }
+    const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, entryPlan, protocol)
+    if (
+      evidence.maximumHoldExitAt !== undefined &&
+      (evidence.maximumHoldExitAt !== schedule.maximumHoldExitAt ||
+        evidence.observedAt >= schedule.maximumHoldDueAt ||
+        portfolio.exitRequestedAt !== null)
+    )
+      return yield* invalid('The timed exit must match the first fill and the original entry plan')
+    const exitAt = evidence.maximumHoldExitAt ?? schedule.maximumHoldDueAt
+    return { portfolio, position, entryPlan, now, exitAt }
   })
 
 /** A zero width is a real observation: the gap-aware open and prior close remain the bands. */
@@ -248,19 +459,67 @@ export const oppositeAlphaBandCrossed = (
 export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
     const { protocol, trigger } = evidence
-    const { portfolio, position, firstFill, entryPlan, now } = yield* validateJevPositionEvidence(evidence)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
+    if (evidence.maximumHoldExitAt !== undefined && trigger.reason !== JevExitReason.MaximumHold)
+      return yield* invalid('Only a timed exit can carry a holding execution window')
     let commitDeadlineAt = new Date(now + protocol.maximumQuoteAgeMs).toISOString()
     switch (trigger.reason) {
       case JevExitReason.ProtectionReleased:
         if (portfolio.exitRequestedAt === null || portfolio.exitRequestedAt > evidence.observedAt)
           return yield* invalid('Protection release requires a durable exit request or an accounted protective fill')
         break
-      case JevExitReason.MaximumHold:
-        if (now < Date.parse(firstFill.occurredAt) + entryPlan.levels.maximumHoldingMinutes * 60_000)
-          return yield* invalid('Maximum holding time has not elapsed since the actual first fill')
+      case JevExitReason.MaximumHold: {
+        const exitAtMs = parseUtcMillis(exitAt)
+        if (exitAtMs === undefined || now < exitAtMs) return yield* invalid('The entry-bound timed exit is not due')
         break
+      }
+      case JevExitReason.XenonRebalance:
+      case JevExitReason.RegimeFlipExit: {
+        const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
+        const m = snapshot.manifest
+        const market = jevMarketForSymbol(
+          position.symbol,
+          protocol.marketProfiles?.find((profile) => profile.feed === m.feed)?.universeId ?? m.universeId,
+        )
+        const regularSession = isContinuousMarket(m.calendar)
+          ? undefined
+          : regularEquitySessions(m.calendar).find(({ date }) => date === evidence.sessionDate)
+        const minuteEnd = Math.floor(now / 60_000) * 60_000
+        const expectedSymbols = [...protocol.candidateSymbols].sort()
+        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
+        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        const rangeEndMs = parseUtcMillis(m.rangeEndAt)
+        const firstFillOccurredMs = firstFill === undefined ? undefined : parseUtcMillis(firstFill.occurredAt)
+        if (
+          firstFill === undefined ||
+          regularSession === undefined ||
+          m.purpose !== IntradaySnapshotPurpose.BreadthRegime ||
+          m.observedAt !== evidence.observedAt ||
+          m.sessionDate !== evidence.sessionDate ||
+          m.feed !== market.feed ||
+          m.delayClass !== market.delayClass ||
+          m.universeId !== market.universeId ||
+          m.universeSymbolHash !== market.universeSymbolHash ||
+          !equal(m.universe, market.universe) ||
+          !equal(m.sourceTopics, market.sourceTopics) ||
+          !equal(m.symbols, expectedSymbols) ||
+          m.rangeStartAt !== regularSession.openAt ||
+          rangeEndMs === undefined ||
+          firstFillOccurredMs === undefined ||
+          rangeEndMs !== minuteEnd ||
+          rangeEndMs <= firstFillOccurredMs ||
+          evidence.observedAt >= regularSession.closeAt
+        )
+          return yield* invalid('Basket exit requires a fresh post-fill full-session IEX breadth snapshot')
+        const reason = yield* jevBasketExitReason(protocol, entryPlan, portfolio, snapshot)
+        if (reason !== trigger.reason)
+          return yield* invalid('The basket exit decision does not reproduce for this held symbol')
+        break
+      }
       case JevExitReason.ProtectiveStop:
       case JevExitReason.ProfitTarget:
+      case JevExitReason.XenonPhaseClose:
+      case JevExitReason.XenonUnmatchedOpening:
       case JevExitReason.OppositeBandExit: {
         const short = isShortExitPlan(entryPlan)
         const { bid, ask, quote, snapshot } = yield* verifiedPositionQuote(
@@ -274,13 +533,22 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         )
         const exitPrice = short ? ask : bid
         const crossed =
-          trigger.reason === JevExitReason.ProtectiveStop
-            ? jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio)
-            : trigger.reason === JevExitReason.OppositeBandExit
-              ? portfolio.managedSymbol === position.symbol &&
-                isIntradayAlphaExitPlan(entryPlan) &&
-                (yield* oppositeAlphaBandCrossed(snapshot, entryPlan))
-              : yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol)
+          trigger.reason === JevExitReason.XenonPhaseClose || trigger.reason === JevExitReason.XenonUnmatchedOpening
+            ? xenonExitCheckpoint(
+                protocol,
+                entryPlan,
+                snapshot.manifest.calendar,
+                evidence.sessionDate,
+                evidence.observedAt,
+                portfolio,
+              ) === trigger.reason
+            : trigger.reason === JevExitReason.ProtectiveStop
+              ? jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio)
+              : trigger.reason === JevExitReason.OppositeBandExit
+                ? portfolio.managedSymbol === position.symbol &&
+                  isIntradayAlphaExitPlan(entryPlan) &&
+                  (yield* oppositeAlphaBandCrossed(snapshot, entryPlan))
+                : yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol)
         if (!crossed) return yield* invalid('The verified bid has not crossed its entry-bound exit threshold')
         commitDeadlineAt = new Date(Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs).toISOString()
         break

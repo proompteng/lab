@@ -27,10 +27,10 @@ const transport = (
 
 describe('broker observation HTTP budget', () => {
   test.each([
-    { remaining: 55, allowed: true },
-    { remaining: 54, allowed: false },
+    { remaining: 57, allowed: true },
+    { remaining: 56, allowed: false },
   ])(
-    'reserves four protective reads while charging unattested responses ($remaining)',
+    'reserves up to six protective reads while charging unattested responses ($remaining)',
     async ({ remaining, allowed }) =>
       run(
         Effect.gen(function* () {
@@ -412,5 +412,128 @@ describe('broker observation HTTP budget', () => {
     const backoffUntil = brokerReadBackoffUntil(response, now)
     expect(backoffUntil).toBe(expected)
     if (backoffUntil > 0) expect(Schema.is(UtcInstantSchema)(utcInstantFromEpochMillis(backoffUntil))).toBe(true)
+  })
+
+  test('replaces headroom on quota rollover instead of pinning stale low remaining from an older reset window', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(55_000)
+        const budget = yield* makeBrokerObservationBudget
+        let call = 0
+        const source = transport(() => {
+          call += 1
+          if (call === 1) {
+            // Low remaining near end of window 60s -> denies protection reads (52 - 4 = 48 < 50).
+            return {
+              headers: {
+                'x-ratelimit-limit': '200',
+                'x-ratelimit-remaining': '52',
+                'x-ratelimit-reset': '60',
+              },
+            }
+          }
+          if (call === 2) {
+            // Rolled over into fresh window 120s with remaining=199 -> MUST replace headroom!
+            return {
+              headers: {
+                'x-ratelimit-limit': '200',
+                'x-ratelimit-remaining': '199',
+                'x-ratelimit-reset': '120',
+              },
+            }
+          }
+          // Out-of-order late response from older window 60s MUST NOT clobber newer window 120s.
+          return {
+            headers: {
+              'x-ratelimit-limit': '200',
+              'x-ratelimit-remaining': '51',
+              'x-ratelimit-reset': '60',
+            },
+          }
+        })
+        const client = budget.decorate(source.client)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        expect(yield* budget.protectionReadAllowance).toBeUndefined()
+        yield* TestClock.setTime(61_000)
+        yield* client.get(url)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 600 })
+        yield* client.get(url)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 600 })
+      }),
+    )
+  })
+
+  test('ignores out-of-order in-flight responses from a prior windowId after a fresh window opens', async () => {
+    await run(
+      Effect.gen(function* () {
+        const budget = yield* makeBrokerObservationBudget
+        const releaseStale = Promise.withResolvers<void>()
+        let attempt = 0
+        const client = budget.decorate(
+          HttpClient.make((request) =>
+            Effect.gen(function* () {
+              attempt += 1
+              if (attempt === 1) {
+                // Slow in-flight request from window 1 that returns late with 429 + remaining=0!
+                yield* Effect.promise(() => releaseStale.promise)
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response('{}', {
+                    status: 429,
+                    headers: { 'x-ratelimit-limit': '200', 'x-ratelimit-remaining': '0', 'retry-after': '60' },
+                  }),
+                )
+              }
+              return HttpClientResponse.fromWeb(
+                request,
+                new Response('{}', {
+                  status: 200,
+                  headers: {
+                    'x-ratelimit-limit': '200',
+                    'x-ratelimit-remaining': '195',
+                    'x-ratelimit-reset': '120',
+                  },
+                }),
+              )
+            }),
+          ),
+        )
+        yield* budget.beginCapture
+        const staleInFlight = yield* client.get(url).pipe(Effect.forkChild({ startImmediately: true }))
+        // Advance past request pacing cost and open a fresh capture window (advances windowId!).
+        yield* TestClock.adjust(1_000)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 600 })
+        // Now release the stale window-1 429 response; it must NOT pollute window 2!
+        releaseStale.resolve()
+        yield* Fiber.join(staleInFlight)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 600 })
+        expect(yield* budget.nextPollNotBeforeMs).toBe(1_600)
+      }),
+    )
+  })
+
+  test('observeExternal propagates probeProtection HTTP 429 backoff into shared quota budget', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(10_000)
+        const budget = yield* makeBrokerObservationBudget
+        const source = transport(() => ({
+          headers: { 'x-ratelimit-limit': '200', 'x-ratelimit-remaining': '190', 'x-ratelimit-reset': '70' },
+        }))
+        yield* budget.beginCapture
+        yield* budget.decorate(source.client).get(url)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 70_000, requestCostMs: 600 })
+        const response429 = HttpClientResponse.fromWeb(
+          HttpClientRequest.get(url),
+          new Response('{}', { status: 429, headers: { 'retry-after': '45' } }),
+        )
+        yield* budget.observeExternal(response429)
+        expect(yield* budget.protectionReadAllowance).toBeUndefined()
+        expect(yield* budget.nextPollNotBeforeMs).toBe(55_000)
+      }),
+    )
   })
 })

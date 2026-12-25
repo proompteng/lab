@@ -22,6 +22,7 @@ export enum DecisionReadinessReason {
   SnapshotStale = 'SNAPSHOT_STALE',
   ArchiveWatermark = 'ARCHIVE_WATERMARK',
   NoEligibleCandidate = 'NO_ELIGIBLE_CANDIDATE',
+  EntryWindowClosed = 'ENTRY_WINDOW_CLOSED',
   SignalWindowObserved = 'SIGNAL_WINDOW_OBSERVED',
 }
 
@@ -136,6 +137,7 @@ export type CycleWaitReason = typeof CycleWaitReasonSchema.Type
 export type CycleWaitingDetails = {
   readonly protectionReleaseCycleId?: string
   readonly maximumHoldDueAt?: string
+  readonly maximumHoldExitAt?: string
   readonly maximumHoldEvaluatedAt?: string
   readonly positionHold?: JevPositionHold
   readonly entryAbstention?: ProtectedEntryTarget

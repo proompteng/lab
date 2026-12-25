@@ -19,6 +19,9 @@ pub(crate) async fn scopes(
     let mut candidates = Vec::new();
     for workspace in &registry::configured()?.workspaces {
         for entry in &workspace.resources {
+            if !catalog.resource(&entry.kind)?.workspace_scoped {
+                continue;
+            }
             let resource = proto::PlatformResource {
                 kind: entry.kind.clone(),
                 id: entry.id.clone(),

@@ -10,7 +10,7 @@ import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { decideEntryAblation } from '../jev/entry-ablation'
 import { makeInferenceCostReport, InferenceStage } from '../inference-costs'
-import { inferenceExpenseRateCard } from '../inference-expense'
+import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { acquireInferenceExpenseSnapshot } from '../inference-costs-postgres'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { entryCompletionFixture, stagedCheckpointFixture } from '../jev/entry-inference.test-support'
@@ -208,14 +208,7 @@ describeJevBatchPostgres((postgres) => {
           fixture.snapshot.manifest.sessionDate,
         ).pipe(Effect.flatMap(({ verify }) => verify))
         const costs = yield* Effect.fromResult(
-          makeInferenceCostReport(snapshot.evidence, {
-            ...inferenceExpenseRateCard,
-            rates: inferenceExpenseRateCard.rates.map((rate) => ({
-              ...rate,
-              effectiveFrom: '1970-01-01T00:00:00.000Z',
-              effectiveUntil: '2100-01-01T00:00:00.000Z',
-            })),
-          }),
+          makeInferenceCostReport(snapshot.evidence, backdatedInferenceExpenseRateCard),
         )
         expect(costs.requestCount).toBe(inferences.length)
         expect(costs.meteredRequestCount).toBe(chartCalls)

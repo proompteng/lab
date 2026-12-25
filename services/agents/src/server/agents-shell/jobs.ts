@@ -33,6 +33,7 @@ type JobIdentity = {
   commandHash: string
   cwd: string
   startedAt: string
+  deadlineAt: string
   stdout: OutputTail
   stderr: OutputTail
   outputCaptureError: string | null
@@ -282,6 +283,7 @@ export const jobMetadata = (job: ShellJob) => {
     commandHash: job.commandHash,
     cwd: job.cwd,
     startedAt: job.startedAt,
+    deadlineAt: job.deadlineAt,
     stdoutBytes: job.stdout.totalBytes,
     stderrBytes: job.stderr.totalBytes,
     stdoutRetentionStartByte: job.stdout.totalBytes - job.stdout.length,

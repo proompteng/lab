@@ -79,16 +79,6 @@ def noiseAreaEntryShares (budget weight totalWeight remaining reservePrice : Nat
   if totalWeight = 0 ∨ reservePrice = 0 then 0
   else min ((budget * weight) / totalWeight) remaining / reservePrice
 
-/-- Exact cross-multiplied deadband threshold matching `src/strategy/macro-etf-core/planner.ts`:
-    `max(buyDrift, sellDrift) * bpsScale >= equity * weightScale * deadbandBps`. -/
-def macroEtfRebalanceDue
-    (buyDrift sellDrift equity weightScale deadbandBps bpsScale : Nat) : Bool :=
-  decide (equity * weightScale * deadbandBps ≤ max buyDrift sellDrift * bpsScale)
-
-/-- Residual SHY carry weight ensuring allocated risky sleeves + SHY fill 100% of capital. -/
-def macroEtfShyResidual (riskyWeightSum scale : Nat) : Nat :=
-  if riskyWeightSum ≤ scale then scale - riskyWeightSum else 0
-
 /-- Signed exposure-reducing close admission matching `src/execution/protection-close-basis.ts`. -/
 def signedCloseReducesExposure (inventory : Int) (side : String) (quantity : Int) : Bool :=
   decide (
@@ -144,24 +134,6 @@ theorem noise_area_reserved_gross_respects_budget
     constructor
     · exact Nat.le_trans hdiv (Nat.min_le_right _ _)
     · exact Nat.le_trans hdiv (Nat.min_le_left _ _)
-
-/-- Zero drift never triggers a macro-ETF rebalance when equity, weightScale, and deadband are positive. -/
-theorem macro_zero_drift_never_rebalances
-    (equity weightScale deadbandBps bpsScale : Nat)
-    (heq : 0 < equity) (hw : 0 < weightScale) (hdb : 0 < deadbandBps) :
-    macroEtfRebalanceDue 0 0 equity weightScale deadbandBps bpsScale = false := by
-  unfold macroEtfRebalanceDue
-  have hpos : 0 < equity * weightScale * deadbandBps :=
-    Nat.mul_pos (Nat.mul_pos heq hw) hdb
-  simp [Nat.not_le_of_lt hpos]
-
-/-- Adding SHY residual carry conserves total portfolio allocation at exactly `scale`. -/
-theorem macro_shy_carry_sums_to_scale (riskyWeightSum scale : Nat) (hle : riskyWeightSum ≤ scale) :
-    riskyWeightSum + macroEtfShyResidual riskyWeightSum scale = scale := by
-  unfold macroEtfShyResidual
-  split
-  · omega
-  · contradiction
 
 /-- **Signed Position-Reduction Invariant**:
     Every accepted protection close strictly reduces absolute inventory exposure and never flips sign. -/

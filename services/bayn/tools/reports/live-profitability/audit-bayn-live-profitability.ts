@@ -9,7 +9,10 @@ import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { AuditInput, MarketEvidence } from '@/tools/reports/live-profitability/evidence'
 import { renderAuditJson, renderAuditMarkdown } from '@/tools/reports/live-profitability/render'
-import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import {
+  auditRuntimeIssue,
+  readProfitability,
+} from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 
 const usage =
   'Usage: node services/bayn/dist/research/audit-bayn-live-profitability.js (--session YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD) (--broker-environment <sandbox|live> | --fixture path) [--format markdown|json] [--market-evidence path]'
@@ -153,14 +156,8 @@ export const runAudit = (args: readonly string[]) =>
   Effect.gen(function* () {
     const options = yield* Effect.fromResult(parseAuditArguments(args))
     if (options.kind === 'help') return yield* Console.log(usage)
-    if (
-      options.source.kind === 'postgres' &&
-      (process.versions['bun'] !== undefined || process.config.variables['node_shared_zlib'] !== true)
-    )
-      return yield* new AuditUsageError({
-        message:
-          'Run the database audit with Bayn’s pinned Nix Node and shared zlib to verify production chart receipts.',
-      })
+    if (options.source.kind === 'postgres' && auditRuntimeIssue !== null)
+      return yield* new AuditUsageError({ message: auditRuntimeIssue })
     const fs = yield* FileSystem.FileSystem
     const input =
       options.source.kind === 'postgres'

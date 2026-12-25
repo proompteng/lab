@@ -12,8 +12,9 @@ describe('Auto Ontology MCP config', () => {
     expect(gateway.upstream.url.href).toBe('http://frontend.auto-ontology.svc.cluster.local:3000/')
     expect(gateway.port).toBe(8080)
     expect(gateway.upstream.timeoutMs).toBe(10_000)
-    expect(gateway.upstream.chatTimeoutMs).toBe(45_000)
-    expect(bridge.timeoutMs).toBe(55_000)
+    expect(gateway.upstream.chatTimeoutMs).toBe(90_000)
+    expect(gateway.upstream.modelConcurrency).toBe(1)
+    expect(bridge.timeoutMs).toBe(105_000)
     expect(gateway.upstream.chatTimeoutMs).toBeLessThan(bridge.timeoutMs)
     expect(bridge.gatewayUrl.pathname).toBe('/mcp')
   })
@@ -34,14 +35,23 @@ describe('Auto Ontology MCP config', () => {
     expect(() => resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_API_URL: url })).toThrow()
   })
 
-  it('validates bounded timeouts and byte limits', () => {
+  it('validates bounded timeouts, concurrency, and byte limits', () => {
     expect(
-      resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: '60000' }).upstream.chatTimeoutMs,
-    ).toBe(60_000)
-    expect(() => resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: '60001' })).toThrow()
+      resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: '120000' }).upstream
+        .chatTimeoutMs,
+    ).toBe(120_000)
+    expect(() => resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: '120001' })).toThrow()
+    expect(
+      resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_MODEL_CONCURRENCY: '2' }).upstream
+        .modelConcurrency,
+    ).toBe(2)
+    expect(() => resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_MODEL_CONCURRENCY: '5' })).toThrow()
     expect(() => resolveAutoOntologyGatewayConfig({ ...token, AUTO_ONTOLOGY_MCP_MAX_REQUEST_BYTES: '0' })).toThrow()
     expect(
-      resolveAutoOntologyBridgeConfig({ ...projection, AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS: '65000' }).timeoutMs,
-    ).toBe(65_000)
+      resolveAutoOntologyBridgeConfig({ ...projection, AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS: '135000' }).timeoutMs,
+    ).toBe(135_000)
+    expect(() =>
+      resolveAutoOntologyBridgeConfig({ ...projection, AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS: '135001' }),
+    ).toThrow()
   })
 })

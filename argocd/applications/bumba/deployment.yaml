@@ -135,8 +135,9 @@ spec:
               value: /workspace/.bun-install-cache
             - name: BUMBA_HEALTH_PORT
               value: "3001"
+            # Drain covered events in bounded pages; the dispatch cap still limits new work.
             - name: BUMBA_GITHUB_EVENT_BATCH_SIZE
-              value: "20"
+              value: "200"
             - name: BUMBA_GITHUB_EVENT_MAX_DISPATCH_EVENTS_PER_TICK
               value: "2"
             - name: BUMBA_GITHUB_EVENT_POLL_INTERVAL_MS
@@ -199,7 +200,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "32"
+              value: "1"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE
