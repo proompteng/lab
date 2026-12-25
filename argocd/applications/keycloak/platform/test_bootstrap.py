@@ -73,6 +73,14 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertIn("*.chatgpt.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.oaistatic.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.claude.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.opencode.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("127.0.0.1", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("localhost", cfg["cimd-allow-permitted-domains"])
+
+        cond_cfg = policy["conditions"][0]["configuration"]
+        self.assertIn("*.opencode.ai", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertNotIn("127.0.0.1", cond_cfg["client-id-uri-allow-permitted-domains"])
+        self.assertNotIn("localhost", cond_cfg["client-id-uri-allow-permitted-domains"])
 
         pkce_exec = next(e for e in profile["executors"] if e["executor"] == "pkce-enforcer")
         self.assertTrue(pkce_exec["configuration"]["auto-configure"])
