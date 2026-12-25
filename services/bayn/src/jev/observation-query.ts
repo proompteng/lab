@@ -1,8 +1,8 @@
 import { equityFeatureSegmentStartMs } from '../equity-hours'
 import { jevMarketForSymbol, jevBenchmarkSymbol } from './markets'
-import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
+import { exchangeSessions, isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV55OrNewer } from './protocol-features'
 import { IntradayBenchmarkEvidencePolicy, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { utcInstantFromEpochMillis } from '../time'
 import type { JevProtocol } from './protocol'
@@ -46,18 +46,25 @@ export const makeJevEntryQuery = (input: {
       ?.universeId,
   )
   const rangeEndMs = jevSignalWindowEndMs(input.observedAtMs, protocol)
+  const regularSession =
+    isJevProtocolV55OrNewer(protocol) && !isContinuousMarket(input.calendar)
+      ? regularEquitySessions(input.calendar).find((entry) => entry.date === input.sessionDate)
+      : undefined
   return {
     sessionDate: input.sessionDate,
     calendar: input.calendar,
     observedAt: utcInstantFromEpochMillis(input.observedAtMs),
-    rangeStartAt: utcInstantFromEpochMillis(
-      jevHistoryStartMs(
-        input.calendar,
-        input.sessionDate,
-        rangeEndMs,
-        isContinuousMarket(input.calendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
-      ),
-    ),
+    rangeStartAt:
+      regularSession !== undefined
+        ? regularSession.openAt
+        : utcInstantFromEpochMillis(
+            jevHistoryStartMs(
+              input.calendar,
+              input.sessionDate,
+              rangeEndMs,
+              isContinuousMarket(input.calendar) ? protocol.lookbackMinutes.crypto : protocol.lookbackMinutes.equity,
+            ),
+          ),
     rangeEndAt: utcInstantFromEpochMillis(rangeEndMs),
     universeId: market.universeId,
     universeSymbolHash: market.universeSymbolHash,

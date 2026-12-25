@@ -5,11 +5,13 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 
 import {
   AuthVerifier,
-  anonymousAuthContext,
   bearerTokenFromRequest,
+  buildBearerChallenge,
   logOAuthFailure,
   oauthProtectedResourceMetadata,
+  protectedResourceMetadataPath,
   withNormalizedMcpAcceptHeader,
+  type AuthContext,
 } from './auth'
 import { PROTECTED_RESOURCE_PATH } from './constants'
 import { defaultAgentsShellConfigFromEnv, type AgentsShellConfig } from './config'
@@ -28,9 +30,14 @@ const jsonResponse = (payload: unknown, init: ResponseInit = {}) =>
 type HttpRequestPhase = 'routing' | 'authorization' | 'connect' | 'transport' | 'close'
 type HttpRequestEvent = { event: 'started' | 'phase' | 'aborted' | 'failed' } | { event: 'completed'; status: number }
 
-const observeAgentsShellRequest = (request: Request, startedAt: number, requestId: string) => {
+const observeAgentsShellRequest = (
+  request: Request,
+  startedAt: number,
+  requestId: string,
+  isProtectedResourcePath: (pathname: string) => boolean,
+) => {
   const { pathname } = new URL(request.url)
-  const observed = pathname === '/mcp' || pathname === PROTECTED_RESOURCE_PATH
+  const observed = pathname === '/mcp' || isProtectedResourcePath(pathname)
   const method = ['GET', 'POST', 'DELETE', 'HEAD', 'OPTIONS', 'PUT', 'PATCH'].includes(request.method)
     ? request.method
     : 'OTHER'
@@ -68,6 +75,8 @@ const observeAgentsShellRequest = (request: Request, startedAt: number, requestI
 
 export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runner = new AgentsShellRunner(config)) => {
   const verifier = new AuthVerifier(config)
+  const prmPath = protectedResourceMetadataPath(config.resource)
+  const isProtectedResourcePath = (pathname: string) => pathname === PROTECTED_RESOURCE_PATH || pathname === prmPath
 
   const handleMcp = async (
     request: Request,
@@ -76,17 +85,37 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
   ): Promise<Response> => {
     observation.phase('authorization')
     const token = bearerTokenFromRequest(request)
-    let auth = anonymousAuthContext()
-    if (token) {
-      try {
-        auth = await verifier.verify(token)
-      } catch (error) {
-        logOAuthFailure(request, requestId, token, error)
-        auth = anonymousAuthContext({
-          error: 'invalid_token',
-          description: 'The access token is invalid or expired.',
-        })
-      }
+    if (!token) {
+      return jsonResponse(
+        { error: 'unauthorized', error_description: 'Bearer token required.' },
+        {
+          status: 401,
+          headers: {
+            'www-authenticate': buildBearerChallenge(config),
+            'cache-control': 'no-store',
+          },
+        },
+      )
+    }
+    let auth: AuthContext
+    try {
+      auth = await verifier.verify(token)
+    } catch (error) {
+      logOAuthFailure(request, requestId, token, error)
+      return jsonResponse(
+        { error: 'invalid_token', error_description: 'The access token is invalid or expired.' },
+        {
+          status: 401,
+          headers: {
+            'www-authenticate': buildBearerChallenge(
+              config,
+              'invalid_token',
+              'The access token is invalid or expired.',
+            ),
+            'cache-control': 'no-store',
+          },
+        },
+      )
     }
 
     const server = createAgentsShellServer(config, runner, auth, requestId)
@@ -119,7 +148,7 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
   return async (request: Request): Promise<Response> => {
     const startedAt = Date.now()
     const requestId = randomUUID()
-    const observation = observeAgentsShellRequest(request, startedAt, requestId)
+    const observation = observeAgentsShellRequest(request, startedAt, requestId, isProtectedResourcePath)
     const { pathname } = new URL(request.url)
     let response: Response
 
@@ -134,8 +163,22 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
           workspaceRoot: resolve(config.workspaceRoot),
           runningJobs: runner.runningJobs().length,
         })
-      } else if (pathname === PROTECTED_RESOURCE_PATH && request.method === 'GET') {
-        response = jsonResponse(oauthProtectedResourceMetadata(config))
+      } else if (isProtectedResourcePath(pathname) && request.method === 'OPTIONS') {
+        response = new Response(null, {
+          status: 204,
+          headers: {
+            'access-control-allow-origin': '*',
+            'access-control-allow-methods': 'GET, OPTIONS',
+            'access-control-allow-headers': 'Authorization, Content-Type',
+          },
+        })
+      } else if (isProtectedResourcePath(pathname) && request.method === 'GET') {
+        response = jsonResponse(oauthProtectedResourceMetadata(config), {
+          headers: {
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+          },
+        })
       } else if (pathname === '/mcp' && ['DELETE', 'GET', 'POST'].includes(request.method)) {
         response = await handleMcp(request, requestId, observation)
       } else if (pathname === '/mcp') {
@@ -144,7 +187,7 @@ export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runne
         response = new Response('Not Found', { status: 404 })
       }
 
-      if (pathname === '/mcp' || pathname === PROTECTED_RESOURCE_PATH) {
+      if (pathname === '/mcp' || isProtectedResourcePath(pathname)) {
         const headers = new Headers(response.headers)
         headers.set('x-agents-shell-request-id', requestId)
         response = new Response(response.body, {

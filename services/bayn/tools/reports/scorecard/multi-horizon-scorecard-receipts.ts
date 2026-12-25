@@ -4,20 +4,19 @@ import { OrderSide, OrderStatus } from '@/src/execution/contracts'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema as Count,
-  PositiveFiniteSchema,
   Sha256Schema,
   SignalRowSymbolSchema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
   UtcSourceTimestampSchema as At,
 } from '@/src/schemas'
-import { AuditEntrySleeve } from '@/tools/reports/live-profitability/evidence'
-import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { Account, Bar, Orders, Positions, Side } from '@/tools/macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { etfs, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
-import { RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
+import {
+  AuditEntrySleeve,
+  EntrySkipReasonSchema,
+  XenonEntryTagSchema,
+} from '@/tools/reports/live-profitability/evidence'
 
+export const AccountId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/))
 export const Micros = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9]\d{0,39})$/))
 export const UnsignedMicros = Schema.String.check(Schema.isPattern(/^(?:0|[1-9]\d{0,39})$/))
 const Decimal = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/))
@@ -93,6 +92,141 @@ const Position = Schema.Struct({
   lastBrokerQuantity: Schema.NullOr(Decimal),
   eodUnrealizedMicros: money,
 })
+const LatencyMs = Schema.NullOr(Finite.check(Schema.isGreaterThanOrEqualTo(0)))
+const LatencySummary = Schema.Struct({
+  samples: Count,
+  medianMs: LatencyMs,
+  p95Ms: LatencyMs,
+  maxMs: LatencyMs,
+})
+const EntryLatencies = Schema.Struct({
+  barCloseToDecisionMs: LatencyMs,
+  decisionToSubmitMs: LatencyMs,
+  submitToAckMs: LatencyMs,
+  ackToFirstFillMs: LatencyMs,
+  fillToProtectionAckMs: LatencyMs,
+  barCloseToFirstFillMs: LatencyMs,
+})
+const ExecutionLatencySummary = Schema.Struct({
+  barCloseToDecisionMs: LatencySummary,
+  decisionToSubmitMs: LatencySummary,
+  submitToAckMs: LatencySummary,
+  ackToFirstFillMs: LatencySummary,
+  fillToProtectionAckMs: LatencySummary,
+  barCloseToFirstFillMs: LatencySummary,
+})
+const SkipLeg = Schema.Struct({
+  id: Id,
+  sleeve: AuditEntrySleeve,
+  symbol: SymbolSchema,
+  side: Schema.Enum(OrderSide),
+  xenonTag: Schema.NullOr(XenonEntryTagSchema),
+  reason: EntrySkipReasonSchema,
+  stage: Schema.Literals(['PRE_SUBMIT', 'POST_SUBMIT']),
+  plannedNotionalMicros: Schema.NullOr(UnsignedMicros),
+  barCloseAt: Schema.NullOr(At),
+  decidedAt: Schema.NullOr(At),
+  detail: Schema.NullOr(Id),
+})
+const SkipAttribution = Schema.Struct({
+  totalSkipped: Count,
+  byReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  byTagAndReason: Schema.Array(
+    Schema.Struct({
+      tag: Schema.NullOr(XenonEntryTagSchema),
+      reason: EntrySkipReasonSchema,
+      count: Count,
+      plannedNotionalMicros: UnsignedMicros,
+    }),
+  ),
+  legs: Schema.Array(SkipLeg),
+})
+
+const XenonPhaseSummary = Schema.Struct({
+  entries: Count,
+  uniqueSignals: Count,
+  filledEntries: Count,
+  canceledZeroFillEntries: Count,
+  expiredZeroFillEntries: Count,
+  rejectedEntries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  tradedNotionalMicros: UnsignedMicros,
+})
+const XenonOpeningPhaseSummary = Schema.Struct({
+  ...XenonPhaseSummary.fields,
+  unhedgedOpeningLegs: symbols,
+})
+const XenonJevFilterSummary = Schema.Struct({
+  rawEvaluations: Count,
+  uniqueEvaluations: Count,
+  byDecisionStatus: Schema.Struct({
+    PLANNED: Count,
+    BLOCKED: Count,
+    NO_TRADE: Count,
+  }),
+  byPhase: Schema.Struct({
+    openingBasket: Count,
+    morningOverlay: Count,
+    rolling: Count,
+  }),
+  usableAnswers: Count,
+  unusableAnswers: Count,
+  activePolicy: Schema.Literals(['VETO_ONLY', 'CONVICTION', 'MIXED']),
+  activeAdmitted: Count,
+  activeRejected: Count,
+  activeRejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  counterfactualConvictionAdmitted: Count,
+  counterfactualConvictionRejected: Count,
+  counterfactualConvictionRejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  basketDropped: Count,
+  basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+})
+const XenonAttributionSummary = Schema.Struct({
+  byPhase: Schema.Struct({
+    openingBasket: XenonOpeningPhaseSummary,
+    morningOverlay: XenonPhaseSummary,
+    rolling: XenonPhaseSummary,
+  }),
+  concentration: Schema.Struct({
+    symbolsWithFills: Count,
+    topSymbol: Schema.NullOr(SymbolSchema),
+    topSymbolGrossMicros: money,
+    topSymbolShareOfGross: bps,
+    grossExcludingTopSymbolMicros: money,
+    netExcludingTopSymbolMicros: money,
+  }),
+  fees: Schema.Struct({
+    directFeesMicros: UnsignedMicros,
+    unallocatedPostedFeesMicros: Micros,
+    pendingFees: Count,
+    subScopeNetExcludesUnallocatedFees: Bool,
+    feeSettlementStatus: Schema.Literals(['PENDING', 'UNSETTLED_EOD', 'SETTLED_NO_POSTED_FEES', 'SETTLED_POSTED_FEES']),
+    modeledSessionDateFeesMicros: money,
+    modeledResumedTaf2027FeesMicros: money,
+    grossMinusModeled2027FeesMicros: money,
+  }),
+  jevFilter: Schema.NullOr(XenonJevFilterSummary),
+  cancellations: Schema.Struct({
+    submittedEntryOrders: Count,
+    filledEntryOrders: Count,
+    canceledZeroFillEntryOrders: Count,
+    expiredZeroFillEntryOrders: Count,
+    rejectedEntryOrders: Count,
+    bySymbol: Schema.Array(
+      Schema.Struct({
+        symbol: SymbolSchema,
+        submitted: Count,
+        filled: Count,
+        canceledZeroFill: Count,
+        expiredZeroFill: Count,
+        rejected: Count,
+      }),
+    ),
+  }),
+})
+
 const Entry = Schema.Struct({
   id: Id,
   sleeve: AuditEntrySleeve,
@@ -101,7 +235,13 @@ const Entry = Schema.Struct({
   quantityAtoms: UnsignedMicros,
   signalMicros: price,
   referenceMicros: price,
+  planEntryLimitMicros: Schema.optionalKey(price),
   holdMinutes: Schema.NullOr(Count),
+  xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  barCloseAt: Schema.optionalKey(At),
+  decidedAt: Schema.optionalKey(At),
+  skipReason: Schema.optionalKey(EntrySkipReasonSchema),
+  latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
   filledQuantityAtoms: UnsignedMicros,
   fullyFilled: Bool,
@@ -174,6 +314,10 @@ const AuditSession = Schema.Struct({
   }),
   bySleeve: Schema.Array(Schema.Struct({ sleeve, ...metrics })),
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...metrics })),
+  byTag: Schema.optionalKey(Schema.Array(Schema.Struct({ tag: XenonEntryTagSchema, ...metrics }))),
+  skipAttribution: Schema.optionalKey(SkipAttribution),
+  executionLatency: Schema.optionalKey(ExecutionLatencySummary),
+  xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,
@@ -242,238 +386,6 @@ export const AuditReceipt = Schema.Struct({
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type
-
-const uniqueSymbols = (rows: readonly { readonly symbol: string }[]) =>
-  new Set(rows.map(({ symbol }) => symbol)).size === rows.length
-const canaryVector = (range: typeof Finite) =>
-  Schema.Array(Schema.Struct({ symbol: Schema.Literals(etfs), value: range })).check(
-    Schema.makeFilter((rows) => rows.length === etfs.length && uniqueSymbols(rows), {
-      expected: 'complete unique canary strategy symbol vector',
-    }),
-  )
-const coreTargets = Schema.Array(Schema.Struct({ symbol: Schema.Literals(universe), weight: Weight })).check(
-  Schema.makeFilter((rows) => rows.length === universe.length && uniqueSymbols(rows), {
-    expected: 'complete unique macro ETF core targets',
-  }),
-)
-const canaryTargets = Schema.Array(Schema.Struct({ symbol: Schema.Literals(etfs), weight: Weight })).check(
-  Schema.makeFilter((rows) => rows.length === etfs.length && uniqueSymbols(rows), {
-    expected: 'complete unique macro canary targets',
-  }),
-)
-const LimitPrice = Schema.String.check(
-  Schema.isPattern(/^(?:0|[1-9]\d{0,9})\.\d{2}$/),
-  Schema.makeFilter((value) => Number(value) > 0),
-)
-const Order = Schema.Struct({
-  request: Schema.Struct({
-    symbol: SymbolSchema,
-    side: Schema.Enum(Side),
-    qty: Schema.String.check(Schema.isPattern(/^[1-9]\d{0,15}$/)),
-    type: Schema.Literal('limit'),
-    time_in_force: Schema.Enum(TimeInForce),
-    limit_price: LimitPrice,
-    extended_hours: Schema.Literal(false),
-    client_order_id: Id,
-  }),
-  referenceNotionalMicros: Count,
-  limitNotionalCents: Count,
-})
-
-const common = {
-  broker: Schema.Literal('alpaca-paper'),
-  signalSession: Date,
-  signalCloseAt: At,
-  executionSession: Date,
-  executionOpenAt: At,
-  tif: Schema.Enum(TimeInForce),
-  barSha256: Sha256Schema,
-  rawSizingBars: Schema.Struct({
-    feed: Schema.Literal(Feed.Sip),
-    timeframe: Schema.Literal('1Day'),
-    adjustment: Schema.Literal('raw'),
-    rows: Schema.Array(Schema.Struct({ symbol: SymbolSchema, bar: Bar })),
-  }),
-  reconciliation: Schema.Struct({ account: Account, positions: Positions, openOrders: Orders }),
-  mode: Schema.Enum(Mode),
-  timestamp: At,
-  planSha256: Sha256Schema,
-}
-const commonPlan = {
-  blocked: Schema.NullOr(Id),
-  rebalanceDue: Bool,
-  budgetCents: Count,
-  cashCents: Count,
-  buyingPowerCents: Count,
-  equityCents: Count,
-  managedGrossCents: Count,
-  overnightCapCents: Count,
-  intradayCapCents: Count,
-  maximumProjectedGrossCents: Count,
-  remainingIntradayGrossCents: Count,
-  buyLimitNotionalCents: Count,
-  orders: Schema.Array(Order),
-}
-const signalBars = {
-  feed: Schema.Literal(Feed.Sip),
-  timeframe: Schema.Literal('1Day'),
-  adjustment: Schema.Literal('all'),
-}
-export const CoreReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.macro-etf-core-rebalance-receipt.v1'),
-  ...common,
-  profile: Schema.Enum(RunnerProfile),
-  configuredExclusions: symbols,
-  configuredBudgetCents: Count,
-  signalBars: Schema.Struct({
-    ...signalBars,
-    sessions: Count,
-    snapshotSha256: Sha256Schema,
-    missingCandidates: symbols,
-  }),
-  allocation: Schema.Struct({
-    components: Schema.Array(
-      Schema.Struct({
-        profile: Schema.Enum(Profile),
-        policyHash: Sha256Schema,
-        signal: Schema.NullOr(
-          Schema.Struct({
-            policyHash: Sha256Schema,
-            signalDate: Date,
-            signalCloseAt: Count,
-            executionDate: Date,
-            executionOpenAt: Count,
-            weights: Schema.Array(Weight).check(
-              Schema.isMinLength(universe.length),
-              Schema.isMaxLength(universe.length),
-            ),
-          }),
-        ),
-      }),
-    ),
-    excludedSymbols: symbols,
-    targets: Schema.NullOr(coreTargets),
-  }),
-  plan: Schema.Struct({
-    ...commonPlan,
-    reviewDue: Bool,
-    collarBps: Count,
-    deadbandBps: Count,
-    reservedGrossCents: Count,
-  }),
-})
-export type CoreReceipt = typeof CoreReceipt.Type
-
-enum MacroQuadrant {
-  Goldilocks = 'Goldilocks',
-  Reflation = 'Reflation',
-  Stagflation = 'Stagflation',
-  Deflation = 'Deflation',
-}
-enum CanarySleeve {
-  Canary = 'canary',
-  Trend = 'tsmom',
-  Macro = 'macro',
-}
-const canaryWeights = canaryVector(Weight)
-export const CanaryReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.macro-canary-rebalance-receipt.v1'),
-  ...common,
-  strategyRevision: Schema.Literal(wave5dRevision),
-  signalBars: Schema.Struct({
-    ...signalBars,
-    sessions: Schema.Literal(historyLength),
-    firstSession: Date,
-    macroSeedSessions: Count,
-  }),
-  signals: Schema.Struct({
-    reviewedAt: Date,
-    reviewDue: Bool,
-    canaries: Schema.Array(Schema.Struct({ symbol: SymbolSchema, score: Finite, protective: Bool })),
-    canaryProtection: Weight,
-    tsmomScores: canaryVector(Finite),
-    macro: Schema.Struct({
-      quadrant: Schema.Enum(MacroQuadrant),
-      credit: Finite,
-      inflation: Finite,
-      dollar: Finite,
-      unsmoothedWeights: canaryWeights,
-    }),
-    sleeves: Schema.Array(
-      Schema.Struct({ name: Schema.Enum(CanarySleeve), riskBudget: Weight, weights: canaryWeights }),
-    ),
-    idleShyWeight: Weight,
-    targetWeights: canaryTargets,
-  }),
-  plan: Schema.Struct({
-    ...commonPlan,
-    excludedSymbols: symbols,
-    excludedTargetWeight: Weight,
-    driftBand: Weight,
-    collarBp: Count,
-    sizing: Schema.Array(
-      Schema.Struct({
-        symbol: Schema.Literals(etfs),
-        managed: Bool,
-        referenceMicros: PositiveFiniteSchema,
-        currentWeight: Schema.NullOr(Finite),
-        targetWeight: Weight,
-        outsideBand: Bool,
-      }),
-    ).check(
-      Schema.makeFilter((rows) => rows.length === etfs.length && uniqueSymbols(rows), {
-        expected: 'complete unique macro canary sizing',
-      }),
-    ),
-    otherGrossCents: Count,
-    usedBuyScale: Weight,
-    sellLimitNotionalCents: Count,
-    referenceNotionalMicros: Count,
-    expectedTurnover: Finite,
-    expectedSleeveTurnover: Schema.NullOr(Finite),
-  }),
-})
-export type CanaryReceipt = typeof CanaryReceipt.Type
-
-export const MacroV3Receipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.macro-v3-rebalance-receipt.v1'),
-  ...common,
-  profile: Schema.Literal('V3'),
-  policyHash: Sha256Schema,
-  configuredExclusions: symbols,
-  configuredBudgetCents: Count,
-  signalBars: Schema.Struct({
-    ...signalBars,
-    sessions: Count,
-    snapshotSha256: Sha256Schema,
-    missingCandidates: symbols,
-  }),
-  allocation: Schema.Struct({
-    f4PolicyHash: Sha256Schema,
-    f4SignalSession: Date,
-    f4ReviewDue: Bool,
-    o1ReviewDue: Bool,
-    f4Share: Weight,
-    volatilityScale: Weight,
-    targetVolatility: PositiveFiniteSchema,
-    covarianceSessionsUsed: Count,
-    excludedSymbols: symbols,
-    f4Targets: coreTargets,
-    o1Targets: coreTargets,
-    targets: coreTargets,
-  }),
-  plan: Schema.Struct({
-    ...commonPlan,
-    reviewDue: Bool,
-    collarBps: Count,
-    deadbandBps: Count,
-    reservedGrossCents: Count,
-    referenceNotionalMicros: Count,
-    expectedTurnover: Finite,
-    expectedSleeveTurnover: Schema.NullOr(Finite),
-  }),
-})
-export type MacroV3Receipt = typeof MacroV3Receipt.Type
 
 const NullableId = Schema.NullOr(Id)
 export const ExecutionQualityFillSlippageRow = Schema.Struct({
@@ -586,6 +498,29 @@ export const SipReceipt = Schema.Struct({
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...feedReports, medianSpreadCompressionBps: bps })),
 })
 export type SipReceipt = typeof SipReceipt.Type
+
+export const ShadowChallengerSessionReceipt = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.shadow-challenger-session.v1'),
+  mode: Schema.Literal('shadow'),
+  grantsLiveCapitalAuthority: Schema.Literal(false),
+  challengerId: Id,
+  strategyName: Id,
+  protocolSchemaVersion: NullableId,
+  sessionDate: Date,
+  status: Schema.Literals(['MEASURED', 'NO_FILLS', 'INCOMPLETE']),
+  entries: Count,
+  fills: Count,
+  grossPnlMicros: money,
+  feesMicros: UnsignedMicros,
+  netPnlMicros: money,
+  tradedNotionalMicros: UnsignedMicros,
+  entryFillRate: bps,
+  entryVsSignalMedianBps: bps,
+  entryVsReferenceMedianBps: bps,
+  roundTrip: Distribution,
+  contentHash: Sha256Schema,
+})
+export type ShadowChallengerSessionReceipt = typeof ShadowChallengerSessionReceipt.Type
 
 export const QualificationFile = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-qualification-evidence.v1'),

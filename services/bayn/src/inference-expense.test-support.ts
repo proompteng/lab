@@ -6,7 +6,22 @@ import { JevFailure, type JevRequest } from './jev/contract'
 import { decodeHistoricalJevCostEvidence } from './jev/historical-inference-cost-evidence'
 import { JevResolutionStatus, makeJevResolution } from './jev/resolution'
 import { requestFixture, responseFixture } from './jev/test-support'
-import { verifyInferenceExpenseCoverage, type InferenceExpenseSource } from './inference-expense'
+import {
+  inferenceExpenseRateCard,
+  verifyInferenceExpenseCoverage,
+  type InferenceExpenseSource,
+} from './inference-expense'
+
+export const backdatedInferenceExpenseRateCard = {
+  ...inferenceExpenseRateCard,
+  rates: inferenceExpenseRateCard.rates
+    .filter((rate) => rate.effectiveUntil === '9999-12-31T23:59:59.999Z')
+    .map((rate) => ({
+      ...rate,
+      source: 'Synthetic checkpoint test tariff',
+      effectiveFrom: '1970-01-01T00:00:00.000Z',
+    })),
+}
 
 export const costReportFromEvidence = (evidence: unknown, rates: unknown) =>
   decodeInferenceCostEvidence(evidence).pipe(Result.flatMap((decoded) => makeInferenceCostReport(decoded, rates)))

@@ -8,6 +8,7 @@ import {
 } from '../../schemas'
 import { WebullSymbolSchema } from '../webull-contract'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
+import { parseUtcMillis } from '../../time'
 import {
   decodeWebullCapture,
   WebullCaptureKind,
@@ -16,6 +17,7 @@ import {
 } from './webull-capture'
 import type { KafkaMarketRecord, StreamingUniverse } from './raw-events'
 import type { StreamingProjection } from './projection'
+import { compareCodePoint } from '../../compare'
 
 export const webullMaximumAvailabilityLagMs = 10_000
 const Timestamp = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(253402300799999))
@@ -153,9 +155,11 @@ export const incorporateWebullRecord = (
       : state
   if (capture.kind !== WebullCaptureKind.Bars) return state
   const delivery = Schema.decodeUnknownResult(WebullDeliverySchema)({ record, availableAtMs, sequence: state.sequence })
+  const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
   if (
     Result.isFailure(delivery) ||
-    Date.parse(capture.receipt.receivedAt) > availableAtMs + marketFeatureClockSkewAllowanceMs
+    receivedAtMs === undefined ||
+    receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs
   )
     return reject(state, availableAtMs, 'invalid-webull-availability')
   const bars = new Map(state.webull.bars)
@@ -184,7 +188,7 @@ export const incorporateWebullRecord = (
         .toSorted(
           (a, b) =>
             b.value.startMs - a.value.startMs ||
-            b.receivedAt.localeCompare(a.receivedAt) ||
+            compareCodePoint(b.receivedAt, a.receivedAt) ||
             b.delivery.sequence - a.delivery.sequence,
         )
         .slice(0, 64),
@@ -256,6 +260,8 @@ export const restoreWebullBars = (
       const capture = yield* decodeWebullCapture(delivery.record).pipe(
         Result.mapError(() => 'Invalid recorded Webull native capture'),
       )
+      const receivedAtMs =
+        capture.kind === WebullCaptureKind.Bars ? parseUtcMillis(capture.receipt.receivedAt) : undefined
       if (
         capture.kind !== WebullCaptureKind.Bars ||
         Math.floor(observedAtMs / 60_000) * 60_000 !== rangeEndMs ||
@@ -265,7 +271,8 @@ export const restoreWebullBars = (
         delivery.availableAtMs > observedAtMs ||
         delivery.availableAtMs < rangeEndMs ||
         delivery.availableAtMs - rangeEndMs > webullMaximumAvailabilityLagMs ||
-        Date.parse(capture.receipt.receivedAt) > delivery.availableAtMs + marketFeatureClockSkewAllowanceMs
+        receivedAtMs === undefined ||
+        receivedAtMs > delivery.availableAtMs + marketFeatureClockSkewAllowanceMs
       )
         return yield* Result.fail('Invalid recorded Webull availability or capture identity')
       sequences.add(delivery.sequence)

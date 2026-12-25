@@ -8,6 +8,7 @@ import type { JevBatchEvidence, JevBatchStore } from '../jev/batch-evaluation'
 import type { ExecutionProgramDependencies } from '../execution/runtime-program'
 import { utcInstantFromEpochMillis } from '../time'
 import { ReplayBrokerFailure } from './broker'
+import { compareCodePoint } from '../compare'
 
 export interface ReplayObservationLatencyReceipt {
   readonly observationHash: string
@@ -210,12 +211,13 @@ export const makeReplayDecisionLatency = (
       unreleasedObservationHashes: [...admittedObservations.keys()].filter((id) => !observationReceipts.has(id)).sort(),
       observationReceipts: [...observationReceipts.values()].toSorted(
         (a, b) =>
-          a.commandIssuedAt.localeCompare(b.commandIssuedAt) || a.observationHash.localeCompare(b.observationHash),
+          compareCodePoint(a.commandIssuedAt, b.commandIssuedAt) ||
+          compareCodePoint(a.observationHash, b.observationHash),
       ),
       admittedBatchCount: admitted.size,
       unreleasedBatchIds: [...admitted.keys()].filter((id) => !receipts.has(id)).sort(),
       receipts: [...receipts.values()].toSorted(
-        (a, b) => a.commandIssuedAt.localeCompare(b.commandIssuedAt) || a.batchId.localeCompare(b.batchId),
+        (a, b) => compareCodePoint(a.commandIssuedAt, b.commandIssuedAt) || compareCodePoint(a.batchId, b.batchId),
       ),
     })),
   }

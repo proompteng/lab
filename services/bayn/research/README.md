@@ -30,7 +30,7 @@ cannot clean up, for example after pod eviction. Do not rely on expiry for norma
    figures are historical references, not live trading evidence.
 2. Run `bayn dev-pack` on Galactic with the existing read-only Agents archive identity. The cold build streams the
    pinned Alpha 14 inputs. It stores the daily OHLCV and VWAP for 138 stocks, 30 cross-asset ETFs and 10 crypto pairs,
-   plus aligned 5 bp B0 and Macro V3 daily returns. It also writes the registered 5-minute RTH Parquet file.
+   plus aligned 5 bp B0 daily returns. It also writes the registered 5-minute RTH Parquet file.
    Its exact-62 source has 59 observed development symbols, **not 138**. Missing symbols are not backfilled.
    The command returns the object path, its SHA-256, and actual coverage. It does not open the separate sealed
    replay tape or decode post-cutoff prices from mixed archives.
@@ -180,7 +180,17 @@ uv run --directory services/bayn/research python -m bayn_research.intraday.lagge
   "$PANEL_JSON" --sha256 "$PANEL_SHA256" > "$WORK/forecasts.json"
 ```
 
-Use a local panel prepared before joining realized outcomes. All clocks are integer UTC nanoseconds,
+Prepare development panels before joining realized outcomes. Keep prospective PAPER observations and protected
+sessions out of training. Before scoring, the study checks session, label, decision, signal and training timestamps.
+It rejects the whole panel if a timestamp enters either protected period or the panel spans the first one.
+
+- `HOLDOUT_A` runs from `2017-01-01T00:00:00Z` up to but excluding `2019-01-01T05:00:00Z`, midnight in New York.
+- `HOLDOUT_B` starts at `2024-01-02T00:00:00Z`.
+
+The CLI requires a lowercase SHA-256 digest and rejects known sealed catalog digests before opening the file.
+It checks the actual file digest before decoding JSON.
+
+All clocks are integer UTC nanoseconds,
 prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.
 See `tests/test_intraday_lagged_study.py` for a complete input example.
 
@@ -188,8 +198,12 @@ See `tests/test_intraday_lagged_study.py` for a complete input example.
   of the equity roster. Each session has `open`, `close`, `fee_bp` from charges posted before open,
   `labels_at` for the latest label availability, `training` and `decisions`.
 - Compute each `Signal` with `lagged.measure` on the symbol's session tape. Both event and ingest time
-  must precede the cut. Signed prints use strictly earlier quotes. Check feed, selection, receipt and
-  eligibility against the original decision. Carry missing evidence as a gap.
+  must precede the cut. Exclude prints ingested more than five seconds after the event. This allows
+  for the historical two-second polling cadence and filters late backfills. The archive lacks venue
+  IDs. Distinct trades can share time, price and size, and repeats inside the limit can still count
+  twice. Rebuild panels from raw tapes after a filter change. Signed prints use strictly earlier
+  quotes. Treat polled symbols as samples. Check feed, selection, receipt and eligibility against
+  the original decision. Carry missing evidence as a gap.
 - Each decision has `cycle`, `cut`, `as_of`, `created`, `candidates` (funded `Candidate` records),
   `signals` by symbol and `gaps` by symbol. The rank requires every same-side alternative to be scored.
 - Build training pairs of `Example` and forward five-minute midpoint return using `lagged_replay.label`.
@@ -198,6 +212,61 @@ See `tests/test_intraday_lagged_study.py` for a complete input example.
 - Freeze forecasts before scoring against actual closed trades. Use `lagged_replay.mark` separately
   to check crossing at request and fill and available exit depth. An exit gap leaves shares unpriced.
   These marks omit protective exits, order queuing and capacity freed by an omitted trade.
+
+### Compare a lagged turnover warning
+
+Use `bayn_research.intraday.turnover.turnover_signal` to test an omitted trade offline. Pass the frozen equity
+`universe`, a `lagged.Tape` for each equity and for QQQ and SPY, plus `open_ns`, `close_ns`
+and the original observation time `as_of_ns`. Use exchange and ingestion times from the same
+session and feed. Provider OHLC bars lack the receipt clock. Retain empty streams explicitly.
+
+At minute 50 and every 15 minutes thereafter, rank on 30 minutes of traded dollars, compare
+the following 15-minute returns of the highest and lowest three names, then wait five minutes.
+The last grid point must leave 15 minutes for the outcome. `through_ns` is the exclusive end of
+the measurement. Any print received at or after `available_ns`, or delayed over five seconds,
+is excluded. The high-risk label uses SPY's five-minute RMS return above 10 bp during ranking.
+
+Require complete context and 80% equity coverage. Missing follow-through in a ranked name
+raises `Gap` without reranking. Record gaps separately and keep the control slot unchanged.
+On a valid window, `signal.adverse(side)` flags a differential of at least 10 bp against an
+existing long (+1) or short (−1). Freeze flags before joining fills and fees. The comparison
+cannot authorize an entry, free capital for a replacement or alter protection.
+
+### Compare filters against the same Jev fills
+
+Use `bayn_research.intraday.paired.compare` offline, once per reconciled session.
+Freeze each filter's decisions before joining outcomes. The function accepts data only.
+It cannot run a strategy, create a trade or change a protection.
+
+1. Build a `Slot` for every original selection using its `Candidate`, observation time in UTC
+   nanoseconds and verified decision SHA-256. Keep pre-selection rejected alternatives
+   (`selected=False`) out of `paired.compare` and in the ranking study. No filter may substitute one.
+2. Map each slot to either an `Approval` or a `RiskRejection`. Use `Approval` with the final share
+   count, limit in microdollars and time-ordered verified `Fill` records (empty tuple only for a
+   confirmed nonfill). Use `RiskRejection` only for an original selection with verified terminal
+   `BLOCKED_RISK` evidence bound to the same cycle and decision digest, with integer zero intents
+   and zero orders. Withhold the session for an unresolved order or nonterminal cycle.
+   Supply charges and signed net in microdollars from the same settled ledger.
+3. For each named filter, map those same slots to `Vote` records. Set availability to the later
+   of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
+   after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
+   never extends a signal. Leave unavailable evidence out of the map.
+
+Read `risk_rejected` separately from `kept`, `omitted` and `gaps`. Votes on a verified rejection
+are optional and have no economic effect. Missing, late or stale votes on approved slots leave
+`shadow` unavailable. A foreign slot, a malformed map or an invalid vote withholds that filter’s
+full score and bounds. Compare `paired_delta_micros` only on common timely cycles. Retain all
+posted costs even if every selection was rejected. `Book.stressed(5)` deducts five additional
+basis points on each retained fill. Freed cash, different orders, queue position and replacement
+fills are outside this comparison.
+
+Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
+It returns the worst and best net in fractional microdollars across all keep-or-omit choices for
+missing, stale or late votes. Timely votes are fixed. The calculation preserves posted fees and
+applies the extra cost in basis points on both legs before finding the range. An invalid vote or
+foreign slot returns `None`. If the upper endpoint is below the daily goal, even hindsight on those
+gaps cannot reach it with these fills. A narrow range can still hide missing evidence. Only
+`shadow` reports a complete comparison.
 
 ### Runner and cache behavior
 
@@ -253,7 +322,7 @@ uv sync --directory services/bayn/research --extra dev
 uv sync --directory services/bayn/research --extra gpu --extra dev
 ```
 
-Load and verify the dev cube, extract causal alpha features, run Purged + Embargoed CPCV (`k=6`), and check PBO / DSR / multi-cost surface (`2/5/10/15/25 bp` + short borrow) and correlation vs live `B0` / `Macro V3` / `F4` / `O1`:
+Load and verify the dev cube, extract causal alpha features, run Purged + Embargoed CPCV (`k=6`), and check PBO / DSR / multi-cost surface (`2/5/10/15/25 bp` + short borrow) and correlation vs live `B0`:
 
 ```python
 from pathlib import Path
@@ -348,7 +417,7 @@ separate request. Run `bayn formal-eval "$REQUEST" --output "$RESULT"` against i
 Replay historical studies lacking daily turnover at their registered revision. Annual turnover cannot recover
 the timing of trades needed for nonlinear impact.
 
-Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
+Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
 
@@ -379,7 +448,7 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
   pack .work/dev.json.gz .work/dev.npz --source-commit "$(git rev-parse HEAD)"
 ```
 
-The preparer authenticates both archived daily tapes and reconstructs exact-date B0 and Macro V3 returns with the
+The preparer authenticates both archived daily tapes and reconstructs exact-date B0 returns with the
 registered replays. `pack` verifies both calendars before serializing the tensor archive. Upload only the verified
 `dev.npz` and the research source to an authorized Colab L4 or T4, never the original archives. Verify the input
 SHA-256 on receipt. With the project and CUDA PyTorch installed, run:
@@ -517,36 +586,6 @@ Verify each digest before use. Extract the input ZIP outside Git. Run
 On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
 Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
 to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
-
-## Wave 5 W5-5: frozen macro swing growth parity
-
-Sleeve 7B remains **NO_PROMOTION**. It missed equal-weight Calmar at both 1 and 5 bp round trip. This check
-replays only `growth [0.70, 0.65]` and grants no execution authority. The fractional research fills do not
-model the whole-share planner's deadband, limit collars, or settlement constraints.
-
-Verify these private objects by SHA-256 outside the checkout:
-
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7-macro-swing/sleeve7-evidence.tar.gz`
-  `6ea1dc6b4b196e2b00f6ce853fe51391c9b8a9d1722b580c64ed46da3667235a`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/sleeve7b-continuation.tar.gz`
-  `e69de05ff8840ef9bb88e8cc70dd967d19765e95ffe8911165dc457ee10233cd`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/oos_returns.json`
-  `47ac9b0dcfeb36da67dc5bc92268a6922fe3cf114f1b3802bd6f48d245ad1eab`
-- `s3://agents-artifacts/bayn-research/2026-12-12/wave5/w5-5-sleeve7b-production/cuda-parity-receipt.json`
-  `82ecfd8847303ae5d1c761a4708ea6cfc2147d6f2bd9b1745f78091e198430c4`
-
-From the repository root, replay the signed CUDA vectors against TypeScript:
-
-```sh
-BAYN_MACRO_SWING_PARITY_RECEIPT=/tmp/w5-5/cuda-parity-receipt.json \
-  bun test services/bayn/src/strategy/macro-swing-growth/parity.test.ts
-```
-
-The receipt includes the normalized inputs and CUDA FP64 outputs. The test checks every weight and daily return
-at 1, 5, 10, 2 and 20 bp with absolute error below `1e-12`. Signals keep their history. Accounts start in cash and
-liquidate separately for 2,264 development and 488 sealed sessions. Without the receipt, CI checks the synthetic
-CUDA fixture only. To verify provenance, check each archive's `SHA256SUMS` and the continuation's signed
-`binding.json` against `verify.npz`. Its `cuda.py` runs that frozen model only. Do not rerun selection.
 
 ## Experiment storage
 

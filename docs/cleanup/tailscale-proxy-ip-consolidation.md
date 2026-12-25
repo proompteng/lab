@@ -19,8 +19,8 @@ the 52 endpoint proxies had one live parent and one ready replica. All 27 Ingres
 hostnames. The 25 Services used `loadBalancerClass: tailscale`; three also set `tailscale.com/expose: "true"` and
 count only once. There were **zero orphaned proxies and zero confirmed unused or redundant exposures**. This is an
 ownership snapshot, not a traffic or client-dependency audit. For example, `buzz/buzz` and `buzz/buzz-admin` share a
-backend but serve different hosts, and `stash/stash-lan` is an existing LAN route, not a replacement for the tailnet
-authorization on `stash/stash`.
+backend but serve different hosts, and existing LAN routes are not a replacement for tailnet authorization on private
+external exposures.
 
 ### Endpoint inventory
 
@@ -55,7 +55,7 @@ Kargo ApplicationSet, and 16 from external GitOps sources.
 | `registry`      | `registry-tailscale`                                     | —                                                                                                                                                                      | `registry/tailscale-ingress.yaml`                                                      |
 | `restate`       | `restate-admin-tailscale`                                | —                                                                                                                                                                      | `restate/admin-tailscale-ingress.yaml`                                                 |
 | `rook-ceph`     | —                                                        | `ceph-dashboard-tailscale`                                                                                                                                             | `rook-ceph/tailscale-service-dashboard.yaml`                                           |
-| `stash`         | `appropriate`, `stash`                                   | —                                                                                                                                                                      | External Argo Application `home-stash`                                                 |
+| `library` (ext) | `appropriate`, `library` (external)                      | —                                                                                                                                                                      | External private Argo Application                                                      |
 | `synthesis`     | —                                                        | `synthesis-tailscale`                                                                                                                                                  | `synthesis/tailscale-service.yaml`                                                     |
 | `temporal`      | —                                                        | `temporal-frontend-lb`, `temporal-web-lb`                                                                                                                              | `temporal/load-balancer{,-frontend}.yaml`                                              |
 | `torghut`       | `torghut-notebooks`                                      | —                                                                                                                                                                      | `torghut/notebooks/values.yaml`                                                        |
@@ -112,7 +112,7 @@ move. Namespace counts alone do not establish that sharing a gateway is safe or 
    the tailnet.
 3. Pilot under new hostnames with the old parents intact. Exercise each migrated application, including redirects,
    streaming or WebSocket traffic where used, and measure gateway errors and latency against baseline. Coordinate
-   the `home-media` and `home-stash` batches in their owning repository. After acceptance, remove the dedicated
+   the external private `home` batches in their owning repository. After acceptance, remove the dedicated
    Service exposure or Ingress through its owning GitOps source and verify that the operator deletes its pod. In a
    rollback, restore the previous parent and client DNS/URLs through the same sources; verify hostname and TLS before
    moving clients back. Do not delete generated StatefulSets as the cutover or rollback mechanism.
@@ -143,8 +143,8 @@ inactive Torghut recovery CronJobs are not rendered and keep their same-day diag
 were excluded from the CronJob audit.
 
 - `media/request-flow-reconcile` (1 success / 3 failures / 24h TTL) and `media/media-sab-uhd-rss-select` (1 / 3 / 1h)
-  belong to `home-media` (`apps/media/overlays/galactic-downloads`). `stash/stash-importer` (2 / 3 / 24h) and
-  `stash/stash-bluesky` (3 / 3 / 24h) belong to `home-stash` (`apps/media/overlays/galactic-stash`). Tighten these in
+  belong to `home-media` (`apps/media/overlays/galactic-downloads`), and the remaining external private CronJobs belong
+  to their private external GitOps overlay. Tighten these in
   the owning GitOps sources, not with duplicate manifests in `lab`.
 - Keycloak had no live CronJobs or terminal Jobs on this readback, and no CronJob manifest. Its CNPG backups and Argo
   hook Jobs are not CronJobs and were left unchanged.

@@ -7,7 +7,6 @@ import { isSqlError } from 'effect/sql/SqlError'
 import { sha256 } from '../hash'
 import { ExpiredIntentRiskDecision, expiredRiskClockRejection } from '../execution/risk-clock'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
-import { postgresMigrations } from './postgres-migrations'
 import { formalModelExecutable, runFormalModel } from '../system-assessment/formal-model.test-support'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
 import { nativeJevFixture } from '../jev/native.test-support'
@@ -18,6 +17,7 @@ import { IntentStoreLive } from '../execution/intents/postgres'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { makeCycleStore, withWriterFenceCycleStore } from '../cycle/store/postgres'
 import { CycleStoreError } from '../cycle/store/model'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_risk_test'
@@ -82,14 +82,7 @@ integration('PostgreSQL risk-clock rejection evidence', () => {
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
       throw new Error('Risk-clock tests require an isolated local _test database')
     runtime = makeRuntime()
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
-      }),
-    )
+    await runtime.runPromise(resetAndMigratePostgresSchema)
   }, 30_000)
   afterAll(async () => runtime?.dispose())
 
@@ -195,9 +188,7 @@ integration('PostgreSQL risk-clock rejection evidence', () => {
       await runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* postgresMigrations
+          yield* resetAndMigratePostgresSchema
           const r = native.portfolio.brokerState.reconciliation
           const generation = document.bindings.authorityGenerationHash
           const initialGeneration = sha256('risk-binding:initial-generation')

@@ -36,6 +36,9 @@ rbac:
 readinessProbe:
   path: /health
 
+deploymentLifecycle:
+  progressDeadlineSeconds: 900
+
 env:
   vars:
     # CI runs with a fresh Postgres, so we must run migrations to create schema

@@ -9,7 +9,7 @@ import {
 } from './validate-production'
 
 const coverageSources = ['preflightHook', 'coverageProbe'] as const
-const optionalPolicyNamespaces = ['tengri', 'relay', 'glitchtip', 'jangar']
+const optionalPolicyNamespaces = ['tengri', 'relay', 'glitchtip', 'jangar', 'openresearch', 'traefik']
 
 function copy(files: ProductionFiles): ProductionFiles {
   return { ...files }
@@ -23,10 +23,10 @@ test('rejects a mutable controller image', async () => {
   const files = copy(await loadProductionFiles())
   files.daemonSet = files.daemonSet.replace(
     /docker\.io\/cloudnativelabs\/kube-router@sha256:[a-f0-9]+/,
-    'docker.io/cloudnativelabs/kube-router:v2.12.0',
+    'docker.io/cloudnativelabs/kube-router:v2.12.1',
   )
   expect(validateProductionContent(files)).toContain(
-    `${productionPaths.daemonSet}: kube-router must use the immutable multi-architecture v2.12.0 index`,
+    `${productionPaths.daemonSet}: kube-router must use the immutable multi-architecture v2.12.1 index`,
   )
 })
 
@@ -362,9 +362,9 @@ for (const [namespace, sources] of Object.entries(reviewedPolicySources)) {
   if (optionalPolicyNamespaces.includes(namespace)) {
     test(`requires ${namespace} to use the reviewed policy case instead of the allow-all check`, async () => {
       const files = await loadProductionFiles()
-      files.preflightHook = files.preflightHook.replace(`|${namespace}|`, '|')
+      files.preflightHook = files.preflightHook.replace(`|${namespace}`, '')
       expect(validateProductionContent(files)).toContainEqual(
-        expect.stringContaining(`${productionPaths.preflightHook}: missing production invariant "buzz|`),
+        expect.stringContaining(`${productionPaths.preflightHook}: missing production invariant "atuin|`),
       )
     })
   } else {

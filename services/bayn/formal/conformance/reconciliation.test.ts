@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { OrderClass, OrderSide, OrderStatus, OrderType, TimeInForce, type Order } from '../../src/broker/alpaca/model'
-import { normalizeSnapshot } from '../../src/simulation-reconciliation/broker-normalization'
-import { normalizationFixture } from '../../src/simulation-reconciliation/broker-normalization.test-support'
+import { normalizeSnapshot } from '../../src/reconciliation/broker-normalization'
+import { normalizationFixture } from '../../src/reconciliation/broker-normalization.test-support'
 import { formalModelExecutable, runFormalModel } from '../../src/system-assessment/formal-model.test-support'
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe

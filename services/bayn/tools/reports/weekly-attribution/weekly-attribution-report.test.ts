@@ -3,58 +3,35 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Redacted, Result } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Redacted, Result, Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
+import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { macroCanaryEtfs } from '@/src/strategy/macro-canary-etf/policy'
-import type { MacroCanaryEtfTarget } from '@/src/strategy/macro-canary-etf/signals'
-import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { runWeeklyAttribution } from '@/tools/reports/weekly-attribution/bayn-weekly-attribution-report'
+import { AuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { AuditInput } from '@/tools/reports/live-profitability/evidence'
-import { Side } from '@/tools/macro-canary-runner/alpaca'
-import { TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { orderPrefix } from '@/tools/macro-canary-runner/planner'
-import { RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
-import {
-  CanaryProfile,
-  decodeManifest,
-  makePortfolioReceipt,
-  SleeveMode,
-  Strategy,
-} from '@/tools/multi-account-daily-sleeves/contract'
+import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { buildScorecard, Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
-import { CoreReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
-import {
-  HoldReason,
-  RotationPhase,
-  type CanaryPlanReceipt,
-  type CorePlanReceipt,
-} from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
+import { runWeeklyAttribution } from '@/tools/reports/weekly-attribution/bayn-weekly-attribution-report'
+import { ScorecardReceipt } from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
 import {
   AttributionStatus,
   buildWeeklyAttributionReport,
   buildWeeklyKnowledgeDelta,
   renderWeeklyAttributionJson,
   renderWeeklyAttributionMarkdown,
-  RotationStatus,
 } from '@/tools/reports/weekly-attribution/weekly-attribution-report'
 
 const intradayId = '11111111-1234-4234-8123-000000000001'
-const coreId = '22222222-1234-4234-8123-000000000002'
-const canaryId = '33333333-1234-4234-8123-000000000003'
 const sha = 'a'.repeat(64)
 const commit = 'c'.repeat(40)
 const secret = 'sk-proj-SYNTHETIC_private_key_123456'
 const email = 'operator@example.test'
 const dates = ['2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11'] as const
-const signalDates = ['2026-12-04', ...dates] as const
 const at = (date: string, time: string) => `${date}T${time}:00.000Z`
 const usdMicros = (usd: number) => String(Math.round(usd * 1_000_000))
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
-const sip = CoreReceipt.fields.signalBars.fields.feed.literal
 
 type Session = typeof AuditInput.fields.sessions.value.Type
 const auditSession = (date: Session['date'], netUsd: number, slipBps: number): Session => {
@@ -160,288 +137,431 @@ const auditSession = (date: Session['date'], netUsd: number, slipBps: number): S
   }
 }
 
-const manifestFor = (coreAccountId = coreId, canaryAccountId = canaryId, canaryMode = SleeveMode.PaperSubmit) =>
-  Result.getOrThrow(
-    decodeManifest(
-      JSON.stringify({
-        schemaVersion: 'bayn.multi-account-daily-sleeves-config.v1',
-        intradayAccountId: intradayId,
-        sleeves: [
-          {
-            sleeveId: 'core',
-            strategy: Strategy.MacroEtfCore,
-            profile: RunnerProfile.F4,
-            accountId: coreAccountId,
-            credentialsEnvPrefix: 'CORE',
-            capitalBudgetUsd: 10_000,
-            mode: SleeveMode.PaperSubmit,
-          },
-          {
-            sleeveId: 'canary',
-            strategy: Strategy.MacroCanaryEtf,
-            profile: CanaryProfile.O1,
-            accountId: canaryAccountId,
-            credentialsEnvPrefix: 'CANARY',
-            capitalBudgetUsd: 10_000,
-            mode: canaryMode,
-          },
-        ],
-      }),
-      true,
-    ),
-  )
-
-const raw = (signalSession: string, price: number) => ({
-  t: at(signalSession, '05:00'),
-  c: price,
-  o: price,
-  h: price,
-  l: price,
-  v: 10_000,
-})
-const weights = Object.fromEntries(
-  macroCanaryEtfs.map((symbol) => [symbol, symbol === 'QQQ' ? 0.25 : 0]),
-) as MacroCanaryEtfTarget['targetWeights']
-
-const nextOpen = (index: number, reviewPlanSha?: string, manifest = manifestFor()) => {
-  const signalSession = signalDates[index]
-  const executionSession = dates[index]
-  const coreBinding = manifest.sleeves.find(({ profile }) => profile === RunnerProfile.F4)!
-  const canaryBinding = manifest.sleeves.find(({ profile }) => profile === CanaryProfile.O1)!
-  const { sleeveId, accountId, capitalBudgetCents, activeSymbols } = canaryBinding
-  const review = index === 0
-  const resumedRotation =
-    reviewPlanSha === undefined ? null : { signalSession: signalDates[0], planSha256: reviewPlanSha }
-  const session = { signalSession, executionSession }
-  const targets = universe.map((symbol) => ({ symbol, weight: symbol === 'QQQ' || symbol === 'SHY' ? 0.5 : 0 }))
-  const coreMaterial = {
-    ...session,
-    schemaVersion: 'bayn.macro-etf-core-next-open-sleeve-receipt.v1',
-    broker: 'alpaca-paper',
-    profile: RunnerProfile.F4,
-    configuredExclusions: [],
-    configuredBudgetCents: 1_000_000,
-    signalCloseAt: at(signalSession, '21:00'),
-    executionOpenAt: at(executionSession, '14:30'),
-    tif: TimeInForce.Open,
-    barSha256: sha,
-    snapshotSha256: sha,
-    signalBars: {
-      feed: sip,
-      timeframe: '1Day',
-      adjustment: 'all',
-      sessions: 253,
-      snapshotSha256: sha,
-      missingCandidates: [],
-    },
-    rawSizingBars: {
-      feed: sip,
-      timeframe: '1Day',
-      adjustment: 'raw',
-      rows: [
-        { symbol: 'QQQ', bar: raw(signalSession, 300) },
-        { symbol: 'SHY', bar: raw(signalSession, 100) },
-      ],
-    },
-    allocation: {
-      components: [
-        {
-          profile: Profile.F4,
-          policyHash: sha,
-          signal: review
-            ? {
-                policyHash: sha,
-                signalDate: signalSession,
-                signalCloseAt: Date.parse(at(signalSession, '21:00')),
-                executionDate: executionSession,
-                executionOpenAt: Date.parse(at(executionSession, '14:30')),
-                weights: targets.map(({ weight }) => weight),
-              }
-            : null,
-        },
-      ],
-      excludedSymbols: [],
-      targets: review ? targets : null,
-    },
-    plan: {
-      blocked: null,
-      rebalanceDue: review,
-      budgetCents: 1_000_000,
-      cashCents: 1_000_000,
-      buyingPowerCents: 1_000_000,
-      equityCents: 1_000_000,
-      managedGrossCents: 0,
-      overnightCapCents: 15_000_000,
-      intradayCapCents: 18_000_000,
-      maximumProjectedGrossCents: 0,
-      remainingIntradayGrossCents: 18_000_000,
-      buyLimitNotionalCents: 0,
-      orders: [],
-      reviewDue: review,
-      collarBps: 15,
-      deadbandBps: 1000,
-      reservedGrossCents: 0,
-    },
-  } as const satisfies Omit<CorePlanReceipt, 'mode' | 'timestamp' | 'planSha256'>
-  const core = {
-    ...coreMaterial,
-    mode: coreBinding.mode,
-    timestamp: at(executionSession, '14:00'),
-    planSha256: hash(coreMaterial),
-  }
-  const phase = review
-    ? RotationPhase.Reduce
-    : index === 1 && resumedRotation !== null
-      ? RotationPhase.Increase
-      : RotationPhase.Hold
-  const holdReason =
-    phase !== RotationPhase.Hold
-      ? null
-      : resumedRotation === null
-        ? HoldReason.OutsideReview
-        : HoldReason.NoWholeShareDrift
-  const canaryMaterial = {
-    ...session,
-    schemaVersion: 'bayn.macro-canary-next-open-sleeve-receipt.v1',
-    broker: 'alpaca-paper',
-    mode: canaryBinding.mode,
-    marketSha256: sha,
-    snapshotSha256: sha,
-    sleeveSha256: hash({ sleeveId, accountId, capitalBudgetCents, activeSymbols }),
-    observedAt: at(executionSession, '14:00'),
-    resumedRotation,
-    effectiveTargetWeights: weights,
-    target: {
-      signalSession,
-      nextOpenSession: executionSession,
-      review,
-      policyHash: sha,
-      targetWeights: weights,
-      attribution: {
-        canary: { reviewedAt: signalSession, offCount: 0, defensiveBudget: 0, scores: { TLT: 1 }, weights },
-        trend: { zScores: { QQQ: 1 }, weights },
-        macro: {
-          regime: 'DeflationaryCrash',
-          credit: 0,
-          inflation: 0,
-          dollar: 0,
-          strongDollar: false,
-          unsmoothedWeights: weights,
-          weights,
-        },
-        blendWeights: { canary: 1, trend: 0, macro: 0 },
-        ensembleWeights: weights,
-        idleShyWeight: 0,
-        unsweptCashWeight: 0.75,
-      },
-    } satisfies MacroCanaryEtfTarget,
-    rawSizingBars: [{ symbol: 'QQQ', bar: raw(signalSession, 300) }],
-    budgetCents: 1_000_000,
-    spendableCents: 1_000_000,
-    remainingOneWayTurnoverBps: review || resumedRotation !== null ? 2000 : null,
-    phase,
-    holdReason,
-    orders:
-      phase === RotationPhase.Hold
-        ? []
-        : [
-            {
-              request: {
-                symbol: 'QQQ',
-                side: phase === RotationPhase.Reduce ? Side.Sell : Side.Buy,
-                qty: '1',
-                type: 'limit',
-                time_in_force: TimeInForce.Open,
-                limit_price: '300.00',
-                extended_hours: false,
-                client_order_id: `${orderPrefix(accountId, executionSession)}QQQ`,
-              },
-            },
-          ],
-  } as const satisfies Omit<CanaryPlanReceipt, 'planSha256' | 'target'> & { target: MacroCanaryEtfTarget }
-  const canary = { ...canaryMaterial, planSha256: hash(canaryMaterial) }
-  const receipt = Result.getOrThrow(
-    makePortfolioReceipt(manifest, [
-      {
-        sleeveId: coreBinding.sleeveId,
-        accountId: coreBinding.accountId,
-        verifiedAccountId: coreBinding.accountId,
-        disposition: 'no-orders',
-        error: null,
-        plan: {
-          ...session,
-          receipt: core,
-          targetExposure: review
-            ? targets.map(({ symbol, weight }) => ({ symbol, targetCents: Math.floor(weight * core.plan.budgetCents) }))
-            : null,
-        },
-      },
-      {
-        sleeveId,
-        accountId,
-        verifiedAccountId: accountId,
-        error: null,
-        disposition:
-          canaryBinding.mode === SleeveMode.Shadow ? 'shadow' : canary.orders.length > 0 ? 'submitted' : 'no-orders',
-        plan: {
-          ...session,
-          receipt: canary,
-          targetExposure:
-            review || resumedRotation !== null
-              ? macroCanaryEtfs.map((symbol) => ({
-                  symbol,
-                  targetCents: Math.floor(weights[symbol] * canary.budgetCents),
-                }))
-              : null,
-        },
-      },
-    ]),
-  )
-  return { receipt, reviewSha: canary.planSha256 }
-}
-
 const fixture = (count: number = dates.length, slipBps = 1) => {
   const audit = analyzeProfitability({
     schemaVersion: 'bayn.live-profitability-evidence.v3',
     sessions: dates.slice(0, count).map((date, i) => auditSession(date, 20 * (i + 1), slipBps)),
   })
-  const review = nextOpen(0)
-  const sleeveReceipts = [
-    review.receipt,
-    ...dates.slice(1, count).map((_, i) => nextOpen(i + 1, i < 2 ? review.reviewSha : undefined).receipt),
-  ]
-  const series = (accountId: string, net: readonly number[], notional: readonly number[]) => {
-    let equity = 10_000
-    return sleeveReceipts.map(({ portfolioSha256 }, i) => {
-      const openingEquityMicros = usdMicros(equity)
-      equity += net[i]
-      return {
-        accountId,
-        portfolioSha256,
-        openingEquityMicros,
-        closingEquityMicros: usdMicros(equity),
-        netExternalCashFlowMicros: '0',
-        tradedNotionalMicros: usdMicros(notional[i]),
-      }
-    })
-  }
   return {
     audit,
-    sleeveReceipts,
     accountEvidence: {
       schemaVersion: 'bayn.weekly-attribution-evidence.v1',
       intraday: { accountId: intradayId, auditSha256: hash(audit) },
-      macroSessions: [
-        ...series(coreId, [10, -100, -20, 120, 10], [1800, 0, 0, 0, 0]),
-        ...series(canaryId, [30, 20, -10, 20, 50], [500, 600, 0, 0, 0]),
-      ],
     },
   }
 }
 
-test('rolls up five aligned sessions, including capital-weighted combined returns and compounded drawdown', () => {
+const jevAudit = (date: Session['date'], slipBps: number, sleeve: keyof typeof jevPrograms): Session => {
+  const source = auditSession(date, 20, slipBps)
+  const symbol = sleeve === 'JEV_V51' ? 'AAPL' : 'MU'
+  return {
+    ...source,
+    entries: source.entries.map((entry) => ({
+      ...entry,
+      sleeve,
+      symbol,
+      holdMinutes: jevPrograms[sleeve].protocol.maximumHoldingMinutes,
+    })),
+    orders: source.orders.map((order) => ({ ...order, symbol })),
+    fills: source.fills.map((fill) => ({ ...fill, symbol })),
+  }
+}
+
+const rejects = (input: unknown, kind: string) => {
+  const result = buildWeeklyAttributionReport(input)
+  expect(Result.isFailure(result)).toBe(true)
+  if (Result.isFailure(result)) expect(Redacted.value(result.failure.cause)).toMatchObject({ kind })
+}
+
+test('weekly attribution accepts the exact historical v59 daily receipt and rejects a substituted hash', () => {
+  const source = jevAudit(dates[0], 0, 'JEV_V59')
+  const audit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [{ ...source, entries: [], orders: [], fills: [] }],
+  })
+  const scorecard = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [audit] },
+      { intradayAccountId: intradayId, date: dates[0], strategyProtocol: morningV59.strategyProtocol },
+    ),
+  )
+  const report = Result.getOrThrow(buildWeeklyAttributionReport({ audit, scorecard }))
+  expect(report.accounts.intraday.slippage).toMatchObject({ cohort: 'JEV_V59', samples: 0 })
+  const slippage = { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms.JEV_V58.strategyProtocol }
+  const wrong = { ...scorecard, intraday: { ...scorecard.intraday, slippage } }
+  expect(Result.isFailure(buildWeeklyAttributionReport({ audit, scorecard: wrong }))).toBe(true)
+})
+
+const jevCohorts = [
+  'JEV_V49',
+  'JEV_V50',
+  'JEV_V51',
+  'JEV_V52',
+  'JEV_V53',
+  'JEV_V54',
+  'JEV_V55',
+  'JEV_V56',
+  'JEV_V57',
+  'JEV_V58',
+] as const
+
+test.each([...jevCohorts])(
+  'preserves settled %s returns and keeps daily slippage separate from B0 qualification',
+  (cohort) => {
+    const program = jevPrograms[cohort]
+    const other =
+      cohort === 'JEV_V49'
+        ? 'JEV_V50'
+        : cohort === 'JEV_V50'
+          ? 'JEV_V49'
+          : cohort === 'JEV_V51'
+            ? 'JEV_V52'
+            : cohort === 'JEV_V52'
+              ? 'JEV_V53'
+              : cohort === 'JEV_V53'
+                ? 'JEV_V54'
+                : cohort === 'JEV_V54'
+                  ? 'JEV_V55'
+                  : cohort === 'JEV_V55'
+                    ? 'JEV_V56'
+                    : cohort === 'JEV_V56'
+                      ? 'JEV_V57'
+                      : cohort === 'JEV_V57'
+                        ? 'JEV_V58'
+                        : 'JEV_V57'
+    const input = fixture(2)
+    input.audit = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [jevAudit(dates[0], 4, cohort), jevAudit(dates[1], 6, cohort)],
+    })
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    const scorecard = Result.getOrThrow(
+      buildScorecard(
+        { intraday: [{ ...input.audit, sessions: [input.audit.sessions[0]] }] },
+        {
+          intradayAccountId: intradayId,
+          date: dates[0],
+          strategyProtocol: program.strategyProtocol,
+        },
+      ),
+    )
+    const report = Result.getOrThrow(buildWeeklyAttributionReport({ ...input, scorecard }))
+    expect(report.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 1 })
+    expect(report.accounts.intraday).toMatchObject({
+      netPnlMicros: '40000000',
+      status: AttributionStatus.Watch,
+      slippage: { cohort, samples: 2, meanBps: 5, medianBps: null, budgetBps: null, status: AttributionStatus.Watch },
+    })
+    const markdown = renderWeeklyAttributionMarkdown(report)
+    expect(markdown).toContain(program.label)
+    expect(markdown).not.toContain(jevPrograms[other].label)
+    expect(markdown).not.toContain('B0')
+    expect(Result.isFailure(buildWeeklyKnowledgeDelta(report, commit))).toBe(true)
+    expect(
+      Result.isFailure(
+        buildWeeklyAttributionReport({ ...input, scorecard: { ...scorecard, QUALIFICATION_GATE: Gate.Pass } }),
+      ),
+    ).toBe(true)
+
+    const wrongProtocol = {
+      ...scorecard,
+      intraday: {
+        ...scorecard.intraday,
+        slippage: { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms[other].strategyProtocol },
+      },
+    }
+    expect(Result.isFailure(buildWeeklyAttributionReport({ ...input, scorecard: wrongProtocol }))).toBe(true)
+
+    input.audit.sessions[1] = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [jevAudit(dates[1], 6, other)],
+    }).sessions[0]
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    rejects(input, 'MixedJevProtocols')
+    input.audit.sessions[1] = fixture(2).audit.sessions[1]
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    const mixed = Result.getOrThrow(buildWeeklyAttributionReport(input))
+    expect(mixed.accounts.intraday.status).toBe(AttributionStatus.Breach)
+    expect(mixed.accounts.intraday.netPnlMicros).toBeNull()
+  },
+)
+
+test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics and shadowComparison deterministically', () => {
+  const program = jevPrograms.JEV_V58
+  const makeMultiHorizonSession = (
+    date: Session['date'],
+    tag: 'F1_DIR_SEMI' | 'F3_W1B_ETF' | 'P2_MID_SEMI',
+    hold: number,
+  ): Session => {
+    const source = auditSession(date, 20, 4)
+    return {
+      ...source,
+      entries: source.entries.map((entry) => ({
+        ...entry,
+        sleeve: 'JEV_V58',
+        symbol: 'NVDA',
+        holdMinutes: hold,
+        xenonTag: tag,
+        barCloseAt: at(date, '14:32'),
+        decidedAt: `${date}T14:32:00.400Z`,
+      })),
+      skippedEntries: [
+        {
+          id: `skip-${date}`,
+          sleeve: 'JEV_V58',
+          symbol: 'AMD',
+          side: OrderSide.Sell,
+          xenonTag: 'F3_W1A_S',
+          reason: EntrySkipReason.ShortBidDepth,
+          plannedNotionalMicros: '21000000000',
+          barCloseAt: at(date, '15:00'),
+          decidedAt: `${date}T15:00:00.300Z`,
+          detail: 'Displayed bid depth below minimum',
+        },
+      ],
+      orders: source.orders.map((order) => ({
+        ...order,
+        symbol: 'NVDA',
+        ...(order.entryId === null
+          ? {}
+          : { submitStartedAt: `${date}T14:32:00.600Z`, brokerAckAt: `${date}T14:32:00.900Z` }),
+      })),
+      fills: source.fills.map((fill) => ({ ...fill, symbol: 'NVDA' })),
+    }
+  }
+  const audit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [
+      makeMultiHorizonSession(dates[0], 'F1_DIR_SEMI', 119),
+      makeMultiHorizonSession(dates[1], 'F3_W1B_ETF', 90),
+      makeMultiHorizonSession(dates[2], 'P2_MID_SEMI', 149),
+    ],
+  })
+  const challengerMaterial = {
+    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    challengerId: 'xenon-v2d-theoretical-parity',
+    strategyName: 'xenon-intraday-core',
+    protocolSchemaVersion: 'bayn.jev.protocol.v58',
+    sessionDate: dates[0],
+    status: 'MEASURED' as const,
+    entries: 1,
+    fills: 2,
+    grossPnlMicros: '25000000',
+    feesMicros: '0',
+    netPnlMicros: '25000000',
+    tradedNotionalMicros: '10000000000',
+    entryFillRate: 1,
+    entryVsSignalMedianBps: 0.5,
+    entryVsReferenceMedianBps: null,
+    roundTrip: { samples: 1, meanBps: 1.5, medianBps: 1.5 },
+  }
+  const scorecard = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [{ ...audit, sessions: [audit.sessions[0]!] }],
+        shadowChallengers: [{ ...challengerMaterial, contentHash: hash(challengerMaterial) }],
+      },
+      {
+        intradayAccountId: intradayId,
+        date: dates[0],
+        strategyProtocol: program.strategyProtocol,
+      },
+    ),
+  )
+  expect(scorecard).toHaveProperty('xenonDiagnostics')
+  expect(scorecard).toHaveProperty('shadowComparison')
+  const accountEvidence = {
+    schemaVersion: 'bayn.weekly-attribution-evidence.v1',
+    intraday: { accountId: intradayId, auditSha256: hash(audit) },
+  }
+  const first = Result.getOrThrow(buildWeeklyAttributionReport({ audit, scorecard, accountEvidence }))
+  const second = Result.getOrThrow(buildWeeklyAttributionReport({ audit, scorecard, accountEvidence }))
+  expect(renderWeeklyAttributionJson(first)).toBe(renderWeeklyAttributionJson(second))
+  expect(renderWeeklyAttributionMarkdown(first)).toBe(renderWeeklyAttributionMarkdown(second))
+  expect(first.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 1 })
+  expect(first.accounts.intraday).toMatchObject({
+    netPnlMicros: '60000000',
+    status: AttributionStatus.Watch,
+    slippage: { cohort: 'JEV_V58', samples: 3, status: AttributionStatus.Watch },
+  })
+  // Unknown top-level scorecard keys must remain strictly rejected.
+  expect(
+    Result.isFailure(
+      buildWeeklyAttributionReport({
+        audit,
+        scorecard: { ...scorecard, unexpectedExtraKey: true },
+        accountEvidence,
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts, qualification Pass, and mismatched audits', () => {
+  const v58Audit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [jevAudit(dates[0], 4, 'JEV_V58')],
+  })
+  const v58Scorecard = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [v58Audit] },
+      { intradayAccountId: intradayId, date: dates[0], strategyProtocol: jevPrograms.JEV_V58.strategyProtocol },
+    ),
+  )
+  const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+  const v59Scorecard = {
+    ...v58Scorecard,
+    xenonDiagnostics: {
+      ...v58Scorecard.xenonDiagnostics!,
+      attribution: {
+        sessions: 1,
+        phaseGrossMicros: { openingBasket: '20000000', morningOverlay: '0', rolling: '0' },
+        unhedgedOpeningLegCount: 1,
+        concentration: {
+          topSymbol: 'NVDA',
+          topSymbolGrossMicros: '20000000',
+          topSymbolShareOfGross: 1,
+          grossExcludingTopSymbolMicros: '0',
+        },
+        cancellations: {
+          submittedEntryOrders: 2,
+          filledEntryOrders: 1,
+          canceledZeroFillEntryOrders: 1,
+          expiredZeroFillEntryOrders: 0,
+          rejectedEntryOrders: 0,
+        },
+        modeledResumedTaf2027FeesMicros: '15000',
+        jevFilter: {
+          rawEvaluations: 2,
+          uniqueEvaluations: 2,
+          usableAnswers: 2,
+          unusableAnswers: 0,
+          activeAdmitted: 2,
+          activeRejected: 0,
+          counterfactualConvictionAdmitted: 0,
+          counterfactualConvictionRejected: 2,
+          basketDropped: 0,
+        },
+      },
+    },
+    intraday: {
+      ...v58Scorecard.intraday,
+      slippage: {
+        ...v58Scorecard.intraday.slippage,
+        cohort: 'JEV_V59',
+        strategyProtocol: v59Protocol,
+      },
+    },
+    shadowComparison: {
+      schemaVersion: 'bayn.prospective-shadow-comparison.v1' as const,
+      mode: 'shadow' as const,
+      grantsLiveCapitalAuthority: false as const,
+      cohortId: 'bayn.prospective-shadow-cohort.v1',
+      totalLiveSessions: 1,
+      challengers: [
+        {
+          challengerId: 'xenon-v2d-theoretical-parity',
+          strategyName: 'xenon-intraday-core',
+          protocolSchemaVersion: 'bayn.jev.protocol.v59',
+          matchedSessions: 1,
+          incompleteSessions: 0,
+          cumulativeLiveNetMicros: '20000000',
+          cumulativeChallengerNetMicros: '25000000',
+          cumulativeExcessNetMicros: '5000000',
+          meanDailyExcessBps: 2.5,
+          entryFillRateDelta: 0,
+          entryVsSignalSlippageDeltaBps: 0,
+          roundTripSlippageDeltaBps: 0,
+          eProcessWealth: '1000000000',
+          eProcessInitialWealth: '1000000000',
+          qualified: false,
+          decayed: false,
+          firstSelectionStep: null,
+          status: 'CONTINUE' as const,
+        },
+      ],
+      contentHash: sha,
+    },
+  }
+  const decodeCard = Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)
+  expect(Result.isSuccess(decodeCard(v59Scorecard))).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V60', strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, strategyProtocol: null },
+        },
+      }),
+    ),
+  ).toBe(true)
+  // Cannot attest ETF qualification or use invalid cohort/protocol values.
+  expect(Result.isFailure(decodeCard({ ...v59Scorecard, QUALIFICATION_GATE: Gate.Pass }))).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, strategyProtocol: 'not-a-sha' },
+        },
+      }),
+    ),
+  ).toBe(true)
+  for (const bogusCohort of ['JEV_V48', 'JEV_V58_BAD', 'JEV_V00']) {
+    expect(
+      Result.isFailure(
+        decodeCard({
+          ...v59Scorecard,
+          intraday: {
+            ...v59Scorecard.intraday,
+            slippage: { ...v59Scorecard.intraday.slippage, cohort: bogusCohort },
+          },
+        }),
+      ),
+    ).toBe(true)
+  }
+  // Pairing a JEV_V59 scorecard with a JEV_V58 audit must fail closed with MixedJevProtocols.
+  rejects(
+    {
+      audit: v58Audit,
+      scorecard: v59Scorecard,
+      accountEvidence: {
+        schemaVersion: 'bayn.weekly-attribution-evidence.v1',
+        intraday: { accountId: intradayId, auditSha256: hash(v58Audit) },
+      },
+    },
+    'MixedJevProtocols',
+  )
+})
+
+test('rolls up five aligned intraday sessions with Sharpe, drawdown, and slippage', () => {
   const report = Result.getOrThrow(buildWeeklyAttributionReport(fixture()))
-  const { intraday, macroCore, macroCanary } = report.accounts
+  const { intraday } = report.accounts
   expect(report.week.sessions).toEqual([...dates])
   expect(report.status).toBe(AttributionStatus.Qualifying)
   expect(intraday.netPnlMicros).toBe('300000000')
@@ -455,26 +575,6 @@ test('rolls up five aligned sessions, including capital-weighted combined return
     complete: true,
     samples: 5,
   })
-  expect(macroCore.netPnlMicros).toBe('20000000')
-  expect(macroCore.maxDrawdown).toBeCloseTo(120 / 10010, 9)
-  expect(macroCore.turnover).toBeCloseTo(0.18, 9)
-  expect(macroCore.wholeShareTrackingDrift).toMatchObject({
-    maxBps: 200,
-    fullBudgetReviews: 1,
-    reviews: [{ date: dates[0], budgetCents: 1_000_000, residualMicros: '200000000', bps: 200 }],
-  })
-  expect(macroCanary.netPnlMicros).toBe('110000000')
-  expect(macroCanary.maxDrawdown).toBeCloseTo(10 / 10050, 9)
-  expect(macroCanary.rotation).toEqual({
-    status: RotationStatus.Complete,
-    reviewSignalSession: signalDates[0],
-    lastActionableSession: dates[2],
-  })
-  expect(report.combined.netPnlMicros).toBe('430000000')
-  expect(report.combined.maxDrawdown).toBeCloseTo(40 / 40040, 9)
-  expect(report.combined.tradedNotionalMicros).toBe('13201500000')
-  expect(report.combined.turnover).toBeCloseTo(13_201.5 / 40_000, 9)
-  expect(report.combined.annualizedSharpe).toBeCloseTo(13.1468494867, 8)
 })
 
 test('uses raw round trips to detect a >2.5 bp breach that would round down in the audit summary', () => {
@@ -484,130 +584,37 @@ test('uses raw round trips to detect a >2.5 bp breach that would round down in t
   expect(result.status).toBe(AttributionStatus.Breach)
   expect(result.accounts.intraday.slippage.status).toBe(AttributionStatus.Breach)
   expect(result.accounts.intraday.slippage.meanBps).toBeGreaterThan(2.5)
-  expect(result.combined.annualizedSharpe).toBeNull()
   const atBudget = Result.getOrThrow(buildWeeklyAttributionReport(fixture(1, 2.5)))
   expect(atBudget.accounts.intraday.slippage.status).toBe(AttributionStatus.Watch)
-  expect(atBudget.accounts.intraday.status).toBe(AttributionStatus.Breach) // Daily live promotion is strictly below budget.
+  expect(atBudget.accounts.intraday.status).toBe(AttributionStatus.Breach)
 })
 
-test('missing account readback never turns orders into fills, nor an unbound audit into portfolio P&L', () => {
-  const { audit, sleeveReceipts } = fixture(2)
-  const report = Result.getOrThrow(buildWeeklyAttributionReport({ audit, sleeveReceipts }))
+test('unbound audit stays Watch without qualifying', () => {
+  const { audit } = fixture(2)
+  const report = Result.getOrThrow(buildWeeklyAttributionReport({ audit }))
   expect(report.status).toBe(AttributionStatus.Watch)
   expect(report.accounts.intraday.identityBound).toBe(false)
-  expect(report.accounts.macroCore.netPnlMicros).toBeNull()
-  expect(report.accounts.macroCanary.tradedNotionalMicros).toBeNull()
-  expect(report.accounts.macroCanary.rotation.status).toBe(RotationStatus.Pending)
-  expect(report.combined.netPnlMicros).toBeNull()
-  expect(report.combined.maxDrawdown).toBeNull()
-  const review = nextOpen(0)
-  const shadowReceipt = nextOpen(2, review.reviewSha, manifestFor(coreId, canaryId, SleeveMode.Shadow)).receipt
-  const shadow = Result.getOrThrow(
-    buildWeeklyAttributionReport({ audit, sleeveReceipts: [...sleeveReceipts, shadowReceipt] }),
-  )
-  expect(shadow.accounts.macroCanary.rotation.status).toBe(RotationStatus.Pending)
 })
 
-test('subtracts external cash flows without claiming a time-weighted return for the affected series', () => {
-  const input = fixture()
-  const row = input.accountEvidence.macroSessions[0]
-  row.closingEquityMicros = usdMicros(10_510)
-  row.netExternalCashFlowMicros = usdMicros(500)
-  const report = Result.getOrThrow(buildWeeklyAttributionReport(input))
-  expect(report.accounts.macroCore.netPnlMicros).toBe('20000000')
-  expect(report.combined.netPnlMicros).toBe('430000000')
-  expect(report.combined.annualizedSharpe).toBeNull()
-  expect(report.accounts.macroCore.maxDrawdown).toBeNull()
-  expect(report.status).toBe(AttributionStatus.Watch)
-})
-
-const rehash = <A extends { portfolioSha256: string }>({ portfolioSha256: _old, ...receipt }: A) => ({
-  ...receipt,
-  portfolioSha256: hash(receipt),
-})
-const rejects = (input: unknown, kind: string) => {
-  const result = buildWeeklyAttributionReport(input)
-  expect(Result.isFailure(result)).toBe(true)
-  if (Result.isFailure(result)) expect(Redacted.value(result.failure.cause)).toMatchObject({ kind })
-}
-
-test('rejects a rehashed ID collision, broker verification mismatch, role swap and cross-wired audit', () => {
+test('rejects mismatched audit digest attestation', () => {
   const input = fixture(2)
-  const [first, second] = input.sleeveReceipts
-  rejects(
-    { ...input, sleeveReceipts: [rehash({ ...first, isolation: { ...first.isolation, intradayAccountId: coreId } })] },
-    'AccountCollision',
-  )
-  const crossWired = second.sleeves.map((sleeve) =>
-    sleeve.verifiedAccountId === coreId ? { ...sleeve, verifiedAccountId: canaryId } : sleeve,
-  )
-  rejects({ ...input, sleeveReceipts: [first, rehash({ ...second, sleeves: crossWired })] }, 'AccountMismatch')
-  const swapped = nextOpen(1, undefined, manifestFor(canaryId, coreId)).receipt
-  rejects({ ...input, sleeveReceipts: [first, swapped] }, 'AccountCrossWiring')
   rejects(
     {
       ...input,
-      accountEvidence: { ...input.accountEvidence, intraday: { ...input.accountEvidence.intraday, accountId: coreId } },
+      accountEvidence: { ...input.accountEvidence, intraday: { accountId: intradayId, auditSha256: sha } },
     },
     'AuditBindingMismatch',
   )
 })
 
-test('checks portfolio integrity and cross-checks included O1 reduction lineage', () => {
-  const input = fixture(2)
-  const [first, second] = input.sleeveReceipts
-  rejects({ ...input, sleeveReceipts: [first, { ...second, portfolioSha256: sha }] }, 'DigestMismatch')
-  rejects({ audit: input.audit, sleeveReceipts: [first, nextOpen(1, sha).receipt] }, 'RotationBindingMismatch')
-})
-
-test('retains a valid failed preflight as a breach without leaking its error or dating it as a successful session', () => {
-  const {
-    audit,
-    sleeveReceipts: [first],
-  } = fixture(2)
-  const manifest = manifestFor()
-  const failed = Result.getOrThrow(
-    makePortfolioReceipt(
-      manifest,
-      manifest.sleeves.map(({ sleeveId, accountId }) => ({
-        sleeveId,
-        accountId,
-        verifiedAccountId: null,
-        plan: null,
-        disposition: 'failed',
-        error: { stage: 'reconcile', code: 'AccountUnavailable', cause: { [secret]: email } },
-      })),
-    ),
-  )
-  const report = Result.getOrThrow(buildWeeklyAttributionReport({ audit, sleeveReceipts: [first, failed] }))
-  expect(report.accounts.macroCore.status).toBe(AttributionStatus.Breach)
-  expect(report.accounts.macroCanary.status).toBe(AttributionStatus.Breach)
-  expect(report.combined.netPnlMicros).toBeNull()
-  expect(renderWeeklyAttributionJson(report)).not.toContain(secret)
-  const delta = Result.getOrThrow(buildWeeklyKnowledgeDelta(report, commit))
-  expect(delta.rules).toHaveLength(1) // Only the independently verified F4 review is a finding.
-  expect(JSON.stringify(delta)).not.toContain(email)
-})
-
-test('renders deterministic JSON and Markdown and includes a hash-matched daily scorecard without its prose', () => {
+test('renders deterministic JSON and Markdown and includes a hash-matched daily scorecard', () => {
   const input = fixture()
-  const scorecard = Result.getOrThrow(buildScorecard({ intraday: [input.audit], macroCore: [], macroCanary: [] }))
+  const scorecard = Result.getOrThrow(buildScorecard({ intraday: [input.audit] }))
   const report = Result.getOrThrow(buildWeeklyAttributionReport({ ...input, scorecard }))
-  const permuted = Result.getOrThrow(
-    buildWeeklyAttributionReport({
-      ...input,
-      scorecard,
-      sleeveReceipts: input.sleeveReceipts.toReversed(),
-      accountEvidence: { ...input.accountEvidence, macroSessions: input.accountEvidence.macroSessions.toReversed() },
-    }),
-  )
   const markdown = renderWeeklyAttributionMarkdown(report)
-  expect(renderWeeklyAttributionJson(permuted)).toBe(renderWeeklyAttributionJson(report))
-  expect(renderWeeklyAttributionMarkdown(permuted)).toBe(markdown)
   expect(report.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 5 })
-  expect(markdown).toContain('| Combined | **QUALIFYING** | $430.00 |')
-  expect(markdown).toContain('**#3 two-phase rotation: COMPLETE.**')
-  expect(markdown).not.toContain('Missing macro ETF core receipt')
+  expect(markdown).toContain('#1 Intraday v3 (QQQ + SMH)')
+  expect(markdown).toContain('**QUALIFYING**')
   rejects(
     {
       ...input,
@@ -627,17 +634,12 @@ test('projects only verified aggregate rules and rejects an invalid provenance c
     sourceCommit: commit,
     verificationNote: expect.any(String),
   })
-  expect(delta.rules.map(({ name }) => name)).toEqual([
-    'Bayn B0 round-trip slippage, week of 2026-12-07',
-    'Bayn F4 whole-share sizing drift, week of 2026-12-07',
-  ])
-  for (const sensitive of [secret, email, intradayId, coreId, canaryId, sha]) {
+  expect(delta.rules.map(({ name }) => name)).toEqual(['Bayn B0 round-trip slippage, week of 2026-12-07'])
+  for (const sensitive of [secret, email, intradayId, sha]) {
     expect(JSON.stringify(delta)).not.toContain(sensitive)
     expect(renderWeeklyAttributionJson(report)).not.toContain(sensitive)
   }
-  const noVerifiedEvidence = Result.getOrThrow(
-    buildWeeklyAttributionReport({ audit: input.audit, sleeveReceipts: [input.sleeveReceipts.at(-1)] }),
-  )
+  const noVerifiedEvidence = Result.getOrThrow(buildWeeklyAttributionReport({ audit: input.audit }))
   expect(Result.isFailure(buildWeeklyKnowledgeDelta(noVerifiedEvidence, commit))).toBe(true)
   expect(Result.isFailure(buildWeeklyKnowledgeDelta(report, secret))).toBe(true)
   expect(
@@ -650,29 +652,18 @@ test('CLI emits a private proposal, refuses to overwrite, and rejects malformed 
   try {
     const input = fixture(1)
     const audit = join(dir, 'audit.json')
-    const portfolio = join(dir, 'portfolio.json')
     const accountEvidence = join(dir, 'account-evidence.json')
     const delta = join(dir, 'knowledge-delta.json')
     const cli = join(import.meta.dir, 'bayn-weekly-attribution-report.ts')
-    const args = [
-      '--audit',
-      audit,
-      '--sleeve-receipt',
-      portfolio,
-      '--account-evidence',
-      accountEvidence,
-      '--format',
-      'json',
-    ]
+    const args = ['--audit', audit, '--account-evidence', accountEvidence, '--format', 'json']
     const run = (output: string) =>
       Bun.spawnSync([process.execPath, cli, ...args, '--emit-knowledge-delta', output, '--source-commit', commit])
     await writeFile(audit, JSON.stringify(input.audit))
-    await writeFile(portfolio, JSON.stringify(input.sleeveReceipts[0]))
     await writeFile(accountEvidence, JSON.stringify(input.accountEvidence))
 
     const success = run(delta)
     expect(success.exitCode).toBe(0)
-    expect(success.stdout.toString()).toContain('bayn.weekly-attribution-report.v1')
+    expect(success.stdout.toString()).toContain('bayn.weekly-attribution-report.v2')
     const proposal = await readFile(delta, 'utf8')
     expect(proposal).toContain('knowledge-delta')
     expect(proposal).not.toContain(secret)
@@ -684,8 +675,8 @@ test('CLI emits a private proposal, refuses to overwrite, and rejects malformed 
     expect(await readFile(audit, 'utf8')).toBe(JSON.stringify(input.audit))
 
     const invalidPath = join(dir, 'must-not-write.json')
-    for (const corrupt of [`{"broken":"${secret}`, JSON.stringify({ ...input.sleeveReceipts[0], [secret]: email })]) {
-      await writeFile(portfolio, corrupt)
+    for (const corrupt of [`{"broken":"${secret}`, JSON.stringify({ ...input.audit, [secret]: email })]) {
+      await writeFile(audit, corrupt)
       const failed = run(invalidPath)
       const logs = failed.stdout.toString() + failed.stderr.toString()
       expect(failed.exitCode).not.toBe(0)
@@ -700,7 +691,7 @@ test('CLI emits a private proposal, refuses to overwrite, and rejects malformed 
 })
 
 test('interrupts outstanding reads, runs their finalizer once, and leaves defects in the defect channel', async () => {
-  const args = ['--audit', 'one.json', '--sleeve-receipt', 'two.json']
+  const args = ['--audit', 'one.json']
   let cleaned = 0
   await Effect.runPromise(
     Effect.gen(function* () {

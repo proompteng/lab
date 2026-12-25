@@ -46,7 +46,7 @@ export const FlamingoResearchPolicySchema = Schema.Struct({
   ...RetainedFlamingoResearchPolicySchema.fields,
   model: Schema.Literal(editorModel),
   checkpoint: Schema.Literal(editorCheckpoint),
-  servingImage: Schema.Literal('sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1'),
+  servingImage: Schema.Literal('sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56'),
   tokenizerRevision: Schema.Literal(editorCheckpoint),
   chatTemplateRevision: Schema.Literal(editorCheckpoint),
 })
@@ -92,6 +92,14 @@ const RetainedResearchRunSchema = Schema.Struct({
   ...ResearchRunSchema.fields,
   policy: Schema.Union([
     ResearchPolicySchema,
+    Schema.Struct({
+      ...RetainedFlamingoResearchPolicySchema.fields,
+      model: Schema.Literal(editorModel),
+      checkpoint: Schema.Literal(editorCheckpoint),
+      servingImage: Schema.Literal('sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1'),
+      tokenizerRevision: Schema.Literal(editorCheckpoint),
+      chatTemplateRevision: Schema.Literal(editorCheckpoint),
+    }),
     Schema.Struct({
       ...RetainedFlamingoResearchPolicySchema.fields,
       model: Schema.Literal(editorModel),

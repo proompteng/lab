@@ -6,22 +6,12 @@ const NonNegativeNumber = Schema.Number.pipe(
   Schema.check(Schema.isGreaterThanOrEqualTo(0)),
 )
 const PositiveNumber = Schema.Number.pipe(Schema.check(Schema.isInt()), Schema.check(Schema.isGreaterThanOrEqualTo(1)))
-const OutputBytes = Schema.Number.pipe(
-  Schema.check(Schema.isInt()),
-  Schema.check(Schema.isGreaterThanOrEqualTo(1024)),
-).annotate({
-  description: 'Per-stream reply page cap in bytes. Default: 20000. Server cap: 1048576. Retention is independent.',
-})
-const TimeoutSeconds = Schema.Number.pipe(
-  Schema.check(Schema.isInt()),
-  Schema.check(Schema.isGreaterThanOrEqualTo(1)),
-).annotate({
-  description: 'Timeout in seconds. Default: 60. Server cap: 1800.',
-})
-const SessionId = NonEmptyString.annotate({ description: 'Repo session id returned by repo_session_open.' })
+const OutputBytes = Schema.Number.pipe(Schema.check(Schema.isInt()), Schema.check(Schema.isGreaterThanOrEqualTo(1024)))
+const TimeoutSeconds = PositiveNumber
+const SessionId = NonEmptyString
 const Cursor = NonEmptyString.pipe(Schema.check(Schema.isMaxLength(512)))
 const WaitMs = NonNegativeNumber.pipe(Schema.check(Schema.isLessThanOrEqualTo(30_000))).annotate({
-  description: 'Wait for completion or new output, up to 30000 ms. Exec defaults to 1000; read defaults to 0.',
+  description: 'Defaults to 1000 for exec and 0 for read.',
 })
 const ReplyBytes = PositiveNumber.pipe(
   Schema.check(Schema.isGreaterThanOrEqualTo(4096)),
@@ -66,6 +56,7 @@ const JobIdentityFields = {
   commandHash: Schema.String,
   cwd: Schema.String,
   startedAt: Schema.String,
+  deadlineAt: Schema.String,
   stdoutBytes: NonNegativeNumber,
   stderrBytes: NonNegativeNumber,
   stdoutRetentionStartByte: NonNegativeNumber,
@@ -117,25 +108,15 @@ export const ExecutionOutputSchema = Schema.Union([
 export const ExecInputSchema = Schema.Struct({
   outputEncoding: Schema.optionalKey(Schema.Literals(['utf8', 'base64'])),
   requestKey: NonEmptyString.pipe(Schema.check(Schema.isMaxLength(128))).annotate({
-    description:
-      'Unique key for this execution. Retry the same key and command after an uncertain response; retries return the same job for one hour after completion.',
+    description: 'Reuse with identical execution inputs on retry.',
   }),
-  agentId: Schema.optionalKey(
-    NonEmptyString.pipe(Schema.check(Schema.isMaxLength(128))).annotate({
-      description: 'Advisory agent/task label, not an authorization identity.',
-    }),
-  ),
-  command: NonEmptyString.annotate({
-    description:
-      'User-requested terminal command line executed inside the private agents-shell workspace container. The tool returns output only.',
-  }),
-  cwd: Schema.optionalKey(
-    Schema.String.annotate({
-      description: 'Working directory relative to the owned repo session.',
-    }),
-  ),
+  agentId: Schema.optionalKey(NonEmptyString.pipe(Schema.check(Schema.isMaxLength(128)))),
+  command: NonEmptyString,
+  cwd: Schema.optionalKey(Schema.String),
   sessionId: SessionId,
-  timeoutSeconds: Schema.optionalKey(TimeoutSeconds),
+  timeoutSeconds: Schema.optionalKey(
+    TimeoutSeconds.annotate({ description: 'Timeout in seconds. Default: 60. Server cap: 1800.' }),
+  ),
   waitMs: Schema.optionalKey(WaitMs),
   maxBytes: Schema.optionalKey(ReplyBytes),
 })
@@ -166,17 +147,17 @@ export const ReadFileInputSchema = Schema.Struct({
   maxBytes: Schema.optionalKey(PositiveNumber),
   startLine: Schema.optionalKey(
     PositiveNumber.annotate({
-      description: '1-based starting line number (inclusive). Cannot be combined with byteOffset.',
+      description: 'First line, 1-based.',
     }),
   ),
   endLine: Schema.optionalKey(
     PositiveNumber.annotate({
-      description: '1-based ending line number (inclusive). Must be greater than or equal to startLine.',
+      description: 'Last line, inclusive.',
     }),
   ),
   byteOffset: Schema.optionalKey(
     NonNegativeNumber.annotate({
-      description: '0-based byte offset for paginated reads. Cannot be combined with startLine or endLine.',
+      description: 'Zero-based. Omit line range.',
     }),
   ),
 })
@@ -195,9 +176,7 @@ export const ReadFileOutputSchema = Schema.Struct({
 
 export const ApplyPatchInputSchema = Schema.Struct({
   patch: NonEmptyString,
-  cwd: Schema.optionalKey(
-    Schema.String.annotate({ description: 'Working directory relative to the owned repo session.' }),
-  ),
+  cwd: Schema.optionalKey(Schema.String),
   sessionId: SessionId,
   timeoutSeconds: Schema.optionalKey(TimeoutSeconds),
   maxOutputBytes: Schema.optionalKey(OutputBytes),
@@ -214,19 +193,16 @@ export const AgentGuideOutputSchema = Schema.Struct({
 
 export const ReadInputSchema = Schema.Struct({
   outputEncoding: Schema.optionalKey(Schema.Literals(['utf8', 'base64'])),
-  jobId: NonEmptyString.annotate({ description: 'Job id returned by exec.' }),
+  jobId: NonEmptyString,
   cursor: Cursor.annotate({
-    description: 'Cursor from the last exec/read reply. Continue from both streams without repeating output.',
+    description: 'Last exec/read cursor.',
   }),
   waitMs: Schema.optionalKey(WaitMs),
   maxBytes: Schema.optionalKey(ReplyBytes),
 })
 
 export const CancelInputSchema = Schema.Struct({
-  jobId: NonEmptyString.annotate({
-    description:
-      'Job id returned by exec. Sends SIGTERM, then SIGKILL if necessary, and returns the completion receipt.',
-  }),
+  jobId: NonEmptyString,
 })
 
 export const StatusInputSchema = Schema.Struct({
@@ -244,11 +220,7 @@ export const StatusOutputSchema = Schema.Struct({
 })
 
 export const CliInputSchema = Schema.Struct({
-  args: Schema.Array(Schema.String)
-    .pipe(Schema.check(Schema.isMinLength(1)))
-    .annotate({
-      description: 'Arguments passed to the executable, excluding the executable name.',
-    }),
+  args: Schema.Array(Schema.String).pipe(Schema.check(Schema.isMinLength(1))),
   cwd: Schema.optionalKey(Schema.String),
   sessionId: Schema.optionalKey(SessionId),
   timeoutSeconds: Schema.optionalKey(TimeoutSeconds),

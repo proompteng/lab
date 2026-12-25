@@ -1,8 +1,18 @@
+import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
+import { decodeFillFreeCancelTradeUpdate } from '../broker/trade-update-projection'
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
-import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import {
+  IntentState,
+  NativeProtectionSchema,
+  isBracketProtection,
+  isOcoProtection,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+} from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
@@ -10,7 +20,8 @@ import { protectionWrite, WriterFence, withWriterFence } from '../execution/writ
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
-import { currentUtcInstant } from '../time'
+import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbValue } from './jsonb-paths'
+import { currentUtcInstant, parseUtcMillis } from '../time'
 import {
   Sha256Schema,
   SignedMicrosSchema,
@@ -43,12 +54,11 @@ const FrontierRows = Schema.Array(
     authorityVersion: StrictNonEmptyStringSchema,
     cycleVersion: StrictNonEmptyStringSchema,
     reconciliationId: Schema.NullOr(Sha256Schema),
-    observationGeneration: Schema.NullOr(StrictNonEmptyStringSchema),
-    brokerEvents: StrictNonEmptyStringSchema,
+    observationSourceRevision: Schema.NullOr(StrictNonEmptyStringSchema),
+    observationQuotaGeneration: Schema.NullOr(StrictNonEmptyStringSchema),
     mutations: StrictNonEmptyStringSchema,
     protectionCommands: StrictNonEmptyStringSchema,
     latestCommand: Schema.NullOr(NativeProtectionCancelCommandSchema),
-    notifications: StrictNonEmptyStringSchema,
   }),
 )
 
@@ -59,12 +69,11 @@ const frontierReasons = [
   ['authorityVersion', 'frontier-authority-version'],
   ['cycleVersion', 'frontier-cycle-version'],
   ['reconciliationId', 'frontier-reconciliation'],
-  ['observationGeneration', 'frontier-observation-generation'],
-  ['brokerEvents', 'frontier-broker-events'],
+  ['observationSourceRevision', 'frontier-observation-source-revision'],
+  ['observationQuotaGeneration', 'frontier-observation-quota-generation'],
   ['mutations', 'frontier-mutations'],
   ['protectionCommands', 'frontier-protection-commands'],
   ['latestCommand', 'frontier-latest-command'],
-  ['notifications', 'frontier-notifications'],
 ] as const
 
 const readbackRejectionReason = (
@@ -113,7 +122,7 @@ const ProtectionReleaseEvidence = Schema.Struct({
 
 export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof ProtectionReleaseEvidence.Type) => {
   const { readback } = evidence
-  const [position] = readback.positions.value
+  const retained = readback.retainedBracket
   return Schema.decodeUnknownResult(
     ProtectionCloseBasisSchema,
     strictParseOptions,
@@ -124,7 +133,18 @@ export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof Pro
     reconciliationId: evidence.baselineReconciliationId,
     authorityGenerationHash: evidence.frontier.authorityGenerationHash,
     protectionIntentId: readback.command.intentId,
-    symbol: position?.symbol,
+    symbol: readback.root.value.symbol,
+    ...(retained === undefined
+      ? {}
+      : {
+          retainedBracket: {
+            intentId: retained.intentId,
+            symbol: retained.root.value.symbol,
+            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === retained.root.value.symbol)
+              ?.quantityAtoms,
+            orderIds: readback.openOrders.value.map(({ brokerOrderId }) => brokerOrderId).sort(),
+          },
+        }),
     signedQuantityAtoms: evidence.postedFills
       .reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n)
       .toString(),
@@ -147,9 +167,8 @@ const readReleaseFrontier = (
       c.state_version::text AS "cycleVersion",
       (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
         ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) AS "reconciliationId",
-      (SELECT generation::text FROM broker_observations WHERE account_id = ${accountId}) AS "observationGeneration",
-      (SELECT count(*)::text FROM broker_events WHERE account_id = ${accountId}
-        AND observed_at > ${reconciledAt}::timestamptz) AS "brokerEvents",
+      (SELECT source_revision FROM broker_observations WHERE account_id = ${accountId}) AS "observationSourceRevision",
+      (SELECT quota_generation::text FROM broker_observations WHERE account_id = ${accountId}) AS "observationQuotaGeneration",
       (SELECT count(*)::text FROM mutation_events m JOIN intents i USING (intent_id) WHERE i.account_id = ${accountId}
         AND m.occurred_at >= ${reconciledAt}::timestamptz
         AND NOT (m.intent_id IS NOT DISTINCT FROM ${admittedIntentId ?? null} AND m.event_type = 'SUBMIT_STARTED')) AS mutations,
@@ -159,9 +178,7 @@ const readReleaseFrontier = (
                'requestedAt', to_char(x.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
        FROM native_protection_cancel_commands x JOIN intents i USING (intent_id, account_id)
        WHERE x.account_id = ${accountId} AND i.cycle_id = ${cycleId} AND NOT x.reanchor
-       ORDER BY x.requested_at DESC, x.intent_id, x.broker_order_id LIMIT 1) AS "latestCommand",
-      (SELECT count(*)::text FROM broker_source_events WHERE account_id = ${accountId}
-        AND recorded_at >= ${reconciledAt}::timestamptz) AS notifications
+       ORDER BY x.requested_at DESC, x.intent_id, x.broker_order_id LIMIT 1) AS "latestCommand"
     FROM authority_state a CROSS JOIN autonomous_cycles c
     WHERE a.singleton AND c.account_id = ${accountId} AND c.cycle_id = ${cycleId} AND c.state = 'ACTIVE'
       AND (${currentAccountPostingBasis(sql, accountId, reconciledAt)})
@@ -170,58 +187,291 @@ const readReleaseFrontier = (
     Effect.map(([row]) => row),
   )
 
-// The feed can project our own accepted cancellation before the four-read proof starts.
-// Keep the event in the frontier count. A second event, including a second copy of this
-// one, still invalidates the proof at record, admission and submission.
-const projectedCancelMatches = (
+const PostReconciliationBrokerEventRows = Schema.Array(
+  Schema.Struct({
+    eventId: Sha256Schema,
+    broker: Schema.String,
+    eventKind: Schema.String,
+    occurredAfterRequest: Schema.Boolean,
+    updatedAfterRequest: Schema.NullOr(Schema.Boolean),
+    observedInRange: Schema.Boolean,
+    intentId: Schema.NullOr(Schema.String),
+    brokerOrderId: Schema.NullOr(Schema.String),
+    clientOrderId: Schema.NullOr(Schema.String),
+    parentBrokerOrderId: Schema.NullOr(Schema.String),
+    symbol: Schema.NullOr(Schema.String),
+    side: Schema.NullOr(Schema.String),
+    orderType: Schema.NullOr(Schema.String),
+    timeInForce: Schema.NullOr(Schema.String),
+    quantityAtoms: Schema.NullOr(Schema.String),
+    filledQuantityAtoms: Schema.NullOr(Schema.String),
+    limitPriceMicros: Schema.NullOr(Schema.String),
+    stopPriceMicros: Schema.NullOr(Schema.String),
+    status: Schema.NullOr(Schema.String),
+  }),
+)
+
+const PostReconciliationNotificationRows = Schema.Array(
+  Schema.Struct({
+    eventKind: Schema.String,
+    notification: Schema.NullOr(Schema.String),
+    projectionOutcome: Schema.NullOr(Schema.String),
+    orderEventId: Schema.NullOr(Schema.String),
+    fillEventId: Schema.NullOr(Schema.String),
+  }),
+)
+
+type CancelVerificationIntent = Pick<
+  ProtectionReleaseBasis['protectionIntent'],
+  'clientOrderId' | 'symbol' | 'quantityAtoms' | 'protection'
+>
+
+const isWorkingOrderStatus = (status: OrderStatus): boolean =>
+  status === OrderStatus.New || status === OrderStatus.Pending || status === OrderStatus.PartiallyFilled
+
+const isBoundedLegQuantity = (legQuantityAtoms: string | undefined, intentQuantityAtoms: string): boolean => {
+  if (legQuantityAtoms === undefined) return false
+  const leg = BigInt(legQuantityAtoms)
+  return leg > 0n && leg <= BigInt(intentQuantityAtoms)
+}
+
+// Verify every post-reconciliation broker event and TradeUpdate semantically instead of freezing
+// mutable arrival counters or broker_observations.generation. Any fill, reject, unrelated order,
+// retained-leg update, SessionReady, or malformed frame immediately invalidates the release proof.
+const verifyPostReconciliationCancelEvents = (
   sql: PgClient.PgClient,
-  latch: typeof LatchRows.value.Type,
-  intent: ProtectionReleaseBasis['protectionIntent'],
-  requireSource: boolean,
+  input: {
+    readonly command: typeof NativeProtectionCancelCommandSchema.Type
+    readonly protectionIntent: CancelVerificationIntent
+    readonly trigger: JevExitTarget
+  },
 ) =>
   Effect.gen(function* () {
-    const { command, trigger } = latch
+    const { command, protectionIntent, trigger } = input
     const state = trigger.evidence.portfolio.brokerState
-    const prior = state.orders.find((o) => o.brokerOrderId === command.brokerOrderId)
+    const group = state.orders.filter((order) => order.intentId === command.intentId)
+    const target = group.find((order) => order.brokerOrderId === command.brokerOrderId)
+    if (target === undefined || target.accountId !== command.accountId || target.symbol !== protectionIntent.symbol)
+      return 'frontier-broker-events' as const
+    const isBracket = isBracketProtection(protectionIntent.protection)
+    const isOco = isOcoProtection(protectionIntent.protection)
+    if (isBracket) {
+      const parent = group.find((order) => order.parentBrokerOrderId === undefined)
+      const profit = group.find(
+        (order) => order.parentBrokerOrderId === parent?.brokerOrderId && order.orderType === OrderType.Limit,
+      )
+      const stop = group.find(
+        (order) => order.parentBrokerOrderId === parent?.brokerOrderId && order.orderType === OrderType.StopLimit,
+      )
+      if (
+        group.length !== 3 ||
+        !group.every((order) => order.accountId === command.accountId && order.symbol === protectionIntent.symbol) ||
+        parent?.quantityAtoms !== protectionIntent.quantityAtoms ||
+        parent.status !== OrderStatus.Filled ||
+        parent.clientOrderId !== protectionIntent.clientOrderId ||
+        parent.filledQuantityAtoms !== protectionIntent.quantityAtoms ||
+        profit === undefined ||
+        stop === undefined ||
+        !isBoundedLegQuantity(profit.quantityAtoms, protectionIntent.quantityAtoms) ||
+        !isBoundedLegQuantity(stop.quantityAtoms, protectionIntent.quantityAtoms) ||
+        profit.brokerOrderId === stop.brokerOrderId ||
+        profit.side !== stop.side
+      )
+        return 'frontier-broker-events' as const
+      if (
+        target.status === OrderStatus.Pending &&
+        (target.orderType !== OrderType.StopLimit ||
+          target.filledQuantityAtoms !== '0' ||
+          (profit.status !== OrderStatus.New && profit.status !== OrderStatus.PartiallyFilled))
+      )
+        return 'frontier-broker-events' as const
+    } else if (isOco) {
+      const parent = group.find(
+        (order) => order.parentBrokerOrderId === undefined && order.orderType === OrderType.Limit,
+      )
+      const stop = group.find(
+        (order) => order.parentBrokerOrderId === parent?.brokerOrderId && order.orderType === OrderType.StopLimit,
+      )
+      if (
+        group.length !== 2 ||
+        !group.every((order) => order.accountId === command.accountId && order.symbol === protectionIntent.symbol) ||
+        parent?.quantityAtoms !== protectionIntent.quantityAtoms ||
+        parent.clientOrderId !== protectionIntent.clientOrderId ||
+        stop === undefined ||
+        !isBoundedLegQuantity(stop.quantityAtoms, protectionIntent.quantityAtoms) ||
+        parent.brokerOrderId === stop.brokerOrderId ||
+        parent.side !== stop.side
+      )
+        return 'frontier-broker-events' as const
+      if (
+        target.status === OrderStatus.Pending &&
+        (target.orderType !== OrderType.StopLimit ||
+          target.filledQuantityAtoms !== '0' ||
+          (parent.status !== OrderStatus.New && parent.status !== OrderStatus.PartiallyFilled))
+      )
+        return 'frontier-broker-events' as const
+    } else return 'frontier-broker-events' as const
+
+    const allowedLegs = group.filter((order) => isWorkingOrderStatus(order.status))
     if (
-      prior === undefined ||
-      prior.intentId !== command.intentId ||
-      prior.accountId !== command.accountId ||
-      (prior.parentBrokerOrderId === undefined &&
-        (!isOcoProtection(intent.protection) || prior.clientOrderId !== intent.clientOrderId)) ||
-      prior.quantityAtoms === undefined ||
-      (prior.status !== OrderStatus.New && prior.status !== OrderStatus.PartiallyFilled)
+      !allowedLegs.some((leg) => leg.brokerOrderId === target.brokerOrderId) ||
+      allowedLegs.some((leg) => leg.quantityAtoms === undefined)
     )
-      return false
+      return 'frontier-broker-events' as const
+    const allowedById = new Map(allowedLegs.map((leg) => [leg.brokerOrderId, leg]))
     const now = yield* currentUtcInstant
-    const [observed] = yield* sql`
-      SELECT 1 FROM broker_events e JOIN orders o USING (account_id,event_id)
-      WHERE e.account_id=${command.accountId} AND e.broker='ALPACA' AND e.event_kind='ORDER'
+    const nowMs = parseUtcMillis(now)
+    const requestedMs = parseUtcMillis(command.requestedAt)
+    if (nowMs === undefined || requestedMs === undefined) return 'frontier-broker-events' as const
+
+    const brokerEventRows = yield* sql`
+      SELECT e.event_id AS "eventId",
+             e.broker,
+             e.event_kind AS "eventKind",
+             e.occurred_at >= ${command.requestedAt}::timestamptz AS "occurredAfterRequest",
+             o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz AS "updatedAfterRequest",
+             e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz AS "observedInRange",
+             o.intent_id AS "intentId",
+             o.broker_order_id AS "brokerOrderId",
+             o.client_order_id AS "clientOrderId",
+             o.parent_broker_order_id AS "parentBrokerOrderId",
+             o.symbol,
+             o.side,
+             o.order_type AS "orderType",
+             o.time_in_force AS "timeInForce",
+             o.quantity_atoms::text AS "quantityAtoms",
+             o.filled_quantity_atoms::text AS "filledQuantityAtoms",
+             o.limit_price_micros::text AS "limitPriceMicros",
+             o.stop_price_micros::text AS "stopPriceMicros",
+             o.status
+      FROM broker_events e
+      LEFT JOIN orders o USING (account_id, event_id)
+      WHERE e.account_id = ${command.accountId}
         AND e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
-        AND e.occurred_at >= ${command.requestedAt}::timestamptz
-        AND o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz
-        AND e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz
-        AND (NOT ${requireSource}::boolean OR EXISTS (
-          SELECT 1 FROM broker_source_events s JOIN broker_source_event_projections p USING (account_id,event_id)
-          WHERE s.account_id=e.account_id AND s.event_kind='TradeUpdate'
-            AND s.recorded_at>=${state.reconciliation.reconciledAt}::timestamptz
-            AND p.source_revision=s.source_revision AND p.outcome='PROJECTED'
-            AND p.order_event_id=e.event_id AND p.fill_event_id IS NULL
-        ))
-        AND o.status='CANCELED' AND o.intent_id=${command.intentId}
-        AND o.broker_order_id=${command.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
-        AND o.parent_broker_order_id IS NOT DISTINCT FROM ${prior.parentBrokerOrderId ?? null}
-        AND o.symbol=${prior.symbol}
-        AND o.side=${prior.side} AND o.order_type=${prior.orderType} AND o.time_in_force=${prior.timeInForce}
-        AND o.quantity_atoms=${prior.quantityAtoms}::numeric AND o.filled_quantity_atoms=${prior.filledQuantityAtoms}::numeric
-        AND o.limit_price_micros IS NOT DISTINCT FROM ${prior.limitPriceMicros ?? null}::numeric
-        AND o.stop_price_micros IS NOT DISTINCT FROM ${prior.stopPriceMicros ?? null}::numeric
-    `
-    return observed !== undefined
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PostReconciliationBrokerEventRows, strictParseOptions)))
+
+    const verifiedOrderEventBrokerId = new Map<string, string>()
+    const pendingOrderEventIds = new Set<string>()
+    const canceledLegIds = new Set<string>()
+    for (const row of brokerEventRows) {
+      if (
+        row.broker !== 'ALPACA' ||
+        row.eventKind !== 'ORDER' ||
+        !row.occurredAfterRequest ||
+        row.updatedAfterRequest !== true ||
+        !row.observedInRange ||
+        row.intentId !== command.intentId ||
+        row.brokerOrderId === null
+      )
+        return 'frontier-broker-events' as const
+      const prior = allowedById.get(row.brokerOrderId)
+      if (
+        prior === undefined ||
+        (row.status !== OrderStatus.Canceled && row.status !== OrderStatus.Pending) ||
+        row.clientOrderId !== prior.clientOrderId ||
+        (row.parentBrokerOrderId ?? null) !== (prior.parentBrokerOrderId ?? null) ||
+        row.symbol !== prior.symbol ||
+        row.side !== prior.side ||
+        row.orderType !== prior.orderType ||
+        row.timeInForce !== prior.timeInForce ||
+        row.quantityAtoms !== prior.quantityAtoms ||
+        row.filledQuantityAtoms !== prior.filledQuantityAtoms ||
+        (row.limitPriceMicros ?? null) !== (prior.limitPriceMicros ?? null) ||
+        (row.stopPriceMicros ?? null) !== (prior.stopPriceMicros ?? null)
+      )
+        return 'frontier-broker-events' as const
+      verifiedOrderEventBrokerId.set(row.eventId, row.brokerOrderId)
+      if (row.status === OrderStatus.Pending) pendingOrderEventIds.add(row.eventId)
+      else canceledLegIds.add(row.brokerOrderId)
+    }
+
+    const notificationRows = yield* sql`
+      SELECT s.event_kind AS "eventKind",
+             s.notification::text AS notification,
+             p.outcome AS "projectionOutcome",
+             p.order_event_id AS "orderEventId",
+             p.fill_event_id AS "fillEventId"
+      FROM broker_source_events s
+      LEFT JOIN broker_source_event_projections p USING (account_id, event_id)
+      WHERE s.account_id = ${command.accountId}
+        AND s.recorded_at >= ${state.reconciliation.reconciledAt}::timestamptz
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PostReconciliationNotificationRows, strictParseOptions)))
+
+    const verifyDecodedCancel = (notificationText: string | null) => {
+      if (notificationText === null) return undefined
+      const decoded = decodeFillFreeCancelTradeUpdate(notificationText, command.accountId)
+      if (decoded === undefined) return undefined
+      const prior = allowedById.get(decoded.order.brokerOrderId)
+      if (prior === undefined) return undefined
+      if (
+        decoded.order.accountId !== command.accountId ||
+        decoded.order.clientOrderId !== prior.clientOrderId ||
+        decoded.order.symbol !== prior.symbol ||
+        decoded.order.side !== prior.side ||
+        decoded.order.orderType !== prior.orderType ||
+        decoded.order.timeInForce !== prior.timeInForce ||
+        decoded.order.quantityAtoms !== prior.quantityAtoms ||
+        decoded.order.filledQuantityAtoms !== prior.filledQuantityAtoms ||
+        (decoded.order.limitPriceMicros ?? null) !== (prior.limitPriceMicros ?? null) ||
+        (decoded.order.stopPriceMicros ?? null) !== (prior.stopPriceMicros ?? null) ||
+        decoded.order.replaces !== undefined ||
+        decoded.order.replacedBy !== undefined
+      )
+        return undefined
+      const eventAtMs = parseUtcMillis(decoded.order.canceledAt ?? decoded.order.updatedAt ?? decoded.eventTimestamp)
+      if (eventAtMs === undefined || eventAtMs < requestedMs || eventAtMs > nowMs) return undefined
+      return decoded
+    }
+
+    const backedPendingOrderEventIds = new Set<string>()
+    for (const row of notificationRows) {
+      if (row.eventKind !== 'TradeUpdate') return 'frontier-notifications' as const
+      if (row.projectionOutcome !== null) {
+        if (
+          row.projectionOutcome !== 'PROJECTED' ||
+          row.fillEventId !== null ||
+          row.orderEventId === null ||
+          !verifiedOrderEventBrokerId.has(row.orderEventId)
+        )
+          return 'frontier-notifications' as const
+        const expectedBrokerId = verifiedOrderEventBrokerId.get(row.orderEventId)
+        if (pendingOrderEventIds.has(row.orderEventId)) {
+          const decoded = verifyDecodedCancel(row.notification)
+          if (
+            decoded === undefined ||
+            decoded.brokerEvent !== 'pending_cancel' ||
+            decoded.order.brokerOrderId !== expectedBrokerId
+          )
+            return 'frontier-notifications' as const
+          backedPendingOrderEventIds.add(row.orderEventId)
+        } else if (row.notification !== null && row.notification.trim() !== '{}') {
+          const decoded = verifyDecodedCancel(row.notification)
+          if (
+            decoded === undefined ||
+            decoded.brokerEvent !== 'canceled' ||
+            decoded.order.brokerOrderId !== expectedBrokerId
+          )
+            return 'frontier-notifications' as const
+        }
+      } else {
+        const decoded = verifyDecodedCancel(row.notification)
+        if (decoded === undefined) return 'frontier-notifications' as const
+        if (decoded.brokerEvent === 'canceled') canceledLegIds.add(decoded.order.brokerOrderId)
+      }
+    }
+
+    for (const pendingEventId of pendingOrderEventIds) {
+      if (!backedPendingOrderEventIds.has(pendingEventId)) return 'frontier-broker-events' as const
+    }
+    return allowedLegs.every((leg) => canceledLegIds.has(leg.brokerOrderId)) ? 'all-canceled' : 'ok'
   })
 
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
-export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =>
+export const readProtectionReleaseBasis = (
+  accountId: string,
+  cycleId: string,
+  probe?: { readonly coalescingDelayMs: number; readonly maximumReadMs: number; readonly maximumAgeMs: number },
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const [latch] = yield* sql`
@@ -250,25 +500,62 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
     const stored = yield* intents.read(latch.command.intentId)
     if (Option.isNone(stored)) return undefined
     const reconciliation = latch.trigger.evidence.portfolio.brokerState.reconciliation
-    const frontier = yield* readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
-    if (
-      frontier === undefined ||
-      frontier.authorityGenerationHash !== stored.value.intent.authorityGenerationHash ||
-      frontier.reconciliationId !== reconciliation.reconciliationId ||
-      frontier.mutations !== '0' ||
-      frontier.protectionCommands !== '1' ||
-      !canonicalJsonEqualV1(frontier.latestCommand, latch.command)
-    )
-      return undefined
-    // A notification already present when the first snapshot is taken is not
-    // fenced by subsequent generation equality. It must prove this exact cancel.
-    if (frontier.brokerEvents !== '0' || frontier.notifications !== '0') {
+    const load = readReleaseFrontier(sql, accountId, cycleId, reconciliation.reconciledAt)
+    const frontierIsCurrent = (candidate: ReleaseFrontier | undefined): candidate is ReleaseFrontier =>
+      candidate !== undefined &&
+      candidate.authorityGenerationHash === stored.value.intent.authorityGenerationHash &&
+      candidate.reconciliationId === reconciliation.reconciliationId &&
+      candidate.mutations === '0' &&
+      candidate.protectionCommands === '1' &&
+      canonicalJsonEqualV1(candidate.latestCommand, latch.command)
+    let frontier = yield* load
+    if (!frontierIsCurrent(frontier)) return undefined
+    let cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+      command: latch.command,
+      protectionIntent: stored.value.intent,
+      trigger: latch.trigger,
+    })
+    if (cancelCheck === 'frontier-broker-events' || cancelCheck === 'frontier-notifications') return undefined
+    // If Alpaca has not yet emitted canceled for every working leg, give it at most one
+    // coalescing interval from acceptance so readback avoids an unnecessary premature miss.
+    if (probe !== undefined && cancelCheck === 'ok') {
+      const now = yield* Clock.currentTimeMillis
+      const accepted = Date.parse(latch.acceptedAt)
+      const deadline = Math.min(Date.parse(latch.trigger.commitDeadlineAt), accepted + probe.maximumAgeMs)
+      const waitMs = Math.max(0, accepted + probe.coalescingDelayMs - now)
+      if (now >= accepted && waitMs > 0 && now + waitMs + probe.maximumReadMs < deadline) {
+        yield* Effect.sleep(waitMs)
+        frontier = yield* load
+        if (!frontierIsCurrent(frontier)) return undefined
+        cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+          command: latch.command,
+          protectionIntent: stored.value.intent,
+          trigger: latch.trigger,
+        })
+        if (cancelCheck === 'frontier-broker-events' || cancelCheck === 'frontier-notifications') return undefined
+      }
+    }
+    const book = latch.trigger.evidence.portfolio.brokerState
+    const openPositions = book.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+    let retainedIntent: ProtectionReleaseBasis['retainedIntent']
+    if (openPositions.length > 1) {
+      // A second position is eligible only when its original bracket or OCO can be verified independently.
+      if (openPositions.length !== 2) return undefined
+      const otherPosition = openPositions.find((position) => position.symbol !== stored.value.intent.symbol)
+      if (otherPosition === undefined) return undefined
+      const otherWorking = book.orders.filter(
+        (order) => order.symbol === otherPosition.symbol && isWorkingOrderStatus(order.status),
+      )
+      const otherIntentIds = new Set(otherWorking.map((order) => order.intentId))
+      const [otherId] = otherIntentIds
+      if (otherWorking.length === 0 || otherIntentIds.size !== 1 || otherId === undefined) return undefined
+      const other = yield* intents.read(otherId)
       if (
-        frontier.brokerEvents !== '1' ||
-        (frontier.notifications !== '0' && frontier.notifications !== '1') ||
-        !(yield* projectedCancelMatches(sql, latch, stored.value.intent, frontier.notifications === '1'))
+        Option.isNone(other) ||
+        (!isBracketProtection(other.value.intent.protection) && !isOcoProtection(other.value.intent.protection))
       )
         return undefined
+      retainedIntent = other.value.intent
     }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
@@ -288,6 +575,7 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
     return {
       ...latch,
       protectionIntent: stored.value.intent,
+      ...(retainedIntent === undefined ? {} : { retainedIntent }),
       postedFills,
       frontier,
     } satisfies ProtectionReleaseBasis & {
@@ -338,6 +626,15 @@ export const recordProtectionReleaseProof = (
       }
       if (!canonicalJsonEqualV1(frontier, current)) {
         yield* annotateProtectionReleaseRecord('rejected', firstFrontierMismatchReason(frontier, current))
+        return undefined
+      }
+      const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+        command,
+        protectionIntent: basis.protectionIntent,
+        trigger,
+      })
+      if (cancelCheck === 'frontier-broker-events' || cancelCheck === 'frontier-notifications') {
+        yield* annotateProtectionReleaseRecord('rejected', cancelCheck)
         return undefined
       }
       const evidence = {
@@ -392,7 +689,11 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const [row] = yield* sql`
-        SELECT proof.evidence, c.exit_target AS trigger
+        SELECT proof.evidence, c.exit_target AS trigger,
+          i.client_order_id AS "clientOrderId",
+          i.symbol,
+          i.quantity_atoms::text AS "quantityAtoms",
+          i.protection
         FROM protection_release_proofs AS proof
         JOIN native_protection_cancel_commands c USING (intent_id, broker_order_id, requested_at)
         JOIN intents i USING (intent_id, account_id)
@@ -400,12 +701,21 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
       `.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(
-            Schema.Array(Schema.Struct({ evidence: ProtectionReleaseEvidence, trigger: JevExitTargetSchema })),
+            Schema.Array(
+              Schema.Struct({
+                evidence: ProtectionReleaseEvidence,
+                trigger: JevExitTargetSchema,
+                clientOrderId: StrictNonEmptyStringSchema,
+                symbol: StrictNonEmptyStringSchema,
+                quantityAtoms: UnsignedMicrosSchema,
+                protection: Schema.NullOr(NativeProtectionSchema),
+              }),
+            ),
             strictParseOptions,
           ),
         ),
       )
-      if (row === undefined) return undefined
+      if (row === undefined || row.protection === null) return undefined
       const { evidence } = row
       const hash = canonicalHashV1Result(evidence)
       const age = (yield* Clock.currentTimeMillis) - Date.parse(evidence.readback.root.evidence.observedAt)
@@ -427,6 +737,17 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
         scope.admittedIntentId,
       )
       if (current === undefined || !canonicalJsonEqualV1(evidence.frontier, current)) return undefined
+      const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+        command: evidence.readback.command,
+        protectionIntent: {
+          clientOrderId: row.clientOrderId,
+          symbol: row.symbol,
+          quantityAtoms: row.quantityAtoms,
+          protection: row.protection,
+        },
+        trigger: row.trigger,
+      })
+      if (cancelCheck === 'frontier-broker-events' || cancelCheck === 'frontier-notifications') return undefined
       return yield* consume(evidence, row.trigger)
     }),
   )
@@ -460,22 +781,22 @@ export const readProtectionSubmit = (
       SELECT i.account_id AS "accountId", i.cycle_id AS "cycleId",
         i.authority_generation_hash AS "authorityGenerationHash",
         i.symbol, i.side, i.order_type AS "orderType", i.quantity_atoms::text AS "quantityAtoms",
-        c.document #> '{document,plannerInput,protectionClose}' AS "protectionClose",
-        (c.document #>> '{document,plannerInput,maximumInputAgeMs}')::integer AS "maximumAgeMs",
-        c.document ->> 'expiresAt' AS "expiresAt",
+        ${jsonbValue('c.document', ClosureDocumentPaths.protectionClose)} AS "protectionClose",
+        ${jsonbInteger('c.document', ClosureDocumentPaths.maximumInputAgeMs)} AS "maximumAgeMs",
+        ${jsonbText('c.document', ClosureDocumentPaths.expiresAt)} AS "expiresAt",
         to_char(execution_account_commit_now(i.account_id) AT TIME ZONE 'UTC',
           'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "databaseAt"
       FROM intents i JOIN autonomous_cycle_paper_closures c USING (cycle_id)
       WHERE i.intent_id = ${intentId} AND i.protection IS NULL AND i.order_type = 'LIMIT'
         AND i.state = ${phase === 'admission' ? IntentState.Approved : IntentState.IoStarted}
-        AND c.document #> '{document,orderedIntentIds}' = jsonb_build_array(i.intent_id)
-        AND c.document #>> '{document,bindings,strategyDecisionHash}' = i.decision_hash
-        AND c.document #>> '{document,deltaRisk,0,evaluation,decision,decisionId}' = i.risk_decision_id
-        AND c.document #>> '{document,plannerInput,protectionClose,proofId}' = ${proofId}
+        AND ${jsonbValue('c.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(i.intent_id)
+        AND ${jsonbText('c.document', ClosureDocumentPaths.strategyDecisionHash)} = i.decision_hash
+        AND ${jsonbText('c.document', ClosureDocumentPaths.firstDeltaRiskDecisionId)} = i.risk_decision_id
+        AND ${jsonbText('c.document', ClosureDocumentPaths.protectionCloseProofId)} = ${proofId}
         AND (${phase === 'admission'} OR EXISTS (
           SELECT 1 FROM mutation_events m JOIN execution_decision_admissions a USING (event_id)
           WHERE m.intent_id = i.intent_id AND m.event_type = 'SUBMIT_STARTED'
-            AND a.decision_id = c.document #>> '{document,contentHash}'
+            AND a.decision_id = ${jsonbText('c.document', ClosureDocumentPaths.contentHash)}
         ))
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ProtectionSubmitRows, strictParseOptions)))
     if (
@@ -518,7 +839,7 @@ export const readCurrentProtectionClose = (
   reference: ProtectionReleaseReference,
   accountId: string,
   maximumObservationAgeMs: number,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ) =>
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
@@ -540,7 +861,7 @@ export const readCurrentProtectionClose = (
         accountId,
         evidence.baselineReconciledAt,
         0,
-        replayOpeningPeakMicros,
+        replayOpening,
       )
       if (
         riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||

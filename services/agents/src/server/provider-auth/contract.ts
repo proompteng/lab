@@ -35,6 +35,13 @@ export type AgentProviderAuthorizationConfig = {
   readonly protectedServiceAccount: string | null
 }
 
+export type AgentProviderWorkloadIsolationConfig = {
+  readonly providerName: string
+  readonly namespace: string
+  readonly protectedVolumes: readonly string[]
+  readonly protectedServiceAccount: string | null
+}
+
 const VALID_PROVIDER_RESOURCE_ID = /^[A-Za-z0-9/_|=+-]{1,256}$/
 const VALID_ACCOUNT = /^[\x21-\x7e]{1,256}$/
 const VALID_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
@@ -151,6 +158,40 @@ export const parseProviderAuthorization = (
     allowSwarmDelegation,
     requireJobRuntime,
     protectedVolumes: extractProtectedVolumes(provider),
+    protectedServiceAccount,
+  }
+}
+
+/**
+ * Extracts workload isolation boundaries (protected PVCs and dedicated runner ServiceAccount)
+ * independently of `spec.authorization.mode`.
+ *
+ * Returns `null` when a provider declares no protected PVC volumes (via `spec.workload.volumes`
+ * or `spec.authorization.protectedVolumes`). Providers that mount personal or shared credential
+ * volumes (such as `agy-ultra` with `mode: "none"`) still isolate interactive Pod access and
+ * PVC/VolumeSnapshot copy operations from `system:*` service accounts regardless of Pod name.
+ */
+export const parseProviderWorkloadIsolation = (
+  provider: Record<string, unknown>,
+  fallbackNamespace?: string,
+): AgentProviderWorkloadIsolationConfig | null => {
+  const protectedVolumes = extractProtectedVolumes(provider)
+  if (protectedVolumes.length === 0) return null
+  const providerName = asString(readNested(provider, ['metadata', 'name']))?.trim() ?? ''
+  const namespace = asString(readNested(provider, ['metadata', 'namespace']))?.trim() || fallbackNamespace?.trim() || ''
+  if (!providerName || !namespace) {
+    throw new ProviderAuthorizationError(
+      400,
+      'Workload-isolated AgentProvider requires metadata.name and namespace',
+      'InvalidAuthPolicy',
+    )
+  }
+  const protectedServiceAccount =
+    asString(readNested(provider, ['spec', 'workload', 'serviceAccountName']))?.trim() || null
+  return {
+    providerName,
+    namespace,
+    protectedVolumes,
     protectedServiceAccount,
   }
 }

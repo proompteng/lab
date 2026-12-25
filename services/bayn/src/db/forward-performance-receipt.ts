@@ -11,6 +11,8 @@ import {
 } from '../execution/mandate'
 import { PgClient } from '@effect/sql-pg'
 
+import { DecisionDocumentPaths, jsonbText } from './jsonb-paths'
+
 import { canonicalHashV1Result } from '../hash'
 import {
   ImageDigestSchema,
@@ -413,10 +415,10 @@ export const persistForwardPerformanceReceipt = (envelope: ForwardPerformanceRec
                 WHERE decision.cycle_id = cycle.cycle_id
                   AND decision.decision_hash = cycle.decision_hash
                   AND decision.schema_version IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')
-                  AND decision.document ->> 'mode' = 'PAPER'
-                  AND decision.document #>> '{bindings,accountId}' = generation.account_id
-                  AND decision.document #>> '{bindings,qualificationRunId}' = cycle.qualification_run_id
-                  AND decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+                  AND ${jsonbText('decision.document', DecisionDocumentPaths.mode)} = 'PAPER'
+                  AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAccountId)} = generation.account_id
+                  AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsQualificationRunId)} = cycle.qualification_run_id
+                  AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAuthorityGenerationHash)} = generation.generation_hash
               )
             )
             AND (

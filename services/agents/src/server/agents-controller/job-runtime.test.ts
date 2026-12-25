@@ -1276,50 +1276,23 @@ describe('agents controller job-runtime module', () => {
     const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const authorize = vi.fn(async () => ({
-      allowed: true,
-      auditReceiptId: 'audit-launch-1',
-      revision: '1',
-      recoveryGeneration: 1,
-      grantId: 'grant-1',
-      leaseId: 'receipt-launch-1',
-      issuerHumanId: 'human-greg',
-      expiresAtUnixMs: Date.now() + 120_000,
-      reason: '',
-    }))
-    setProviderAuthorizerForTest({ authorize, revoke: vi.fn() })
-    try {
-      await submitJobRun(
-        kube as never,
-        { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
-        { metadata: { name: 'agy-ultra' }, spec: {} },
-        provider,
-        { text: 'Reply OK' },
-        null,
-        namespace,
-        'registry.example/agents-codex-runner:standard',
-        'job',
-      )
-    } finally {
-      setProviderAuthorizerForTest(null)
-    }
-    expect(authorize).toHaveBeenCalledWith(
-      expect.objectContaining({
-        stage: AgentProviderStage.LAUNCH_RECHECK,
-        action: 'launch',
-        namespace,
-        runName: 'personal-agy',
-        runUid: 'run-uid',
-        agentRef: 'agy-ultra',
-        providerResourceId: 'agents/agy-ultra',
-        providerAccount: 'personal-google-ai',
-        model: 'gemini-pro-orchestrator-neon',
-      }),
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      provider,
+      { text: 'Reply OK' },
+      null,
+      namespace,
+      'registry.example/agents-codex-runner:standard',
+      'job',
     )
     const job = applied.find(({ kind }) => kind === 'Job')
-    expect((job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations).toMatchObject({
-      [PROVIDER_AUTH_RECEIPT_ANNOTATION]: 'receipt-launch-1',
-    })
+    expect(
+      (job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations?.[
+        PROVIDER_AUTH_RECEIPT_ANNOTATION
+      ],
+    ).toBeUndefined()
     const pod = readJobPodSpec(job)
     const [runner] = pod.containers as {
       volumeMounts: { name: string; mountPath: string }[]
@@ -1393,9 +1366,23 @@ describe('agents controller job-runtime module', () => {
       new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
-    const provider = parseAllDocuments(manifests)
+    const baseProvider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
+    const provider = {
+      ...baseProvider,
+      spec: {
+        ...baseProvider.spec,
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+          protectedVolumes: ['agy-ultra-shared-session'],
+        },
+      },
+    }
 
     const denied = captureJobManifests()
     setProviderAuthorizerForTest({
@@ -2706,5 +2693,49 @@ describe('agents controller job-runtime module', () => {
         runName: 'agy-a2-run',
       }),
     )
+  })
+
+  it('caps RAYON_NUM_THREADS, GOMAXPROCS, and UV_THREADPOOL_SIZE from CPU limits without overriding provider env', async () => {
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'cpu-capped', namespace: 'agents', uid: 'uid-cpu' },
+        spec: {
+          workload: { resources: { limits: { cpu: '4000m', memory: '8Gi' } } },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          envTemplate: { GOMAXPROCS: '2' },
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+        },
+      },
+      { summary: 'Run lint' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+    const job = applied.find((item) => item.kind === 'Job') as Record<string, unknown>
+    const podSpec = ((job.spec as Record<string, unknown>).template as Record<string, unknown>).spec as Record<
+      string,
+      unknown
+    >
+    const [runner] = podSpec.containers as Array<{ env: Array<{ name: string; value?: string }> }>
+    const envMap = Object.fromEntries(runner.env.map((entry) => [entry.name, entry.value]))
+    expect(envMap.RAYON_NUM_THREADS).toBe('4')
+    expect(envMap.GOMAXPROCS).toBe('2')
+    expect(envMap.UV_THREADPOOL_SIZE).toBe('4')
   })
 })

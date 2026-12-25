@@ -39,12 +39,21 @@ export const constructDecision = (request: DecisionConstructionRequest) =>
     }),
   )
 
-const withOwnedWorkerEntryTarget = (request: DecisionConstructionRequest): DecisionConstructionRequest => {
+const withOwnedWorkerEntryTarget = (
+  request: DecisionConstructionRequest,
+): {
+  readonly request: DecisionConstructionRequest
+  readonly ownedTarget?: ReturnType<typeof retainOwnedWorkerEntryTarget>
+} => {
   const target = retainOwnedWorkerEntryTarget(request.input.compiledDecision)
-  if (target === undefined) return request
-  return request._tag === 'Observe'
-    ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
-    : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } }
+  if (target === undefined) return { request }
+  return {
+    request:
+      request._tag === 'Observe'
+        ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
+        : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
+    ownedTarget: target,
+  }
 }
 
 if (parentPort !== null) {
@@ -66,17 +75,34 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request, ownedEntryTarget }) =>
-          constructDecision(ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : request).pipe(
+        Effect.flatMap(({ id, request, ownedEntryTarget }) => {
+          const prepared =
+            ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : { request, ownedTarget: undefined }
+          return constructDecision(prepared.request).pipe(
             Effect.flatMap((response) =>
               sampleRuntimeMemory.pipe(
                 Effect.flatMap((memory) =>
-                  Effect.sync(() => port.postMessage({ id, response, memory } satisfies DecisionConstructionReply)),
+                  Effect.sync(() => {
+                    const wireResponse: DecisionConstructionResponse =
+                      response._tag === 'Executed' &&
+                      prepared.ownedTarget !== undefined &&
+                      response.document.strategyDecision === prepared.ownedTarget
+                        ? (() => {
+                            const { strategyDecision: _omitted, ...compactDocument } = response.document
+                            return {
+                              _tag: 'Executed',
+                              document: compactDocument,
+                              omittedOwnedStrategyDecision: true,
+                            }
+                          })()
+                        : response
+                    port.postMessage({ id, response: wireResponse, memory } satisfies DecisionConstructionReply)
+                  }),
                 ),
               ),
             ),
-          ),
-        ),
+          )
+        }),
       ),
     )
   })

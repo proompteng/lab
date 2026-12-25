@@ -59,13 +59,15 @@ const priced = (journal: Journal, tickets: Ticket[], sleeve: Sleeve, prices: Aud
   return { trades: pair.matched, iexBps, sipBps }
 }
 
-const scheduleGap = (journal: Journal, plan?: Binding, complete = true): Gap | null => {
+const scheduleFailure = (journal: Journal, plan?: Binding, complete = true) => {
+  const fail = (index: number, reason: Gap) => ({ index, reason })
   const revision = plan?.revision ?? journal.cuts[0]?.revision
-  if (plan !== undefined && (journal.openMs !== plan.openMs || plan.session !== journal.session)) return 'clock'
+  if (plan !== undefined && (journal.openMs !== plan.openMs || plan.session !== journal.session))
+    return fail(0, 'clock')
   let after = -1
-  for (const cut of journal.cuts) {
-    if (cut.revision !== revision) return 'revision'
-    if (after >= journal.minutes - 2) return 'clock'
+  for (const [index, cut] of journal.cuts.entries()) {
+    if (cut.revision !== revision) return fail(index, 'revision')
+    if (after >= journal.minutes - 2) return fail(index, 'clock')
     const due = dueAfter(journal, after)
     if (
       cut.skipped !== 0 ||
@@ -75,11 +77,11 @@ const scheduleGap = (journal: Journal, plan?: Binding, complete = true): Gap | n
       cut.through !== cutAt(journal, due) ||
       cut.at > journal.openMs + (cut.through + 1) * minuteMs + 30_000
     )
-      return 'clock'
-    if (cut.bars.empty) return 'bars'
+      return fail(index, 'clock')
+    if (cut.bars.empty) return fail(index, 'bars')
     after = cut.through
   }
-  return !complete || after === journal.minutes - 2 ? null : 'clock'
+  return !complete || after === journal.minutes - 2 ? null : fail(journal.cuts.length, 'clock')
 }
 
 const sleeveGap = (journal: Journal, sleeve: Sleeve, excluded: readonly number[] = []): Gap | null => {
@@ -120,7 +122,7 @@ export const summarize = (journal: Journal) => {
   const missingBars = journal.cuts.reduce((sum, c) => sum + c.bars.missing, 0)
   const expectedBars = journal.cuts.reduce((sum, c) => sum + c.bars.expected, 0)
   const emptyCuts = journal.cuts.filter((c) => c.bars.empty).length
-  const gap = scheduleGap(journal)
+  const gap = scheduleFailure(journal)?.reason ?? null
   const coverage = shadowSleeves.map((sleeve) => ({
     sleeve,
     reason: gap ?? sleeveGap(journal, sleeve),
@@ -145,7 +147,7 @@ const digest = (x: unknown) => sha256(JSON.stringify(x))
 export const measureChallenge = (journal: Journal, prices: AuditPrices, plan?: ChallengePlan) => {
   const { session, openMs, historyHash, cuts } = journal
   const inputHash = digest([challenge.protocol, session, openMs, historyHash, cuts])
-  const gap = scheduleGap(journal, plan)
+  const gap = scheduleFailure(journal, plan)?.reason ?? null
   const byTime = new Map(cuts.map((c) => [c.at, c]))
   const marks: ChallengeFrame['marks'] = {}
   const evidence: Record<string, Evidence> = {}
@@ -196,9 +198,9 @@ export const measureChallenge = (journal: Journal, prices: AuditPrices, plan?: C
 // A read-only projection of the common admissions. Never mix partial evidence
 // into the daily marks, allocation or qualification history.
 export const reviewAdmissions = (journal: Journal, plan: Binding, prices: AuditPrices | null) => {
-  const gap = scheduleGap(journal, plan, prices !== null)
-  const admissions = journal.cuts.flatMap((cut) => cut.admissions.map((signal) => ({ cut, signal })))
-  return admissions.map(({ cut, signal }) => {
+  const failure = scheduleFailure(journal, plan, prices !== null)
+  const admissions = journal.cuts.flatMap((cut, index) => cut.admissions.map((signal) => ({ cut, index, signal })))
+  return admissions.map(({ cut, index, signal }) => {
     const { slot, sleeve, symbol } = signal
     const challenger = challenge.members.find((m) => m.sleeve === sleeve && m.spreadBps !== null)!.id
     const at = cut.at
@@ -212,13 +214,16 @@ export const reviewAdmissions = (journal: Journal, plan: Binding, prices: AuditP
       signal,
       cut.screen,
     ])
-    const entryGap = gap ?? (cut.gaps[sleeve] !== undefined ? 'bars' : null)
+    // A later interruption blocks pricing, but cannot rewrite a frozen decision.
+    const entryGap =
+      failure !== null && failure.index <= index ? failure.reason : cut.gaps[sleeve] !== undefined ? 'bars' : null
     const action = entryGap === null ? indication(cut, signal) : null
     const decisionHash = digest([inputHash, challenger, action])
     const receipt = { control: sleeve, challenger, slot, symbol, at, inputHash, decisionHash, action }
     const unavailable = (reason: Gap | 'pending') => ({ ...receipt, reason, comparison: null })
     if (entryGap !== null) return unavailable(entryGap)
     if (action === null) return unavailable('indication')
+    if (failure !== null) return unavailable(failure.reason)
     const tickets = journal.tickets.filter((t) => t.slot === slot)
     const t = tickets[0]
     if (

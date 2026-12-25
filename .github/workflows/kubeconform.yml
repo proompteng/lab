@@ -11,6 +11,7 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'nix/**'
+      - '.github/actions/setup-nix-toolchain/action.yml'
       - '.github/workflows/kubeconform.yml'
 
 permissions:
@@ -61,7 +62,8 @@ jobs:
               -z \
               --diff-filter=ACMR \
               "${base_sha}" \
-              -- 'scripts/kubeconform.sh' 'schemas/custom/**' 'flake.nix' 'flake.lock' 'nix/**' '.github/workflows/kubeconform.yml'
+              -- 'scripts/kubeconform.sh' 'schemas/custom/**' 'flake.nix' 'flake.lock' 'nix/**' \
+              '.github/actions/setup-nix-toolchain/action.yml' '.github/workflows/kubeconform.yml'
           )
           if [ "${#changed_manifests[@]}" -eq 0 ]; then
             if [ "${#changed_validator_inputs[@]}" -eq 0 ]; then

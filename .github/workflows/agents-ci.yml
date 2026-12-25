@@ -31,6 +31,8 @@ on:
       - 'nix/images/relativize-bun-cache.sh'
       - 'patches/effect@4.1.4.patch'
       - 'nix/images/antigravity-cli.nix'
+      - 'nix/images/openresearch-cli.nix'
+      - 'nix/images/openresearch.json'
       - 'nix/images/openai-codex-cli.nix'
       - 'nix/images/agentrun-tools.nix'
       - 'nix/images/agentrun-bayn-uv.sh'
@@ -313,6 +315,13 @@ jobs:
           chmod +x kubeconform
           sudo mv kubeconform /usr/local/bin/
           kubeconform -v
+
+      - name: Test direct OpenResearch access
+        working-directory: argocd/applications/agents/openresearch
+        run: |
+          python3 -m venv "$RUNNER_TEMP/orx-test"
+          "$RUNNER_TEMP/orx-test/bin/pip" install pytest==8.4.2 PyYAML==6.0.3
+          "$RUNNER_TEMP/orx-test/bin/python" -B -m pytest -p no:cacheprovider
 
       - name: Validate Agents chart and CRDs
         env:
@@ -676,6 +685,38 @@ jobs:
             --command -- agentrun-acceptance --smoke
           kubectl -n agents-runner-ci wait --for=jsonpath='{.status.phase}'=Succeeded \
             pod/runner-toolchain-smoke --timeout=180s
+
+      - name: Pre-pull published Agents images into Kind
+        if: github.event_name != 'merge_group'
+        timeout-minutes: 25
+        env:
+          SMOKE_RUNNER_IMAGE: ${{ steps.smoke_runner.outputs.image }}
+          SMOKE_RUNNER_BUILD_LOCAL: ${{ steps.smoke_runner.outputs.build_local }}
+        run: |
+          set -euo pipefail
+          images=()
+          if [ -n "${BUILT_AGENTS_CONTROL_PLANE_IMAGE_DIGEST:-}" ]; then
+            images+=("${BUILT_AGENTS_CONTROL_PLANE_IMAGE_REPOSITORY}:${BUILT_AGENTS_CONTROL_PLANE_IMAGE_TAG}@${BUILT_AGENTS_CONTROL_PLANE_IMAGE_DIGEST}")
+          fi
+          if [ -n "${BUILT_AGENTS_CONTROLLER_IMAGE_DIGEST:-}" ]; then
+            images+=("${BUILT_AGENTS_CONTROLLER_IMAGE_REPOSITORY}:${BUILT_AGENTS_CONTROLLER_IMAGE_TAG}@${BUILT_AGENTS_CONTROLLER_IMAGE_DIGEST}")
+          fi
+          if [ "${SMOKE_RUNNER_BUILD_LOCAL}" != 'true' ] && [ -n "${SMOKE_RUNNER_IMAGE:-}" ]; then
+            images+=("${SMOKE_RUNNER_IMAGE}")
+          fi
+          for image in "${images[@]}"; do
+            echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Pre-pulling ${image} into ${KIND_CLUSTER_NAME}-control-plane"
+            for attempt in 1 2; do
+              if docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl pull "${image}"; then
+                break
+              fi
+              if [ "${attempt}" -eq 2 ]; then
+                exit 1
+              fi
+              echo "Retrying crictl pull for ${image} after transient error..." >&2
+              sleep 5
+            done
+          done
 
       - name: Run Agents integration smoke test
         env:
