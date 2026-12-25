@@ -182,6 +182,7 @@
       "secretEnv": "MCP_CONFIDENTIAL_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/*",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell/callback",
         "https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:mcp-confidential/callback",
@@ -258,10 +259,12 @@
       "profileName": "platform-mcp-cimd",
       "policyName": "platform-mcp-cimd",
       "trustedDomains": [
+        "*.google",
         "*.google.com",
         "*.googleusercontent.com",
         "*.openai.com",
         "*.chatgpt.com",
+        "*.oaistatic.com",
         "*.claude.ai",
         "*.anthropic.com",
         "*.cursor.com",
@@ -269,10 +272,15 @@
         "*.visualstudio.com",
         "*.vscode.dev",
         "*.github.com",
+        "*.github.dev",
         "*.proompteng.ai",
         "*.modelcontextprotocol.io",
         "*.meta.ai",
-        "*.meta.com"
+        "*.meta.com",
+        "*.opencode.ai",
+        "*.windsurf.com",
+        "*.codeium.com",
+        "*.zed.dev"
       ]
     },
     "offlineAccessUsers": [
