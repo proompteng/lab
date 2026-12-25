@@ -17,7 +17,7 @@ import type { AgentsShellConfig } from './config'
 import { AgentsShellRuntimeError, errorMessage } from './errors'
 import { effectSchemaToJsonSchema } from './json-schema'
 import { encodeOutputCursor } from './jobs'
-import { errorResult } from './results'
+import { errorResult, toolResultMeta } from './results'
 import type { AgentsShellRunner } from './runner'
 
 type OAuth2SecurityScheme = {
@@ -228,9 +228,10 @@ export const installEffectToolHandlers = (
           ...result,
           _meta: {
             ...result._meta,
-            'agents-shell/trace': toolAuditContext.getStore(),
-            'agents-shell/catalog': catalogReceipt,
-            'agents-shell/audit': { rejectedCallFrames: startedAuditErrors + finishedAuditErrors, ...auditSink },
+            ...toolResultMeta(toolAuditContext.getStore(), catalogReceipt, {
+              rejectedCallFrames: startedAuditErrors + finishedAuditErrors,
+              ...auditSink,
+            }),
           },
         }
       },
