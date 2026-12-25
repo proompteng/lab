@@ -10,7 +10,7 @@ import {
 import { Context, Effect, Layer } from 'effect'
 import * as Schema from 'effect/Schema'
 
-import { AuthChallengeError, buildBearerChallenge, requireScopes, type AuthContext } from './auth'
+import { AuthChallengeError, buildBearerChallenge, requireScopes, scopesSatisfied, type AuthContext } from './auth'
 import { toolAuditContext } from './audit'
 import { CONNECTOR_LINK_SCOPES } from './constants'
 import type { AgentsShellConfig } from './config'
@@ -158,14 +158,16 @@ export const installEffectToolHandlers = (
 ) => {
   const toolByName = new Map(tools.map((tool) => [tool.name, tool]))
   const toolLayer = makeAgentsShellServicesLayer(context)
-  const catalog = tools.map((tool) => ({
-    name: tool.name,
-    title: tool.title,
-    description: tool.description,
-    inputSchema: tool.inputJsonSchema ?? effectSchemaToJsonSchema(tool.inputSchema),
-    annotations: tool.annotations,
-    ...toolSecurityMeta([tool.scopes[0]]),
-  }))
+  const catalog = tools
+    .filter((tool) => scopesSatisfied(context.auth, tool.scopes))
+    .map((tool) => ({
+      name: tool.name,
+      title: tool.title,
+      description: tool.description,
+      inputSchema: tool.inputJsonSchema ?? effectSchemaToJsonSchema(tool.inputSchema),
+      annotations: tool.annotations,
+      ...toolSecurityMeta([tool.scopes[0]]),
+    }))
   const catalogReceipt = {
     version: context.config.version,
     sha256: createHash('sha256').update(JSON.stringify(catalog)).digest('hex'),

@@ -1,6 +1,6 @@
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 
-export const AGENTS_SHELL_VERSION = '0.5.0'
+export const AGENTS_SHELL_VERSION = '0.6.0'
 export const PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource'
 export const DEFAULT_REPO_BASE_BRANCH = 'main'
 export const DEFAULT_TIMEOUT_SECONDS = 60
@@ -41,9 +41,8 @@ export const SCOPES = {
 
 export const READ_SCOPES = [SCOPES.read, SCOPES.write, SCOPES.admin]
 export const CONNECTOR_LINK_SCOPES = [SCOPES.offlineAccess]
-// ChatGPT connector sessions are private and identity-allowlisted. Keep tool authorization on the stable
-// linked scope so long-running workflows do not re-enter OAuth when they move from read tools to write tools.
-export const WRITE_SCOPES = READ_SCOPES
+export const WRITE_SCOPES = [SCOPES.write, SCOPES.admin]
+export const ADMIN_SCOPES = [SCOPES.admin]
 
 export const readOnlyAnnotations: ToolAnnotations = {
   readOnlyHint: true,

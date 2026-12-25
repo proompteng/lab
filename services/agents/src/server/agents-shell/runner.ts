@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -9,7 +9,7 @@ import { Effect } from 'effect'
 import { flushAuditLog, toolAuditContext, writeAuditLog } from './audit'
 import type { AuthContext } from './auth'
 import type { AgentsShellConfig } from './config'
-import { OUTPUT_RETENTION_BYTES } from './constants'
+import { OUTPUT_RETENTION_BYTES, SCOPES } from './constants'
 import { OutputAudit } from './output-audit'
 import {
   ShellJobStore,
@@ -29,7 +29,7 @@ import { asPositiveInteger } from './limits'
 import { formatCommand, toProcessResult, type ProcessResult } from './process-runner'
 import { createRepoSessionIdentity, RepoSessionStore } from './repo-sessions'
 import { requireWorkspaceDirectory, verifyCheckoutArgs } from './workspace'
-import { isInsidePath, resolveExistingDirectory } from './workspace-policy'
+import { isInsidePath, resolveExistingDirectory, resolveWorkspacePath } from './workspace-policy'
 
 export const childEnv = () => {
   const { AGENTS_SHELL_CLI_KUBECONFIG, ...env } = process.env
@@ -100,6 +100,20 @@ export class AgentsShellRunner {
 
   resolveRoot(sessionId: string | undefined, auth: AuthContext) {
     return sessionId ? this.repoSessions.require(sessionId, auth).worktree : resolve(this.config.workspaceRoot)
+  }
+
+  resolveInspectionPath(path: string | undefined, sessionId: string | undefined, auth: AuthContext) {
+    const root = this.resolveRoot(sessionId, auth)
+    if (auth.scopes.has(SCOPES.admin)) {
+      const target = resolveWorkspacePath(root, path)
+      if (!sessionId) this.repoSessions.requireForPath(target, auth)
+      return target
+    }
+    const allowed = sessionId ? root : this.config.workspace.checkoutPath
+    const target = path ? resolveWorkspacePath(root, path) : allowed
+    if (!isInsidePath(allowed, target) || !isInsidePath(realpathSync(allowed), realpathSync(target)))
+      throw new Error('Inspection requires the configured checkout or an owned session')
+    return target
   }
 
   resolveCwd(cwd: string | undefined, sessionId: string | undefined, auth: AuthContext) {

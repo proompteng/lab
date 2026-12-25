@@ -22,7 +22,7 @@ const authFixture = (subject = 'owner-a'): AuthContext => ({
   subject,
   email: null,
   username: null,
-  scopes: new Set(['agents-shell.read']),
+  scopes: new Set(['agents-shell.admin']),
   payload: {},
 })
 const configFixture = () => {

@@ -62,7 +62,7 @@ const makeConfig = (): AgentsShellConfig => {
   })
 }
 
-const makeAuth = (scopes = ['agents-shell.read', 'agents-shell.write']): AuthContext => ({
+const makeAuth = (scopes = ['agents-shell.admin']): AuthContext => ({
   subject: 'user-1',
   email: 'greg@proompteng.ai',
   username: 'greg',
@@ -75,6 +75,8 @@ const makeAuth = (scopes = ['agents-shell.read', 'agents-shell.write']): AuthCon
   },
 })
 
+const adminScheme = [{ type: 'oauth2', scopes: ['agents-shell.admin', 'offline_access'] }]
+const writeScheme = [{ type: 'oauth2', scopes: ['agents-shell.write', 'offline_access'] }]
 const linkedOauthScheme = [{ type: 'oauth2', scopes: ['agents-shell.read', 'offline_access'] }]
 
 const randomListenPort = () => 30_000 + Math.floor(Math.random() * 20_000)
@@ -444,6 +446,118 @@ describe('agents-shell MCP tools', () => {
     }
   })
 
+  const roles = {
+    read: [
+      'agent_guide',
+      'runtime_doctor',
+      'repo_session_status',
+      'search',
+      'read_file',
+      'git',
+      'read',
+      'status',
+      'inspect_trajectories',
+      'auto_ontology',
+      'retrieve_context',
+      'memory_get',
+      'memory_list',
+      'memory_reflect',
+      'infrastructure',
+      'bmc',
+      'paperless_status',
+      'paperless_search',
+      'paperless_get_document',
+      'paperless_list_metadata',
+      'paperless_get_task',
+      'get_agent_run',
+      'get_agent_run_logs',
+      'inspect_agent_run',
+    ],
+    write: [
+      'repo_session_open',
+      'repo_session_close',
+      'apply_patch',
+      'memory_page',
+      'memory_save',
+      'memory_retire',
+      'paperless_create_metadata',
+      'paperless_upload',
+      'paperless_update_document',
+      'paperless_download',
+      'paperless_ai_suggestions',
+    ],
+    admin: [
+      'exec',
+      'cancel',
+      'git_write',
+      'kubectl',
+      'kubectl_admin',
+      'target_probe',
+      'create_agent_run',
+      'cancel_agent_run',
+      'steer_agent_run',
+    ],
+  }
+
+  it.each(['none', 'read', 'write', 'admin'])(
+    'enforces the complete %s catalog on discovery and direct invocation',
+    async (role) => {
+      const config = makeConfig()
+      const runner = new AgentsShellRunner(config)
+      const process = vi.spyOn(runner, 'runProcess')
+      const execute = vi.spyOn(runner, 'execute')
+      const { client } = await connectServer(config, makeAuth(role === 'none' ? [] : ['agents-shell.' + role]), runner)
+      const names = ['none', 'read', 'write', 'admin']
+      const catalog = await client.listTools()
+      const allowed = Object.entries(roles).flatMap(([required, tools]) =>
+        names.indexOf(role) >= names.indexOf(required) ? tools : [],
+      )
+      expect(catalog.tools.map((tool) => tool.name).sort()).toEqual(allowed.sort())
+      for (const [required, tools] of Object.entries(roles)) {
+        for (const name of tools) {
+          if (allowed.includes(name)) {
+            const tool = catalog.tools.find((t) => t.name === name)
+            expect(tool?._meta?.securitySchemes).toEqual([
+              { type: 'oauth2', scopes: ['agents-shell.' + required, 'offline_access'] },
+            ])
+          } else {
+            const result = await client.callTool({ name, arguments: {} })
+            expect(result.isError).toBe(true)
+            expect(result._meta?.['mcp/www_authenticate']).toEqual([expect.stringContaining('insufficient_scope')])
+          }
+        }
+      }
+      expect(process).not.toHaveBeenCalled()
+      expect(execute).not.toHaveBeenCalled()
+      expect(runner.jobs.size).toBe(0)
+    },
+  )
+
+  it('keeps shared inspection inside the checkout and limits writer operations to owned sessions', async () => {
+    const config = makeConfig()
+    initializeRepoFixture(config)
+    const runner = new AgentsShellRunner(config)
+    const reader = await connectServer(config, makeAuth(['agents-shell.read']), runner)
+    const writer = await connectServer(config, { ...makeAuth(['agents-shell.write']), subject: 'writer' }, runner)
+    const shared = await reader.client.callTool({ name: 'read_file', arguments: { path: 'lab/README.md' } })
+    expect(shared.structuredContent).toMatchObject({ content: '# fixture\n' })
+    const opened = await writer.client.callTool({ name: 'repo_session_open', arguments: { name: 'writer' } })
+    const { sessionId, worktree } = opened.structuredContent as { sessionId: string; worktree: string }
+    for (const args of [{ path: join(worktree, 'README.md') }, { sessionId, path: 'README.md' }]) {
+      expect((await reader.client.callTool({ name: 'read_file', arguments: args })).isError).toBe(true)
+    }
+    const result = await writer.client.callTool({
+      name: 'exec',
+      arguments: { sessionId, requestKey: 'denied', command: 'printf forbidden' },
+    })
+    expect(result.isError).toBe(true)
+    expect(runner.jobs.size).toBe(0)
+    expect((await writer.client.callTool({ name: 'repo_session_close', arguments: { sessionId } })).isError).not.toBe(
+      true,
+    )
+    runner.shutdown()
+  })
+
   it('lists focused tools with annotations and OAuth metadata', async () => {
     const config = makeConfig()
     const tools = await listToolsOnWire(config)
@@ -515,7 +629,7 @@ describe('agents-shell MCP tools', () => {
     expect(applyPatch?.annotations?.readOnlyHint).toBe(false)
     expect(applyPatch?.annotations?.destructiveHint).toBe(false)
     expect(applyPatch?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
+      securitySchemes: writeScheme,
     })
 
     const git = tools.find((tool) => tool.name === 'git')
@@ -529,7 +643,7 @@ describe('agents-shell MCP tools', () => {
     const gitWrite = tools.find((tool) => tool.name === 'git_write')
     expect(gitWrite?.annotations?.destructiveHint).toBe(true)
     expect(gitWrite?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
+      securitySchemes: adminScheme,
     })
 
     const kubectl = tools.find((tool) => tool.name === 'kubectl')
@@ -537,14 +651,14 @@ describe('agents-shell MCP tools', () => {
     expect(kubectl?.annotations?.destructiveHint).toBe(false)
     expect(kubectl?.annotations?.openWorldHint).toBe(true)
     expect(kubectl?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
+      securitySchemes: adminScheme,
     })
 
     const kubectlAdmin = tools.find((tool) => tool.name === 'kubectl_admin')
     expect(kubectlAdmin?.annotations?.destructiveHint).toBe(true)
     expect(kubectlAdmin?.annotations?.openWorldHint).toBe(true)
     expect(kubectlAdmin?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
+      securitySchemes: adminScheme,
     })
 
     for (const name of ['infrastructure', 'bmc']) {
@@ -557,7 +671,7 @@ describe('agents-shell MCP tools', () => {
     expect(agentStart?.annotations?.destructiveHint).toBe(false)
     expect(agentStart?.annotations?.openWorldHint).toBe(true)
     expect(agentStart?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
+      securitySchemes: adminScheme,
     })
 
     expect(search?.securitySchemes).toEqual(linkedOauthScheme)
@@ -574,16 +688,13 @@ describe('agents-shell MCP tools', () => {
       'Total serialized MCP reply budget, including metadata and both streams. Default: 20000.',
     )
 
-    expect(kubectl?.securitySchemes).toEqual(linkedOauthScheme)
+    expect(kubectl?.securitySchemes).toEqual(adminScheme)
     expect(kubectl?.inputSchema?.additionalProperties).toBe(false)
 
     for (const tool of tools) {
       expect(tool.description?.length ?? 0).toBeLessThanOrEqual(140)
       expect(tool.outputSchema).toBeUndefined()
-      expect(tool.securitySchemes).toEqual(linkedOauthScheme)
-      expect(tool.securitySchemes).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ scopes: expect.arrayContaining(['agents-shell.admin']) })]),
-      )
+      expect(tool.securitySchemes).toEqual(tool._meta?.securitySchemes)
       expect(tool.securitySchemes).toEqual(
         expect.arrayContaining([expect.objectContaining({ scopes: expect.arrayContaining(['offline_access']) })]),
       )
@@ -607,12 +718,12 @@ describe('agents-shell MCP tools', () => {
     expect(entrypoint.split('\n').length).toBeLessThanOrEqual(150)
   })
 
-  it('lists tools before OAuth but challenges protected tool calls', async () => {
+  it('hides unauthorized tools and challenges direct calls', async () => {
     const config = makeConfig()
     const { client } = await connectServer(config, makeAuth([]))
 
     const tools = await client.listTools()
-    expect(tools.tools.some((tool) => tool.name === 'exec')).toBe(true)
+    expect(tools.tools).toEqual([])
 
     const result = await client.callTool({
       name: 'exec',
@@ -1404,7 +1515,7 @@ process.exit(result.status ?? 1)
 
     const runner = new AgentsShellRunner(config)
     const runProcess = vi.spyOn(runner, 'runProcess')
-    const { client } = await connectServer(config, makeAuth(['agents-shell.read', 'agents-shell.write']), runner)
+    const { client } = await connectServer(config, makeAuth(['agents-shell.admin']), runner)
 
     try {
       const result = await client.callTool({

@@ -430,7 +430,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
         subject: 'memory-test',
         email: 'test@example.test',
         username: 'test',
-        scopes: new Set(['agents-shell.read']),
+        scopes: new Set(['agents-shell.write']),
         payload: {},
       }
       const runner = new AgentsShellRunner(config)

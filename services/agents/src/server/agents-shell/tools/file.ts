@@ -16,7 +16,6 @@ import {
   type ReadFileInput,
   type SearchInput,
 } from '../schemas'
-import { resolveWorkspacePath } from '../workspace-policy'
 
 const utf8CharLengthAt = (buffer: Buffer, index: number): number => {
   const lead = buffer[index]
@@ -154,7 +153,7 @@ export const createFileTools = (): EffectTool[] => [
           }
           if (args.fixedStrings) rgArgs.push('--fixed-strings')
           if (args.caseSensitive === false) rgArgs.push('--ignore-case')
-          const target = resolveWorkspacePath(runner.resolveRoot(args.sessionId, auth), args.path)
+          const target = runner.resolveInspectionPath(args.path, args.sessionId, auth)
           const directory = statSync(target).isDirectory()
           rgArgs.push('--', args.query, directory ? '.' : basename(target))
           const result = await runner.runProcess({
@@ -194,9 +193,7 @@ export const createFileTools = (): EffectTool[] => [
             throw new Error('endLine must be greater than or equal to startLine')
           }
 
-          const path = args.sessionId
-            ? resolveWorkspacePath(runner.resolveRoot(args.sessionId, auth), args.path)
-            : resolveWorkspacePath(config.workspaceRoot, args.path)
+          const path = runner.resolveInspectionPath(args.path, args.sessionId, auth)
           const maxBytes = asPositiveInteger(
             args.maxBytes,
             'maxBytes',

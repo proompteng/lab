@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 
 import { Effect, Schema } from 'effect'
 
-import { READ_SCOPES, WRITE_SCOPES, openReadOnlyAnnotations, shellAnnotations } from '../constants'
+import { READ_SCOPES, ADMIN_SCOPES, openReadOnlyAnnotations, shellAnnotations } from '../constants'
 import { AgentsShellRuntimeError, agentsShellErrorFromUnknown } from '../errors'
 import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
@@ -159,7 +159,7 @@ export const createTargetTools = (): EffectTool[] => [
     inputSchema: targetInput,
     outputSchema: CommandResultSchema,
     annotations: shellAnnotations,
-    scopes: WRITE_SCOPES,
+    scopes: ADMIN_SCOPES,
     handler: (args: typeof targetInput.Type, { runner, auth, config }) =>
       Effect.tryPromise({
         try: async () =>

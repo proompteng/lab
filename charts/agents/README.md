@@ -54,6 +54,32 @@ Replacing a pod discards an emptyDir workspace. Back up work before replacing th
 For Kubernetes access, configure `agentsShell.serviceAccount.automountServiceAccountToken` and
 the appropriate role bindings explicitly. Anyone with shell execution can use the credentials mounted in the pod.
 
+### Agents Shell permissions
+
+The server accepts the OAuth scopes `agents-shell.read`, `agents-shell.write` and `agents-shell.admin`.
+Write includes read. Admin includes both and keeps the complete enabled catalog. An absent or unrelated scope grants no tools.
+The same requirements apply to discovery and direct calls. Sessions and jobs still require ownership.
+
+| Minimum role | Operations |
+| --- | --- |
+| Read | `agent_guide`, `runtime_doctor`, `repo_session_status`, `read_file`, `search`, `git`, `read`, `status` |
+| Read | `retrieve_context`, `memory_get`, `memory_list`, `memory_reflect`, `inspect_trajectories`, `auto_ontology` |
+| Read | `paperless_status`, `paperless_search`, `paperless_get_document`, `paperless_list_metadata`, `paperless_get_task` |
+| Read | `infrastructure`, `bmc`, `get_agent_run`, `get_agent_run_logs`, `inspect_agent_run` |
+| Write | `repo_session_open`, `repo_session_close`, `apply_patch`, `memory_save`, `memory_retire`, `memory_page` |
+| Write | `paperless_upload`, `paperless_download`, `paperless_create_metadata`, `paperless_update_document`, `paperless_ai_suggestions` |
+| Admin | `exec`, `cancel`, `git_write`, `kubectl`, `kubectl_admin`, `target_probe`, `create_agent_run`, `cancel_agent_run`, `steer_agent_run` |
+
+Each verified workload in `MCP_DEPLOYMENT_BINDINGS` must have exactly one entry in
+`AGENTS_SHELL_DEPLOYMENT_ROLES`, for example `{"system:serviceaccount:research:worker":"read"}`.
+An unmatched role or missing assignment stops startup. Workload roles do not replace OAuth scopes for users.
+
+Grant read only to callers trusted with all enabled data, including documents and job logs.
+Write can force-close its own sessions and modify shared documents or memory. Git helpers, unrestricted
+commands, privileged cluster clients and delegated jobs require admin. The inspection wrapper also
+uses the pod's Kubernetes identity. This is tool authorization within a trusted deployment. Use separate
+deployments, credentials and storage for different trust boundaries.
+
 ## AgentRun memory
 
 Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into Job-backed runs in

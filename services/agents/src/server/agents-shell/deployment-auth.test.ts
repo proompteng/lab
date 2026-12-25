@@ -20,6 +20,7 @@ import { createAgentsShellTools } from './tools'
 
 const subject = 'system:serviceaccount:science:analyst'
 const env = {
+  AGENTS_SHELL_DEPLOYMENT_ROLES: JSON.stringify({ [subject]: 'admin' }),
   MCP_DEPLOYMENT_BINDINGS: '{"science":{"analyst":"lab"}}',
 }
 const shellAudience = testShellConfig(env).resource
@@ -87,12 +88,26 @@ it('continues to verify OAuth signatures and granted scopes independently of wor
   expect(get).not.toHaveBeenCalled()
 })
 
+it.each(['read', 'write', 'admin'])('assigns only the configured %s workload scope', async (role) => {
+  fixture()
+  const verifier = new AuthVerifier(
+    testShellConfig({ ...env, AGENTS_SHELL_DEPLOYMENT_ROLES: JSON.stringify({ [subject]: role }) }),
+  )
+  expect((await verifier.verify(token('active'))).scopes).toEqual(new Set(['agents-shell.' + role]))
+})
+
+it('requires exactly one known role per bound workload', () => {
+  for (const grants of [{}, { [subject]: 'owner' }, { [subject]: 'admin', other: 'admin' }, [], null]) {
+    expect(() => testShellConfig({ ...env, AGENTS_SHELL_DEPLOYMENT_ROLES: JSON.stringify(grants) })).toThrow()
+  }
+})
+
 it('requires a verified, current and explicitly bound workload for the resource audience', async () => {
   const { review, reviewToken, get } = fixture()
   const verifier = new AuthVerifier(testShellConfig(env))
   await expect(verifier.verify(token('active'))).resolves.toMatchObject({
     subject,
-    scopes: new Set(['agents-shell.read', 'agents-shell.write', 'agents-shell.admin']),
+    scopes: new Set(['agents-shell.admin']),
   })
   expect(reviewToken).toHaveBeenCalledWith(token('active'), shellAudience)
   expect(get).toHaveBeenLastCalledWith('deployment', 'lab', 'science')

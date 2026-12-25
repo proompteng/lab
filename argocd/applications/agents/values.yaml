@@ -212,6 +212,7 @@ agentsShell:
   env:
     vars:
       MCP_DEPLOYMENT_BINDINGS: '{"openresearch":{"openresearch-colab":"openresearch"},"opencode":{"opencode":"opencode"}}'
+      AGENTS_SHELL_DEPLOYMENT_ROLES: '{"system:serviceaccount:openresearch:openresearch-colab":"admin","system:serviceaccount:opencode:opencode":"admin"}'
       AGENTS_SHELL_INTEGRATIONS: memory,kubernetes,infrastructure,bmc,paperless,agent-runs,diagnostics,ontology
       AGENTS_SUBMISSION_TOKEN_PATH: /var/run/secrets/agent-run-submit/token
       AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai/mcp

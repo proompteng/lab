@@ -139,7 +139,7 @@ describe('one execution contract', () => {
       expect.arrayContaining(['runtime_doctor', 'target_probe', 'inspect_trajectories', 'auto_ontology']),
     )
     expect(catalog._meta?.['agents-shell/catalog']).toMatchObject({
-      version: '0.5.0',
+      version: '0.6.0',
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const handler = createAgentsShellRequestHandler(runner.config, runner)

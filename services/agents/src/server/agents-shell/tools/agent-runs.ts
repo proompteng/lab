@@ -1,24 +1,25 @@
 import { Effect, Schema } from 'effect'
 
 import { getAgentRunMcpToolDefinitions, invokeAgentRunMcpTool } from '../../mcp'
-import { READ_SCOPES, WRITE_SCOPES, openReadOnlyAnnotations, writeAnnotations } from '../constants'
+import { READ_SCOPES, ADMIN_SCOPES, openReadOnlyAnnotations, writeAnnotations } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
 import type { EffectTool } from '../mcp-adapter'
 
-const toolNames = new Set([
-  'create_agent_run',
-  'get_agent_run',
-  'get_agent_run_logs',
-  'cancel_agent_run',
-  'inspect_agent_run',
-  'steer_agent_run',
+const toolAccess = new Map([
+  ['get_agent_run', READ_SCOPES],
+  ['get_agent_run_logs', READ_SCOPES],
+  ['inspect_agent_run', READ_SCOPES],
+  ['create_agent_run', ADMIN_SCOPES],
+  ['cancel_agent_run', ADMIN_SCOPES],
+  ['steer_agent_run', ADMIN_SCOPES],
 ])
 
 export const createAgentRunTools = (): EffectTool[] =>
   getAgentRunMcpToolDefinitions()
-    .filter((tool) => toolNames.has(tool.name))
+    .filter((tool) => toolAccess.has(tool.name))
     .map((tool) => {
-      const readOnly = /^(get|list|inspect)_/.test(tool.name)
+      const scopes = toolAccess.get(tool.name)!
+      const readOnly = scopes === READ_SCOPES
       return {
         name: tool.name,
         title: tool.name.replaceAll('_', ' '),
@@ -35,7 +36,7 @@ export const createAgentRunTools = (): EffectTool[] =>
               idempotentHint: tool.name !== 'steer_agent_run',
               openWorldHint: true,
             },
-        scopes: readOnly ? READ_SCOPES : WRITE_SCOPES,
+        scopes,
         handler: (args: Record<string, unknown>, { config, auth }) =>
           Effect.tryPromise({
             try: () =>

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 
-import type { AuthContext } from './auth'
+import { scopesSatisfied, type AuthContext } from './auth'
 import { agentInstructions, createGuideTools } from './tools/guide'
 import type { AgentsShellConfig } from './config'
 import { installEffectToolHandlers } from './mcp-adapter'
@@ -16,7 +16,7 @@ export const createAgentsShellServer = (
   requestId: string = randomUUID(),
 ) => {
   const tools = createAgentsShellTools(config)
-  const visible = tools.filter((tool) => tool.scopes.some((scope) => auth.scopes.has(scope)))
+  const visible = tools.filter((tool) => scopesSatisfied(auth, tool.scopes))
   const names = new Set(visible.map((tool) => tool.name))
   tools.push(...createGuideTools(config, names))
   const server = new McpServer(

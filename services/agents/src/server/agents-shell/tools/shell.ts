@@ -2,7 +2,7 @@ import { Effect } from 'effect'
 
 import {
   READ_SCOPES,
-  WRITE_SCOPES,
+  ADMIN_SCOPES,
   destructiveAnnotations,
   openReadOnlyAnnotations,
   shellAnnotations,
@@ -35,7 +35,7 @@ export const createShellTools = (): EffectTool[] => [
     inputSchema: ExecInputSchema,
     outputSchema: ExecutionOutputSchema,
     annotations: shellAnnotations,
-    scopes: WRITE_SCOPES,
+    scopes: ADMIN_SCOPES,
     handler: (args: ExecInput, { config, runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -93,7 +93,7 @@ export const createShellTools = (): EffectTool[] => [
     inputSchema: CancelInputSchema,
     outputSchema: JobMetadataSchema,
     annotations: destructiveAnnotations,
-    scopes: WRITE_SCOPES,
+    scopes: ADMIN_SCOPES,
     handler: (args: CancelInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => jsonTextResult(jobMetadata(await runner.cancel(args.jobId, auth))),

@@ -43,6 +43,22 @@ const requiredUrl = (env: NodeJS.ProcessEnv, key: string) => {
   return value
 }
 
+const deploymentScopes = (bindings: DeploymentBindings, raw?: string) => {
+  const roles: unknown = JSON.parse(raw ?? '{}')
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles))
+    throw new Error('AGENTS_SHELL_DEPLOYMENT_ROLES must be a subject to role object')
+  const grants = new Map<string, readonly string[]>()
+  for (const [subject, role] of Object.entries<unknown>(roles as Record<string, unknown>)) {
+    if (!bindings.has(subject)) throw new Error('Role supplied for an unbound workload: ' + subject)
+    if (role !== 'read' && role !== 'write' && role !== 'admin') throw new Error('Invalid role for ' + subject)
+    grants.set(subject, [SCOPES[role]])
+  }
+  for (const subject of bindings.keys()) {
+    if (!grants.has(subject)) throw new Error('Missing AGENTS_SHELL_DEPLOYMENT_ROLES entry for ' + subject)
+  }
+  return grants
+}
+
 export type AgentsShellConfig = {
   workspace: Workspace
   gitUserName?: string
@@ -58,6 +74,7 @@ export type AgentsShellConfig = {
   allowedUsernames: Set<string>
   allowedSubjects: Set<string>
   deployments: DeploymentBindings
+  deploymentScopes: ReadonlyMap<string, readonly string[]>
   workspaceRoot: string
   defaultTimeoutSeconds: number
   maxTimeoutSeconds: number
@@ -104,6 +121,7 @@ export const defaultAgentsShellConfigFromEnv = (env: NodeJS.ProcessEnv = process
   const resource = requiredUrl(env, 'AGENTS_SHELL_RESOURCE')
   const workspaceRoot = env.AGENTS_SHELL_WORKSPACE_ROOT ?? '/workspace'
   const integrations = parseIntegrations(env.AGENTS_SHELL_INTEGRATIONS)
+  const deployments = deploymentBindings(env.MCP_DEPLOYMENT_BINDINGS)
   const maxOutputBytes = parseBoundedInteger(
     env,
     'AGENTS_SHELL_MAX_OUTPUT_BYTES',
@@ -129,7 +147,8 @@ export const defaultAgentsShellConfigFromEnv = (env: NodeJS.ProcessEnv = process
     allowedEmails: parseList(env.AGENTS_SHELL_ALLOWED_EMAILS),
     allowedUsernames: parseList(env.AGENTS_SHELL_ALLOWED_USERNAMES),
     allowedSubjects: parseList(env.AGENTS_SHELL_ALLOWED_SUBJECTS),
-    deployments: deploymentBindings(env.MCP_DEPLOYMENT_BINDINGS),
+    deployments,
+    deploymentScopes: deploymentScopes(deployments, env.AGENTS_SHELL_DEPLOYMENT_ROLES),
     workspaceRoot,
     workspace: parseWorkspace(env, workspaceRoot),
     gitUserName: env.AGENTS_SHELL_GIT_USER_NAME?.trim(),
