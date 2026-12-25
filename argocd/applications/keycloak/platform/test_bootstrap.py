@@ -67,6 +67,8 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertIn("*.meta.ai", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google.com", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.chatgpt.com", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.oaistatic.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.claude.ai", cfg["cimd-allow-permitted-domains"])
 
         pkce_exec = next(e for e in profile["executors"] if e["executor"] == "pkce-enforcer")

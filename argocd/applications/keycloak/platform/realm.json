@@ -264,6 +264,7 @@
         "*.googleusercontent.com",
         "*.openai.com",
         "*.chatgpt.com",
+        "*.oaistatic.com",
         "*.claude.ai",
         "*.anthropic.com",
         "*.cursor.com",
