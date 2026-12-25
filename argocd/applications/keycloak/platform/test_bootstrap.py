@@ -41,6 +41,7 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertEqual(conf_doc["attributes"]["access.token.lifespan"], "28800")
         self.assertIn("https://agent.meta.ai/api/hatch/oauth/callback", conf_doc["redirectUris"])
         self.assertIn("https://chatgpt.com/connector_platform_oauth_redirect", conf_doc["redirectUris"])
+        self.assertIn("https://chatgpt.com/connector/oauth/*", conf_doc["redirectUris"])
 
         pub_doc = self.bootstrap.build_client_doc(public, None)
         self.assertTrue(pub_doc["publicClient"])
