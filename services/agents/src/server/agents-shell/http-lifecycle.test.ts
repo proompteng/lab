@@ -18,9 +18,35 @@ describe('Agents Shell process shutdown', () => {
     const root = mkdtempSync(join(tmpdir(), 'agents-shell-shutdown-'))
     const child = spawn('bun', [
       '--eval',
-      `import { startAgentsShellServer } from ${JSON.stringify(httpModule)};
+      `import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+       import { startAgentsShellServer } from ${JSON.stringify(httpModule)};
        import { defaultAgentsShellConfigFromEnv } from ${JSON.stringify(configModule)};
-       startAgentsShellServer({ ...defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_WORKSPACE_ROOT: ${JSON.stringify(root)} }), host: '127.0.0.1', port: 0 });`,
+       const { publicKey, privateKey } = await generateKeyPair('ES256');
+       const jwk = await exportJWK(publicKey);
+       const jwksServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ keys: [jwk] }) });
+       const issuer = 'https://auth.example.test/realms/platform';
+       const resource = 'https://shell.example.test/mcp';
+       const token = await new SignJWT({ email: 'greg@proompteng.ai', preferred_username: 'greg', scope: 'openid email profile agents-shell.read agents-shell.write agents-shell.admin' })
+         .setSubject('user-1')
+         .setIssuer(issuer)
+         .setAudience(resource)
+         .setProtectedHeader({ alg: 'ES256' })
+         .setExpirationTime('5m')
+         .sign(privateKey);
+       console.log(JSON.stringify({ token }));
+       process.once('SIGTERM', () => void jwksServer.stop(true));
+       process.once('SIGINT', () => void jwksServer.stop(true));
+       startAgentsShellServer({
+         ...defaultAgentsShellConfigFromEnv({
+           AGENTS_SHELL_WORKSPACE_ROOT: ${JSON.stringify(root)},
+           AGENTS_SHELL_OAUTH_ISSUER: issuer,
+           AGENTS_SHELL_RESOURCE: resource,
+           AGENTS_SHELL_JWKS_URL: 'http://127.0.0.1:' + jwksServer.port + '/jwks',
+           AGENTS_SHELL_ALLOWED_EMAILS: 'greg@proompteng.ai',
+         }),
+         host: '127.0.0.1',
+         port: 0,
+       });`,
     ])
     let stdout = ''
     let stderr = ''
@@ -34,13 +60,17 @@ describe('Agents Shell process shutdown', () => {
     let socket: ReturnType<typeof connect> | undefined
     try {
       await vi.waitFor(() => expect(stdout, stderr).toContain('agents-shell MCP listening'), { timeout: 5_000 })
-      const { port } = JSON.parse(stdout.split('\n')[0]!) as { port: number }
+      const lines = stdout.trim().split('\n')
+      const { token } = JSON.parse(lines[0]!) as { token: string }
+      const { port } = JSON.parse(lines.find((line) => line.includes('agents-shell MCP listening'))!) as {
+        port: number
+      }
       const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) })
       expect(await response.json()).toEqual({ ok: true })
       if (stalledRequest) {
         socket = connect(port, '127.0.0.1')
         socket.write(
-          'POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n',
+          `POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n`,
         )
         await vi.waitFor(() => expect(stdout).toContain('"phase":"transport"'))
       }
