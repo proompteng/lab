@@ -1,7 +1,7 @@
 import { entryProviderFixture } from './entry-inference.test-support'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { describe, expect, test } from 'bun:test'
-import { Clock, Effect, Fiber, Logger, Option, References, Result, Tracer } from 'effect'
+import { Clock, Effect, Fiber, Logger, Option, References, Result, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 
@@ -20,7 +20,8 @@ import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { JevClient } from './client'
 import { JevEvaluationStore } from './evaluation'
-import { JevExitReason } from './exit'
+import { decideJevExit, JevExitReason, JevExitTargetSchema } from './exit'
+import { decideJevPositionHold, JevPositionHoldSchema } from './hold'
 import { nativeJevFixture } from './native.test-support'
 import { JevPositionStore, JevPurpose } from './portfolio'
 import {
@@ -31,7 +32,7 @@ import {
 } from './runtime'
 import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
 
 const scenario = (
@@ -203,18 +204,53 @@ describe('entry-bound native position exits', () => {
       expect(check.pricingCalls()).toBe(1)
     },
   )
-  test('partial entry fills retain the deadline of the first actual fill', async () => {
-    const check = scenario({ firstFillAt: '2026-09-04T13:45:39.000Z', laterFillAt: '2026-09-04T14:27:32.000Z' })
-    expect(await check.run()).toMatchObject({
-      _tag: 'Wait',
-      details: { maximumHoldDueAt: '2026-09-04T14:30:39.000Z', maximumHoldEvaluatedAt: '2026-09-04T14:30:32.000Z' },
+  test('the first partial fill schedules a timed exit before the 45-minute completion deadline', async () => {
+    const check = scenario({ firstFillAt: '2026-09-04T13:46:02.001Z', laterFillAt: '2026-09-04T14:27:32.000Z' })
+    const result = await check.run()
+    if (result._tag !== 'Wait' || result.details.positionHold === undefined) throw new Error('Expected a hold')
+    expect(result.details).toMatchObject({
+      maximumHoldDueAt: '2026-09-04T14:31:02.001Z',
+      maximumHoldExitAt: '2026-09-04T14:30:32.001Z',
+      maximumHoldEvaluatedAt: '2026-09-04T14:30:32.000Z',
+      positionHold: { validUntil: '2026-09-04T14:30:32.001Z' },
     })
+    const hold = result.details.positionHold
+    expect(Schema.decodeUnknownSync(JevPositionHoldSchema)(hold)).toEqual(hold)
+    const { authorityGenerationHash: _generation, source: _source, ...evidence } = hold.evidence
+    expect(Result.isFailure(decideJevExit({ ...evidence, trigger: { reason: JevExitReason.MaximumHold } }))).toBe(true)
+  })
+  test('the timed exit reproduces at 44m30s without a quote and rejects altered or absent timing evidence', async () => {
+    const check = scenario({ firstFillAt: '2026-09-04T13:46:02.000Z', pricingUnavailable: true })
+    const result = await check.run()
+    expect(result._tag).toBe('Exit')
+    expect(check.pricingCalls()).toBe(0)
+    if (result._tag !== 'Exit') throw new Error('Expected a timed exit')
+    const { target } = result
+    expect(target.reason).toBe(JevExitReason.MaximumHold)
+    expect(Schema.decodeUnknownSync(JevExitTargetSchema)(target)).toEqual(target)
+    const { maximumHoldExitAt, ...evidence } = target.evidence
+    expect(maximumHoldExitAt).toBe('2026-09-04T14:30:32.000Z')
+    expect(Result.isFailure(decideJevExit(evidence))).toBe(true)
+    expect(Result.isFailure(decideJevExit({ ...evidence, maximumHoldExitAt: '2026-09-04T14:30:31.999Z' }))).toBe(true)
+    expect(Result.isFailure(decideJevExit({ ...target.evidence, protocol: retainedJevProtocolV46Document }))).toBe(true)
+  })
+  test('retained holds without an execution window reproduce with their original validity', async () => {
+    const result = await scenario({ firstFillAt: '2026-09-04T13:46:02.001Z' }).run()
+    if (result._tag !== 'Wait' || result.details.positionHold === undefined) throw new Error('Expected a hold')
+    const { maximumHoldExitAt: _window, ...evidence } = result.details.positionHold.evidence
+    const original = Result.getOrThrow(decideJevPositionHold(evidence))
+    expect(original.validUntil > '2026-09-04T14:30:32.001Z').toBe(true)
+    expect(Schema.decodeUnknownSync(JevPositionHoldSchema)(original)).toEqual(original)
   })
   test('a missing price does not lose the entry-bound deadline', async () => {
-    const check = scenario({ pricingUnavailable: true, firstFillAt: '2026-09-04T13:45:39.000Z' })
+    const check = scenario({ pricingUnavailable: true, firstFillAt: '2026-09-04T13:46:09.000Z' })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
-      details: { maximumHoldDueAt: '2026-09-04T14:30:39.000Z', readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+      details: {
+        maximumHoldDueAt: '2026-09-04T14:31:09.000Z',
+        maximumHoldExitAt: '2026-09-04T14:30:39.000Z',
+        readiness: { reason: 'SNAPSHOT_UNAVAILABLE' },
+      },
     })
   })
   test('the maximum hold exits without price history or any model dependency', async () => {
@@ -230,8 +266,8 @@ describe('entry-bound native position exits', () => {
     })
     expect(check.pricingCalls()).toBe(0)
   })
-  test('the holding deadline interrupts stalled pricing and still closes', async () => {
-    const check = scenario({ stalledPricing: true, firstFillAt: '2026-09-04T13:45:39.000Z', advanceMs: 7_000 })
+  test('opening the execution window interrupts stalled pricing and still closes', async () => {
+    const check = scenario({ stalledPricing: true, firstFillAt: '2026-09-04T13:46:09.000Z', advanceMs: 7_000 })
     expect(await check.run()).toMatchObject({
       _tag: 'Exit',
       target: { reason: JevExitReason.MaximumHold, observedAt: '2026-09-04T14:30:39.000Z' },
@@ -250,23 +286,28 @@ describe('entry-bound native position exits', () => {
     const check = scenario({
       stalledPricing: true,
       pricingCleanupDelayMs: 60_000,
-      firstFillAt: '2026-09-04T13:45:39.000Z',
+      firstFillAt: '2026-09-04T13:46:09.000Z',
       advanceMs: 7_000,
     })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
       details: {
         waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
-        maximumHoldDueAt: '2026-09-04T14:30:39.000Z',
+        maximumHoldDueAt: '2026-09-04T14:31:09.000Z',
+        maximumHoldExitAt: '2026-09-04T14:30:39.000Z',
       },
     })
     expect(check.interruptions()).toBe(1)
   })
   test('the completed-minute boundary preserves the holding deadline', async () => {
-    const check = scenario({ observedAt: '2026-09-04T14:30:00.000Z', firstFillAt: '2026-09-04T13:45:07.000Z' })
+    const check = scenario({ observedAt: '2026-09-04T14:30:00.000Z', firstFillAt: '2026-09-04T13:45:37.000Z' })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
-      details: { maximumHoldDueAt: '2026-09-04T14:30:07.000Z', readiness: { reason: 'LOOKBACK_WARMUP' } },
+      details: {
+        maximumHoldDueAt: '2026-09-04T14:30:37.000Z',
+        maximumHoldExitAt: '2026-09-04T14:30:07.000Z',
+        readiness: { reason: 'LOOKBACK_WARMUP' },
+      },
     })
     expect(check.pricingCalls()).toBe(0)
   })

@@ -15,7 +15,22 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
-Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
+Raw coverage counts every missing bar. A decision gap counts only a missing input to that
+decision. W9 needs every opening print, then the watch list and QQQ. W81 and W92 need
+each group's leaders. Missing followers still block the group unless its leaders rule out
+an entry or older reservations preclude another slot. For a previous attempt, both the
+reference fill and the recorded shadow exit must precede the gap. An incomplete five-minute
+opening rank can add its own stock to the possible stream reservations. A missing first
+print keeps the entire stock list in scope. Capacity uncertainty blocks affected decisions.
+Existing evidence remains as recorded.
+
+Protocol v3 uses the latest IEX snapshot before the decision. Reject future or invalid
+quotes and require both legs to be at most one second old at the decision. After recording
+the forward marks, confirm each frozen timestamp in the historical tape. A tie, missing
+quote or changed price or size makes that indication unavailable. Later data cannot
+supply a missing leg or change a skip to an entry.
+
+Protocol v3 starts a new track. Before warmup, a release can bind the new revision only when the
 entire plan reproduces with the same history, members and weights. The original stays archived.
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
@@ -33,6 +48,28 @@ or invalid quote, failed read or skipped retry disqualifies the affected trade. 
 audit reads each leg separately and retries transient errors up to two times. A missing or
 incompatible frozen history stops that session. Check `status.fault` during the session and
 `status.lastMissedWarmup` after rollover for a session with no usable journal.
+
+## Jev afternoon reversal
+
+`BaynV4Shadow/iex` runs `jev-power-hour-100` alongside the three V4 books. It has no order
+interface. Check `POST /BaynV4Shadow/iex/status` for the variant, revision, policy hash,
+next tick and faults. Read `POST /BaynV4Shadow/iex/results` with `{"session":"YYYY-MM-DD"}`
+for the decision journal and audited session. Find the variant by ID in `receipt.variants`.
+The primary book remains `v4-baseline`. The changed policy hash starts a separate history.
+
+On a full session the worker ranks the 14 Jev v53 single stocks once after the 14:59 ET
+bar closes. It selects up to two long and two short reversals from the V4 ranking, with a
+25% limit per leg on an independent $93,000 model balance. It skips the ETF strategy and
+early closes. The model uses a 250 bp protective stop, the V4 profit target and a scheduled
+15:55 ET exit. The earlier Python study used different sizing and volatility estimates.
+Measure this version from its own forward decisions.
+
+Check warmup, evaluation and audit completeness before using a receipt. The modeled
+`sip.netPnlMicros` uses touch prices. The stricter `sip.displayedNetPnlMicros` is null if
+quotes are missing, the displayed side cannot cover the shares, a protective exit misses its
+limit, or fees cannot be computed. Tickets in a book share available size at the same quote.
+The paired rolling report withholds `displayedSipNetMicros` if any included session lacks
+that evidence. Displayed size does not guarantee a fill or qualify the model to trade.
 
 ## Jev re-entry comparison
 

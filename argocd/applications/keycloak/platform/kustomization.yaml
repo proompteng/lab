@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - keycloak-platform-user-sealedsecret.yaml
   - keycloak-platform-clients-sealedsecret.yaml
+  - keycloak-platform-mcp-client-sealedsecret.yaml
   - bootstrap-job.yaml
 configMapGenerator:
   - name: keycloak-platform-realm

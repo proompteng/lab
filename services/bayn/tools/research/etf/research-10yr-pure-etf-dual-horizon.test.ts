@@ -32,7 +32,7 @@ const order = (overrides: Partial<NoiseOrder> = {}): NoiseOrder => ({
   heldGaps: 0,
   ...overrides,
 })
-const flat = { O1: [], O2: [] }
+const flat = { O2: [] }
 
 describe('frozen SIP contracts', () => {
   test('binds only the missing IWM exit to an overlapping SIP receipt without modifying signal input', () => {
@@ -153,9 +153,9 @@ describe('shared account', () => {
     const rows = replayAccount(
       days,
       [],
-      { O1: [], O2: [target, target] },
+      { O2: [target, target] },
       {
-        mix: { O1: 0, O2: 1, intraday: 0 },
+        mix: { O2: 1, intraday: 0 },
         bp: 2,
         carry: 'zero',
         mode: 'fixed',

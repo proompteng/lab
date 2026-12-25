@@ -15,8 +15,7 @@ import {
   openCodeVersion,
 } from '@/src/opencode/configuration'
 import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
-import { calibrationInventoryDevelopmentCutoffDate } from '../calibration-inventory'
-import { auditTarget, labelProjection, summarize } from './ablation'
+import { auditTarget, calibrationInventoryDevelopmentCutoffDate, labelProjection, summarize } from './ablation'
 import { lintRequest } from './jaggedness'
 
 type AllocationFiles = { rate: string; evidence: string }

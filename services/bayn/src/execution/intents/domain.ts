@@ -341,7 +341,7 @@ export type ProtectionCancelAdmission =
   | {
       readonly _tag: 'PendingUnknown'
       readonly command: NativeProtectionCancelCommand
-      readonly verifyWorkingStop?: { readonly parentBrokerOrderId: string | null }
+      readonly verifyWorkingOrder?: { readonly parentBrokerOrderId: string | null }
     }
   | { readonly _tag: 'NotEligible' }
 
@@ -383,7 +383,11 @@ export interface IntentStoreService {
     observedAt: string,
     exitTarget: JevExitTarget | undefined,
     reanchor?: boolean,
-    retry?: { readonly requestedAt: string; readonly read: ReadResult<BrokerOrder> },
+    retry?: {
+      readonly requestedAt: string
+      readonly startedAt?: string
+      readonly read: ReadResult<BrokerOrder>
+    },
   ) => Effect.Effect<ProtectionCancelAdmission, IntentStoreError | WriterFenceError>
   readonly recordProtectionCancelAccepted: (
     command: NativeProtectionCancelCommand,

@@ -21,6 +21,7 @@ import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeHttpClient, NodeServices } from '@effect/platform-node'
 import { Clock, Effect, Layer, Redacted, type Context } from 'effect'
 import { ClickhouseTrailingBaselineLive } from '../market-data/intraday/trailing-baseline'
+import { ClickhouseXenonHistoryLive } from '../market-data/intraday/xenon-history'
 
 import type { ApplicationIdentity, ApplicationPlan } from '../app'
 import { AlpacaBrokerResourcesLive } from '../broker/alpaca/composition'
@@ -261,7 +262,7 @@ export const AutonomousRuntimeResourcesLive = (
     ExecutionCycleClosureStorePostgresLive,
     ExecutionControllerStatusStoreLive,
   ).pipe(Layer.provideMerge(WriterFenceLive), Layer.provideMerge(JournalLive(plan.config)))
-  const trailingBaseline = ClickhouseTrailingBaselineLive.pipe(
+  const trailingBaseline = Layer.merge(ClickhouseTrailingBaselineLive, ClickhouseXenonHistoryLive).pipe(
     Layer.provide(
       ClickhouseClient.layer({
         url: plan.config.clickhouse.url,

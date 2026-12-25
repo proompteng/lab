@@ -1,54 +1,45 @@
 import { createServer } from 'node:http2'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
-import { FetchHttpClient, HttpClient } from 'effect/http'
+import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
+import { type HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { initializeErrorTracking, reportTerminalFailure } from '@/src/error-tracking'
 import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
 import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema, NonNegativeIntegerSchema, UtcSourceTimestampSchema } from '@/src/schemas'
-import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
-import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import {
-  readSnapshot,
-  verifyPaperOpeningWindow,
-  type PaperOpeningWindow,
-} from '@/tools/macro-canary-runner/paper-rebalance'
-import { nyTime, type Window } from '@/tools/macro-canary-runner/market'
-import {
-  observePaperExecution,
-  unresolvedPaperExecution,
-  type PaperExecutionBinding,
-  type PaperExecutionObservation,
-} from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
-
-import { cents } from '@/tools/macro-canary-runner/planner'
-import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-canary-runner/runner'
-import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
   baynDailySleevesName,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
-  type PlannedSleeveResult,
   type ScorecardRecord,
-  type SleeveReceiptRecord,
-  type SubmittedOrderResult,
-  type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
-import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
-import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
-import { shadowAuditQuotes, shadowQuotes } from './intraday-shadow/quotes'
+import {
+  openingHistory,
+  shadowBars,
+  shadowCloses,
+  shadowCalendar,
+  v4ShadowDailyOhlc,
+  v4ShadowNoiseHistory,
+  v4ShadowOneMinBars,
+  v4ShadowShortableAssets,
+} from './intraday-shadow/market'
+import {
+  shadowAuditQuotes,
+  shadowIndications,
+  shadowQuotes,
+  v4ShadowAuditQuotes,
+  v4ShadowIndications,
+  v4ShadowQuotes,
+} from './intraday-shadow/quotes'
 import { makeIntradayShadow } from './intraday-shadow/runtime'
+import { makeV4Shadow } from './v4-shadow'
 import { dailyScorecard } from './paper-results'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -66,11 +57,9 @@ export const dailySleevesServerConfig = Config.all({
   ingressOrigin: Config.schema(InternalHttpOriginSchema, 'RESTATE_INGRESS_ORIGIN').pipe(
     Config.withDefault('http://restate.restate.svc.cluster.local:8080'),
   ),
-  macroCoreAccountId: Config.schema(AccountId, 'BAYN_MACRO_CORE_ALPACA_ACCOUNT_ID'),
-  macroCanaryAccountId: Config.schema(AccountId, 'BAYN_MACRO_CANARY_ALPACA_ACCOUNT_ID'),
 })
 
-const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
+const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, envProxyHttpClientLayer, Logger.layer([Logger.consoleJson]))
 
 const formatError = (cause: unknown): string => {
   if (cause instanceof Error) return cause.message
@@ -81,7 +70,7 @@ const formatError = (cause: unknown): string => {
   return String(cause)
 }
 
-const runWithLayer = <A, E>(
+export const runWithLayer = <A, E>(
   effect: Effect.Effect<A, E, FileSystem.FileSystem | HttpClient.HttpClient | Scope.Scope>,
   signal: AbortSignal,
 ): Promise<A> => {
@@ -94,228 +83,30 @@ const runWithLayer = <A, E>(
   return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
-const sleeveBudgetUsd = '10000'
-const paperOpeningWindow = (window: Window): PaperOpeningWindow & { readonly executionCloseAt?: string } => {
-  const session = window.sessions.find(({ date }) => date === window.executionDate)
-  return {
-    executionDate: window.executionDate,
-    executionOpenAt: window.executionOpenAt,
-    lastCloseAt: window.lastCloseAt,
-    ...(session === undefined
-      ? {}
-      : { executionCloseAt: utcInstantFromEpochMillis(nyTime(session.date, session.close)) }),
-  }
-}
+const liveScorecardTimeoutMs = 180_000
 
-const verifyOpening = (
-  sleeve: 'CORE' | 'CANARY',
-  accountId: string,
-  planned: Extract<PlannedSleeveResult, { readonly ok: true }>,
-  signal: AbortSignal,
-): Promise<VerifiedWindowResult> =>
-  runWithLayer(
-    makeRunnerAlpaca(sleeve, Mode.PaperSubmit, true, accountId).pipe(
-      Effect.flatMap(({ alpaca }) =>
-        verifyPaperOpeningWindow({
-          alpaca,
-          snapshot: planned.snapshot,
-          window: planned.window,
-          orders: planned.orders,
-          capitalBudgetCents: cents(sleeveBudgetUsd),
-        }),
-      ),
-    ),
-    signal,
-  ).then(
-    ({ dispatchDeadline }) => ({ ok: true, dispatchDeadline }),
-    (cause: unknown) => ({ ok: false, error: formatError(cause) }),
-  )
-
-export const readPaperExecution = (
-  sleeve: 'CORE' | 'CANARY',
-  expectedAccountId: string,
-  binding: PaperExecutionBinding,
-) =>
-  Effect.gen(function* () {
-    if (binding.accountId !== expectedAccountId)
-      return unresolvedPaperExecution(
-        binding,
-        utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
-        'Retained plan account differs from the configured sleeve account',
-      )
-    // Shadow capability only reads the already bound PAPER account. It never invokes submit or changes an order.
-    const { alpaca } = yield* makeRunnerAlpaca(sleeve, Mode.Shadow, true)
-    const history = yield* alpaca.orders(binding.signalCloseAt)
-    const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
-    return observePaperExecution(binding, snapshot, history, utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-  }).pipe(
-    Effect.timeout('12 seconds'),
-    Effect.catchTag('TimeoutError', () =>
-      Effect.fail(
-        new DailySleevesServerError({ message: 'Paper execution observation exceeded its 12-second deadline' }),
-      ),
-    ),
-    Effect.catch((cause) =>
-      Clock.currentTimeMillis.pipe(
-        Effect.map((now) => unresolvedPaperExecution(binding, utcInstantFromEpochMillis(now), formatError(cause))),
-      ),
-    ),
-  )
-
-const makeLiveDailySleevesRuntime = (accounts: {
-  readonly sourceRevision: string
-  readonly macroCoreAccountId: string
-  readonly macroCanaryAccountId: string
-}): DailySleevesRuntime => ({
-  sourceRevision: accounts.sourceRevision,
-  runCore: async (signal): Promise<SleeveReceiptRecord> => {
-    const dir = await mkdtemp(join(tmpdir(), 'bayn-macro-core-'))
-    const ranAt = new Date().toISOString()
-    try {
-      const receipt = await runWithLayer(
-        runMacroCoreRebalance([
-          '--mode',
-          'shadow',
-          '--profile',
-          'F4',
-          '--exclude-symbols',
-          '',
-          '--capital-budget-usd',
-          sleeveBudgetUsd,
-          '--output',
-          join(dir, 'receipt.json'),
-        ]),
-        signal,
-      )
-      return { ok: true, phase: 'completed', ranAt, receipt }
-    } catch (cause) {
-      return { ok: false, phase: 'failed', ranAt, error: formatError(cause) }
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  },
-  canary: {
-    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
-      runWithLayer(readPaperExecution('CANARY', accounts.macroCanaryAccountId, binding), signal),
-    plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
-      const ranAt = new Date().toISOString()
-      try {
-        const planned = await runWithLayer(
-          planMacroCanaryRebalance(
-            [
-              '--mode',
-              'paper-submit',
-              '--confirm-paper-account',
-              accounts.macroCanaryAccountId,
-              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-              '--capital-budget-usd',
-              sleeveBudgetUsd,
-              '--output',
-              'restate-state',
-            ],
-            TimeInForce.ImmediateOrCancel,
-          ),
-          signal,
-        )
-        return {
-          ok: true,
-          ranAt,
-          receipt: planned.receipt,
-          planSha256: planned.receipt.planSha256,
-          blocked: planned.receipt.plan.blocked,
-          orders: planned.receipt.plan.orders.map(({ request }) => request),
-          snapshot: planned.snapshot,
-          window: paperOpeningWindow(planned.window),
-        }
-      } catch (cause) {
-        return { ok: false, ranAt, error: formatError(cause) }
-      }
-    },
-    verifyWindow: (planned, signal) => verifyOpening('CANARY', accounts.macroCanaryAccountId, planned, signal),
-    submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
-      try {
-        const ack = await runWithLayer(
-          submitMacroCanaryOrder({
-            confirmPaperAccount: accounts.macroCanaryAccountId,
-            request,
-            dispatchDeadline,
-          }),
-          signal,
-        )
-        return { ok: true, ack }
-      } catch (cause) {
-        return { ok: false, error: formatError(cause) }
-      }
-    },
-  },
-  v3: {
-    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
-      runWithLayer(readPaperExecution('CORE', accounts.macroCoreAccountId, binding), signal),
-    plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
-      const ranAt = new Date().toISOString()
-      try {
-        const planned = await runWithLayer(
-          planMacroV3RebalanceRun(
-            [
-              '--mode',
-              'paper-submit',
-              '--confirm-paper-account',
-              accounts.macroCoreAccountId,
-              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-              '--exclude-symbols',
-              '',
-              '--capital-budget-usd',
-              sleeveBudgetUsd,
-              '--output',
-              'restate-state',
-            ],
-            TimeInForce.ImmediateOrCancel,
-          ),
-          signal,
-        )
-        return {
-          ok: true,
-          ranAt,
-          receipt: planned.receipt,
-          planSha256: planned.receipt.planSha256,
-          blocked: planned.receipt.plan.blocked,
-          orders: planned.receipt.plan.orders.map(({ request }) => request),
-          snapshot: planned.snapshot,
-          window: paperOpeningWindow(planned.window),
-        }
-      } catch (cause) {
-        return { ok: false, ranAt, error: formatError(cause) }
-      }
-    },
-    verifyWindow: (planned, signal) => verifyOpening('CORE', accounts.macroCoreAccountId, planned, signal),
-    submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
-      try {
-        const ack = await runWithLayer(
-          submitMacroV3Order({
-            confirmPaperAccount: accounts.macroCoreAccountId,
-            request,
-            dispatchDeadline,
-          }),
-          signal,
-        )
-        return { ok: true, ack }
-      } catch (cause) {
-        return { ok: false, error: formatError(cause) }
-      }
-    },
-  },
+const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntime => ({
+  sourceRevision,
+  readOpeningHistory: (date, signal) =>
+    runWithLayer(openingHistory(date), AbortSignal.any([signal, AbortSignal.timeout(20_000)])),
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const ranAt = new Date().toISOString()
     try {
-      return { ok: true, ranAt, ...(await runWithLayer(dailyScorecard(receipts), signal)) }
+      return {
+        ok: true,
+        ranAt,
+        ...(await runWithLayer(
+          dailyScorecard(receipts),
+          AbortSignal.any([signal, AbortSignal.timeout(liveScorecardTimeoutMs)]),
+        )),
+      }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
     }
   },
 })
 
-const scheduleBootstrapAttempts = 24
-const scheduleBootstrapInterval = '5 seconds'
+const fastBootstrapAttempts = 24
 const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
@@ -334,12 +125,18 @@ export const bootstrapSchedule = (
 ) =>
   Effect.gen(function* () {
     const url = `${ingressOrigin}/${baynDailySleevesName}/daily/ensureScheduled`
-    for (let attempt = 1; attempt <= scheduleBootstrapAttempts; attempt++) {
+    // The client can time out after Restate has accepted this exclusive call. Reattach
+    // across retries and pod restarts instead of appending another invocation to the queue.
+    let generation = 0
+    for (let attempt = 1; ; attempt++) {
       const outcome = yield* Effect.tryPromise({
         try: async (signal) => {
           const response = await request(url, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `bayn-intraday-shadow-${sourceRevision}-${generation}`,
+            },
             body: '{}',
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
           })
@@ -369,40 +166,31 @@ export const bootstrapSchedule = (
         : outcome.success.ok
           ? `HTTP ${outcome.success.status}: expected schedule acknowledgement from ${sourceRevision}`
           : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
-      if (attempt === scheduleBootstrapAttempts) {
-        return yield* new DailySleevesServerError({
-          message: `BaynDailySleeves schedule could not be armed after ${attempt} attempts: ${detail}`,
-        })
-      }
+      // Restate caches completed replies. A stale or malformed acknowledgement
+      // is conclusive, unlike a transport failure or busy gateway.
+      if (acknowledgement !== null) generation++
       yield* Effect.logWarning('Waiting for Restate registration before arming BaynDailySleeves schedule', {
         attempt,
-        maxAttempts: scheduleBootstrapAttempts,
         detail,
       })
-      yield* Effect.sleep(scheduleBootstrapInterval)
+      yield* Effect.sleep(attempt < fastBootstrapAttempts ? '5 seconds' : '30 seconds')
     }
   })
 
 export const dailySleevesServerProgram = Effect.gen(function* () {
   const config = yield* dailySleevesServerConfig
-  if (config.macroCoreAccountId === config.macroCanaryAccountId)
-    return yield* new DailySleevesServerError({ message: 'Opening dispatch requires two distinct Paper accounts' })
   if (embeddedBuildMetadata !== undefined && embeddedBuildMetadata.sourceRevision !== config.sourceRevision) {
     return yield* new DailySleevesServerError({
       message: 'Daily sleeves server source revision differs from its immutable image',
     })
   }
   const identityKeys = yield* Effect.fromResult(decodeRestateRequestIdentityKeys(config.identityKeys))
-  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-daily-sleeves')
+  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-intraday-shadow')
   const telemetry = yield* acquireRestateTelemetry({
     ...telemetryConfig,
     serviceVersion: config.sourceRevision,
   })
-  const runtime = makeLiveDailySleevesRuntime({
-    sourceRevision: config.sourceRevision,
-    macroCoreAccountId: config.macroCoreAccountId,
-    macroCanaryAccountId: config.macroCanaryAccountId,
-  })
+  const runtime = makeLiveDailySleevesRuntime(config.sourceRevision)
   const dailySleeves = makeBaynDailySleeves(runtime, telemetry.hooks)
   const readBudget = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(12_000)])
   const shadow = makeIntradayShadow(
@@ -417,26 +205,47 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
       },
       audit: (symbols, after, through, signal) =>
         runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
+      indications: (names, signal) => runWithLayer(shadowIndications(names), readBudget(signal)),
       quotes: (symbols, after, through, signal, use) =>
         runWithLayer(shadowQuotes(symbols, after, through, use), readBudget(signal)),
     },
     telemetry.hooks,
   )
+  const v4Shadow = makeV4Shadow(
+    {
+      revision: config.sourceRevision,
+      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
+      dailyOhlc: (symbols, start, end, signal) =>
+        runWithLayer(v4ShadowDailyOhlc(symbols, start, end), readBudget(signal)),
+      noiseHistory: (priorSessions, signal) => runWithLayer(v4ShadowNoiseHistory(priorSessions), readBudget(signal)),
+      bars: (day, symbols, after, through, signal) =>
+        runWithLayer(v4ShadowOneMinBars(day, symbols, after, through), readBudget(signal)),
+      shortableAssets: (symbols, signal) => runWithLayer(v4ShadowShortableAssets(symbols), readBudget(signal)),
+      indications: (names, signal) => runWithLayer(v4ShadowIndications(names), readBudget(signal)),
+      quotes: (symbols, after, through, signal, use) =>
+        runWithLayer(v4ShadowQuotes(symbols, after, through, use), readBudget(signal)),
+      audit: (symbols, after, through, signal) =>
+        runWithLayer(v4ShadowAuditQuotes(symbols, after, through), readBudget(signal)),
+    },
+    telemetry.hooks,
+  )
   yield* acquireRestateHttp2Server(
-    createServer(restate.createEndpointHandler({ services: [dailySleeves, shadow], identityKeys: [...identityKeys] })),
+    createServer(
+      restate.createEndpointHandler({ services: [dailySleeves, shadow, v4Shadow], identityKeys: [...identityKeys] }),
+    ),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)
+  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 
 if (import.meta.main) {
-  initializeErrorTracking('bayn-daily-sleeves')
+  initializeErrorTracking('bayn-intraday-shadow')
   NodeRuntime.runMain(
     Layer.effectDiscard(dailySleevesServerProgram).pipe(
-      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-daily-sleeves')),
+      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-intraday-shadow')),
       Layer.launch,
-      reportTerminalFailure('bayn-daily-sleeves'),
+      reportTerminalFailure('bayn-intraday-shadow'),
     ),
   )
 }

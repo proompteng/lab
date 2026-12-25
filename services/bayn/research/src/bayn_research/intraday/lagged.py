@@ -15,6 +15,7 @@ from .quotes import TopOfBook
 SECOND = 1_000_000_000
 WINDOW = 300 * SECOND
 QUOTE_AGE = 2 * SECOND
+MAX_PRINT_DELAY = 5 * SECOND
 
 
 class Gap(ValueError):
@@ -101,9 +102,15 @@ def measure(tape: Tape, cut_ns: int) -> Signal:
     events. An empty or ambiguous last quote cannot be skipped to reuse an older one.
     """
     book = tape.book(_known(tape.quote_ns, tape.quote_ingest, cut_ns))
-    t = _known(tape.trade_ns, tape.trade_ingest, cut_ns)
     if not book.valid.size or not book.valid[-1] or cut_ns - book.timestamp_ns[-1] > QUOTE_AGE:
         raise Gap("quote")
+    # Historical recovery can republish a trade on a new offset. The archive
+    # lacks venue IDs, and distinct fills can share time, price and size.
+    t = _known(tape.trade_ns, tape.trade_ingest, cut_ns)
+    delay = tape.trade_ingest[t] - tape.trade_ns[t]
+    if np.any(delay < 0):
+        raise Gap("trade_clock")
+    t = t[delay <= MAX_PRINT_DELAY]
     times, price, size = tape.trade_ns[t], tape.price[t], tape.volume[t]
     if not t.size or cut_ns - times[-1] > 10 * SECOND or np.any(price <= 0) or np.any(size <= 0):
         raise Gap("trade")

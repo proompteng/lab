@@ -38,6 +38,8 @@ test.each([
   [JevResearchPolicy.Incumbent, ResearchStrategyEngine.IntradayAlpha],
   [JevResearchPolicy.Candidate, ResearchStrategyEngine.PureEtf],
   [JevResearchPolicy.Incumbent, ResearchStrategyEngine.PureEtf],
+  [JevResearchPolicy.Candidate, ResearchStrategyEngine.IntradayAlphaV4],
+  [JevResearchPolicy.Incumbent, ResearchStrategyEngine.IntradayAlphaV4],
 ] as const)('explicit alpha %s / %s binds its complete engine independently from a legacy Jev role', (role, engine) => {
   const entries = Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayStrategyManifest))
   const alpha = entries.find((entry) => entry.engine === engine)

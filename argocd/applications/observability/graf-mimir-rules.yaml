@@ -3731,6 +3731,31 @@ data:
               summary: Bayn durable execution controller is overdue
               description: The active Restate execution controller has remained past its durable next-due time, or its last completion when no next-due time is recorded, longer than Bayn's configured stall threshold for one minute.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynPremarketReplayMissing
+            expr: |
+              (
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() <= 300
+              )
+              and on()
+              (
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() > 0
+              )
+              unless on()
+              (
+                sum(ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="success"}) > 0
+              )
+            for: 0s
+            labels:
+              severity: critical
+              team: trading
+              service: bayn
+              notify: email
+            annotations:
+              summary: BAYN lacks a successful premarket replay
+              description: Check the latest scheduled BAYN premarket run and the bayn-jev-rehearsal Job. This alert does not change trading authority.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
             expr: |
               (

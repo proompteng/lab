@@ -6,10 +6,14 @@ import {
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
   usesTimedAlphaFilter,
+  usesXenonExecutionParityV2,
+  usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
@@ -77,38 +81,77 @@ export type EntryInferenceMaterial =
       readonly protocol: JevProtocolMaterial
     })
 
-export const compositeEntryContext = (state: EntryInferenceMaterial['numericalState']) =>
-  Schema.decodeUnknownResult(
-    Schema.Struct({
-      macro: MacroContextSchema,
-      candidate: Schema.Struct({
-        priceWindow: Schema.Struct({
-          expectedBarCount: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 })),
-        }),
-      }),
+const CompositeEntryContextSchema = Schema.Struct({
+  macro: MacroContextSchema,
+  candidate: Schema.Struct({
+    priceWindow: Schema.Struct({
+      expectedBarCount: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 })),
     }),
-  )(state)
+  }),
+})
+const CandidateBarsSchema = Schema.Struct({ symbol: SymbolSchema, bars1m: ChartSourceSchema.fields.bars })
+const SessionWindowEndSchema = Schema.Struct({ completedBarWindowEndsAt: UtcInstantSchema })
+const SessionMetaSchema = Schema.Struct({ observedAt: UtcInstantSchema, feed: Schema.String })
+const SessionObservedAtSchema = Schema.Struct({ observedAt: UtcInstantSchema })
+const SessionOptionalObservedAtSchema = Schema.Struct({ observedAt: Schema.optionalKey(UtcInstantSchema) })
+const EntryEconomicsSchema = Schema.NullOr(
+  Schema.Struct({
+    maximumEntryQuoteDriftBps: Schema.Finite,
+    maximumEntryLimitSlippageBps: Schema.Finite,
+  }),
+)
+const decodeCompositeEntryContext = Schema.decodeUnknownResult(CompositeEntryContextSchema)
+const decodeCandidateBars = Schema.decodeUnknownResult(CandidateBarsSchema)
+const decodeSessionWindowEnd = Schema.decodeUnknownResult(SessionWindowEndSchema)
+const decodeSessionMeta = Schema.decodeUnknownResult(SessionMetaSchema)
+const decodeSessionObservedAt = Schema.decodeUnknownResult(SessionObservedAtSchema)
+const decodeSessionOptionalObservedAt = Schema.decodeUnknownResult(SessionOptionalObservedAtSchema)
+const decodeWebullEntryContext = Schema.decodeUnknownResult(WebullEntryContextSchema, strictParseOptions)
+const decodeEntryEconomics = Schema.decodeUnknownResult(EntryEconomicsSchema)
+
+const verifyEntryEconomicsAllowances = (
+  value: unknown,
+  expectedQuoteDriftBps: number,
+  expectedLimitSlippageBps: number,
+) =>
+  decodeEntryEconomics(value).pipe(
+    Result.flatMap((economics) =>
+      economics === null ||
+      (economics.maximumEntryQuoteDriftBps === expectedQuoteDriftBps &&
+        economics.maximumEntryLimitSlippageBps === expectedLimitSlippageBps)
+        ? Result.succeed(economics)
+        : Result.fail(new JevContractError({ message: 'Entry economics allowances differ from the native protocol' })),
+    ),
+  )
+
+export const compositeEntryContext = (state: EntryInferenceMaterial['numericalState']) =>
+  decodeCompositeEntryContext(state)
 
 export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
   Result.gen(function* () {
-    yield* Schema.decodeUnknownResult(
-      Schema.Struct({
-        schemaVersion: Schema.Literal(value.protocol.inputDefinition),
-        task: Schema.Struct({ decisionPurpose: Schema.Literal('ENTRY') }),
-      }),
-    )(value.numericalState)
+    const task = value.numericalState['task']
+    if (
+      value.numericalState['schemaVersion'] !== value.protocol.inputDefinition ||
+      typeof task !== 'object' ||
+      task === null ||
+      !('decisionPurpose' in task) ||
+      task['decisionPurpose'] !== 'ENTRY'
+    )
+      return yield* Result.fail(
+        new JevContractError({ message: 'Entry inference input violates its protocol task binding' }),
+      )
     const source = yield* decodeChartSource(value.chartSource)
-    if (hasCompositeEntryProtocol(value.protocol)) {
+    if (usesXenonJevSystemOneFilter(value.protocol)) {
+      if (instrumentMarket(source.symbol) !== MarketKind.Equity)
+        return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
+      yield* buildV59XenonJevRequestFromEntryInput(value)
+    } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Composite entry evidence requires a US equity' }))
     }
-    const candidate = yield* Schema.decodeUnknownResult(
-      Schema.Struct({ symbol: SymbolSchema, bars1m: ChartSourceSchema.fields.bars }),
-    )(value.numericalState['candidate'])
-    const session = yield* Schema.decodeUnknownResult(Schema.Struct({ completedBarWindowEndsAt: UtcInstantSchema }))(
-      value.numericalState['session'],
-    )
+    const candidate = yield* decodeCandidateBars(value.numericalState['candidate'])
+    const session = yield* decodeSessionWindowEnd(value.numericalState['session'])
     if (
       (value.funding.displayedBidQuantityAtoms !== undefined || value.funding.postStopCooldownSides !== undefined) &&
       !hasPostStopCooldownProtocol(value.protocol)
@@ -119,11 +162,9 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         }),
       )
     if (value.funding.tradeAnchoredContext !== undefined) {
-      const sessionMeta = yield* Schema.decodeUnknownResult(
-        Schema.Struct({ observedAt: UtcInstantSchema, feed: Schema.String }),
-      )(value.numericalState['session'])
+      const sessionMeta = yield* decodeSessionMeta(value.numericalState['session'])
       if (
-        !usesTimedAlphaFilter(value.protocol) ||
+        (!usesTimedAlphaFilter(value.protocol) && !usesXenonExecutionParityV2(value.protocol)) ||
         instrumentMarket(source.symbol) !== MarketKind.Equity ||
         value.funding.tradeAnchoredContext.feed !== sessionMeta.feed ||
         value.funding.tradeAnchoredContext.observedAt !== sessionMeta.observedAt ||
@@ -138,9 +179,7 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         )
     }
     if (value.funding.equityShortEligibility !== undefined) {
-      const timing = yield* Schema.decodeUnknownResult(Schema.Struct({ observedAt: UtcInstantSchema }))(
-        value.numericalState['session'],
-      )
+      const timing = yield* decodeSessionObservedAt(value.numericalState['session'])
       if (
         !hasEquityShortProtocol(value.protocol) ||
         (hasShortBidDepthGateProtocol(value.protocol) && value.funding.displayedBidQuantityAtoms === undefined) ||
@@ -171,13 +210,8 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         new JevContractError({ message: 'Chart and numerical evidence must contain the same source bars' }),
       )
     if (value.protocol.inputDefinition === 'bayn.jev-entry-state.v24') {
-      const context = yield* Schema.decodeUnknownResult(
-        WebullEntryContextSchema,
-        strictParseOptions,
-      )(value.numericalState['webullContext'])
-      const timing = yield* Schema.decodeUnknownResult(
-        Schema.Struct({ observedAt: Schema.optionalKey(UtcInstantSchema) }),
-      )(value.numericalState['session'])
+      const context = yield* decodeWebullEntryContext(value.numericalState['webullContext'])
+      const timing = yield* decodeSessionOptionalObservedAt(value.numericalState['session'])
       if (!verifyWebullEntryContext(context, candidate.symbol, source.windowEndAt, timing.observedAt))
         return yield* Result.fail(
           new JevContractError({
@@ -187,27 +221,17 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     }
     if (hasRiskSymmetryProtocol(value.protocol)) {
       const allowances = jevEntryPriceAllowances(value.protocol, source.symbol)
-      yield* Schema.decodeUnknownResult(
-        Schema.NullOr(
-          Schema.Struct({
-            maximumEntryQuoteDriftBps: Schema.Literal(allowances.quoteDriftBps),
-            maximumEntryLimitSlippageBps: Schema.Literal(allowances.limitSlippageBps),
-          }),
-        ),
-      )(value.numericalState['entryEconomics'])
+      yield* verifyEntryEconomicsAllowances(
+        value.numericalState['entryEconomics'],
+        allowances.quoteDriftBps,
+        allowances.limitSlippageBps,
+      )
     } else if (
       value.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
       value.protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
       value.protocol.schemaVersion === 'bayn.jev.protocol.v39'
     ) {
-      yield* Schema.decodeUnknownResult(
-        Schema.NullOr(
-          Schema.Struct({
-            maximumEntryQuoteDriftBps: Schema.Literal(0),
-            maximumEntryLimitSlippageBps: Schema.Literal(0),
-          }),
-        ),
-      )(value.numericalState['entryEconomics'])
+      yield* verifyEntryEconomicsAllowances(value.numericalState['entryEconomics'], 0, 0)
     }
     const { body, hash: requestHash } = yield* canonicalJsonWithHashV1Result(value)
     if (Buffer.byteLength(body) > 128_000)
@@ -229,44 +253,60 @@ export interface PreparedEntryInferenceInput {
 export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'body'>
 
 // Authenticate prepared values at runtime so callers cannot forge skipped input verification.
-const preparedEntryInferenceInputs = new WeakSet<object>()
-const preparedEntryInferenceSources = new WeakSet<object>()
+const preparedEntryInferenceInputFlag = createInternalFlag('bayn.jev.preparedEntryInferenceInput')
+const preparedEntryInferenceSourceFlag = createInternalFlag('bayn.jev.preparedEntryInferenceSource')
+const preparedEntryInferenceByInputSlot = createInternalSlot<PreparedEntryInferenceInput>(
+  'bayn.jev.preparedEntryInferenceByInput',
+)
 
 export const isPreparedEntryInferenceInput = (value: unknown): value is PreparedEntryInferenceInput =>
-  typeof value === 'object' && value !== null && preparedEntryInferenceInputs.has(value)
+  preparedEntryInferenceInputFlag.has(value)
 
 export const isPreparedEntryInferenceSource = (value: unknown): value is PreparedEntryInferenceSource =>
-  typeof value === 'object' && value !== null && preparedEntryInferenceSources.has(value)
+  preparedEntryInferenceSourceFlag.has(value)
 
 export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInput) => {
   if (!isPreparedEntryInferenceInput(prepared))
     return Result.fail(new JevContractError({ message: 'Entry inference source requires a prepared input' }))
-  const source = Object.freeze({
+  const source: PreparedEntryInferenceSource = {
     [PreparedEntryInferenceInputTypeId]: true,
     input: prepared.input,
     requestHash: prepared.requestHash,
-  } satisfies PreparedEntryInferenceSource)
-  preparedEntryInferenceSources.add(source)
-  return Result.succeed(source)
+  }
+  preparedEntryInferenceSourceFlag.mark(source)
+  return Result.succeed(Object.freeze(source))
 }
 
-export const prepareEntryInferenceInput = (input: unknown) =>
-  Result.gen(function* () {
-    const value = yield* Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)(input)
+const decodeEntryInferenceInput = Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)
+
+export const prepareEntryInferenceInput = (input: unknown) => {
+  if (isFrozenEvidence(input)) {
+    const existing = preparedEntryInferenceByInputSlot.get(input)
+    if (existing !== undefined && existing.input === input) return Result.succeed(existing)
+  }
+  return Result.gen(function* () {
+    const value = yield* decodeEntryInferenceInput(input)
     if (instrumentMarket(value.chartSource.symbol) === MarketKind.Equity && value.funding.cryptoFeeTier !== null)
       return yield* Result.fail(new JevContractError({ message: 'Equity funding cannot carry a crypto fee tier' }))
     const prepared = yield* verifyEntryInferenceSource(value)
-    const detached = yield* Schema.decodeUnknownResult(Schema.fromJsonString(EntryInferenceInputSchema))(prepared.body)
-    const sealed = freezeEvidence({
+    // `EntryInferenceInputSchema` is pure JSON (no transforms), so reparsing its canonical JSON
+    // produces a detached clone structurally identical to the already-validated `value`.
+    const detached = yield* Result.try({
+      try: () => JSON.parse(prepared.body) as EntryInferenceInput,
+      catch: (cause) => new JevContractError({ message: 'Entry inference input cannot be detached', cause }),
+    })
+    const sealed: PreparedEntryInferenceInput = {
       [PreparedEntryInferenceInputTypeId]: true,
       input: detached,
       ...prepared,
-    } satisfies PreparedEntryInferenceInput)
-    preparedEntryInferenceInputs.add(sealed)
-    preparedEntryInferenceSources.add(sealed)
-    return sealed
+    }
+    preparedEntryInferenceInputFlag.mark(sealed)
+    preparedEntryInferenceSourceFlag.mark(sealed)
+    preparedEntryInferenceByInputSlot.attach(detached, sealed)
+    return freezeEvidence(sealed)
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference input violates its source-bound contract', cause }),
     ),
   )
+}

@@ -19,6 +19,7 @@ import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { accountTradingDate } from '../time'
+import { compareCodePoint } from '../compare'
 
 export const retainedFinancialMarks = (
   marks: SystemSourceCut['accountMarks'],
@@ -37,7 +38,7 @@ export const retainedFinancialMarks = (
         mark.at <= scope.closeAt &&
         mark.availableAt <= scope.asOf,
     )
-    .toSorted((a, b) => a.at.localeCompare(b.at) || a.sourceHash.localeCompare(b.sourceHash))
+    .toSorted((a, b) => compareCodePoint(a.at, b.at) || compareCodePoint(a.sourceHash, b.sourceHash))
 
 export const CapturedFinancialEvidenceSchema = Schema.Struct({
   policy: Schema.Enum(JevResearchPolicy),

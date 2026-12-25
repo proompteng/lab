@@ -99,7 +99,7 @@ describe('all used model responses retain their actual availability', () => {
       if (row.receipt.outcome.status !== 'COMPLETED') continue
       const { handoff, jev } = row.receipt.outcome.completion
       expect(inputs).toContainEqual({ contentHash: handoff.handoffHash, availableAt: handoff.recordedAt })
-      if (handoff.disposition.status !== 'VISUAL_FAILED' && handoff.disposition.status !== 'SOURCE_INFEASIBLE') {
+      if ('visual' in handoff.disposition) {
         responses++
         expect(inputs).toContainEqual({
           contentHash: handoff.disposition.visual.responseHash,

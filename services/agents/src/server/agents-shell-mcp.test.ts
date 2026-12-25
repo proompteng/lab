@@ -9,10 +9,12 @@ import { PassThrough } from 'node:stream'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   AgentsShellRunner,
+  AuthVerifier,
   buildBearerChallenge,
   createAgentsShellRequestHandler,
   createAgentsShellServer,
@@ -20,11 +22,13 @@ import {
   normalizeMcpAcceptHeader,
   oauthIdentityAllowed,
   oauthProtectedResourceMetadata,
+  protectedResourceMetadataPath,
+  protectedResourceMetadataUrl,
   resolveWorkspacePath,
   startAgentsShellServer,
   type AgentsShellConfig,
   type AuthContext,
-} from './agents-shell-mcp'
+} from './agents-shell'
 
 const tempRoots: string[] = []
 const connectedTransports = new Set<InMemoryTransport>()
@@ -48,8 +52,8 @@ const makeConfig = (): AgentsShellConfig => {
   mkdirSync(root, { recursive: true })
   tempRoots.push(root)
   return defaultAgentsShellConfigFromEnv({
-    AGENTS_SHELL_RESOURCE: 'https://agents-shell.example.test',
-    AGENTS_SHELL_OAUTH_ISSUER: 'https://auth.example.test/realms/master',
+    AGENTS_SHELL_RESOURCE: 'https://agents-shell.example.test/mcp',
+    AGENTS_SHELL_OAUTH_ISSUER: 'https://auth.example.test/realms/platform',
     AGENTS_SHELL_WORKSPACE_ROOT: root,
     AGENTS_SHELL_AUDIT_LOG_PATH: '',
     AGENTS_SHELL_ALLOWED_K8S_NAMESPACES: 'agents',
@@ -157,11 +161,15 @@ describe('agents-shell MCP OAuth metadata', () => {
     ).toBe(8090)
   })
 
-  it('publishes protected-resource metadata for ChatGPT OAuth discovery', () => {
+  it('publishes RFC 9728 protected-resource metadata for MCP OAuth 2.1 discovery', () => {
     const config = makeConfig()
+    expect(protectedResourceMetadataPath(config.resource)).toBe('/.well-known/oauth-protected-resource/mcp')
+    expect(protectedResourceMetadataUrl(config.resource)).toBe(
+      'https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp',
+    )
     expect(oauthProtectedResourceMetadata(config)).toEqual({
-      resource: 'https://agents-shell.example.test',
-      authorization_servers: ['https://auth.example.test/realms/master'],
+      resource: 'https://agents-shell.example.test/mcp',
+      authorization_servers: ['https://auth.example.test/realms/platform'],
       scopes_supported: [
         'openid',
         'email',
@@ -174,18 +182,18 @@ describe('agents-shell MCP OAuth metadata', () => {
       bearer_methods_supported: ['header'],
     })
     expect(buildBearerChallenge(config)).toBe(
-      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource"',
+      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp", scope="openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin"',
     )
   })
 
   it('allows a configured Keycloak username when the token has no email claim', () => {
     const config = defaultAgentsShellConfigFromEnv({
       AGENTS_SHELL_ALLOWED_EMAILS: 'greg@proompteng.ai',
-      AGENTS_SHELL_ALLOWED_USERNAMES: 'admin,agents-shell-chatgpt',
+      AGENTS_SHELL_ALLOWED_USERNAMES: 'greg',
     })
 
     expect(oauthIdentityAllowed(config, { subject: 'user-1', email: 'greg@proompteng.ai', username: null })).toBe(true)
-    expect(oauthIdentityAllowed(config, { subject: 'user-2', email: null, username: 'admin' })).toBe(true)
+    expect(oauthIdentityAllowed(config, { subject: 'user-2', email: null, username: 'greg' })).toBe(true)
     expect(oauthIdentityAllowed(config, { subject: 'user-3', email: null, username: 'unknown' })).toBe(false)
   })
 
@@ -195,11 +203,11 @@ describe('agents-shell MCP OAuth metadata', () => {
     expect(normalizeMcpAcceptHeader('application/json, text/event-stream')).toBe('application/json, text/event-stream')
   })
 
-  it('serves MCP over a fetch-native HTTP handler', async () => {
+  it('serves authenticated MCP requests over a fetch-native HTTP handler and challenges unauthenticated ones with 401', async () => {
     const config = makeConfig()
     const handler = createAgentsShellRequestHandler(config)
 
-    const response = await handler(
+    const unauth = await handler(
       new Request('https://agents-shell.example.test/mcp', {
         method: 'POST',
         headers: {
@@ -209,13 +217,38 @@ describe('agents-shell MCP OAuth metadata', () => {
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
       }),
     )
+    expect(unauth.status).toBe(401)
+    expect(unauth.headers.get('www-authenticate')).toBe(
+      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp", scope="openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin"',
+    )
 
-    expect(response.status).toBe(200)
-    const body = (await response.json()) as { result?: { tools?: Array<{ name?: string }> } }
-    expect(body.result?.tools?.map((tool) => tool.name)).toEqual(expect.arrayContaining(['exec', 'kubectl']))
+    const verifySpy = vi
+      .spyOn(AuthVerifier.prototype, 'verify')
+      .mockResolvedValue(makeAuth(['agents-shell.read', 'agents-shell.write', 'agents-shell.admin']))
+    try {
+      const response = await handler(
+        new Request('https://agents-shell.example.test/mcp', {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            authorization: 'Bearer valid-test-token',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        }),
+      )
+
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as { result?: { tools?: Array<{ name?: string }> } }
+      expect(body.result?.tools?.map((tool) => tool.name)).toEqual(
+        expect.arrayContaining(['exec', 'kubectl', 'kubectl_admin']),
+      )
+    } finally {
+      verifySpy.mockRestore()
+    }
   })
 
-  it('keeps invalid bearer tokens inside the MCP challenge flow with safe diagnostics', async () => {
+  it('rejects invalid bearer tokens with HTTP 401 WWW-Authenticate and safe diagnostics', async () => {
     const config = makeConfig()
     const handler = createAgentsShellRequestHandler(config)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -241,14 +274,14 @@ describe('agents-shell MCP OAuth metadata', () => {
         }),
       )
 
-      expect(response.status).toBe(200)
-      const body = (await response.json()) as {
-        result?: { isError?: boolean; _meta?: Record<string, unknown> }
-      }
-      expect(body.result?.isError).toBe(true)
-      expect(body.result?._meta?.['mcp/www_authenticate']).toEqual([
-        'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource", error="invalid_token", error_description="The access token is invalid or expired."',
-      ])
+      expect(response.status).toBe(401)
+      expect(response.headers.get('www-authenticate')).toBe(
+        'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp", scope="openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin", error="invalid_token", error_description="The access token is invalid or expired."',
+      )
+      await expect(response.json()).resolves.toEqual({
+        error: 'invalid_token',
+        error_description: 'The access token is invalid or expired.',
+      })
 
       const diagnostic = warn.mock.calls
         .map(([message]) => (typeof message === 'string' ? JSON.parse(message) : null))
@@ -268,11 +301,31 @@ describe('agents-shell MCP OAuth metadata', () => {
   it.skipIf(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined')(
     'serves MCP through Bun.serve without hanging',
     async () => {
-      const config = { ...makeConfig(), host: '127.0.0.1', port: randomListenPort() }
+      const { publicKey, privateKey } = await generateKeyPair('ES256')
+      const jwk = await exportJWK(publicKey)
+      const jwksServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ keys: [jwk] }) })
+      const baseConfig = makeConfig()
+      const config = {
+        ...baseConfig,
+        jwksUrl: `http://127.0.0.1:${jwksServer.port}/jwks`,
+        host: '127.0.0.1',
+        port: randomListenPort(),
+      }
+      const token = await new SignJWT({
+        email: 'greg@proompteng.ai',
+        preferred_username: 'greg',
+        scope: 'openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin',
+      })
+        .setSubject('user-1')
+        .setIssuer(config.issuer)
+        .setAudience(config.resource)
+        .setProtectedHeader({ alg: 'ES256' })
+        .setExpirationTime('5m')
+        .sign(privateKey)
       const server = startAgentsShellServer(config)
 
       try {
-        const response = await fetch(`http://${server.hostname}:${server.port}/mcp`, {
+        const unauth = await fetch(`http://${server.hostname}:${server.port}/mcp`, {
           method: 'POST',
           headers: {
             accept: 'application/json',
@@ -281,12 +334,27 @@ describe('agents-shell MCP OAuth metadata', () => {
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
           signal: AbortSignal.timeout(2000),
         })
+        expect(unauth.status).toBe(401)
+
+        const response = await fetch(`http://${server.hostname}:${server.port}/mcp`, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          signal: AbortSignal.timeout(2000),
+        })
 
         expect(response.status).toBe(200)
         const body = (await response.json()) as { result?: { tools?: Array<{ name?: string }> } }
-        expect(body.result?.tools?.map((tool) => tool.name)).toEqual(expect.arrayContaining(['exec', 'kubectl']))
+        expect(body.result?.tools?.map((tool) => tool.name)).toEqual(
+          expect.arrayContaining(['exec', 'kubectl', 'kubectl_admin']),
+        )
       } finally {
         server.stop(true)
+        jwksServer.stop(true)
       }
     },
   )
@@ -335,6 +403,10 @@ describe('agents-shell MCP tools', () => {
         'read_file',
         'apply_patch',
         'agent_guide',
+        'runtime_doctor',
+        'target_probe',
+        'inspect_trajectories',
+        'auto_ontology',
         'retrieve_context',
         'memory_get',
         'memory_list',
@@ -494,7 +566,7 @@ describe('agents-shell MCP tools', () => {
     })
     expect(result.isError).toBe(true)
     expect(result._meta?.['mcp/www_authenticate']).toEqual([
-      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
+      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp", scope="openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
     ])
   })
 
@@ -1224,7 +1296,7 @@ process.exit(result.status ?? 1)
     })
     expect(result.isError).toBe(true)
     expect(result._meta?.['mcp/www_authenticate']).toEqual([
-      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
+      'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource/mcp", scope="openid email profile offline_access agents-shell.read agents-shell.write agents-shell.admin", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
     ])
   })
 

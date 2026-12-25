@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26.10-alpine@sha256:87c65a688975c0b1d4585d204874c45ca78354670e3a5f11368c5a492303d696 AS source
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS source
 RUN apk add --no-cache curl patch
 WORKDIR /temporal
-RUN curl --fail --location --retry 3 https://codeload.github.com/temporalio/temporal/tar.gz/6d085822273f4336796e6959c73ab1d14a23eb77 -o /tmp/source.tar.gz \
-    && echo 'bc76a2b75a21bd8c37604f5cd3aed0194d8853ecf894d459a163a6e5e3698764  /tmp/source.tar.gz' | sha256sum -c - \
+RUN curl --fail --location --retry 3 https://codeload.github.com/temporalio/temporal/tar.gz/27a8c6b8ba594e23f2664f08d59dc4c5255c8c5b -o /tmp/source.tar.gz \
+    && echo '07c16a4845e3317f5d651fe8afb2a372ce23ce403b1d3617312a330930a56d36  /tmp/source.tar.gz' | sha256sum -c - \
     && tar -xzf /tmp/source.tar.gz --strip-components=1 \
     && rm /tmp/source.tar.gz
 COPY host-resources.patch /tmp/host-resources.patch
@@ -50,8 +50,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM scratch AS evidence
 COPY --from=test /proof/ /
 
-FROM mirror.gcr.io/temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670 AS runtime
+FROM mirror.gcr.io/temporalio/server:1.33.0@sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518 AS runtime
 COPY --from=builder /tmp/temporal-server /usr/local/bin/temporal-server
-LABEL org.opencontainers.image.base.name="mirror.gcr.io/temporalio/server:1.32.2" \
-      ai.proompteng.temporal.upstream-revision="6d085822273f4336796e6959c73ab1d14a23eb77" \
+LABEL org.opencontainers.image.base.name="mirror.gcr.io/temporalio/server:1.33.0" \
+      ai.proompteng.temporal.upstream-revision="27a8c6b8ba594e23f2664f08d59dc4c5255c8c5b" \
       ai.proompteng.temporal.patch="host-resources-v1,routing-propagation-v1"

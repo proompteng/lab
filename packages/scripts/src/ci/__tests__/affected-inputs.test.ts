@@ -993,20 +993,21 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = ['fast', 'full', 'ledger', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
-  const selected = (paths: string[], event = 'pull_request', head = lock) => {
-    const outputs =
-      event === 'pull_request'
-        ? {
-            affected: JSON.stringify(selectAffectedInputs(paths, targets, lock, head)),
-            only_paths: String(matchesOnlyPaths(paths, onlyPaths.map(text))),
-          }
-        : {}
+  const outputNames = ['fast', 'full', 'ledger', 'shadow_worker', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
+  const selected = (paths: string[], event = 'pull_request', head = lock, baseSha = '') => {
+    const useRange = event === 'pull_request' || (event === 'push' && baseSha !== '')
+    const outputs = useRange
+      ? {
+          affected: JSON.stringify(selectAffectedInputs(paths, targets, lock, head)),
+          only_paths: String(event === 'pull_request' && matchesOnlyPaths(paths, onlyPaths.map(text))),
+        }
+      : {}
     return outputNames.filter((key) => {
       const expression = text(property(property(changes, 'outputs'), key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
       return runInNewContext(expression, {
         fromJSON: JSON.parse,
         github: { event_name: event },
+        inputs: { base_sha: baseSha },
         steps: { filter: { outputs } },
       })
     })
@@ -1015,6 +1016,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const complete = [...full, 'formal', 'gepa']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
+  const verifiedBase = 'a'.repeat(40)
   for (const paths of [
     [docs],
     [tool],
@@ -1023,6 +1025,18 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   ])
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
+
+  // Shadow-worker and manifest-only changes skip trading-only replay/ledger/formal suites on both PRs and scoped pushes.
+  const shadowServer = 'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts'
+  const shadowManifest = 'argocd/applications/bayn/intraday-shadow-worker.yaml'
+  expect(selected([shadowServer])).toEqual(['shadow_worker', 'pr_checks'])
+  expect(selected([shadowServer, shadowManifest])).toEqual(['shadow_worker', 'pr_checks'])
+  expect(selected([shadowServer, shadowManifest], 'push', lock, verifiedBase)).toEqual(['shadow_worker', 'pr_checks'])
+  expect(selected([shadowManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
+  expect(selected(['services/bayn/src/execution/controller.ts'], 'push', lock, verifiedBase)).toEqual([
+    ...full,
+    'formal',
+  ])
 
   const nonBayn = ['services/agents/src/runner/steering.ts', 'packages/otel/src/otlp-transport.ts']
   const sharedPackager = 'nix/images/bun-workspace-service.nix'
@@ -1043,7 +1057,6 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     'services/bayn/tools/ci/test-postgres.ts',
     'services/bayn/tools/ci/test-ledger.ts',
     'services/bayn/tools/operations/retire-broker-polls.integration.test.ts',
-    'services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts',
     ...baynPostgresTestHelpers.filter((path) => path.startsWith('services/bayn/tools/')),
   ]) {
     expect(selected([path]), path).toEqual(full)
@@ -1140,6 +1153,8 @@ test('the Bayn release gate permits a skipped ledger only when the PR selector d
     FULL_RELEVANT: 'true',
     FAST_RELEVANT: 'false',
     FAST_RESULT: 'skipped',
+    SHADOW_WORKER_RELEVANT: 'false',
+    SHADOW_WORKER_RESULT: 'skipped',
     PR_CHECKS_RELEVANT: 'true',
     PR_CHECKS_RESULT: 'success',
     POSTGRES_RELEVANT: 'true',
@@ -1192,7 +1207,7 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/research/experiments/ledger.jsonl',
     'services/bayn/research/experiments/studies/alpha77/evidence-index.json',
     'services/bayn/README.md',
-    'services/bayn/tools/macro-canary-runner/README.md',
+    'services/bayn/tools/multi-account-daily-sleeves/intraday-shadow/README.md',
     'services/bayn/tools/benchmarks/benchmark-forward-performance.md',
     'services/bayn/AGENTS.md',
     'services/bayn/.gitignore',

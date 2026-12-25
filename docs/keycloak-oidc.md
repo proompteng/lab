@@ -15,50 +15,33 @@ This runbook covers the in-cluster Keycloak deployment used for OIDC, plus the i
 For Headlamp-specific wiring (OIDC secret, RBAC, control-plane OIDC args), see `docs/headlamp-setup.md`.
 For passwordless PostgreSQL 18 OAuth (`platform` realm `pgadmin` + `postgres-cli` RFC 8628 Device Flow clients, `proompteng` device/consent login theme, and local `psql` setup), see `docs/postgres-oauth.md`.
 
-## OIDC client for ChatGPT agents-shell
+## MCP OAuth 2.1 (`platform` realm)
 
-The ChatGPT MCP connector uses the confidential `agents-shell` OIDC client bootstrapped by
-`argocd/applications/keycloak/agents-shell-client-bootstrap-job.yaml`.
+All MCP OAuth 2.1 authorization lives in the `platform` realm (`https://auth.proompteng.ai/realms/platform`) and is
+reconciled declaratively by `argocd/applications/keycloak/platform/realm.json` and
+`argocd/applications/keycloak/platform/bootstrap.py`.
 
-Capabilities:
+Keycloak enables `KC_FEATURES=cimd,resource-indicators` in `argocd/applications/keycloak/keycloak.yaml`:
 
-- Client authentication: On
-- Standard flow: On
-- Direct access grants: Off
-- Implicit flow: Off
-- Service accounts roles: Off
-- PKCE: `S256`
-- Valid redirect URI: `https://chatgpt.com/connector_platform_oauth_redirect`
-- Web origin: `https://chatgpt.com`
-
-Required scopes and role mapping:
-
-- Default client scopes: `agents-shell.read`, `agents-shell.write`, `offline_access`
-- Optional client scope: `agents-shell.admin`
-- User: `agents-shell-chatgpt`
-- Realm role: `offline_access`
-
-The `offline_access` client scope alone is not enough for durable ChatGPT connector sessions. The ChatGPT user must
-also have the realm `offline_access` role, otherwise Keycloak can issue ordinary access/refresh tokens but will not
-issue offline refresh tokens for long-lived reconnect-free sessions.
-
-### Open WebUI client (`agents-shell-openwebui`)
-
-The same bootstrap job reconciles a confidential PKCE (`S256`) client `agents-shell-openwebui` for the in-cluster
-Open WebUI MCP integration (`argocd/applications/keycloak/agents-shell-openwebui-client-sealedsecret.yaml`). It shares
-the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and the `agents-shell.read`,
-`agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, with callbacks restricted to
-`https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback` (and
-`mcp:agents-shell/callback`).
-
-### Local workstation client (`agents-shell-local`)
-
-The same bootstrap job also reconciles a public PKCE (`S256`) client `agents-shell-local` for local workstation MCP
-bridges (such as Antigravity). It shares the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and
-the `agents-shell.read`, `agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, uses no client secret,
-and restricts callbacks to RFC 8252 loopback `http://127.0.0.1/callback` (any ephemeral loopback port). Existing allowed
-operator users (`admin`, `greg@proompteng.ai`) are also ensured to hold the `offline_access` realm role so local bridges
-can refresh tokens without frequent re-authentication.
+- **Primary path — OAuth 2.1 CIMD + RFC 8707 Resource Indicators:**
+  - `platform-mcp-cimd` client profile (`client-id-metadata-document` + `pkce-enforcer` with `auto-configure: true` and
+    `cimd-resource-indicator-allow-list: ["https://agents-shell.proompteng.ai/mcp"]`) and policy (`client-id-uri`
+    restricted to `https` URLs under trusted MCP domains).
+  - `agents-shell.read`, `agents-shell.write`, and `agents-shell.admin` are registered as `platform` realm
+    `default-optional-client-scopes` with the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai/mcp`).
+  - `agents-shell` enforces HTTP `401 Unauthorized` + RFC 9728 `WWW-Authenticate` on `/mcp` and serves Protected
+    Resource Metadata on both `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`.
+- **Fallback static clients (only for hosted UIs without CIMD yet):**
+  - `mcp-confidential` (confidential `client-secret` in `keycloak-platform-mcp-client`, PKCE optional so clients that
+    omit `code_challenge` like Meta Muse still authenticate safely with `client_secret` while PKCE-capable clients like
+    ChatGPT and Open WebUI still get verified).
+  - `mcp-public` (public PKCE `S256` for Google Gemini Connected Apps and RFC 8252 loopback clients without secrets).
+  - Both attach `email`, `profile`, `offline_access`, `agents-shell.read`, `agents-shell.write`, and
+    `agents-shell.admin` as default client scopes so operator sessions preserve full `kubectl_admin` / cluster-admin
+    permissions and durable offline refresh tokens.
+- **Single operator identity:** `greg` (`greg@proompteng.ai`) in `platform` holds the `offline_access` realm role and
+  authenticates via Passkey / YubiKey. Legacy `master`-realm `agents-shell*` clients, scopes, CIMD policy, and the
+  `agents-shell-chatgpt` user are retired automatically by `platform/bootstrap.py`.
 
 ### Secure MCP Tunnel
 
@@ -69,11 +52,11 @@ The private Agents Shell endpoint is connected through OpenAI tunnel
 Its deployment and runtime SealedSecret are resources of the `agents` Argo CD application.
 
 In ChatGPT developer mode, create a custom MCP plugin named `agents-shell-tunnel`,
-select Tunnel, and enter that tunnel ID. Use OAuth with the existing user-defined
-`chatgpt-agents-shell` client and `client_secret_post`; obtain its secret from
-`keycloak-agents-shell-client` without placing it in prompts or logs. Set Resource
-to `https://agents-shell.proompteng.ai`, matching the backend audience mapper.
-The callback must be `https://chatgpt.com/connector_platform_oauth_redirect`.
+select Tunnel, and enter that tunnel ID. Use OAuth with the `platform`-realm
+`mcp-confidential` client (`client_secret_post`; obtain its secret from
+`keycloak-platform-mcp-client` without placing it in prompts or logs). Set Resource
+to `https://agents-shell.proompteng.ai/mcp`, matching the backend PRM resource.
+The callback is `https://chatgpt.com/connector_platform_oauth_redirect`.
 
 The tunnel runtime key is stored separately in `agents-shell-tunnel-runtime`.
 Kustomize copies its sealed ciphertext into the pod template annotation, so
@@ -93,10 +76,11 @@ endpoints and control-plane traffic use HTTPS.
 - The owner-only `kubernetes-cli` public PKCE OIDC client used by `kubectl oidc-login` on `galactic` is GitOps-managed by:
   - `argocd/applications/keycloak/kubernetes-cli/bootstrap-job.yaml`
   - `argocd/applications/keycloak/kubernetes-cli/bootstrap.py`
-- The ChatGPT agents-shell OIDC client is GitOps-managed by:
-  - `argocd/applications/keycloak/agents-shell-client-sealedsecret.yaml`
-  - `argocd/applications/keycloak/agents-shell-user-sealedsecret.yaml`
-  - `argocd/applications/keycloak/agents-shell-client-bootstrap-job.yaml`
+- The `platform` realm and MCP OAuth 2.1 clients/CIMD policy are GitOps-managed by:
+  - `argocd/applications/keycloak/platform/realm.json`
+  - `argocd/applications/keycloak/platform/bootstrap.py`
+  - `argocd/applications/keycloak/platform/bootstrap-job.yaml`
+  - `argocd/applications/keycloak/platform/keycloak-platform-mcp-client-sealedsecret.yaml`
 - That bootstrap job also enforces the realm session defaults Headlamp depends on:
   - Access token lifespan `300`
   - SSO session idle `28800`

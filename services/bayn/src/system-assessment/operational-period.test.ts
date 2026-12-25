@@ -6,10 +6,28 @@ import { operationalRegistrationFixture } from './operational-period.test-suppor
 import { validateOperationalRegistration, verifyStoredOperationalRegistration } from './operational-period'
 import { registrationFixture, testHash } from './fixtures.test-support'
 import { JevAcceptanceVersion } from '../jev/acceptance'
+import { jevDocumentsByVersion } from '../jev/protocol'
 import { registeredSchedule } from './schedule'
 import { ObligationClass } from './reliability'
 import { sha256 } from '../hash'
 import { currentEntryMarkets } from '../execution/trading-scope'
+
+test('Jev 1.16 records a new operational identity without rebranding v49 decisions', () => {
+  const current = operationalRegistrationFixture()
+  const previous = operationalRegistrationFixture(
+    registrationFixture(undefined, 20, undefined, jevDocumentsByVersion['bayn.jev.protocol.v49']),
+  )
+  expect(current.obligations.configuration.protocol).toMatchObject({
+    schemaVersion: 'bayn.jev.protocol.v50',
+    model: 'jev-1.16.0',
+  })
+  expect(Result.isSuccess(validateOperationalRegistration(current))).toBe(true)
+  expect(Result.getOrThrow(verifyStoredOperationalRegistration(previous)).registration).toEqual(previous)
+  expect(previous.policies[0].protocolHash).toBe('25b8842766f47968a77b9780804f9510c7c7ff6d68fde885d990a862806897cd')
+  expect(current.policies[0].protocolHash).not.toBe(previous.policies[0].protocolHash)
+  expect(current.calendar.tradingMarkets).toEqual(previous.calendar.tradingMarkets)
+  expect(Result.isFailure(verifyStoredOperationalRegistration({ ...current, policies: previous.policies }))).toBe(true)
+})
 
 test('operational reporting needs one real native policy, retained incidents and no economic research quotas', () => {
   const registration = operationalRegistrationFixture()

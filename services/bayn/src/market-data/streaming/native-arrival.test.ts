@@ -360,7 +360,13 @@ test('a persistence failure releases a backpressured producer without claiming a
     ),
   )
   expect(chunks).toHaveLength(0)
-  expect(ends).toHaveLength(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 100,
+    durableConsumerSequence: 0,
+    lastChunkHash: null,
+  })
   expect(capture.status()).toMatchObject({
     status: 'INCOMPLETE',
     observedConsumerSequence: 100,
@@ -620,7 +626,13 @@ test('failed persistence leaves the epoch unsealed and cannot claim a durable de
       }),
     ),
   )
-  expect(ends).toHaveLength(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 1,
+    durableConsumerSequence: 0,
+    lastChunkHash: null,
+  })
   expect(capture.status()).toMatchObject({ status: 'INCOMPLETE', durableConsumerSequence: 0 })
 })
 
@@ -1361,3 +1373,80 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
   }
   expect(expectedSequence - 1).toBe(totalRecords)
 }, 15_000)
+
+test('failed batch append in INCOMPLETE is never re-drained or re-appended during finalization', async () => {
+  for (const overflow of ['backpressure', 'fail-incomplete'] as const) {
+    const { ends, store } = memoryStore()
+    let appendCalls = 0
+    const capture = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const paused = yield* Deferred.make<void>()
+          const writing = yield* Deferred.make<void>()
+          const capture = yield* makeNativeArrivalJournal(
+            epoch,
+            {
+              ...store,
+              append: () =>
+                Effect.gen(function* () {
+                  appendCalls += 1
+                  yield* Deferred.succeed(writing, undefined)
+                  yield* Deferred.await(paused)
+                  return yield* new NativeArrivalCaptureError({ message: 'synthetic append error' })
+                }),
+            },
+            { chunkBytes: 1, queueBytes: 1_500, overflow },
+          )
+          yield* capture.observe(observation(1, sha256('1').repeat(4)))
+          yield* Deferred.await(writing)
+          if (overflow === 'fail-incomplete') {
+            // Trigger queue overflow to move journal into Incomplete BEFORE the in-flight append fails.
+            for (let seq = 2; seq <= 15 && capture.status().status === 'RECORDING'; seq++) {
+              yield* capture.observe(observation(seq, sha256(String(seq)).repeat(4)))
+              yield* Effect.yieldNow
+            }
+            expect(capture.status().status).toBe('INCOMPLETE')
+          }
+          yield* Deferred.succeed(paused, undefined)
+          for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+          return capture
+        }),
+      ),
+    )
+    expect(appendCalls).toBe(1)
+    expect(ends).toHaveLength(1)
+    expect(ends[0]).toMatchObject({
+      status: 'INCOMPLETE',
+      durableConsumerSequence: 0,
+      lastChunkHash: null,
+    })
+    expect(capture.status()).toMatchObject({ status: 'INCOMPLETE', durableConsumerSequence: 0 })
+  }
+})
+
+test('store.end failure transitions monotonically from Ending to Incomplete without ever reporting Stopped', async () => {
+  const { store } = memoryStore()
+  const observedStatusesDuringEnd: string[] = []
+  let captureRef: Effect.Success<ReturnType<typeof makeNativeArrivalJournal>> | undefined
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, {
+          ...store,
+          end: () =>
+            Effect.gen(function* () {
+              if (captureRef !== undefined) observedStatusesDuringEnd.push(captureRef.status().status)
+              return yield* new NativeArrivalCaptureError({ message: 'synthetic end marker failure' })
+            }),
+        })
+        captureRef = capture
+        yield* capture.observe(observation(1))
+        return capture
+      }),
+    ),
+  )
+  // During store.end, status must NOT have prematurely flipped to STOPPED!
+  expect(observedStatusesDuringEnd).toEqual(['RECORDING'])
+  // After store.end failed, status transitions monotonically to INCOMPLETE (never STOPPED -> INCOMPLETE).
+  expect(capture.status().status).toBe('INCOMPLETE')
+})
