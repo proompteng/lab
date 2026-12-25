@@ -2044,6 +2044,14 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           vcs: asRecord(status.vcs) ?? undefined,
           ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
         })
+        const existingJobName = asString(runtimeRef.name)
+        const existingJobNamespace = asString(runtimeRef.namespace) ?? namespace
+        if (existingJobName) {
+          const existingJob = await kube.get('job', existingJobName, existingJobNamespace)
+          if (existingJob && (isJobFailed(existingJob) || isJobComplete(existingJob))) {
+            await applyJobTtlAfterStatus(kube, existingJob, existingJobNamespace, runtimeConfig)
+          }
+        }
       }
 
       if (isDurableRestate && runtimeRef.recovery != null) {
@@ -2616,6 +2624,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
                 ? { artifacts: mergeAgentRunArtifacts(status.artifacts, runnerArtifacts) }
                 : {}),
             })
+            await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
             return
           }
           const runnerStatus = classification.runnerStatus

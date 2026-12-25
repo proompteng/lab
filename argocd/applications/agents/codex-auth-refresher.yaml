@@ -283,13 +283,13 @@ spec:
   suspend: false
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
       backoffLimit: 0
       activeDeadlineSeconds: 180
-      ttlSecondsAfterFinished: 604800
+      ttlSecondsAfterFinished: 86400
       template:
         metadata:
           labels:

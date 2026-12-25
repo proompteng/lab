@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jangar-openwebui-redis-config
+  namespace: jangar
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  redis-additional.conf: |
+    # Open WebUI uses Redis for websocket pub/sub and cached config while
+    # PostgreSQL holds authoritative state. Keep RDB snapshots for warm restarts
+    # and disable per-second AOF fsyncs on rook-ceph-block that stalled writes
+    # and contributed to 1s exec probe timeouts.
+    appendonly no
+    maxmemory 384mb
+    maxmemory-policy allkeys-lru

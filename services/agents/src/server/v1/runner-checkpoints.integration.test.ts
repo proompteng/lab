@@ -320,7 +320,14 @@ describe.skipIf(!url)(
         },
         list: async () => ({ items: [podObjFor(activeAttempt)] }),
         logs: async () => '',
-        patch: async (_kind: string, _name: string, _ns: string, body: Record<string, unknown>) => {
+        patch: async (kind: string, _name: string, _ns: string, body: Record<string, unknown>) => {
+          if (kind === 'job') {
+            const job = jobObjFor(activeAttempt)
+            if (body.spec && typeof body.spec === 'object') {
+              Object.assign(job.spec, body.spec)
+            }
+            return job
+          }
           runObj = { ...runObj, status: body.status }
           return runObj
         },
