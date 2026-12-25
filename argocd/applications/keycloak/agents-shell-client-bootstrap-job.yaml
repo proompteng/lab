@@ -55,6 +55,7 @@ spec:
               openwebui_client_secret = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET')
               gemini_client_id = require_env('AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID')
               local_client_id = require_env('AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID')
+              muse_client_id = require_env('AGENTS_SHELL_MUSE_OIDC_CLIENT_ID')
               resource_audience = require_env('AGENTS_SHELL_RESOURCE_AUDIENCE')
               cimd_trusted_domains = [
                 value.strip()
@@ -361,6 +362,31 @@ spec:
                 },
               )
 
+              reconcile_client(
+                {
+                  'clientId': muse_client_id,
+                  'name': 'Muse agents-shell',
+                  'description': 'Public PKCE OAuth client for the Muse agents-shell MCP connector.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': True,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': ['https://agent.meta.ai/api/hatch/oauth/callback'],
+                  'webOrigins': ['https://agent.meta.ai'],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
+
               users_path = f'/admin/realms/{realm_path}/users'
               query_username = urllib.parse.urlencode({'username': chatgpt_username, 'exact': 'true'})
               users = request('GET', f'{users_path}?{query_username}', token=token)
@@ -497,7 +523,7 @@ spec:
                     time.sleep(3)
 
               print(
-                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, {gemini_client_id}, and {local_client_id}, '
+                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, {gemini_client_id}, {local_client_id}, and {muse_client_id}, '
                 f'CIMD policy ({len(cimd_trusted_domains)} trusted domains), and user {chatgpt_username} in realm {realm}',
               )
               PY
@@ -523,8 +549,10 @@ spec:
               value: agents-shell-local
             - name: AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID
               value: agents-shell-gemini
+            - name: AGENTS_SHELL_MUSE_OIDC_CLIENT_ID
+              value: agents-shell-muse
             - name: AGENTS_SHELL_CIMD_TRUSTED_DOMAINS
-              value: "*.google.com,*.googleusercontent.com,*.openai.com,*.chatgpt.com,*.claude.ai,*.anthropic.com,*.cursor.com,*.cursor.sh,*.visualstudio.com,*.vscode.dev,*.github.com,*.proompteng.ai,*.modelcontextprotocol.io"
+              value: "*.google.com,*.googleusercontent.com,*.openai.com,*.chatgpt.com,*.claude.ai,*.anthropic.com,*.cursor.com,*.cursor.sh,*.visualstudio.com,*.vscode.dev,*.github.com,*.proompteng.ai,*.modelcontextprotocol.io,*.meta.ai,*.meta.com"
             - name: AGENTS_SHELL_LOCAL_OFFLINE_USERNAMES
               value: admin
             - name: AGENTS_SHELL_LOCAL_OFFLINE_EMAILS

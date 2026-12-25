@@ -36,8 +36,8 @@ resources:
   - bayn-research-writer-db-sealedsecret.yaml
   - bayn-research-authority-sealedsecret.yaml
   - research-worker.yaml
-  - daily-sleeves-worker.yaml
-  - daily-sleeves-networkpolicy.yaml
+  - intraday-shadow-worker.yaml
+  - intraday-shadow-networkpolicy.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml
