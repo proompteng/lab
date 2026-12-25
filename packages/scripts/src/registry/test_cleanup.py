@@ -790,9 +790,15 @@ class CleanupTest(unittest.TestCase):
             "cache-pr-15000-amd64",
         ]
         for index, tag in enumerate(auxiliary):
-            path = self.tag(tag, self.image)
+            self.tag(tag, self.image)
+            link = (
+                self.store.repository("lab/test")
+                / "_manifests/tags"
+                / tag
+                / "current/link"
+            )
             stamp = time.time_ns() - (20 - index) * 86400 * 1_000_000_000
-            os.utime(path, ns=(stamp, stamp))
+            os.utime(link, ns=(stamp, stamp))
         human = [
             "latest",
             "latest-amd64",
@@ -818,9 +824,15 @@ class CleanupTest(unittest.TestCase):
             "sha-" + format(number, "040x") + "-amd64" for number in range(10)
         ]
         for index, tag in enumerate(ordered):
-            path = self.tag(tag, self.image)
+            self.tag(tag, self.image)
+            link = (
+                self.store.repository("lab/test")
+                / "_manifests/tags"
+                / tag
+                / "current/link"
+            )
             stamp = time.time_ns() - (30 - index) * 86400 * 1_000_000_000
-            os.utime(path, ns=(stamp, stamp))
+            os.utime(link, ns=(stamp, stamp))
         plan = self.store.prepare(
             self.references, prune_tags=True, max_tags=2
         )
