@@ -64,6 +64,7 @@ class PlatformBootstrapTest(unittest.TestCase):
         self.assertFalse(cfg["cimd-allow-http-scheme"])
         self.assertEqual(cfg["cimd-resource-indicator-allow-list"], ["https://agents-shell.proompteng.ai/mcp"])
         self.assertIn("*.meta.ai", cfg["cimd-allow-permitted-domains"])
+        self.assertIn("*.google", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.google.com", cfg["cimd-allow-permitted-domains"])
         self.assertIn("*.claude.ai", cfg["cimd-allow-permitted-domains"])
 
