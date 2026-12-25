@@ -6,7 +6,7 @@ evaluators in [`services/bayn/research/`](../research/), not `tools/`.
 
 ## Intraday Shadow Worker & Daily Scorecard
 
-- `bayn-daily-sleeves` serves `BaynIntradayShadow` and `BaynV4Shadow` alongside the daily intraday scorecard
+- `bayn-intraday-shadow` serves `BaynIntradayShadow` and `BaynV4Shadow` alongside the daily intraday scorecard
   ([`bayn-daily-scorecard.ts`](reports/scorecard/bayn-daily-scorecard.ts)) via
   [`restate-daily-sleeves-server.ts`](multi-account-daily-sleeves/restate-daily-sleeves-server.ts).
 

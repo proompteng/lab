@@ -153,7 +153,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     'argocd/applications/bayn/execution-controller.yaml',
     'argocd/applications/bayn/execution-activation.yaml',
     'argocd/applications/bayn/research-worker.yaml',
-    'argocd/applications/bayn/daily-sleeves-worker.yaml',
+    'argocd/applications/bayn/intraday-shadow-worker.yaml',
     'argocd/applications/bayn/broker-feed.yaml',
   ]) {
     expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
@@ -516,7 +516,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
-        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } }],
+        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } }],
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
@@ -572,7 +572,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-research' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-broker-feed' } } },
-      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } },
+      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } },
     ],
     ports: [{ port: 3128, protocol: 'TCP' }],
   })
