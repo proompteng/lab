@@ -13,7 +13,7 @@ import { AgentsShellRunner } from './runner'
 import { ExecutionOutputSchema } from './schemas'
 import { createAgentsShellServer } from './server'
 import { createAgentsShellRequestHandler } from './http'
-import type { AuthContext } from './auth'
+import { AuthVerifier, type AuthContext } from './auth'
 
 const auth: AuthContext = {
   subject: 'owner',
@@ -143,14 +143,24 @@ describe('one execution contract', () => {
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const handler = createAgentsShellRequestHandler(runner.config, runner)
-    const response = await handler(
-      new Request('https://agents-shell.example/mcp', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-      }),
-    )
-    expect(await response.json()).toMatchObject({ result: catalog })
+    const verifySpy = vi.spyOn(AuthVerifier.prototype, 'verify').mockResolvedValue(auth)
+    try {
+      const response = await handler(
+        new Request('https://agents-shell.example/mcp', {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test-token',
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        }),
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ result: catalog })
+    } finally {
+      verifySpy.mockRestore()
+    }
     const result = await client.callTool({ name: 'status', arguments: {} })
     expect(result._meta?.['agents-shell/catalog']).toEqual(catalog._meta?.['agents-shell/catalog'])
   })
