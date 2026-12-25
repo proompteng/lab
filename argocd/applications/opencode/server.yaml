@@ -131,7 +131,7 @@ spec:
             name: opencode-config
         - name: agents-shell
           projected:
-            defaultMode: 0440
+            defaultMode: 288
             sources:
               - serviceAccountToken:
                   audience: https://agents-shell.proompteng.ai/mcp
