@@ -16,6 +16,7 @@ import {
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
 } from './protocol-features'
+import { originatingXenonDecisionMinute } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
@@ -1193,12 +1194,26 @@ export const compileJevEntry = (
                   tradePolicy.maximumTradeAgeMs,
                 )
           const isP2Mid = isXenonMiddayContinuationPlan(plan)
-          const expectedDecisionBarMs = Date.parse(decisionSnapshot.manifest.rangeEndAt) - 60_000
           const signalBar = isP2Mid
-            ? decisionSnapshot.bars.find(
-                (entry) =>
-                  entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedDecisionBarMs,
-              )
+            ? (() => {
+                const startMs = Date.parse(decisionSnapshot.manifest.rangeStartAt)
+                const endMs = Date.parse(decisionSnapshot.manifest.rangeEndAt)
+                const session = isContinuousMarket(decisionSnapshot.manifest.calendar)
+                  ? undefined
+                  : regularEquitySessions(decisionSnapshot.manifest.calendar).find(
+                      (day) => day.date === decisionSnapshot.manifest.sessionDate,
+                    )
+                const openMs = session === undefined ? startMs : Date.parse(session.openAt)
+                const totalMinutes = session === undefined ? undefined : (Date.parse(session.closeAt) - openMs) / 60_000
+                const minute = (endMs - openMs) / 60_000 - 1
+                const originatingMinute = Number.isInteger(minute)
+                  ? originatingXenonDecisionMinute(minute, 2, protocol, totalMinutes)
+                  : null
+                const expectedBarMs = originatingMinute === null ? endMs - 60_000 : openMs + originatingMinute * 60_000
+                return decisionSnapshot.bars.find(
+                  (entry) => entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedBarMs,
+                )
+              })()
             : undefined
           const signalBarCloseMicros =
             signalBar !== undefined && Number.isFinite(signalBar.close) && signalBar.close > 0

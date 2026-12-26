@@ -1457,4 +1457,47 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     }
     expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback))).toBe(true)
   })
+
+  test('v59 anchors P2_MID grace-window signal-bar reversal checks to the originating decision minute', async () => {
+    const p2GraceFixture = makeV59Fixture({ minute: 181, shortAllowed: false, previousBucket: true })
+    const p2GraceBatch = await runV59BatchWithStubClient(p2GraceFixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const p2GraceTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2GraceFixture.observation.payload,
+        batchPlan: p2GraceBatch.plan,
+        batchResult: p2GraceBatch.batchResult,
+        decidedAt: p2GraceBatch.decidedAt,
+      }),
+    )
+    const p2GraceSym = p2GraceTarget.selectedSymbols[0]!
+    const p2GraceOpenMs = Date.parse(
+      regularEquitySessions(p2GraceFixture.snapshot.manifest.calendar).find(
+        (entry) => entry.date === p2GraceFixture.snapshot.manifest.sessionDate,
+      )!.openAt,
+    )
+    const p2GraceBarMs = p2GraceOpenMs + 181 * 60_000
+    const p2GraceBaseQuote = p2GraceFixture.snapshot.latestQuotes[p2GraceSym]!
+    const p2GraceSnapshot = {
+      ...p2GraceFixture.snapshot,
+      bars: p2GraceFixture.snapshot.bars.map((bar) =>
+        bar.symbol === p2GraceSym && Date.parse(bar.eventAt) === p2GraceBarMs ? { ...bar, close: 100.0 } : bar,
+      ),
+      latestQuotes: {
+        ...p2GraceFixture.snapshot.latestQuotes,
+        [p2GraceSym]: { ...p2GraceBaseQuote, bidPrice: 99.99, askPrice: 100.01 }, // 0bp vs m=181, -20bp vs origin m=180
+      },
+      trades: p2GraceFixture.snapshot.trades.map((trade) =>
+        trade.symbol === p2GraceSym ? { ...trade, price: 100.0 } : trade,
+      ),
+    }
+    const graceBarRevResult = compileJevEntry(p2GraceTarget, p2GraceSnapshot, p2GraceSnapshot)
+    expect(Result.isFailure(graceBarRevResult)).toBe(true)
+    if (Result.isFailure(graceBarRevResult)) {
+      expect(graceBarRevResult.failure).toMatchObject({
+        message: expect.stringContaining('Jev signal-bar thesis reversal'),
+      })
+    }
+  })
 })
