@@ -5,6 +5,7 @@ namespace: traefik
 resources:
   - k8s-proompteng-ai-certificate.yaml
   - rgw-service.yaml
+  - openresearch.yaml
   - traefik-h3.yaml
 helmCharts:
   - name: traefik

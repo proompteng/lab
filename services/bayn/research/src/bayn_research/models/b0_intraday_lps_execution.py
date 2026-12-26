@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import datetime as dt
 import gzip
 import hashlib
 import io
 import json
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -178,124 +176,6 @@ def stream_sip(
     return bars
 
 
-# Only this local bridge reads daily archives. Besides calendar validation it parses no field for a
-# later session; it authenticates the original mixed-date daily objects without scoring their sealed slice.
-_REPLAY = r"""
-import { createInterface } from 'node:readline'
-import { Effect, Result } from 'effect'
-import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
-import { start } from '@/tools/multi-account-daily-sleeves/walk-forward'
-import { replayCashV3 } from '@/tools/multi-account-daily-sleeves/walk-forward-v3'
-import { baskets, capital, createReplay, prepare, splits } from '@/tools/noise-area-study-replay'
-import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
-import { normalizeResearchCalendar } from '@/tools/research-lib/calendar'
-import { countArchiveLines, withS3Archive } from '@/tools/research-lib/s3-archive'
-import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'
-import { closeEvidence } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
-
-const [, calendarFile, costJson] = process.argv
-const first = splits.train.first, last = splits.validation.last
-const calendar = normalizeResearchCalendar({
-  query: { start: first, end: last },
-  response: await Bun.file(calendarFile).json(),
-})
-const days = new Map(calendar.map(({date, openMs, minutes}) => [date, {
-  date, openMs, slots: minutes / 5, bars: new Map(baskets.B0.map(s => [s, Array(minutes / 5)])),
-}]))
-for await (const row of createInterface({input: process.stdin, crlfDelay: Infinity})) {
-  const [symbol, time, o, h, l, c, v, , vw] = row.split('\t')
-  const day = days.get(time.slice(0, 10))
-  const slot = day === undefined ? -1 : (Date.parse(time) - day.openMs) / 300000
-  const bars = day?.bars.get(symbol)
-  if (!Number.isInteger(slot) || slot < 0 || slot >= (bars?.length ?? 0) || bars[slot])
-    throw new Error('Unaligned exact B0 row')
-  bars[slot] = {open: +o, high: +h, low: +l, close: +c, volume: +v, vwap: +vw}
-}
-
-const baseline = [], legs = []
-for (const day of prepare([...days.values()], baskets.B0)) {
-  const replay = createReplay(day)
-  const row = replay(base)
-  if (row.unresolved) throw new Error('Incomplete registered B0 path: ' + day.date)
-  baseline.push(row)
-  legs.push(baskets.B0.map(name => {
-    let leg = [0, 0, 0, 0, 0, 0]
-    replay(base, baskets.B0, undefined, {
-      budget: capital,
-      blocked: symbol => symbol !== name,
-      onFill: ({side, entrySlot, exitSlot, entry, exit, quantity}) => {
-        leg = [side, entrySlot, exitSlot, entry, exit, quantity]
-      },
-    })
-    return leg
-  }))
-}
-const cents = [
-  verifyBaseline(baseline.slice(0, splits.train.count), 'train'),
-  verifyBaseline(baseline.slice(splits.train.count), 'validation'),
-]
-const macro = await Effect.runPromise(withS3Archive(async archive => {
-  const symbols = new Set(universe)
-  const frames = calendar.map(({date, openMs, minutes}) =>
-    ({date, openAt: openMs, closeAt: openMs + minutes*60000, bars: new Map()}))
-  const byDate = new Map(frames.map(f => [f.date, f.bars]))
-  for (const schema of [receipts.datasets.daily, receipts.datasets.macro]) {
-    await archive.readJson(schema.prefix + '/MANIFEST.json', schema.manifestSha256)
-    const count = await archive.readGzip(tapeReceipt(schema), countArchiveLines(line => {
-      const tab = line.indexOf('\t')
-      const name = line.slice(0, tab)
-      const date = line.slice(tab + 1, tab + 11)
-      if (!symbols.has(name) || date > last) return
-      const bars = byDate.get(date)
-      const [, stamp, o, h, l, c, v, vw, extra] = line.split('\t')
-      if (!bars || bars.has(name) || !/^\d{4}-\d{2}-\d{2}T0[45]:00:00Z$/.test(stamp) ||
-          extra !== undefined || ![o, h, l, c, v, vw].every(x => Number.isFinite(+x) && +x > 0) ||
-          +h < Math.max(+o, +c) || +l > Math.min(+o, +c) ||
-          (schema === receipts.datasets.macro) !== (name === 'DIA' || name === 'UUP'))
-        throw new Error('Invalid Macro V3 row: ' + name + ' ' + date)
-      bars.set(name, {open: +o, high: +h, low: +l, close: +c})
-    }))
-    if (count !== schema.rows) throw new Error('Daily archive row count mismatch')
-  }
-  for (const {bars, date} of frames) {
-    for (const name of universe) {
-      const missing = (name === 'XLC' && date < '2018-06-19') ||
-        (name === 'XLRE' && ['2016-01-25', '2016-02-16'].includes(date))
-      if (bars.has(name) === missing) throw new Error('Unexpected Macro V3 coverage: ' + name + ' ' + date)
-    }
-  }
-  const f4 = new Map(Result.getOrThrow(replayMacroEtfCoreSignals({
-    schema: 'bayn.macro-etf-core-policy.v1', profile: Profile.F4,
-  }, closeEvidence(frames))).map(x => [x.executionDate, x.weights]))
-  const frozen = frames.map(({date, bars}) => ({date, bars, f4: f4.get(date), o1: undefined}))
-  return JSON.parse(costJson).map(bp => {
-    const path = replayCashV3(frames, frozen, bp)
-    return path.map(({f4, o1, tradedUsd}, i) => {
-      const prior = path[i-1] ?? start
-      return [(f4 + o1) / (prior.f4 + prior.o1) - 1, tradedUsd / (prior.f4 + prior.o1)]
-    })
-  })
-}).pipe(Effect.timeout('2 minutes')))
-console.log(JSON.stringify({ dates: calendar.map(s => s.date), legs, baseline, cents, macro }))
-"""
-
-
-def _vix_open_gap(path: Path, dates: tuple[str, ...]) -> np.ndarray:
-    opens, closes = {}, {}
-    with path.open(newline="") as file:
-        for row in csv.DictReader(file):
-            date = dt.datetime.strptime(row["DATE"], "%m/%d/%Y").date().isoformat()
-            assert_not_holdout(date, label="VIX input date")
-            if date in opens:
-                raise ValueError(f"Duplicate VIX date: {date}")
-            opens[date], closes[date] = float(row["OPEN"]), float(row["CLOSE"])
-    joined = np.array([(opens[date], closes[date]) for date in dates])
-    if not np.isfinite(joined).all() or (joined <= 0).any():
-        raise ValueError("Missing or invalid VIX opening/previous close")
-    return np.r_[np.nan, np.log(joined[1:, 0] / joined[:-1, 1])]
-
-
 def b0_economics(legs: np.ndarray, scale: np.ndarray | float = 1.0) -> tuple[np.ndarray, np.ndarray]:
     """Return cost x date net returns and two-sided notional, at the original replay's P&BAR_LOW marks."""
     side, _, _, entry, exit_, quantity = np.moveaxis(legs, -1, 0)
@@ -323,87 +203,10 @@ def verify_dev_parity(b0: np.ndarray, macro: np.ndarray) -> dict[str, list[float
 
 
 def prepare_dev(directory: Path, output: Path, vix: Path, bayn: Path) -> None:
-    manifest = json.loads(_verified_file(directory / "MANIFEST.json", MANIFEST_SHA).read_bytes())
-    tape, calendar = (manifest["files"][key] for key in ("bars_5m", "calendar"))
-    archive = _verified_file(directory / TAPE, tape["sha256"], tape["bytes"])
-    calendar_path = _verified_file(directory / CALENDAR, calendar["sha256"], calendar["bytes"])
-    symbols = tuple(manifest["symbols"])
-    if len(set(symbols)) != 62 or sum(manifest["symbolRowCounts"].values()) != ROWS:
-        raise ValueError("Unexpected exact-62 development manifest")
-    sessions = _sessions(json.loads(calendar_path.read_bytes()))
-    dates = tuple(s.date for s in sessions)
-    vix_gap = _vix_open_gap(vix, dates)
-    with subprocess.Popen(
-        ["bun", "-e", _REPLAY, str(calendar_path), json.dumps(COSTS)],
-        cwd=bayn,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-    ) as replay:
-        bars = stream_sip(archive, GZIP_MEMBER_BYTES, sessions, symbols, manifest["symbolRowCounts"], replay.stdin)
-        replay.stdin.close()
-        replay.stdin = None
-        stdout, _ = replay.communicate(timeout=180)
-        if replay.returncode != 0:
-            raise RuntimeError(f"Registered replay exited with status {replay.returncode}")
-    result = json.loads(stdout)
-    if tuple(result["dates"]) != dates:
-        raise ValueError("TypeScript replay and SIP calendar do not match")
-    legs = np.array(result["legs"])
-    macro = np.array(result["macro"])
-    net, _ = b0_economics(legs)
-    np.testing.assert_allclose(
-        net * CAPITAL,
-        np.array([[(row["base"] - bp * row["slope"]) for row in result["baseline"]] for bp in COSTS]),
-        rtol=0,
-        atol=1e-9,
-    )
-    parity = verify_dev_parity(net, macro[..., 0])
-    etfs = {
-        "SPY",
-        "QQQ",
-        "IWM",
-        "SMH",
-        "XLK",
-        "XLF",
-        "XLE",
-        "XLV",
-        "XLI",
-        "XLY",
-        "XBI",
-        "ARKK",
-        "TLT",
-        "IEF",
-        "GLD",
-        "USO",
-    }
-    stock_mask = np.array([name not in etfs for name in symbols])
-    if stock_mask.sum() != 46:
-        raise ValueError("Exact-62 roster does not separate into 46 stocks and 16 ETFs")
-    with output.open("xb") as file:
-        np.savez_compressed(
-            file,
-            dates=np.array(dates),
-            symbols=np.array(symbols),
-            stock_mask=stock_mask,
-            slots=np.array([s.slots for s in sessions], dtype=np.int32),
-            bars=bars,
-            legs=legs,
-            macro=macro,
-            vix_gap=vix_gap,
-        )
-    print(
-        json.dumps(
-            {
-                "parity": parity,
-                "parity_cents_check": result["cents"],
-                "rth_bars": int(np.isfinite(bars[BAR_CLOSE]).sum()),
-                "b0_missing_next_open": sum(row["missingEntries"] for row in result["baseline"]),
-                "b0_missing_held_bars": sum(row["missingHeld"] for row in result["baseline"]),
-                "max_date": dates[-1],
-                "input_sha256": sha256_file(output),
-                "vix_csv_sha256": sha256_file(vix),
-            }
-        )
+    del directory, output, vix, bayn
+    raise RuntimeError(
+        "ALPHA-20 prepare-dev requires the retired Macro V3 replay modules; "
+        "reproduce at the historical revision recorded in the ALPHA-20 receipt."
     )
 
 

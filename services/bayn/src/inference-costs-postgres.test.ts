@@ -18,10 +18,10 @@ import {
 import { JevOutcome, makeJevEvaluationReceipt } from './jev/evidence'
 
 const accountId = 'snapshot-scheduling-fixture'
-const sessionDate = '2026-10-25'
-const asOf = '2026-10-25T07:01:00.000Z'
+const sessionDate = '2026-12-18'
+const asOf = '2026-12-18T07:01:00.000Z'
 const sources = ['AAPL', 'MSFT', 'NVDA'].map((symbol): InferenceExpenseSource => {
-  const request = entryEvaluationRequestFixture('2026-10-25T07:00:32.000Z', symbol)
+  const request = entryEvaluationRequestFixture('2026-12-18T07:00:32.000Z', symbol)
   const completion = entryCompletionFixture(request)
   return {
     accountId,
@@ -243,7 +243,7 @@ test.each([
     ),
   },
   { name: 'coverage', input: rows.map((row) => ({ ...row, request_count: requests.length + 1 })) },
-  { name: 'cutoff', input: rows.map((row) => ({ ...row, as_of: '2026-10-25T07:00:00.000Z' })) },
+  { name: 'cutoff', input: rows.map((row) => ({ ...row, as_of: '2026-12-18T07:00:00.000Z' })) },
 ])('expense snapshot scheduling retains $name rejection', async ({ input }) => {
   let releases = 0
   const result = await Effect.runPromise(

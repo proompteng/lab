@@ -12,6 +12,8 @@ import {
   isUtcSourceTimestamp,
   strictParseOptions,
 } from '../../schemas'
+import { createInternalFlag, createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from '../../internal-brand'
+import { parseUtcMillis } from '../../time'
 import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
 import { CashReportingQuantumSchema } from './cash-reporting'
 import { CryptoFeeTierSchema } from '../crypto-fees'
@@ -228,7 +230,7 @@ const tradeActivityTypeValues = new Set<unknown>(Object.values(TradeActivityType
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== 'object' || value === null || types.isProxy(value) || Array.isArray(value)) return false
   const proto: unknown = Object.getPrototypeOf(value)
-  return (proto === Object.prototype || proto === null) && Object.getOwnPropertySymbols(value).length === 0
+  return (proto === Object.prototype || proto === null) && hasOnlyInternalNonEnumerableDataSymbols(value)
 }
 
 const ownKeyCount = (value: Record<string, unknown>): number => {
@@ -658,9 +660,9 @@ export const freezeMaterialization = (value: unknown): void => {
   Object.freeze(value)
 }
 
-const immutableSnapshots = new WeakSet<StableBrokerSnapshot>()
+const immutableSnapshotFlag = createInternalFlag('bayn.broker.immutableSnapshot')
 export const isVerifiedImmutableBrokerSnapshot = (snapshot: StableBrokerSnapshot): boolean =>
-  immutableSnapshots.has(snapshot)
+  immutableSnapshotFlag.has(snapshot)
 
 export const requireSettledCashFees = ({
   pendingCashFeeCount,
@@ -708,15 +710,22 @@ const stateAccounts = (value: ObservedBrokerState): readonly string[] => [
 ]
 
 const cutFacts = (value: ObservedBrokerState, observedTimes: readonly string[], accountMatches: boolean) => {
-  const times = observedTimes.map(Date.parse)
+  const times = observedTimes.map((at) => parseUtcMillis(at) ?? Number.NaN)
   const oldestAt = Math.min(...times)
   const newestAt = Math.max(...times)
+  const completedAt = parseUtcMillis(value.completedAt)
+  const startedAt = parseUtcMillis(value.startedAt)
+  const observedAt = parseUtcMillis(value.observedAt)
   return {
     oldestAt,
     newestAt,
     accountMatches,
     validChronology:
-      Date.parse(value.completedAt) >= Date.parse(value.startedAt) && Date.parse(value.observedAt) === oldestAt,
+      completedAt !== undefined &&
+      startedAt !== undefined &&
+      observedAt !== undefined &&
+      completedAt >= startedAt &&
+      observedAt === oldestAt,
   }
 }
 
@@ -733,12 +742,18 @@ const snapshotFacts = (value: ObservedBrokerSnapshot) => {
   )
 }
 
-const retainedSnapshotFacts = new WeakMap<ObservedBrokerSnapshot, ReturnType<typeof snapshotFacts>>()
+const retainedSnapshotFactsSlot = createInternalSlot<ReturnType<typeof snapshotFacts>>(
+  'bayn.broker.retainedSnapshotFacts',
+)
 
 export const freezeVerifiedBrokerObservation = (value: ObservedBrokerSnapshot): void => {
+  if (!retainedSnapshotFactsSlot.has(value) && Object.isExtensible(value)) {
+    retainedSnapshotFactsSlot.attach(value, snapshotFacts(value))
+  }
+  if (!immutableSnapshotFlag.has(value.snapshot) && Object.isExtensible(value.snapshot)) {
+    immutableSnapshotFlag.mark(value.snapshot)
+  }
   freezeMaterialization(value)
-  retainedSnapshotFacts.set(value, snapshotFacts(value))
-  immutableSnapshots.add(value.snapshot)
 }
 
 const validateObservedBrokerCut = <A extends ObservedBrokerState>(
@@ -749,7 +764,7 @@ const validateObservedBrokerCut = <A extends ObservedBrokerState>(
   maximumAgeMs: number,
 ): Effect.Effect<A, BrokerReadError> =>
   Effect.suspend(() => {
-    const current = Date.parse(now)
+    const current = parseUtcMillis(now) ?? Number.NaN
     const ageMs = current - facts.oldestAt
     const reason =
       !Number.isFinite(current) ||
@@ -800,7 +815,7 @@ export const validateObservedBrokerSnapshot = (
 ) =>
   validateObservedBrokerCut(
     value,
-    retainedSnapshotFacts.get(value) ?? snapshotFacts(value),
+    retainedSnapshotFactsSlot.get(value) ?? snapshotFacts(value),
     accountId,
     now,
     maximumAgeMs,

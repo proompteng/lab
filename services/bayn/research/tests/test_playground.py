@@ -376,10 +376,9 @@ def test_future_dependent_builder_and_unranked_pbo_cannot_pass(synthetic_pack):
         {
             "cost_surface": {"5": {"sharpe": 1.10}, "10": {"sharpe": 1.00}},
             "rho_B0": -0.20,
-            "rho_MacroV3": 0.20,
         }
     )
-    assert gates == {"sharpe_5bp": True, "sharpe_10bp": True, "rho_B0": False, "rho_MacroV3": False}
+    assert gates == {"sharpe_5bp": True, "sharpe_10bp": True, "rho_B0": False}
 
 
 def test_store_verifies_content_id_and_does_not_overwrite_evidence(tmp_path, monkeypatch):

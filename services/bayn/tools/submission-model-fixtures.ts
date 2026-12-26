@@ -1,10 +1,11 @@
 import { Result } from 'effect'
 import type { EventFrom } from 'xstate'
 
-import { AccountStatus, type Account } from '@/src/broker/alpaca/model'
+import { type Account } from '@/src/broker/alpaca/model'
+import { contractAccountStatusToAlpaca } from '@/src/broker/alpaca/wire-adapters'
 import { MutationOperation } from '@/src/broker/alpaca-mutations/model'
 import type { brokerConnectionMachine } from '@/src/broker/connection'
-import { Authority, KillState } from '@/src/execution/contracts'
+import { AccountStatus, Authority, KillState } from '@/src/execution/contracts'
 import { strategyProtocolCutoverRestrictionReason } from '@/src/execution/mandate'
 import { mutationIdResult } from '@/src/execution/mutations/decisions'
 import { MutationEventType, type MutationAuthoritySnapshot, type MutationEvent } from '@/src/execution/mutations/model'
@@ -13,7 +14,7 @@ export const hash = (digit: string): string => digit.repeat(64)
 export const at = '2026-09-04T15:00:00.000Z'
 export const account: Account = {
   id: 'state-model-account',
-  status: AccountStatus.Active,
+  status: contractAccountStatusToAlpaca(AccountStatus.Active),
   currency: 'USD',
   cashMicros: '1000000000',
   equityMicros: '1000000000',
@@ -35,6 +36,10 @@ export const brokerProbes = [
   probe({ _tag: 'Unavailable', error: 'disconnected' }),
   probe({ _tag: 'Available', value: { accountId: 'foreign-account', permissionError: null } }),
   probe({ _tag: 'Available', value: { accountId: account.id, permissionError: 'permission denied' } }),
+  probe({
+    _tag: 'Available',
+    value: { accountId: account.id, permissionError: null, cashFeesPendingError: 'cash fees pending' },
+  }),
 ] as const
 
 export const activeAuthority: MutationAuthoritySnapshot = {

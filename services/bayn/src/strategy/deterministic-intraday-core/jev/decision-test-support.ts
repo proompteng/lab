@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 import { sha256 } from '../../../hash'
 import { makeNativeChartEvidence } from '../../../jev/chart-evidence'
-import { jevModel, type JevRequest, type JevResponse } from '../../../jev/contract'
+import type { JevRequest, JevResponse } from '../../../jev/contract'
 import type { IntradayQuoteRow } from '../../../market-data/intraday/rows'
 import { EquityCutFeed } from '../../../market-data/sip/provenance'
 import { intradaySourceTopics } from '../../intraday-market'
@@ -173,5 +173,5 @@ export const response = (request: JevRequest, assessment: (label: string) => Par
         throw new Error('Unexpected question type')
     }
   }
-  return { model: jevModel, answers, usage: { input_tokens: 0, output_tokens: 0 } }
+  return { model: request.model, answers, usage: { input_tokens: 0, output_tokens: 0 } }
 }

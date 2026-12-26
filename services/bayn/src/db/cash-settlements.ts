@@ -12,8 +12,7 @@ import { SignedMicrosSchema } from '../execution/contracts'
 import { hashLedgerPlanResult, type LedgerPlan } from '../ledger-plan'
 import type { JournalService } from '../ledger'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
-import type { BrokerSnapshot } from './reconciliation'
-import { ReconciliationStoreError } from './reconciliation'
+import { ReconciliationStoreError, type BrokerSnapshot } from './reconciliation/types'
 import {
   createBoundedLruMap,
   MAX_ACCOUNT_CACHE_ENTRIES,
@@ -21,7 +20,7 @@ import {
   valuesDeepEqual,
   type BoundedLruMap,
   type ReconciliationTableFingerprints,
-} from './reconciliation-cache'
+} from '../reconciliation/cache'
 
 type Identity = { readonly clusterId: bigint; readonly ledger: number }
 

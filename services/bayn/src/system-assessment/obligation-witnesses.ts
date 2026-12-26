@@ -5,6 +5,7 @@ import { MutationEventType } from '../execution/mutations/model'
 import type { ScheduledEvaluation } from './policy'
 import { ObligationClass, type ScheduledObligationSchema } from './reliability'
 import type { SystemSourceCut } from './source-cut'
+import { compareCodePoint } from '../compare'
 
 type Witness = SystemSourceCut['durableObservations'][number]
 type Obligation = typeof ScheduledObligationSchema.Type
@@ -44,7 +45,9 @@ export const indexObligationWitnesses = (
     const periodic = new Map(
       [ObligationClass.Decision, ObligationClass.Reconciliation].map((kind) => [
         kind,
-        schedule.filter((obligation) => obligation.class === kind).toSorted((a, b) => a.dueAt.localeCompare(b.dueAt)),
+        schedule
+          .filter((obligation) => obligation.class === kind)
+          .toSorted((a, b) => compareCodePoint(a.dueAt, b.dueAt)),
       ]),
     )
     const dynamic = new Map(schedule.map((obligation) => [obligation.obligationId, obligation]))

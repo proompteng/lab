@@ -3,7 +3,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agents-agy-ultra-configuration
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -54,55 +54,33 @@ spec:
           (request.resource.resource == 'agents' &&
             ((has(variables.resource.spec.providerRef) && variables.resource.spec.providerRef.name == 'agy-ultra') ||
               (oldObject != null && has(dyn(oldObject).spec.providerRef) && dyn(oldObject).spec.providerRef.name == 'agy-ultra'))))
-    - name: swarmOwnedRun
-      expression: >-
-        variables.protectedRun &&
-        has(variables.resource.metadata.ownerReferences) &&
-        variables.resource.metadata.ownerReferences.exists(ref,
-          ref.apiVersion == 'swarm.proompteng.ai/v1alpha1' &&
-          ref.kind == 'Swarm' &&
-          has(ref.controller) && ref.controller &&
-          has(ref.uid) && ref.uid != '')
-    - name: hasProviderLease
-      expression: >-
-        has(variables.resource.metadata.annotations) &&
-        'agents.proompteng.ai/provider-auth-lease' in variables.resource.metadata.annotations &&
-        variables.resource.metadata.annotations['agents.proompteng.ai/provider-auth-lease'] != ''
   validations:
-    # Ofz (enforced by fail-closed ValidatingWebhookConfiguration/agents-provider-authorization at sync-wave -3)
-    # owns which human principals may use or administer agy-ultra. This policy enforces service-account and
-    # controller isolation invariants directly in kube-apiserver.
+    # Enforce configuration and controller isolation invariants directly in kube-apiserver while allowing
+    # shared control-plane (agents-sa) and direct operator submissions of agy-ultra AgentRuns.
     - expression: >-
         !(variables.protectedRun || variables.protectedConfiguration) ||
         !variables.systemPrincipal ||
         (variables.gitops && variables.protectedConfiguration) ||
-        (variables.controller &&
-          ((variables.protectedRun && request.operation == 'CREATE' &&
-            variables.swarmOwnedRun && variables.hasProviderLease) ||
-          (request.operation == 'UPDATE' && object.spec == oldObject.spec) ||
-          (variables.protectedRun && request.operation == 'DELETE' &&
-            ((has(dyn(oldObject).status) && has(dyn(oldObject).status.phase) &&
-              dyn(oldObject).status.phase in ['Succeeded', 'Failed', 'Cancelled']) ||
-              variables.swarmOwnedRun))))
-      message: Protected Ultra configuration and runs require Ofz authorization; the shared controller may only launch Swarm-leased runs.
+        (variables.controller && variables.protectedRun &&
+          (request.operation == 'CREATE' ||
+            request.operation == 'DELETE' ||
+            (request.operation == 'UPDATE' && object.spec == oldObject.spec)))
+      message: Ultra Agent/AgentProvider configuration is restricted to GitOps or cluster operators; only the Agents controller or non-system callers may manage Ultra AgentRuns.
     - expression: >-
         !variables.protectedRun ||
         (variables.resource.spec.runtime.type == 'job' &&
+          (!has(variables.resource.spec.workload) ||
+            !has(variables.resource.spec.workload.image) ||
+            variables.resource.spec.workload.image == '') &&
           (request.operation != 'UPDATE' || object.spec == oldObject.spec))
-      message: Protected Ultra runs require the job runtime and an immutable spec.
-    - expression: >-
-        !(request.resource.resource == 'agentproviders' &&
-          request.operation != 'DELETE' &&
-          object.metadata.name == 'agy-ultra') ||
-        (has(object.spec.authorization) && object.spec.authorization.mode == 'ofz')
-      message: AgentProvider agy-ultra must keep spec.authorization.mode=ofz enabled.
+      message: Protected Ultra runs require the job runtime, the pinned runner image (no spec.workload.image override), and an immutable spec.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agents-agy-ultra-configuration
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   policyName: agents-agy-ultra-configuration
   validationActions: [Deny]
@@ -112,7 +90,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agents-agy-ultra-workload
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -185,11 +163,6 @@ spec:
         variables.podMetadata.labels['agents.proompteng.ai/agent'] == 'agy-ultra' &&
         'agents.proompteng.ai/provider' in variables.podMetadata.labels &&
         variables.podMetadata.labels['agents.proompteng.ai/provider'] == 'agy-ultra'
-    - name: hasLaunchReceipt
-      expression: >-
-        has(object.metadata.annotations) &&
-        'agents.proompteng.ai/provider-auth-receipt' in object.metadata.annotations &&
-        object.metadata.annotations['agents.proompteng.ai/provider-auth-receipt'] != ''
   validations:
     - expression: >-
         !has(variables.podSpec.serviceAccountName) || variables.podSpec.serviceAccountName != 'agents-sa' ||
@@ -235,7 +208,6 @@ spec:
           has(object.metadata.ownerReferences) &&
           (variables.job ?
             (request.userInfo.username == 'system:serviceaccount:agents:agents-sa' &&
-              variables.hasLaunchReceipt &&
               object.metadata.ownerReferences.exists(ref, ref.kind == 'AgentRun' &&
                 ref.apiVersion == 'agents.proompteng.ai/v1alpha1' &&
                 has(ref.uid) && ref.uid != '' &&
@@ -244,14 +216,14 @@ spec:
             (variables.pod && variables.jobController &&
               object.metadata.ownerReferences.exists(ref, ref.kind == 'Job' && ref.apiVersion == 'batch/v1' &&
                 has(ref.controller) && ref.controller && has(ref.uid) && ref.uid != ''))))
-      message: The personal Ultra session volume and runner identity require read-only mounting, verified Job/AgentRun ownership, and a fresh Ofz launch receipt.
+      message: The personal Ultra session volume and runner identity require read-only mounting and verified Job/AgentRun ownership.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agents-agy-ultra-workload
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   policyName: agents-agy-ultra-workload
   validationActions: [Deny]
@@ -278,9 +250,9 @@ spec:
         operations: [UPDATE]
         resources: [pods/ephemeralcontainers]
   validations:
-    # Defense-in-depth against service-account interactive access; dynamic Pod inspection and Ofz
-    # interactive/admin authorization for all protected providers (regardless of Pod name) are enforced
-    # by fail-closed ValidatingWebhookConfiguration/agents-provider-authorization.
+    # Defense-in-depth against service-account interactive access; dynamic Pod inspection (SA, PVC,
+    # and Job->AgentRun ownership regardless of Pod name) is enforced for both Ofz-authorized and
+    # workload-isolated (mode: none) providers by ValidatingWebhookConfiguration/agents-provider-authorization.
     - expression: >-
         !(request.name.contains('agy-ultra-') ||
           request.name.matches('^(https?:)?agents((-controllers|-swarm|-provider-admission)?-[a-z0-9]{8,10}|-smoke-(run|cleanup))-[a-z0-9]{5}(:[0-9]+)?$')) ||
@@ -319,8 +291,8 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [volumesnapshots]
   validations:
-    # Service accounts may never clone or snapshot the session volume; human callers are authorized
-    # against Ofz agents_provider#administer by ValidatingWebhookConfiguration/agents-provider-authorization.
+    # Service accounts may never clone or snapshot the session volume; ValidatingWebhookConfiguration/
+    # agents-provider-authorization enforces matching workload-isolation and Ofz admin checks dynamically.
     - expression: >-
         !request.userInfo.username.startsWith('system:') ||
         (request.resource.resource == 'persistentvolumeclaims' ?

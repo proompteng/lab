@@ -3,6 +3,31 @@ const annualization = Math.sqrt(252)
 export const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
 export const mean = (values: readonly number[]) => sum(values) / values.length
 
+export const quantile = (values: readonly number[], probability: number): number | null => {
+  const ordered = values.toSorted((a, b) => a - b)
+  const index = (ordered.length - 1) * probability
+  const lower = ordered[Math.floor(index)]
+  const upper = ordered[Math.ceil(index)]
+  return lower === undefined || upper === undefined ? null : lower + (upper - lower) * (index % 1)
+}
+
+export const pearson = (a: readonly number[], b: readonly number[]): number | null => {
+  if (a.length < 2 || a.length !== b.length) return null
+  const meanA = sum(a) / a.length
+  const meanB = sum(b) / b.length
+  let cross = 0
+  let sqA = 0
+  let sqB = 0
+  for (let i = 0; i < a.length; i++) {
+    const da = a[i] - meanA
+    const db = b[i] - meanB
+    cross += da * db
+    sqA += da * da
+    sqB += db * db
+  }
+  return sqA > 0 && sqB > 0 ? cross / Math.sqrt(sqA * sqB) : null
+}
+
 const sampleDeviation = (values: readonly number[]) => {
   if (values.length < 2 || values.every((value) => value === values[0])) return 0
   const center = mean(values)

@@ -93,7 +93,7 @@ import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs
 import { BrokerMode, StateSchema } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { constructExecutionDecision } from '../shadow-decision'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import {
   intradaySnapshotReferencePricesSchemaVersion,
@@ -992,7 +992,15 @@ const buildNativeJevBracketExecution = async (
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }
@@ -2533,7 +2541,15 @@ const buildFreshAnchorEpisodeDecision = async (input: {
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }

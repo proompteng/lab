@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Effect, Exit, Fiber, Redacted, Result } from 'effect'
+import { Clock, Effect, Exit, Fiber, Redacted, Result } from 'effect'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
@@ -775,5 +775,183 @@ describe('Alpaca atomic replaceOrder HTTP transport', () => {
       `GET:/v2/orders/${priorStopId}`,
       'mutation:end',
     ])
+  })
+
+  test('overlaps prior-stop and parent-group readbacks after PATCH in one 120ms RTT', async () => {
+    const prepared = Result.getOrThrow(buildAtomicStopReplaceRequest(longReplaceRequest))
+    const rawReplacement = makeRawOrder({
+      id: replacementStopId,
+      client_order_id: prepared.clientOrderId,
+      replaces: priorStopId,
+      stop_price: prepared.body.stop_price,
+      limit_price: prepared.body.limit_price,
+      status: OrderStatus.Accepted,
+    })
+    const rawPriorReplaced = makeRawOrder({
+      id: priorStopId,
+      status: OrderStatus.Replaced,
+      replaced_at: '2026-07-01T14:45:00.000Z',
+      replaced_by: replacementStopId,
+    })
+    const rawTakeProfit = makeRawOrder({
+      id: takeProfitId,
+      client_order_id: 'b1_take_profit_leg',
+      order_type: OrderType.Limit,
+      type: OrderType.Limit,
+      limit_price: '204',
+      stop_price: null,
+      status: OrderStatus.Held,
+    })
+    const rawBracketParent = makeRawOrder({
+      id: bracketParentId,
+      client_order_id: 'b1_entry_parent',
+      order_class: OrderClass.Bracket,
+      order_type: OrderType.Limit,
+      type: OrderType.Limit,
+      side: OrderSide.Buy,
+      limit_price: '200',
+      stop_price: null,
+      filled_qty: '10',
+      filled_avg_price: '200',
+      filled_at: '2026-07-01T14:30:05.000Z',
+      status: OrderStatus.Filled,
+      legs: [rawTakeProfit, rawReplacement],
+    })
+    let inFlightGets = 0
+    let maxInFlightGets = 0
+    const mockClient = HttpClient.make((request, url) => {
+      if (request.method === 'PATCH') {
+        return Effect.succeed(jsonHttpResponse(request, 200, rawReplacement, { 'x-request-id': 'req-patch' }))
+      }
+      inFlightGets += 1
+      maxInFlightGets = Math.max(maxInFlightGets, inFlightGets)
+      return Effect.sleep(120).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            inFlightGets -= 1
+            if (url.pathname === `/v2/orders/${priorStopId}`) {
+              return jsonHttpResponse(request, 200, rawPriorReplaced, { 'x-request-id': 'req-prior' })
+            }
+            return jsonHttpResponse(request, 200, rawBracketParent, { 'x-request-id': 'req-parent' })
+          }),
+        ),
+      )
+    })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* replaceOrder(connection, mockClient, {
+          request: longReplaceRequest,
+          expectedQuantityAtoms: '10000000000',
+          parentBrokerOrderId: bracketParentId,
+          priorTakeProfitLeg: makePriorTakeProfitOrder(),
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(120)
+        const receipt = yield* Fiber.join(fiber)
+        expect(maxInFlightGets).toBe(2)
+        expect(receipt.priorReadbackEvidence.requestId).toBe('req-prior')
+        expect(receipt.parentReadbackEvidence?.requestId).toBe('req-parent')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('shares one bounded total timeoutMs deadline across PATCH and readbacks', async () => {
+    const prepared = Result.getOrThrow(buildAtomicStopReplaceRequest(longReplaceRequest))
+    const rawReplacement = makeRawOrder({
+      id: replacementStopId,
+      client_order_id: prepared.clientOrderId,
+      replaces: priorStopId,
+      stop_price: prepared.body.stop_price,
+      limit_price: prepared.body.limit_price,
+      status: OrderStatus.Accepted,
+    })
+    const rawPriorReplaced = makeRawOrder({
+      id: priorStopId,
+      status: OrderStatus.Replaced,
+      replaced_at: '2026-07-01T14:45:00.000Z',
+      replaced_by: replacementStopId,
+    })
+    let getCalls = 0
+    const mockClient = HttpClient.make((request) => {
+      if (request.method === 'PATCH') {
+        return Effect.sleep('180 millis').pipe(
+          Effect.as(jsonHttpResponse(request, 200, rawReplacement, { 'x-request-id': 'req-patch' })),
+        )
+      }
+      getCalls += 1
+      return Effect.sleep('100 millis').pipe(
+        Effect.as(jsonHttpResponse(request, 200, rawPriorReplaced, { 'x-request-id': 'req-prior' })),
+      )
+    })
+    const error = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.flip(
+          replaceOrder(connection, mockClient, {
+            request: longReplaceRequest,
+            expectedQuantityAtoms: '10000000000',
+            timeoutMs: 250,
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(180)
+        yield* TestClock.adjust(70)
+        return yield* Fiber.join(fiber)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(getCalls).toBe(1)
+    expect(error.kind).toBe(ReplaceOrderErrorKind.ReadbackFailed)
+    expect(error.retryable).toBe(true)
+    expect(error.sentToBroker).toBe(true)
+    expect(error.message).toContain('250ms')
+  })
+
+  test('skips readback HTTP requests immediately when PATCH consumes the full timeoutMs budget', async () => {
+    const prepared = Result.getOrThrow(buildAtomicStopReplaceRequest(longReplaceRequest))
+    const rawReplacement = makeRawOrder({
+      id: replacementStopId,
+      client_order_id: prepared.clientOrderId,
+      replaces: priorStopId,
+      stop_price: prepared.body.stop_price,
+      limit_price: prepared.body.limit_price,
+      status: OrderStatus.Accepted,
+    })
+    const rawPriorReplaced = makeRawOrder({
+      id: priorStopId,
+      status: OrderStatus.Replaced,
+      replaced_at: '2026-07-01T14:45:00.000Z',
+      replaced_by: replacementStopId,
+    })
+    let getCalls = 0
+    let nowMs = 1_000
+    const manualClock: Clock.Clock = {
+      currentTimeMillisUnsafe: () => nowMs,
+      currentTimeMillis: Effect.sync(() => nowMs),
+      monotonicTimeNanosUnsafe: () => BigInt(nowMs) * 1_000_000n,
+      monotonicTimeNanos: Effect.sync(() => BigInt(nowMs) * 1_000_000n),
+      currentTimeNanosUnsafe: () => BigInt(nowMs) * 1_000_000n,
+      currentTimeNanos: Effect.sync(() => BigInt(nowMs) * 1_000_000n),
+      sleep: () => Effect.never,
+    }
+    const mockClient = HttpClient.make((request) => {
+      if (request.method === 'PATCH') {
+        return Effect.sync(() => {
+          nowMs += 250
+          return jsonHttpResponse(request, 200, rawReplacement, { 'x-request-id': 'req-patch' })
+        })
+      }
+      getCalls += 1
+      return Effect.succeed(jsonHttpResponse(request, 200, rawPriorReplaced, { 'x-request-id': 'req-prior' }))
+    })
+    const error = await Effect.runPromise(
+      Effect.flip(
+        replaceOrder(connection, mockClient, {
+          request: longReplaceRequest,
+          expectedQuantityAtoms: '10000000000',
+          timeoutMs: 250,
+        }),
+      ).pipe(Effect.provideService(Clock.Clock, manualClock)),
+    )
+    expect(getCalls).toBe(0)
+    expect(error.kind).toBe(ReplaceOrderErrorKind.ReadbackFailed)
+    expect(error.retryable).toBe(true)
+    expect(error.sentToBroker).toBe(true)
   })
 })

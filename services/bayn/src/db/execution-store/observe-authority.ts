@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Option, Result, Schema } from 'effect'
 import { withObservedStage } from '../../telemetry'
 import { databaseUtcInstant } from '../clock'
+import { InferenceWorkPayloadPaths, jsonbTimestamptz } from '../jsonb-paths'
 
 import {
   BrokerEnvironment,
@@ -24,7 +25,7 @@ import {
   legacyExecutionMandateFailureRestrictionPrefix,
   legacyV1CompletedRestrictionReason,
 } from '../../execution/mandate'
-import { incompletePassReason } from '../../simulation-reconciliation/broker-reconciler-model'
+import { incompletePassReason } from '../../reconciliation/broker-reconciler-model'
 import {
   decideObserveGeneration,
   validateAuthorityObservation,
@@ -46,7 +47,7 @@ import {
   decodeDatabaseInstant,
   decodeEnsureAuthorityGenerationInput,
   type AuthorityGenerationRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 export const LEGACY_AUTONOMOUS_OBSERVE_GENERATION_HASH =
   'd290539ec85334d8ce267f98919c139cb382068101042d69b5433832136dc063'
@@ -251,7 +252,7 @@ export const selectConfiguredBrokerAccount = (
               UNION ALL
               SELECT 1 FROM intents WHERE account_id = g.account_id AND state <> 'TERMINAL'
               UNION ALL
-              SELECT 1 FROM pending_inference WHERE (payload ->> 'expiresAt')::timestamptz > clock_timestamp()
+              SELECT 1 FROM pending_inference WHERE ${jsonbTimestamptz('payload', InferenceWorkPayloadPaths.expiresAt)} > clock_timestamp()
             )
           RETURNING generation_hash
         `

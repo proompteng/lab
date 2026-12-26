@@ -30,7 +30,7 @@ spec:
               app.kubernetes.io/name: ofz-playground
       containers:
         - name: playground
-          image: ghcr.io/authzed/spicedb-playground:v0.3.1@sha256:560ef42b8e3ab33c16441e2581c43ca01969c117da309f0108b93e6194641294
+          image: ghcr.io/authzed/spicedb-playground:v0.4.1@sha256:cd4944f8932ff3edbb299730a7aa4854808b9d888867a3ddcbf11606167d4465
           command:
             - nginx
           args:

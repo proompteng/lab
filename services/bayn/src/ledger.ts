@@ -115,7 +115,7 @@ const checkRun = (
         client.request('check-run-accounts', (active) => active.queryAccounts(queries.accounts)),
         client.request('check-run-transfers', (active) => active.queryTransfers(queries.transfers)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(validatePersistedRunEvidence(result, ledger, accounts, transfers))
   })
@@ -135,7 +135,7 @@ const journalAndReconcile = (
         client.request('query-accounts', (active) => active.queryAccounts(queries.accounts)),
         client.request('query-transfers', (active) => active.queryTransfers(queries.transfers)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(reconcileLedgerPlan(plan, accounts, transfers))
     return { runId: plan.runId, accountCount: accounts.length, transferCount: transfers.length, exact: true }
@@ -153,7 +153,7 @@ const post = (client: TigerBeetleRequestClient, plan: LedgerPlan): Effect.Effect
         ),
         client.request('verify-posted-transfers', (active) => active.queryTransfers(transferQuery)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(
       verifyLedgerPlanRecords('verify-posted-plan', 'posted account', 'posted transfer', plan, accounts, transfers),

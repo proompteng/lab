@@ -1,0 +1,25 @@
+name: BAYN shadow evidence
+
+on:
+  schedule:
+    - cron: '21 9 * * 1-5'
+      timezone: America/New_York
+    - cron: '35 20 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shadows:
+    if: github.ref == 'refs/heads/main'
+    runs-on: arc-amd64
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Check both shadow journals independently of execution
+        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows >> "$GITHUB_STEP_SUMMARY"

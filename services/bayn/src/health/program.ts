@@ -10,6 +10,7 @@ import { databaseOperation, withinDeadline } from '../operations'
 import { type BrokerConfiguration, type RuntimeState } from '../runtime-state'
 import { utcInstantFromEpochMillisResult } from '../time'
 import { deriveHealthLogDecisions, deriveHealthTransition } from './decisions'
+import { verifyConcurrentCycles } from './concurrent-cycles'
 import type {
   AutonomousCycleFiberObservation,
   BrokerHealthObservation,
@@ -114,7 +115,7 @@ const observeBrokerComponents = (read: BrokerReadShape, timeoutMs: number) =>
       ),
     },
     { concurrency: 6 },
-  ).pipe(Effect.map((results) => ({ ...results, pendingCashFeeCount: undefined })))
+  ).pipe(Effect.map((results) => ({ ...results, projection: undefined })))
 
 const observeBrokerProjection = (snapshot: Effect.Effect<ObservedBrokerState, BrokerReadError>, timeoutMs: number) => {
   const component = <A>(behavior: string, result: ProbeResult<A>): ProbeResult<A> =>
@@ -130,7 +131,7 @@ const observeBrokerProjection = (snapshot: Effect.Effect<ObservedBrokerState, Br
         openOrders: select('open orders read', (value) => value.openOrders),
         recentOrders: select('recent orders read', (value) => value.recentOrders),
         fills: select('recent fills read', (value) => value.recentFills),
-        pendingCashFeeCount: result._tag === 'Available' ? result.value.pendingCashFeeCount : undefined,
+        projection: result._tag === 'Available' ? result.value : undefined,
       }
     }),
     Effect.timeoutOrElse({
@@ -147,7 +148,7 @@ const observeBrokerProjection = (snapshot: Effect.Effect<ObservedBrokerState, Br
           openOrders: timedOut('open orders read'),
           recentOrders: timedOut('recent orders read'),
           fills: timedOut('recent fills read'),
-          pendingCashFeeCount: undefined,
+          projection: undefined,
         })
       },
     }),
@@ -162,7 +163,7 @@ const observeBroker = (
     ? observeBrokerComponents(read, timeoutMs)
     : observeBrokerProjection(read.projection.healthSnapshot, timeoutMs)
   ).pipe(
-    Effect.flatMap(({ pendingCashFeeCount, ...results }): Effect.Effect<ProbeResult<BrokerHealthObservation>> => {
+    Effect.flatMap(({ projection, ...results }): Effect.Effect<ProbeResult<BrokerHealthObservation>> => {
       const failures = Object.values(results).flatMap((result) => (result._tag === 'Unavailable' ? [result] : []))
       if (failures.length > 0) {
         const observationFailure = failures[0]?.observationFailure
@@ -186,17 +187,23 @@ const observeBroker = (
         : null
       const observed = { _tag: 'Available', value: { accountId: account.id, permissionError } } as const
       // Only a current projection for the expected account with valid permissions can prove a fee-only wait.
-      if (permissionError !== null || account.id !== expectedAccountId || pendingCashFeeCount === undefined) {
+      if (permissionError !== null || account.id !== expectedAccountId || projection === undefined) {
         return Effect.succeed(observed)
       }
-      return requireSettledCashFees({ pendingCashFeeCount }).pipe(
+      return requireSettledCashFees(projection).pipe(
         Effect.match({
-          onSuccess: () => observed,
-          onFailure: ({ message, observationFailure }): ProbeResult<BrokerHealthObservation> => ({
-            _tag: 'Unavailable',
-            error: message,
-            ...(observationFailure === undefined ? {} : { observationFailure }),
-          }),
+          onSuccess: () => ({ ...observed, value: { ...observed.value, projection } }),
+          onFailure: ({ message, observationFailure }): ProbeResult<BrokerHealthObservation> =>
+            observationFailure === 'CASH_FEES_PENDING'
+              ? {
+                  _tag: 'Available',
+                  value: { accountId: account.id, permissionError: null, cashFeesPendingError: message },
+                }
+              : {
+                  _tag: 'Unavailable',
+                  error: message,
+                  ...(observationFailure === undefined ? {} : { observationFailure }),
+                },
         }),
       )
     }),
@@ -303,13 +310,22 @@ const collectHealthProbeResults = (
               'execution controller status unavailable',
             ),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 6 },
     ),
     ([postgresql, signal, tigerBeetle, cycle, brokerResult, executionControllerResult]) => ({
       postgresql,
       ...(signal === undefined ? {} : { signal }),
       tigerBeetle,
-      cycle,
+      cycle:
+        cycle._tag === 'Available'
+          ? {
+              ...cycle,
+              value: verifyConcurrentCycles(
+                cycle.value,
+                brokerResult?._tag === 'Available' ? brokerResult.value.projection : undefined,
+              ),
+            }
+          : cycle,
       broker: brokerResult,
       executionController: executionControllerResult,
     }),

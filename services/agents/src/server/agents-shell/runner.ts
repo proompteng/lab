@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -9,7 +9,7 @@ import { Effect } from 'effect'
 import { flushAuditLog, toolAuditContext, writeAuditLog } from './audit'
 import type { AuthContext } from './auth'
 import type { AgentsShellConfig } from './config'
-import { OUTPUT_RETENTION_BYTES } from './constants'
+import { OUTPUT_RETENTION_BYTES, SCOPES } from './constants'
 import { OutputAudit } from './output-audit'
 import {
   ShellJobStore,
@@ -28,7 +28,14 @@ import type { ExecInput } from './schemas'
 import { asPositiveInteger } from './limits'
 import { formatCommand, toProcessResult, type ProcessResult } from './process-runner'
 import { createRepoSessionIdentity, RepoSessionStore } from './repo-sessions'
-import { isInsidePath, resolveExistingDirectory } from './workspace-policy'
+import { requireWorkspaceDirectory, verifyCheckoutArgs } from './workspace'
+import { isInsidePath, resolveExistingDirectory, resolveWorkspacePath } from './workspace-policy'
+
+export const childEnv = () => {
+  const { AGENTS_SHELL_CLI_KUBECONFIG, ...env } = process.env
+  if (AGENTS_SHELL_CLI_KUBECONFIG) env.KUBECONFIG = AGENTS_SHELL_CLI_KUBECONFIG
+  return { ...env, TERM: env.TERM ?? 'dumb' }
+}
 
 export class AgentsShellRunner {
   readonly config: AgentsShellConfig
@@ -47,7 +54,7 @@ export class AgentsShellRunner {
   constructor(config: AgentsShellConfig) {
     this.config = config
     mkdirSync(resolve(config.workspaceRoot), { recursive: true })
-    this.repoSessions = new RepoSessionStore(config.workspaceRoot)
+    this.repoSessions = new RepoSessionStore(config.workspaceRoot, config.workspace)
   }
 
   parseCommandInput(
@@ -88,11 +95,25 @@ export class AgentsShellRunner {
   }
 
   private repoSeedPath() {
-    return resolveExistingDirectory(this.config.workspaceRoot, 'lab')
+    return requireWorkspaceDirectory(this.config.workspaceRoot, this.config.workspace.checkoutPath)
   }
 
   resolveRoot(sessionId: string | undefined, auth: AuthContext) {
     return sessionId ? this.repoSessions.require(sessionId, auth).worktree : resolve(this.config.workspaceRoot)
+  }
+
+  resolveInspectionPath(path: string | undefined, sessionId: string | undefined, auth: AuthContext) {
+    const root = this.resolveRoot(sessionId, auth)
+    if (auth.scopes.has(SCOPES.admin)) {
+      const target = resolveWorkspacePath(root, path)
+      if (!sessionId) this.repoSessions.requireForPath(target, auth)
+      return target
+    }
+    const allowed = sessionId ? root : this.config.workspace.checkoutPath
+    const target = path ? resolveWorkspacePath(root, path) : allowed
+    if (!isInsidePath(allowed, target) || !isInsidePath(realpathSync(allowed), realpathSync(target)))
+      throw new Error('Inspection requires the configured checkout or an owned session')
+    return target
   }
 
   resolveCwd(cwd: string | undefined, sessionId: string | undefined, auth: AuthContext) {
@@ -105,17 +126,28 @@ export class AgentsShellRunner {
     const seed = this.repoSeedPath()
     const baseBranch = args.baseBranch ?? this.config.repoBaseBranch
     if (baseBranch.startsWith('-')) throw new Error(`invalid base branch: ${baseBranch}`)
-    const identity = createRepoSessionIdentity(this.config.workspaceRoot, args.name)
-    mkdirSync(resolve(this.config.workspaceRoot, 'worktrees', 'lab'), { recursive: true })
-
-    const checkBranch = await this.runProcess({
-      command: 'git',
-      args: ['check-ref-format', '--branch', baseBranch],
-      cwd: seed,
-      auth,
-      auditEvent: 'repo_session_check_base',
-    })
+    const { workspace, workspaceRoot } = this.config
+    const [origin, checkBranch] = await Promise.all([
+      this.runProcess({
+        command: '/bin/sh',
+        args: verifyCheckoutArgs(workspace),
+        cwd: seed,
+        auth,
+        auditEvent: 'repo_session_check_origin',
+      }),
+      this.runProcess({
+        command: 'git',
+        args: ['check-ref-format', '--branch', baseBranch],
+        cwd: seed,
+        auth,
+        auditEvent: 'repo_session_check_base',
+      }),
+    ])
+    if (!origin.ok) throw new Error('checkout does not match the configured Git origin')
     if (!checkBranch.ok) throw new Error(`invalid base branch: ${baseBranch}`)
+    const identity = createRepoSessionIdentity(workspace.worktreeRoot, args.name)
+    mkdirSync(workspace.worktreeRoot, { recursive: true })
+    requireWorkspaceDirectory(workspaceRoot, workspace.worktreeRoot)
 
     const baseRef = `refs/agents-shell/repo-sessions/${identity.id}/base`
     let baseSha = ''
@@ -199,8 +231,11 @@ export class AgentsShellRunner {
         auditEvent: 'repo_session_status_head',
       }),
       this.runProcess({
-        command: '/bin/bash',
-        args: ['-lc', 'test -z "$(git status --porcelain=v1 --untracked-files=normal --ignored=matching)"'],
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'changes=$(git status --porcelain=v1 --untracked-files=normal --ignored=matching) || exit 2; test -z "$changes"',
+        ],
         sessionId,
         allowClosingSession: options.allowClosing,
         okExitCodes: [0, 1],
@@ -305,6 +340,7 @@ export class AgentsShellRunner {
     const id = randomUUID()
     const auditContext = toolAuditContext.getStore() ?? null
     const startedAt = performance.now()
+    const startTime = Date.now()
     const identity = {
       id,
       ownerSubject: auth.subject,
@@ -317,7 +353,8 @@ export class AgentsShellRunner {
       commandPreview: previewCommand(input.command),
       commandHash: createHash('sha256').update(input.command).digest('hex'),
       cwd: input.cwd,
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(startTime).toISOString(),
+      deadlineAt: new Date(startTime + input.timeoutSeconds * 1000).toISOString(),
       stdout: tail(),
       stderr: tail(),
       outputCaptureError: null,
@@ -334,9 +371,9 @@ export class AgentsShellRunner {
     }
     readJobOutput(receipt, { jobId: id, stdoutOffset: 0, stderrOffset: 0, outputEncoding: 'utf8' }, input.maxBytes)
     listJobMetadata([receipt], undefined, 1)
-    const child = spawn('/bin/bash', ['-lc', input.command], {
+    const child = spawn('/bin/bash', ['-c', input.command], {
       cwd: input.cwd,
-      env: { ...process.env, TERM: process.env.TERM ?? 'dumb' },
+      env: childEnv(),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -504,7 +541,11 @@ export class AgentsShellRunner {
     let submission = this.submissions.get(key)
     if (submission && submission.fingerprint !== fingerprint)
       throw new AgentsShellRuntimeError({
-        message: 'requestKey is already bound to a different execution',
+        message:
+          submission.kind === 'started'
+            ? 'requestKey is already bound to a different execution. Reconcile the original job with read using the returned jobId and cursor.'
+            : 'requestKey is pending. Retry only the original command, cwd, timeoutSeconds and agentId in this session.',
+        ...(submission.kind === 'started' ? { existingJobId: submission.jobId } : {}),
         code: 'IDEMPOTENCY_CONFLICT',
       })
     if (!submission) {
@@ -749,7 +790,7 @@ export class AgentsShellRunner {
 
           const child = spawn(options.command, options.args, {
             cwd,
-            env: { ...process.env, TERM: process.env.TERM ?? 'dumb' },
+            env: childEnv(),
             detached: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           })

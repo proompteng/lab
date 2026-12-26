@@ -18,6 +18,7 @@ import { measureFullBatchLatency } from './full-batch-latency'
 import { isStrategyBoundSystemRegistration, type ScheduledEvaluation } from './policy'
 import type { SystemSourceCut } from './source-cut'
 import { isAlphaBinding, ResearchStrategyEngine, validateResearchStrategyBinding } from './strategy-binding'
+import { compareCodePoint } from '../compare'
 
 const submissionResolved = (event: MutationEvent) =>
   event.eventType === MutationEventType.SubmitAccepted ||
@@ -147,7 +148,7 @@ export const measureAlphaDecisionLatency = (
       const related = passesByObservation.get(observationHash) ?? []
       const start = related
         .filter((pass) => pass.issuedAt <= observation.observedAt && observation.observedAt <= pass.completedAt)
-        .toSorted((a, b) => a.issuedAt.localeCompare(b.issuedAt))[0]
+        .toSorted((a, b) => compareCodePoint(a.issuedAt, b.issuedAt))[0]
       if (start === undefined) missing.push(`MISSING_ORIGINAL_ALPHA_COMMAND:${observationHash}`)
       const decisions = decisionsByObservation.get(observationHash) ?? []
       if (
@@ -182,7 +183,7 @@ export const measureAlphaDecisionLatency = (
         .at(-1)
       const completion = related
         .filter((pass) => informationCompletedAt !== undefined && pass.completedAt >= informationCompletedAt)
-        .toSorted((a, b) => a.completedAt.localeCompare(b.completedAt))[0]
+        .toSorted((a, b) => compareCodePoint(a.completedAt, b.completedAt))[0]
       if (completion === undefined) missing.push(`MISSING_ALPHA_COMPLETION_COMMAND:${observationHash}`)
       else endTimes.push(completion.witnessedAt)
       const mutationIds: string[] = []
@@ -318,7 +319,7 @@ export const measureAlphaDecisionLatency = (
       admittedObservationCount: seen.size,
       measuredObservationCount: samples.length,
       samples: samples.toSorted(
-        (a, b) => a.startedAt.localeCompare(b.startedAt) || a.observationHash.localeCompare(b.observationHash),
+        (a, b) => compareCodePoint(a.startedAt, b.startedAt) || compareCodePoint(a.observationHash, b.observationHash),
       ),
       missing: [...new Set(missing)],
       violations: [...new Set(violations)],
