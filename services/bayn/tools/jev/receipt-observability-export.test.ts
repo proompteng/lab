@@ -716,6 +716,9 @@ describe('Jev receipt observability exporter', () => {
         entryIntentTerminalOutcome: 'CANCELED',
         entryFillCount: 0,
         entryFilledQuantityAtoms: '0',
+        entryFillNotionalQtyPriceSum: '0',
+        firstFillAt: null,
+        lastFillAt: null,
       }),
     })
     expect(canceled.executionOutcome).toBe('UNFILLED_CANCELED')
@@ -743,6 +746,9 @@ describe('Jev receipt observability exporter', () => {
         entryIntentTerminalOutcome: 'EXPIRED',
         entryFillCount: 0,
         entryFilledQuantityAtoms: '0',
+        entryFillNotionalQtyPriceSum: '0',
+        firstFillAt: null,
+        lastFillAt: null,
       }),
     })
     expect(expired.executionOutcome).toBe('UNFILLED_EXPIRED')
@@ -1079,6 +1085,7 @@ describe('Jev receipt observability exporter', () => {
         selectedSymbols: ['AAPL'],
         targetWeights: { AAPL: 0.25 },
         exitPolicyPlans: { AAPL: { levels: { proposalId } } },
+        batchRequestIds: [],
       }),
       execution: validExecution({
         entryIntentSymbol: 'AAPL',
@@ -1197,6 +1204,8 @@ describe('Jev receipt observability exporter', () => {
     })
     expect(badReq.v59Filter?.status).toBe('INVALID_REQUEST')
     expect(badReq.v59Filter?.admitted).toBe(false)
+    expect(badReq.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
+    expect(badReq.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
 
     const wrongModel = extractJevReceiptObservabilityRow({
       requestPayload: makeV59RequestPayload({
@@ -1215,6 +1224,278 @@ describe('Jev receipt observability exporter', () => {
     })
     expect(wrongModel.v59Filter?.admitted).toBe(false)
     expect(wrongModel.v59Filter?.rejectionReason).toBe('FAIL_CLOSED_API_ERROR')
+    expect(wrongModel.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
+    expect(wrongModel.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
+  })
+
+  test('enforces execution settlement, fill causality, Plan.createdAt allowance, batch membership, policy identity, and omitted v59 requests', () => {
+    const builtNvda = makeV59BuiltRequest({ symbol: 'NVDA', tag: 'P2_MID_SEMI', side: 'LONG' })
+    const baseResponse = makeRealDec24NvdaResponse()
+    const baseReq = makeV59RequestPayload({
+      requestId: '1'.repeat(64),
+      cycleId: '2'.repeat(64),
+      symbol: 'NVDA',
+      equityPolicyHash: v59EquityPolicyHash,
+      tag: 'P2_MID_SEMI',
+      side: 'LONG',
+    })
+    const baseRec = makeV59ReceiptPayload({
+      requestId: '1'.repeat(64),
+      jevRequest: builtNvda.request,
+      response: baseResponse,
+    })
+    const baseRes = { status: 'RECORDED', resolutionHash: '8'.repeat(64), receiptHash: '5'.repeat(64) }
+
+    // 1. Open ACKNOWLEDGED (and PLANNED / APPROVED / IO_STARTED) intents -> PENDING_OR_OPEN, NOT APPROVED_UNFILLED, coverage incomplete.
+    for (const openState of ['PLANNED', 'APPROVED', 'IO_STARTED', 'ACKNOWLEDGED'] as const) {
+      const openRow = extractJevReceiptObservabilityRow({
+        requestPayload: baseReq,
+        receiptPayload: baseRec,
+        resolution: baseRes,
+        batch: validBatch,
+        decision: validDecision(),
+        execution: validExecution({
+          entryIntentState: openState,
+          entryIntentTerminalOutcome: null,
+          entryFilledQuantityAtoms: '0',
+          entryFillCount: 0,
+          entryFillNotionalQtyPriceSum: '0',
+          firstFillAt: null,
+          lastFillAt: null,
+        }),
+      })
+      expect(openRow.executionOutcome).toBe('PENDING_OR_OPEN')
+      expect(openRow.pairingOutcome).toBe('APPROVED_PENDING_OR_OPEN')
+      expect(JSON.parse(renderJevReceiptObservabilityJson([openRow])).coverage.executionCoverageComplete).toBe(false)
+    }
+
+    // 2. Terminal FILLED with 0/100, 1/100, overfill 101/100, CANCELED 100/100, REJECTED with fills, TERMINAL null outcome -> EXECUTION_UNAVAILABLE.
+    for (const badExec of [
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'FILLED',
+        entryFilledQuantityAtoms: '0',
+        entryFillCount: 0,
+        entryFillNotionalQtyPriceSum: '0',
+        firstFillAt: null,
+        lastFillAt: null,
+      },
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'FILLED',
+        entryFilledQuantityAtoms: '1000000000',
+        entryFillCount: 1,
+      },
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'FILLED',
+        entryFilledQuantityAtoms: '101000000000',
+        entryFillCount: 1,
+      },
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'CANCELED',
+        entryFilledQuantityAtoms: '100000000000',
+        entryFillCount: 1,
+      },
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'REJECTED',
+        entryFilledQuantityAtoms: '1000000000',
+        entryFillCount: 1,
+      },
+      {
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: null,
+        entryFilledQuantityAtoms: '0',
+        entryFillCount: 0,
+        entryFillNotionalQtyPriceSum: '0',
+        firstFillAt: null,
+        lastFillAt: null,
+      },
+    ]) {
+      const badRow = extractJevReceiptObservabilityRow({
+        requestPayload: baseReq,
+        receiptPayload: baseRec,
+        resolution: baseRes,
+        batch: validBatch,
+        decision: validDecision(),
+        execution: validExecution(badExec),
+      })
+      expect(badRow.executionOutcome).toBe('EXECUTION_UNAVAILABLE')
+      expect(badRow.pairingOutcome).toBe('APPROVED_EXECUTION_UNAVAILABLE')
+      expect(badRow.entryIntentId).toBeNull()
+    }
+
+    // 3. Valid terminal CANCELED with 1/100 partial fill -> PARTIALLY_FILLED / APPROVED_PARTIALLY_FILLED, coverage complete.
+    const partialCanceled = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision(),
+      execution: validExecution({
+        entryIntentState: 'TERMINAL',
+        entryIntentTerminalOutcome: 'CANCELED',
+        entryFilledQuantityAtoms: '1000000000',
+        entryFillCount: 1,
+      }),
+    })
+    expect(partialCanceled.executionOutcome).toBe('PARTIALLY_FILLED')
+    expect(partialCanceled.pairingOutcome).toBe('APPROVED_PARTIALLY_FILLED')
+    expect(JSON.parse(renderJevReceiptObservabilityJson([partialCanceled])).coverage.executionCoverageComplete).toBe(
+      true,
+    )
+
+    // 4. Fill before decision (decidedAt or recordedAt) rejected; Plan.createdAt preceding decision with fill after decision accepted.
+    for (const badFillAt of ['2026-12-24T15:16:04.000Z', '2026-12-24T15:16:04.050Z']) {
+      const earlyFill = extractJevReceiptObservabilityRow({
+        requestPayload: baseReq,
+        receiptPayload: baseRec,
+        resolution: baseRes,
+        batch: validBatch,
+        decision: validDecision(),
+        execution: validExecution({ firstFillAt: badFillAt, lastFillAt: badFillAt }),
+      })
+      expect(earlyFill.executionOutcome).toBe('EXECUTION_UNAVAILABLE')
+      expect(earlyFill.pairingOutcome).toBe('APPROVED_EXECUTION_UNAVAILABLE')
+    }
+    const planBeforeDecision = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision(),
+      execution: validExecution({
+        entryIntentCreatedAt: '2026-12-24T15:16:03.500Z',
+        entryIntentUpdatedAt: '2026-12-24T15:16:04.500Z',
+        firstFillAt: '2026-12-24T15:16:04.500Z',
+        lastFillAt: '2026-12-24T15:16:04.500Z',
+      }),
+    })
+    expect(planBeforeDecision.executionOutcome).toBe('FILLED')
+    expect(planBeforeDecision.pairingOutcome).toBe('APPROVED_FILLED')
+
+    // 5. Jev completion after batch completion -> INFERENCE_UNAVAILABLE.
+    const jevAfterBatch = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: {
+        ...baseRec,
+        outcome: {
+          ...baseRec.outcome,
+          completion: {
+            ...baseRec.outcome.completion,
+            jev: {
+              status: 'RECEIVED',
+              inference: {
+                startedAt: '2026-12-24T15:16:02.594Z',
+                completedAt: '2026-12-24T15:16:03.500Z',
+                response: baseResponse,
+              },
+            },
+          },
+        },
+      },
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision(),
+      execution: validExecution(),
+    })
+    expect(jevAfterBatch.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
+    expect(jevAfterBatch.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
+    expect(jevAfterBatch.entryIntentId).toBeNull()
+
+    // 6. Missing batch membership & missing orderedIntentIds fail closed.
+    const missingBatch = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: { batchId: null },
+      decision: validDecision({ batchId: null, batchResultHash: null, batchRequestIds: null }),
+      execution: validExecution(),
+    })
+    expect(missingBatch.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
+    expect(missingBatch.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
+    expect(missingBatch.entryIntentId).toBeNull()
+
+    const missingBatchRequestIds = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision({ batchRequestIds: null }),
+      execution: validExecution(),
+    })
+    expect(missingBatchRequestIds.jevApprovalStatus).toBe('UNBOUND_TO_DECISION')
+    expect(missingBatchRequestIds.pairingOutcome).toBe('UNBOUND_SNAPSHOT')
+    expect(missingBatchRequestIds.entryIntentId).toBeNull()
+
+    const missingOrderedIds = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision({ orderedIntentIds: null }),
+      execution: validExecution(),
+    })
+    expect(missingOrderedIds.executionOutcome).toBe('EXECUTION_UNAVAILABLE')
+    expect(missingOrderedIds.pairingOutcome).toBe('APPROVED_EXECUTION_UNAVAILABLE')
+    expect(missingOrderedIds.entryIntentId).toBeNull()
+
+    // 7. Unknown v59 policy identity never defaults to CONVICTION or emits VETOED_JEV.
+    const unknownPolicy = extractJevReceiptObservabilityRow({
+      requestPayload: makeV59RequestPayload({
+        requestId: '1'.repeat(64),
+        cycleId: '2'.repeat(64),
+        symbol: 'NVDA',
+        equityPolicyHash: '0'.repeat(64),
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+      }),
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision(),
+      execution: validExecution(),
+    })
+    expect(unknownPolicy.v59PolicyProfile).toBe('UNKNOWN_V59_POLICY')
+    expect(unknownPolicy.v59AdmissionMode).toBeNull()
+    expect(unknownPolicy.jevApprovalStatus).toBe('UNKNOWN_POLICY')
+    expect(unknownPolicy.pairingOutcome).toBe('UNKNOWN_POLICY')
+    expect(unknownPolicy.entryIntentId).toBeNull()
+
+    // 8. Omitted v59 request on a decided cycle -> MISSING_REQUEST (never DETERMINISTIC_FILLED).
+    const omittedV59 = extractCycleWithoutRequestRows({
+      cycle: {
+        cycleId: '2'.repeat(64),
+        sessionDate: '2026-12-24',
+        strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
+        state: 'COMPLETED',
+        decisionHash: 'f'.repeat(64),
+      },
+      decision: validDecision(),
+      execution: validExecution(),
+    })
+    expect(omittedV59).toHaveLength(1)
+    expect(omittedV59[0]).toMatchObject({
+      jevApprovalStatus: 'MISSING_REQUEST',
+      pairingOutcome: 'MISSING_REQUEST',
+      executionOutcome: 'EXECUTION_UNAVAILABLE',
+      entryIntentId: null,
+    })
+    expect(JSON.parse(renderJevReceiptObservabilityJson(omittedV59)).coverage.executionCoverageComplete).toBe(false)
+
+    // 9. Genuine APPROVED_NOT_PLANNED (targetPlanStatus: BLOCKED, orderedIntentIds: []).
+    const genuinelyNotPlanned = extractJevReceiptObservabilityRow({
+      requestPayload: baseReq,
+      receiptPayload: baseRec,
+      resolution: baseRes,
+      batch: validBatch,
+      decision: validDecision({ targetPlanStatus: 'BLOCKED', orderedIntentIds: [] }),
+      execution: {},
+    })
+    expect(genuinelyNotPlanned.executionOutcome).toBe('NO_INTENT')
+    expect(genuinelyNotPlanned.pairingOutcome).toBe('APPROVED_NOT_PLANNED')
   })
 
   test('TSV preserves the exact 14 legacy jev_completed_receipts columns first and CLI fixture mode emits coverage', async () => {

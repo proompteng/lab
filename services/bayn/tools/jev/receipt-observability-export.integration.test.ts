@@ -296,21 +296,25 @@ postgresTest(
             decisionHash: string
             stratHash: string
             snapshotId: string
-            batchId: string
-            resultHash: string
             decidedAt: string
+            recordedAt?: string
             selectedSymbols: readonly string[]
             targetWeights: Record<string, number>
-            orderedIntentIds: readonly string[]
-            requestIds: readonly string[]
+            orderedIntentIds: readonly string[] | null
+            requestIds: readonly string[] | null
+            requestSymbols?: readonly string[]
             protocolSchemaVersion?: string
             equityPolicyHash?: string
+            targetPlanStatus?: string
+            batchId?: string | null
+            resultHash?: string | null
+            batchCompletedAt?: string | null
           }) =>
             sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES (
               ${opts.cycleId}, ${opts.decisionHash}, 'bayn.paper-cycle-decision.v2',
               ${sql.json({
                 bindings: { strategyDecisionHash: opts.stratHash },
-                orderedIntentIds: opts.orderedIntentIds,
+                ...(opts.orderedIntentIds === null ? {} : { orderedIntentIds: opts.orderedIntentIds }),
                 strategyDecision: {
                   observedAt,
                   decidedAt: opts.decidedAt,
@@ -326,17 +330,30 @@ postgresTest(
                       },
                     },
                     batchPlan: {
-                      batchId: opts.batchId,
+                      ...(opts.batchId === null ? {} : { batchId: opts.batchId }),
                       authorityGenerationHash: authHash,
                       expiresAt,
-                      candidates: opts.requestIds.map((rid) => ({ status: 'REQUESTED', request: { requestId: rid } })),
+                      ...(opts.requestIds === null
+                        ? {}
+                        : {
+                            candidates: opts.requestIds.map((rid, idx) => ({
+                              status: 'REQUESTED',
+                              symbol: opts.requestSymbols?.[idx] ?? opts.selectedSymbols[idx] ?? 'NVDA',
+                              request: { requestId: rid },
+                            })),
+                          }),
                     },
-                    batchResult: { completedAt: batchCompletedAt, resultHash: opts.resultHash },
+                    batchResult: {
+                      ...(opts.batchCompletedAt === null
+                        ? {}
+                        : { completedAt: opts.batchCompletedAt ?? batchCompletedAt }),
+                      ...(opts.resultHash === null ? {} : { resultHash: opts.resultHash }),
+                    },
                   },
                 },
-                targetPlan: { status: 'PLANNED', reason: null },
+                targetPlan: { status: opts.targetPlanStatus ?? 'PLANNED', reason: null },
               })},
-              '2026-12-24T15:00:04.100Z'::timestamptz
+              ${opts.recordedAt ?? '2026-12-24T15:00:04.100Z'}::timestamptz
             )`
 
           const insertReqRecBatch = (opts: {
@@ -699,6 +716,337 @@ postgresTest(
             (${'e8'.padEnd(64, '0')}, ${accountId}, 'CANARY_FILL_V58_BUY', 'CANARY_BO_V58_1', 'CANARY_CID_V58_ENTRY', ${c8Intent}, 'AAPL', 'BUY', 50000000000, 220000000000),
             (${'e9'.padEnd(64, '0')}, ${accountId}, 'CANARY_FILL_V58_SELL', 'CANARY_BO_V58_2', 'CANARY_CID_V58_EXIT', ${c8Intent}, 'AAPL', 'SELL', 50000000000, 225000000000)`
 
+          // Also check strict real-PG cases:
+          // - Terminal FILLED with 0/100, 1/100, overfill 101/100 -> EXECUTION_UNAVAILABLE
+          // - Terminal CANCELED with 1/100 -> PARTIALLY_FILLED
+          // - Fill before decision -> EXECUTION_UNAVAILABLE
+          // - Plan.createdAt before decision with post-decision fill -> APPROVED_FILLED
+          // - Jev completion after batch completion -> INFERENCE_UNAVAILABLE
+          // - Missing batch membership & missing orderedIntentIds -> fail closed
+          // - Unknown v59 policy identity -> UNKNOWN_POLICY
+          // - Omitted v59 requests (full & partial cycle) -> MISSING_REQUEST
+          // - Genuine APPROVED_NOT_PLANNED (BLOCKED, empty orderedIntentIds)
+          const extraCases = [
+            {
+              id: 'a1',
+              outcome: 'FILLED',
+              qty: 0,
+              fillAt: null,
+              expectExec: 'EXECUTION_UNAVAILABLE',
+              expectPair: 'APPROVED_EXECUTION_UNAVAILABLE',
+            },
+            {
+              id: 'a2',
+              outcome: 'FILLED',
+              qty: 1000000000,
+              fillAt: '2026-12-24T15:01:00.000Z',
+              expectExec: 'EXECUTION_UNAVAILABLE',
+              expectPair: 'APPROVED_EXECUTION_UNAVAILABLE',
+            },
+            {
+              id: 'a3',
+              outcome: 'FILLED',
+              qty: 101000000000,
+              fillAt: '2026-12-24T15:01:00.000Z',
+              expectExec: 'EXECUTION_UNAVAILABLE',
+              expectPair: 'APPROVED_EXECUTION_UNAVAILABLE',
+            },
+            {
+              id: 'a4',
+              outcome: 'CANCELED',
+              qty: 1000000000,
+              fillAt: '2026-12-24T15:01:00.000Z',
+              expectExec: 'PARTIALLY_FILLED',
+              expectPair: 'APPROVED_PARTIALLY_FILLED',
+            },
+            {
+              id: 'a5',
+              outcome: 'FILLED',
+              qty: 100000000000,
+              fillAt: '2026-12-24T15:00:03.900Z',
+              expectExec: 'EXECUTION_UNAVAILABLE',
+              expectPair: 'APPROVED_EXECUTION_UNAVAILABLE',
+            },
+            {
+              id: 'a6',
+              outcome: 'FILLED',
+              qty: 100000000000,
+              fillAt: '2026-12-24T15:01:00.000Z',
+              intentCreatedAt: '2026-12-24T15:00:03.500Z',
+              expectExec: 'FILLED',
+              expectPair: 'APPROVED_FILLED',
+            },
+          ] as const
+          for (const tc of extraCases) {
+            const cid = `${tc.id}c`.padEnd(64, '0')
+            const dhash = `${tc.id}d`.padEnd(64, '0')
+            const shash = `${tc.id}s`.padEnd(64, '0')
+            const rid = `${tc.id}r`.padEnd(64, '0')
+            const sid = `${tc.id}p`.padEnd(64, '0')
+            const bid = `${tc.id}b`.padEnd(64, '0')
+            const rhash = `${tc.id}h`.padEnd(64, '0')
+            const iid = `${tc.id}i`.padEnd(64, '0')
+            yield* insertCycle(cid, accountId, candidateJevProtocolV59Identity.protocolHash, 'COMPLETED', null, dhash)
+            yield* insertDecision({
+              cycleId: cid,
+              decisionHash: dhash,
+              stratHash: shash,
+              snapshotId: sid,
+              batchId: bid,
+              resultHash: rhash,
+              decidedAt: validDecidedAt,
+              selectedSymbols: ['NVDA'],
+              targetWeights: { NVDA: 0.25 },
+              orderedIntentIds: [iid],
+              requestIds: [rid],
+              equityPolicyHash: v59EquityPolicyHash,
+            })
+            yield* insertReqRecBatch({
+              cycleId: cid,
+              reqId: rid,
+              snapId: sid,
+              recHash: `${tc.id}e`.padEnd(64, '0'),
+              resHash: `${tc.id}v`.padEnd(64, '0'),
+              batchId: bid,
+              resultHash: rhash,
+              symbol: 'NVDA',
+              built: builtNvda,
+            })
+            const createdAt = 'intentCreatedAt' in tc ? tc.intentCreatedAt : '2026-12-24T15:00:04.200Z'
+            yield* sql`INSERT INTO intents VALUES (
+              ${iid}, ${accountId}, ${`CANARY_CID_${tc.id}`}, ${cid}, ${shash}, 'NVDA', 'BUY',
+              100000000000, 'TERMINAL', ${tc.outcome},
+              ${createdAt}::timestamptz, '2026-12-24T15:01:00.000Z'::timestamptz
+            )`
+            if (tc.qty > 0 && tc.fillAt !== null) {
+              const ev = `${tc.id}f`.padEnd(64, '0')
+              yield* sql`INSERT INTO broker_events VALUES (${ev}, ${accountId}, ${tc.fillAt}::timestamptz)`
+              yield* sql`INSERT INTO fills VALUES (
+                ${ev}, ${accountId}, ${`CANARY_FILL_${tc.id}`}, ${`CANARY_BO_${tc.id}`}, ${`CANARY_CID_${tc.id}`},
+                ${iid}, 'NVDA', 'BUY', ${tc.qty}, 135000000000
+              )`
+            }
+          }
+
+          // Jev completion after batch completion
+          const cJevLate = 'b1c'.padEnd(64, '0')
+          const rJevLate = 'b1r'.padEnd(64, '0')
+          yield* insertCycle(
+            cJevLate,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b1d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cJevLate,
+            decisionHash: 'b1d'.padEnd(64, '0'),
+            stratHash: 'b1s'.padEnd(64, '0'),
+            snapshotId: 'b1p'.padEnd(64, '0'),
+            batchId: 'b1b'.padEnd(64, '0'),
+            resultHash: 'b1h'.padEnd(64, '0'),
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: [],
+            requestIds: [rJevLate],
+            equityPolicyHash: v59EquityPolicyHash,
+            targetPlanStatus: 'BLOCKED',
+          })
+          yield* sql`INSERT INTO jev_evaluation_requests VALUES (
+            ${rJevLate}, ${cJevLate}, ${authHash}, ${'b1p'.padEnd(64, '0')}, 'NVDA',
+            ${sql.json(makeV59Req({ requestId: rJevLate, cycleId: cJevLate, snapshotId: 'b1p'.padEnd(64, '0'), authorityGenerationHash: authHash, symbol: 'NVDA', side: 'LONG', observedAt, expiresAt }))}
+          )`
+          const lateRec = makeV59Rec({
+            requestId: rJevLate,
+            receiptHash: 'b1e'.padEnd(64, '0'),
+            built: builtNvda,
+            startedAt,
+            completedAt: recCompletedAt,
+          })
+          lateRec.outcome.completion.jev.inference.completedAt = '2026-12-24T15:00:03.500Z'
+          yield* sql`INSERT INTO jev_evaluation_receipts VALUES (${rJevLate}, ${'b1e'.padEnd(64, '0')}, ${sql.json(lateRec)})`
+          yield* sql`INSERT INTO jev_evaluation_resolutions VALUES (${rJevLate}, ${'b1v'.padEnd(64, '0')}, ${sql.json({ status: 'RECORDED', receiptHash: 'b1e'.padEnd(64, '0') })})`
+          yield* sql`INSERT INTO jev_batch_plans VALUES (${'b1b'.padEnd(64, '0')}, ${cJevLate}, ${authHash}, ${'b1p'.padEnd(64, '0')}, ${sql.json({ expiresAt, candidates: [{ status: 'REQUESTED', symbol: 'NVDA', request: { requestId: rJevLate } }] })})`
+          yield* sql`INSERT INTO jev_batch_results VALUES (${'b1b'.padEnd(64, '0')}, ${'b1h'.padEnd(64, '0')}, ${sql.json({ completedAt: batchCompletedAt, candidates: [{ status: 'RESOLVED', symbol: 'NVDA', requestId: rJevLate, receipt: { receiptHash: 'b1e'.padEnd(64, '0') }, resolution: { status: 'RECORDED', receiptHash: 'b1e'.padEnd(64, '0') } }] })})`
+
+          // Missing batch membership (no jev_batch_plans row) & missing orderedIntentIds
+          const cNoBatch = 'b2c'.padEnd(64, '0')
+          const rNoBatch = 'b2r'.padEnd(64, '0')
+          yield* insertCycle(
+            cNoBatch,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b2d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cNoBatch,
+            decisionHash: 'b2d'.padEnd(64, '0'),
+            stratHash: 'b2s'.padEnd(64, '0'),
+            snapshotId: 'b2p'.padEnd(64, '0'),
+            batchId: null,
+            resultHash: null,
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: [],
+            requestIds: null,
+            equityPolicyHash: v59EquityPolicyHash,
+            targetPlanStatus: 'BLOCKED',
+          })
+          yield* sql`INSERT INTO jev_evaluation_requests VALUES (
+            ${rNoBatch}, ${cNoBatch}, ${authHash}, ${'b2p'.padEnd(64, '0')}, 'NVDA',
+            ${sql.json(makeV59Req({ requestId: rNoBatch, cycleId: cNoBatch, snapshotId: 'b2p'.padEnd(64, '0'), authorityGenerationHash: authHash, symbol: 'NVDA', side: 'LONG', observedAt, expiresAt }))}
+          )`
+          yield* sql`INSERT INTO jev_evaluation_receipts VALUES (${rNoBatch}, ${'b2e'.padEnd(64, '0')}, ${sql.json(makeV59Rec({ requestId: rNoBatch, receiptHash: 'b2e'.padEnd(64, '0'), built: builtNvda, startedAt, completedAt: recCompletedAt }))})`
+          yield* sql`INSERT INTO jev_evaluation_resolutions VALUES (${rNoBatch}, ${'b2v'.padEnd(64, '0')}, ${sql.json({ status: 'RECORDED', receiptHash: 'b2e'.padEnd(64, '0') })})`
+
+          const cNoOrd = 'b3c'.padEnd(64, '0')
+          const rNoOrd = 'b3r'.padEnd(64, '0')
+          const iNoOrd = 'b3i'.padEnd(64, '0')
+          yield* insertCycle(
+            cNoOrd,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b3d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cNoOrd,
+            decisionHash: 'b3d'.padEnd(64, '0'),
+            stratHash: 'b3s'.padEnd(64, '0'),
+            snapshotId: 'b3p'.padEnd(64, '0'),
+            batchId: 'b3b'.padEnd(64, '0'),
+            resultHash: 'b3h'.padEnd(64, '0'),
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: null,
+            requestIds: [rNoOrd],
+            equityPolicyHash: v59EquityPolicyHash,
+          })
+          yield* insertReqRecBatch({
+            cycleId: cNoOrd,
+            reqId: rNoOrd,
+            snapId: 'b3p'.padEnd(64, '0'),
+            recHash: 'b3e'.padEnd(64, '0'),
+            resHash: 'b3v'.padEnd(64, '0'),
+            batchId: 'b3b'.padEnd(64, '0'),
+            resultHash: 'b3h'.padEnd(64, '0'),
+            symbol: 'NVDA',
+            built: builtNvda,
+          })
+          yield* sql`INSERT INTO intents VALUES (${iNoOrd}, ${accountId}, 'CANARY_CID_NOORD', ${cNoOrd}, ${'b3s'.padEnd(64, '0')}, 'NVDA', 'BUY', 100000000000, 'TERMINAL', 'FILLED', '2026-12-24T15:00:04.200Z'::timestamptz, '2026-12-24T15:01:00.000Z'::timestamptz)`
+          yield* sql`INSERT INTO broker_events VALUES (${'b3f'.padEnd(64, '0')}, ${accountId}, '2026-12-24T15:01:00.000Z'::timestamptz)`
+          yield* sql`INSERT INTO fills VALUES (${'b3f'.padEnd(64, '0')}, ${accountId}, 'CANARY_FILL_NOORD', 'CANARY_BO_NOORD', 'CANARY_CID_NOORD', ${iNoOrd}, 'NVDA', 'BUY', 100000000000, 135000000000)`
+
+          // Unknown v59 policy identity
+          const cUnk = 'b4c'.padEnd(64, '0')
+          const rUnk = 'b4r'.padEnd(64, '0')
+          yield* insertCycle(
+            cUnk,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b4d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cUnk,
+            decisionHash: 'b4d'.padEnd(64, '0'),
+            stratHash: 'b4s'.padEnd(64, '0'),
+            snapshotId: 'b4p'.padEnd(64, '0'),
+            batchId: 'b4b'.padEnd(64, '0'),
+            resultHash: 'b4h'.padEnd(64, '0'),
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: [],
+            requestIds: [rUnk],
+            equityPolicyHash: '0'.repeat(64),
+            targetPlanStatus: 'BLOCKED',
+          })
+          yield* insertReqRecBatch({
+            cycleId: cUnk,
+            reqId: rUnk,
+            snapId: 'b4p'.padEnd(64, '0'),
+            recHash: 'b4e'.padEnd(64, '0'),
+            resHash: 'b4v'.padEnd(64, '0'),
+            batchId: 'b4b'.padEnd(64, '0'),
+            resultHash: 'b4h'.padEnd(64, '0'),
+            symbol: 'NVDA',
+            built: builtNvda,
+          })
+
+          // Omitted v59 request: full cycle omission & partial cycle omission
+          const cOmitFull = 'b5c'.padEnd(64, '0')
+          yield* insertCycle(
+            cOmitFull,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b5d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cOmitFull,
+            decisionHash: 'b5d'.padEnd(64, '0'),
+            stratHash: 'b5s'.padEnd(64, '0'),
+            snapshotId: 'b5p'.padEnd(64, '0'),
+            batchId: 'b5b'.padEnd(64, '0'),
+            resultHash: 'b5h'.padEnd(64, '0'),
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: [],
+            requestIds: ['b5r'.padEnd(64, '0')],
+            requestSymbols: ['NVDA'],
+            equityPolicyHash: v59EquityPolicyHash,
+          })
+
+          const cOmitPart = 'b6c'.padEnd(64, '0')
+          const rPresent = 'b61'.padEnd(64, '0')
+          const rOmitted = 'b62'.padEnd(64, '0')
+          yield* insertCycle(
+            cOmitPart,
+            accountId,
+            candidateJevProtocolV59Identity.protocolHash,
+            'COMPLETED',
+            null,
+            'b6d'.padEnd(64, '0'),
+          )
+          yield* insertDecision({
+            cycleId: cOmitPart,
+            decisionHash: 'b6d'.padEnd(64, '0'),
+            stratHash: 'b6s'.padEnd(64, '0'),
+            snapshotId: 'b6p'.padEnd(64, '0'),
+            batchId: 'b6b'.padEnd(64, '0'),
+            resultHash: 'b6h'.padEnd(64, '0'),
+            decidedAt: validDecidedAt,
+            selectedSymbols: ['NVDA'],
+            targetWeights: { NVDA: 0.25 },
+            orderedIntentIds: [],
+            requestIds: [rPresent, rOmitted],
+            requestSymbols: ['NVDA', 'QQQ'],
+            equityPolicyHash: v59EquityPolicyHash,
+            targetPlanStatus: 'BLOCKED',
+          })
+          yield* insertReqRecBatch({
+            cycleId: cOmitPart,
+            reqId: rPresent,
+            snapId: 'b6p'.padEnd(64, '0'),
+            recHash: 'b6e'.padEnd(64, '0'),
+            resHash: 'b6v'.padEnd(64, '0'),
+            batchId: 'b6b'.padEnd(64, '0'),
+            resultHash: 'b6h'.padEnd(64, '0'),
+            symbol: 'NVDA',
+            built: builtNvda,
+          })
+
           // Foreign account cycle must never appear.
           yield* insertCycle(
             'ff'.padEnd(64, '0'),
@@ -752,9 +1100,10 @@ postgresTest(
             pairingOutcome: 'INFERENCE_UNAVAILABLE',
             entryIntentId: null,
           })
-          // 5. Opposite-side intent.
+          // 5. Opposite-side intent on a PLANNED decision fails closed to EXECUTION_UNAVAILABLE.
           expect(byReq.get('15'.padEnd(64, '0'))).toMatchObject({
-            pairingOutcome: 'APPROVED_NOT_PLANNED',
+            executionOutcome: 'EXECUTION_UNAVAILABLE',
+            pairingOutcome: 'APPROVED_EXECUTION_UNAVAILABLE',
             entryIntentId: null,
           })
           // 6. Missing decision.
@@ -788,6 +1137,45 @@ postgresTest(
           // Foreign account excluded.
           expect(exported.rows.some((r) => r.cycleId === 'ff'.padEnd(64, '0'))).toBe(false)
 
+          // Verify extra real-PG settlement, causality, batch, policy, and omitted-request assertions.
+          for (const tc of extraCases) {
+            expect(byReq.get(`${tc.id}r`.padEnd(64, '0'))).toMatchObject({
+              executionOutcome: tc.expectExec,
+              pairingOutcome: tc.expectPair,
+            })
+          }
+          expect(byReq.get(rJevLate)).toMatchObject({
+            jevApprovalStatus: 'INFERENCE_UNAVAILABLE',
+            pairingOutcome: 'INFERENCE_UNAVAILABLE',
+          })
+          expect(byReq.get(rNoBatch)).toMatchObject({
+            jevApprovalStatus: 'INFERENCE_UNAVAILABLE',
+            pairingOutcome: 'INFERENCE_UNAVAILABLE',
+          })
+          expect(exported.rows.filter((r) => r.cycleId === cNoBatch)).toHaveLength(1)
+          expect(byReq.get(rNoOrd)).toMatchObject({
+            executionOutcome: 'EXECUTION_UNAVAILABLE',
+            pairingOutcome: 'APPROVED_EXECUTION_UNAVAILABLE',
+            entryIntentId: null,
+          })
+          expect(byReq.get(rUnk)).toMatchObject({
+            v59AdmissionMode: null,
+            jevApprovalStatus: 'UNKNOWN_POLICY',
+            pairingOutcome: 'UNKNOWN_POLICY',
+          })
+          expect(byReq.get('b5r'.padEnd(64, '0'))).toMatchObject({
+            recordKind: 'CYCLE_WITHOUT_REQUEST',
+            jevApprovalStatus: 'MISSING_REQUEST',
+            pairingOutcome: 'MISSING_REQUEST',
+          })
+          expect(byReq.get(rOmitted)).toMatchObject({
+            recordKind: 'CYCLE_WITHOUT_REQUEST',
+            symbol: 'QQQ',
+            jevApprovalStatus: 'MISSING_REQUEST',
+            pairingOutcome: 'MISSING_REQUEST',
+          })
+          expect(exported.coverage.executionCoverageComplete).toBe(false)
+
           // Privacy canary scan across rendered JSON and TSV.
           const json = renderJevReceiptObservabilityJson(exported)
           const tsv = renderJevReceiptObservabilityTsv(exported.rows)
@@ -800,6 +1188,7 @@ postgresTest(
             'CANARY_CID_OPP_1',
             'CANARY_CID_V58_ENTRY',
             'CANARY_CID_V58_EXIT',
+            'CANARY_CID_NOORD',
             'CANARY_BO_ENTRY_1',
             'CANARY_BO_EXIT_1',
             'CANARY_FILL_ENTRY_1',
@@ -808,6 +1197,195 @@ postgresTest(
             expect(json).not.toContain(canary)
             expect(tsv).not.toContain(canary)
           }
+        }),
+      ).pipe(
+        // @effect-diagnostics-next-line strictEffectProvide:off -- integration test owns PG layer
+        Effect.provide(
+          PostgresClientLive({
+            operationTimeoutMs: 30_000,
+            postgres: { url: Redacted.make(url.toString()), tls: false, caPath: '/unused' },
+          }).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+    )
+  },
+  30_000,
+)
+
+postgresTest(
+  'classifies 8 generated entry minutes with open ACKNOWLEDGED intents as APPROVED_PENDING_OR_OPEN and incomplete coverage until terminal settlement',
+  async () => {
+    const url = localPostgresTestUrl(baynTestPostgresUrl)
+    const schema = `receipt_obs_8m_${randomUUID().replaceAll('-', '')}`
+    url.searchParams.set('options', `-c search_path=${schema}`)
+    const accountId = 'CANARY_8M_ACCT_UUID'
+    const authHash = h('a')
+    const builtNvda = makeBuiltRequest('NVDA', 'LONG')
+    const session = '2026-12-24'
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          yield* sql.unsafe(`CREATE SCHEMA ${schema}`)
+          yield* Effect.addFinalizer(() => sql.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
+
+          yield* sql`CREATE TABLE autonomous_cycles (
+            cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
+            strategy_protocol_hash text, state text, terminal_reason text, decision_hash text,
+            created_at timestamptz, terminal_at timestamptz
+          )`
+          yield* sql`CREATE TABLE autonomous_cycle_shadow_decisions (
+            cycle_id text, decision_hash text, schema_version text, document jsonb, created_at timestamptz
+          )`
+          yield* sql`CREATE TABLE jev_evaluation_requests (
+            request_id text PRIMARY KEY, cycle_id text, authority_generation_hash text,
+            snapshot_id text, symbol text, payload jsonb
+          )`
+          yield* sql`CREATE TABLE jev_evaluation_receipts (request_id text PRIMARY KEY, receipt_hash text, payload jsonb)`
+          yield* sql`CREATE TABLE jev_evaluation_resolutions (request_id text PRIMARY KEY, resolution_hash text, payload jsonb)`
+          yield* sql`CREATE TABLE jev_batch_plans (
+            batch_id text PRIMARY KEY, cycle_id text, authority_generation_hash text, snapshot_id text, payload jsonb
+          )`
+          yield* sql`CREATE TABLE jev_batch_results (batch_id text PRIMARY KEY, result_hash text, payload jsonb)`
+          yield* sql`CREATE TABLE intraday_candidate_observations (
+            cycle_id text, observed_at timestamptz, payload jsonb
+          )`
+          yield* sql`CREATE TABLE intents (
+            intent_id text PRIMARY KEY, account_id text, client_order_id text, cycle_id text, decision_hash text,
+            symbol text, side text, quantity_atoms numeric, state text, terminal_outcome text,
+            created_at timestamptz, updated_at timestamptz
+          )`
+          yield* sql`CREATE TABLE fills (
+            event_id text PRIMARY KEY, account_id text, fill_id text, broker_order_id text, client_order_id text,
+            intent_id text, symbol text, side text, quantity_atoms numeric, price_atoms numeric
+          )`
+          yield* sql`CREATE TABLE broker_events (event_id text PRIMARY KEY, account_id text, occurred_at timestamptz)`
+
+          for (let m = 0; m < 8; m++) {
+            const tag = `0${m}`
+            const minute = String(32 + m).padStart(2, '0')
+            const observedAt = `2026-12-24T14:${minute}:02.000Z`
+            const startedAt = `2026-12-24T14:${minute}:02.500Z`
+            const recCompletedAt = `2026-12-24T14:${minute}:03.000Z`
+            const batchCompletedAt = `2026-12-24T14:${minute}:03.200Z`
+            const expiresAt = `2026-12-24T14:${minute}:12.000Z`
+            const decidedAt = `2026-12-24T14:${minute}:04.000Z`
+            const recordedAt = `2026-12-24T14:${minute}:04.100Z`
+            const planCreatedAt = m === 5 ? `2026-12-24T14:${minute}:03.500Z` : `2026-12-24T14:${minute}:04.200Z`
+            const updatedAt = m === 5 ? `2026-12-24T14:${minute}:04.100Z` : `2026-12-24T14:${minute}:04.200Z`
+            const cid = `${tag}c`.padEnd(64, '0')
+            const dhash = `${tag}d`.padEnd(64, '0')
+            const shash = `${tag}s`.padEnd(64, '0')
+            const rid = `${tag}r`.padEnd(64, '0')
+            const sid = `${tag}p`.padEnd(64, '0')
+            const bid = `${tag}b`.padEnd(64, '0')
+            const rhash = `${tag}h`.padEnd(64, '0')
+            const ehash = `${tag}e`.padEnd(64, '0')
+            const vhash = `${tag}v`.padEnd(64, '0')
+            const iid = `${tag}i`.padEnd(64, '0')
+
+            yield* sql`INSERT INTO autonomous_cycles VALUES (
+              ${cid}, ${accountId}, ${session}::date, 'jev', ${candidateJevProtocolV59Identity.protocolHash},
+              'ACTIVE', NULL, ${dhash}, ${observedAt}::timestamptz, NULL
+            )`
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES (
+              ${cid}, ${dhash}, 'bayn.paper-cycle-decision.v2',
+              ${sql.json({
+                bindings: { strategyDecisionHash: shash },
+                orderedIntentIds: [iid],
+                strategyDecision: {
+                  observedAt,
+                  decidedAt,
+                  snapshotId: sid,
+                  selectedSymbols: ['NVDA'],
+                  entryPlanRejections: {},
+                  targetWeights: { NVDA: 0.25 },
+                  evidence: {
+                    observation: {
+                      protocol: { schemaVersion: 'bayn.jev.protocol.v59', equityPolicyHash: v59EquityPolicyHash },
+                    },
+                    batchPlan: {
+                      batchId: bid,
+                      authorityGenerationHash: authHash,
+                      expiresAt,
+                      candidates: [{ status: 'REQUESTED', symbol: 'NVDA', request: { requestId: rid } }],
+                    },
+                    batchResult: { completedAt: batchCompletedAt, resultHash: rhash },
+                  },
+                },
+                targetPlan: { status: 'PLANNED', reason: null },
+              })},
+              ${recordedAt}::timestamptz
+            )`
+            yield* sql`INSERT INTO jev_evaluation_requests VALUES (
+              ${rid}, ${cid}, ${authHash}, ${sid}, 'NVDA',
+              ${sql.json(makeV59Req({ requestId: rid, cycleId: cid, snapshotId: sid, authorityGenerationHash: authHash, symbol: 'NVDA', side: 'LONG', observedAt, expiresAt }))}
+            )`
+            yield* sql`INSERT INTO jev_evaluation_receipts VALUES (
+              ${rid}, ${ehash},
+              ${sql.json(makeV59Rec({ requestId: rid, receiptHash: ehash, built: builtNvda, startedAt, completedAt: recCompletedAt }))}
+            )`
+            yield* sql`INSERT INTO jev_evaluation_resolutions VALUES (
+              ${rid}, ${vhash}, ${sql.json({ status: 'RECORDED', receiptHash: ehash })}
+            )`
+            yield* sql`INSERT INTO jev_batch_plans VALUES (
+              ${bid}, ${cid}, ${authHash}, ${sid},
+              ${sql.json({ expiresAt, candidates: [{ status: 'REQUESTED', symbol: 'NVDA', request: { requestId: rid } }] })}
+            )`
+            yield* sql`INSERT INTO jev_batch_results VALUES (
+              ${bid}, ${rhash},
+              ${sql.json({
+                completedAt: batchCompletedAt,
+                candidates: [
+                  {
+                    status: 'RESOLVED',
+                    symbol: 'NVDA',
+                    requestId: rid,
+                    receipt: { receiptHash: ehash },
+                    resolution: { status: 'RECORDED', receiptHash: ehash },
+                  },
+                ],
+              })}
+            )`
+            yield* sql`INSERT INTO intents VALUES (
+              ${iid}, ${accountId}, ${`CANARY_8M_CID_${tag}`}, ${cid}, ${shash}, 'NVDA', 'BUY',
+              100000000000, 'ACKNOWLEDGED', NULL, ${planCreatedAt}::timestamptz, ${updatedAt}::timestamptz
+            )`
+          }
+
+          // Phase 1: 8 open ACKNOWLEDGED intents -> 8 APPROVED_PENDING_OR_OPEN, ZERO APPROVED_UNFILLED, coverage incomplete.
+          const openExport = yield* readJevReceiptObservabilityExport(sql, accountId, session)
+          expect(openExport.rows).toHaveLength(8)
+          expect(openExport.rows.every((r) => r.executionOutcome === 'PENDING_OR_OPEN')).toBe(true)
+          expect(openExport.rows.every((r) => r.pairingOutcome === 'APPROVED_PENDING_OR_OPEN')).toBe(true)
+          expect(openExport.coverage.pairingOutcomeCounts['APPROVED_UNFILLED'] ?? 0).toBe(0)
+          expect(openExport.coverage.executionCoverageComplete).toBe(false)
+
+          // Phase 2: settle 5 as terminal CANCELED/EXPIRED (unfilled) + 3 as terminal FILLED (post-decision fills; m=5 has Plan.createdAt < decidedAt).
+          for (let m = 0; m < 8; m++) {
+            const tag = `0${m}`
+            const minute = String(32 + m).padStart(2, '0')
+            const iid = `${tag}i`.padEnd(64, '0')
+            if (m < 5) {
+              const termOutcome = m % 2 === 0 ? 'CANCELED' : 'EXPIRED'
+              yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = ${termOutcome}, updated_at = ${`2026-12-24T14:${minute}:20.000Z`}::timestamptz WHERE intent_id = ${iid}`
+            } else {
+              const fillAt = `2026-12-24T14:${minute}:05.000Z`
+              const ev = `${tag}f`.padEnd(64, '0')
+              yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'FILLED', updated_at = ${fillAt}::timestamptz WHERE intent_id = ${iid}`
+              yield* sql`INSERT INTO broker_events VALUES (${ev}, ${accountId}, ${fillAt}::timestamptz)`
+              yield* sql`INSERT INTO fills VALUES (${ev}, ${accountId}, ${`CANARY_8M_FILL_${tag}`}, ${`CANARY_8M_BO_${tag}`}, ${`CANARY_8M_CID_${tag}`}, ${iid}, 'NVDA', 'BUY', 100000000000, 135000000000)`
+            }
+          }
+
+          const settledExport = yield* readJevReceiptObservabilityExport(sql, accountId, session)
+          expect(settledExport.rows).toHaveLength(8)
+          expect(settledExport.coverage.pairingOutcomeCounts).toEqual({
+            APPROVED_UNFILLED: 5,
+            APPROVED_FILLED: 3,
+          })
+          expect(settledExport.coverage.executionCoverageComplete).toBe(true)
         }),
       ).pipe(
         // @effect-diagnostics-next-line strictEffectProvide:off -- integration test owns PG layer

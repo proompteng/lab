@@ -1,7 +1,11 @@
 import { Result, Schema } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
+import { IntentState, TerminalOutcome } from '@/src/execution/contracts'
+import { TargetPlanStatus } from '@/src/target-planner/model'
 import { canonicalHashV1Result } from '@/src/hash'
+import { JevCandidateResultStatus } from '@/src/jev/batch'
+import { JevOutcome } from '@/src/jev/evidence'
 import {
   jevBehaviorHash,
   jevDocumentsByVersion,
@@ -9,13 +13,15 @@ import {
   retainedRollingV59Document,
   retainedVetoV59Document,
 } from '@/src/jev/protocol'
+import { isJevProtocolV58 } from '@/src/jev/protocol-features'
+import { JEV_PROTOCOL_VERSIONS } from '@/src/jev/protocol-registry'
 import {
   morningV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
   retainedVetoV59EquityPolicyHash,
-  usesXenonVetoes,
   v59EquityPolicyHash,
 } from '@/src/jev/protocol-schema'
+import { JevResolutionStatus } from '@/src/jev/resolution'
 import { XenonV59CandidateNumericalContextSchema } from '@/src/jev/v59-xenon-candidate-request'
 import {
   evaluateV59XenonJevFilter,
@@ -49,11 +55,13 @@ export type JevApprovalStatus =
   | 'APPROVED'
   | 'VETOED'
   | 'MISSING_RECEIPT'
+  | 'MISSING_REQUEST'
   | 'INFERENCE_UNAVAILABLE'
   | 'MISSING_DECISION'
   | 'DECISION_UNAVAILABLE'
   | 'UNBOUND_TO_DECISION'
   | 'OUTSIDE_VALIDITY_WINDOW'
+  | 'UNKNOWN_POLICY'
   | 'EXCLUDED_PRE_INFERENCE'
   | 'DETERMINISTIC_NO_INFERENCE'
   | 'LEGACY_UNSCORED'
@@ -82,7 +90,9 @@ export type ExecutionOutcome =
 export type PairingOutcome =
   | 'MISSING_DECISION'
   | 'MISSING_RECEIPT'
+  | 'MISSING_REQUEST'
   | 'INFERENCE_UNAVAILABLE'
+  | 'UNKNOWN_POLICY'
   | 'EXCLUDED_PRE_INFERENCE'
   | 'UNBOUND_SNAPSHOT'
   | 'INVALID_DECISION_WINDOW'
@@ -92,9 +102,13 @@ export type PairingOutcome =
   | 'APPROVED_DEFERRED_OTHER_LEG'
   | 'APPROVED_NOT_PLANNED'
   | 'APPROVED_FILLED'
+  | 'APPROVED_PARTIALLY_FILLED'
+  | 'APPROVED_PENDING_OR_OPEN'
   | 'APPROVED_UNFILLED'
   | 'APPROVED_EXECUTION_UNAVAILABLE'
   | 'DETERMINISTIC_FILLED'
+  | 'DETERMINISTIC_PARTIALLY_FILLED'
+  | 'DETERMINISTIC_PENDING_OR_OPEN'
   | 'DETERMINISTIC_UNFILLED'
   | 'DETERMINISTIC_NOT_PLANNED'
   | 'DETERMINISTIC_EXECUTION_UNAVAILABLE'
@@ -129,6 +143,11 @@ export interface BatchContextInput {
   readonly candidateReceiptHash?: string | null | undefined
 }
 
+export interface BatchRequestedCandidate {
+  readonly symbol: string
+  readonly requestId: string
+}
+
 export interface DecisionContextInput {
   readonly schemaVersion?: string | null | undefined
   readonly decisionHash?: string | null | undefined
@@ -146,6 +165,7 @@ export interface DecisionContextInput {
   readonly exitPolicyPlans?: Readonly<Record<string, unknown>> | null | undefined
   readonly orderedIntentIds?: readonly string[] | null | undefined
   readonly batchRequestIds?: readonly string[] | null | undefined
+  readonly batchRequestedCandidates?: readonly BatchRequestedCandidate[] | null | undefined
   readonly targetPlanStatus?: string | null | undefined
   readonly targetPlanReason?: string | null | undefined
   readonly batchId?: string | null | undefined
@@ -165,11 +185,13 @@ export interface ExecutionContextInput {
   readonly entryIntentUpdatedAt?: string | null | undefined
   readonly entryPlannedQuantityAtoms?: string | null | undefined
   readonly entryFillCount?: number | null | undefined
+  readonly entryBrokerEventFillCount?: number | null | undefined
   readonly entryFilledQuantityAtoms?: string | null | undefined
   readonly entryFillNotionalQtyPriceSum?: string | null | undefined
   readonly entryFillVwapPriceAtoms?: string | null | undefined
   readonly firstFillAt?: string | null | undefined
   readonly lastFillAt?: string | null | undefined
+  readonly ambiguousExecution?: boolean | undefined
 }
 
 export interface V59CandidateAttribution {
@@ -265,6 +287,7 @@ export interface CoverageRowInput {
   readonly receiptHash: string | null
   readonly jevStatus: string | null
   readonly decisionPresent: boolean | null
+  readonly decisionSelected?: boolean | null | undefined
   readonly executionOutcome: ExecutionOutcome
   readonly pairingOutcome: PairingOutcome
   readonly jevApprovalStatus: JevApprovalStatus
@@ -365,18 +388,42 @@ export const resolveV59AdmissionMode = (
   protocolSchemaVersion: string | null,
   equityPolicyHash: string | null,
 ): V59AdmissionMode | null => {
-  if (protocolSchemaVersion !== 'bayn.jev.protocol.v59') return null
-  const identity =
-    equityPolicyHash === null
-      ? { schemaVersion: protocolSchemaVersion }
-      : { schemaVersion: protocolSchemaVersion, equityPolicyHash }
-  return usesXenonVetoes(identity) ? 'VETO_ONLY' : 'CONVICTION'
+  const profile = classifyV59PolicyProfile(protocolSchemaVersion, equityPolicyHash)
+  switch (profile) {
+    case 'MORNING_CONVICTION':
+    case 'ROLLING_CONVICTION':
+      return 'CONVICTION'
+    case 'ROLLING_VETO_ONLY':
+    case 'RECONCILED_BASKET_VETO_ONLY':
+      return 'VETO_ONLY'
+    case 'UNKNOWN_V59_POLICY':
+    case null:
+      return null
+  }
 }
 
 interface CanonicalProtocolEntry {
   readonly protocolSchemaVersion: string
   readonly equityPolicyHash: string | null
 }
+
+const retainedPreV38ProtocolVersions = Array.from({ length: 14 }, (_, i) => `bayn.jev.protocol.v${24 + i}`)
+
+const knownProtocolVersions: ReadonlySet<string> = new Set([
+  ...JEV_PROTOCOL_VERSIONS,
+  ...Object.keys(jevDocumentsByVersion),
+  ...retainedPreV38ProtocolVersions,
+])
+
+const canonicalEquityHashByVersion: ReadonlyMap<string, string | null> = (() => {
+  const map = new Map<string, string | null>()
+  for (const [version, doc] of Object.entries(jevDocumentsByVersion)) {
+    const equityPolicyHash =
+      'equityPolicyHash' in doc && typeof doc.equityPolicyHash === 'string' ? doc.equityPolicyHash : null
+    map.set(version, equityPolicyHash)
+  }
+  return map
+})()
 
 const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtocolEntry> => {
   const map = new Map<string, CanonicalProtocolEntry>()
@@ -407,24 +454,72 @@ export const resolveProtocolIdentity = (input: {
   readonly protocolSchemaVersion?: string | null | undefined
   readonly equityPolicyHash?: string | null | undefined
   readonly strategyProtocolHash?: string | null | undefined
+  readonly decisionProtocolSchemaVersion?: string | null | undefined
+  readonly decisionEquityPolicyHash?: string | null | undefined
 }): {
   readonly protocolSchemaVersion: string | null
   readonly equityPolicyHash: string | null
   readonly v59PolicyProfile: V59PolicyProfile | null
   readonly v59AdmissionMode: V59AdmissionMode | null
+  readonly policyIdentityKnown: boolean
 } => {
   const lookup =
-    input.strategyProtocolHash != null ? protocolIdentityByStrategyHash.get(input.strategyProtocolHash) : undefined
-  const protocolSchemaVersion = asNonEmptyString(input.protocolSchemaVersion) ?? lookup?.protocolSchemaVersion ?? null
+    input.strategyProtocolHash != null && input.strategyProtocolHash.length > 0
+      ? protocolIdentityByStrategyHash.get(input.strategyProtocolHash)
+      : undefined
+  const explicitVersion = asNonEmptyString(input.protocolSchemaVersion)
+  const decisionVersion = asNonEmptyString(input.decisionProtocolSchemaVersion)
+  const protocolSchemaVersion = explicitVersion ?? decisionVersion ?? lookup?.protocolSchemaVersion ?? null
   const explicitEquityHash = asNonEmptyString(input.equityPolicyHash)
+  const decisionEquityHash = asNonEmptyString(input.decisionEquityPolicyHash)
   const equityPolicyHash =
     explicitEquityHash ??
+    decisionEquityHash ??
     (lookup !== undefined && lookup.protocolSchemaVersion === protocolSchemaVersion ? lookup.equityPolicyHash : null)
+  const v59PolicyProfile = classifyV59PolicyProfile(protocolSchemaVersion, equityPolicyHash)
+
+  let policyIdentityKnown = true
+  if (protocolSchemaVersion === null || !knownProtocolVersions.has(protocolSchemaVersion)) {
+    policyIdentityKnown = false
+  } else if (protocolSchemaVersion === 'bayn.jev.protocol.v59' && v59PolicyProfile === 'UNKNOWN_V59_POLICY') {
+    policyIdentityKnown = false
+  } else if (explicitVersion !== null && decisionVersion !== null && explicitVersion !== decisionVersion) {
+    policyIdentityKnown = false
+  } else if (explicitEquityHash !== null && decisionEquityHash !== null && explicitEquityHash !== decisionEquityHash) {
+    policyIdentityKnown = false
+  } else if (asNonEmptyString(input.strategyProtocolHash) !== null) {
+    const inDocuments = Object.hasOwn(jevDocumentsByVersion, protocolSchemaVersion)
+    if (inDocuments && lookup === undefined) {
+      policyIdentityKnown = false
+    } else if (lookup !== undefined) {
+      if (lookup.protocolSchemaVersion !== protocolSchemaVersion) {
+        policyIdentityKnown = false
+      } else if (
+        (explicitEquityHash !== null && lookup.equityPolicyHash !== explicitEquityHash) ||
+        (decisionEquityHash !== null && lookup.equityPolicyHash !== decisionEquityHash)
+      ) {
+        policyIdentityKnown = false
+      }
+    }
+  } else if (
+    protocolSchemaVersion !== 'bayn.jev.protocol.v59' &&
+    Object.hasOwn(jevDocumentsByVersion, protocolSchemaVersion)
+  ) {
+    const expectedEquityHash = canonicalEquityHashByVersion.get(protocolSchemaVersion) ?? null
+    if (
+      (explicitEquityHash !== null && explicitEquityHash !== expectedEquityHash) ||
+      (decisionEquityHash !== null && decisionEquityHash !== expectedEquityHash)
+    ) {
+      policyIdentityKnown = false
+    }
+  }
+
   return {
     protocolSchemaVersion,
     equityPolicyHash,
-    v59PolicyProfile: classifyV59PolicyProfile(protocolSchemaVersion, equityPolicyHash),
-    v59AdmissionMode: resolveV59AdmissionMode(protocolSchemaVersion, equityPolicyHash),
+    v59PolicyProfile,
+    v59AdmissionMode: policyIdentityKnown ? resolveV59AdmissionMode(protocolSchemaVersion, equityPolicyHash) : null,
+    policyIdentityKnown,
   }
 }
 
@@ -520,19 +615,28 @@ export const extractV59CandidateAttribution = (
   }
 }
 
-const isClockOrdered = (
+const isRequiredClockOrdered = (
   startAt: string | null | undefined,
   endAt: string | null | undefined,
   strict = false,
 ): boolean => {
-  if (startAt == null || endAt == null) return true
+  if (startAt == null || endAt == null) return false
   const startMs = parseUtcMillis(startAt)
   const endMs = parseUtcMillis(endAt)
   if (startMs === undefined || endMs === undefined) return false
   return strict ? startMs < endMs : startMs <= endMs
 }
 
-/** Enforces src/jev/evidence.ts, src/jev/resolution.ts, and src/jev/batch.ts usability rules. */
+const isOptionalClockOrdered = (
+  startAt: string | null | undefined,
+  endAt: string | null | undefined,
+  strict = false,
+): boolean => {
+  if (startAt == null || endAt == null) return true
+  return isRequiredClockOrdered(startAt, endAt, strict)
+}
+
+/** Enforces src/jev/evidence.ts, src/jev/entry-inference-evidence.ts, src/jev/resolution.ts, and src/jev/batch.ts usability rules. */
 export const assessInferenceUsability = (input: {
   readonly requestId: string
   readonly observedAt: string | null
@@ -542,6 +646,7 @@ export const assessInferenceUsability = (input: {
   readonly receiptHash: string | null
   readonly receiptOutcomeStatus: string | null
   readonly dispositionStatus: string | null
+  readonly handoffSchemaVersion?: string | null | undefined
   readonly jevStatus: string | null
   readonly receiptStartedAt: string | null
   readonly receiptCompletedAt: string | null
@@ -551,67 +656,102 @@ export const assessInferenceUsability = (input: {
   readonly jevCompletedAt: string | null
   readonly resolution: ResolutionContextInput | undefined
   readonly batch: BatchContextInput | undefined
+  readonly requireBatch?: boolean | undefined
 }): InferenceUsability => {
   if (!input.hasReceiptPayload) return 'MISSING_RECEIPT'
   if (
-    input.receiptOutcomeStatus !== 'COMPLETED' ||
+    input.receiptOutcomeStatus !== JevOutcome.Completed ||
     input.dispositionStatus !== 'READY' ||
     input.jevStatus !== 'RECEIVED'
   ) {
     return 'INFERENCE_UNAVAILABLE'
   }
-  if (input.receiptRequestId !== null && input.requestId !== '' && input.receiptRequestId !== input.requestId) {
+  if (input.requestId !== '' && input.receiptRequestId !== input.requestId) {
     return 'INFERENCE_UNAVAILABLE'
   }
   if (
-    !isClockOrdered(input.observedAt, input.receiptStartedAt) ||
-    !isClockOrdered(input.receiptStartedAt, input.receiptCompletedAt) ||
-    !isClockOrdered(input.jevStartedAt, input.jevCompletedAt) ||
-    !isClockOrdered(input.completionCompletedAt, input.receiptCompletedAt) ||
-    !isClockOrdered(input.receiptStartedAt, input.handoffRecordedAt) ||
-    !isClockOrdered(input.receiptCompletedAt, input.requestExpiresAt, true)
+    !isRequiredClockOrdered(input.observedAt, input.receiptStartedAt) ||
+    !isRequiredClockOrdered(input.receiptStartedAt, input.receiptCompletedAt) ||
+    !isRequiredClockOrdered(input.receiptStartedAt, input.jevStartedAt) ||
+    !isRequiredClockOrdered(input.jevStartedAt, input.jevCompletedAt) ||
+    !isRequiredClockOrdered(input.jevCompletedAt, input.completionCompletedAt) ||
+    !isRequiredClockOrdered(input.completionCompletedAt, input.receiptCompletedAt) ||
+    !isRequiredClockOrdered(input.jevCompletedAt, input.receiptCompletedAt)
   ) {
     return 'INFERENCE_UNAVAILABLE'
   }
-  if (input.resolution !== undefined) {
-    if (input.resolution.status !== 'RECORDED') return 'INFERENCE_UNAVAILABLE'
+  if (input.handoffSchemaVersion === 'bayn.entry-handoff.v6' && input.handoffRecordedAt == null) {
+    return 'INFERENCE_UNAVAILABLE'
+  }
+  if (input.handoffRecordedAt != null) {
     if (
-      input.resolution.receiptHash != null &&
-      input.receiptHash !== null &&
-      input.resolution.receiptHash !== input.receiptHash
+      !isRequiredClockOrdered(input.observedAt, input.handoffRecordedAt) ||
+      !isRequiredClockOrdered(input.receiptStartedAt, input.handoffRecordedAt) ||
+      !isRequiredClockOrdered(input.handoffRecordedAt, input.jevStartedAt) ||
+      !isRequiredClockOrdered(input.handoffRecordedAt, input.completionCompletedAt)
     ) {
       return 'INFERENCE_UNAVAILABLE'
     }
   }
-  if (input.batch !== undefined) {
-    if (input.batch.candidateStatus != null && input.batch.candidateStatus !== 'RESOLVED') {
+  if (input.requestExpiresAt != null) {
+    if (
+      !isRequiredClockOrdered(input.observedAt, input.requestExpiresAt, true) ||
+      !isRequiredClockOrdered(input.receiptCompletedAt, input.requestExpiresAt, true) ||
+      !isRequiredClockOrdered(input.jevCompletedAt, input.requestExpiresAt, true)
+    ) {
       return 'INFERENCE_UNAVAILABLE'
     }
-    if (input.batch.candidateResolutionStatus != null && input.batch.candidateResolutionStatus !== 'RECORDED') {
+  }
+  if (input.resolution !== undefined) {
+    if (input.resolution.status !== JevResolutionStatus.Recorded) return 'INFERENCE_UNAVAILABLE'
+    if (
+      input.resolution.receiptHash == null ||
+      (input.receiptHash !== null && input.resolution.receiptHash !== input.receiptHash)
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+  }
+  const mustCheckBatch = input.batch !== undefined || input.requireBatch === true
+  if (mustCheckBatch) {
+    const batch = input.batch
+    if (
+      batch === undefined ||
+      asNonEmptyString(batch.batchId) === null ||
+      asNonEmptyString(batch.resultHash) === null ||
+      asNonEmptyString(batch.completedAt) === null ||
+      asNonEmptyString(batch.expiresAt) === null
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (input.requestExpiresAt == null || batch.expiresAt !== input.requestExpiresAt) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (batch.candidateStatus !== JevCandidateResultStatus.Resolved) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (batch.candidateResolutionStatus !== JevResolutionStatus.Recorded) {
       return 'INFERENCE_UNAVAILABLE'
     }
     if (
-      input.batch.candidateReceiptHash != null &&
-      input.receiptHash !== null &&
-      input.batch.candidateReceiptHash !== input.receiptHash
+      batch.candidateReceiptHash == null ||
+      (input.receiptHash !== null && batch.candidateReceiptHash !== input.receiptHash)
     ) {
       return 'INFERENCE_UNAVAILABLE'
     }
     if (
-      input.batch.candidateResolutionReceiptHash != null &&
-      input.receiptHash !== null &&
-      input.batch.candidateResolutionReceiptHash !== input.receiptHash
+      batch.candidateResolutionReceiptHash == null ||
+      (input.receiptHash !== null && batch.candidateResolutionReceiptHash !== input.receiptHash)
     ) {
       return 'INFERENCE_UNAVAILABLE'
     }
-    if (input.batch.completedAt != null) {
-      if (
-        !isClockOrdered(input.observedAt, input.batch.completedAt) ||
-        !isClockOrdered(input.receiptCompletedAt, input.batch.completedAt) ||
-        !isClockOrdered(input.batch.completedAt, input.batch.expiresAt, true)
-      ) {
-        return 'INFERENCE_UNAVAILABLE'
-      }
+    if (
+      !isRequiredClockOrdered(input.observedAt, batch.completedAt) ||
+      !isRequiredClockOrdered(input.receiptCompletedAt, batch.completedAt) ||
+      !isRequiredClockOrdered(input.jevCompletedAt, batch.completedAt) ||
+      !isRequiredClockOrdered(batch.completedAt, batch.expiresAt, true) ||
+      !isRequiredClockOrdered(batch.completedAt, input.requestExpiresAt, true)
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
     }
   }
   return 'USABLE'
@@ -630,37 +770,45 @@ export const assessDecisionBinding = (input: {
   readonly decision: DecisionContextInput
 }): DecisionBindingStatus => {
   const { batch, decision } = input
-  if (decision.batchId != null || batch?.batchId != null) {
-    if (decision.batchId == null || batch?.batchId == null || batch.batchId !== decision.batchId) {
-      return 'UNBOUND_BATCH'
-    }
-  }
   if (
-    decision.batchResultHash != null &&
-    (batch?.resultHash == null || batch.resultHash !== decision.batchResultHash)
-  ) {
-    return 'UNBOUND_BATCH'
-  }
-  if (decision.snapshotId != null && (input.snapshotId === null || input.snapshotId !== decision.snapshotId)) {
-    return 'UNBOUND_BATCH'
-  }
-  if (
-    decision.authorityGenerationHash != null &&
-    (input.authorityGenerationHash === null || input.authorityGenerationHash !== decision.authorityGenerationHash)
+    asNonEmptyString(batch?.batchId) === null ||
+    asNonEmptyString(decision.batchId) === null ||
+    batch!.batchId !== decision.batchId
   ) {
     return 'UNBOUND_BATCH'
   }
   if (
-    decision.observedAt != null &&
-    input.observedAt !== null &&
-    input.observedAt !== '' &&
+    asNonEmptyString(batch?.resultHash) === null ||
+    asNonEmptyString(decision.batchResultHash) === null ||
+    batch!.resultHash !== decision.batchResultHash
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    asNonEmptyString(input.snapshotId) === null ||
+    asNonEmptyString(decision.snapshotId) === null ||
+    input.snapshotId !== decision.snapshotId
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    asNonEmptyString(input.authorityGenerationHash) === null ||
+    asNonEmptyString(decision.authorityGenerationHash) === null ||
+    input.authorityGenerationHash !== decision.authorityGenerationHash
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    asNonEmptyString(input.observedAt) === null ||
+    asNonEmptyString(decision.observedAt) === null ||
     input.observedAt !== decision.observedAt
   ) {
     return 'UNBOUND_BATCH'
   }
   if (
-    decision.batchRequestIds != null &&
-    (input.requestId === '' || !decision.batchRequestIds.includes(input.requestId))
+    !Array.isArray(decision.batchRequestIds) ||
+    input.requestId === '' ||
+    !decision.batchRequestIds.includes(input.requestId)
   ) {
     return 'UNBOUND_BATCH'
   }
@@ -668,28 +816,41 @@ export const assessDecisionBinding = (input: {
   const decidedAtMs = decision.decidedAt != null ? parseUtcMillis(decision.decidedAt) : undefined
   if (decidedAtMs === undefined) return 'INVALID_DECISION_WINDOW'
 
+  if (
+    batch?.completedAt != null &&
+    decision.batchCompletedAt != null &&
+    batch.completedAt !== decision.batchCompletedAt
+  ) {
+    return 'INVALID_DECISION_WINDOW'
+  }
   const effectiveBatchCompletedAt = batch?.completedAt ?? decision.batchCompletedAt ?? null
-  if (batch?.batchId != null || decision.batchId != null) {
-    if (effectiveBatchCompletedAt === null || parseUtcMillis(effectiveBatchCompletedAt) === undefined) {
-      return 'INVALID_DECISION_WINDOW'
-    }
+  if (effectiveBatchCompletedAt === null || parseUtcMillis(effectiveBatchCompletedAt) === undefined) {
+    return 'INVALID_DECISION_WINDOW'
   }
 
   if (
-    !isClockOrdered(input.observedAt, decision.decidedAt) ||
-    !isClockOrdered(input.receiptCompletedAt, decision.decidedAt) ||
-    !isClockOrdered(input.jevCompletedAt, decision.decidedAt) ||
-    !isClockOrdered(effectiveBatchCompletedAt, decision.decidedAt)
+    !isRequiredClockOrdered(input.observedAt, decision.decidedAt) ||
+    !isOptionalClockOrdered(input.receiptCompletedAt, decision.decidedAt) ||
+    !isOptionalClockOrdered(input.jevCompletedAt, decision.decidedAt) ||
+    !isRequiredClockOrdered(effectiveBatchCompletedAt, decision.decidedAt)
   ) {
     return 'INVALID_DECISION_WINDOW'
   }
 
-  for (const expiresAt of [input.requestExpiresAt, batch?.expiresAt ?? null, decision.batchExpiresAt ?? null]) {
-    if (expiresAt === null) continue
-    const expiresAtMs = parseUtcMillis(expiresAt)
-    if (expiresAtMs === undefined || decidedAtMs >= expiresAtMs) {
+  const expiryCandidates = [input.requestExpiresAt, batch?.expiresAt ?? null, decision.batchExpiresAt ?? null].filter(
+    (value): value is string => value !== null,
+  )
+  if (expiryCandidates.length === 0) return 'INVALID_DECISION_WINDOW'
+  for (const expiresAt of expiryCandidates) {
+    if (!isRequiredClockOrdered(decision.decidedAt, expiresAt, true)) {
       return 'INVALID_DECISION_WINDOW'
     }
+    if (decision.recordedAt != null && !isRequiredClockOrdered(decision.recordedAt, expiresAt, true)) {
+      return 'INVALID_DECISION_WINDOW'
+    }
+  }
+  if (decision.recordedAt != null && !isRequiredClockOrdered(decision.decidedAt, decision.recordedAt)) {
+    return 'INVALID_DECISION_WINDOW'
   }
 
   return 'BOUND'
@@ -790,42 +951,130 @@ const emptyExecutionFields = (executionOutcome: ExecutionOutcome) => ({
   executionOutcome,
 })
 
-const classifyExecutionOutcome = (exec: ExecutionContextInput | undefined) => {
-  if (exec === undefined) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+const isIntentState = (value: string | null | undefined): value is IntentState =>
+  value != null && (Object.values(IntentState) as readonly string[]).includes(value)
+
+const isTerminalOutcome = (value: string | null | undefined): value is TerminalOutcome =>
+  value != null && (Object.values(TerminalOutcome) as readonly string[]).includes(value)
+
+const isNonNegativeBigIntString = (value: string | null | undefined): value is string =>
+  value != null && /^(?:0|[1-9][0-9]*)$/.test(value)
+
+const isPositiveBigIntString = (value: string | null | undefined): value is string =>
+  value != null && /^[1-9][0-9]*$/.test(value)
+
+const verifyAndClassifyExecution = (input: {
+  readonly exec: ExecutionContextInput | undefined
+  readonly symbol: string
+  readonly strategyDecisionHash: string | null
+  readonly expectedEntrySide: 'BUY' | 'SELL' | null
+  readonly orderedIntentIds: readonly string[] | null | undefined
+  readonly targetPlanStatus: string | null | undefined
+  readonly decidedAt: string | null | undefined
+  readonly decisionRecordedAt: string | null | undefined
+}) => {
+  const { exec } = input
+  if (exec === undefined || exec.ambiguousExecution === true) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  if (!Array.isArray(input.orderedIntentIds)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+
   const entryIntentId = exec.entryIntentId ?? null
-  if (entryIntentId === null) return emptyExecutionFields('NO_INTENT')
+  if (entryIntentId === null) {
+    return (input.targetPlanStatus === TargetPlanStatus.Blocked ||
+      input.targetPlanStatus === TargetPlanStatus.NoTrade) &&
+      input.orderedIntentIds.length === 0
+      ? emptyExecutionFields('NO_INTENT')
+      : emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  }
 
-  const entryPlannedQuantityAtoms = exec.entryPlannedQuantityAtoms ?? null
-  const entryFilledQuantityAtoms = exec.entryFilledQuantityAtoms ?? null
-  const entryFillCount = exec.entryFillCount ?? null
-  const plannedQty =
-    entryPlannedQuantityAtoms !== null && asBigIntString(entryPlannedQuantityAtoms) !== null
-      ? BigInt(entryPlannedQuantityAtoms)
-      : 0n
-  const filledQty =
-    entryFilledQuantityAtoms !== null && asBigIntString(entryFilledQuantityAtoms) !== null
-      ? BigInt(entryFilledQuantityAtoms)
-      : 0n
+  // Step B: intent identity binding.
+  if (
+    input.strategyDecisionHash === null ||
+    exec.entryIntentDecisionHash !== input.strategyDecisionHash ||
+    exec.entryIntentSymbol !== input.symbol ||
+    input.expectedEntrySide === null ||
+    exec.entryIntentSide !== input.expectedEntrySide ||
+    !input.orderedIntentIds.includes(entryIntentId)
+  ) {
+    return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  }
+
+  // Step C: intent state & terminal outcome validity (IntentSchema contract).
+  // Note: Plan.createdAt (entryIntentCreatedAt) can precede decision; execution fills cannot.
+  const state = exec.entryIntentState ?? null
   const outcome = exec.entryIntentTerminalOutcome ?? null
+  if (!isIntentState(state)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  if (outcome !== null && !isTerminalOutcome(outcome)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  if ((state === IntentState.Terminal) !== (outcome !== null)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  if (
+    exec.entryIntentCreatedAt != null &&
+    exec.entryIntentUpdatedAt != null &&
+    !isRequiredClockOrdered(exec.entryIntentCreatedAt, exec.entryIntentUpdatedAt)
+  ) {
+    return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  }
 
-  let executionOutcome: ExecutionOutcome
-  if (filledQty > 0n || (entryFillCount !== null && entryFillCount > 0)) {
-    executionOutcome = plannedQty > 0n && filledQty < plannedQty && outcome !== 'FILLED' ? 'PARTIALLY_FILLED' : 'FILLED'
-  } else if (outcome === 'CANCELED') {
-    executionOutcome = 'UNFILLED_CANCELED'
-  } else if (outcome === 'EXPIRED') {
-    executionOutcome = 'UNFILLED_EXPIRED'
-  } else if (outcome === 'REJECTED') {
-    executionOutcome = 'UNFILLED_REJECTED'
-  } else if (outcome === 'BLOCKED') {
-    executionOutcome = 'UNFILLED_BLOCKED'
+  // Step D: fill quantity, count & causality reconciliation (OrderSchema contract).
+  const entryPlannedQuantityAtoms = exec.entryPlannedQuantityAtoms ?? null
+  if (!isPositiveBigIntString(entryPlannedQuantityAtoms)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  const plannedQty = BigInt(entryPlannedQuantityAtoms)
+
+  const entryFillCount = exec.entryFillCount ?? null
+  if (entryFillCount === null || !Number.isSafeInteger(entryFillCount) || entryFillCount < 0) {
+    return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  }
+  if (exec.entryBrokerEventFillCount != null && exec.entryBrokerEventFillCount !== entryFillCount) {
+    return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  }
+
+  const rawFilled = exec.entryFilledQuantityAtoms ?? (entryFillCount === 0 ? '0' : null)
+  if (!isNonNegativeBigIntString(rawFilled)) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  const entryFilledQuantityAtoms = rawFilled
+  const filledQty = BigInt(entryFilledQuantityAtoms)
+
+  if (entryFillCount > 0 !== filledQty > 0n) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  if (filledQty > plannedQty) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+
+  const firstFillAt = exec.firstFillAt ?? null
+  const lastFillAt = exec.lastFillAt ?? null
+  if (entryFillCount === 0) {
+    if (firstFillAt !== null || lastFillAt !== null) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
   } else {
+    if (
+      firstFillAt === null ||
+      lastFillAt === null ||
+      !isRequiredClockOrdered(firstFillAt, lastFillAt) ||
+      !isRequiredClockOrdered(input.decidedAt, firstFillAt) ||
+      (input.decisionRecordedAt != null && !isRequiredClockOrdered(input.decisionRecordedAt, firstFillAt))
+    ) {
+      return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+    }
+  }
+
+  // Step E: outcome classification.
+  let executionOutcome: ExecutionOutcome
+  if (state !== IntentState.Terminal) {
     executionOutcome = 'PENDING_OR_OPEN'
+  } else if (outcome === TerminalOutcome.Filled) {
+    if (entryFillCount === 0 || filledQty !== plannedQty) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+    executionOutcome = 'FILLED'
+  } else if (outcome === TerminalOutcome.Canceled || outcome === TerminalOutcome.Expired) {
+    if (filledQty === 0n) {
+      executionOutcome = outcome === TerminalOutcome.Canceled ? 'UNFILLED_CANCELED' : 'UNFILLED_EXPIRED'
+    } else if (filledQty < plannedQty) {
+      executionOutcome = 'PARTIALLY_FILLED'
+    } else {
+      return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+    }
+  } else if (outcome === TerminalOutcome.Rejected || outcome === TerminalOutcome.Blocked) {
+    if (filledQty !== 0n) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+    executionOutcome = outcome === TerminalOutcome.Rejected ? 'UNFILLED_REJECTED' : 'UNFILLED_BLOCKED'
+  } else {
+    return emptyExecutionFields('EXECUTION_UNAVAILABLE')
   }
 
   return {
     entryIntentId,
-    entryIntentState: exec.entryIntentState ?? null,
+    entryIntentState: state,
     entryIntentTerminalOutcome: outcome,
     entryPlannedQuantityAtoms,
     entryFilledQuantityAtoms,
@@ -835,39 +1084,24 @@ const classifyExecutionOutcome = (exec: ExecutionContextInput | undefined) => {
       exec.entryFillNotionalQtyPriceSum ?? null,
       exec.entryFillVwapPriceAtoms ?? null,
     ),
-    firstFillAt: exec.firstFillAt ?? null,
-    lastFillAt: exec.lastFillAt ?? null,
+    firstFillAt,
+    lastFillAt,
     executionOutcome,
   }
-}
-
-const isValidEntryExecution = (input: {
-  readonly exec: ExecutionContextInput
-  readonly symbol: string
-  readonly strategyDecisionHash: string | null
-  readonly expectedEntrySide: 'BUY' | 'SELL' | null
-  readonly orderedIntentIds: readonly string[] | null | undefined
-}): boolean => {
-  const { exec } = input
-  if (exec.entryIntentId == null) return true
-  if (input.strategyDecisionHash === null || exec.entryIntentDecisionHash !== input.strategyDecisionHash) return false
-  if (exec.entryIntentSymbol != null && exec.entryIntentSymbol !== input.symbol) return false
-  if (input.expectedEntrySide !== null && exec.entryIntentSide !== input.expectedEntrySide) return false
-  if (input.orderedIntentIds != null && !input.orderedIntentIds.includes(exec.entryIntentId)) return false
-  return true
 }
 
 const pairSelectedOutcome = (
   executionOutcome: ExecutionOutcome,
   prefix: 'APPROVED' | 'DETERMINISTIC',
 ): PairingOutcome => {
-  if (executionOutcome === 'FILLED' || executionOutcome === 'PARTIALLY_FILLED') return `${prefix}_FILLED`
+  if (executionOutcome === 'FILLED') return `${prefix}_FILLED`
+  if (executionOutcome === 'PARTIALLY_FILLED') return `${prefix}_PARTIALLY_FILLED`
+  if (executionOutcome === 'PENDING_OR_OPEN') return `${prefix}_PENDING_OR_OPEN`
   if (
     executionOutcome === 'UNFILLED_CANCELED' ||
     executionOutcome === 'UNFILLED_EXPIRED' ||
     executionOutcome === 'UNFILLED_REJECTED' ||
-    executionOutcome === 'UNFILLED_BLOCKED' ||
-    executionOutcome === 'PENDING_OR_OPEN'
+    executionOutcome === 'UNFILLED_BLOCKED'
   ) {
     return `${prefix}_UNFILLED`
   }
@@ -883,6 +1117,8 @@ export const derivePairedDecisionAndExecution = (input: {
   readonly requestExpiresAt?: string | null | undefined
   readonly receiptCompletedAt?: string | null | undefined
   readonly jevCompletedAt?: string | null | undefined
+  readonly protocolSchemaVersion?: string | null | undefined
+  readonly policyIdentityKnown?: boolean | undefined
   readonly symbol: string
   readonly recordKind: ReceiptObservabilityRecordKind
   readonly inferenceUsability: InferenceUsability
@@ -905,6 +1141,28 @@ export const derivePairedDecisionAndExecution = (input: {
         ? cycleDecisionHash !== null
         : null
 
+  if (input.policyIdentityKnown === false) {
+    return {
+      cycleState,
+      cycleTerminalReason,
+      decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+      decisionHash: baseDecisionHash,
+      strategyDecisionHash: baseStrategyDecisionHash,
+      decisionRecordedAt: input.decision?.recordedAt ?? null,
+      decidedAt: input.decision?.decidedAt ?? null,
+      decisionPresent,
+      decisionSelected: null,
+      decisionRejectionReason: null,
+      decisionSelectionStatus: decisionPresent === false ? 'MISSING_DECISION' : 'DECISION_UNAVAILABLE',
+      targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+      targetPlanReason: input.decision?.targetPlanReason ?? null,
+      proposalId: null,
+      ...emptyExecutionFields('EXECUTION_UNAVAILABLE'),
+      jevApprovalStatus: 'UNKNOWN_POLICY',
+      pairingOutcome: 'UNKNOWN_POLICY',
+    }
+  }
+
   const candidateOrderSide = expectedOrderSideForCandidate(input.v59CandidateSide)
   const targetWeight =
     input.symbol.length > 0 && input.decision?.targetWeights != null
@@ -920,30 +1178,42 @@ export const derivePairedDecisionAndExecution = (input: {
     if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') return 'EXCLUDED_PRE_INFERENCE'
     if (input.inferenceUsability === 'MISSING_RECEIPT') return 'MISSING_RECEIPT'
     if (input.inferenceUsability === 'INFERENCE_UNAVAILABLE') return 'INFERENCE_UNAVAILABLE'
-    if (input.v59Filter !== null) return input.v59Filter.admitted === true ? 'APPROVED' : 'VETOED'
+    if (input.v59Filter !== null) {
+      if (input.v59Filter.status !== 'EVALUATED' || input.v59Filter.rejectionReason === 'FAIL_CLOSED_API_ERROR') {
+        return 'INFERENCE_UNAVAILABLE'
+      }
+      return input.v59Filter.admitted === true ? 'APPROVED' : 'VETOED'
+    }
     return 'LEGACY_UNSCORED'
   })()
 
-  // Handle CYCLE_WITHOUT_REQUEST separately (including v58 deterministic selections).
+  // Handle CYCLE_WITHOUT_REQUEST separately (including v58 deterministic selections and omitted required requests).
   if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') {
     const selectedSymbols = input.decision?.selectedSymbols ?? null
-    const isDeterministicSelection =
+    const symbolSelected =
       decisionPresent === true &&
       input.symbol.length > 0 &&
       selectedSymbols !== null &&
       selectedSymbols.includes(input.symbol)
+    const isDeterministicV58 =
+      decisionPresent === true &&
+      input.protocolSchemaVersion != null &&
+      isJevProtocolV58({ schemaVersion: input.protocolSchemaVersion }) &&
+      Array.isArray(input.decision?.batchRequestIds) &&
+      input.decision.batchRequestIds.length === 0
+    const isDeterministicSelection = isDeterministicV58 && symbolSelected
 
     if (isDeterministicSelection) {
-      const execValid =
-        input.execution !== undefined &&
-        isValidEntryExecution({
-          exec: input.execution,
-          symbol: input.symbol,
-          strategyDecisionHash: baseStrategyDecisionHash,
-          expectedEntrySide,
-          orderedIntentIds: input.decision?.orderedIntentIds,
-        })
-      const execFields = classifyExecutionOutcome(execValid ? input.execution : undefined)
+      const execFields = verifyAndClassifyExecution({
+        exec: input.execution,
+        symbol: input.symbol,
+        strategyDecisionHash: baseStrategyDecisionHash,
+        expectedEntrySide,
+        orderedIntentIds: input.decision?.orderedIntentIds,
+        targetPlanStatus: input.decision?.targetPlanStatus,
+        decidedAt: input.decision?.decidedAt,
+        decisionRecordedAt: input.decision?.recordedAt,
+      })
       return {
         cycleState,
         cycleTerminalReason,
@@ -962,6 +1232,35 @@ export const derivePairedDecisionAndExecution = (input: {
         ...execFields,
         jevApprovalStatus: 'DETERMINISTIC_NO_INFERENCE',
         pairingOutcome: pairSelectedOutcome(execFields.executionOutcome, 'DETERMINISTIC'),
+      }
+    }
+
+    const isOmittedRequiredRequest =
+      decisionPresent === true &&
+      !isDeterministicV58 &&
+      (asNonEmptyString(input.requestId) !== null ||
+        symbolSelected ||
+        (input.decision?.batchRequestIds?.length ?? 0) > 0)
+
+    if (isOmittedRequiredRequest) {
+      return {
+        cycleState,
+        cycleTerminalReason,
+        decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+        decisionHash: baseDecisionHash,
+        strategyDecisionHash: baseStrategyDecisionHash,
+        decisionRecordedAt: input.decision?.recordedAt ?? null,
+        decidedAt: input.decision?.decidedAt ?? null,
+        decisionPresent,
+        decisionSelected: symbolSelected,
+        decisionRejectionReason: null,
+        decisionSelectionStatus: symbolSelected ? 'SELECTED' : 'DEFERRED_OR_UNSELECTED',
+        targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+        targetPlanReason: input.decision?.targetPlanReason ?? null,
+        proposalId: null,
+        ...emptyExecutionFields('EXECUTION_UNAVAILABLE'),
+        jevApprovalStatus: 'MISSING_REQUEST',
+        pairingOutcome: 'MISSING_REQUEST',
       }
     }
 
@@ -1114,7 +1413,7 @@ export const derivePairedDecisionAndExecution = (input: {
   // Only attach execution when inference is usable and this exact candidate was selected by the bound decision.
   const canAttachExecution =
     decisionSelected === true && (baseInferenceStatus === 'APPROVED' || baseInferenceStatus === 'LEGACY_UNSCORED')
-  let execFields: ReturnType<typeof classifyExecutionOutcome>
+  let execFields: ReturnType<typeof verifyAndClassifyExecution>
   if (!canAttachExecution) {
     execFields = emptyExecutionFields(
       decisionPresent === false ||
@@ -1125,16 +1424,16 @@ export const derivePairedDecisionAndExecution = (input: {
         : 'NO_INTENT',
     )
   } else {
-    const execValid =
-      input.execution !== undefined &&
-      isValidEntryExecution({
-        exec: input.execution,
-        symbol: input.symbol,
-        strategyDecisionHash: baseStrategyDecisionHash,
-        expectedEntrySide,
-        orderedIntentIds: input.decision?.orderedIntentIds,
-      })
-    execFields = classifyExecutionOutcome(execValid ? input.execution : undefined)
+    execFields = verifyAndClassifyExecution({
+      exec: input.execution,
+      symbol: input.symbol,
+      strategyDecisionHash: baseStrategyDecisionHash,
+      expectedEntrySide,
+      orderedIntentIds: input.decision?.orderedIntentIds,
+      targetPlanStatus: input.decision?.targetPlanStatus,
+      decidedAt: input.decision?.decidedAt,
+      decisionRecordedAt: input.decision?.recordedAt,
+    })
   }
 
   // Never emit APPROVED when the decision is missing or unavailable.
@@ -1238,10 +1537,20 @@ export const summarizeJevReceiptObservabilityCoverage = (
       if (row.decisionPresent === true) cyclesWithDecision.add(row.cycleId)
       else if (row.decisionPresent === false) cyclesWithMissingDecision.add(row.cycleId)
     }
-    if (row.decisionPresent === null) unknownDecisionCount += 1
+    if (
+      row.decisionPresent === null ||
+      row.pairingOutcome === 'UNKNOWN_POLICY' ||
+      row.pairingOutcome === 'MISSING_REQUEST'
+    ) {
+      unknownDecisionCount += 1
+    }
     if (
       row.pairingOutcome === 'APPROVED_EXECUTION_UNAVAILABLE' ||
-      row.pairingOutcome === 'DETERMINISTIC_EXECUTION_UNAVAILABLE'
+      row.pairingOutcome === 'DETERMINISTIC_EXECUTION_UNAVAILABLE' ||
+      row.pairingOutcome === 'APPROVED_PENDING_OR_OPEN' ||
+      row.pairingOutcome === 'DETERMINISTIC_PENDING_OR_OPEN' ||
+      (row.pairingOutcome === 'MISSING_REQUEST' && row.decisionSelected === true) ||
+      (row.pairingOutcome === 'UNKNOWN_POLICY' && row.decisionPresent !== false)
     ) {
       unknownExecutionForSelectedCount += 1
     }
