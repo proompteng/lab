@@ -568,6 +568,7 @@ def test_end_to_end_synthetic_study_determinism_and_schema() -> None:
                 trades_5s=t5,
                 quotes_1s={},
                 trades_1s={},
+                has_5s_feed=(d_idx >= 22),
             )
         )
 
@@ -1277,3 +1278,194 @@ def test_regression_study_future_quote_10900_and_missing_exit_valuation() -> Non
     )
     assert p_trunc["missingValuationOrders"] == len(filled_trunc)
     assert p_trunc["equityReferenceUsd"] == 93_005.28
+
+
+def _make_study_test_sessions(*, hft_date: str = "2026-11-16", n_days: int = 21) -> list[SessionData]:
+    sessions: list[SessionData] = []
+    for d_idx in range(n_days):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < n_days - 1 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            px = 100.0 + s_idx * 5.0
+            if d_idx == n_days - 1:
+                px *= 1.005
+            drift = 0.0012 if d_idx == n_days - 1 else 0.0002 * (1 if s_idx % 2 == 0 else -1)
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if 150 <= m <= 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.0004 * (m - 150))
+                elif m > 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.012 + 0.0002 * (m - 180))
+                else:
+                    p_m = px * (1.0 + drift * (m + 1))
+                sb[m] = Bar1m(
+                    open=round(p_m * 0.9998, 4),
+                    high=round(p_m * 1.0020, 4),
+                    low=round(p_m * 0.9980, 4),
+                    close=round(p_m, 4),
+                    volume=50_000.0,
+                )
+            bars[sym] = sb
+        sessions.append(
+            SessionData(
+                date_str,
+                1_760_000_000 + d_idx * 86_400,
+                390,
+                bars,
+                {},
+                {},
+                {},
+                {},
+                has_5s_feed=False,
+            )
+        )
+    return sessions
+
+
+def test_regression_run_full_study_future_quote_10900_preserves_earlier_fills() -> None:
+    """run_full_study must select HFT dates ex-ante so adding NVDA@10900 never wipes earlier fills."""
+    target_date = "2026-12-04"
+    sessions_base = _make_study_test_sessions(hft_date=target_date)
+    last = sessions_base[-1]
+    nvda_px = last.bars["NVDA"][180].close
+    q_fut = {
+        "NVDA": {
+            10900: QuoteBucket5s(
+                10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+            )
+        }
+    }
+    sessions_fut_false = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, last.bars, q_fut, {}, {}, {}, has_5s_feed=False),
+    ]
+    sessions_fut_none = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, last.bars, q_fut, {}, {}, {}, has_5s_feed=None),
+    ]
+    kwargs: dict[str, Any] = dict(
+        receipt_audit={"totalRows": 0, "jev116ReceiptCount": 0, "equityReceivedByModel": {}},
+        props_by_date={},
+        receipt_extras={},
+        cal_diagnostics=None,
+        cal_models_by_date={},
+        manifest_digests={"synth": {"MANIFEST.json": "0" * 64}},
+        commit_sha="c" * 40,
+        pr_number=17629,
+        pr_merged=False,
+    )
+    m_base, p_base = run_full_study(iex_sessions=sessions_base, **kwargs)
+    m_false, p_false = run_full_study(iex_sessions=sessions_fut_false, **kwargs)
+    m_none, p_none = run_full_study(iex_sessions=sessions_fut_none, **kwargs)
+
+    assert m_base["hftFeedSelection"] == "EX_ANTE"
+    assert m_base["hftDatesCount"] == 0
+    assert m_base == m_false == m_none
+    assert p_base == p_false == p_none
+    # Earlier fills on target_date must remain intact across all three runs.
+    ev_none, _ = generate_xenon_candidate_events(
+        sessions_fut_none, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    assert sum(1 for e in ev_none if e.bundle_filled) > 0
+
+
+def test_regression_study_truncated_and_1share_exit_propagate_missing_valuation() -> None:
+    """Truncation after m=182 and 1-share exit bars must propagate missing valuation end to end."""
+    target_date = "2026-11-17"
+    sessions_base = _make_study_test_sessions(hft_date=target_date)
+    last = sessions_base[-1]
+
+    # Case 1: truncate all post-entry bars after m=182.
+    bars_t182 = {sym: {m: b for m, b in sb.items() if m <= 182} for sym, sb in last.bars.items()}
+    sess_t182 = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, bars_t182, {}, {}, {}, {}, has_5s_feed=False),
+    ]
+    ev_t182, _ = generate_xenon_candidate_events(
+        sess_t182, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    m180_filled = [e for e in ev_t182 if e.decision_minute == 180 and e.bundle_filled]
+    assert len(m180_filled) > 0
+    assert all(
+        e.bundle_valuation_missing and e.bundle_pnl_usd is None and e.bundle_exit_minute is None for e in m180_filled
+    )
+
+    # Propagate through _evaluate_basket_policy_panel and run_full_study.
+    p_t182 = _evaluate_basket_policy_panel(
+        ev_t182,
+        [target_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={target_date: sess_t182[-1]},
+        hft_dates=frozenset(),
+    )
+    assert p_t182["missingValuationOrders"] >= len(m180_filled)
+
+    # Include a matching receipt so _split_metrics reports missingValuation > 0.
+    sample = m180_filled[0]
+    dsign: Literal[-1, 1] = 1 if sample.order.side == "LONG" else -1
+    fake_prop = JevProposalRecord(
+        proposal_id="p_miss_1",
+        session_date=target_date,
+        decision_minute=179.0,
+        entry_minute=180,
+        symbol=sample.order.symbol,
+        cluster="SEMICONDUCTORS",
+        direction=dsign,
+        setup="SUPPORT_RECOVERY",
+        model_version="jev-1.14.0",
+        entry_proxy_usd=sample.order.ref_price,
+        stop_price_usd=sample.order.ref_price * 0.985,
+        target_price_usd=sample.order.ref_price * 1.0225,
+        stop_bps=150.0,
+        target_bps=225.0,
+        raw_rr=1.5,
+        spread_bps=1.5,
+        setup_noul=0.80,
+        stop_noul=0.80,
+        target_obstructed_noul=0.10,
+        p_min2=0.80,
+        prior_bar_volume=10_000.0,
+        dir_gap_bps=10.0,
+        qqq_align_bps=15.0,
+        pm_align_bps=5.0,
+        pm_range_bps=50.0,
+        pm_volume=25_000.0,
+        pm_break=1,
+        passes_v53_structural=True,
+        joint_confirm_sum=1.60,
+        stop_above_half=True,
+    )
+    m_study, p_study = run_full_study(
+        iex_sessions=sess_t182,
+        receipt_audit={"totalRows": 1, "jev116ReceiptCount": 0, "equityReceivedByModel": {}},
+        props_by_date={target_date: [fake_prop]},
+        receipt_extras={"p_miss_1": (0.1, "TREND")},
+        cal_diagnostics=None,
+        cal_models_by_date={},
+        manifest_digests={"synth": {"MANIFEST.json": "0" * 64}},
+        commit_sha="c" * 40,
+        pr_number=17629,
+        pr_merged=False,
+    )
+    assert m_study["missingValuationCounts"]["34dBundleMissing"] >= len(m180_filled)
+    assert '"missingValuation": 1' in p_study
+
+    # Case 2: 1-share m=329 with no later bars cannot liquidate multi-share P2_MID positions.
+    bars_1sh = {
+        sym: {m: (Bar1m(b.open, b.high, b.low, b.close, 1.0) if m == 329 else b) for m, b in sb.items() if m <= 329}
+        for sym, sb in last.bars.items()
+    }
+    sess_1sh = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, bars_1sh, {}, {}, {}, {}, has_5s_feed=False),
+    ]
+    ev_1sh, _ = generate_xenon_candidate_events(
+        sess_1sh, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    m180_1sh = [e for e in ev_1sh if e.decision_minute == 180 and e.bundle_filled]
+    assert len(m180_1sh) > 0
+    assert all(
+        e.bundle_valuation_missing and e.bundle_pnl_usd is None and e.bundle_exit_minute is None for e in m180_1sh
+    )

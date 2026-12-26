@@ -34,6 +34,7 @@ from bayn_research.jev.xenon_execution_parity import (
     _simulate_limit_fill_1m,
     _simulate_limit_fill_5s,
     _simulate_position_exit,
+    _simulate_scheduled_flatten_exit,
     build_v59_blueprint,
     evaluate_atomic_bundle_gate,
     evaluate_hft_ofi_gate,
@@ -44,6 +45,7 @@ from bayn_research.jev.xenon_execution_parity import (
     evaluate_v7_tail_certification,
     plan_xenon_protective_bracket,
     quantize_alpaca_limit_price_micros,
+    resolve_ex_ante_hft_dates,
     run_full_audit,
     run_true_excluded_symbol_loso,
     run_xenon_replay,
@@ -147,6 +149,7 @@ def _make_synthetic_sessions(
                 trades_5s=t5,
                 quotes_1s={},
                 trades_1s={},
+                has_5s_feed=(include_5s and d_idx >= 20),
             )
         )
     return sessions
@@ -1592,7 +1595,8 @@ def test_regression_printed_volume_bounds_fills_5s_and_1m() -> None:
     ok_p, px_p, fs_p, sh_p = _simulate_limit_fill_5s(
         t_multi, side="LONG", submit_s=120, limit_micros=100_000_000, horizon_s=15, requested_shares=199
     )
-    exp_vwap = (40 * 99_900_000 + 60 * 100_000_000 + 99 * 99_800_000 + 199 // 2) // 199
+    # Bucket 125 has 2 trades spanning [99.95, 100.05] with vwap 100.00 -> 30/60 shares eligible <= 100.00.
+    exp_vwap = (40 * 99_900_000 + 30 * 100_000_000 + 129 * 99_800_000 + 199 // 2) // 199
     assert (ok_p, px_p, fs_p, sh_p) == (True, exp_vwap, 130, 199)
 
     # 1m: vol=0 -> unfilled; vol=1 -> fills 1 share (not 199); partial accumulation across bars
@@ -1730,3 +1734,295 @@ def test_regression_stop_gap_and_missing_exit_valuation() -> None:
             safety_tp_price=115.0,
             max_hold_minutes=119,
         ) == (None, "MISSING_EXIT_VALUATION", None)
+
+
+def test_regression_ex_ante_hft_dates_ignores_future_quote_10900_in_run_full_audit() -> None:
+    """Injecting only a future quote (NVDA@10900) must never reclassify a session into HFT-5s."""
+    base_sessions = _make_synthetic_sessions(n_days=28, bid_size=100, ask_size=100, include_5s=False)
+    target = base_sessions[23]
+    nvda_px = target.bars["NVDA"][180].close
+    fut_quote = {
+        "NVDA": {
+            10900: QuoteBucket5s(
+                10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+            )
+        }
+    }
+    # Both explicit has_5s_feed=False and undeclared has_5s_feed=None must ignore post-open 10900.
+    sess_false = SessionData(
+        target.date, target.open_epoch_s, target.total_minutes, target.bars, fut_quote, {}, {}, {}, has_5s_feed=False
+    )
+    sess_none = SessionData(
+        target.date, target.open_epoch_s, target.total_minutes, target.bars, fut_quote, {}, {}, {}, has_5s_feed=None
+    )
+    assert resolve_ex_ante_hft_dates([sess_false]) == frozenset()
+    assert resolve_ex_ante_hft_dates([sess_none]) == frozenset()
+
+    # Negative controls: explicit has_5s_feed=True or a pre-decision completed bucket [0, 5) DO classify as HFT.
+    sess_true = SessionData(
+        target.date, target.open_epoch_s, target.total_minutes, target.bars, fut_quote, {}, {}, {}, has_5s_feed=True
+    )
+    q_open = {
+        "NVDA": {
+            0: QuoteBucket5s(
+                0, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+            )
+        }
+    }
+    sess_open = SessionData(
+        target.date, target.open_epoch_s, target.total_minutes, target.bars, q_open, {}, {}, {}, has_5s_feed=None
+    )
+    assert resolve_ex_ante_hft_dates([sess_true]) == frozenset({target.date})
+    assert resolve_ex_ante_hft_dates([sess_open]) == frozenset({target.date})
+
+    # Verify run_full_audit honors ex-ante feed selection and is invariant to future-only 10900.
+    sessions_hft = _make_synthetic_sessions(n_days=28, bid_size=100, ask_size=100, include_5s=True)
+    extra = sessions_hft[19]
+    extra_px = extra.bars["NVDA"][180].close
+    extra_fut = SessionData(
+        extra.date,
+        extra.open_epoch_s,
+        extra.total_minutes,
+        extra.bars,
+        {
+            "NVDA": {
+                10900: QuoteBucket5s(
+                    10900,
+                    usd_to_micros(extra_px - 0.02),
+                    usd_to_micros(extra_px + 0.02),
+                    500,
+                    500,
+                    500.0,
+                    500.0,
+                    2.0,
+                    0,
+                )
+            }
+        },
+        {},
+        {},
+        {},
+        has_5s_feed=None,
+    )
+    sessions_hft_fut = [*sessions_hft[:19], extra_fut, *sessions_hft[20:]]
+    audit_kwargs = dict(
+        sip_sessions=sessions_hft,
+        telemetry={"limitFillDurationSec": {"count": 1, "p50": 1.0, "p90": 1.0, "p95": 1.0, "max": 1.0}},
+        manifest_digests={"synth": {"MANIFEST.json": "0" * 64}},
+        commit_sha="b" * 40,
+        pr_number=17629,
+        pr_merged=False,
+    )
+    m_base, p_base = run_full_audit(iex_sessions=sessions_hft, **audit_kwargs)
+    m_fut, p_fut = run_full_audit(iex_sessions=sessions_hft_fut, **audit_kwargs)
+    assert m_base["hftFeedSelection"] == "EX_ANTE"
+    assert m_base["hftDatesCount"] == m_fut["hftDatesCount"] == 8
+    assert m_base == m_fut
+    assert p_base == p_fut
+
+
+def test_regression_truncated_exit_bars_never_book_stale_earlier_close() -> None:
+    """Truncated tape after m=182 must return MISSING_EXIT_VALUATION and block promotion gates."""
+    bars_t182 = {
+        181: Bar1m(154.26, 154.40, 154.135, 154.36, 20_493.0),
+        182: Bar1m(154.37, 154.58, 154.29, 154.46, 26_060.0),
+    }
+    s_t182 = SessionData("2026-11-17", 1_760_000_000, 390, {"NVDA": bars_t182}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_t182,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=181,
+        entry_price=154.152412,
+        stop_price=151.99,
+        stop_limit_price=151.68,
+        safety_tp_price=None,
+        max_hold_minutes=204,
+        exit_override_minute=329,
+        shares=153,
+    ) == (None, "MISSING_EXIT_VALUATION", None)
+
+    # Propagate through run_xenon_replay -> evaluate_v7_tail_certification -> evaluate_promotion_gate.
+    sessions = _make_synthetic_sessions(n_days=21, bid_size=1_000, ask_size=1_000, include_5s=False)
+    last = sessions[-1]
+    trunc_bars = {sym: {m: b for m, b in sb.items() if m <= 182} for sym, sb in last.bars.items()}
+    sess_trunc = [
+        *sessions[:-1],
+        SessionData(last.date, last.open_epoch_s, last.total_minutes, trunc_bars, {}, {}, {}, {}, has_5s_feed=False),
+    ]
+    cfg = ExecConfig(name="THEO", collar_mode="theoretical", grace_minutes=3)
+    rep_full = run_xenon_replay(
+        sessions[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions[:20], use_5s_quotes=False
+    )
+    rep_trunc = run_xenon_replay(
+        sess_trunc[20:], cfg, panel_name="SYNTH", warmup_sessions=sess_trunc[:20], use_5s_quotes=False
+    )
+    assert rep_full.unvalued_filled_orders == 0
+    assert rep_trunc.unvalued_filled_orders > 0
+
+    fake_loso = {
+        "allComplete": True,
+        "symbolsTested": len(V52_CANDIDATE_SYMBOLS),
+        "minDailyUsd": 100.0,
+        "medianDailyUsd": 100.0,
+        "maxDailyUsd": 100.0,
+        "worstSymbol": "NVDA",
+        "bestSymbol": "AMD",
+        "allPositive": True,
+    }
+    gap_stats = {
+        "live1mBarGapsCount": 0,
+        "live1mBarGapP95Bps": 0.0,
+        "live1mBarGapP99Bps": 0.0,
+        "live1mBarGapP999Bps": 0.0,
+        "live1mBarGapMaxBps": 0.0,
+    }
+    v7 = evaluate_v7_tail_certification(rep_trunc, rep_full, fake_loso, fake_loso, gap_stats, n_bootstrap=200, seed=1)
+    assert v7["gates"]["allReplaysComplete"] is False
+
+    verdict, fails = evaluate_promotion_gate(rep_full, rep_trunc)
+    assert verdict == "NO_PROMOTION"
+    assert any("unvalued_filled_orders=" in f for f in fails)
+
+
+def test_regression_exit_volume_bounds_liquidation_and_spills_or_marks_missing() -> None:
+    """Exit bars must cap fills by printed volume, spill forward only, or report MISSING_EXIT_VALUATION."""
+    # 1-share m=329 with no later bars cannot liquidate 153 shares.
+    bars_1sh_end = {
+        182: Bar1m(154.37, 154.58, 154.29, 154.46, 26_060.0),
+        329: Bar1m(152.66, 152.88, 152.66, 152.88, 1.0),
+    }
+    s_1sh_end = SessionData("2026-11-17", 1_760_000_000, 390, {"NVDA": bars_1sh_end}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_1sh_end,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=181,
+        entry_price=154.15,
+        stop_price=151.99,
+        stop_limit_price=151.68,
+        safety_tp_price=None,
+        max_hold_minutes=204,
+        exit_override_minute=329,
+        shares=153,
+    ) == (None, "MISSING_EXIT_VALUATION", None)
+
+    # 1-share m=329 followed by liquid m=330 spills 152 shares forward to m=330 open.
+    bars_1sh_spill = {
+        182: Bar1m(154.37, 154.58, 154.29, 154.46, 26_060.0),
+        329: Bar1m(152.66, 152.88, 152.66, 152.88, 1.0),
+        330: Bar1m(153.50, 153.60, 153.40, 153.55, 500.0),
+    }
+    s_1sh_spill = SessionData("2026-11-17", 1_760_000_000, 390, {"NVDA": bars_1sh_spill}, {}, {}, {}, {})
+    px_sp, r_sp, m_sp = _simulate_position_exit(
+        s_1sh_spill,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=181,
+        entry_price=154.15,
+        stop_price=151.99,
+        stop_limit_price=151.68,
+        safety_tp_price=None,
+        max_hold_minutes=204,
+        exit_override_minute=329,
+        shares=153,
+    )
+    assert r_sp == "PHASE_EXIT" and m_sp == 330
+    assert px_sp is not None and abs(px_sp - ((1 * 152.88 + 152 * 153.50) / 153.0)) < 1e-9
+
+    # Missing max_exit_m=121 exits causally forward at m=122 open (never backwards to m=120).
+    bars_gap_121 = {
+        120: Bar1m(431.51, 431.51, 431.51, 431.51, 153.0),
+        122: Bar1m(431.11, 431.57, 431.11, 431.57, 359.0),
+    }
+    s_gap_121 = SessionData("2026-12-09", 1_760_000_000, 390, {"SMH": bars_gap_121}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_gap_121,
+        symbol="SMH",
+        side="LONG",
+        entry_minute=2,
+        entry_price=431.00,
+        stop_price=420.00,
+        stop_limit_price=419.00,
+        safety_tp_price=None,
+        max_hold_minutes=119,
+        shares=48,
+    ) == (431.11, "TIME_EXIT", 122)
+
+    # 1-share STOP_LIMIT bar cannot liquidate 153 shares; without later volume stays missing.
+    bars_1sh_stop = {3: Bar1m(99.0, 99.5, 98.0, 98.4, 1.0)}
+    s_1sh_stop = SessionData("2026-11-17", 1_760_000_000, 390, {"NVDA": bars_1sh_stop}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_1sh_stop,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=2,
+        entry_price=100.0,
+        stop_price=98.50,
+        stop_limit_price=98.30,
+        safety_tp_price=None,
+        max_hold_minutes=119,
+        shares=153,
+    ) == (None, "MISSING_EXIT_VALUATION", None)
+
+    # 1-share scheduled F3_W1B_DROP flatten at m=29 with no later bars returns (None, None).
+    s_w1b_1sh = SessionData(
+        "2026-11-17", 1_760_000_000, 390, {"NVDA": {29: Bar1m(150.0, 150.2, 149.9, 150.1, 1.0)}}, {}, {}, {}, {}
+    )
+    assert _simulate_scheduled_flatten_exit(s_w1b_1sh, symbol="NVDA", start_minute=29, shares=153) == (None, None)
+
+
+def test_regression_mixed_price_5s_bucket_bounds_eligible_volume() -> None:
+    """Mixed-price 5s buckets must bound shares strictly using exact 2-trade split / Markov bound."""
+    # Exact SMH 2026-11-30 v57_trade5 bucket: 2 trades, 80 shares (40 @ 449.24, 40 @ 449.56), vwap 449.40.
+    tb_smh = TradeBucket5s(
+        bucket_start_s=170,
+        trade_count=2,
+        open_micros=usd_to_micros(449.56),
+        high_micros=usd_to_micros(449.56),
+        low_micros=usd_to_micros(449.24),
+        close_micros=usd_to_micros(449.24),
+        volume=80,
+        vwap_micros=usd_to_micros(449.40),
+        uptick_vol=40,
+        downtick_vol=40,
+    )
+    assert _simulate_limit_fill_5s(
+        {170: tb_smh}, side="LONG", submit_s=170, limit_micros=usd_to_micros(449.25), horizon_s=15, requested_shares=48
+    ) == (True, usd_to_micros(449.25), 170, 40)
+    assert _simulate_limit_fill_5s(
+        {170: tb_smh}, side="LONG", submit_s=170, limit_micros=usd_to_micros(449.47), horizon_s=15, requested_shares=48
+    ) == (True, usd_to_micros(449.40), 170, 40)
+    assert _simulate_limit_fill_5s(
+        {170: tb_smh}, side="SHORT", submit_s=170, limit_micros=usd_to_micros(449.55), horizon_s=15, requested_shares=48
+    ) == (True, usd_to_micros(449.55), 170, 40)
+
+    # Multi-trade Markov bound: 100 sh in [100, 101], vwap 100.90, LONG 100.10 -> floor(100*0.10/0.90)=11.
+    tb_multi = TradeBucket5s(
+        bucket_start_s=170,
+        trade_count=5,
+        open_micros=usd_to_micros(101.00),
+        high_micros=usd_to_micros(101.00),
+        low_micros=usd_to_micros(100.00),
+        close_micros=usd_to_micros(100.90),
+        volume=100,
+        vwap_micros=usd_to_micros(100.90),
+        uptick_vol=50,
+        downtick_vol=50,
+    )
+    assert _simulate_limit_fill_5s(
+        {170: tb_multi},
+        side="LONG",
+        submit_s=170,
+        limit_micros=usd_to_micros(100.10),
+        horizon_s=15,
+        requested_shares=80,
+    ) == (True, usd_to_micros(100.10), 170, 11)
+
+    # Negative control: fully-in-limit bucket fills all requested shares up to bucket volume.
+    assert _simulate_limit_fill_5s(
+        {170: tb_smh}, side="LONG", submit_s=170, limit_micros=usd_to_micros(449.60), horizon_s=15, requested_shares=48
+    ) == (True, usd_to_micros(449.40), 170, 48)
+    assert _simulate_limit_fill_5s(
+        {170: tb_smh}, side="SHORT", submit_s=170, limit_micros=usd_to_micros(449.20), horizon_s=15, requested_shares=48
+    ) == (True, usd_to_micros(449.40), 170, 48)

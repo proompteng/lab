@@ -35,7 +35,7 @@ import json
 import math
 import subprocess
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -1338,6 +1338,27 @@ class SessionData:
     # symbol -> sec_from_open -> QuoteBucket5s (1s buckets repurposed at bucket_duration=1s)
     quotes_1s: dict[str, dict[int, QuoteBucket5s]]
     trades_1s: dict[str, dict[int, TradeBucket5s]]
+    # Ex-ante declaration of whether 5s feed is available for this session (never inferred from future buckets).
+    has_5s_feed: bool | None = None
+
+
+def resolve_ex_ante_hft_dates(
+    sessions: Sequence[SessionData],
+    hft_dates: Collection[str] | None = None,
+    *,
+    opening_cutoff_s: int = 60,
+) -> frozenset[str]:
+    """Resolve HFT 5s feed dates ex-ante without inspecting post-open quote presence."""
+    if hft_dates is not None:
+        return frozenset(hft_dates)
+    out: set[str] = set()
+    for sess in sessions:
+        if sess.has_5s_feed is not None:
+            if sess.has_5s_feed:
+                out.add(sess.date)
+        elif any(sec + 5 <= opening_cutoff_s for qm in sess.quotes_5s.values() for sec in qm):
+            out.add(sess.date)
+    return frozenset(out)
 
 
 def _parse_iso_epoch_s(ts: str) -> int:
@@ -1410,6 +1431,8 @@ def load_iex_sessions(
     compound_vault: Path,
     hft_vault: Path,
     calendar: Mapping[str, tuple[int, int]],
+    *,
+    hft_feed_dates: Collection[str] | None = None,
 ) -> list[SessionData]:
     bars_by_date: dict[str, dict[str, dict[int, Bar1m]]] = defaultdict(lambda: defaultdict(dict))
     iex_path = compound_vault / "live-ch/iex_1m_bars_20260824_20261218.tsv.gz"
@@ -1551,18 +1574,26 @@ def load_iex_sessions(
             )
 
     sessions: list[SessionData] = []
+    explicit_hft = frozenset(hft_feed_dates) if hft_feed_dates is not None else None
     for d in sorted(bars_by_date):
         open_s, total_min = calendar[d]
+        d_q5 = dict(quotes_5s.get(d, {}))
+        has_5s_feed = (
+            (d in explicit_hft)
+            if explicit_hft is not None
+            else any(sec + 5 <= 60 for qm in d_q5.values() for sec in qm)
+        )
         sessions.append(
             SessionData(
                 date=d,
                 open_epoch_s=open_s,
                 total_minutes=total_min,
                 bars=dict(bars_by_date[d]),
-                quotes_5s=dict(quotes_5s.get(d, {})),
+                quotes_5s=d_q5,
                 trades_5s=dict(trades_5s.get(d, {})),
                 quotes_1s=dict(quotes_1s.get(d, {})),
                 trades_1s=dict(trades_1s.get(d, {})),
+                has_5s_feed=has_5s_feed,
             )
         )
     return sessions
@@ -1595,6 +1626,7 @@ def load_sip_sessions(compound_vault: Path, calendar: Mapping[str, tuple[int, in
             trades_5s={},
             quotes_1s={},
             trades_1s={},
+            has_5s_feed=False,
         )
         for d in sorted(bars_by_date)
     ]
@@ -1920,6 +1952,52 @@ def _is_valid_ohlc_bar(bar: Bar1m | None) -> bool:
     )
 
 
+def _bar_available_shares(bar: Bar1m | None) -> int:
+    """Return whole printed shares available on a valid OHLC bar, else 0."""
+    if not _is_valid_ohlc_bar(bar):
+        return 0
+    assert bar is not None
+    return math.floor(bar.volume) if bar.volume >= 1.0 else 0
+
+
+def _simulate_scheduled_flatten_exit(
+    session: SessionData,
+    *,
+    symbol: str,
+    start_minute: int,
+    shares: int,
+    end_minute: int | None = None,
+) -> tuple[float | None, int | None]:
+    """Causal forward volume-bounded liquidation starting at ``start_minute``.
+
+    Takes up to printed volume at ``start_minute`` close, then spills remaining shares
+    forward only to subsequent valid bars' opens up to ``flatten_min`` (never backwards).
+    Returns ``(None, None)`` when full ``shares`` cannot be evidenced.
+    """
+    if shares <= 0:
+        return None, None
+    sb = session.bars.get(symbol, {})
+    flatten_min = max(1, session.total_minutes - DEFAULT_XENON_POLICY.hard_flat_before_close_minutes)
+    last_m = flatten_min if end_minute is None else min(flatten_min, end_minute)
+    if start_minute > last_m:
+        return None, None
+    remaining = shares
+    notional_sum = 0.0
+    for m in range(start_minute, last_m + 1):
+        bar = sb.get(m)
+        avail = _bar_available_shares(bar)
+        if avail <= 0:
+            continue
+        assert bar is not None
+        px = bar.close if m == start_minute else bar.open
+        take = min(remaining, avail)
+        notional_sum += take * px
+        remaining -= take
+        if remaining == 0:
+            return (px if take == shares else notional_sum / shares), m
+    return None, None
+
+
 def _simulate_position_exit(
     session: SessionData,
     *,
@@ -1932,13 +2010,17 @@ def _simulate_position_exit(
     safety_tp_price: float | None,
     max_hold_minutes: int,
     exit_override_minute: int | None = None,
+    shares: int = 1,
 ) -> tuple[float | None, str, int | None]:
-    """Causal minute-bar protective bracket & timed exit simulation.
+    """Causal volume-bounded minute-bar protective bracket & timed exit simulation.
 
-    Preserves missing valuation status (returns ``(None, "MISSING_EXIT_VALUATION", None)``)
-    when no valid post-entry bar exists, and never credits an unreached stop-limit price
-    after a gap beyond the limit.
+    Never fabricates a stale earlier-bar exit when target/flatten bars are missing, never
+    credits an unreached stop-limit price after a gap beyond the limit, and never liquidates
+    more shares than printed bar volume. Returns ``(None, "MISSING_EXIT_VALUATION", None)``
+    whenever full ``shares`` cannot be evidenced causally forward.
     """
+    if shares <= 0:
+        return None, "MISSING_EXIT_VALUATION", None
     sb = session.bars.get(symbol, {})
     flatten_min = max(1, session.total_minutes - DEFAULT_XENON_POLICY.hard_flat_before_close_minutes)
     max_exit_m = min(entry_minute + max_hold_minutes, flatten_min)
@@ -1946,64 +2028,136 @@ def _simulate_position_exit(
         max_exit_m = min(max_exit_m, exit_override_minute)
     already_stopped = (side == "LONG" and entry_price <= stop_price) or (side == "SHORT" and entry_price >= stop_price)
     if already_stopped:
-        for m in range(entry_minute + 1, max_exit_m + 1):
+        remaining = shares
+        notional_sum = 0.0
+        for m in range(entry_minute + 1, flatten_min + 1):
             bar = sb.get(m)
-            if _is_valid_ohlc_bar(bar):
-                assert bar is not None
-                return bar.open, "STOP_BREACHED_AT_FILL", m
+            avail = _bar_available_shares(bar)
+            if avail <= 0:
+                continue
+            assert bar is not None
+            take = min(remaining, avail)
+            notional_sum += take * bar.open
+            remaining -= take
+            if remaining == 0:
+                return (bar.open if take == shares else notional_sum / shares), "STOP_BREACHED_AT_FILL", m
         return None, "MISSING_EXIT_VALUATION", None
 
     eff_stop_limit = min(stop_price, stop_limit_price) if side == "LONG" else max(stop_price, stop_limit_price)
     stop_triggered = False
-    last_close: float | None = None
-    last_valid_m: int | None = None
+    remaining = shares
+    notional_sum = 0.0
 
     for m in range(entry_minute + 1, max_exit_m + 1):
         bar = sb.get(m)
-        if not _is_valid_ohlc_bar(bar):
+        avail = _bar_available_shares(bar)
+        if avail <= 0:
             continue
         assert bar is not None
-        last_close = bar.close
-        last_valid_m = m
         if side == "LONG":
             if stop_triggered:
                 if bar.high >= eff_stop_limit:
-                    return eff_stop_limit, "STOP_LIMIT", m
-                continue
-            if bar.low <= stop_price:
+                    take = min(remaining, avail)
+                    notional_sum += take * eff_stop_limit
+                    remaining -= take
+                    avail -= take
+                    if remaining == 0:
+                        return (eff_stop_limit if take == shares else notional_sum / shares), "STOP_LIMIT", m
+            elif bar.low <= stop_price:
+                stop_px: float | None
                 if bar.open > stop_price:
-                    return stop_price, "STOP_LIMIT", m
-                if bar.open >= eff_stop_limit:
-                    return bar.open, "STOP_LIMIT", m
-                if bar.high >= eff_stop_limit:
-                    return eff_stop_limit, "STOP_LIMIT", m
+                    stop_px = stop_price
+                elif bar.open >= eff_stop_limit:
+                    stop_px = bar.open
+                elif bar.high >= eff_stop_limit:
+                    stop_px = eff_stop_limit
+                else:
+                    stop_px = None
                 stop_triggered = True
-                continue
-            if safety_tp_price is not None and bar.high >= safety_tp_price:
-                return safety_tp_price, "SAFETY_TP", m
+                if stop_px is not None:
+                    take = min(remaining, avail)
+                    notional_sum += take * stop_px
+                    remaining -= take
+                    avail -= take
+                    if remaining == 0:
+                        return (stop_px if take == shares else notional_sum / shares), "STOP_LIMIT", m
+            elif safety_tp_price is not None and bar.high >= safety_tp_price:
+                take = min(remaining, avail)
+                notional_sum += take * safety_tp_price
+                remaining -= take
+                avail -= take
+                if remaining == 0:
+                    return (safety_tp_price if take == shares else notional_sum / shares), "SAFETY_TP", m
         else:
             if stop_triggered:
                 if bar.low <= eff_stop_limit:
-                    return eff_stop_limit, "STOP_LIMIT", m
-                continue
-            if bar.high >= stop_price:
+                    take = min(remaining, avail)
+                    notional_sum += take * eff_stop_limit
+                    remaining -= take
+                    avail -= take
+                    if remaining == 0:
+                        return (eff_stop_limit if take == shares else notional_sum / shares), "STOP_LIMIT", m
+            elif bar.high >= stop_price:
+                stop_px = None
                 if bar.open < stop_price:
-                    return stop_price, "STOP_LIMIT", m
-                if bar.open <= eff_stop_limit:
-                    return bar.open, "STOP_LIMIT", m
-                if bar.low <= eff_stop_limit:
-                    return eff_stop_limit, "STOP_LIMIT", m
+                    stop_px = stop_price
+                elif bar.open <= eff_stop_limit:
+                    stop_px = bar.open
+                elif bar.low <= eff_stop_limit:
+                    stop_px = eff_stop_limit
                 stop_triggered = True
-                continue
-            if safety_tp_price is not None and bar.low <= safety_tp_price:
-                return safety_tp_price, "SAFETY_TP", m
+                if stop_px is not None:
+                    take = min(remaining, avail)
+                    notional_sum += take * stop_px
+                    remaining -= take
+                    avail -= take
+                    if remaining == 0:
+                        return (stop_px if take == shares else notional_sum / shares), "STOP_LIMIT", m
+            elif safety_tp_price is not None and bar.low <= safety_tp_price:
+                take = min(remaining, avail)
+                notional_sum += take * safety_tp_price
+                remaining -= take
+                avail -= take
+                if remaining == 0:
+                    return (safety_tp_price if take == shares else notional_sum / shares), "SAFETY_TP", m
 
-    if last_close is None or last_valid_m is None:
-        return None, "MISSING_EXIT_VALUATION", None
-    if stop_triggered:
-        return last_close, "STOP_LIMIT_UNFILLED_FLATTEN", last_valid_m
-    reason = "PHASE_EXIT" if exit_override_minute is not None and max_exit_m == exit_override_minute else "TIME_EXIT"
-    return last_close, reason, last_valid_m
+        if m == max_exit_m and remaining > 0 and avail > 0:
+            take = min(remaining, avail)
+            notional_sum += take * bar.close
+            remaining -= take
+            if remaining == 0:
+                reason = (
+                    "STOP_LIMIT_UNFILLED_FLATTEN"
+                    if stop_triggered
+                    else (
+                        "PHASE_EXIT"
+                        if exit_override_minute is not None and max_exit_m == exit_override_minute
+                        else "TIME_EXIT"
+                    )
+                )
+                return (bar.close if take == shares else notional_sum / shares), reason, max_exit_m
+
+    if remaining > 0:
+        reason = (
+            "STOP_LIMIT_UNFILLED_FLATTEN"
+            if stop_triggered
+            else (
+                "PHASE_EXIT" if exit_override_minute is not None and max_exit_m == exit_override_minute else "TIME_EXIT"
+            )
+        )
+        for m in range(max_exit_m + 1, flatten_min + 1):
+            bar = sb.get(m)
+            avail = _bar_available_shares(bar)
+            if avail <= 0:
+                continue
+            assert bar is not None
+            take = min(remaining, avail)
+            notional_sum += take * bar.open
+            remaining -= take
+            if remaining == 0:
+                return (bar.open if take == shares else notional_sum / shares), reason, m
+
+    return None, "MISSING_EXIT_VALUATION", None
 
 
 def _compute_net_pnl(
@@ -2116,6 +2270,45 @@ def _causal_open_positions_at(
     return out
 
 
+def _eligible_trade_bucket_volume(
+    tb: TradeBucket5s,
+    *,
+    side: Literal["LONG", "SHORT"],
+    limit_micros: int,
+) -> int:
+    """Bound eligible shares inside a 5s trade bucket when prints span both sides of ``limit_micros``."""
+    if tb.trade_count <= 0 or tb.volume <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
+        return 0
+    lo = tb.low_micros
+    hi = tb.high_micros
+    vol = int(tb.volume)
+    if side == "LONG":
+        if lo > limit_micros:
+            return 0
+        if hi <= limit_micros:
+            return vol
+    else:
+        if hi < limit_micros:
+            return 0
+        if lo >= limit_micros:
+            return vol
+
+    if vol <= 1:
+        return 1
+    vwap = tb.vwap_micros
+    valid_vwap = lo <= vwap <= hi
+    if tb.trade_count == 2 and valid_vwap:
+        span = hi - lo
+        num = vol * (hi - vwap) if side == "LONG" else vol * (vwap - lo)
+        return max(1, min(vol - 1, (num + span // 2) // span))
+    if tb.trade_count >= 3 and valid_vwap:
+        bound = (
+            (vol * (hi - vwap)) // (hi - limit_micros) if side == "LONG" else (vol * (vwap - lo)) // (limit_micros - lo)
+        )
+        return max(1, min(vol - 1, bound))
+    return vol - 1
+
+
 def _simulate_limit_fill_5s(
     t_map: Mapping[int, TradeBucket5s],
     *,
@@ -2139,7 +2332,8 @@ def _simulate_limit_fill_5s(
         if s + bucket_duration_s > expire_s:
             break
         tb = t_map[s]
-        if tb.trade_count <= 0 or tb.volume <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
+        elig_vol = _eligible_trade_bucket_volume(tb, side=side, limit_micros=limit_micros)
+        if elig_vol <= 0:
             continue
         px_m: int | None = None
         if side == "LONG" and tb.low_micros <= limit_micros:
@@ -2148,7 +2342,7 @@ def _simulate_limit_fill_5s(
             px_m = max(limit_micros, tb.vwap_micros) if tb.vwap_micros >= limit_micros else limit_micros
         if px_m is None:
             continue
-        take = min(requested_shares - filled_shares, int(tb.volume))
+        take = min(requested_shares - filled_shares, elig_vol)
         if take <= 0:
             continue
         notional_micros_sum += take * px_m
@@ -3166,10 +3360,13 @@ def run_xenon_replay(
             for ex in exits:
                 if ex.symbol in _pos_exit_info:
                     _ent_m, ent_px, p_side, sh, _, rec_idx = _pos_exit_info.pop(ex.symbol)
-                    ex_bar = _sess.bars.get(ex.symbol, {}).get(m)
-                    ex_valid = _is_valid_ohlc_bar(ex_bar)
-                    ex_px: float | None = ex_bar.close if ex_valid and ex_bar is not None else None
-                    ex_reason = ex.tag if ex_px is not None else "MISSING_EXIT_VALUATION"
+                    ex_px, ex_m_actual = _simulate_scheduled_flatten_exit(
+                        _sess,
+                        symbol=ex.symbol,
+                        start_minute=m,
+                        shares=sh,
+                    )
+                    ex_reason = ex.tag if (ex_px is not None and ex_m_actual is not None) else "MISSING_EXIT_VALUATION"
                     iv_idx = _pos_interval_idx.pop(ex.symbol, None)
                     if iv_idx is not None:
                         old_iv = filled_intervals[iv_idx]
@@ -3183,12 +3380,12 @@ def run_xenon_replay(
                             stop_price=old_iv.stop_price,
                             stop_limit_price=old_iv.stop_limit_price,
                             entry_minute=old_iv.entry_minute,
-                            exit_minute=m if ex_px is not None else None,
+                            exit_minute=ex_m_actual,
                             exit_reason=ex_reason,
                             stop_gap_bps=0.0,
                             notional_usd=old_iv.notional_usd,
                         )
-                    if ex_px is not None:
+                    if ex_px is not None and ex_m_actual is not None:
                         new_pnl_by_cost = {
                             bps: _compute_net_pnl(
                                 side=p_side,
@@ -3258,6 +3455,7 @@ def run_xenon_replay(
                             else None
                         ),
                         max_hold_minutes=order.max_hold_minutes,
+                        shares=theo_shares,
                     )
                     if theo_exit_px is not None and theo_shares > 0:
                         theo_pnl = {
@@ -3352,6 +3550,7 @@ def run_xenon_replay(
                         ),
                         max_hold_minutes=order.max_hold_minutes,
                         exit_override_minute=exit_override,
+                        shares=filled_sh,
                     )
                     stop_px_usd = order.bracket.stop_price_micros / MICROS
                     stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
@@ -3664,6 +3863,8 @@ def evaluate_promotion_gate(
         failures.append(
             f"unhedged_active_rate_vs_anchor={anchor.unhedged_basket_rate:.4f}->{after.unhedged_basket_rate:.4f}"
         )
+    if after.unvalued_filled_orders > 0:
+        failures.append(f"unvalued_filled_orders={after.unvalued_filled_orders}")
     return ("PROMOTE_READY" if not failures else "NO_PROMOTION"), failures
 
 
@@ -3929,6 +4130,7 @@ def evaluate_v7_tail_certification(
     gates = {
         "allReplaysComplete": (
             summary.n_sessions > 0
+            and summary.unvalued_filled_orders == 0
             and all(
                 str(bp) in cs and len(summary.daily_pnl_series.get(bp, ())) == summary.n_sessions
                 for bp in COST_STRESS_TIERS_BPS
@@ -4033,6 +4235,8 @@ def evaluate_atomic_bundle_gate(
     failed_v7 = [k for k, ok in v7_cert["gates"].items() if not ok]
     if failed_v7:
         failures.append(f"v7_finra_gates_failed={','.join(sorted(failed_v7))}")
+    if candidate.unvalued_filled_orders > 0:
+        failures.append(f"unvalued_filled_orders={candidate.unvalued_filled_orders}")
     return ("PROMOTE_READY" if not failures else "NO_PROMOTION"), failures
 
 
@@ -4297,12 +4501,13 @@ def run_full_audit(
     pr_number: int | None,
     pr_merged: bool,
     equity_usd: float = DEFAULT_EQUITY_USD,
+    hft_dates: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Execute complete 4-lever execution-parity audit on provided panels."""
     # Exact 23 real HFT 5s sessions (2026-11-16..2026-12-18, skipping 2026-12-04 for scoring while keeping
     # its 1m bars in the chronological loop so prevDay/histCloses/ATR10/DVOL10 stay gap-free).
-    hft_dates_list = sorted(s.date for s in iex_sessions if s.quotes_5s)
-    hft_score_dates = frozenset(hft_dates_list)
+    hft_score_dates = resolve_ex_ante_hft_dates(iex_sessions, hft_dates)
+    hft_dates_list = sorted(hft_score_dates)
     hft_start = hft_dates_list[0] if hft_dates_list else iex_sessions[0].date
     iex_warmup_for_hft = [s for s in iex_sessions if s.date < hft_start][-20:]
     hft_all = [s for s in iex_sessions if s.date >= hft_start]
@@ -4926,7 +5131,22 @@ def run_full_audit(
         "prMerged": pr_merged,
         "verdict": overall_verdict,
         "diagnosticsKind": DIAGNOSTICS_KIND,
+        "hftFeedSelection": "EX_ANTE",
+        "hftDatesCount": len(hft_score_dates),
         "equityReferenceUsd": round(equity_usd, 2),
+        "structuralUnvaluedFilledOrders": {
+            rs.config_name: rs.unvalued_filled_orders
+            for rs in (
+                iex83_theo,
+                iex83_v58,
+                iex83_b10_g0,
+                iex83_b10_g2,
+                sip709_theo,
+                sip709_v58,
+                sip709_b10_g0,
+                sip709_b10_g2,
+            )
+        },
         "baselineLiveV58DailyUsd": v58_base.headline_daily_usd,
         "candidateV59DailyUsd": v59_final.headline_daily_usd,
         "deltaDailyUsd": round(v59_final.headline_daily_usd - v58_base.headline_daily_usd, 2),
@@ -4957,6 +5177,7 @@ def run_full_audit(
     lines.append(f"Winning Bundle:  {winning_name}")
     lines.append(f"Overall Verdict: {overall_verdict} (failures={overall_fails or 'none'})")
     lines.append(f"Diagnostics:     {DIAGNOSTICS_KIND}")
+    lines.append(f"HFT Feed Select: EX_ANTE (n={len(hft_score_dates)})")
     lines.append(f"Equity Basis:    ${equity_usd:,.2f} fixed/session (Account #1, non-compounding)")
     lines.append(
         f"Headline Cost:   {HEADLINE_COST_BPS} bp/side ({HEADLINE_COST_BPS * 2} bp RT) + exact SEC/CAT/TAF fees"
@@ -5069,7 +5290,8 @@ def run_full_audit(
             f"3bp={rs.headline_daily_usd:>+8.2f} 5bp={rs.cost_stress_bps['5']['dailyUsd']:>+8.2f} "
             f"10bp={rs.cost_stress_bps['10']['dailyUsd']:>+8.2f} SR={rs.headline_sharpe:>+6.3f} "
             f"DD={rs.headline_max_dd_usd:>8.2f} fill={rs.fill_rate * 100:>5.1f}% "
-            f"unhdg={rs.unhedged_basket_rate * 100:>5.1f}% drop={rs.dropped_leg_rate * 100:>5.1f}%"
+            f"unhdg={rs.unhedged_basket_rate * 100:>5.1f}% drop={rs.dropped_leg_rate * 100:>5.1f}% "
+            f"unval={rs.unvalued_filled_orders}"
         )
     lines.append(f"  SIP709_THEO yearly (3bp/side): {json.dumps(sip_yearly_summary, sort_keys=True)}")
     lines.append(f"  SIP709_THEO per-tag total$:    {json.dumps(sip709_theo.per_tag_pnl_usd, sort_keys=True)}")

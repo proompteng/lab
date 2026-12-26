@@ -42,7 +42,7 @@ import random
 import re
 import subprocess
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -82,12 +82,13 @@ from bayn_research.jev.xenon_execution_parity import (
     _compute_net_pnl,
     _compute_sharpe,
     _evaluate_leg_execution,
-    _is_valid_ohlc_bar,
     _PendingBasketLeg,
     _session_summary,
     _simulate_position_exit,
+    _simulate_scheduled_flatten_exit,
     load_iex_sessions,
     load_session_calendar,
+    resolve_ex_ante_hft_dates,
     verify_vault_manifest,
 )
 
@@ -1712,10 +1713,15 @@ def generate_xenon_candidate_events(
                 # Only override if the opening leg had not already stopped out strictly before m=29.
                 if orig_exit_m is not None and orig_exit_m < minute:
                     continue
-                ex_bar = _sess.bars.get(ex.symbol, {}).get(minute)
+                ex_px, ex_m_actual = _simulate_scheduled_flatten_exit(
+                    _sess,
+                    symbol=ex.symbol,
+                    start_minute=minute,
+                    shares=shares,
+                )
                 ev = events[ev_idx]
                 assert ev.order.side is not None
-                if not _is_valid_ohlc_bar(ex_bar):
+                if ex_px is None or ex_m_actual is None:
                     if is_bundle:
                         events[ev_idx] = replace(
                             ev,
@@ -1733,8 +1739,6 @@ def generate_xenon_candidate_events(
                             theo_valuation_missing=True,
                         )
                     continue
-                assert ex_bar is not None
-                ex_px = ex_bar.close
                 dsign = 1 if ev.order.side == "LONG" else -1
                 pnl = _compute_net_pnl(
                     side=ev.order.side,
@@ -1750,7 +1754,7 @@ def generate_xenon_candidate_events(
                         ev,
                         bundle_ret_bps=ret_bps,
                         bundle_pnl_usd=pnl,
-                        bundle_exit_minute=minute,
+                        bundle_exit_minute=ex_m_actual,
                         bundle_valuation_missing=False,
                     )
                 else:
@@ -1758,7 +1762,7 @@ def generate_xenon_candidate_events(
                         ev,
                         theo_ret_bps=ret_bps,
                         theo_pnl_usd=pnl,
-                        theo_exit_minute=minute,
+                        theo_exit_minute=ex_m_actual,
                         theo_valuation_missing=False,
                     )
 
@@ -1852,6 +1856,7 @@ def generate_xenon_candidate_events(
                         safety_tp_price=None,
                         max_hold_minutes=order.max_hold_minutes,
                         exit_override_minute=exit_override,
+                        shares=t_sh,
                     )
                     if t_ex is None or t_ex_m is None:
                         t_pnl = None
@@ -1935,6 +1940,7 @@ def generate_xenon_candidate_events(
                             ),
                             max_hold_minutes=b_order.max_hold_minutes,
                             exit_override_minute=exit_override,
+                            shares=b_allowed,
                         )
                         if b_ex is None or b_ex_m is None:
                             b_pnl = None
@@ -1955,24 +1961,29 @@ def generate_xenon_candidate_events(
                 t_m29_pnl: float | None = None
                 b_m29_pnl: float | None = None
                 if m == 1 and not planner.f1_fired:
-                    m29_bar = _sess.bars.get(order.symbol, {}).get(29)
-                    if _is_valid_ohlc_bar(m29_bar):
-                        assert m29_bar is not None
-                        if t_sh > 0:
+                    if t_sh > 0:
+                        t_m29_px, t_m29_m = _simulate_scheduled_flatten_exit(
+                            _sess, symbol=order.symbol, start_minute=29, shares=t_sh
+                        )
+                        if t_m29_px is not None and t_m29_m is not None:
                             t_m29_pnl = _compute_net_pnl(
                                 side=order.side,
                                 shares=t_sh,
                                 entry_price=t_ent,
-                                exit_price=m29_bar.close,
+                                exit_price=t_m29_px,
                                 cost_bps_per_side=HEADLINE_COST_BPS,
                                 session_date=_sess.date,
                             )
-                        if b_filled:
+                    if b_filled:
+                        b_m29_px, b_m29_m = _simulate_scheduled_flatten_exit(
+                            _sess, symbol=order.symbol, start_minute=29, shares=b_allowed
+                        )
+                        if b_m29_px is not None and b_m29_m is not None:
                             b_m29_pnl = _compute_net_pnl(
                                 side=order.side,
                                 shares=b_allowed,
                                 entry_price=b_ent,
-                                exit_price=m29_bar.close,
+                                exit_price=b_m29_px,
                                 cost_bps_per_side=HEADLINE_COST_BPS,
                                 session_date=_sess.date,
                             )
@@ -2298,6 +2309,7 @@ def _evaluate_basket_policy_panel(
                     o.side,
                     ent_m,
                     fill_px_m,
+                    allowed,
                     o.bracket.stop_price_micros,
                     o.bracket.stop_limit_price_micros,
                     o.bracket.safety_take_profit_price_micros,
@@ -2317,6 +2329,7 @@ def _evaluate_basket_policy_panel(
                         safety_tp_price=b_tp_px,
                         max_hold_minutes=o.max_hold_minutes,
                         exit_override_minute=exit_override,
+                        shares=allowed,
                     )
                     cached_exit = (b_ex, b_ex_m)
                     exit_cache[xkey] = cached_exit
@@ -2333,14 +2346,15 @@ def _evaluate_basket_policy_panel(
                     )
                 m29_pnl: float | None = None
                 if b_minute == 1 and o.tag.startswith("F3_W1A_"):
-                    m29_bar = sess.bars.get(o.symbol, {}).get(29)
-                    if _is_valid_ohlc_bar(m29_bar):
-                        assert m29_bar is not None
+                    m29_px, m29_m = _simulate_scheduled_flatten_exit(
+                        sess, symbol=o.symbol, start_minute=29, shares=allowed
+                    )
+                    if m29_px is not None and m29_m is not None:
                         m29_pnl = _compute_net_pnl(
                             side=o.side,
                             shares=allowed,
                             entry_price=b_ent,
-                            exit_price=m29_bar.close,
+                            exit_price=m29_px,
                             cost_bps_per_side=HEADLINE_COST_BPS,
                             session_date=b_date,
                         )
@@ -2489,7 +2503,7 @@ def _monte_carlo_hedge_sweep(
     out: dict[str, Any] = {}
     bundle_cfg = _bundle_exec_config()
     exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
-    exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
+    exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] = {}
     for vr in veto_rates:
         label = f"veto_{round(vr * 100)}pct"
         out[label] = {}
@@ -2502,6 +2516,7 @@ def _monte_carlo_hedge_sweep(
             exec_unhdg_list: list[float] = []
             adm_orphan_list: list[float] = []
             exec_orphan_list: list[float] = []
+            miss_val_list: list[float] = []
             for _ in range(n_trials):
                 mask = {f"{e.basket_id}:{e.order.symbol}": (rng.random() >= vr) for e in events}
                 r = _evaluate_basket_policy_panel(
@@ -2523,6 +2538,7 @@ def _monte_carlo_hedge_sweep(
                 exec_unhdg_list.append(r["filledUnhedgedRate"])
                 adm_orphan_list.append(float(r["admittedOrphanHedges"]))
                 exec_orphan_list.append(float(r["filledOrphanHedges"]))
+                miss_val_list.append(float(r["missingValuationOrders"]))
             out[label][mode] = {
                 "meanDailyUsd": round(float(np.mean(daily_list)), 2),
                 "meanSharpe": round(float(np.mean(sr_list)), 3),
@@ -2531,6 +2547,7 @@ def _monte_carlo_hedge_sweep(
                 "meanExecutedUnhedgedRate": round(float(np.mean(exec_unhdg_list)), 4),
                 "meanAdmittedOrphanHedges": round(float(np.mean(adm_orphan_list)), 2),
                 "meanExecutedOrphanHedges": round(float(np.mean(exec_orphan_list)), 2),
+                "meanMissingValuationOrders": round(float(np.mean(miss_val_list)), 2),
             }
     return out
 
@@ -2649,6 +2666,7 @@ def run_full_study(
     commit_sha: str,
     pr_number: int | None,
     pr_merged: bool,
+    hft_dates: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Run the complete Wave 3 empirical audit + v59 System One blueprint check."""
     # Verify 0 jaggedness violations across all 8 Xenon order tags x both directions
@@ -2689,15 +2707,15 @@ def run_full_study(
     primitives_used = sorted({q["type"] for q in sample_req.request["questions"].values()})
     question_count = sample_req.question_count
 
-    hft_dates = frozenset(s.date for s in iex_sessions if s.quotes_5s)
+    resolved_hft_dates = resolve_ex_ante_hft_dates(iex_sessions, hft_dates)
     events_34d, dates_34d = generate_xenon_candidate_events(
         iex_sessions,
         start_date="2026-11-02",
         end_date="2026-12-18",
-        hft_dates=hft_dates,
+        hft_dates=resolved_hft_dates,
     )
     events_23d = [e for e in events_34d if e.is_hft_date]
-    dates_23d = [d for d in dates_34d if d in hft_dates]
+    dates_23d = [d for d in dates_34d if d in resolved_hft_dates]
 
     # Causal overlap sweep
     def _join(events: Sequence[XenonCandidateEvent], max_lag_m: float, *, same_dir: bool) -> list[MatchedReceiptJoin]:
@@ -2764,21 +2782,33 @@ def run_full_study(
     ) -> dict[str, Any]:
         adm: list[tuple[float, float, str]] = []
         rej: list[tuple[float, float, str]] = []
+        missing_val = 0
         for j in joins:
             if use_bundle:
-                if not j.candidate.bundle_filled or j.candidate.bundle_valuation_missing:
+                if not j.candidate.bundle_filled:
+                    continue
+                if j.candidate.bundle_valuation_missing:
+                    missing_val += 1
                     continue
                 ret_v = j.candidate.bundle_ret_bps
                 pnl_v = j.candidate.bundle_pnl_usd
             else:
-                if not j.candidate.theo_filled or j.candidate.theo_valuation_missing:
+                if not j.candidate.theo_filled:
+                    continue
+                if j.candidate.theo_valuation_missing:
+                    missing_val += 1
                     continue
                 ret_v = j.candidate.theo_ret_bps
                 pnl_v = j.candidate.theo_pnl_usd
             if ret_v is None or pnl_v is None:
+                missing_val += 1
                 continue
             (adm if pred(j) else rej).append((ret_v, pnl_v, j.candidate.date))
-        return {"admitted": _group_stats(adm, dates), "rejected": _group_stats(rej, dates)}
+        return {
+            "admitted": _group_stats(adm, dates),
+            "rejected": _group_stats(rej, dates),
+            "missingValuation": missing_val,
+        }
 
     ev_vals = [j.cal_ev_r for j in primary_joins if j.cal_ev_r is not None]
     ev_median = float(np.median(ev_vals)) if ev_vals else 0.0
@@ -2838,7 +2868,7 @@ def run_full_study(
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
             sessions_by_date=sessions_by_date,
-            hft_dates=hft_dates,
+            hft_dates=resolved_hft_dates,
             bundle_cfg=panel_cfg,
             _exec_cache=shared_exec_cache,
             _exit_cache=shared_exit_cache,
@@ -2853,7 +2883,7 @@ def run_full_study(
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
             sessions_by_date=sessions_by_date,
-            hft_dates=hft_dates,
+            hft_dates=resolved_hft_dates,
             bundle_cfg=panel_cfg,
             _exec_cache=shared_exec_cache,
             _exit_cache=shared_exit_cache,
@@ -2870,7 +2900,7 @@ def run_full_study(
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
             sessions_by_date=sessions_by_date,
-            hft_dates=hft_dates,
+            hft_dates=resolved_hft_dates,
             bundle_cfg=panel_cfg,
             _exec_cache=shared_exec_cache,
             _exit_cache=shared_exit_cache,
@@ -2885,7 +2915,7 @@ def run_full_study(
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
             sessions_by_date=sessions_by_date,
-            hft_dates=hft_dates,
+            hft_dates=resolved_hft_dates,
             bundle_cfg=panel_cfg,
             _exec_cache=shared_exec_cache,
             _exit_cache=shared_exit_cache,
@@ -2898,7 +2928,7 @@ def run_full_study(
         events_34d,
         dates_34d,
         sessions_by_date=sessions_by_date,
-        hft_dates=hft_dates,
+        hft_dates=resolved_hft_dates,
     )
 
     # Full-tape unfiltered baselines (valued fills only; missing valuations counted separately)
@@ -3003,6 +3033,8 @@ def run_full_study(
         "prMerged": pr_merged,
         "verdict": VERDICT_SHADOW_REQUIRED,
         "diagnosticsKind": DIAGNOSTICS_KIND,
+        "hftFeedSelection": "EX_ANTE",
+        "hftDatesCount": len(resolved_hft_dates),
         "equityReferenceUsd": round(DEFAULT_EQUITY_USD, 2),
         "missingValuationCounts": missing_val_counts,
         "receiptOverlapCount": len(primary_joins),
@@ -3030,6 +3062,7 @@ def run_full_study(
     lines.append(f"PR Merged:       {pr_merged}")
     lines.append(f"Verdict:         {VERDICT_SHADOW_REQUIRED}")
     lines.append(f"Diagnostics:     {DIAGNOSTICS_KIND}")
+    lines.append(f"HFT Feed Select: EX_ANTE (n={len(resolved_hft_dates)})")
     lines.append(f"Equity Basis:    ${DEFAULT_EQUITY_USD:,.2f} fixed/session (3bp/side + SEC/CAT/TAF fees)")
     lines.append(f"Missing ValCnt:  {json.dumps(missing_val_counts, sort_keys=True)}")
     lines.append("")
