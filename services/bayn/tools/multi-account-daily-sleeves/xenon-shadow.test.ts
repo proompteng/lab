@@ -616,16 +616,40 @@ describe('xenon-shadow daily sleeves wiring', () => {
         )
       })
     const jevEvaluations = [...baseEvals, ...extraGatedEvals]
+    const approvedLeg = detLegs[0]!
+    const approvedQuoteEv = baseEvals[0]!
+    const approvedBar = panel[approvedLeg.symbol]![approvedLeg.signalMinute]!
+    const approvedCloseMicros = Math.round(approvedBar!.close * 1_000_000)
+    const marketQuotes = [
+      {
+        symbol: approvedQuoteEv.symbol,
+        at: new Date(Date.parse(approvedQuoteEv.decidedAt) + 2_000).toISOString(),
+        feed: 'iex' as const,
+        bidMicros: String(approvedCloseMicros - 10_000),
+        askMicros: String(approvedCloseMicros + 10_000),
+        bidShares: 100,
+        askShares: 100,
+      },
+    ]
 
+    const scoredAudit = makeXenonAuditInput(monday, {
+      entries: [],
+      skippedEntries: [],
+      orders: [],
+      fills: [],
+      jevEvaluations,
+    })
     const scored = await runScore(
       monday,
-      makeXenonAuditInput(monday, {
-        entries: [],
-        skippedEntries: [],
-        orders: [],
-        fills: [],
-        jevEvaluations,
-      }),
+      {
+        ...scoredAudit,
+        sessions: [
+          {
+            ...scoredAudit.sessions[0]!,
+            market: { ...scoredAudit.sessions[0]!.market, quotes: marketQuotes },
+          },
+        ],
+      },
       reader,
       v59Protocol,
     )

@@ -257,7 +257,7 @@ export interface XenonV59ApprovalParity {
   readonly v59GatedTrajectoryNotionalMicros: string
   readonly v59GatedTrajectoryVsDeterministicNetPnlMicros: string
   readonly v59GatedTrajectoryLegs: readonly XenonTheoreticalLeg[]
-  readonly v59PayoffCapture: XenonV59PayoffCaptureSummary
+  readonly v59PayoffCapture?: XenonV59PayoffCaptureSummary
 }
 
 export interface XenonParityShadowReceipt {
@@ -1774,29 +1774,35 @@ export const simulateXenonParityShadow = (
           return { admit: false }
         }
         let effectiveDecisionOffsetMs = terminal.timing.decisionOffsetMs
-        if (sessionOpenMs !== null && quotesBySymbol.size > 0) {
-          const recovery = resolveCausalQuoteRecoveryEntry({
-            quotes: quotesBySymbol.get(order.symbol),
-            side: order.side,
-            decisionOffsetMs: terminal.timing.decisionOffsetMs,
-            flattenOffsetMs,
-            signalPriceMicros,
-            stopPriceMicros: order.bracketMicros.stopPriceMicros,
-          })
-          if (recovery.status === 'STOP_BREACHED_WAITING_QUOTE') {
-            quoteStopInvalidatedCount += 1
-            return { admit: false }
-          }
-          if (recovery.status === 'UNUSABLE_NO_RECOVERY') {
-            quoteUnusableBlockedCount += 1
-            return { admit: false }
-          }
-          if (recovery.status === 'RECOVERED') {
-            quoteRecoveredCount += 1
-            effectiveDecisionOffsetMs = recovery.entryOffsetMs
-          } else if (recovery.status === 'IMMEDIATE_USABLE') {
-            effectiveDecisionOffsetMs = Math.max(effectiveDecisionOffsetMs, recovery.entryOffsetMs)
-          }
+        if (sessionOpenMs === null) {
+          payoffCaptureGaps.push(`MISSING_QUOTE_RECOVERY_CLOCK:${terminal.ev.id}`)
+          return { admit: false }
+        }
+        const recovery = resolveCausalQuoteRecoveryEntry({
+          quotes: quotesBySymbol.get(order.symbol),
+          side: order.side,
+          decisionOffsetMs: terminal.timing.decisionOffsetMs,
+          flattenOffsetMs,
+          signalPriceMicros,
+          stopPriceMicros: order.bracketMicros.stopPriceMicros,
+        })
+        if (recovery.status === 'NO_QUOTE_OBSERVATIONS') {
+          payoffCaptureGaps.push(`MISSING_QUOTE_COVERAGE:${order.symbol}:${order.tag}:m${signalMinute}`)
+          return { admit: false }
+        }
+        if (recovery.status === 'STOP_BREACHED_WAITING_QUOTE') {
+          quoteStopInvalidatedCount += 1
+          return { admit: false }
+        }
+        if (recovery.status === 'UNUSABLE_NO_RECOVERY') {
+          quoteUnusableBlockedCount += 1
+          return { admit: false }
+        }
+        if (recovery.status === 'RECOVERED') {
+          quoteRecoveredCount += 1
+          effectiveDecisionOffsetMs = recovery.entryOffsetMs
+        } else {
+          effectiveDecisionOffsetMs = Math.max(effectiveDecisionOffsetMs, recovery.entryOffsetMs)
         }
         const entryMinute = Math.ceil(effectiveDecisionOffsetMs / MINUTE_MS)
         if (entryMinute >= flattenMinute) {
@@ -2381,7 +2387,7 @@ export const summarizeXenonV59PairedEvidence = (
     }
 
     const payoff = approval.v59PayoffCapture
-    if (payoff.status === 'INCOMPLETE' || payoff.vsApprovedBaselineNetPnlMicros === null) {
+    if (payoff === undefined || payoff.status === 'INCOMPLETE' || payoff.vsApprovedBaselineNetPnlMicros === null) {
       payoffIncompleteSessions += 1
     } else {
       payoffMeasuredSessions += 1

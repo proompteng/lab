@@ -1133,10 +1133,10 @@ describe('xenon-parity-shadow', () => {
       }),
     )
     expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(res)).status).toBe('MEASURED')
-    expect(res.v59ApprovalParity!.v59PayoffCapture.status).toBe('INCOMPLETE')
-    expect(res.v59ApprovalParity!.v59PayoffCapture.vsApprovedBaselineNetPnlMicros).toBeNull()
+    expect(res.v59ApprovalParity!.v59PayoffCapture!.status).toBe('INCOMPLETE')
+    expect(res.v59ApprovalParity!.v59PayoffCapture!.vsApprovedBaselineNetPnlMicros).toBeNull()
     expect(
-      res.v59ApprovalParity!.v59PayoffCapture.coverageGaps.some((g) => g.startsWith('MISSING_JEV_EXCURSION_BAND:')),
+      res.v59ApprovalParity!.v59PayoffCapture!.coverageGaps.some((g) => g.startsWith('MISSING_JEV_EXCURSION_BAND:')),
     ).toBe(true)
     const payoffReceipt = Result.getOrThrow(xenonV59PayoffCaptureToShadowChallengerReceipt(res))
     expect(payoffReceipt.challengerId).toBe('xenon-v59-jev-payoff-capture')
@@ -1145,14 +1145,112 @@ describe('xenon-parity-shadow', () => {
     expect(payoffReceipt.grantsLiveCapitalAuthority).toBe(false)
   })
 
-  test('v59 payoff capture applies conditional 60m hold, 1.0R TP, and conservative STOP-first tie-break', () => {
+  test('v59 payoff capture fails closed on missing/SIP-only quotes and tolerates legacy persisted receipts', () => {
     const history = makeFlatHistory()
-    const baseBars = makeSyntheticBars(390)
+    const bars = makeSyntheticBars(390)
+    const openAt = '2026-12-21T14:30:00.000Z'
+    const openMs = Date.parse(openAt)
     const det = Result.getOrThrow(
       simulateXenonParityShadow({
         sessionDate: '2026-12-21',
         totalMinutes: 390,
         openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        liveLegs: [],
+      }),
+    )
+    const approvals = approveAllEvaluations(det).map((ev) => ({
+      ...ev,
+      barCloseAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000).toISOString(),
+      decidedAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000 + 400).toISOString(),
+      decisionDelayMs: 400,
+    }))
+    const sipOnlyQuotes: XenonMarketQuoteObservation[] = det.theoreticalLegs.map((leg) => {
+      const closeMicros = Math.round(bars[leg.symbol]![leg.signalMinute]!.close * 1_000_000)
+      return {
+        symbol: leg.symbol,
+        at: new Date(openMs + (leg.signalMinute + 1) * 60_000 + 2_000).toISOString(),
+        feed: 'sip',
+        bidMicros: String(closeMicros - 10_000),
+        askMicros: String(closeMicros + 10_000),
+        bidShares: 100,
+        askShares: 100,
+      }
+    })
+    for (const marketQuotes of [undefined, sipOnlyQuotes]) {
+      const missingQuotes = Result.getOrThrow(
+        simulateXenonParityShadow({
+          sessionDate: '2026-12-21',
+          totalMinutes: 390,
+          openingEquityMicros: '93005280000',
+          sessionOpenAt: openAt,
+          priorHistory: history,
+          minuteBarsBySymbol: bars,
+          slippageBps: 2,
+          protocolSchemaVersion: 'bayn.jev.protocol.v59',
+          jevEvaluations: approvals,
+          ...(marketQuotes === undefined ? {} : { marketQuotes }),
+          liveLegs: [],
+        }),
+      )
+      expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(missingQuotes)).status).toBe('MEASURED')
+      const payoff = missingQuotes.v59ApprovalParity!.v59PayoffCapture!
+      expect(payoff.status).toBe('INCOMPLETE')
+      expect(payoff.vsApprovedBaselineNetPnlMicros).toBeNull()
+      expect(payoff.coverageGaps.some((g) => g.startsWith('MISSING_QUOTE_COVERAGE:'))).toBe(true)
+      const challenger = Result.getOrThrow(xenonV59PayoffCaptureToShadowChallengerReceipt(missingQuotes))
+      expect(challenger.status).toBe('INCOMPLETE')
+      expect(challenger.netPnlMicros).toBeNull()
+    }
+
+    // Missing sessionOpenAt fails closed with MISSING_QUOTE_RECOVERY_CLOCK.
+    const missingClock = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        jevEvaluations: approveAllEvaluations(det),
+        liveLegs: [],
+      }),
+    )
+    expect(
+      missingClock.v59ApprovalParity!.v59PayoffCapture!.coverageGaps.some((g) =>
+        g.startsWith('MISSING_QUOTE_RECOVERY_CLOCK:'),
+      ),
+    ).toBe(true)
+    expect(missingClock.v59ApprovalParity!.v59PayoffCapture!.status).toBe('INCOMPLETE')
+
+    // Legacy persisted v59 receipt without v59PayoffCapture must NOT throw in summarizeXenonV59PairedEvidence.
+    const { v59PayoffCapture: _legacyOmitted, ...legacyApproval } = missingClock.v59ApprovalParity!
+    const legacyReceipt: XenonParityShadowReceipt = {
+      ...missingClock,
+      v59ApprovalParity: legacyApproval,
+    }
+    const legacySummary = Result.getOrThrow(summarizeXenonV59PairedEvidence([legacyReceipt], { minPairedSessions: 1 }))
+    expect(legacySummary.payoffCapture.measuredSessions).toBe(0)
+    expect(legacySummary.payoffCapture.incompleteSessions).toBe(1)
+    expect(Result.getOrThrow(xenonV59PayoffCaptureToShadowChallengerReceipt(legacyReceipt)).status).toBe('INCOMPLETE')
+  })
+
+  test('v59 payoff capture applies conditional 60m hold, 1.0R TP, and conservative STOP-first tie-break', () => {
+    const history = makeFlatHistory()
+    const baseBars = makeSyntheticBars(390)
+    const openAt = '2026-12-21T14:30:00.000Z'
+    const openMs = Date.parse(openAt)
+    const det = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
         priorHistory: history,
         minuteBarsBySymbol: baseBars,
         slippageBps: 2,
@@ -1164,29 +1262,49 @@ describe('xenon-parity-shadow', () => {
     expect(target).toBeDefined()
     expect(target.exitReason).toBe('MAX_HOLD')
 
+    const makeImmediateQuotes = (bars: Record<string, XenonMinuteBar[]>): XenonMarketQuoteObservation[] =>
+      det.theoreticalLegs.map((leg) => {
+        const closeMicros = Math.round(bars[leg.symbol]![leg.signalMinute]!.close * 1_000_000)
+        return {
+          symbol: leg.symbol,
+          at: new Date(openMs + (leg.signalMinute + 1) * 60_000 + 2_000).toISOString(),
+          feed: 'iex',
+          bidMicros: String(closeMicros - 10_000),
+          askMicros: String(closeMicros + 10_000),
+          bidShares: 100,
+          askShares: 100,
+        }
+      })
+
     // 1) excursionBand === 'YES' caps hold horizon at entryMinute + 60 when no TP/STOP hits.
     const capped = Result.getOrThrow(
       simulateXenonParityShadow({
         sessionDate: '2026-12-21',
         totalMinutes: 390,
         openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
         priorHistory: history,
         minuteBarsBySymbol: baseBars,
         slippageBps: 2,
         protocolSchemaVersion: 'bayn.jev.protocol.v59',
-        jevEvaluations: approveAllEvaluations(det).map((ev) =>
-          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
-        ),
+        marketQuotes: makeImmediateQuotes(baseBars),
+        jevEvaluations: approveAllEvaluations(det).map((ev) => ({
+          ...ev,
+          barCloseAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000).toISOString(),
+          decidedAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000 + 400).toISOString(),
+          decisionDelayMs: 400,
+          ...(ev.symbol === target.symbol && ev.tag === target.tag ? { excursionBand: 'YES' as const } : {}),
+        })),
         liveLegs: [],
       }),
     )
-    const cappedLeg = capped.v59ApprovalParity!.v59PayoffCapture.legs.find(
+    const cappedLeg = capped.v59ApprovalParity!.v59PayoffCapture!.legs.find(
       (l) => l.symbol === target.symbol && l.tag === target.tag,
     )!
-    expect(capped.v59ApprovalParity!.v59PayoffCapture.status).toBe('MEASURED')
+    expect(capped.v59ApprovalParity!.v59PayoffCapture!.status).toBe('MEASURED')
     expect(cappedLeg.exitReason).toBe('CONDITIONAL_EXCURSION_HOLD')
     expect(cappedLeg.exitMinute).toBe(cappedLeg.entryMinute + XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES)
-    expect(capped.v59ApprovalParity!.v59PayoffCapture.conditionalExcursionHoldCount).toBeGreaterThanOrEqual(1)
+    expect(capped.v59ApprovalParity!.v59PayoffCapture!.conditionalExcursionHoldCount).toBeGreaterThanOrEqual(1)
     const baselineLeg = capped.v59ApprovalParity!.v59GatedTrajectoryLegs.find(
       (l) => l.symbol === target.symbol && l.tag === target.tag,
     )!
@@ -1219,22 +1337,28 @@ describe('xenon-parity-shadow', () => {
         sessionDate: '2026-12-21',
         totalMinutes: 390,
         openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
         priorHistory: history,
         minuteBarsBySymbol: tpBars,
         slippageBps: 2,
         protocolSchemaVersion: 'bayn.jev.protocol.v59',
-        jevEvaluations: approveAllEvaluations(det).map((ev) =>
-          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
-        ),
+        marketQuotes: makeImmediateQuotes(tpBars),
+        jevEvaluations: approveAllEvaluations(det).map((ev) => ({
+          ...ev,
+          barCloseAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000).toISOString(),
+          decidedAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000 + 400).toISOString(),
+          decisionDelayMs: 400,
+          ...(ev.symbol === target.symbol && ev.tag === target.tag ? { excursionBand: 'YES' as const } : {}),
+        })),
         liveLegs: [],
       }),
     )
-    const tpLeg = tpRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+    const tpLeg = tpRun.v59ApprovalParity!.v59PayoffCapture!.legs.find(
       (l) => l.symbol === target.symbol && l.tag === target.tag,
     )!
     expect(tpLeg.exitReason).toBe('CONDITIONAL_TAKE_PROFIT')
     expect(tpLeg.exitMinute).toBe(touchMin)
-    expect(tpRun.v59ApprovalParity!.v59PayoffCapture.conditionalTakeProfitCount).toBeGreaterThanOrEqual(1)
+    expect(tpRun.v59ApprovalParity!.v59PayoffCapture!.conditionalTakeProfitCount).toBeGreaterThanOrEqual(1)
 
     // Simultaneous stop + TP on the same bar MUST choose STOP conservatively.
     const tieBars = structuredClone(tpBars)
@@ -1250,17 +1374,23 @@ describe('xenon-parity-shadow', () => {
         sessionDate: '2026-12-21',
         totalMinutes: 390,
         openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
         priorHistory: history,
         minuteBarsBySymbol: tieBars,
         slippageBps: 2,
         protocolSchemaVersion: 'bayn.jev.protocol.v59',
-        jevEvaluations: approveAllEvaluations(det).map((ev) =>
-          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
-        ),
+        marketQuotes: makeImmediateQuotes(tieBars),
+        jevEvaluations: approveAllEvaluations(det).map((ev) => ({
+          ...ev,
+          barCloseAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000).toISOString(),
+          decidedAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000 + 400).toISOString(),
+          decisionDelayMs: 400,
+          ...(ev.symbol === target.symbol && ev.tag === target.tag ? { excursionBand: 'YES' as const } : {}),
+        })),
         liveLegs: [],
       }),
     )
-    const tieLeg = tieRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+    const tieLeg = tieRun.v59ApprovalParity!.v59PayoffCapture!.legs.find(
       (l) => l.symbol === target.symbol && l.tag === target.tag,
     )!
     expect(tieLeg.exitReason).toBe('STOP')
@@ -1424,7 +1554,23 @@ describe('xenon-parity-shadow', () => {
     const closeMicros = Math.round(signalClose * 1_000_000)
     const barCloseMs = openMs + (target.signalMinute + 1) * 60_000
     const decidedMs = barCloseMs + 400
-    const quotes: XenonMarketQuoteObservation[] = [
+    const quotes: XenonMarketQuoteObservation[] = det.theoreticalLegs.map((leg) => {
+      const closeMicros = Math.round(bars[leg.symbol]![leg.signalMinute]!.close * 1_000_000)
+      return {
+        symbol: leg.symbol,
+        at: new Date(openMs + (leg.signalMinute + 1) * 60_000 + 2_000).toISOString(),
+        feed: 'iex',
+        bidMicros: String(closeMicros - 10_000),
+        askMicros: String(closeMicros + 10_000),
+        bidShares: 100,
+        askShares: 100,
+      }
+    })
+    // Override target leg with wide arrival spread + recovery at decidedMs + 60_000 -> entryMinute = signalMinute + 3.
+    const targetIdx = quotes.findIndex((q) => q.symbol === target.symbol)
+    quotes.splice(
+      targetIdx,
+      1,
       {
         symbol: target.symbol,
         at: new Date(decidedMs + 2_000).toISOString(),
@@ -1434,7 +1580,6 @@ describe('xenon-parity-shadow', () => {
         bidShares: 100,
         askShares: 100,
       },
-      // Recovery occurs strictly past the next minute boundary (decidedMs + 60_000 -> entryMinute = signalMinute + 3).
       {
         symbol: target.symbol,
         at: new Date(decidedMs + 60_000).toISOString(),
@@ -1444,7 +1589,7 @@ describe('xenon-parity-shadow', () => {
         bidShares: 100,
         askShares: 100,
       },
-    ]
+    )
     const recRun = Result.getOrThrow(
       simulateXenonParityShadow({
         sessionDate: '2026-12-21',
@@ -1465,8 +1610,8 @@ describe('xenon-parity-shadow', () => {
         liveLegs: [],
       }),
     )
-    expect(recRun.v59ApprovalParity!.v59PayoffCapture.quoteRecoveredCount).toBe(1)
-    const recLeg = recRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+    expect(recRun.v59ApprovalParity!.v59PayoffCapture!.quoteRecoveredCount).toBe(1)
+    const recLeg = recRun.v59ApprovalParity!.v59PayoffCapture!.legs.find(
       (l) => l.symbol === target.symbol && l.tag === target.tag,
     )!
     expect(recLeg.entryMinute).toBe(Math.ceil((decidedMs + 60_000 - openMs) / 60_000))
