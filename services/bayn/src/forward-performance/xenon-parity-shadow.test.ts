@@ -433,6 +433,87 @@ describe('xenon-parity-shadow', () => {
     expect(BigInt(jan2027.theoreticalNetPnlMicros)).toBeLessThan(BigInt(dec2026.theoreticalNetPnlMicros))
   })
 
+  test('uses the first bar open at or after approval, keeping filter attribution at matched control prices', () => {
+    const bars = makeSyntheticBars(390)
+    const openAt = '2026-12-21T14:30:00.000Z'
+    const input = {
+      sessionDate: '2026-12-21',
+      sessionOpenAt: openAt,
+      totalMinutes: 390,
+      openingEquityMicros: '93005280000',
+      priorHistory: makeFlatHistory(),
+      minuteBarsBySymbol: bars,
+      slippageBps: 0,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59',
+      liveLegs: [],
+    } as const
+    const control = Result.getOrThrow(simulateXenonParityShadow(input))
+    const approvals = approveAllEvaluations(control).map((ev) => {
+      const close = Date.parse(openAt) + (ev.signalMinute! + 1) * 60_000
+      return { ...ev, barCloseAt: new Date(close).toISOString(), decidedAt: new Date(close + 400).toISOString() }
+    })
+    const run = (
+      jevEvaluations: readonly XenonV59JevEvaluationObservation[],
+      minuteBarsBySymbol: Record<string, readonly (XenonMinuteBar | null)[]> = bars,
+    ) => Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations, minuteBarsBySymbol }))
+    const withDelay = run(approvals)
+    const paired = withDelay.v59ApprovalParity!
+    expect(withDelay.theoreticalLegs).toEqual(control.theoreticalLegs)
+    expect(paired.pairedApprovalIncrementalNetPnlMicros).toBe('0')
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(withDelay)).status).toBe('MEASURED')
+    expect(paired.v59GatedTrajectoryLegs.length).toBeGreaterThan(0)
+    for (const leg of paired.v59GatedTrajectoryLegs) {
+      expect(leg.entryMinute).toBe(leg.signalMinute + 2)
+      expect(leg.entryPriceMicros).toBe(String(Math.round(bars[leg.symbol]![leg.entryMinute]!.open * 1_000_000)))
+    }
+
+    const lateInBar = run(
+      approvals.map((ev) => ({
+        ...ev,
+        decidedAt: new Date(Date.parse(ev.barCloseAt) + 53_163).toISOString(),
+        decisionDelayMs: 53_163,
+      })),
+    )
+    expect(lateInBar.v59ApprovalParity?.v59GatedTrajectoryLegs).toEqual(paired.v59GatedTrajectoryLegs)
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(lateInBar)).status).toBe('MEASURED')
+
+    const sample = paired.v59GatedTrajectoryLegs[0]!
+    const mark = sample.entryMinute
+    const series = bars[sample.symbol]!
+    const repriced = series.map((bar, m) => (m === mark ? { ...bar, open: bar.high } : bar))
+    const rerun = run(approvals, { ...bars, [sample.symbol]: repriced })
+    const entered = rerun.v59ApprovalParity!.v59GatedTrajectoryLegs.find(
+      (leg) => leg.signalMinute === sample.signalMinute && leg.symbol === sample.symbol,
+    )
+    expect(entered?.entryPriceMicros).toBe(String(Math.round(series[mark]!.high * 1_000_000)))
+    expect(entered?.entryPriceMicros).not.toBe(sample.entryPriceMicros)
+    expect(entered?.shares).toBe(sample.shares)
+    const gap = series.map((bar, m) => (m === mark ? { ...bar, open: bar.open * 1.05, high: bar.high * 1.05 } : bar))
+    const changed = run(approvals, { ...bars, [sample.symbol]: gap }).v59ApprovalParity!.v59GatedTrajectoryLegs.find(
+      (leg) => leg.signalMinute === sample.signalMinute && leg.symbol === sample.symbol,
+    )
+    expect(changed?.shares).toBe(sample.shares)
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(withDelay)).entryFillRate).toBeNull()
+    const missing = run(approvals, { ...bars, [sample.symbol]: series.map((bar, m) => (m === mark ? null : bar)) })
+    expect(missing.v59ApprovalParity!.v59GatedCoverageGaps).toContain(`MISSING_ENTRY_BAR:${sample.symbol}:m${mark}`)
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(missing)).netPnlMicros).toBeNull()
+
+    const ev = approvals[0]!
+    const veto = { ...ev, id: 'veto', activeAdmitted: false }
+    const graceVeto = { ...veto, signalMinute: ev.signalMinute! + 2, barCloseAt: null, decidedAt: null }
+    const staleClock = { ...ev, decisionDelayMs: 0 }
+    for (const trials of [
+      [...approvals, veto],
+      [...approvals, graceVeto],
+      [staleClock, ...approvals.slice(1)],
+    ]) {
+      const invalid = run(trials)
+      expect(invalid.v59ApprovalParity!.pairedEvidenceStatus).toBe('PARTIAL_OR_UNVERIFIED')
+      expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(invalid)).netPnlMicros).toBeNull()
+    }
+    expect(Result.isFailure(summarizeXenonV59PairedEvidence([withDelay, withDelay]))).toBe(true)
+  })
+
   test('regression Probe 1: 2-min-late Jev approval (via decidedAt or grace bar) never fills earlier and fails closed', () => {
     const history = makeFlatHistory()
     const bars = makeSyntheticBars(390)
@@ -866,7 +947,7 @@ describe('xenon-parity-shadow', () => {
       }),
     )
 
-    // Always-approve -> exactly $0 incremental.
+    // Always-approve at zero latency -> exactly $0 incremental.
     const alwaysApprove = Result.getOrThrow(
       simulateXenonParityShadow({
         sessionDate: '2026-12-21',
@@ -876,7 +957,7 @@ describe('xenon-parity-shadow', () => {
         minuteBarsBySymbol: bars,
         slippageBps: 2,
         protocolSchemaVersion: 'bayn.jev.protocol.v59',
-        jevEvaluations: approveAllEvaluations(det),
+        jevEvaluations: approveAllEvaluations(det, { decisionDelayMs: 0 }),
         liveLegs: [],
       }),
     )

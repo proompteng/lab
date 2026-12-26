@@ -25,8 +25,7 @@ import {
 const BPS_SCALE = 10_000n
 const PRICE_MICROS_SCALE = 1_000_000n
 const GRACE_WINDOW_MINUTES = 2
-// Matches JevClient's hard 10,000 ms timeout ceiling in src/jev/client.ts.
-const MAX_TIMELY_JEV_DECISION_DELAY_MS = 10_000
+const MINUTE_MS = 60_000
 const DEFAULT_MIN_PAIRED_SESSIONS = 5
 
 export const defaultXenonParitySymbols: readonly XenonSymbolMeta[] = v52CandidateSymbols.map((symbol) => {
@@ -348,6 +347,10 @@ interface PendingSimEntry {
   readonly signalPriceMicros: bigint | null
 }
 
+// Fix whole shares at the planned limit. A later bar can change the mark, never the submitted quantity.
+const plannedShares = (order: XenonPlannedEnterOrder): bigint =>
+  order.notionalMicros / order.bracketMicros.entryLimitPriceMicros
+
 const closeSimPosition = (
   position: ActiveSimPosition,
   exitMinute: number,
@@ -534,8 +537,7 @@ const matchLiveSkipReason = (
 
 interface ResolvedEvaluationTiming {
   readonly signalMinute: number
-  readonly decisionDelayMs: number
-  readonly sortTimeMs: number
+  readonly decisionOffsetMs: number
 }
 
 interface TimedJevEvaluation {
@@ -552,74 +554,67 @@ const resolveEvaluationTiming = (
     return { ok: false, gap: `UNTIMED_JEV_EVALUATION:${ev.id}` }
   }
   const signalMinute = ev.signalMinute
-  let decisionDelayMs: number
-  if (ev.decisionDelayMs !== undefined && ev.decisionDelayMs !== null) {
-    if (!Number.isFinite(ev.decisionDelayMs)) {
-      return { ok: false, gap: `INVALID_JEV_DECISION_TIME:${ev.id}` }
-    }
-    decisionDelayMs = ev.decisionDelayMs
-  } else if (
-    ev.decidedAt !== undefined &&
-    ev.decidedAt !== null &&
-    ev.barCloseAt !== undefined &&
-    ev.barCloseAt !== null
-  ) {
-    const decidedMs = Date.parse(ev.decidedAt)
-    const barCloseMs = Date.parse(ev.barCloseAt)
-    if (!Number.isFinite(decidedMs) || !Number.isFinite(barCloseMs)) {
-      return { ok: false, gap: `INVALID_JEV_DECISION_TIME:${ev.id}` }
-    }
-    decisionDelayMs = decidedMs - barCloseMs
-  } else if (ev.decidedAt !== undefined && ev.decidedAt !== null && sessionOpenMs !== null) {
-    const decidedMs = Date.parse(ev.decidedAt)
-    if (!Number.isFinite(decidedMs)) {
-      return { ok: false, gap: `INVALID_JEV_DECISION_TIME:${ev.id}` }
-    }
-    decisionDelayMs = decidedMs - (sessionOpenMs + (signalMinute + 1) * 60_000)
-  } else {
-    return { ok: false, gap: `UNTIMED_JEV_EVALUATION:${ev.id}` }
+  const invalid = { ok: false, gap: `INVALID_JEV_DECISION_TIME:${ev.id}` } as const
+  const closeOffsetMs = (signalMinute + 1) * MINUTE_MS
+  const expectedClose = sessionOpenMs === null ? null : sessionOpenMs + closeOffsetMs
+  const close = ev.barCloseAt == null ? expectedClose : Date.parse(ev.barCloseAt)
+  if (close !== null && (!Number.isFinite(close) || (expectedClose !== null && expectedClose !== close))) {
+    return invalid
   }
-
-  if (decisionDelayMs < 0) {
-    return { ok: false, gap: `INVALID_JEV_DECISION_TIME:${ev.id}` }
+  let delay = ev.decisionDelayMs
+  if (ev.decidedAt != null) {
+    if (close === null) return invalid
+    const actual = Date.parse(ev.decidedAt) - close
+    if (delay != null && delay !== actual) return invalid
+    delay = actual
   }
-  const parsedDecidedMs = ev.decidedAt !== undefined && ev.decidedAt !== null ? Date.parse(ev.decidedAt) : Number.NaN
-  const sortTimeMs = Number.isFinite(parsedDecidedMs)
-    ? parsedDecidedMs
-    : sessionOpenMs !== null
-      ? sessionOpenMs + (signalMinute + 1) * 60_000 + decisionDelayMs
-      : (signalMinute + 1) * 60_000 + decisionDelayMs
-  return { ok: true, timing: { signalMinute, decisionDelayMs, sortTimeMs } }
+  if (delay == null) return { ok: false, gap: `UNTIMED_JEV_EVALUATION:${ev.id}` }
+  if (!Number.isFinite(delay) || delay < 0) return invalid
+  return { ok: true, timing: { signalMinute, decisionOffsetMs: closeOffsetMs + delay } }
 }
 
+// The audit checks inference availability against the request deadline separately from bar age.
 const matchJevEvaluations = (
   evaluationsByKey: ReadonlyMap<string, readonly TimedJevEvaluation[]>,
   symbol: string,
   side: 'LONG' | 'SHORT',
   tag: string,
   signalMinute: number,
-  consumedEvalIds?: Set<string>,
-): {
-  readonly matched: readonly TimedJevEvaluation[]
-  readonly terminal: TimedJevEvaluation | null
-} => {
-  const candidates = evaluationsByKey.get(legKey(symbol, side, tag))
-  if (candidates === undefined || candidates.length === 0) {
-    return { matched: [], terminal: null }
-  }
+  consumedEvalIds: Set<string>,
+  gaps: string[],
+): TimedJevEvaluation | null => {
+  const candidates = evaluationsByKey.get(legKey(symbol, side, tag)) ?? []
   const matched = candidates
     .filter((entry) => withinGraceWindow(entry.timing.signalMinute, signalMinute))
-    .toSorted(
-      (a, b) =>
-        a.timing.sortTimeMs - b.timing.sortTimeMs ||
-        a.timing.signalMinute - b.timing.signalMinute ||
-        compareCodePoint(a.ev.id, b.ev.id),
-    )
-  if (matched.length === 0) return { matched: [], terminal: null }
-  if (consumedEvalIds !== undefined) {
-    for (const entry of matched) consumedEvalIds.add(entry.ev.id)
+    .toSorted((a, b) => a.timing.decisionOffsetMs - b.timing.decisionOffsetMs)
+  const deadline = (signalMinute + 1 + GRACE_WINDOW_MINUTES) * MINUTE_MS
+  let terminal: TimedJevEvaluation | null = null
+  for (const entry of matched) {
+    const { ev, timing } = entry
+    consumedEvalIds.add(ev.id)
+    // A later cycle cannot rewrite a verdict after an already executable entry.
+    const entered =
+      terminal !== null &&
+      isV59EvaluationApproved(terminal.ev) &&
+      timing.decisionOffsetMs > Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS) * MINUTE_MS
+    if (timing.decisionOffsetMs >= deadline || entered) {
+      gaps.push(isV59EvaluationApproved(ev) ? `LATE_JEV_APPROVAL:${ev.id}` : `LATE_JEV_DECISION:${ev.id}`)
+      continue
+    }
+    if (
+      terminal !== null &&
+      terminal.timing.decisionOffsetMs === timing.decisionOffsetMs &&
+      (terminal.ev.usable !== ev.usable ||
+        terminal.ev.activeAdmitted !== ev.activeAdmitted ||
+        terminal.ev.convictionAdmitted !== ev.convictionAdmitted ||
+        terminal.ev.basketDroppedReason !== ev.basketDroppedReason)
+    ) {
+      gaps.push(`CONFLICTING_JEV_EVALUATIONS:${symbol}:${side}:${tag}:m${signalMinute}`)
+      return null
+    }
+    terminal = entry
   }
-  return { matched, terminal: matched.at(-1) ?? null }
+  return terminal
 }
 
 const isV59EvaluationApproved = (ev: XenonV59JevEvaluationObservation | null): boolean =>
@@ -737,7 +732,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         }
         const rawEntry = toMicros(bar.open)
         const entryPriceMicros = applyAdverseSlippage(rawEntry, pending.order.side === 'LONG', input.slippageBps)
-        const requestedShares = toMicros(pending.order.notionalUsd) / entryPriceMicros
+        const requestedShares = plannedShares(pending.order)
         if (requestedShares <= 0n) continue
         openPositions.set(pending.order.symbol, {
           order: pending.order,
@@ -970,7 +965,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         coverageGaps.push(`ENTRY_CLOSE_FALLBACK:${order.symbol}:m${m}`)
       }
       const entryPriceMicros = applyAdverseSlippage(rawEntry, order.side === 'LONG', input.slippageBps)
-      const requestedShares = toMicros(order.notionalUsd) / entryPriceMicros
+      const requestedShares = plannedShares(order)
       if (requestedShares <= 0n) continue
       openPositions.set(order.symbol, {
         order,
@@ -1153,27 +1148,22 @@ export const simulateXenonParityShadow = (
 
     let v59Disposition: XenonV59CandidateDisposition | null = null
     if (includeV59Parity) {
-      const { terminal } = matchJevEvaluations(
+      const terminal = matchJevEvaluations(
         evaluationsByKey,
         theo.symbol,
         theo.side,
         theo.tag,
         theo.signalMinute,
         consumedEvalIds,
+        v59GatedCoverageGaps,
       )
       if (terminal !== null) {
-        const { ev, timing } = terminal
-        const totalDelayMs = (timing.signalMinute - theo.signalMinute) * 60_000 + timing.decisionDelayMs
+        const { ev } = terminal
         if (!ev.usable) {
           v59Disposition = 'JEV_UNAVAILABLE'
           jevUnavailableCount += 1
           jevUnavailableTheoreticalNet += theoNet
         } else {
-          if (isV59EvaluationApproved(ev) && totalDelayMs > MAX_TIMELY_JEV_DECISION_DELAY_MS) {
-            v59GatedCoverageGaps.push(`LATE_JEV_APPROVAL:${ev.id}`)
-          } else if (!isV59EvaluationApproved(ev) && timing.decisionDelayMs > MAX_TIMELY_JEV_DECISION_DELAY_MS) {
-            v59GatedCoverageGaps.push(`LATE_JEV_DECISION:${ev.id}`)
-          }
           usableEvaluatedCount += 1
           evaluatedDeterministicNet += theoNet
           if (ev.convictionAdmitted) {
@@ -1321,13 +1311,14 @@ export const simulateXenonParityShadow = (
       admitEnterOrder: (order, signalMinute) => {
         const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
         const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
-        const { terminal } = matchJevEvaluations(
+        const terminal = matchJevEvaluations(
           evaluationsByKey,
           order.symbol,
           order.side,
           order.tag,
           signalMinute,
           consumedEvalIds,
+          v59GatedCoverageGaps,
         )
         if (terminal === null) {
           if (!isSim1Candidate) {
@@ -1343,22 +1334,14 @@ export const simulateXenonParityShadow = (
           }
           return { admit: false }
         }
-        const totalDelayMs = (terminal.timing.signalMinute - signalMinute) * 60_000 + terminal.timing.decisionDelayMs
-        if (!isV59EvaluationApproved(terminal.ev)) {
-          if (terminal.timing.decisionDelayMs > MAX_TIMELY_JEV_DECISION_DELAY_MS) {
-            v59GatedCoverageGaps.push(`LATE_JEV_DECISION:${terminal.ev.id}`)
-          }
-          return { admit: false }
-        }
-        if (totalDelayMs > MAX_TIMELY_JEV_DECISION_DELAY_MS) {
+        if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
+        // The opening print of m+1 coincides with the signal bar close. Even 1 ms later needs a new mark.
+        const entryMinute = Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS)
+        if (entryMinute >= flattenMinute) {
           v59GatedCoverageGaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
-          const causalEntryMinute = signalMinute + 1 + Math.ceil(totalDelayMs / 60_000)
-          if (causalEntryMinute <= signalMinute + 1 + GRACE_WINDOW_MINUTES && causalEntryMinute < flattenMinute) {
-            return { admit: true, entryMinute: causalEntryMinute }
-          }
           return { admit: false }
         }
-        return { admit: true }
+        return { admit: true, entryMinute }
       },
     })
     if (Result.isFailure(sim2)) return Result.fail(sim2.failure)
@@ -1714,7 +1697,8 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
     feesMicros: approval.v59GatedTrajectoryFeesMicros,
     netPnlMicros: approval.v59GatedTrajectoryNetPnlMicros,
     tradedNotionalMicros: approval.v59GatedTrajectoryNotionalMicros,
-    entryFillRate: 1,
+    // Minute bars establish a mark. They do not establish a filled order.
+    entryFillRate: null,
     entryVsSignalMedianBps: medianOrNull(signalSlippages),
     entryVsReferenceMedianBps: null,
     roundTrip: {
@@ -1744,6 +1728,9 @@ export const summarizeXenonV59PairedEvidence = (
     )
     .toSorted((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
 
+  if (new Set(v59Receipts.map((row) => row.sessionDate)).size !== v59Receipts.length) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'Repeated v59 session date' })
+  }
   let pairedMeasuredSessions = 0
   let cleanNoSignalSessions = 0
   let v59BlockedNoTradeSessions = 0
