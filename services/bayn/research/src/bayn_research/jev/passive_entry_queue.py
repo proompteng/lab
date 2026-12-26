@@ -211,6 +211,8 @@ class PassiveEntryConfig:
     retrace_bps: float = 5.0
     tick_usd: float = TICK_USD
     deplete_queue_on_trade_through: bool = False
+    wait_for_tight_quote: bool = False
+    min_effective_stop_bps: float = 15.0
 
     @property
     def followup_ms(self) -> int:
@@ -244,6 +246,8 @@ class PassiveEntryConfig:
             raise ValueError("max_quote_age_ms must be non-negative")
         if self.multislice_buckets < 1:
             raise ValueError("multislice_buckets must be >= 1")
+        if self.min_effective_stop_bps < 0.0:
+            raise ValueError("min_effective_stop_bps must be non-negative")
 
 
 @dataclass(frozen=True)
@@ -269,19 +273,41 @@ class PortfolioEnvelopeConfig:
     incomplete_exit_policy: IncompleteExitPolicy = "raise"
     target_require_strict_through: bool = True
     exit_bar_participation_cap: float = 0.25
+    early_inflection_setup_noul_ceiling: float | None = None
+    borrow_bps_per_short_entry: float = 0.0
+    request_cost_usd: float = 0.0
+    max_symbol_usd_override: float | None = None
+    risk_budget_bps_override: float | None = None
 
     def __post_init__(self) -> None:
         if not (0.0 < self.exit_bar_participation_cap <= 1.0):
             raise ValueError("exit_bar_participation_cap must lie in (0, 1]")
+        if self.borrow_bps_per_short_entry < 0.0 or self.request_cost_usd < 0.0:
+            raise ValueError("borrow and request costs must be non-negative")
+        if self.max_symbol_usd_override is not None and self.max_symbol_usd_override <= 0.0:
+            raise ValueError("max_symbol_usd_override must be positive when set")
+        if self.risk_budget_bps_override is not None and self.risk_budget_bps_override <= 0.0:
+            raise ValueError("risk_budget_bps_override must be positive when set")
+        if self.early_inflection_setup_noul_ceiling is not None and not (
+            0.0 < self.early_inflection_setup_noul_ceiling <= 1.0
+        ):
+            raise ValueError("early_inflection_setup_noul_ceiling must lie in (0, 1]")
 
     def limits(self) -> tuple[float, float, float, float, float, float | None]:
         """Return `(max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult)`."""
         eq = self.starting_equity_usd
         if self.envelope == "v7_2_5x_capped":
-            return (eq * 2.5, eq * 1.667, eq * 1.5, 375.0, 100.0, 4.0)
-        if self.envelope == "conservative_v6":
-            return (eq * 1.8, eq * 1.0, eq * 1.0, 400.0, 100.0, None)
-        raise ValueError(f"Unsupported envelope: {self.envelope!r}")
+            base = (eq * 2.5, eq * 1.667, eq * 1.5, 375.0, 100.0, 4.0)
+        elif self.envelope == "conservative_v6":
+            base = (eq * 1.8, eq * 1.0, eq * 1.0, 400.0, 100.0, None)
+        else:
+            raise ValueError(f"Unsupported envelope: {self.envelope!r}")
+        max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult = base
+        if self.max_symbol_usd_override is not None:
+            max_sym = self.max_symbol_usd_override
+        if self.risk_budget_bps_override is not None:
+            risk_budget_bps = self.risk_budget_bps_override
+        return (max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult)
 
 
 @dataclass(frozen=True)
@@ -604,19 +630,32 @@ def simulate_entry_execution(
         return _empty_fill(0, arr_close_ms, "NONPOSITIVE_TARGET_SHARES")
 
     qa = quote_series.get(arr_ms)
-    if qa is None:
-        return _empty_fill(target_shares, arr_close_ms, "MISSING_ARRIVAL_QUOTE")
-    if not qa.is_valid_last():
-        return _empty_fill(target_shares, arr_close_ms, "INVALID_OR_CROSSED_ARRIVAL_QUOTE")
-    sp_bps = qa.last_spread_bps()
-    if sp_bps > cfg.max_spread_bps:
-        return _empty_fill(target_shares, arr_close_ms, "ARRIVAL_SPREAD_EXCEEDS_CAP")
-    disp_sz = qa.opp_displayed_size(direction)
-    if cfg.mode != "OPTIMISTIC_TOUCH_NO_QUEUE" and disp_sz <= 0:
-        return _empty_fill(target_shares, arr_close_ms, "ZERO_ARRIVAL_DISPLAYED_SIZE")
-
-    touch_px = qa.touch_price(direction)
-    mid_arr = qa.last_mid()
+    can_wait_quote = cfg.wait_for_tight_quote and cfg.mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B")
+    if can_wait_quote:
+        qa_valid = (
+            qa is not None
+            and qa.is_valid_last()
+            and qa.last_spread_bps() <= cfg.max_spread_bps
+            and qa.opp_displayed_size(direction) > 0
+        )
+        sp_bps = qa.last_spread_bps() if (qa_valid and qa is not None) else None
+        disp_sz = qa.opp_displayed_size(direction) if (qa_valid and qa is not None) else 0
+        touch_px = qa.touch_price(direction) if (qa_valid and qa is not None) else None
+        mid_arr = qa.last_mid() if (qa_valid and qa is not None) else 0.0
+    else:
+        qa_valid = True
+        if qa is None:
+            return _empty_fill(target_shares, arr_close_ms, "MISSING_ARRIVAL_QUOTE")
+        if not qa.is_valid_last():
+            return _empty_fill(target_shares, arr_close_ms, "INVALID_OR_CROSSED_ARRIVAL_QUOTE")
+        sp_bps = qa.last_spread_bps()
+        if sp_bps > cfg.max_spread_bps:
+            return _empty_fill(target_shares, arr_close_ms, "ARRIVAL_SPREAD_EXCEEDS_CAP")
+        disp_sz = qa.opp_displayed_size(direction)
+        if cfg.mode != "OPTIMISTIC_TOUCH_NO_QUEUE" and disp_sz <= 0:
+            return _empty_fill(target_shares, arr_close_ms, "ZERO_ARRIVAL_DISPLAYED_SIZE")
+        touch_px = qa.touch_price(direction)
+        mid_arr = qa.last_mid()
     entry_slip = cfg.extra_aggressive_slip_bps / BPS_SCALE
     deadline_ms = arr_close_ms + cfg.followup_ms
 
@@ -790,6 +829,7 @@ def simulate_entry_execution(
     if _stop_at_close(arr_ms, qa, None):
         return _empty_fill(target_shares, arr_close_ms, "STOP_BREACHED_AT_ARRIVAL")
     if mode == "IOC_1SHOT_TOUCH":
+        assert touch_px is not None
         px = touch_px * (1.0 + direction * entry_slip)
         ioc_sh = _affordable(min(target_shares, disp_sz), px)
         ioc_cost = ioc_sh * px
@@ -803,21 +843,36 @@ def simulate_entry_execution(
                 break
             working_end_ms = bms + b_ms
             qb = quote_series.get(bms)
-            # The arrival bucket precedes the first IOC fill. On later buckets
-            # protect the existing position before submitting another slice.
-            if bms > arr_ms and _stop_at_close(bms, qb, trade_series.get(bms)):
+            # The arrival bucket precedes the first IOC fill. Check stops at every close
+            # when waiting on a missing/wide arrival quote, and after arrival otherwise.
+            if (bms > arr_ms or can_wait_quote) and _stop_at_close(
+                bms, qb, None if bms == arr_ms else trade_series.get(bms)
+            ):
                 break
             if qb is None or not qb.is_valid_last():
                 continue
-            if qb.last_spread_bps() > cfg.max_spread_bps:
+            q_sp = qb.last_spread_bps()
+            if q_sp > cfg.max_spread_bps:
                 continue
             sz = qb.opp_displayed_size(direction)
             if sz <= 0:
                 continue
-            px = qb.touch_price(direction) * (1.0 + direction * entry_slip)
+            q_touch = qb.touch_price(direction)
+            if can_wait_quote and first_fill_ms is None:
+                stop_dist_raw = direction * (q_touch - stop_price_usd)
+                if (
+                    q_touch <= 0.0
+                    or stop_dist_raw <= 0.0
+                    or (stop_dist_raw / q_touch * BPS_SCALE) < cfg.min_effective_stop_bps
+                ):
+                    continue
+            px = q_touch * (1.0 + direction * entry_slip)
             take = _affordable(min(rem, sz), px)
             if not take:
                 continue
+            if touch_px is None:
+                touch_px = q_touch
+                sp_bps = q_sp
             ioc_sh += take
             ioc_cost += take * px
             rem -= take
@@ -831,9 +886,11 @@ def simulate_entry_execution(
         "PASSIVE_RETRACE_5BP",
         "OPTIMISTIC_TOUCH_NO_QUEUE",
     ):
+        assert qa is not None
         lim, q_ahead = _compute_passive_limit_and_queue(mode, direction, qa, cfg)
         _run_passive_leg(target_shares, lim, q_ahead, allow_esc=False)
     elif mode == "PASSIVE_JOIN_ESC_IOC":
+        assert qa is not None
         lim, q_ahead = _compute_passive_limit_and_queue(mode, direction, qa, cfg)
         _run_passive_leg(target_shares, lim, q_ahead, allow_esc=True)
     elif mode in (
@@ -842,6 +899,7 @@ def simulate_entry_execution(
         "HYBRID_IOC1_PASS_MID",
         "HYBRID_IOC1_PASS_MID_ESC",
     ):
+        assert qa is not None and touch_px is not None
         px = touch_px * (1.0 + direction * entry_slip)
         ioc_sh = _affordable(min(target_shares, disp_sz), px)
         ioc_cost = ioc_sh * px
@@ -857,8 +915,15 @@ def simulate_entry_execution(
 
     filled_sh = ioc_sh + pass_sh + esc_sh
     avg_px = (ioc_cost + pass_cost + esc_cost) / filled_sh if filled_sh > 0 else None
-    pi_bps = (direction * (touch_px - avg_px) / touch_px * BPS_SCALE) if avg_px is not None else None
+    pi_bps = (
+        direction * (touch_px - avg_px) / touch_px * BPS_SCALE
+        if avg_px is not None and touch_px is not None and touch_px > 0.0
+        else None
+    )
     eff_first_fill_ms = first_fill_ms if first_fill_ms is not None else last_fill_ms
+    rej_reason: str | None = None
+    if can_wait_quote and filled_sh == 0 and not qa_valid:
+        rej_reason = "STOP_BREACHED_WAITING_QUOTE" if stop_invalidated else "NO_VALID_QUOTE_IN_WINDOW"
     return PassiveFillResult(
         target_shares=target_shares,
         filled_shares=filled_sh,
@@ -875,7 +940,7 @@ def simulate_entry_execution(
         first_fill_ms=eff_first_fill_ms,
         last_fill_ms=last_fill_ms,
         working_end_ms=working_end_ms,
-        arrival_rejected_reason=None,
+        arrival_rejected_reason=rej_reason,
         quote_disappeared=quote_disappeared,
         stop_invalidated_while_waiting=stop_invalidated,
         ofi_canceled=ofi_canceled,
@@ -922,12 +987,19 @@ def _simulate_1m_exit(
             return price * (1.0 - d_sign * exit_slip), ms + bucket_ms, True, "STOP_INTRAMINUTE"
     if not bars:
         raise IncompleteExitError(f"Missing bars for {proposal.symbol} on {session_date}")
-    tgt_dist = abs(proposal.target_price_usd - proposal.entry_proxy_usd) * env.target_extension_multiplier
-    ext_tgt = _quantize_penny(
-        proposal.entry_proxy_usd + d_sign * tgt_dist,
-        "DOWN" if d_sign == 1 else "UP",
-        TICK_USD,
+    uncapped_runner = (
+        env.early_inflection_setup_noul_ceiling is not None
+        and proposal.setup_noul < env.early_inflection_setup_noul_ceiling
     )
+    if uncapped_runner:
+        ext_tgt: float | None = None
+    else:
+        tgt_dist = abs(proposal.target_price_usd - proposal.entry_proxy_usd) * env.target_extension_multiplier
+        ext_tgt = _quantize_penny(
+            proposal.entry_proxy_usd + d_sign * tgt_dist,
+            "DOWN" if d_sign == 1 else "UP",
+            TICK_USD,
+        )
 
     flatten_m = min(env.flatten_minute, session_close_minute - 5)
     hold_45m_be20 = env.exit_horizon == "v53_45m_be20"
@@ -950,15 +1022,16 @@ def _simulate_1m_exit(
         if (d_sign == 1 and b.low <= cur_stop) or (d_sign == -1 and b.high >= cur_stop):
             px = cur_stop * (1.0 - d_sign * exit_slip)
             return px, observed_ms, True, ("BE_STOP" if ratcheted else "STOP")
-        if env.target_require_strict_through:
-            hit_tgt = (
-                (d_sign == 1 and b.high > ext_tgt + 1e-9) or (d_sign == -1 and b.low < ext_tgt - 1e-9)
-            ) and math.floor(b.volume * env.exit_bar_participation_cap) >= position_shares
-        else:
-            hit_tgt = (d_sign == 1 and b.high >= ext_tgt) or (d_sign == -1 and b.low <= ext_tgt)
-        if hit_tgt:
-            px = ext_tgt * (1.0 - d_sign * exit_slip)
-            return px, observed_ms, False, "TARGET"
+        if ext_tgt is not None:
+            if env.target_require_strict_through:
+                hit_tgt = (
+                    (d_sign == 1 and b.high > ext_tgt + 1e-9) or (d_sign == -1 and b.low < ext_tgt - 1e-9)
+                ) and math.floor(b.volume * env.exit_bar_participation_cap) >= position_shares
+            else:
+                hit_tgt = (d_sign == 1 and b.high >= ext_tgt) or (d_sign == -1 and b.low <= ext_tgt)
+            if hit_tgt:
+                px = ext_tgt * (1.0 - d_sign * exit_slip)
+                return px, observed_ms, False, "TARGET"
         if hold_45m_be20 and not ratcheted:
             fav_bps = d_sign * ((b.high if d_sign == 1 else b.low) - fill_px) / fill_px * BPS_SCALE
             if fav_bps >= env.be_trigger_bps:
@@ -1276,6 +1349,7 @@ def replay_passive_queue_portfolio(
     env: PortfolioEnvelopeConfig,
     *,
     side_filter: int | None = None,
+    request_counts_by_date: Mapping[str, int] | None = None,
 ) -> PortfolioReplaySummary:
     """Strictly causal portfolio replay with working-order reservations over all eligible dates."""
     max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult = env.limits()
@@ -1300,6 +1374,7 @@ def replay_passive_queue_portfolio(
     total_pi_usd = 0.0
 
     for d in dates:
+        req_cost = (request_counts_by_date.get(d, 0) if request_counts_by_date else 0) * env.request_cost_usd
         day_candidates = sorted(
             admitted_by_date.get(d, ()),
             key=lambda x: (x[0], -(x[1].composite_rank or 0.0), x[1].symbol, x[1].proposal_id),
@@ -1308,7 +1383,7 @@ def replay_passive_queue_portfolio(
             day_candidates = [x for x in day_candidates if x[1].direction == side_filter]
         if not day_candidates:
             n_idle_dates += 1
-            daily_pnls.append(0.0)
+            daily_pnls.append(-req_cost)
             continue
 
         sess_close = close_minutes.get(d, 390)
@@ -1379,6 +1454,8 @@ def replay_passive_queue_portfolio(
                 continue
 
             d_sign = p.direction
+            can_wait_quote = cfg.wait_for_tight_quote and cfg.mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B")
+            keep_decision_res = False
             if is_decision:
                 touch_px = p.entry_proxy_usd
             else:
@@ -1386,11 +1463,22 @@ def replay_passive_queue_portfolio(
                 q_d = quotes_by_sym_date.get((p.symbol, d), {})
                 t_d = trades_by_sym_date.get((p.symbol, d), {})
                 qa = q_d.get(arr_ms)
-                if qa is None or not qa.is_valid_last() or qa.last_spread_bps() > cfg.max_spread_bps:
+                qa_valid = (
+                    qa is not None
+                    and qa.is_valid_last()
+                    and qa.last_spread_bps() <= cfg.max_spread_bps
+                    and (cfg.mode == "OPTIMISTIC_TOUCH_NO_QUEUE" or qa.opp_displayed_size(d_sign) > 0)
+                )
+                if qa_valid and qa is not None:
+                    touch_px = qa.touch_price(d_sign)
+                elif not can_wait_quote:
                     continue
-                if cfg.mode != "OPTIMISTIC_TOUCH_NO_QUEUE" and qa.opp_displayed_size(d_sign) <= 0:
-                    continue
-                touch_px = qa.touch_price(d_sign)
+                else:
+                    if _bucket_stop_price(d_sign, p.stop_price_usd, qa, None) is not None:
+                        continue
+                    assert prior is not None
+                    keep_decision_res = True
+                    touch_px = p.entry_proxy_usd
             stop_dist = d_sign * (touch_px - p.stop_price_usd)
             if touch_px <= 0.0 or stop_dist <= 0.0 or (stop_dist / touch_px * BPS_SCALE) < env.min_effective_stop_bps:
                 continue
@@ -1441,13 +1529,17 @@ def replay_passive_queue_portfolio(
                 )
                 continue
             assert prior is not None
-            tgt_sh = min(tgt_sh, prior[0])
+            if keep_decision_res:
+                tgt_sh = prior[0]
+                reserved_notional = prior[1].reserved_notional_usd
+                reserved_risk = prior[1].reserved_risk_usd
+            else:
+                tgt_sh = min(tgt_sh, prior[0])
+                reserved_notional = touch_px * tgt_sh
+                reserved_risk = stop_dist * tgt_sh
             fill_attempts += 1
             tgt_sh_total += tgt_sh
-            # A later slice can move against the stop or consume more short collateral.
-            # Spend only the amounts reserved at arrival, even when prices subsequently change.
-            reserved_notional = touch_px * tgt_sh
-            reserved_risk = stop_dist * tgt_sh
+            entry_cfg = replace(cfg, min_effective_stop_bps=env.min_effective_stop_bps) if can_wait_quote else cfg
             fill = simulate_entry_execution(
                 d_sign,
                 tgt_sh,
@@ -1455,7 +1547,7 @@ def replay_passive_queue_portfolio(
                 arr_ms,
                 q_d,
                 t_d,
-                cfg,
+                entry_cfg,
                 reserved_notional_usd=reserved_notional,
                 reserved_risk_usd=reserved_risk,
             )
@@ -1500,7 +1592,13 @@ def replay_passive_queue_portfolio(
                     sh = fill.filled_shares
                     gross_pnl = d_sign * (exit_px - avg_px) * sh
                     fees = calculate_effective_regulatory_fees(sh, avg_px * sh, exit_px * sh, d_sign, d)
-                    net_pnl = gross_pnl - fees
+                    borrow = (
+                        avg_px * sh * (env.borrow_bps_per_short_entry / BPS_SCALE)
+                        if (d_sign == -1 and env.borrow_bps_per_short_entry > 0.0)
+                        else 0.0
+                    )
+                    net_pnl = gross_pnl - fees - borrow
+                    ref_touch = fill.arrival_touch_price if fill.arrival_touch_price is not None else touch_px
 
                     ioc_leg = (
                         d_sign * (exit_px - fill.ioc_cost / fill.ioc_shares) * fill.ioc_shares
@@ -1523,7 +1621,7 @@ def replay_passive_queue_portfolio(
                     pass_sh_total += fill.passive_shares
                     ioc_sh_total += fill.ioc_shares
                     esc_sh_total += fill.escalated_shares
-                    total_pi_usd += d_sign * (touch_px - avg_px) * sh
+                    total_pi_usd += d_sign * (ref_touch - avg_px) * sh
 
                     filled_trade = PortfolioTrade(
                         session_date=d,
@@ -1538,7 +1636,7 @@ def replay_passive_queue_portfolio(
                         exit_ms=exit_ms,
                         avg_entry_price=avg_px,
                         exit_price=exit_px,
-                        arrival_touch_price=touch_px,
+                        arrival_touch_price=ref_touch,
                         notional_usd=avg_px * sh,
                         risk_usd=abs(avg_px - p.stop_price_usd) * sh,
                         gross_pnl_usd=gross_pnl,
@@ -1570,7 +1668,7 @@ def replay_passive_queue_portfolio(
         for pos in open_positions:
             realized += pos.net_pnl_usd
             trades.append(pos)
-        daily_pnls.append(realized)
+        daily_pnls.append(realized - req_cost)
 
     n_dates = len(dates)
     total_net = float(sum(daily_pnls))
