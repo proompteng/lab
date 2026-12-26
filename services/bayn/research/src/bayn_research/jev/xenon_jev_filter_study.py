@@ -64,6 +64,7 @@ from bayn_research.jev.xenon_execution_parity import (
     DEFAULT_EQUITY_USD,
     DEFAULT_HFT_VAULT,
     DEFAULT_XENON_POLICY,
+    DIAGNOSTICS_KIND,
     EXPECTED_COMPOUND_MANIFEST_SHA256,
     EXPECTED_HFT_MANIFEST_SHA256,
     HEADLINE_COST_BPS,
@@ -81,6 +82,7 @@ from bayn_research.jev.xenon_execution_parity import (
     _compute_net_pnl,
     _compute_sharpe,
     _evaluate_leg_execution,
+    _is_valid_ohlc_bar,
     _PendingBasketLeg,
     _session_summary,
     _simulate_position_exit,
@@ -1468,20 +1470,24 @@ class XenonCandidateEvent:
     order: XenonPlannedOrder
     is_hft_date: bool
     theo_filled: bool
-    theo_ret_bps: float
-    theo_pnl_usd: float
+    theo_ret_bps: float | None
+    theo_pnl_usd: float | None
     bundle_filled: bool
-    bundle_ret_bps: float
-    bundle_pnl_usd: float
+    bundle_ret_bps: float | None
+    bundle_pnl_usd: float | None
     proxy_admitted: bool
     theo_full_hold_pnl_usd: float | None = None
     bundle_full_hold_pnl_usd: float | None = None
     theo_m29_pnl_usd: float | None = None
     bundle_m29_pnl_usd: float | None = None
-    theo_exit_minute: int = 385
-    bundle_exit_minute: int = 385
+    theo_exit_minute: int | None = 385
+    bundle_exit_minute: int | None = 385
     w1a_score: float = 0.0
     w1b_d_am: int | None = None
+    theo_filled_shares: int = 0
+    bundle_filled_shares: int = 0
+    theo_valuation_missing: bool = False
+    bundle_valuation_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -1625,16 +1631,20 @@ def generate_xenon_candidate_events(
         is_hft = sess.date in hft_dates
         open_pos_theo: list[XenonOpenPos] = []
         open_pos_for_bundle: list[XenonOpenPos] = []
-        m1_theo_meta: dict[str, tuple[int, float, int, int]] = {}
-        m1_bundle_meta: dict[str, tuple[int, float, int, int]] = {}
+        m1_theo_meta: dict[str, tuple[int, float, int, int | None]] = {}
+        m1_bundle_meta: dict[str, tuple[int, float, int, int | None]] = {}
 
         def _prune_exited_positions(
             positions: list[XenonOpenPos],
-            meta_map: dict[str, tuple[int, float, int, int]],
+            meta_map: dict[str, tuple[int, float, int, int | None]],
             *,
             minute: int = 29,
         ) -> None:
-            exited_syms = {sym for sym, (_idx, _ent, _sh, orig_exit_m) in meta_map.items() if orig_exit_m < minute}
+            exited_syms = {
+                sym
+                for sym, (_idx, _ent, _sh, orig_exit_m) in meta_map.items()
+                if orig_exit_m is not None and orig_exit_m < minute
+            }
             if not exited_syms:
                 return
             positions[:] = [p for p in positions if p.symbol not in exited_syms]
@@ -1684,7 +1694,7 @@ def generate_xenon_candidate_events(
 
         def _settle_w1b_exits(
             exits: Sequence[XenonPlannedOrder],
-            meta_map: dict[str, tuple[int, float, int, int]],
+            meta_map: dict[str, tuple[int, float, int, int | None]],
             positions: list[XenonOpenPos],
             *,
             is_bundle: bool,
@@ -1700,12 +1710,31 @@ def generate_xenon_candidate_events(
                     continue
                 ev_idx, ent_px, shares, orig_exit_m = info
                 # Only override if the opening leg had not already stopped out strictly before m=29.
-                if orig_exit_m < minute:
+                if orig_exit_m is not None and orig_exit_m < minute:
                     continue
                 ex_bar = _sess.bars.get(ex.symbol, {}).get(minute)
-                ex_px = ex_bar.close if ex_bar is not None else ent_px
                 ev = events[ev_idx]
                 assert ev.order.side is not None
+                if not _is_valid_ohlc_bar(ex_bar):
+                    if is_bundle:
+                        events[ev_idx] = replace(
+                            ev,
+                            bundle_ret_bps=None,
+                            bundle_pnl_usd=None,
+                            bundle_exit_minute=None,
+                            bundle_valuation_missing=True,
+                        )
+                    else:
+                        events[ev_idx] = replace(
+                            ev,
+                            theo_ret_bps=None,
+                            theo_pnl_usd=None,
+                            theo_exit_minute=None,
+                            theo_valuation_missing=True,
+                        )
+                    continue
+                assert ex_bar is not None
+                ex_px = ex_bar.close
                 dsign = 1 if ev.order.side == "LONG" else -1
                 pnl = _compute_net_pnl(
                     side=ev.order.side,
@@ -1717,9 +1746,21 @@ def generate_xenon_candidate_events(
                 )
                 ret_bps = (dsign * (ex_px / ent_px - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS) if ent_px > 0 else 0.0
                 if is_bundle:
-                    events[ev_idx] = replace(ev, bundle_ret_bps=ret_bps, bundle_pnl_usd=pnl)
+                    events[ev_idx] = replace(
+                        ev,
+                        bundle_ret_bps=ret_bps,
+                        bundle_pnl_usd=pnl,
+                        bundle_exit_minute=minute,
+                        bundle_valuation_missing=False,
+                    )
                 else:
-                    events[ev_idx] = replace(ev, theo_ret_bps=ret_bps, theo_pnl_usd=pnl)
+                    events[ev_idx] = replace(
+                        ev,
+                        theo_ret_bps=ret_bps,
+                        theo_pnl_usd=pnl,
+                        theo_exit_minute=minute,
+                        theo_valuation_missing=False,
+                    )
 
         def _eval_batch(
             m: int,
@@ -1730,8 +1771,8 @@ def generate_xenon_candidate_events(
             _is_hft: bool = is_hft,
             _open_pos_theo: list[XenonOpenPos] = open_pos_theo,
             _open_pos: list[XenonOpenPos] = open_pos_for_bundle,
-            _m1_theo_meta: dict[str, tuple[int, float, int, int]] = m1_theo_meta,
-            _m1_bundle_meta: dict[str, tuple[int, float, int, int]] = m1_bundle_meta,
+            _m1_theo_meta: dict[str, tuple[int, float, int, int | None]] = m1_theo_meta,
+            _m1_bundle_meta: dict[str, tuple[int, float, int, int | None]] = m1_bundle_meta,
         ) -> None:
             enters = [o for o in planned if o.action == "ENTER"]
             if not enters:
@@ -1740,7 +1781,8 @@ def generate_xenon_candidate_events(
                 {o.symbol: o for o in bundle_planned if o.action == "ENTER"} if bundle_planned is not None else None
             )
             basket_id = f"{_sess.date}:m{m}"
-            has_5s = _is_hft and bool(_sess.quotes_5s)
+            # Feed mode is strictly exogenous (never consult full-day future quote presence).
+            has_5s = _is_hft
             theo_cfg = ExecConfig(name="THEORETICAL_V2D", collar_mode="theoretical", grace_minutes=3)
             pending_theo_legs: list[_PendingBasketLeg] = []
             basket_theo_filled: list[XenonOpenPos] = []
@@ -1767,6 +1809,9 @@ def generate_xenon_candidate_events(
                     pending_legs=pending_theo_legs,
                     equity_usd=equity_usd,
                 )
+                t_filled_sh = (
+                    t_leg.filled_shares if (t_leg.admitted and t_leg.filled and t_leg.filled_shares > 0) else 0
+                )
                 if t_leg.admitted and t_leg.entry_limit_price_micros is not None and t_leg.planned_shares > 0:
                     pending_theo_legs.append(
                         _PendingBasketLeg(
@@ -1783,14 +1828,19 @@ def generate_xenon_candidate_events(
                             fill_time_s=t_leg.fill_time_s if t_leg.filled else None,
                             expire_s=t_leg.expire_s,
                             fill_bucket_duration_s=t_leg.fill_bucket_duration_s,
+                            filled_shares=t_filled_sh,
                         )
                     )
                 t_filled = bool(
-                    t_leg.admitted and t_leg.filled and t_leg.fill_price_micros is not None and t_leg.planned_shares > 0
+                    t_leg.admitted and t_leg.filled and t_leg.fill_price_micros is not None and t_filled_sh > 0
                 )
+                t_val_missing = False
+                t_pnl: float | None = 0.0
+                t_ret_bps: float | None = 0.0
+                t_ex_m: int | None = m
                 if t_filled and t_leg.fill_price_micros is not None:
                     t_ent = t_leg.fill_price_micros / 1e6
-                    t_sh = t_leg.planned_shares
+                    t_sh = t_filled_sh
                     t_ex, _, t_ex_m = _simulate_position_exit(
                         _sess,
                         symbol=order.symbol,
@@ -1803,31 +1853,34 @@ def generate_xenon_candidate_events(
                         max_hold_minutes=order.max_hold_minutes,
                         exit_override_minute=exit_override,
                     )
-                    t_pnl = _compute_net_pnl(
-                        side=order.side,
-                        shares=t_sh,
-                        entry_price=t_ent,
-                        exit_price=t_ex,
-                        cost_bps_per_side=HEADLINE_COST_BPS,
-                        session_date=_sess.date,
-                    )
-                    t_ret_bps = (dsign * (t_ex / t_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS) if t_ent > 0 else 0.0
+                    if t_ex is None or t_ex_m is None:
+                        t_pnl = None
+                        t_ret_bps = None
+                        t_val_missing = True
+                    else:
+                        t_pnl = _compute_net_pnl(
+                            side=order.side,
+                            shares=t_sh,
+                            entry_price=t_ent,
+                            exit_price=t_ex,
+                            cost_bps_per_side=HEADLINE_COST_BPS,
+                            session_date=_sess.date,
+                        )
+                        t_ret_bps = (dsign * (t_ex / t_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS) if t_ent > 0 else 0.0
                     basket_theo_filled.append(XenonOpenPos(order.symbol, order.side, t_sh, t_ent))
                 else:
                     t_ent = 0.0
                     t_sh = 0
-                    t_pnl = 0.0
-                    t_ret_bps = 0.0
-                    t_ex_m = m
 
                 # BUNDLE_L1_L2T10_L3_G2 execution (uses bundle_planned order when m=29 diverges)
                 b_order = order if bundle_by_sym is None else bundle_by_sym.get(order.symbol)
                 b_filled = False
-                b_pnl = 0.0
-                b_ret_bps = 0.0
+                b_val_missing = False
+                b_pnl: float | None = 0.0
+                b_ret_bps: float | None = 0.0
                 b_ent = 0.0
                 b_allowed = 0
-                b_ex_m = m
+                b_ex_m: int | None = m
                 if b_order is not None and b_order.side is not None and b_order.bracket is not None:
                     b_stop_px = b_order.bracket.stop_price_micros / 1e6
                     b_stop_lim_px = b_order.bracket.stop_limit_price_micros / 1e6
@@ -1843,6 +1896,7 @@ def generate_xenon_candidate_events(
                         pending_legs=pending_bundle_legs,
                         equity_usd=equity_usd,
                     )
+                    b_filled_sh = leg.filled_shares if (leg.admitted and leg.filled and leg.filled_shares > 0) else 0
                     if leg.admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
                         pending_bundle_legs.append(
                             _PendingBasketLeg(
@@ -1859,12 +1913,13 @@ def generate_xenon_candidate_events(
                                 fill_time_s=leg.fill_time_s if leg.filled else None,
                                 expire_s=leg.expire_s,
                                 fill_bucket_duration_s=leg.fill_bucket_duration_s,
+                                filled_shares=b_filled_sh,
                             )
                         )
-                    if leg.admitted and leg.filled and leg.fill_price_micros is not None and leg.planned_shares > 0:
+                    if leg.admitted and leg.filled and leg.fill_price_micros is not None and b_filled_sh > 0:
                         b_ent = leg.fill_price_micros / 1e6
                         b_filled = True
-                        b_allowed = leg.planned_shares
+                        b_allowed = b_filled_sh
                         b_ex, _, b_ex_m = _simulate_position_exit(
                             _sess,
                             symbol=b_order.symbol,
@@ -1881,41 +1936,46 @@ def generate_xenon_candidate_events(
                             max_hold_minutes=b_order.max_hold_minutes,
                             exit_override_minute=exit_override,
                         )
-                        b_pnl = _compute_net_pnl(
-                            side=b_order.side,
-                            shares=b_allowed,
-                            entry_price=b_ent,
-                            exit_price=b_ex,
-                            cost_bps_per_side=HEADLINE_COST_BPS,
-                            session_date=_sess.date,
-                        )
-                        b_ret_bps = dsign * (b_ex / b_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS
+                        if b_ex is None or b_ex_m is None:
+                            b_pnl = None
+                            b_ret_bps = None
+                            b_val_missing = True
+                        else:
+                            b_pnl = _compute_net_pnl(
+                                side=b_order.side,
+                                shares=b_allowed,
+                                entry_price=b_ent,
+                                exit_price=b_ex,
+                                cost_bps_per_side=HEADLINE_COST_BPS,
+                                session_date=_sess.date,
+                            )
+                            b_ret_bps = dsign * (b_ex / b_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS
                         basket_filled_pos.append(XenonOpenPos(b_order.symbol, b_order.side, b_allowed, b_ent))
 
                 t_m29_pnl: float | None = None
                 b_m29_pnl: float | None = None
                 if m == 1 and not planner.f1_fired:
                     m29_bar = _sess.bars.get(order.symbol, {}).get(29)
-                    if t_sh > 0:
-                        t_m29_px = m29_bar.close if m29_bar is not None else t_ent
-                        t_m29_pnl = _compute_net_pnl(
-                            side=order.side,
-                            shares=t_sh,
-                            entry_price=t_ent,
-                            exit_price=t_m29_px,
-                            cost_bps_per_side=HEADLINE_COST_BPS,
-                            session_date=_sess.date,
-                        )
-                    if b_filled:
-                        b_m29_px = m29_bar.close if m29_bar is not None else b_ent
-                        b_m29_pnl = _compute_net_pnl(
-                            side=order.side,
-                            shares=b_allowed,
-                            entry_price=b_ent,
-                            exit_price=b_m29_px,
-                            cost_bps_per_side=HEADLINE_COST_BPS,
-                            session_date=_sess.date,
-                        )
+                    if _is_valid_ohlc_bar(m29_bar):
+                        assert m29_bar is not None
+                        if t_sh > 0:
+                            t_m29_pnl = _compute_net_pnl(
+                                side=order.side,
+                                shares=t_sh,
+                                entry_price=t_ent,
+                                exit_price=m29_bar.close,
+                                cost_bps_per_side=HEADLINE_COST_BPS,
+                                session_date=_sess.date,
+                            )
+                        if b_filled:
+                            b_m29_pnl = _compute_net_pnl(
+                                side=order.side,
+                                shares=b_allowed,
+                                entry_price=b_ent,
+                                exit_price=m29_bar.close,
+                                cost_bps_per_side=HEADLINE_COST_BPS,
+                                session_date=_sess.date,
+                            )
 
                 ev_idx = len(events)
                 events.append(
@@ -1939,6 +1999,10 @@ def generate_xenon_candidate_events(
                         theo_exit_minute=t_ex_m,
                         bundle_exit_minute=b_ex_m,
                         w1a_score=planner.w1a_scores.get(order.symbol, 0.0) if m == 1 and not planner.f1_fired else 0.0,
+                        theo_filled_shares=t_sh,
+                        bundle_filled_shares=b_allowed,
+                        theo_valuation_missing=t_val_missing,
+                        bundle_valuation_missing=b_val_missing,
                     )
                 )
                 if m == 1 and not planner.f1_fired:
@@ -2071,7 +2135,7 @@ def _evaluate_basket_policy_panel(
     hft_dates: frozenset[str] = frozenset(),
     bundle_cfg: ExecConfig | None = None,
     _exec_cache: dict[tuple[Any, ...], LegExecutionResult] | None = None,
-    _exit_cache: dict[tuple[Any, ...], tuple[float, int]] | None = None,
+    _exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a basket-hedge policy across events using a given boolean admission predicate."""
     baskets: dict[str, list[XenonCandidateEvent]] = defaultdict(list)
@@ -2081,12 +2145,13 @@ def _evaluate_basket_policy_panel(
     cfg = bundle_cfg if bundle_cfg is not None else _bundle_exec_config()
     exec_cache = _exec_cache if _exec_cache is not None else {}
     exit_cache = _exit_cache if _exit_cache is not None else {}
-    open_pos_by_date: dict[str, list[tuple[XenonOpenPos, int]]] = defaultdict(list)
+    open_pos_by_date: dict[str, list[tuple[XenonOpenPos, int | None]]] = defaultdict(list)
 
     by_day: dict[str, float] = {d: 0.0 for d in dates}
     planned_orders = len(events)
     admitted_orders = 0
     filled_orders = 0
+    missing_valuation_orders = 0
     two_sided_planned = 0
     two_sided_admitted_active = 0
     admitted_unhedged_count = 0
@@ -2125,15 +2190,18 @@ def _evaluate_basket_policy_panel(
             )
 
         res = apply_basket_hedge_policy(orders, decs, mode=mode, equity_usd=equity_usd)
-        reexec_results: dict[str, tuple[float, float | None, int]] = {}
+        reexec_results: dict[str, tuple[float | None, float | None, int | None]] = {}
 
         if use_bundle_pnl and sessions_by_date is not None and b_date in sessions_by_date:
             sess = sessions_by_date[b_date]
-            has_5s = b_date in hft_dates and bool(sess.quotes_5s)
+            # Feed mode is strictly exogenous (never consult full-day future quote presence).
+            has_5s = b_date in hft_dates
             if b_minute >= DEFAULT_XENON_POLICY.p2_mid_entry_minute:
                 open_pos_by_date[b_date] = []
             else:
-                open_pos_by_date[b_date] = [(p, ex_m) for p, ex_m in open_pos_by_date[b_date] if ex_m >= b_minute]
+                open_pos_by_date[b_date] = [
+                    (p, ex_m) for p, ex_m in open_pos_by_date[b_date] if ex_m is None or ex_m >= b_minute
+                ]
             open_pos = open_pos_by_date[b_date]
             exit_override = (
                 DEFAULT_XENON_POLICY.p2_mid_exit_minute
@@ -2143,7 +2211,7 @@ def _evaluate_basket_policy_panel(
 
             executed: list[XenonPlannedOrder] = []
             pending_legs: list[_PendingBasketLeg] = []
-            basket_new_open: list[tuple[XenonOpenPos, int]] = []
+            basket_new_open: list[tuple[XenonOpenPos, int | None]] = []
             for idx, o in enumerate(res.admitted_orders):
                 assert o.side is not None and o.bracket is not None
                 b_stop_px = o.bracket.stop_price_micros / 1e6
@@ -2197,6 +2265,7 @@ def _evaluate_basket_policy_panel(
                         )
                         exec_cache[ckey] = leg_cached
                     leg = leg_cached
+                filled_sh = leg.filled_shares if (leg.admitted and leg.filled and leg.filled_shares > 0) else 0
                 if leg.admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
                     pending_legs.append(
                         _PendingBasketLeg(
@@ -2213,13 +2282,14 @@ def _evaluate_basket_policy_panel(
                             fill_time_s=leg.fill_time_s if leg.filled else None,
                             expire_s=leg.expire_s,
                             fill_bucket_duration_s=leg.fill_bucket_duration_s,
+                            filled_shares=filled_sh,
                         )
                     )
-                if not (leg.admitted and leg.filled and leg.fill_price_micros is not None and leg.planned_shares > 0):
+                if not (leg.admitted and leg.filled and leg.fill_price_micros is not None and filled_sh > 0):
                     continue
                 fill_px_m = leg.fill_price_micros
                 ent_m = leg.entry_minute
-                allowed = leg.planned_shares
+                allowed = filled_sh
                 b_ent = fill_px_m / 1e6
                 xkey = (
                     b_date,
@@ -2251,26 +2321,29 @@ def _evaluate_basket_policy_panel(
                     cached_exit = (b_ex, b_ex_m)
                     exit_cache[xkey] = cached_exit
                 b_ex, b_ex_m = cached_exit
-                full_pnl = _compute_net_pnl(
-                    side=o.side,
-                    shares=allowed,
-                    entry_price=b_ent,
-                    exit_price=b_ex,
-                    cost_bps_per_side=HEADLINE_COST_BPS,
-                    session_date=b_date,
-                )
-                m29_pnl: float | None = None
-                if b_minute == 1 and o.tag.startswith("F3_W1A_"):
-                    m29_bar = sess.bars.get(o.symbol, {}).get(29)
-                    m29_px = m29_bar.close if m29_bar is not None else b_ent
-                    m29_pnl = _compute_net_pnl(
+                full_pnl: float | None = None
+                if b_ex is not None and b_ex_m is not None:
+                    full_pnl = _compute_net_pnl(
                         side=o.side,
                         shares=allowed,
                         entry_price=b_ent,
-                        exit_price=m29_px,
+                        exit_price=b_ex,
                         cost_bps_per_side=HEADLINE_COST_BPS,
                         session_date=b_date,
                     )
+                m29_pnl: float | None = None
+                if b_minute == 1 and o.tag.startswith("F3_W1A_"):
+                    m29_bar = sess.bars.get(o.symbol, {}).get(29)
+                    if _is_valid_ohlc_bar(m29_bar):
+                        assert m29_bar is not None
+                        m29_pnl = _compute_net_pnl(
+                            side=o.side,
+                            shares=allowed,
+                            entry_price=b_ent,
+                            exit_price=m29_bar.close,
+                            cost_bps_per_side=HEADLINE_COST_BPS,
+                            session_date=b_date,
+                        )
                 executed.append(o)
                 reexec_results[o.symbol] = (full_pnl, m29_pnl, b_ex_m)
                 basket_new_open.append((XenonOpenPos(o.symbol, o.side, allowed, b_ent), b_ex_m))
@@ -2315,11 +2388,16 @@ def _evaluate_basket_policy_panel(
                 for e in f3_exec
                 if (-1 if e.order.side == "SHORT" else 1) == -d_am
                 and (
-                    reexec_results[e.order.symbol][2]
-                    if e.order.symbol in reexec_results
-                    else (e.bundle_exit_minute if use_bundle_pnl else e.theo_exit_minute)
+                    (
+                        ex_m_chk := (
+                            reexec_results[e.order.symbol][2]
+                            if e.order.symbol in reexec_results
+                            else (e.bundle_exit_minute if use_bundle_pnl else e.theo_exit_minute)
+                        )
+                    )
+                    is None
+                    or ex_m_chk >= 29
                 )
-                >= 29
             ]
             if len(opp_open) >= 2:
                 opp_open.sort(key=lambda e: -(-d_am * e.w1a_score))
@@ -2336,10 +2414,13 @@ def _evaluate_basket_policy_panel(
             if o.symbol in reexec_results:
                 full_pnl, m29_pnl, _ = reexec_results[o.symbol]
                 if e.order.tag.startswith("F3_W1A_") and e.w1b_d_am is not None and o.symbol == w1b_drop_sym:
-                    pnl = m29_pnl if m29_pnl is not None else full_pnl
+                    pnl = m29_pnl
                 else:
                     pnl = full_pnl
-                by_day[e.date] += pnl
+                if pnl is None:
+                    missing_valuation_orders += 1
+                else:
+                    by_day[e.date] += pnl
             else:
                 orig_not = e.order.notional_usd
                 scale = (o.notional_usd / orig_not) if orig_not > 0.0 else 0.0
@@ -2348,11 +2429,12 @@ def _evaluate_basket_policy_panel(
                         base_pnl = e.bundle_m29_pnl_usd if use_bundle_pnl else e.theo_m29_pnl_usd
                     else:
                         base_pnl = e.bundle_full_hold_pnl_usd if use_bundle_pnl else e.theo_full_hold_pnl_usd
-                    if base_pnl is None:
-                        base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
                 else:
                     base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
-                by_day[e.date] += base_pnl * scale
+                if base_pnl is None:
+                    missing_valuation_orders += 1
+                else:
+                    by_day[e.date] += base_pnl * scale
 
     series = [by_day[d] for d in dates]
     tot = sum(series)
@@ -2370,6 +2452,8 @@ def _evaluate_basket_policy_panel(
         "admitRate": round(admitted_orders / max(1, planned_orders), 4),
         "filledOrders": filled_orders,
         "fillRate": round(filled_orders / max(1, planned_orders), 4),
+        "missingValuationOrders": missing_valuation_orders,
+        "equityReferenceUsd": round(equity_usd, 2),
         "twoSidedPlanned": two_sided_planned,
         "twoSidedAdmittedActive": two_sided_admitted_active,
         "admittedUnhedgedBaskets": admitted_unhedged_count,
@@ -2678,24 +2762,22 @@ def run_full_study(
         *,
         use_bundle: bool,
     ) -> dict[str, Any]:
-        adm = [
-            (
-                j.candidate.bundle_ret_bps if use_bundle else j.candidate.theo_ret_bps,
-                j.candidate.bundle_pnl_usd if use_bundle else j.candidate.theo_pnl_usd,
-                j.candidate.date,
-            )
-            for j in joins
-            if pred(j) and (not use_bundle or j.candidate.bundle_filled)
-        ]
-        rej = [
-            (
-                j.candidate.bundle_ret_bps if use_bundle else j.candidate.theo_ret_bps,
-                j.candidate.bundle_pnl_usd if use_bundle else j.candidate.theo_pnl_usd,
-                j.candidate.date,
-            )
-            for j in joins
-            if not pred(j) and (not use_bundle or j.candidate.bundle_filled)
-        ]
+        adm: list[tuple[float, float, str]] = []
+        rej: list[tuple[float, float, str]] = []
+        for j in joins:
+            if use_bundle:
+                if not j.candidate.bundle_filled or j.candidate.bundle_valuation_missing:
+                    continue
+                ret_v = j.candidate.bundle_ret_bps
+                pnl_v = j.candidate.bundle_pnl_usd
+            else:
+                if not j.candidate.theo_filled or j.candidate.theo_valuation_missing:
+                    continue
+                ret_v = j.candidate.theo_ret_bps
+                pnl_v = j.candidate.theo_pnl_usd
+            if ret_v is None or pnl_v is None:
+                continue
+            (adm if pred(j) else rej).append((ret_v, pnl_v, j.candidate.date))
         return {"admitted": _group_stats(adm, dates), "rejected": _group_stats(rej, dates)}
 
     ev_vals = [j.cal_ev_r for j in primary_joins if j.cal_ev_r is not None]
@@ -2744,7 +2826,7 @@ def run_full_study(
     sessions_by_date = {s.date: s for s in iex_sessions}
     panel_cfg = _bundle_exec_config()
     shared_exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
-    shared_exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
+    shared_exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] = {}
 
     # (1) Real matched receipts (pass-through when unmatched vs fail-closed when unmatched)
     matched_pass_map = {f"{j.candidate.basket_id}:{j.candidate.order.symbol}": j.v53_pass for j in primary_joins}
@@ -2819,16 +2901,45 @@ def run_full_study(
         hft_dates=hft_dates,
     )
 
-    # Full-tape unfiltered baselines
+    # Full-tape unfiltered baselines (valued fills only; missing valuations counted separately)
     base_34d_theo = _group_stats(
-        [(e.theo_ret_bps, e.theo_pnl_usd, e.date) for e in events_34d if e.theo_filled], dates_34d
+        [
+            (e.theo_ret_bps, e.theo_pnl_usd, e.date)
+            for e in events_34d
+            if e.theo_filled
+            and not e.theo_valuation_missing
+            and e.theo_ret_bps is not None
+            and e.theo_pnl_usd is not None
+        ],
+        dates_34d,
     )
     base_34d_bundle = _group_stats(
-        [(e.bundle_ret_bps, e.bundle_pnl_usd, e.date) for e in events_34d if e.bundle_filled], dates_34d
+        [
+            (e.bundle_ret_bps, e.bundle_pnl_usd, e.date)
+            for e in events_34d
+            if e.bundle_filled
+            and not e.bundle_valuation_missing
+            and e.bundle_ret_bps is not None
+            and e.bundle_pnl_usd is not None
+        ],
+        dates_34d,
     )
     base_23d_bundle = _group_stats(
-        [(e.bundle_ret_bps, e.bundle_pnl_usd, e.date) for e in events_23d if e.bundle_filled], dates_23d
+        [
+            (e.bundle_ret_bps, e.bundle_pnl_usd, e.date)
+            for e in events_23d
+            if e.bundle_filled
+            and not e.bundle_valuation_missing
+            and e.bundle_ret_bps is not None
+            and e.bundle_pnl_usd is not None
+        ],
+        dates_23d,
     )
+    missing_val_counts = {
+        "34dTheoMissing": sum(1 for e in events_34d if e.theo_filled and e.theo_valuation_missing),
+        "34dBundleMissing": sum(1 for e in events_34d if e.bundle_filled and e.bundle_valuation_missing),
+        "23dBundleMissing": sum(1 for e in events_23d if e.bundle_filled and e.bundle_valuation_missing),
+    }
 
     v53_adm = discrimination_34d_theo["v53_pass"]["admitted"]
     v53_rej = discrimination_34d_theo["v53_pass"]["rejected"]
@@ -2891,6 +3002,9 @@ def run_full_study(
         "prNumber": pr_number,
         "prMerged": pr_merged,
         "verdict": VERDICT_SHADOW_REQUIRED,
+        "diagnosticsKind": DIAGNOSTICS_KIND,
+        "equityReferenceUsd": round(DEFAULT_EQUITY_USD, 2),
+        "missingValuationCounts": missing_val_counts,
         "receiptOverlapCount": len(primary_joins),
         "receiptTotalXenonCandidates": len(events_34d),
         "jevAdmittedWinRate": v53_adm["winRate"],
@@ -2915,7 +3029,9 @@ def run_full_study(
     lines.append(f"PR Number:       {pr_number if pr_number is not None else 'PENDING'}")
     lines.append(f"PR Merged:       {pr_merged}")
     lines.append(f"Verdict:         {VERDICT_SHADOW_REQUIRED}")
+    lines.append(f"Diagnostics:     {DIAGNOSTICS_KIND}")
     lines.append(f"Equity Basis:    ${DEFAULT_EQUITY_USD:,.2f} fixed/session (3bp/side + SEC/CAT/TAF fees)")
+    lines.append(f"Missing ValCnt:  {json.dumps(missing_val_counts, sort_keys=True)}")
     lines.append("")
     lines.append("1. VERIFIED IMMUTABLE VAULT SHA-256 DIGESTS")
     lines.append("-" * 96)
@@ -2946,12 +3062,14 @@ def run_full_study(
     for j in primary_joins:
         ev_s = f"{j.cal_ev_r:+.4f}" if j.cal_ev_r is not None else "None"
         obs_s = f"{j.target_obstructed:.2f}" if j.target_obstructed is not None else "None"
+        theo_s = f"{j.candidate.theo_ret_bps:+.1f}" if j.candidate.theo_ret_bps is not None else "MISSING"
+        bndl_s = f"{j.candidate.bundle_ret_bps:+.1f}" if j.candidate.bundle_ret_bps is not None else "MISSING"
         lines.append(
             f"  {j.candidate.date} m={j.candidate.decision_minute:<3} {j.candidate.order.symbol:<5} "
             f"{j.candidate.order.side:<5} {j.candidate.order.tag:<12} lag={j.lag_minutes:.2f}m "
             f"model={j.proposal.model_version} setup={j.proposal.setup_noul:.2f} stop={j.proposal.stop_noul:.2f} "
             f"p_min2={j.proposal.p_min2:.2f} obs={obs_s} reg={j.intraday_regime} v53={j.v53_pass} "
-            f"cal_ev={ev_s} theo_bps={j.candidate.theo_ret_bps:+.1f} bndl_bps={j.candidate.bundle_ret_bps:+.1f}"
+            f"cal_ev={ev_s} theo_bps={theo_s} bndl_bps={bndl_s}"
         )
     lines.append("")
     lines.append("6. DISCRIMINATION METRICS ON MATCHED REAL RECEIPTS")

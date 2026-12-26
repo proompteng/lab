@@ -1192,21 +1192,25 @@ def test_causal_clock_drift_age_and_fill_equality_boundaries() -> None:
         False,
         None,
         None,
+        0,
     )
     assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=16) == (
         False,
         None,
         None,
+        0,
     )
     assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=19) == (
         False,
         None,
         None,
+        0,
     )
     assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=20) == (
         True,
         base_m,
         135,
+        1,
     )
     # Crossing minute boundary: submit_s=175 (minute 2), fill at s=180 (minute 3) => entry_minute==3.
     q_cross = {170: QuoteBucket5s(170, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)}
@@ -1343,14 +1347,16 @@ def test_regression_1m_fallback_fully_bounded_fill_windows() -> None:
             False,
             None,
             None,
+            0,
         )
         assert _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=239, limit_micros=lim_m) == (
             False,
             None,
             None,
+            0,
         )
-        f_ok, _, f_s = _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=240, limit_micros=lim_m)
-        assert f_ok is True and f_s == 180
+        f_ok, _, f_s, f_sh = _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=240, limit_micros=lim_m)
+        assert f_ok is True and f_s == 180 and f_sh == 1
 
     # Ambiguous / non-finite / inverted OHLC bars treated as unknown.
     bad_bars = {
@@ -1362,6 +1368,7 @@ def test_regression_1m_fallback_fully_bounded_fill_windows() -> None:
         False,
         None,
         None,
+        0,
     )
 
     # Multi-leg 1m basket headroom: leg 0 at 121 fills on bar 3 ([180, 240)) at $95;
@@ -1491,3 +1498,235 @@ def test_reservation_retention_and_stop_breached_at_fill() -> None:
         max_hold_minutes=119,
     )
     assert ex_px_s == 105.0 and ex_r_s == "STOP_BREACHED_AT_FILL" and ex_m_s == 3
+
+
+def test_default_equity_matches_reconciled_account1_reference() -> None:
+    """Actual Account #1 reference equity through 2026-12-24 is $93,005.28."""
+    assert DEFAULT_EQUITY_USD == 93_005.28
+
+
+def test_regression_future_quote_10900_does_not_alter_morning_feed_or_fills() -> None:
+    """Adding ONLY a future quote (NVDA bucket 10900) must never switch morning feed or delete fills."""
+    sessions_base = _make_synthetic_sessions(n_days=21, bid_size=1_000, ask_size=1_000, include_5s=False)
+    last = sessions_base[-1]
+    nvda_px = last.bars["NVDA"][180].close
+    q_fut = {
+        "NVDA": {
+            10900: QuoteBucket5s(
+                10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+            )
+        }
+    }
+    sessions_fut = [
+        *sessions_base[:-1],
+        SessionData(last.date, last.open_epoch_s, last.total_minutes, last.bars, q_fut, {}, {}, {}),
+    ]
+    cfg = ExecConfig(name="BUNDLE_L1_L2T10_L3_G2", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+
+    # With use_5s_quotes=True, feed mode is strictly exogenous: both runs report MISSING_IEX_QUOTE in morning.
+    r_base = run_xenon_replay(
+        sessions_base[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions_base[:20], use_5s_quotes=True
+    )
+    r_fut = run_xenon_replay(
+        sessions_fut[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions_fut[:20], use_5s_quotes=True
+    )
+    assert r_base.filled_orders == r_fut.filled_orders == 0
+    assert r_base.rejection_counts == r_fut.rejection_counts
+    assert r_base.rejection_counts.get("MISSING_IEX_QUOTE", 0) > 0
+
+    # With use_5s_quotes=False (1m fallback), adding future quote 10900 still leaves morning fills untouched.
+    r_1m_base = run_xenon_replay(
+        sessions_base[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions_base[:20], use_5s_quotes=False
+    )
+    r_1m_fut = run_xenon_replay(
+        sessions_fut[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions_fut[:20], use_5s_quotes=False
+    )
+    assert r_1m_base.filled_orders > 0
+    assert r_1m_base.filled_orders == r_1m_fut.filled_orders
+    assert r_1m_base.headline_total_usd == r_1m_fut.headline_total_usd
+
+    # Negative control: adding a causal morning quote + trade at s=115..135 changes morning admissions/fills.
+    q_morn: dict[str, dict[int, QuoteBucket5s]] = {}
+    t_morn: dict[str, dict[int, TradeBucket5s]] = {}
+    for sym in V52_CANDIDATE_SYMBOLS:
+        px = last.bars[sym][1].close
+        pm = usd_to_micros(px)
+        q_morn[sym] = {
+            sec: QuoteBucket5s(sec, pm - 10_000, pm + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)
+            for sec in range(110, 160, 5)
+        }
+        t_morn[sym] = {
+            sec: TradeBucket5s(sec, 5, pm, pm + 50_000, pm - 50_000, pm, 500, pm, 250, 250)
+            for sec in range(110, 160, 5)
+        }
+    sessions_morn = [
+        *sessions_base[:-1],
+        SessionData(last.date, last.open_epoch_s, last.total_minutes, last.bars, q_morn, t_morn, {}, {}),
+    ]
+    r_morn = run_xenon_replay(
+        sessions_morn[20:], cfg, panel_name="SYNTH", warmup_sessions=sessions_morn[:20], use_5s_quotes=True
+    )
+    assert r_morn.filled_orders > 0
+    assert r_morn.filled_orders != r_base.filled_orders
+
+
+def test_regression_printed_volume_bounds_fills_5s_and_1m() -> None:
+    """Printed volume of 0 never fills; volume of 1 fills at most 1 share (never 199)."""
+    base_m = 100_000_000
+    # 5s: vol=0 -> unfilled; vol=1 -> fills 1 share (not 199)
+    t_zero = {125: TradeBucket5s(125, 1, base_m, base_m, base_m, base_m, 0, base_m, 0, 0)}
+    assert _simulate_limit_fill_5s(
+        t_zero, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=15, requested_shares=199
+    ) == (False, None, None, 0)
+    t_one = {125: TradeBucket5s(125, 1, base_m, base_m, base_m, base_m, 1, base_m, 1, 0)}
+    assert _simulate_limit_fill_5s(
+        t_one, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=15, requested_shares=199
+    ) == (True, base_m, 125, 1)
+
+    # 5s multi-bucket accumulation VWAP (partial + full)
+    t_multi = {
+        120: TradeBucket5s(120, 2, 99_900_000, 99_950_000, 99_900_000, 99_900_000, 40, 99_900_000, 40, 0),
+        125: TradeBucket5s(125, 2, 100_000_000, 100_050_000, 99_950_000, 100_000_000, 60, 100_000_000, 30, 30),
+        130: TradeBucket5s(130, 2, 99_800_000, 99_850_000, 99_800_000, 99_800_000, 200, 99_800_000, 0, 200),
+    }
+    ok_p, px_p, fs_p, sh_p = _simulate_limit_fill_5s(
+        t_multi, side="LONG", submit_s=120, limit_micros=100_000_000, horizon_s=15, requested_shares=199
+    )
+    exp_vwap = (40 * 99_900_000 + 60 * 100_000_000 + 99 * 99_800_000 + 199 // 2) // 199
+    assert (ok_p, px_p, fs_p, sh_p) == (True, exp_vwap, 130, 199)
+
+    # 1m: vol=0 -> unfilled; vol=1 -> fills 1 share (not 199); partial accumulation across bars
+    b_zero = {3: Bar1m(100.0, 100.0, 100.0, 100.0, 0.0)}
+    assert _simulate_limit_fill_1m(
+        b_zero, side="LONG", submit_s=180, expire_s=240, limit_micros=base_m, requested_shares=199
+    ) == (False, None, None, 0)
+    b_one = {3: Bar1m(100.0, 100.0, 100.0, 100.0, 1.0)}
+    assert _simulate_limit_fill_1m(
+        b_one, side="LONG", submit_s=180, expire_s=240, limit_micros=base_m, requested_shares=199
+    ) == (True, base_m, 180, 1)
+
+    b_multi = {
+        3: Bar1m(99.90, 100.0, 99.80, 99.90, 50.0),
+        4: Bar1m(100.0, 100.10, 99.90, 100.0, 80.0),
+    }
+    ok_1m, px_1m, fs_1m, sh_1m = _simulate_limit_fill_1m(
+        b_multi, side="LONG", submit_s=180, expire_s=300, limit_micros=100_000_000, requested_shares=199
+    )
+    exp_1m_vwap = (50 * 99_900_000 + 80 * 100_000_000 + 130 // 2) // 130
+    assert (ok_1m, px_1m, fs_1m, sh_1m) == (True, exp_1m_vwap, 240, 130)
+
+    # End-to-end _evaluate_leg_execution caps filled_shares at printed volume=1
+    q_ok = {115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)}
+    t_one_ok = {
+        115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+        125: TradeBucket5s(125, 1, base_m, base_m, base_m, base_m, 1, base_m, 1, 0),
+    }
+    sess_one, order_one = _make_single_order_session(side="LONG", quotes_5s=q_ok, trades_5s=t_one_ok)
+    cfg = ExecConfig(name="V_CAP", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    res_one = _evaluate_leg_execution(
+        sess_one, order_one, decision_minute=1, arrival_offset_s=1, config=cfg, has_5s_quotes=True
+    )
+    assert res_one.admitted is True and res_one.filled is True
+    assert res_one.planned_shares >= 199
+    assert res_one.filled_shares == 1
+
+    # Partial-fill causal reservation: remaining unfilled shares stay reserved until expire_s.
+    partial = [
+        _PendingBasketLeg(
+            symbol="NVDA",
+            side="LONG",
+            planned_shares=199,
+            limit_price_usd=100.10,
+            filled=True,
+            fill_price_usd=100.0,
+            fill_time_s=125,
+            expire_s=136,
+            fill_bucket_duration_s=5,
+            filled_shares=1,
+        )
+    ]
+    v_130 = _causal_open_positions_at([], partial, at_s=130)
+    assert len(v_130) == 1 and v_130[0].shares == 199 and v_130[0].mark_price == 100.10
+    v_135 = _causal_open_positions_at([], partial, at_s=135)
+    assert len(v_135) == 1 and v_135[0].shares == 199 and v_135[0].mark_price == 100.10
+    v_136 = _causal_open_positions_at([], partial, at_s=136)
+    assert len(v_136) == 1 and v_136[0].shares == 1 and v_136[0].mark_price == 100.0
+
+
+def test_regression_stop_gap_and_missing_exit_valuation() -> None:
+    """Stop gaps never credit unreached stop-limit prices; missing bars preserve missing valuation."""
+    # LONG entry 100, stop 98.50 / stop-limit 98.30, all remaining bars at 89.50-90.50 -> flatten at 90.0 (never 98.30)
+    bars_lg = {m: Bar1m(90.0, 90.5, 89.5, 90.0, 10_000.0) for m in range(3, 125)}
+    s_lg = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_lg}, {}, {}, {}, {})
+    px_l, r_l, m_l = _simulate_position_exit(
+        s_lg,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=2,
+        entry_price=100.0,
+        stop_price=98.50,
+        stop_limit_price=98.30,
+        safety_tp_price=115.0,
+        max_hold_minutes=119,
+    )
+    assert px_l == 90.0 and r_l == "STOP_LIMIT_UNFILLED_FLATTEN" and m_l == 121
+
+    # Symmetric SHORT entry 100, stop 101.50 / stop-limit 101.70, remaining bars at 109.50-110.50 -> flatten at 110.0
+    bars_sg = {m: Bar1m(110.0, 110.5, 109.5, 110.0, 10_000.0) for m in range(3, 125)}
+    s_sg = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_sg}, {}, {}, {}, {})
+    px_s, r_s, m_s = _simulate_position_exit(
+        s_sg,
+        symbol="NVDA",
+        side="SHORT",
+        entry_minute=2,
+        entry_price=100.0,
+        stop_price=101.50,
+        stop_limit_price=101.70,
+        safety_tp_price=85.0,
+        max_hold_minutes=119,
+    )
+    assert px_s == 110.0 and r_s == "STOP_LIMIT_UNFILLED_FLATTEN" and m_s == 121
+
+    # Recovery bar touching limit DOES fill STOP_LIMIT at 98.30 / 101.70
+    bars_l_rec = {3: Bar1m(90.0, 90.5, 89.5, 90.0, 10_000.0), 4: Bar1m(97.0, 98.5, 96.5, 98.0, 10_000.0)}
+    s_lr = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_l_rec}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_lr,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=2,
+        entry_price=100.0,
+        stop_price=98.50,
+        stop_limit_price=98.30,
+        safety_tp_price=115.0,
+        max_hold_minutes=119,
+    ) == (98.30, "STOP_LIMIT", 4)
+
+    bars_s_rec = {3: Bar1m(110.0, 110.5, 109.5, 110.0, 10_000.0), 4: Bar1m(103.0, 103.5, 101.5, 102.0, 10_000.0)}
+    s_sr = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_s_rec}, {}, {}, {}, {})
+    assert _simulate_position_exit(
+        s_sr,
+        symbol="NVDA",
+        side="SHORT",
+        entry_minute=2,
+        entry_price=100.0,
+        stop_price=101.50,
+        stop_limit_price=101.70,
+        safety_tp_price=85.0,
+        max_hold_minutes=119,
+    ) == (101.70, "STOP_LIMIT", 4)
+
+    # Missing or zero-volume post-entry bars preserve missing valuation instead of fabricating entry_price.
+    for bars_bad in ({}, {3: Bar1m(100.0, 100.5, 99.5, 100.0, 0.0)}):
+        s_bad = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_bad}, {}, {}, {}, {})
+        assert _simulate_position_exit(
+            s_bad,
+            symbol="NVDA",
+            side="LONG",
+            entry_minute=2,
+            entry_price=100.0,
+            stop_price=98.50,
+            stop_limit_price=98.30,
+            safety_tp_price=115.0,
+            max_hold_minutes=119,
+        ) == (None, "MISSING_EXIT_VALUATION", None)

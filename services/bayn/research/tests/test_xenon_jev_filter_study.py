@@ -830,7 +830,10 @@ def test_generate_xenon_candidate_events_prunes_stopped_f3_legs_before_m29_plann
                         step = (s_idx - 8) * 0.0005
                         if m == 0:
                             px = base * (1.0 + step)
-                        elif crash_sym == sym and m >= 5:
+                        elif crash_sym == sym and m == 5:
+                            # Trade through the -3.0%/-3.2% stop-limit band so the protective limit fills at m=5.
+                            px = base * (1.0 + step - 0.031)
+                        elif crash_sym == sym and m >= 6:
                             px = base * (1.0 + step - 0.05)
                         elif m <= 29:
                             px = base * (1.0 + step + 0.0002 * m)
@@ -1170,7 +1173,7 @@ def test_theoretical_sizing_aligned_between_study_and_replay() -> None:
     theo_cfg = ExecConfig(name="THEO", collar_mode="theoretical", grace_minutes=3)
     rep = run_xenon_replay(s_gap[21:], theo_cfg, panel_name="SYNTH", warmup_sessions=s_gap[:21], use_5s_quotes=False)
     ev_filled = sum(1 for e in evs if e.theo_filled)
-    ev_total = sum(e.theo_pnl_usd for e in evs if e.theo_filled)
+    ev_total = sum(e.theo_pnl_usd for e in evs if e.theo_filled and e.theo_pnl_usd is not None)
     assert ev_filled == rep.filled_orders
     assert abs(ev_total - rep.headline_total_usd) < 0.05
     # Verify decision-time sizing uses order.ref_price, not bars[m+1].open.
@@ -1180,3 +1183,97 @@ def test_theoretical_sizing_aligned_between_study_and_replay() -> None:
     )
     assert rep.filled_orders == rep_flat.filled_orders
     assert len(dates) == 1
+
+
+def test_regression_study_future_quote_10900_and_missing_exit_valuation() -> None:
+    """Future quote 10900 must not switch morning feed in study callers; missing exit bars stay missing."""
+    sessions_base: list[SessionData] = []
+    sessions_fut: list[SessionData] = []
+    hft_date = "2026-11-16"
+    for d_idx in range(21):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 20 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            px = 100.0 + s_idx * 5.0
+            if d_idx == 20:
+                px *= 1.005
+            drift = 0.0012 if d_idx == 20 else 0.0002 * (1 if s_idx % 2 == 0 else -1)
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if 150 <= m <= 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.0004 * (m - 150))
+                elif m > 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.012 + 0.0002 * (m - 180))
+                else:
+                    p_m = px * (1.0 + drift * (m + 1))
+                sb[m] = Bar1m(
+                    open=round(p_m * 0.9998, 4),
+                    high=round(p_m * 1.0020, 4),
+                    low=round(p_m * 0.9980, 4),
+                    close=round(p_m, 4),
+                    volume=50_000.0,
+                )
+            bars[sym] = sb
+        q_fut: dict[str, dict[int, QuoteBucket5s]] = {}
+        if d_idx == 20:
+            nvda_px = bars["NVDA"][180].close
+            q_fut["NVDA"] = {
+                10900: QuoteBucket5s(
+                    10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+                )
+            }
+        sessions_base.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, {}, {}, {}, {}))
+        sessions_fut.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q_fut, {}, {}, {}))
+
+    ev_base, _ = generate_xenon_candidate_events(
+        sessions_base, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    ev_fut, _ = generate_xenon_candidate_events(
+        sessions_fut, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    assert len(ev_base) == len(ev_fut) and len(ev_base) > 0
+    assert sum(e.bundle_filled for e in ev_base) == 0
+    assert sum(e.bundle_filled for e in ev_fut) == 0
+
+    p_base = _evaluate_basket_policy_panel(
+        ev_base,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_base[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    p_fut = _evaluate_basket_policy_panel(
+        ev_fut,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_fut[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    assert p_base["filledOrders"] == p_fut["filledOrders"] == 0
+    assert p_base["totalUsd"] == p_fut["totalUsd"] == 0.0
+
+    # Missing post-entry bars after a filled entry must preserve missing valuation (never $0 fabricated PnL).
+    last_bars = {sym: {m: b for m, b in sb.items() if m <= 2} for sym, sb in sessions_base[-1].bars.items()}
+    sess_trunc = [
+        *sessions_base[:-1],
+        SessionData(hft_date, sessions_base[-1].open_epoch_s, 390, last_bars, {}, {}, {}, {}),
+    ]
+    ev_trunc, _ = generate_xenon_candidate_events(
+        sess_trunc, start_date=hft_date, end_date=hft_date, hft_dates=frozenset()
+    )
+    filled_trunc = [e for e in ev_trunc if e.theo_filled]
+    assert len(filled_trunc) > 0
+    assert all(e.theo_valuation_missing and e.theo_pnl_usd is None and e.theo_ret_bps is None for e in filled_trunc)
+    p_trunc = _evaluate_basket_policy_panel(
+        ev_trunc,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=False,
+    )
+    assert p_trunc["missingValuationOrders"] == len(filled_trunc)
+    assert p_trunc["equityReferenceUsd"] == 93_005.28

@@ -36,7 +36,7 @@ import math
 import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
@@ -61,7 +61,8 @@ BRANCH_NAME = "codex/xenon-w2-atomic-bundle"
 ARM_NAME = "XENON_W2_ATOMIC_BUNDLE"
 WAVE_NAME = "W2"
 
-DEFAULT_EQUITY_USD = 92_905.77
+DEFAULT_EQUITY_USD = 93_005.28
+DIAGNOSTICS_KIND = "MODELED_RESEARCH_REPLAY_SEPARATE_FROM_JEV_ANSWERS"
 BPS = 10_000
 MICROS = 1_000_000
 COST_STRESS_TIERS_BPS: tuple[int, ...] = (2, 3, 5, 10)
@@ -1733,11 +1734,11 @@ class FilledTradeInterval:
     side: Literal["LONG", "SHORT"]
     shares: int
     entry_price: float
-    exit_price: float
+    exit_price: float | None
     stop_price: float
     stop_limit_price: float
     entry_minute: int
-    exit_minute: int
+    exit_minute: int | None
     exit_reason: str
     stop_gap_bps: float
     notional_usd: float
@@ -1768,6 +1769,8 @@ class OrderExecutionRecord:
     ofi_vetoed: bool
     ofi_deferred_s: int
     wide_iex_recovered: bool
+    filled_shares: int = 0
+    valuation_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -1825,6 +1828,12 @@ class ReplaySummary:
     book_peaks: dict[str, float | int] = field(default_factory=dict)
     filled_intervals: tuple[FilledTradeInterval, ...] = ()
     scored_dates: tuple[str, ...] = ()
+    planned_shares_total: int = 0
+    filled_shares_total: int = 0
+    share_fill_rate: float = 0.0
+    partial_filled_orders: int = 0
+    unvalued_filled_orders: int = 0
+    equity_reference_usd: float = DEFAULT_EQUITY_USD
 
 
 def _session_summary(
@@ -1890,6 +1899,27 @@ def _build_minute_arrays(
     return opens, closes, vols, valid
 
 
+def _is_valid_ohlc_bar(bar: Bar1m | None) -> bool:
+    """Return True iff bar has finite positive OHLC, consistent range, and finite positive volume."""
+    if bar is None:
+        return False
+    return (
+        math.isfinite(bar.open)
+        and math.isfinite(bar.high)
+        and math.isfinite(bar.low)
+        and math.isfinite(bar.close)
+        and math.isfinite(bar.volume)
+        and bar.open > 0.0
+        and bar.low > 0.0
+        and bar.high > 0.0
+        and bar.close > 0.0
+        and bar.volume > 0.0
+        and bar.high >= bar.low
+        and bar.low <= bar.open <= bar.high
+        and bar.low <= bar.close <= bar.high
+    )
+
+
 def _simulate_position_exit(
     session: SessionData,
     *,
@@ -1902,44 +1932,78 @@ def _simulate_position_exit(
     safety_tp_price: float | None,
     max_hold_minutes: int,
     exit_override_minute: int | None = None,
-) -> tuple[float, str, int]:
-    """Causal minute-bar protective bracket & timed exit simulation."""
+) -> tuple[float | None, str, int | None]:
+    """Causal minute-bar protective bracket & timed exit simulation.
+
+    Preserves missing valuation status (returns ``(None, "MISSING_EXIT_VALUATION", None)``)
+    when no valid post-entry bar exists, and never credits an unreached stop-limit price
+    after a gap beyond the limit.
+    """
     sb = session.bars.get(symbol, {})
     flatten_min = max(1, session.total_minutes - DEFAULT_XENON_POLICY.hard_flat_before_close_minutes)
     max_exit_m = min(entry_minute + max_hold_minutes, flatten_min)
     if exit_override_minute is not None:
         max_exit_m = min(max_exit_m, exit_override_minute)
-    last_close = entry_price
-    exit_m = max_exit_m
     already_stopped = (side == "LONG" and entry_price <= stop_price) or (side == "SHORT" and entry_price >= stop_price)
     if already_stopped:
         for m in range(entry_minute + 1, max_exit_m + 1):
             bar = sb.get(m)
-            if bar is not None:
+            if _is_valid_ohlc_bar(bar):
+                assert bar is not None
                 return bar.open, "STOP_BREACHED_AT_FILL", m
-        return entry_price, "STOP_BREACHED_AT_FILL", entry_minute
+        return None, "MISSING_EXIT_VALUATION", None
+
+    eff_stop_limit = min(stop_price, stop_limit_price) if side == "LONG" else max(stop_price, stop_limit_price)
+    stop_triggered = False
+    last_close: float | None = None
+    last_valid_m: int | None = None
 
     for m in range(entry_minute + 1, max_exit_m + 1):
         bar = sb.get(m)
-        if bar is None:
+        if not _is_valid_ohlc_bar(bar):
             continue
+        assert bar is not None
         last_close = bar.close
+        last_valid_m = m
         if side == "LONG":
+            if stop_triggered:
+                if bar.high >= eff_stop_limit:
+                    return eff_stop_limit, "STOP_LIMIT", m
+                continue
             if bar.low <= stop_price:
-                fill = max(stop_limit_price, min(stop_price, bar.open)) if bar.open <= stop_price else stop_price
-                return max(fill, stop_limit_price), "STOP_LIMIT", m
+                if bar.open > stop_price:
+                    return stop_price, "STOP_LIMIT", m
+                if bar.open >= eff_stop_limit:
+                    return bar.open, "STOP_LIMIT", m
+                if bar.high >= eff_stop_limit:
+                    return eff_stop_limit, "STOP_LIMIT", m
+                stop_triggered = True
+                continue
             if safety_tp_price is not None and bar.high >= safety_tp_price:
                 return safety_tp_price, "SAFETY_TP", m
         else:
+            if stop_triggered:
+                if bar.low <= eff_stop_limit:
+                    return eff_stop_limit, "STOP_LIMIT", m
+                continue
             if bar.high >= stop_price:
-                fill = min(stop_limit_price, max(stop_price, bar.open)) if bar.open >= stop_price else stop_price
-                return min(fill, stop_limit_price), "STOP_LIMIT", m
+                if bar.open < stop_price:
+                    return stop_price, "STOP_LIMIT", m
+                if bar.open <= eff_stop_limit:
+                    return bar.open, "STOP_LIMIT", m
+                if bar.low <= eff_stop_limit:
+                    return eff_stop_limit, "STOP_LIMIT", m
+                stop_triggered = True
+                continue
             if safety_tp_price is not None and bar.low <= safety_tp_price:
                 return safety_tp_price, "SAFETY_TP", m
-        exit_m = m
 
+    if last_close is None or last_valid_m is None:
+        return None, "MISSING_EXIT_VALUATION", None
+    if stop_triggered:
+        return last_close, "STOP_LIMIT_UNFILLED_FLATTEN", last_valid_m
     reason = "PHASE_EXIT" if exit_override_minute is not None and max_exit_m == exit_override_minute else "TIME_EXIT"
-    return last_close, reason, exit_m
+    return last_close, reason, last_valid_m
 
 
 def _compute_net_pnl(
@@ -2002,6 +2066,7 @@ class LegExecutionResult:
     wide_iex_recovered: bool
     fill_bucket_duration_s: int = 5
     expire_s: int = 0
+    filled_shares: int = 0
 
 
 @dataclass(frozen=True)
@@ -2015,6 +2080,7 @@ class _PendingBasketLeg:
     fill_time_s: int | None
     expire_s: int
     fill_bucket_duration_s: int = 5
+    filled_shares: int | None = None
 
 
 def _causal_open_positions_at(
@@ -2030,15 +2096,22 @@ def _causal_open_positions_at(
         if leg.planned_shares <= 0:
             continue
         dur_s = leg.fill_bucket_duration_s if fill_bucket_duration_s is None else fill_bucket_duration_s
+        eff_shares = leg.planned_shares if (leg.filled and leg.filled_shares is None) else (leg.filled_shares or 0)
         fill_obs_s = (
             leg.fill_time_s + dur_s
-            if (leg.filled and leg.fill_price_usd is not None and leg.fill_time_s is not None)
+            if (leg.filled and eff_shares > 0 and leg.fill_price_usd is not None and leg.fill_time_s is not None)
             else None
         )
-        if fill_obs_s is not None and fill_obs_s <= at_s:
+        # For partial fills, remaining unexecuted shares stay working until expire_s.
+        final_obs_s = (
+            (fill_obs_s if eff_shares >= leg.planned_shares else max(leg.expire_s, fill_obs_s))
+            if fill_obs_s is not None
+            else None
+        )
+        if final_obs_s is not None and final_obs_s <= at_s and eff_shares > 0:
             assert leg.fill_price_usd is not None
-            out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.fill_price_usd))
-        elif at_s < leg.expire_s or (fill_obs_s is not None and at_s < fill_obs_s):
+            out.append(XenonOpenPos(leg.symbol, leg.side, eff_shares, leg.fill_price_usd))
+        elif at_s < leg.expire_s or (final_obs_s is not None and at_s < final_obs_s):
             out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.limit_price_usd))
     return out
 
@@ -2051,26 +2124,42 @@ def _simulate_limit_fill_5s(
     limit_micros: int,
     horizon_s: int = 15,
     bucket_duration_s: int = 5,
-) -> tuple[bool, int | None, int | None]:
-    """Causal limit fill over 5s trade buckets fully bounded in [submit_s, submit_s + horizon_s)."""
+    requested_shares: int = 1,
+) -> tuple[bool, int | None, int | None, int]:
+    """Causal volume-bounded limit fill over 5s trade buckets in [submit_s, submit_s + horizon_s)."""
     expire_s = submit_s + horizon_s
-    if horizon_s < bucket_duration_s:
-        return False, None, None
+    if requested_shares <= 0 or horizon_s < bucket_duration_s:
+        return False, None, None, 0
+    filled_shares = 0
+    notional_micros_sum = 0
+    last_fill_s: int | None = None
     for s in sorted(t_map):
         if s < submit_s:
             continue
         if s + bucket_duration_s > expire_s:
             break
         tb = t_map[s]
-        if tb.trade_count <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
+        if tb.trade_count <= 0 or tb.volume <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
             continue
+        px_m: int | None = None
         if side == "LONG" and tb.low_micros <= limit_micros:
-            fill_m = min(limit_micros, tb.vwap_micros) if 0 < tb.vwap_micros <= limit_micros else limit_micros
-            return True, fill_m, s
-        if side == "SHORT" and tb.high_micros >= limit_micros:
-            fill_m = max(limit_micros, tb.vwap_micros) if tb.vwap_micros >= limit_micros else limit_micros
-            return True, fill_m, s
-    return False, None, None
+            px_m = min(limit_micros, tb.vwap_micros) if 0 < tb.vwap_micros <= limit_micros else limit_micros
+        elif side == "SHORT" and tb.high_micros >= limit_micros:
+            px_m = max(limit_micros, tb.vwap_micros) if tb.vwap_micros >= limit_micros else limit_micros
+        if px_m is None:
+            continue
+        take = min(requested_shares - filled_shares, int(tb.volume))
+        if take <= 0:
+            continue
+        notional_micros_sum += take * px_m
+        filled_shares += take
+        last_fill_s = s
+        if filled_shares >= requested_shares:
+            break
+    if filled_shares <= 0 or last_fill_s is None:
+        return False, None, None, 0
+    avg_fill_m = (notional_micros_sum + filled_shares // 2) // filled_shares
+    return True, avg_fill_m, last_fill_s, filled_shares
 
 
 def _simulate_limit_fill_1m(
@@ -2081,10 +2170,14 @@ def _simulate_limit_fill_1m(
     expire_s: int,
     limit_micros: int,
     bar_duration_s: int = 60,
-) -> tuple[bool, int | None, int | None]:
-    """Causal limit fill over 1m bars fully bounded in [submit_s, expire_s)."""
-    if expire_s - submit_s < bar_duration_s:
-        return False, None, None
+    requested_shares: int = 1,
+) -> tuple[bool, int | None, int | None, int]:
+    """Causal volume-bounded limit fill over 1m bars in [submit_s, expire_s)."""
+    if requested_shares <= 0 or expire_s - submit_s < bar_duration_s:
+        return False, None, None, 0
+    filled_shares = 0
+    notional_micros_sum = 0
+    last_fill_s: int | None = None
     for m in sorted(bars):
         bar_start_s = m * bar_duration_s
         bar_end_s = bar_start_s + bar_duration_s
@@ -2097,21 +2190,37 @@ def _simulate_limit_fill_1m(
             math.isfinite(bar.open)
             and math.isfinite(bar.high)
             and math.isfinite(bar.low)
+            and math.isfinite(bar.volume)
             and bar.open > 0.0
             and bar.low > 0.0
             and bar.high >= bar.low
+            and bar.low <= bar.open <= bar.high
+            and bar.volume >= 1.0
         ):
             continue
+        avail = math.floor(bar.volume)
         lo_m = usd_to_micros(bar.low)
         hi_m = usd_to_micros(bar.high)
         op_m = usd_to_micros(bar.open)
+        px_m: int | None = None
         if side == "LONG" and lo_m <= limit_micros:
-            fill_m = min(limit_micros, op_m) if op_m <= limit_micros else limit_micros
-            return True, fill_m, bar_start_s
-        if side == "SHORT" and hi_m >= limit_micros:
-            fill_m = max(limit_micros, op_m) if op_m >= limit_micros else limit_micros
-            return True, fill_m, bar_start_s
-    return False, None, None
+            px_m = min(limit_micros, op_m) if op_m <= limit_micros else limit_micros
+        elif side == "SHORT" and hi_m >= limit_micros:
+            px_m = max(limit_micros, op_m) if op_m >= limit_micros else limit_micros
+        if px_m is None:
+            continue
+        take = min(requested_shares - filled_shares, avail)
+        if take <= 0:
+            continue
+        notional_micros_sum += take * px_m
+        filled_shares += take
+        last_fill_s = bar_start_s
+        if filled_shares >= requested_shares:
+            break
+    if filled_shares <= 0 or last_fill_s is None:
+        return False, None, None, 0
+    avg_fill_m = (notional_micros_sum + filled_shares // 2) // filled_shares
+    return True, avg_fill_m, last_fill_s, filled_shares
 
 
 def _check_v56_headroom(
@@ -2183,7 +2292,9 @@ def _compute_intraday_book_peaks(
     stop_gaps: list[float] = []
     for iv in intervals:
         by_date[iv.date].append(iv)
-        if iv.exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL"):
+        if iv.exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL", "STOP_LIMIT_UNFILLED_FLATTEN") and (
+            iv.exit_price is not None
+        ):
             stop_gaps.append(iv.stop_gap_bps)
 
     peak_conc = 0
@@ -2199,9 +2310,15 @@ def _compute_intraday_book_peaks(
     peak_open_risk = 0.0
 
     for day_ivs in by_date.values():
-        minutes = sorted({m for iv in day_ivs for m in (iv.entry_minute, iv.exit_minute)})
+        minutes = sorted(
+            {
+                m
+                for iv in day_ivs
+                for m in ((iv.entry_minute, iv.exit_minute) if iv.exit_minute is not None else (iv.entry_minute,))
+            }
+        )
         for m in minutes:
-            active = [iv for iv in day_ivs if iv.entry_minute <= m <= iv.exit_minute]
+            active = [iv for iv in day_ivs if iv.entry_minute <= m and (iv.exit_minute is None or m <= iv.exit_minute)]
             if not active:
                 continue
             conc = len(active)
@@ -2277,6 +2394,7 @@ def _summarize_replay(
     *,
     filled_intervals: Sequence[FilledTradeInterval] = (),
     scored_dates: Sequence[str] = (),
+    equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> ReplaySummary:
     n_sessions = len(daily_pnl_series[HEADLINE_COST_BPS])
     cost_stress: dict[str, dict[str, float]] = {}
@@ -2300,9 +2418,15 @@ def _summarize_replay(
     planned_orders = len(records)
     filled_recs = [r for r in records if r.filled]
     filled_orders = len(filled_recs)
+    valued_filled_recs = [r for r in filled_recs if not r.valuation_missing and HEADLINE_COST_BPS in r.pnl_by_cost]
+    unvalued_filled_orders = filled_orders - len(valued_filled_recs)
+    planned_shares_total = sum(r.planned_shares for r in records)
+    filled_shares_total = sum(r.filled_shares for r in filled_recs)
+    share_fill_rate = filled_shares_total / max(1, planned_shares_total) if planned_shares_total > 0 else 0.0
+    partial_filled_orders = sum(1 for r in filled_recs if 0 < r.filled_shares < r.planned_shares)
     trade_wr = (
-        sum(1 for r in filled_recs if r.pnl_by_cost[HEADLINE_COST_BPS] > 0.0) / max(1, filled_orders)
-        if filled_orders
+        sum(1 for r in valued_filled_recs if r.pnl_by_cost[HEADLINE_COST_BPS] > 0.0) / max(1, len(valued_filled_recs))
+        if valued_filled_recs
         else 0.0
     )
     planned_shorts = sum(1 for r in records if r.side == "SHORT")
@@ -2312,7 +2436,7 @@ def _summarize_replay(
     ofi_deferred = sum(1 for r in records if r.ofi_deferred_s > 0)
     wide_rec = sum(1 for r in records if r.wide_iex_recovered)
 
-    unfilled_recs = [r for r in records if not r.filled]
+    unfilled_recs = [r for r in records if not r.filled and HEADLINE_COST_BPS in r.theoretical_pnl_by_cost]
     unfilled_winners = sum(1 for r in unfilled_recs if r.theoretical_pnl_by_cost[HEADLINE_COST_BPS] > 0.0)
     missed_winner_rate = unfilled_winners / max(1, len(unfilled_recs)) if unfilled_recs else 0.0
     slips = [r.slippage_vs_bar_close_bps for r in filled_recs if r.slippage_vs_bar_close_bps is not None]
@@ -2332,11 +2456,11 @@ def _summarize_replay(
     per_tag_pnl: dict[str, float] = defaultdict(float)
     rej_counts: Counter[str] = Counter()
     for r in records:
-        if r.filled:
+        if r.filled and not r.valuation_missing and HEADLINE_COST_BPS in r.pnl_by_cost:
             pnl = r.pnl_by_cost[HEADLINE_COST_BPS]
             per_sym_pnl[r.symbol] += pnl
             per_tag_pnl[r.tag] += pnl
-        elif r.rejection_reason:
+        elif not r.filled and r.rejection_reason:
             rej_counts[r.rejection_reason] += 1
 
     if per_sym_pnl:
@@ -2382,9 +2506,15 @@ def _summarize_replay(
         rejection_counts=dict(sorted(rej_counts.items())),
         daily_pnl_series=daily_pnl_series,
         per_symbol_pnl_usd={k: round(v, 2) for k, v in sorted(per_sym_pnl.items())},
-        book_peaks=_compute_intraday_book_peaks(filled_intervals, DEFAULT_EQUITY_USD),
+        book_peaks=_compute_intraday_book_peaks(filled_intervals, equity_usd),
         filled_intervals=tuple(filled_intervals),
         scored_dates=tuple(scored_dates),
+        planned_shares_total=planned_shares_total,
+        filled_shares_total=filled_shares_total,
+        share_fill_rate=round(share_fill_rate, 4),
+        partial_filled_orders=partial_filled_orders,
+        unvalued_filled_orders=unvalued_filled_orders,
+        equity_reference_usd=round(equity_usd, 2),
     )
 
 
@@ -2479,7 +2609,28 @@ def _evaluate_leg_execution(
                 fill_bucket_duration_s=60,
             )
         exec_bar = session.bars.get(sym, {}).get(exec_m)
-        fill_px = usd_to_micros(exec_bar.open) if exec_bar is not None else orig_bar_close_m
+        if not _is_valid_ohlc_bar(exec_bar):
+            return LegExecutionResult(
+                admitted=True,
+                filled=False,
+                rejection_reason="MISSING_EXEC_BAR",
+                decision_time_s=t0_s,
+                entry_limit_price_micros=orig_bar_close_m,
+                planned_shares=planned_shares,
+                fill_price_micros=None,
+                fill_time_s=None,
+                entry_minute=exec_m,
+                short_starved=False,
+                dropped_minute_boundary=False,
+                ofi_vetoed=False,
+                ofi_deferred_s=0,
+                wide_iex_recovered=False,
+                fill_bucket_duration_s=60,
+                expire_s=expire_s,
+                filled_shares=0,
+            )
+        assert exec_bar is not None
+        fill_px = usd_to_micros(exec_bar.open)
         return LegExecutionResult(
             admitted=True,
             filled=True,
@@ -2497,6 +2648,7 @@ def _evaluate_leg_execution(
             wide_iex_recovered=False,
             fill_bucket_duration_s=60,
             expire_s=expire_s,
+            filled_shares=planned_shares,
         )
 
     t_arr_s = t0_s + arrival_offset_s
@@ -2827,8 +2979,13 @@ def _evaluate_leg_execution(
             )
 
         expire_s = t_submit_s + 15
-        filled, fill_px, fill_s = _simulate_limit_fill_5s(
-            t_map, side=side, submit_s=t_submit_s, limit_micros=limit_micros, horizon_s=15
+        filled, fill_px, fill_s, filled_sh = _simulate_limit_fill_5s(
+            t_map,
+            side=side,
+            submit_s=t_submit_s,
+            limit_micros=limit_micros,
+            horizon_s=15,
+            requested_shares=planned_shares,
         )
         entry_m = ((fill_s + 4) // 60) if (filled and fill_s is not None) else (t_submit_s // 60)
         return LegExecutionResult(
@@ -2848,6 +3005,7 @@ def _evaluate_leg_execution(
             wide_iex_recovered=wide_recovered,
             fill_bucket_duration_s=5,
             expire_s=expire_s,
+            filled_shares=filled_sh,
         )
 
     # 1m-bar fallback (for 83d IEX 1m and 709d 3-year SIP 1m structural panels)
@@ -2924,8 +3082,13 @@ def _evaluate_leg_execution(
             fill_bucket_duration_s=60,
             expire_s=expire_s,
         )
-    filled, fill_px, fill_s = _simulate_limit_fill_1m(
-        sym_bars, side=side, submit_s=t_arr_s, expire_s=expire_s, limit_micros=limit_micros
+    filled, fill_px, fill_s, filled_sh = _simulate_limit_fill_1m(
+        sym_bars,
+        side=side,
+        submit_s=t_arr_s,
+        expire_s=expire_s,
+        limit_micros=limit_micros,
+        requested_shares=planned_shares,
     )
     return LegExecutionResult(
         admitted=True,
@@ -2944,6 +3107,7 @@ def _evaluate_leg_execution(
         wide_iex_recovered=False,
         fill_bucket_duration_s=60,
         expire_s=expire_s,
+        filled_shares=filled_sh,
     )
 
 
@@ -2957,6 +3121,7 @@ def run_xenon_replay(
     policy: XenonIntradayCorePolicy = DEFAULT_XENON_POLICY,
     score_dates: frozenset[str] | None = None,
     excluded_symbols: frozenset[str] = frozenset(),
+    equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> ReplaySummary:
     planner = XenonIntradayCorePlanner(policy)
     for ws in warmup_sessions:
@@ -2976,9 +3141,9 @@ def run_xenon_replay(
             planner.on_session_end(closes=sc, range_bps=sr, volumes=sv)
             continue
         scored_dates_list.append(sess.date)
-        planner.on_session_start(equity_usd=DEFAULT_EQUITY_USD, total_minutes=sess.total_minutes)
+        planner.on_session_start(equity_usd=equity_usd, total_minutes=sess.total_minutes)
         open_positions: list[XenonOpenPos] = []
-        pos_exit_info: dict[str, tuple[int, float, Literal["LONG", "SHORT"], int, float]] = {}
+        pos_exit_info: dict[str, tuple[int | None, float, Literal["LONG", "SHORT"], int, float | None, int]] = {}
         pos_interval_idx: dict[str, int] = {}
         day_pnl: dict[int, float] = {bps: 0.0 for bps in COST_STRESS_TIERS_BPS}
 
@@ -2991,16 +3156,20 @@ def run_xenon_replay(
             _sess: SessionData = sess,
             _day_pnl: dict[int, float] = day_pnl,
             _open_positions: list[XenonOpenPos] = open_positions,
-            _pos_exit_info: dict[str, tuple[int, float, Literal["LONG", "SHORT"], int, float]] = pos_exit_info,
+            _pos_exit_info: dict[
+                str, tuple[int | None, float, Literal["LONG", "SHORT"], int, float | None, int]
+            ] = pos_exit_info,
             _pos_interval_idx: dict[str, int] = pos_interval_idx,
         ) -> None:
             exits = [o for o in planned if o.action == "EXIT"]
             enters = [o for o in planned if o.action == "ENTER"]
             for ex in exits:
                 if ex.symbol in _pos_exit_info:
-                    _ent_m, ent_px, p_side, sh, _ = _pos_exit_info.pop(ex.symbol)
+                    _ent_m, ent_px, p_side, sh, _, rec_idx = _pos_exit_info.pop(ex.symbol)
                     ex_bar = _sess.bars.get(ex.symbol, {}).get(m)
-                    ex_px = ex_bar.close if ex_bar is not None else ent_px
+                    ex_valid = _is_valid_ohlc_bar(ex_bar)
+                    ex_px: float | None = ex_bar.close if ex_valid and ex_bar is not None else None
+                    ex_reason = ex.tag if ex_px is not None else "MISSING_EXIT_VALUATION"
                     iv_idx = _pos_interval_idx.pop(ex.symbol, None)
                     if iv_idx is not None:
                         old_iv = filled_intervals[iv_idx]
@@ -3014,19 +3183,39 @@ def run_xenon_replay(
                             stop_price=old_iv.stop_price,
                             stop_limit_price=old_iv.stop_limit_price,
                             entry_minute=old_iv.entry_minute,
-                            exit_minute=m,
-                            exit_reason=ex.tag,
+                            exit_minute=m if ex_px is not None else None,
+                            exit_reason=ex_reason,
                             stop_gap_bps=0.0,
                             notional_usd=old_iv.notional_usd,
                         )
-                    for bps in COST_STRESS_TIERS_BPS:
-                        _day_pnl[bps] += _compute_net_pnl(
-                            side=p_side,
-                            shares=sh,
-                            entry_price=ent_px,
-                            exit_price=ex_px,
-                            cost_bps_per_side=bps,
-                            session_date=_sess.date,
+                    if ex_px is not None:
+                        new_pnl_by_cost = {
+                            bps: _compute_net_pnl(
+                                side=p_side,
+                                shares=sh,
+                                entry_price=ent_px,
+                                exit_price=ex_px,
+                                cost_bps_per_side=bps,
+                                session_date=_sess.date,
+                            )
+                            for bps in COST_STRESS_TIERS_BPS
+                        }
+                        for bps, pnl_val in new_pnl_by_cost.items():
+                            _day_pnl[bps] += pnl_val
+                        records[rec_idx] = replace(
+                            records[rec_idx],
+                            exit_price_usd=ex_px,
+                            exit_reason=ex_reason,
+                            pnl_by_cost=new_pnl_by_cost,
+                            valuation_missing=False,
+                        )
+                    else:
+                        records[rec_idx] = replace(
+                            records[rec_idx],
+                            exit_price_usd=None,
+                            exit_reason=ex_reason,
+                            pnl_by_cost={},
+                            valuation_missing=True,
                         )
                     _open_positions[:] = [p for p in _open_positions if p.symbol != ex.symbol]
 
@@ -3039,7 +3228,8 @@ def run_xenon_replay(
             filled_longs = 0
             filled_shorts = 0
             dropped_trailing = 0
-            has_5s = use_5s_quotes and bool(_sess.quotes_5s)
+            # Feed mode is strictly exogenous (never consult full-day future quote presence).
+            has_5s = use_5s_quotes
             pending_basket_legs: list[_PendingBasketLeg] = []
             basket_filled_positions: list[XenonOpenPos] = []
 
@@ -3049,34 +3239,38 @@ def run_xenon_replay(
                 # Compute theoretical full-fill reference PnL for missed-winner attribution.
                 theo_exec_m = m + 1
                 theo_bar = _sess.bars.get(order.symbol, {}).get(theo_exec_m)
-                theo_entry = theo_bar.open if theo_bar is not None else order.ref_price
-                theo_shares = usd_to_micros(order.notional_usd) // usd_to_micros(order.ref_price)
-                theo_exit_px, _, _ = _simulate_position_exit(
-                    _sess,
-                    symbol=order.symbol,
-                    side=order.side,
-                    entry_minute=theo_exec_m,
-                    entry_price=theo_entry,
-                    stop_price=order.bracket.stop_price_micros / MICROS,
-                    stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
-                    safety_tp_price=(
-                        order.bracket.safety_take_profit_price_micros / MICROS
-                        if order.bracket.safety_take_profit_price_micros is not None
-                        else None
-                    ),
-                    max_hold_minutes=order.max_hold_minutes,
-                )
-                theo_pnl = {
-                    bps: _compute_net_pnl(
+                theo_pnl: dict[int, float] = {}
+                if _is_valid_ohlc_bar(theo_bar):
+                    assert theo_bar is not None
+                    theo_entry = theo_bar.open
+                    theo_shares = usd_to_micros(order.notional_usd) // usd_to_micros(order.ref_price)
+                    theo_exit_px, _, _ = _simulate_position_exit(
+                        _sess,
+                        symbol=order.symbol,
                         side=order.side,
-                        shares=theo_shares,
+                        entry_minute=theo_exec_m,
                         entry_price=theo_entry,
-                        exit_price=theo_exit_px,
-                        cost_bps_per_side=bps,
-                        session_date=_sess.date,
+                        stop_price=order.bracket.stop_price_micros / MICROS,
+                        stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
+                        safety_tp_price=(
+                            order.bracket.safety_take_profit_price_micros / MICROS
+                            if order.bracket.safety_take_profit_price_micros is not None
+                            else None
+                        ),
+                        max_hold_minutes=order.max_hold_minutes,
                     )
-                    for bps in COST_STRESS_TIERS_BPS
-                }
+                    if theo_exit_px is not None and theo_shares > 0:
+                        theo_pnl = {
+                            bps: _compute_net_pnl(
+                                side=order.side,
+                                shares=theo_shares,
+                                entry_price=theo_entry,
+                                exit_price=theo_exit_px,
+                                cost_bps_per_side=bps,
+                                session_date=_sess.date,
+                            )
+                            for bps in COST_STRESS_TIERS_BPS
+                        }
 
                 leg = _evaluate_leg_execution(
                     _sess,
@@ -3087,7 +3281,7 @@ def run_xenon_replay(
                     has_5s_quotes=has_5s,
                     open_positions=_open_positions,
                     pending_legs=pending_basket_legs,
-                    equity_usd=DEFAULT_EQUITY_USD,
+                    equity_usd=equity_usd,
                 )
                 admitted = leg.admitted
                 filled = leg.filled
@@ -3103,16 +3297,18 @@ def run_xenon_replay(
                 if dropped_mb:
                     dropped_trailing += 1
 
-                pnl_by_cost = {bps: 0.0 for bps in COST_STRESS_TIERS_BPS}
+                pnl_by_cost: dict[int, float] = {}
                 fill_px_usd: float | None = None
                 exit_px_usd: float | None = None
                 exit_reason: str | None = None
                 slip_bps: float | None = None
+                val_missing = False
                 planned_shares = (
                     leg.planned_shares
                     if leg.planned_shares > 0
                     else int(order.notional_usd // max(order.ref_price, 1e-6))
                 )
+                filled_sh = leg.filled_shares if (admitted and filled and leg.filled_shares > 0) else 0
 
                 if admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
                     pending_basket_legs.append(
@@ -3126,10 +3322,12 @@ def run_xenon_replay(
                             fill_time_s=leg.fill_time_s if filled else None,
                             expire_s=leg.expire_s,
                             fill_bucket_duration_s=leg.fill_bucket_duration_s,
+                            filled_shares=filled_sh,
                         )
                     )
 
-                if admitted and filled and fill_px_m is not None and leg.planned_shares > 0:
+                rec_idx = len(records)
+                if admitted and filled and fill_px_m is not None and filled_sh > 0:
                     fill_px_usd = fill_px_m / MICROS
                     planned_shares = leg.planned_shares
                     direction = 1 if order.side == "LONG" else -1
@@ -3158,7 +3356,13 @@ def run_xenon_replay(
                     stop_px_usd = order.bracket.stop_price_micros / MICROS
                     stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
                     stop_gap_bps = 0.0
-                    if exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL") and stop_px_usd > 0.0:
+                    val_missing = exit_px_usd is None or ex_m is None
+                    if (
+                        not val_missing
+                        and exit_px_usd is not None
+                        and exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL", "STOP_LIMIT_UNFILLED_FLATTEN")
+                        and stop_px_usd > 0.0
+                    ):
                         adv_gap = (stop_px_usd - exit_px_usd) if order.side == "LONG" else (exit_px_usd - stop_px_usd)
                         stop_gap_bps = max(0.0, adv_gap / stop_px_usd * 10_000.0)
                     iv_idx = len(filled_intervals)
@@ -3167,7 +3371,7 @@ def run_xenon_replay(
                             date=_sess.date,
                             symbol=order.symbol,
                             side=order.side,
-                            shares=planned_shares,
+                            shares=filled_sh,
                             entry_price=fill_px_usd,
                             exit_price=exit_px_usd,
                             stop_price=stop_px_usd,
@@ -3176,26 +3380,36 @@ def run_xenon_replay(
                             exit_minute=ex_m,
                             exit_reason=exit_reason,
                             stop_gap_bps=stop_gap_bps,
-                            notional_usd=planned_shares * fill_px_usd,
+                            notional_usd=filled_sh * fill_px_usd,
                         )
                     )
-                    basket_filled_positions.append(XenonOpenPos(order.symbol, order.side, planned_shares, fill_px_usd))
+                    basket_filled_positions.append(XenonOpenPos(order.symbol, order.side, filled_sh, fill_px_usd))
                     # Defer PnL settlement if m=29 F3_W1B_DROP can exit this position
                     if m == 1 and not planner.f1_fired:
                         _pos_interval_idx[order.symbol] = iv_idx
-                        # Save real exit result by overwriting at EOD if not dropped at m=29
                         _pos_exit_info[order.symbol] = (
                             ex_m,
                             fill_px_usd,
                             order.side,
-                            planned_shares,
+                            filled_sh,
                             exit_px_usd,
+                            rec_idx,
                         )
-                    else:
+                        if not val_missing and exit_px_usd is not None:
+                            for bps in COST_STRESS_TIERS_BPS:
+                                pnl_by_cost[bps] = _compute_net_pnl(
+                                    side=order.side,
+                                    shares=filled_sh,
+                                    entry_price=fill_px_usd,
+                                    exit_price=exit_px_usd,
+                                    cost_bps_per_side=bps,
+                                    session_date=_sess.date,
+                                )
+                    elif not val_missing and exit_px_usd is not None:
                         for bps in COST_STRESS_TIERS_BPS:
                             pnl = _compute_net_pnl(
                                 side=order.side,
-                                shares=planned_shares,
+                                shares=filled_sh,
                                 entry_price=fill_px_usd,
                                 exit_price=exit_px_usd,
                                 cost_bps_per_side=bps,
@@ -3203,17 +3417,6 @@ def run_xenon_replay(
                             )
                             pnl_by_cost[bps] = pnl
                             _day_pnl[bps] += pnl
-
-                    if m == 1 and not planner.f1_fired:
-                        for bps in COST_STRESS_TIERS_BPS:
-                            pnl_by_cost[bps] = _compute_net_pnl(
-                                side=order.side,
-                                shares=planned_shares,
-                                entry_price=fill_px_usd,
-                                exit_price=exit_px_usd,
-                                cost_bps_per_side=bps,
-                                session_date=_sess.date,
-                            )
 
                 records.append(
                     OrderExecutionRecord(
@@ -3240,6 +3443,8 @@ def run_xenon_replay(
                         ofi_vetoed=ofi_vetoed,
                         ofi_deferred_s=ofi_deferred_s,
                         wide_iex_recovered=wide_rec,
+                        filled_shares=filled_sh,
+                        valuation_missing=val_missing,
                     )
                 )
 
@@ -3277,18 +3482,19 @@ def run_xenon_replay(
         # m = 29 (only when F1 did not fire)
         if not planner.f1_fired:
             # Settle and prune m=1 positions that already exited strictly before m=29.
-            for sym_ex in [s_k for s_k, (ex_m0, *_rest) in pos_exit_info.items() if ex_m0 < 29]:
-                _ex_m0, ent_px, p_side, sh, ex_px = pos_exit_info.pop(sym_ex)
+            for sym_ex in [s_k for s_k, (ex_m0, *_rest) in pos_exit_info.items() if ex_m0 is not None and ex_m0 < 29]:
+                _ex_m0, ent_px, p_side, sh, ex_px, _rec_idx = pos_exit_info.pop(sym_ex)
                 pos_interval_idx.pop(sym_ex, None)
-                for bps in COST_STRESS_TIERS_BPS:
-                    day_pnl[bps] += _compute_net_pnl(
-                        side=p_side,
-                        shares=sh,
-                        entry_price=ent_px,
-                        exit_price=ex_px,
-                        cost_bps_per_side=bps,
-                        session_date=sess.date,
-                    )
+                if ex_px is not None:
+                    for bps in COST_STRESS_TIERS_BPS:
+                        day_pnl[bps] += _compute_net_pnl(
+                            side=p_side,
+                            shares=sh,
+                            entry_price=ent_px,
+                            exit_price=ex_px,
+                            cost_bps_per_side=bps,
+                            session_date=sess.date,
+                        )
                 open_positions[:] = [p for p in open_positions if p.symbol != sym_ex]
 
             closes_0_to_29: list[list[float]] = []
@@ -3327,16 +3533,17 @@ def run_xenon_replay(
             _process_decision_minute(29, orders_m29)
 
         # Settle remaining m=1 positions at their simulated bracket/time exit
-        for _sym, (_ex_m, ent_px, p_side, sh, ex_px) in list(pos_exit_info.items()):
-            for bps in COST_STRESS_TIERS_BPS:
-                day_pnl[bps] += _compute_net_pnl(
-                    side=p_side,
-                    shares=sh,
-                    entry_price=ent_px,
-                    exit_price=ex_px,
-                    cost_bps_per_side=bps,
-                    session_date=sess.date,
-                )
+        for _sym, (_ex_m, ent_px, p_side, sh, ex_px, _rec_idx) in list(pos_exit_info.items()):
+            if ex_px is not None:
+                for bps in COST_STRESS_TIERS_BPS:
+                    day_pnl[bps] += _compute_net_pnl(
+                        side=p_side,
+                        shares=sh,
+                        entry_price=ent_px,
+                        exit_price=ex_px,
+                        cost_bps_per_side=bps,
+                        session_date=sess.date,
+                    )
         pos_exit_info.clear()
         pos_interval_idx.clear()
         open_positions.clear()
@@ -3371,6 +3578,7 @@ def run_xenon_replay(
         daily_pnl_series,
         filled_intervals=filled_intervals,
         scored_dates=scored_dates_list,
+        equity_usd=equity_usd,
     )
 
 
@@ -3616,6 +3824,7 @@ def run_true_excluded_symbol_loso(
     use_5s_quotes: bool = True,
     score_dates: frozenset[str] | None = None,
     symbols: Sequence[str] = V52_CANDIDATE_SYMBOLS,
+    equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> dict[str, Any]:
     """Re-run full chronological replay excluding each symbol in turn (NOT post-hoc filtering)."""
     per_sym_daily: dict[str, float] = {}
@@ -3629,6 +3838,7 @@ def run_true_excluded_symbol_loso(
             use_5s_quotes=use_5s_quotes,
             score_dates=score_dates,
             excluded_symbols=frozenset({sym}),
+            equity_usd=equity_usd,
         )
         per_sym_daily[sym] = rs.headline_daily_usd
         per_sym_sharpe[sym] = rs.headline_sharpe
@@ -4086,6 +4296,7 @@ def run_full_audit(
     commit_sha: str,
     pr_number: int | None,
     pr_merged: bool,
+    equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> tuple[dict[str, Any], str]:
     """Execute complete 4-lever execution-parity audit on provided panels."""
     # Exact 23 real HFT 5s sessions (2026-11-16..2026-12-18, skipping 2026-12-04 for scoring while keeping
@@ -4113,6 +4324,7 @@ def run_full_audit(
             warmup_sessions=iex_warmup_for_hft,
             use_5s_quotes=use_5s,
             score_dates=hft_score_dates,
+            equity_usd=equity_usd,
         )
 
     # 1. Baselines on exact 23 real HFT 5s sessions
@@ -4333,6 +4545,7 @@ def run_full_audit(
             warmup_sessions=iex_warmup_for_hft,
             use_5s_quotes=True,
             score_dates=hft_score_dates,
+            equity_usd=equity_usd,
         )
 
     v58_true_loso = bundle_loso["LIVE_V58_BASE"]
@@ -4349,7 +4562,7 @@ def run_full_audit(
             bloso,
             v58_true_loso,
             gap_stats_hft,
-            equity_usd=DEFAULT_EQUITY_USD,
+            equity_usd=equity_usd,
             n_bootstrap=20_000,
             seed=42,
         )
@@ -4375,6 +4588,11 @@ def run_full_audit(
                 "sharpe": brs.headline_sharpe,
                 "maxDdUsd": brs.headline_max_dd_usd,
                 "fillRate": brs.fill_rate,
+                "plannedSharesTotal": brs.planned_shares_total,
+                "filledSharesTotal": brs.filled_shares_total,
+                "shareFillRate": brs.share_fill_rate,
+                "partialFilledOrders": brs.partial_filled_orders,
+                "unvaluedFilledOrders": brs.unvalued_filled_orders,
                 "shortStarvationRate": brs.short_starvation_rate,
                 "starvedShorts": brs.starved_shorts,
                 "plannedShorts": brs.planned_shorts,
@@ -4508,24 +4726,28 @@ def run_full_audit(
         ExecConfig(name="IEX83_V58_B5_G0", collar_mode="v58_bar5_drift5", grace_minutes=0, leg_latency_s=20),
         panel_name="IEX_83D",
         warmup_sessions=sip_warmup_for_iex,
+        equity_usd=equity_usd,
     )
     iex83_b10_g0 = run_xenon_replay(
         iex_sessions,
         ExecConfig(name="IEX83_B10_G0", collar_mode="bar10_drift10", grace_minutes=0, leg_latency_s=20),
         panel_name="IEX_83D",
         warmup_sessions=sip_warmup_for_iex,
+        equity_usd=equity_usd,
     )
     iex83_b10_g2 = run_xenon_replay(
         iex_sessions,
         ExecConfig(name="IEX83_B10_G2", collar_mode="bar10_drift10", grace_minutes=2, leg_latency_s=20),
         panel_name="IEX_83D",
         warmup_sessions=sip_warmup_for_iex,
+        equity_usd=equity_usd,
     )
     iex83_theo = run_xenon_replay(
         iex_sessions,
         ExecConfig(name="IEX83_THEO", collar_mode="theoretical", grace_minutes=3),
         panel_name="IEX_83D",
         warmup_sessions=sip_warmup_for_iex,
+        equity_usd=equity_usd,
     )
 
     sip709_v58 = run_xenon_replay(
@@ -4533,24 +4755,28 @@ def run_full_audit(
         ExecConfig(name="SIP709_V58_B5_G0", collar_mode="v58_bar5_drift5", grace_minutes=0, leg_latency_s=20),
         panel_name="SIP_709D",
         warmup_sessions=sip_warmup,
+        equity_usd=equity_usd,
     )
     sip709_b10_g0 = run_xenon_replay(
         sip_active,
         ExecConfig(name="SIP709_B10_G0", collar_mode="bar10_drift10", grace_minutes=0, leg_latency_s=20),
         panel_name="SIP_709D",
         warmup_sessions=sip_warmup,
+        equity_usd=equity_usd,
     )
     sip709_b10_g2 = run_xenon_replay(
         sip_active,
         ExecConfig(name="SIP709_B10_G2", collar_mode="bar10_drift10", grace_minutes=2, leg_latency_s=20),
         panel_name="SIP_709D",
         warmup_sessions=sip_warmup,
+        equity_usd=equity_usd,
     )
     sip709_theo = run_xenon_replay(
         sip_active,
         ExecConfig(name="SIP709_THEO", collar_mode="theoretical", grace_minutes=3),
         panel_name="SIP_709D",
         warmup_sessions=sip_warmup,
+        equity_usd=equity_usd,
     )
 
     sip_yearly: dict[str, list[float]] = defaultdict(list)
@@ -4699,6 +4925,8 @@ def run_full_audit(
         "prNumber": pr_number,
         "prMerged": pr_merged,
         "verdict": overall_verdict,
+        "diagnosticsKind": DIAGNOSTICS_KIND,
+        "equityReferenceUsd": round(equity_usd, 2),
         "baselineLiveV58DailyUsd": v58_base.headline_daily_usd,
         "candidateV59DailyUsd": v59_final.headline_daily_usd,
         "deltaDailyUsd": round(v59_final.headline_daily_usd - v58_base.headline_daily_usd, 2),
@@ -4728,7 +4956,8 @@ def run_full_audit(
     lines.append(f"PR Merged:       {pr_merged}")
     lines.append(f"Winning Bundle:  {winning_name}")
     lines.append(f"Overall Verdict: {overall_verdict} (failures={overall_fails or 'none'})")
-    lines.append(f"Equity Basis:    ${DEFAULT_EQUITY_USD:,.2f} fixed/session (Account #1, non-compounding)")
+    lines.append(f"Diagnostics:     {DIAGNOSTICS_KIND}")
+    lines.append(f"Equity Basis:    ${equity_usd:,.2f} fixed/session (Account #1, non-compounding)")
     lines.append(
         f"Headline Cost:   {HEADLINE_COST_BPS} bp/side ({HEADLINE_COST_BPS * 2} bp RT) + exact SEC/CAT/TAF fees"
     )
