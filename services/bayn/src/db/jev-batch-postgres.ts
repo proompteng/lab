@@ -3,7 +3,7 @@ import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import { insertJevEvaluationReceipts, insertJevEvaluationResolutions } from './jev-evaluation-postgres'
 import { InferenceWorkPayloadPaths, ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
+import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
 import type { Statement } from 'effect/sql'
 
 import { operationalError } from '../errors'
@@ -53,6 +53,16 @@ const StoredEvaluationRow = Schema.Struct({
 })
 const OneBatch = Schema.Tuple([Schema.Struct({ batch_id: Sha256Schema })])
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
+const InsertedBatchIds = Schema.Array(Schema.Struct({ batch_id: Sha256Schema }))
+const InsertedRequestIds = Schema.Array(Schema.Struct({ request_id: Sha256Schema }))
+const InsertedSnapshotIds = Schema.Array(Schema.Struct({ snapshot_id: Sha256Schema }))
+
+const hasAllInsertedRequestIds = (rows: unknown, expectedRequestIds: readonly string[]): boolean => {
+  const decoded = Schema.decodeUnknownResult(InsertedRequestIds, strictParseOptions)(rows)
+  if (Result.isFailure(decoded) || decoded.success.length !== expectedRequestIds.length) return false
+  const insertedIds = new Set(decoded.success.map((row) => row.request_id))
+  return insertedIds.size === expectedRequestIds.length && expectedRequestIds.every((id) => insertedIds.has(id))
+}
 const SettlementBatchIds = Schema.Array(
   Schema.Struct({
     batch_id: Sha256Schema,
@@ -223,7 +233,11 @@ export const makeJevBatchStore = Effect.gen(function* () {
             // With no inference claims to wait for, admission can commit the plan and
             // final result together. RETURNING keeps a racing retry from rewriting an
             // existing plan or result, including unfinished plans from older workers.
-            const inserted = yield* sql`
+            const inserted = yield* Schema.decodeUnknownEffect(
+              InsertedBatchIds,
+              strictParseOptions,
+            )(
+              yield* sql`
           WITH admitted AS (
             INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
             VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})
@@ -233,11 +247,15 @@ export const makeJevBatchStore = Effect.gen(function* () {
           INSERT INTO jev_batch_results (batch_id, result_hash, payload)
           SELECT admitted.batch_id, ${result.resultHash}, ${sql.json(result)} FROM admitted
           RETURNING batch_id
-        `
-            return { inserted: inserted.length === 1, result: inserted.length === 1 ? result : null, dispatches: [] }
+        `,
+            )
+            const wasInserted = inserted.length === 1 && inserted[0]?.batch_id === plan.batchId
+            if (inserted.length > 0 && !wasInserted)
+              return yield* persistError('Admitted Jev batch result identity differs')
+            return { inserted: wasInserted, result: wasInserted ? result : null, dispatches: [] }
           } else {
             const inserted = yield* Schema.decodeUnknownEffect(
-              Schema.Array(Schema.Struct({ batch_id: Sha256Schema })),
+              InsertedBatchIds,
               strictParseOptions,
             )(
               yield* sql`
@@ -247,6 +265,8 @@ export const makeJevBatchStore = Effect.gen(function* () {
       `,
             )
             if (inserted.length === 0) return { inserted: false, result: null, dispatches: [] }
+            if (inserted.length !== 1 || inserted[0]?.batch_id !== plan.batchId)
+              return yield* persistError('Admitted Jev batch plan identity differs')
             yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
               Arr.map(requests, (request) => ({
                 request_id: request.requestId,
@@ -284,12 +304,16 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
                   ? 'simulated_snapshot_references'
                   : 'streaming_snapshot_references'
-              const insertedRef =
+              const insertedRef = yield* Schema.decodeUnknownEffect(
+                InsertedSnapshotIds,
+                strictParseOptions,
+              )(
                 yield* sql`INSERT INTO ${sql(referenceTable)} (snapshot_id, schema_version, content_hash, observed_at, manifest)
                 VALUES (${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
                   ${manifest.observedAt}::timestamptz, ${sql.json(manifest)})
-                ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id`
-              if (insertedRef.length === 0) {
+                ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id`,
+              )
+              if (insertedRef.length !== 1 || insertedRef[0]?.snapshot_id !== manifest.snapshotId) {
                 const [match] = yield* Schema.decodeUnknownEffect(
                   Schema.Tuple([Schema.Struct({ matches: Schema.Boolean })]),
                   strictParseOptions,
@@ -320,12 +344,13 @@ export const makeJevBatchStore = Effect.gen(function* () {
           }
         }),
       )
-      lastAdmitted = batch
       if (tx.inserted) {
+        lastAdmitted = batch
         return { ...attachPreparation({ plan, result: tx.result }), dispatches: tx.dispatches }
       }
       const saved = yield* read(plan.batchId)
       if (saved === null) return yield* persistError('Committed Jev batch plan is missing')
+      lastAdmitted = batch
       return { ...saved, dispatches: tx.dispatches }
     }).pipe(
       Effect.mapError((cause) => (cause instanceof JevBatchExpired ? cause : persistError(cause))),
@@ -334,10 +359,22 @@ export const makeJevBatchStore = Effect.gen(function* () {
 
   const recordResult = (plan: JevBatchPlan, result: JevBatchResult) =>
     Effect.gen(function* () {
-      const rows = yield* sql`
-        INSERT INTO jev_batch_results (batch_id, result_hash, payload)
-        VALUES (${plan.batchId}, ${result.resultHash}, ${sql.json(result)})
-        ON CONFLICT DO NOTHING RETURNING batch_id`
+      const rows = yield* Schema.decodeUnknownEffect(
+        Schema.Array(Schema.Struct({ matches: Schema.Literal(true) })),
+        strictParseOptions,
+      )(
+        yield* sql`WITH submitted AS (
+          SELECT ${plan.batchId}::text AS batch_id, ${result.resultHash}::text AS result_hash,
+            ${sql.json(result)}::jsonb AS payload
+        ), inserted AS (
+          INSERT INTO jev_batch_results (batch_id, result_hash, payload)
+          SELECT batch_id, result_hash, payload FROM submitted
+          ON CONFLICT DO NOTHING RETURNING batch_id, result_hash, payload
+        )
+        SELECT inserted.batch_id=submitted.batch_id AND inserted.result_hash=submitted.result_hash
+          AND inserted.payload=submitted.payload AS matches
+        FROM inserted CROSS JOIN submitted`,
+      )
       if (rows.length === 1) return { plan, result } satisfies JevBatchEvidence
       const saved = yield* read(plan.batchId)
       if (saved === null || saved.result === null)
@@ -694,7 +731,10 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 diagnosticOnly: true,
               }),
             )
-            allFresh = insertedReceipts.length === entries.length && insertedResolutions.length === entries.length
+            const expectedIds = entries.map(({ request }) => request.requestId)
+            allFresh =
+              hasAllInsertedRequestIds(insertedReceipts, expectedIds) &&
+              hasAllInsertedRequestIds(insertedResolutions, expectedIds)
           }
 
           // The receipt insert trigger checks the independent committed handoff.
