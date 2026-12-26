@@ -204,7 +204,13 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     : null
   const shadowChallengers = [
     ...(receipts.shadowChallengers ?? []),
-    ...(xenonParity?.status === 'ok' ? [xenonParity.v59ApprovedChallenger ?? xenonParity.challenger] : []),
+    ...(xenonParity?.status === 'ok'
+      ? [
+          xenonParity.v59ApprovedChallenger ?? xenonParity.challenger,
+          ...(xenonParity.v59CausalControlChallenger !== undefined ? [xenonParity.v59CausalControlChallenger] : []),
+          ...(xenonParity.v59WinnerHoldChallenger !== undefined ? [xenonParity.v59WinnerHoldChallenger] : []),
+        ]
+      : []),
   ]
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
