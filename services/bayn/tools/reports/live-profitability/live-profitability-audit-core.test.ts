@@ -2347,3 +2347,433 @@ test('fails closed on matched P2 single-leg shadow economics when a closed dropp
     matchedCounterfactualDirectFeesSavedMicros: null,
   })
 })
+
+test('aggregates evidenceDriftShadow matched-subset economics and preserves unfilled unknowns', () => {
+  const v59Hash = '1'.repeat(64)
+  const driftBase: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    postedFeeDebitMicros: '1730000',
+    pendingFees: 0,
+    missingFillEvents: 0,
+    unverifiedDecisions: 0,
+    market: { bars: [], quotes: [] },
+    entries: [
+      {
+        id: 'e-qqq-admit',
+        sleeve: 'JEV_V59',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '500000000',
+        referenceMicros: '500000000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_ETF',
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: v59Hash,
+          comparisonHash: 'a'.repeat(64),
+          admitted: true,
+          rejectionKind: null,
+          rejectedSymbol: null,
+          observationAnchorKind: 'tight-quote-midpoint',
+          pricingAnchorKind: 'tight-quote-midpoint',
+          originatingSignalMinute: 45,
+        },
+      },
+      {
+        id: 'e-nvda-reject',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '142935000',
+        referenceMicros: '142760000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: v59Hash,
+          comparisonHash: 'b'.repeat(64),
+          admitted: false,
+          rejectionKind: 'SIGNAL_BAR_REVERSAL',
+          rejectedSymbol: 'NVDA',
+          observationAnchorKind: 'tight-quote-midpoint',
+          pricingAnchorKind: 'tight-quote-midpoint',
+          originatingSignalMinute: 45,
+        },
+      },
+      {
+        id: 'e-tsla-unfilled-reject',
+        sleeve: 'JEV_V59',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(5),
+        signalMicros: '398550000',
+        referenceMicros: '398550000',
+        holdMinutes: 119,
+        xenonTag: 'F1_MEGA_HEDGE',
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: v59Hash,
+          comparisonHash: 'c'.repeat(64),
+          admitted: false,
+          rejectionKind: 'POST_OBSERVATION_CHASE',
+          rejectedSymbol: 'TSLA',
+          observationAnchorKind: null,
+          pricingAnchorKind: 'fresh-trade',
+          originatingSignalMinute: null,
+        },
+      },
+      {
+        id: 'e-amd-unfilled-admit',
+        sleeve: 'JEV_V59',
+        symbol: 'AMD',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(5),
+        signalMicros: '120000000',
+        referenceMicros: '120000000',
+        holdMinutes: 119,
+        xenonTag: 'F3_W1A_L',
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: v59Hash,
+          comparisonHash: 'd'.repeat(64),
+          admitted: true,
+          rejectionKind: null,
+          rejectedSymbol: null,
+          observationAnchorKind: 'tight-quote-midpoint',
+          pricingAnchorKind: 'tight-quote-midpoint',
+          originatingSignalMinute: null,
+        },
+      },
+    ],
+    orders: [
+      order({
+        id: 'o-qqq-in',
+        entryId: 'e-qqq-admit',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '500500000',
+        openedAt: '2026-12-24T15:17:05.000Z',
+        terminalAt: '2026-12-24T15:17:06.000Z',
+      }),
+      order({
+        id: 'o-qqq-out',
+        entryId: null,
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        limitMicros: '490000000',
+        openedAt: '2026-12-24T17:45:00.000Z',
+        terminalAt: '2026-12-24T17:45:01.000Z',
+      }),
+      order({
+        id: 'o-nvda-in',
+        entryId: 'e-nvda-reject',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '142860000',
+        openedAt: '2026-12-24T15:16:04.000Z',
+        terminalAt: '2026-12-24T15:16:06.000Z',
+      }),
+      order({
+        id: 'o-nvda-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        limitMicros: '141060000',
+        openedAt: '2026-12-24T17:44:44.000Z',
+        terminalAt: '2026-12-24T17:44:47.000Z',
+      }),
+      order({
+        id: 'o-tsla-cancel',
+        entryId: 'e-tsla-unfilled-reject',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        status: OrderStatus.Canceled,
+        quantityAtoms: atoms(5),
+        limitMicros: '398260000',
+        openedAt: '2026-12-24T14:32:04.000Z',
+        terminalAt: '2026-12-24T14:32:30.000Z',
+      }),
+      order({
+        id: 'o-amd-cancel',
+        entryId: 'e-amd-unfilled-admit',
+        symbol: 'AMD',
+        side: OrderSide.Buy,
+        status: OrderStatus.Expired,
+        quantityAtoms: atoms(5),
+        limitMicros: '120050000',
+        openedAt: '2026-12-24T14:33:04.000Z',
+        terminalAt: '2026-12-24T14:33:30.000Z',
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-qqq-in',
+        orderId: 'o-qqq-in',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:17:06.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '500000000000',
+        feeMicros: '0',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-qqq-out',
+        orderId: 'o-qqq-out',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        at: '2026-12-24T17:45:01.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '498000000000',
+        feeMicros: '0',
+        realizedMicros: '-20000000',
+      }),
+      fill({
+        id: 'f-nvda-in',
+        orderId: 'o-nvda-in',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:16:06.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '142690000000',
+        feeMicros: '100000',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-nvda-out',
+        orderId: 'o-nvda-out',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: '2026-12-24T17:44:47.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '141510000000',
+        feeMicros: '150000',
+        realizedMicros: '-11800000',
+      }),
+    ],
+  }
+
+  const report = analyzeProfitability(wrap(driftBase))
+  const s = report.sessions[0]!
+  expect(s.evidenceDriftShadow).toEqual({
+    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+    candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+    policyHash: v59Hash,
+    eligibleEntries: 4,
+    evaluatedEntries: 4,
+    unevaluatedEligibleEntries: 0,
+    matchRate: 1,
+    admittedEntries: 2,
+    rejectedEntries: 2,
+    rejectedByKind: {
+      POST_OBSERVATION_CHASE: 1,
+      SIGNAL_BAR_REVERSAL: 1,
+    },
+    rejectedFilledEntries: 1,
+    rejectedUnfilledEntries: 1,
+    admittedUnfilledEntries: 1,
+    unattributedRejectedFilledEntries: 0,
+    missingAnchorEntries: 1,
+    rejectedSymbols: ['NVDA', 'TSLA'],
+    actualGrossRealizedMicros: '-31800000',
+    rejectedActualGrossRealizedMicros: '-11800000',
+    matchedCounterfactualGrossRealizedMicros: '-20000000',
+    matchedCounterfactualGrossDeltaMicros: '11800000',
+    matchedCounterfactualDirectFeesSavedMicros: '250000',
+    unallocatedSessionPostedFeesMicros: '1730000',
+  })
+  const md = renderAuditMarkdown(report)
+  expect(md).toContain('Evidence drift shadow (ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY')
+  expect(md).toContain('match 4/4 (100.0%)')
+  expect(md).toContain('2 admitted (1 unfilled) / 2 rejected (1 filled, 1 unfilled')
+  expect(md).toContain('missing anchors: 1')
+})
+
+test('fails closed on evidenceDriftShadow economics when open, unevaluated, unverified, or mixed candidates', () => {
+  const v59Hash = '1'.repeat(64)
+  const v50Hash = '2'.repeat(64)
+  const baseSession: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    missingFillEvents: 0,
+    unverifiedDecisions: 0,
+    market: { bars: [], quotes: [] },
+    entries: [
+      {
+        id: 'e-open',
+        sleeve: 'JEV_V59',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '250000000',
+        referenceMicros: '250000000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        evidenceDriftShadow: {
+          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+          policyHash: v59Hash,
+          comparisonHash: 'e'.repeat(64),
+          admitted: false,
+          rejectionKind: 'SIGNAL_BAR_REVERSAL',
+          rejectedSymbol: 'SMH',
+          observationAnchorKind: 'tight-quote-midpoint',
+          pricingAnchorKind: 'tight-quote-midpoint',
+          originatingSignalMinute: 45,
+        },
+      },
+    ],
+    orders: [
+      order({
+        id: 'o-smh-in',
+        entryId: 'e-open',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '250500000',
+        openedAt: '2026-12-24T15:16:05.000Z',
+        terminalAt: '2026-12-24T15:16:06.000Z',
+      }),
+      order({
+        id: 'o-smh-out',
+        entryId: null,
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        limitMicros: '248000000',
+        openedAt: '2026-12-24T17:45:00.000Z',
+        terminalAt: '2026-12-24T17:45:01.000Z',
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-smh-in',
+        orderId: 'o-smh-in',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:16:06.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '250000000000',
+        feeMicros: '50000',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-smh-out',
+        orderId: 'o-smh-out',
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        at: '2026-12-24T17:45:01.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '248000000000',
+        feeMicros: '50000',
+        realizedMicros: '-20000000',
+      }),
+    ],
+  }
+
+  // (a) Open rejected filled entry stays unattributed
+  const openDrift = analyzeProfitability(
+    wrap({ ...baseSession, orders: [baseSession.orders[0]!], fills: [baseSession.fills[0]!] }),
+  ).sessions[0]!.evidenceDriftShadow
+  expect(openDrift).toMatchObject({
+    rejectedFilledEntries: 1,
+    unattributedRejectedFilledEntries: 1,
+    rejectedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+
+  // (b) Unevaluated eligible entry sets matchRate=0.5 and nulls matched economics
+  const unevaluatedDrift = analyzeProfitability(
+    wrap({
+      ...baseSession,
+      entries: [
+        baseSession.entries[0]!,
+        {
+          id: 'e-uneval',
+          sleeve: 'JEV_V59',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(5),
+          signalMicros: '500000000',
+          referenceMicros: '500000000',
+          holdMinutes: 149,
+          xenonTag: 'P2_MID_ETF',
+        },
+      ],
+    }),
+  ).sessions[0]!.evidenceDriftShadow
+  expect(unevaluatedDrift).toMatchObject({
+    eligibleEntries: 2,
+    evaluatedEntries: 1,
+    unevaluatedEligibleEntries: 1,
+    matchRate: 0.5,
+    rejectedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+  })
+
+  // (c) unverifiedDecisions > 0 nulls matched economics
+  const unverifiedDrift = analyzeProfitability(wrap({ ...baseSession, unverifiedDecisions: 1 })).sessions[0]!
+    .evidenceDriftShadow
+  expect(unverifiedDrift).toMatchObject({
+    rejectedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+  })
+
+  // (d) Mixed candidateIds/policyHashes null candidateId/policyHash and matched economics
+  const mixedDrift = analyzeProfitability(
+    wrap({
+      ...baseSession,
+      entries: [
+        baseSession.entries[0]!,
+        {
+          id: 'e-v50',
+          sleeve: 'JEV_V50',
+          symbol: 'AAPL',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(5),
+          signalMicros: '200000000',
+          referenceMicros: '200000000',
+          holdMinutes: 30,
+          evidenceDriftShadow: {
+            candidateId: 'jev-composite-reversal-drift.v1',
+            policyHash: v50Hash,
+            comparisonHash: 'f'.repeat(64),
+            admitted: true,
+            rejectionKind: null,
+            rejectedSymbol: null,
+            observationAnchorKind: 'tight-quote-midpoint',
+            pricingAnchorKind: 'tight-quote-midpoint',
+            originatingSignalMinute: null,
+          },
+        },
+      ],
+    }),
+  ).sessions[0]!.evidenceDriftShadow
+  expect(mixedDrift).toMatchObject({
+    candidateId: null,
+    policyHash: null,
+    rejectedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+  })
+
+  // (e) Sessions without evidenceDriftShadow omit the key entirely
+  const { evidenceDriftShadow: _unused, ...entryWithoutDrift } = baseSession.entries[0]!
+  const omitted = analyzeProfitability(wrap({ ...baseSession, entries: [entryWithoutDrift] })).sessions[0]!
+  expect('evidenceDriftShadow' in omitted).toBe(false)
+})

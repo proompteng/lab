@@ -113,6 +113,29 @@ const JevEvaluation = Schema.Struct({
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
 
+export const EvidenceDriftShadowCandidateIdSchema = Schema.Literals([
+  'jev-v59-evidence-drift-p2-reversal.v1',
+  'jev-composite-reversal-drift.v1',
+])
+export const EvidenceDriftRejectionKindSchema = Schema.Literals([
+  'POST_OBSERVATION_CHASE',
+  'POST_OBSERVATION_REVERSAL',
+  'SIGNAL_BAR_REVERSAL',
+])
+export const EvidenceDriftAnchorKindSchema = Schema.Literals(['tight-quote-midpoint', 'fresh-trade'])
+export const EntryEvidenceDriftShadowSchema = Schema.Struct({
+  candidateId: EvidenceDriftShadowCandidateIdSchema,
+  policyHash: Id,
+  comparisonHash: Id,
+  admitted: Schema.Boolean,
+  rejectionKind: Schema.NullOr(EvidenceDriftRejectionKindSchema),
+  rejectedSymbol: Schema.NullOr(SymbolSchema),
+  observationAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
+  pricingAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
+  originatingSignalMinute: Schema.NullOr(Count),
+})
+export type EntryEvidenceDriftShadow = typeof EntryEvidenceDriftShadowSchema.Type
+
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
   Schema.Enum(jevSleeves),
@@ -133,6 +156,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
+  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,

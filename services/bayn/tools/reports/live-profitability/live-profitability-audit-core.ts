@@ -11,6 +11,7 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  isJevAuditSleeve,
   type AuditInput,
   type AuditSession as Session,
   type AuditEntry as Entry,
@@ -1274,6 +1275,87 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   }
   const xenonAttribution = isXenonSession ? buildXenonAttribution() : undefined
 
+  const buildEvidenceDriftShadow = () => {
+    const isEligible = (e: { readonly sleeve: Entry['sleeve'] }) =>
+      isJevAuditSleeve(e.sleeve) && e.sleeve !== 'JEV_V38' && e.sleeve !== 'JEV_V39' && e.sleeve !== 'JEV_V58'
+    const evaluated = entryReports.filter((e) => e.evidenceDriftShadow !== undefined)
+    if (evaluated.length === 0) return undefined
+    const eligibleEntries = entryReports.filter(isEligible).length
+    const unevaluatedEligibleEntries = entryReports.filter(
+      (e) => isEligible(e) && e.evidenceDriftShadow === undefined,
+    ).length
+    const matchRate = eligibleEntries === 0 ? null : round(evaluated.length / eligibleEntries)
+    const candidateIds = [...new Set(evaluated.map((e) => e.evidenceDriftShadow!.candidateId))]
+    const candidateId = candidateIds.length === 1 ? candidateIds[0]! : null
+    const policyHashes = [...new Set(evaluated.map((e) => e.evidenceDriftShadow!.policyHash))]
+    const policyHash = policyHashes.length === 1 ? policyHashes[0]! : null
+    const admitted = evaluated.filter((e) => e.evidenceDriftShadow!.admitted)
+    const rejected = evaluated.filter((e) => !e.evidenceDriftShadow!.admitted)
+    const rejectedByKindMap = new Map<string, number>()
+    for (const entry of rejected) {
+      const kind = entry.evidenceDriftShadow!.rejectionKind ?? 'UNKNOWN'
+      rejectedByKindMap.set(kind, (rejectedByKindMap.get(kind) ?? 0) + 1)
+    }
+    const rejectedByKind = Object.fromEntries([...rejectedByKindMap.entries()].toSorted(([a], [b]) => byKey(a, b)))
+    const rejectedFilled = rejected.filter((e) => e.filledQuantityAtoms !== '0')
+    const rejectedUnfilledEntries = rejected.length - rejectedFilled.length
+    const admittedUnfilledEntries = admitted.filter((e) => e.filledQuantityAtoms === '0').length
+    const missingAnchorEntries = evaluated.filter(
+      (e) => e.evidenceDriftShadow!.observationAnchorKind === null || e.evidenceDriftShadow!.pricingAnchorKind === null,
+    ).length
+    const rejectedSymbols = [...new Set(rejected.map((e) => e.symbol))].toSorted(byKey)
+    const rejectedFilledIdSet = new Set(rejectedFilled.map((e) => e.id))
+    const unattributedRejectedFilledEntries = rejectedFilled.filter((e) => {
+      const entryFills = fills.filter((f) => entryFor(boundOrder(f))?.id === e.id)
+      return (
+        entryFills.length === 0 ||
+        entryFills.some((f) => ownerEntryByFill.get(f.id)?.id !== e.id || !closedFillIds.has(f.id))
+      )
+    }).length
+    const rejectedFills = fills.filter((f) => {
+      const owner = ownerEntryByFill.get(f.id)
+      return owner !== undefined && rejectedFilledIdSet.has(owner.id)
+    })
+    const canComputeMatched =
+      session.missingFillEvents === 0 &&
+      session.unverifiedDecisions === 0 &&
+      unevaluatedEligibleEntries === 0 &&
+      candidateId !== null &&
+      policyHash !== null &&
+      all.realizedMicros !== null &&
+      unattributedRejectedFilledEntries === 0 &&
+      rejectedFills.every((f) => f.realizedMicros !== null && closedFillIds.has(f.id))
+    const rejectedGross = canComputeMatched ? add(rejectedFills.map((f) => BigInt(f.realizedMicros ?? '0'))) : null
+    const rejectedDirectFees = canComputeMatched ? add(rejectedFills.map((f) => BigInt(f.feeMicros))) : null
+    const actualGross = all.realizedMicros === null ? null : BigInt(all.realizedMicros)
+    return {
+      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' as const,
+      candidateId,
+      policyHash,
+      eligibleEntries,
+      evaluatedEntries: evaluated.length,
+      unevaluatedEligibleEntries,
+      matchRate,
+      admittedEntries: admitted.length,
+      rejectedEntries: rejected.length,
+      rejectedByKind,
+      rejectedFilledEntries: rejectedFilled.length,
+      rejectedUnfilledEntries,
+      admittedUnfilledEntries,
+      unattributedRejectedFilledEntries,
+      missingAnchorEntries,
+      rejectedSymbols,
+      actualGrossRealizedMicros: all.realizedMicros,
+      rejectedActualGrossRealizedMicros: rejectedGross?.toString() ?? null,
+      matchedCounterfactualGrossRealizedMicros:
+        actualGross !== null && rejectedGross !== null ? (actualGross - rejectedGross).toString() : null,
+      matchedCounterfactualGrossDeltaMicros: rejectedGross !== null ? (-rejectedGross).toString() : null,
+      matchedCounterfactualDirectFeesSavedMicros: rejectedDirectFees?.toString() ?? null,
+      unallocatedSessionPostedFeesMicros: session.postedFeeDebitMicros,
+    }
+  }
+  const evidenceDriftShadow = buildEvidenceDriftShadow()
+
   return {
     date: session.date,
     asOf: session.asOf,
@@ -1324,6 +1406,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       : {}),
     ...(hasExecutionLatency ? { executionLatency } : {}),
     ...(xenonAttribution === undefined ? {} : { xenonAttribution }),
+    ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,

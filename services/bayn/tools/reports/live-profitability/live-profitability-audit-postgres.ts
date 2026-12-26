@@ -23,11 +23,17 @@ import {
 } from '@/src/jev/batch'
 import { decideJevEntryWithPostInferencePolicy } from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
+import {
+  compositeReversalDriftShadowCandidate,
+  v59EvidenceDriftP2ReversalShadowCandidate,
+} from '@/src/jev/entry-invalidation'
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
+import { isJevProtocolV58, isJevProtocolV59 } from '@/src/jev/protocol-features'
 import { JevResolutionStatus } from '@/src/jev/resolution'
 import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
+import { compareJevEntryWithEvidenceShadow, type JevEntryEvidenceShadowComparison } from '@/src/jev/runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from '@/src/jev/session-stop-cooldown'
 import { reproduceJevTradingSignalBatchEvidence } from '@/src/jev/trading-signals'
 import {
@@ -50,9 +56,14 @@ import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
-import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
+import {
+  decodeRegisteredJevExecutionDecisionDocument,
+  isSnapshotExecutionMarketDataBinding,
+  reconstructBoundIntradaySnapshot,
+} from '@/src/shadow-decision-contract'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { isIntradayAlphaTarget, type ProtectedEntryTarget } from '@/src/strategy/runtime-decision'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
@@ -64,6 +75,7 @@ import {
   jevAuditSleeve,
   type AuditJevEvaluation,
   type AuditSkippedEntry,
+  type EntryEvidenceDriftShadow,
 } from '@/tools/reports/live-profitability/evidence'
 import { jevProgramForHash, xenonV59Protocols, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
@@ -286,6 +298,60 @@ interface V59DecisionAuditContext {
 }
 
 const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+
+export const evaluateRetainedEntryEvidenceDriftShadow = (
+  document: NonNullable<ReturnType<typeof verifyAuditDecision>>,
+): JevEntryEvidenceShadowComparison | undefined => {
+  if (!document.dispatchable || !('strategyDecision' in document)) {
+    return undefined
+  }
+  const target = document.strategyDecision
+  if (
+    target?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+    target.selectedSymbols.length === 0 ||
+    isIntradayAlphaTarget(target)
+  ) {
+    return undefined
+  }
+  const protocol = target.evidence.observation.protocol
+  if (protocol.schemaVersion === 'bayn.jev.protocol.v38' || protocol.schemaVersion === 'bayn.jev.protocol.v39') {
+    return undefined
+  }
+  const candidate = isJevProtocolV59(protocol)
+    ? v59EvidenceDriftP2ReversalShadowCandidate
+    : isJevProtocolV58(protocol)
+      ? undefined
+      : compositeReversalDriftShadowCandidate
+  if (candidate === undefined) return undefined
+
+  const pricingBinding = document.bindings.executionMarketData
+  const decisionBinding = document.bindings.decisionMarketData ?? pricingBinding
+  if (!isSnapshotExecutionMarketDataBinding(decisionBinding) || !isSnapshotExecutionMarketDataBinding(pricingBinding)) {
+    return undefined
+  }
+  const hasDedicatedPricing = document.bindings.decisionMarketData !== undefined
+  const decisionRows = document.decisionMarketDataRows ?? target.evidence.observation.rows
+  const pricingRows = hasDedicatedPricing ? document.executionMarketDataRows : decisionRows
+  if (pricingRows === undefined) return undefined
+
+  const decisionSnapshot = reconstructBoundIntradaySnapshot(decisionBinding, decisionRows)
+  const pricingSnapshot = hasDedicatedPricing
+    ? reconstructBoundIntradaySnapshot(pricingBinding, pricingRows)
+    : decisionSnapshot
+  if (decisionSnapshot === undefined || pricingSnapshot === undefined) return undefined
+
+  // Guarded above: v38/v39 are excluded and verifyAuditDecision binds candidate request protocols to observation.protocol.
+  const compared = compareJevEntryWithEvidenceShadow(
+    target as ProtectedEntryTarget,
+    decisionSnapshot,
+    pricingSnapshot,
+    candidate,
+  )
+  if (Result.isFailure(compared) || compared.success.comparison.controlOutcome !== 'ADMITTED') {
+    return undefined
+  }
+  return compared.success.comparison
+}
 
 const extractXenonV59DecisionAudit = (
   cycleId: string,
@@ -1052,6 +1118,10 @@ const readDecisions = (
             if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
           }
         }
+        const driftShadowComparison =
+          target.schemaVersion === 'bayn.jev-entry-target.v7'
+            ? evaluateRetainedEntryEvidenceDriftShadow(document)
+            : undefined
         for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
           const id = document.orderedIntentIds[index]
           if (id === undefined) {
@@ -1090,6 +1160,21 @@ const readDecisions = (
             : undefined
           const decidedAt =
             isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+          const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
+          const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
+            driftShadowComparison !== undefined && driftShadowSymbol !== undefined
+              ? {
+                  candidateId: driftShadowComparison.candidateId,
+                  policyHash: driftShadowComparison.candidatePolicyHash,
+                  comparisonHash: driftShadowComparison.contentHash,
+                  admitted: driftShadowComparison.shadowOutcome === 'ADMITTED',
+                  rejectionKind: driftShadowComparison.shadowRejectionKind,
+                  rejectedSymbol: driftShadowComparison.shadowRejectedSymbol,
+                  observationAnchorKind: driftShadowSymbol.evaluation?.observationAnchorKind ?? null,
+                  pricingAnchorKind: driftShadowSymbol.evaluation?.pricingAnchorKind ?? null,
+                  originatingSignalMinute: driftShadowSymbol.originatingSignalMinute,
+                }
+              : undefined
           entries.push({
             id,
             sleeve,
@@ -1117,6 +1202,7 @@ const readDecisions = (
                     : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
                   p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
                 }),
+            ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
           })
         }
       }
