@@ -25,6 +25,11 @@ const StoredRow = Schema.Struct({
 })
 const ObservationRow = Schema.Struct({
   content_hash: Sha256Schema,
+  payload: Schema.Unknown,
+  matching_request_ids: Schema.Array(Sha256Schema),
+})
+const SealedObservationRow = Schema.Struct({
+  content_hash: Sha256Schema,
   payload: Schema.NullOr(Schema.Unknown),
   observation_pg_sha256: Sha256Schema,
   seal_verified: Schema.Boolean,
@@ -77,82 +82,142 @@ export const requireJevCandidateObservations = (
           AND observation.observed_at = ${request.observedAt}::timestamptz`,
       ),
     )
-    const sealEntries =
-      options?.verifiedObservationSeals === undefined ? [] : [...options.verifiedObservationSeals.entries()]
-    const useSingleSeal = sealEntries.length === 1
-    const singleSealHash = useSingleSeal ? sealEntries[0]![0] : null
-    const singleSealDigest = useSingleSeal ? sealEntries[0]![1] : null
-    // Parse shared source metadata once instead of detoasting its JSON for every candidate.
-    const rows = yield* Schema.decodeUnknownEffect(
-      Schema.Array(ObservationRow),
-      strictParseOptions,
-    )(
-      yield* sql`
-        WITH scoped_observations AS MATERIALIZED (
-          SELECT observation.content_hash, observation.cycle_id, observation.observed_at,
-            ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)} AS authority_generation_hash,
-            ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)} AS payload_observed_at,
-            ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} AS manifest_observed_at,
-            ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} AS snapshot_id,
-            ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)} AS candidate_symbols,
-            ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)} AS candidate_exclusions
-          FROM intraday_candidate_observations AS observation
-          WHERE ${scope}
-        ), matched AS (
-          SELECT observation.content_hash,
-            array_agg(requested.request_id ORDER BY requested.request_id COLLATE "C") AS matching_request_ids
-          FROM jsonb_to_recordset(${sql.json(requested)}::jsonb) AS requested(
-            request_id text, cycle_id text, observed_at text,
-            authority_generation_hash text, snapshot_id text, symbol text
-          )
-          JOIN scoped_observations AS observation
-            ON observation.cycle_id = requested.cycle_id
-            AND observation.observed_at = requested.observed_at::timestamptz
-            AND observation.authority_generation_hash = requested.authority_generation_hash
-            AND observation.payload_observed_at = requested.observed_at
-            AND observation.manifest_observed_at = requested.observed_at
-            AND observation.snapshot_id = requested.snapshot_id
-            AND observation.candidate_symbols ? requested.symbol
-            AND NOT EXISTS (
-              SELECT 1 FROM jsonb_array_elements(observation.candidate_exclusions) AS excluded
-              WHERE excluded->>'symbol' = requested.symbol
+    const trackSeals =
+      options?.verifiedObservationSeals !== undefined || options?.onObservationSealVerified !== undefined
+    const matched = new Set<string>()
+    let rows: readonly { readonly content_hash: string; readonly matching_request_ids: readonly string[] }[]
+    if (!trackSeals) {
+      // Parse shared source metadata once instead of detoasting its JSON for every candidate.
+      const unsealedRows = yield* Schema.decodeUnknownEffect(
+        Schema.Array(ObservationRow),
+        strictParseOptions,
+      )(
+        yield* sql`
+          WITH scoped_observations AS MATERIALIZED (
+            SELECT observation.content_hash, observation.cycle_id, observation.observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)} AS authority_generation_hash,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)} AS payload_observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} AS manifest_observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} AS snapshot_id,
+              ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)} AS candidate_symbols,
+              ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)} AS candidate_exclusions
+            FROM intraday_candidate_observations AS observation
+            WHERE ${scope}
+          ), matched AS (
+            SELECT observation.content_hash,
+              array_agg(requested.request_id ORDER BY requested.request_id COLLATE "C") AS matching_request_ids
+            FROM jsonb_to_recordset(${sql.json(requested)}::jsonb) AS requested(
+              request_id text, cycle_id text, observed_at text,
+              authority_generation_hash text, snapshot_id text, symbol text
             )
-          GROUP BY observation.content_hash
-        )
-        SELECT observation.content_hash,
-          CASE
-            WHEN ${singleSealHash}::text IS NOT NULL
+            JOIN scoped_observations AS observation
+              ON observation.cycle_id = requested.cycle_id
+              AND observation.observed_at = requested.observed_at::timestamptz
+              AND observation.authority_generation_hash = requested.authority_generation_hash
+              AND observation.payload_observed_at = requested.observed_at
+              AND observation.manifest_observed_at = requested.observed_at
+              AND observation.snapshot_id = requested.snapshot_id
+              AND observation.candidate_symbols ? requested.symbol
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(observation.candidate_exclusions) AS excluded
+                WHERE excluded->>'symbol' = requested.symbol
+              )
+            GROUP BY observation.content_hash
+          )
+          SELECT observation.content_hash, observation.payload, matched.matching_request_ids
+          FROM matched JOIN intraday_candidate_observations AS observation USING (content_hash)
+          ORDER BY observation.content_hash COLLATE "C"
+        `,
+      )
+      for (const row of unsealedRows) {
+        if ((yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash)
+          return yield* jevEvaluationReadError('Jev candidate observation content differs from its committed identity')
+        for (const requestId of row.matching_request_ids) matched.add(requestId)
+      }
+      rows = unsealedRows
+    } else {
+      const sealEntries =
+        options?.verifiedObservationSeals === undefined ? [] : [...options.verifiedObservationSeals.entries()]
+      const useSingleSeal = sealEntries.length === 1
+      const singleSealHash = useSingleSeal ? sealEntries[0]![0] : null
+      const singleSealDigest = useSingleSeal ? sealEntries[0]![1] : null
+      // Parse shared source metadata once instead of detoasting its JSON for every candidate.
+      const sealedRows = yield* Schema.decodeUnknownEffect(
+        Schema.Array(SealedObservationRow),
+        strictParseOptions,
+      )(
+        yield* sql`
+          WITH scoped_observations AS MATERIALIZED (
+            SELECT observation.content_hash, observation.cycle_id, observation.observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.authorityGenerationHash)} AS authority_generation_hash,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.observedAt)} AS payload_observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} AS manifest_observed_at,
+              ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} AS snapshot_id,
+              ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)} AS candidate_symbols,
+              ${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)} AS candidate_exclusions
+            FROM intraday_candidate_observations AS observation
+            WHERE ${scope}
+          ), matched AS (
+            SELECT observation.content_hash,
+              array_agg(requested.request_id ORDER BY requested.request_id COLLATE "C") AS matching_request_ids
+            FROM jsonb_to_recordset(${sql.json(requested)}::jsonb) AS requested(
+              request_id text, cycle_id text, observed_at text,
+              authority_generation_hash text, snapshot_id text, symbol text
+            )
+            JOIN scoped_observations AS observation
+              ON observation.cycle_id = requested.cycle_id
+              AND observation.observed_at = requested.observed_at::timestamptz
+              AND observation.authority_generation_hash = requested.authority_generation_hash
+              AND observation.payload_observed_at = requested.observed_at
+              AND observation.manifest_observed_at = requested.observed_at
+              AND observation.snapshot_id = requested.snapshot_id
+              AND observation.candidate_symbols ? requested.symbol
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(observation.candidate_exclusions) AS excluded
+                WHERE excluded->>'symbol' = requested.symbol
+              )
+            GROUP BY observation.content_hash
+          )
+          SELECT observation.content_hash,
+            CASE
+              WHEN ${singleSealHash}::text IS NOT NULL
+                AND observation.content_hash = ${singleSealHash}::text
+                AND digest.pg_sha256 = ${singleSealDigest}::text
+              THEN NULL
+              ELSE observation.payload
+            END AS payload,
+            digest.pg_sha256 AS observation_pg_sha256,
+            (
+              ${singleSealHash}::text IS NOT NULL
               AND observation.content_hash = ${singleSealHash}::text
               AND digest.pg_sha256 = ${singleSealDigest}::text
-            THEN NULL
-            ELSE observation.payload
-          END AS payload,
-          digest.pg_sha256 AS observation_pg_sha256,
-          (
-            ${singleSealHash}::text IS NOT NULL
-            AND observation.content_hash = ${singleSealHash}::text
-            AND digest.pg_sha256 = ${singleSealDigest}::text
-          ) AS seal_verified,
-          matched.matching_request_ids
-        FROM matched
-        JOIN intraday_candidate_observations AS observation USING (content_hash)
-        CROSS JOIN LATERAL (
-          SELECT encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex') AS pg_sha256
-        ) AS digest
-        ORDER BY observation.content_hash COLLATE "C"
-      `,
-    )
-    const matched = new Set<string>()
-    for (const row of rows) {
-      if (row.seal_verified && row.payload === null) {
-        if (options?.verifiedObservationSeals?.get(row.content_hash) !== row.observation_pg_sha256)
-          return yield* jevEvaluationReadError('Jev candidate observation seal differs from its committed identity')
-      } else {
-        if (row.payload === null || (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash)
-          return yield* jevEvaluationReadError('Jev candidate observation content differs from its committed identity')
-        options?.onObservationSealVerified?.(row.content_hash, row.observation_pg_sha256)
+            ) AS seal_verified,
+            matched.matching_request_ids
+          FROM matched
+          JOIN intraday_candidate_observations AS observation USING (content_hash)
+          CROSS JOIN LATERAL (
+            SELECT encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex') AS pg_sha256
+          ) AS digest
+          ORDER BY observation.content_hash COLLATE "C"
+        `,
+      )
+      for (const row of sealedRows) {
+        if (row.seal_verified && row.payload === null) {
+          if (options?.verifiedObservationSeals?.get(row.content_hash) !== row.observation_pg_sha256)
+            return yield* jevEvaluationReadError('Jev candidate observation seal differs from its committed identity')
+        } else {
+          if (
+            row.payload === null ||
+            (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash
+          )
+            return yield* jevEvaluationReadError(
+              'Jev candidate observation content differs from its committed identity',
+            )
+          options?.onObservationSealVerified?.(row.content_hash, row.observation_pg_sha256)
+        }
+        for (const requestId of row.matching_request_ids) matched.add(requestId)
       }
-      for (const requestId of row.matching_request_ids) matched.add(requestId)
+      rows = sealedRows
     }
     if (requests.some((request) => !matched.has(request.requestId)))
       return yield* jevEvaluationReadError(
@@ -198,9 +263,11 @@ export const readJevEvaluationEvidence = (
       yield* Effect.yieldNow
       const expected = options?.expectedByRequestId?.get(row.request_id)
       let request: JevEvaluationRequest
-      if (expected !== undefined && expected.request.requestId === row.request_id) {
-        if (!canonicalJsonEqualV1(row.request, expected.request))
-          return yield* jevEvaluationReadError('Stored Jev request differs from its verified batch plan')
+      if (
+        expected !== undefined &&
+        expected.request.requestId === row.request_id &&
+        canonicalJsonEqualV1(row.request, expected.request)
+      ) {
         request = expected.request
       } else {
         request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request))
@@ -218,12 +285,12 @@ export const readJevEvaluationEvidence = (
     for (const { row, request, expected } of decoded) {
       yield* Effect.yieldNow
       let receipt: JevEvaluationReceipt | null
-      if (expected !== undefined) {
-        if (
-          (row.receipt === null) !== (expected.receipt === null) ||
-          (row.receipt !== null && expected.receipt !== null && !canonicalJsonEqualV1(row.receipt, expected.receipt))
-        )
-          return yield* jevEvaluationReadError('Stored Jev receipt differs from its verified batch result')
+      if (
+        expected !== undefined &&
+        expected.receipt !== null &&
+        row.receipt !== null &&
+        canonicalJsonEqualV1(row.receipt, expected.receipt)
+      ) {
         receipt = expected.receipt
       } else {
         receipt =
@@ -234,7 +301,7 @@ export const readJevEvaluationEvidence = (
         // copy to contain exactly those verified bytes instead of reproducing the same source twice.
         if (
           row.handoff === null ||
-          (expected !== undefined
+          (expected !== undefined && expected.receipt === receipt
             ? !canonicalJsonEqualV1(row.handoff, receipt.outcome.completion.handoff)
             : (yield* Effect.fromResult(canonicalHashV1Result(row.handoff))) !==
               (yield* Effect.fromResult(canonicalHashV1Result(receipt.outcome.completion.handoff))))
@@ -253,9 +320,12 @@ export const readJevEvaluationEvidence = (
           ),
         )
       let resolution: JevResolution | null
-      if (expected !== undefined) {
-        if (row.resolution === null || !canonicalJsonEqualV1(row.resolution, expected.resolution))
-          return yield* jevEvaluationReadError('Stored Jev resolution differs from its verified batch result')
+      if (
+        expected !== undefined &&
+        expected.receipt === receipt &&
+        row.resolution !== null &&
+        canonicalJsonEqualV1(row.resolution, expected.resolution)
+      ) {
         resolution = expected.resolution
       } else {
         resolution =

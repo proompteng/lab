@@ -40,6 +40,7 @@ import { Sha256Schema, SymbolSchema, UtcDatabaseInstantSchema, strictParseOption
 import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { createBoundedLruMap } from '../lru'
+import { isFrozenEvidence } from '../immutable-evidence'
 import { readJevEvaluationEvidence, type VerifiedJevEvaluationExpectation } from './jev-evaluation-read'
 import { recordReproducedJevObservation } from './candidate-observation-postgres'
 
@@ -137,7 +138,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
         if (row.plan === null) return yield* persistError('Stored Jev batch plan payload is missing')
         plan = yield* Effect.fromResult(decodeJevBatchPlan(row.plan))
         if (plan.batchId !== batchId) return yield* persistError('Stored Jev batch identity differs')
-        verifiedPlans.set(batchId, { plan, pgSha256: row.plan_pg_sha256 })
+        if (isFrozenEvidence(plan)) verifiedPlans.set(batchId, { plan, pgSha256: row.plan_pg_sha256 })
       }
       if (row.result === null) return attachPreparation({ plan, result: null })
       const result = yield* Effect.fromResult(decodeJevBatchResult(plan, row.result))
