@@ -208,6 +208,9 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       ? [
           xenonParity.v59ApprovedChallenger ?? xenonParity.challenger,
           ...(xenonParity.v59WinnerHoldChallenger !== undefined ? [xenonParity.v59WinnerHoldChallenger] : []),
+          ...(xenonParity.v59P2SingleLegWinnerHoldChallenger !== undefined
+            ? [xenonParity.v59P2SingleLegWinnerHoldChallenger]
+            : []),
         ]
       : []),
   ]
