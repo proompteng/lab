@@ -596,6 +596,10 @@ class CompoundReplayConfig:
     # 4.0 uses exact #17451 target-planner Reg-T BP mode (1.0x LONG + 1.5x SHORT).
     buying_power_multiplier: float | None = None
     incomplete_exit_policy: IncompleteExitPolicy = "mark_incomplete"
+    # Execution-realism controls (strict penny trade-through & entry-bar volume cap).
+    strict_target_trade_through: bool = True
+    target_tick_usd: float = 0.01
+    enforce_entry_bar_participation_cap: bool = True
 
     def __post_init__(self) -> None:
         if self.starting_equity_usd <= 0.0:
@@ -612,6 +616,8 @@ class CompoundReplayConfig:
             raise ValueError("short_collateral_ratio must be > 1.0")
         if not (0.0 < self.max_participation_rate <= 1.0):
             raise ValueError("max_participation_rate must lie in (0, 1]")
+        if self.target_tick_usd <= 0.0:
+            raise ValueError("target_tick_usd must be positive")
 
 
 @dataclass(frozen=True)
@@ -765,11 +771,15 @@ def simulate_compound_outcome(
                 is_stop = False
             break
 
-        # 3) Post-entry gap-through target.
+        # 3) Post-entry gap-through target (require strict tick clearance when enabled).
+        tgt_tick = cfg.target_tick_usd if cfg.strict_target_trade_through else 0.0
         if (
             m > m_ent
             and ext_tgt is not None
-            and ((d_sign == 1 and bar.open >= ext_tgt) or (d_sign == -1 and bar.open <= ext_tgt))
+            and (
+                (d_sign == 1 and bar.open >= ext_tgt + tgt_tick - 1e-12)
+                or (d_sign == -1 and bar.open <= ext_tgt - tgt_tick + 1e-12)
+            )
         ):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
@@ -790,8 +800,11 @@ def simulate_compound_outcome(
             _record_stop_collar(m, raw_px, cur_stop)
             break
 
-        # 5) Intrabar target touch (only for capped target modes).
-        if ext_tgt is not None and ((d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.low <= ext_tgt)):
+        # 5) Intrabar resting target fill (strict penny trade-through by default).
+        if ext_tgt is not None and (
+            (d_sign == 1 and bar.high >= ext_tgt + tgt_tick - 1e-12)
+            or (d_sign == -1 and bar.low <= ext_tgt - tgt_tick + 1e-12)
+        ):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "TARGET"
@@ -1148,7 +1161,18 @@ def replay_compound_portfolio(
                         continue
                     bars = rth_bars.get((pe.symbol, _sd))
                     entry_bar = bars.get(pe.entry_minute) if bars is not None else None
-                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
+                    exec_prior_vol = pe.prior_bar_volume
+                    if cfg.entry_delay_bars > 0:
+                        prev_bar = bars.get(pe.entry_minute - 1) if bars is not None else None
+                        if prev_bar is None or prev_bar.volume <= 0.0:
+                            skip_counts["ZERO_PRIOR_BAR_VOLUME"] += 1
+                            continue
+                        exec_prior_vol = min(exec_prior_vol, prev_bar.volume)
+                    max_part_shares = math.floor(exec_prior_vol * cfg.max_participation_rate)
+                    if cfg.enforce_entry_bar_participation_cap and entry_bar is not None and entry_bar.volume > 0.0:
+                        max_part_shares = min(
+                            max_part_shares, math.floor(entry_bar.volume * cfg.max_participation_rate)
+                        )
                     if entry_bar is not None and entry_bar.open > 0.0 and entry_bar.volume > 0.0:
                         est_fill_in = entry_bar.open * (1.0 + pe.direction * cfg.slippage_bps_per_side / BPS_SCALE)
                         plan_stop_dec_pre = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
@@ -1384,7 +1408,8 @@ def replay_compound_portfolio(
                 else:
                     base_score = p.p_min2 * min(2.0, p.raw_rr)
                 score = mult * base_score
-                ranked.append(((score, p.p_min2, -p.stop_bps, p.symbol, p.proposal_id), mult, p))
+                # Ascending p.stop_bps tie-break prefers tightest stop (matches src/jev/decision.ts:162-163).
+                ranked.append(((score, p.p_min2, p.stop_bps, p.symbol, p.proposal_id), mult, p))
 
             if not ranked:
                 continue
@@ -1525,6 +1550,145 @@ def replay_compound_portfolio(
         stop_exit_count=stop_exit_count,
         fixed_collar_breaches=fixed_collar_breaches,
         adaptive_collar_breaches=adaptive_collar_breaches,
+    )
+
+
+@dataclass(frozen=True)
+class QuoteBucket5s:
+    """Top-of-book 5-second quote snapshot anchored at ``bucket_start_ms``."""
+
+    bucket_start_ms: int
+    first_bid: float
+    first_ask: float
+    last_bid_size: int
+    last_ask_size: int
+
+
+@dataclass(frozen=True)
+class TradeBucket5s:
+    """5-second trade summary anchored at ``bucket_start_ms``."""
+
+    bucket_start_ms: int
+    high: float
+    low: float
+    volume: int
+
+
+@dataclass(frozen=True)
+class QuoteDepthAuditResult:
+    """Outcome of a strictly causal 5s ``:00`` quote-depth fill audit."""
+
+    status: Literal["FILLED", "ZERO_ENTRY_DEPTH", "TARGET_NOT_TRADED_THROUGH", "INCOMPLETE_EXIT_DEPTH"]
+    filled_shares: int
+    entry_price_usd: float | None
+    exit_price_usd: float | None
+    exit_bucket_ms: int | None
+    gross_pnl_usd: float
+    fees_usd: float
+    net_pnl_usd: float
+
+
+def audit_trade_quote_depth_execution(
+    trade: SimulatedTrade,
+    session_open_ms: int,
+    session_close_minute: int,
+    quotes_by_ms: Mapping[int, QuoteBucket5s],
+    trades_by_ms: Mapping[int, TradeBucket5s] | None = None,
+    *,
+    slippage_bps_per_side: float = 2.0,
+    tick_usd: float = 0.01,
+) -> QuoteDepthAuditResult:
+    """Re-price a simulated trade using strictly causal ``:00`` 5s quote depth.
+
+    Invariants:
+    - Entry uses ONLY the exact ``:00`` bucket at ``session_open_ms + entry_minute * 60_000``
+      (never borrows ``:55`` prior-minute depth) and fails closed if displayed size is zero.
+    - Resting ``TARGET``/``TARGET_GAP`` exits require strict ``tick_usd`` trade-through on a
+      positive-volume 5s trade bucket when ``trades_by_ms`` is supplied.
+    - Marketable exits walk forward in 5s steps consuming ONLY positive-depth buckets and
+      fail closed with ``INCOMPLETE_EXIT_DEPTH`` if shares remain at session close.
+    """
+    entry_ms = session_open_ms + trade.entry_minute * 60_000
+    entry_q = quotes_by_ms.get(entry_ms)
+    if entry_q is None:
+        return QuoteDepthAuditResult("ZERO_ENTRY_DEPTH", 0, None, None, None, 0.0, 0.0, 0.0)
+
+    d_sign = trade.direction
+    ent_px = entry_q.first_ask if d_sign == 1 else entry_q.first_bid
+    ent_sz = entry_q.last_ask_size if d_sign == 1 else entry_q.last_bid_size
+    if ent_px <= 0.0 or ent_sz <= 0:
+        return QuoteDepthAuditResult("ZERO_ENTRY_DEPTH", 0, None, None, None, 0.0, 0.0, 0.0)
+
+    filled_shares = min(trade.shares, ent_sz)
+    if filled_shares <= 0:
+        return QuoteDepthAuditResult("ZERO_ENTRY_DEPTH", 0, None, None, None, 0.0, 0.0, 0.0)
+
+    exit_start_ms = session_open_ms + trade.exit_minute * 60_000
+    exit_bucket_ms: int | None = exit_start_ms
+    exit_px: float | None = None
+
+    if trade.exit_reason in ("TARGET", "TARGET_GAP"):
+        slip_factor = 1.0 - d_sign * (slippage_bps_per_side / BPS_SCALE)
+        ext_tgt = (
+            trade.exit_price_usd / slip_factor
+            if (slippage_bps_per_side != 0.0 and slip_factor > 0.0)
+            else trade.exit_price_usd
+        )
+        if trades_by_ms is not None:
+            matched_ms: int | None = None
+            for offset_ms in range(0, 60_000, 5_000):
+                tb = trades_by_ms.get(exit_start_ms + offset_ms)
+                if tb is None or tb.volume <= 0:
+                    continue
+                traded_through = (
+                    (tb.high >= ext_tgt + tick_usd - 1e-12) if d_sign == 1 else (tb.low <= ext_tgt - tick_usd + 1e-12)
+                )
+                if traded_through:
+                    matched_ms = exit_start_ms + offset_ms
+                    break
+            if matched_ms is None:
+                return QuoteDepthAuditResult(
+                    "TARGET_NOT_TRADED_THROUGH", filled_shares, ent_px, None, None, 0.0, 0.0, 0.0
+                )
+            exit_bucket_ms = matched_ms
+        exit_px = ext_tgt
+    else:
+        remaining = filled_shares
+        notional_sum = 0.0
+        last_fill_ms: int | None = None
+        end_ms = session_open_ms + (session_close_minute - 1) * 60_000 + 55_000
+        cur_ms = exit_start_ms
+        while remaining > 0 and cur_ms <= end_ms:
+            qx = quotes_by_ms.get(cur_ms)
+            if qx is not None:
+                avail = qx.last_bid_size if d_sign == 1 else qx.last_ask_size
+                px = qx.first_bid if d_sign == 1 else qx.first_ask
+                if avail > 0 and px > 0.0:
+                    take = min(remaining, avail)
+                    notional_sum += take * px
+                    remaining -= take
+                    last_fill_ms = cur_ms
+            cur_ms += 5_000
+        if remaining > 0 or last_fill_ms is None:
+            return QuoteDepthAuditResult(
+                "INCOMPLETE_EXIT_DEPTH", filled_shares, ent_px, None, last_fill_ms, 0.0, 0.0, 0.0
+            )
+        exit_px = notional_sum / filled_shares
+        exit_bucket_ms = last_fill_ms
+
+    gross_pnl = d_sign * (exit_px - ent_px) * filled_shares
+    fees = calculate_effective_regulatory_fees(
+        filled_shares, filled_shares * ent_px, filled_shares * exit_px, d_sign, trade.session_date
+    )
+    return QuoteDepthAuditResult(
+        status="FILLED",
+        filled_shares=filled_shares,
+        entry_price_usd=ent_px,
+        exit_price_usd=exit_px,
+        exit_bucket_ms=exit_bucket_ms,
+        gross_pnl_usd=gross_pnl,
+        fees_usd=fees,
+        net_pnl_usd=gross_pnl - fees,
     )
 
 

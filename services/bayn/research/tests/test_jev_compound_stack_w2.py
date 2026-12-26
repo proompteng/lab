@@ -14,8 +14,11 @@ import pytest
 from bayn_research.jev.compound_stack_w2 import (
     V54_CANDIDATE_SYMBOLS,
     CompoundReplayConfig,
+    QuoteBucket5s,
+    TradeBucket5s,
     _run_compound_loso,
     _run_compound_permutation,
+    audit_trade_quote_depth_execution,
     compute_adaptive_stop_collar_bps,
     evaluate_flow_exhaustion_gate,
     filter_v54_proposals,
@@ -26,7 +29,12 @@ from bayn_research.jev.compound_stack_w2 import (
     simulate_compound_outcome,
     simulate_passive_first_timed_exit,
 )
-from bayn_research.jev.jev_metalabel_calibration import FittedMetaLabelModel, JevProposalRecord, MinuteBar
+from bayn_research.jev.jev_metalabel_calibration import (
+    FittedMetaLabelModel,
+    JevProposalRecord,
+    MinuteBar,
+    SimulatedTrade,
+)
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -437,8 +445,10 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     assert perm_inc["pValue"] == 1.0
 
     # 10) P2: Extended target directional penny quantization (LONG DOWN: 100 + 1.5*1.01 = 101.515 -> 101.51).
+    # Under strict_target_trade_through=True, exact touch high=101.51 must NOT fill; high=101.52 fills at 101.51.
     bars_tgt_q = _flat_bars(100.0)
     bars_tgt_q[12] = _bar(100.50, 101.51, 100.40, 101.20)
+    bars_tgt_q[13] = _bar(101.20, 101.52, 101.10, 101.40)
     p_tgt_q = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.01)
     out_tgt_q, skip_tgt_q = simulate_compound_outcome(
         p_tgt_q,
@@ -447,7 +457,7 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert skip_tgt_q is None and out_tgt_q is not None
     assert out_tgt_q.exit_reason == "TARGET"
-    assert out_tgt_q.exit_minute == 12
+    assert out_tgt_q.exit_minute == 13
     assert out_tgt_q.exit_price_usd == pytest.approx(101.51)
 
     # 11) P2: Completed-bar holding deadline closes at minute 60 close ($100), not minute 61 open ($103).
@@ -718,3 +728,237 @@ def test_end_to_end_synthetic_study_and_output_schema(tmp_path: Path) -> None:
     )
     assert rebuilt.canonical_hash() == fp["canonicalHash"]
     assert "VERDICT:" in proof1
+
+
+def test_stop_bps_tie_breaker_prefers_tightest_stop() -> None:
+    # Exact tie on (score, p_min2): AMD has tighter 30bp stop, NVDA has wider 80bp stop.
+    # Matches services/bayn/src/jev/decision.ts:162-163 (tightest stop wins tie).
+    d = "2026-11-10"
+    bars = {
+        ("AMD", d): _flat_bars(100.0, volume=100_000.0),
+        ("NVDA", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    props = {
+        d: [
+            _proposal(
+                proposal_id="nvda_wide",
+                symbol="NVDA",
+                decision_minute=10.5,
+                stop_price=99.20,  # 80bp stop
+                target_price=101.60,  # raw_rr = 2.0
+                setup_noul=0.80,
+                stop_noul=0.80,
+            ),
+            _proposal(
+                proposal_id="amd_tight",
+                symbol="AMD",
+                decision_minute=10.5,
+                stop_price=99.70,  # 30bp stop
+                target_price=100.60,  # raw_rr = 2.0
+                setup_noul=0.80,
+                stop_noul=0.80,
+            ),
+        ]
+    }
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_concurrent_positions=1,
+    )
+    res = replay_compound_portfolio(props, [d], bars, lambda _d, _p: 1.0, cfg)
+    assert res.replay.trade_count == 1
+    assert res.replay.trades[0].symbol == "AMD"
+
+
+def test_strict_target_trade_through_and_legacy_opt_out() -> None:
+    # LONG: ext_tgt = 100.00 + 1.5 * 1.00 = 101.50.
+    p_long = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.0)
+    bars_long = _flat_bars(100.0)
+    # Exact touch intrabar and exact touch open must NOT fill under strict_target_trade_through=True.
+    bars_long[12] = _bar(100.50, 101.50, 100.40, 101.00)
+    bars_long[13] = _bar(101.50, 101.50, 101.10, 101.20)
+    bars_long[14] = _bar(101.20, 101.51, 101.10, 101.40)
+
+    strict_cfg = CompoundReplayConfig(
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        slippage_bps_per_side=0.0,
+        strict_target_trade_through=True,
+    )
+    out_l, skip_l = simulate_compound_outcome(p_long, bars_long, strict_cfg)
+    assert skip_l is None and out_l is not None
+    assert out_l.exit_reason == "TARGET"
+    assert out_l.exit_minute == 14
+    assert out_l.exit_price_usd == pytest.approx(101.50)
+
+    # Legacy opt-out allows exact touch at bar 12.
+    legacy_cfg = CompoundReplayConfig(
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        slippage_bps_per_side=0.0,
+        strict_target_trade_through=False,
+    )
+    out_l_old, skip_l_old = simulate_compound_outcome(p_long, bars_long, legacy_cfg)
+    assert skip_l_old is None and out_l_old is not None
+    assert out_l_old.exit_reason == "TARGET"
+    assert out_l_old.exit_minute == 12
+    assert out_l_old.exit_price_usd == pytest.approx(101.50)
+
+    # SHORT: ext_tgt = 100.00 - 1.5 * 1.00 = 98.50.
+    p_short = _proposal(decision_minute=10.5, direction=-1, entry_proxy=100.0, stop_price=101.0, target_price=99.0)
+    bars_short = _flat_bars(100.0)
+    bars_short[12] = _bar(99.50, 99.60, 98.50, 99.00)  # exact touch low=98.50 -> no fill
+    bars_short[13] = _bar(98.50, 98.90, 98.50, 98.80)  # exact touch open=98.50 -> no TARGET_GAP
+    bars_short[14] = _bar(98.80, 98.90, 98.49, 98.60)  # strict penny trade-through -> fills at 98.50
+    out_s, skip_s = simulate_compound_outcome(p_short, bars_short, strict_cfg)
+    assert skip_s is None and out_s is not None
+    assert out_s.exit_reason == "TARGET"
+    assert out_s.exit_minute == 14
+    assert out_s.exit_price_usd == pytest.approx(98.50)
+
+
+def test_entry_bar_participation_cap_and_delayed_prior_bar_volume() -> None:
+    d = "2026-11-10"
+    # 1) Entry bar volume = 400 -> 25% cap = 100 shares even when prior_bar_volume = 10_000.
+    b_thin_entry = _flat_bars(100.0, volume=10_000.0)
+    b_thin_entry[11] = _bar(100.0, 100.05, 99.95, 100.0, volume=400.0)
+    p1 = _proposal(
+        proposal_id="thin_ent",
+        symbol="NVDA",
+        decision_minute=10.5,
+        stop_price=99.5,
+        target_price=101.0,
+        prior_bar_volume=10_000.0,
+    )
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_participation_rate=0.25,
+        enforce_entry_bar_participation_cap=True,
+    )
+    res1 = replay_compound_portfolio({d: [p1]}, [d], {("NVDA", d): b_thin_entry}, lambda _d, _p: 1.0, cfg)
+    assert res1.replay.trade_count == 1
+    assert res1.replay.trades[0].shares == 100
+
+    # 2) entry_delay_bars=2 -> entry_minute=13, actual prior bar = 12 (vol=200 -> cap=50 shares).
+    b_delay = _flat_bars(100.0, volume=10_000.0)
+    b_delay[12] = _bar(100.0, 100.05, 99.95, 100.0, volume=200.0)
+    cfg_delay = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        entry_delay_bars=2,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_participation_rate=0.25,
+        enforce_entry_bar_participation_cap=True,
+    )
+    res2 = replay_compound_portfolio({d: [p1]}, [d], {("NVDA", d): b_delay}, lambda _d, _p: 1.0, cfg_delay)
+    assert res2.replay.trade_count == 1
+    assert res2.replay.trades[0].shares == 50
+
+    # 3) Zero-volume actual prior bar under entry_delay_bars > 0 fails closed with ZERO_PRIOR_BAR_VOLUME.
+    b_delay[12] = _bar(100.0, 100.05, 99.95, 100.0, volume=0.0)
+    res3 = replay_compound_portfolio({d: [p1]}, [d], {("NVDA", d): b_delay}, lambda _d, _p: 1.0, cfg_delay)
+    assert res3.replay.trade_count == 0
+    assert res3.replay.skip_counts.get("ZERO_PRIOR_BAR_VOLUME") == 1
+
+
+def test_audit_trade_quote_depth_execution_strict_00_and_zero_depth_controls() -> None:
+    open_ms = 1_700_000_000_000
+
+    def _sim_trade(*, direction: int = 1, shares: int = 100, exit_reason: str = "TIME", exit_px: float = 101.0):
+        return SimulatedTrade(
+            session_date="2026-11-16",
+            decision_minute=10.5,
+            entry_minute=11,
+            exit_minute=15,
+            symbol="NVDA",
+            direction=direction,
+            cluster="SEMICONDUCTORS",
+            setup="SUPPORT_RECOVERY",
+            shares=shares,
+            fill_price_usd=100.0,
+            exit_price_usd=exit_px,
+            notional_usd=100.0 * shares,
+            risk_usd=0.5 * shares,
+            gross_pnl_usd=direction * (exit_px - 100.0) * shares,
+            fees_usd=0.0,
+            net_pnl_usd=direction * (exit_px - 100.0) * shares,
+            multiplier=1.0,
+            exit_reason=exit_reason,
+            is_stop=(exit_reason == "STOP"),
+            interior_missing_bars=0,
+        )
+
+    ent_ms = open_ms + 11 * 60_000
+    ex_ms = open_ms + 15 * 60_000
+
+    # 1) Never borrow :55 quote size when :00 entry bucket is missing.
+    quotes_only_55 = {
+        ent_ms - 5_000: QuoteBucket5s(ent_ms - 5_000, 99.98, 100.02, 500, 500),
+        ex_ms: QuoteBucket5s(ex_ms, 100.98, 101.02, 500, 500),
+    }
+    res_55 = audit_trade_quote_depth_execution(_sim_trade(), open_ms, 390, quotes_only_55, slippage_bps_per_side=0.0)
+    assert res_55.status == "ZERO_ENTRY_DEPTH"
+    assert res_55.filled_shares == 0
+
+    # 2) Zero displayed entry depth fails closed.
+    quotes_zero_ent = {
+        ent_ms: QuoteBucket5s(ent_ms, 99.98, 100.02, 500, 0),
+        ex_ms: QuoteBucket5s(ex_ms, 100.98, 101.02, 500, 500),
+    }
+    res_ze = audit_trade_quote_depth_execution(_sim_trade(), open_ms, 390, quotes_zero_ent, slippage_bps_per_side=0.0)
+    assert res_ze.status == "ZERO_ENTRY_DEPTH"
+    assert res_ze.filled_shares == 0
+
+    # 3) Marketable exit skips zero-depth buckets and VWAP-fills across positive-depth buckets only.
+    quotes_walk = {
+        ent_ms: QuoteBucket5s(ent_ms, 99.98, 100.00, 100, 100),  # fills 100 @ 100.00
+        ex_ms: QuoteBucket5s(ex_ms, 102.00, 102.05, 0, 500),  # zero bid size -> MUST be skipped
+        ex_ms + 5_000: QuoteBucket5s(ex_ms + 5_000, 101.00, 101.05, 40, 500),  # 40 @ 101.00
+        ex_ms + 10_000: QuoteBucket5s(ex_ms + 10_000, 100.50, 100.55, 60, 500),  # 60 @ 100.50
+    }
+    res_walk = audit_trade_quote_depth_execution(_sim_trade(), open_ms, 390, quotes_walk, slippage_bps_per_side=0.0)
+    assert res_walk.status == "FILLED"
+    assert res_walk.filled_shares == 100
+    assert res_walk.exit_price_usd == pytest.approx(0.4 * 101.00 + 0.6 * 100.50)
+    assert res_walk.exit_bucket_ms == ex_ms + 10_000
+
+    # 4) Unfilled marketable exit returns INCOMPLETE_EXIT_DEPTH (never credits zero-depth exit).
+    quotes_inc = {
+        ent_ms: QuoteBucket5s(ent_ms, 99.98, 100.00, 100, 100),
+        ex_ms: QuoteBucket5s(ex_ms, 101.00, 101.05, 40, 500),
+        ex_ms + 5_000: QuoteBucket5s(ex_ms + 5_000, 101.00, 101.05, 0, 500),
+    }
+    res_inc = audit_trade_quote_depth_execution(_sim_trade(), open_ms, 16, quotes_inc, slippage_bps_per_side=0.0)
+    assert res_inc.status == "INCOMPLETE_EXIT_DEPTH"
+
+    # 5) Resting TARGET exit requires strict penny trade-through in 5s trade buckets with positive volume.
+    quotes_tgt = {ent_ms: QuoteBucket5s(ent_ms, 99.98, 100.00, 100, 100)}
+    trades_exact = {ex_ms: TradeBucket5s(ex_ms, high=101.00, low=100.50, volume=1000)}
+    res_tt_fail = audit_trade_quote_depth_execution(
+        _sim_trade(exit_reason="TARGET", exit_px=101.00),
+        open_ms,
+        390,
+        quotes_tgt,
+        trades_exact,
+        slippage_bps_per_side=0.0,
+    )
+    assert res_tt_fail.status == "TARGET_NOT_TRADED_THROUGH"
+
+    trades_through = {ex_ms + 5_000: TradeBucket5s(ex_ms + 5_000, high=101.01, low=100.80, volume=250)}
+    res_tt_ok = audit_trade_quote_depth_execution(
+        _sim_trade(exit_reason="TARGET", exit_px=101.00),
+        open_ms,
+        390,
+        quotes_tgt,
+        trades_through,
+        slippage_bps_per_side=0.0,
+    )
+    assert res_tt_ok.status == "FILLED"
+    assert res_tt_ok.exit_price_usd == pytest.approx(101.00)
+    assert res_tt_ok.exit_bucket_ms == ex_ms + 5_000
