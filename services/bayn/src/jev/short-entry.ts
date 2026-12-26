@@ -3,13 +3,13 @@ import { Result, Schema } from 'effect'
 import { parseUtcMillis } from '../time'
 
 import {
+  baseTradeAnchoredEntryPolicyForProtocol,
   equityAlphaFilterPolicyForProtocol,
   equityRiskParityMode,
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
   shortLiquidityGatePolicyForProtocol,
-  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import {
   hasShortBidDepthGateProtocol,
@@ -566,7 +566,7 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
           tradeAnchoredEvaluator = yield* Result.try({
             try: () =>
               prepareTradeAnchoredBracketEvaluator({
-                policy: tradeAnchoredEntryPolicyForProtocol(protocol),
+                policy: baseTradeAnchoredEntryPolicyForProtocol(protocol),
                 side: TradeAnchoredEntrySide.Short,
                 observation: {
                   symbol,

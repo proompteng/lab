@@ -9,7 +9,11 @@ import { readOnlyOpeningEntry } from './xenon-opening'
 
 import { operationalError } from '../errors'
 import { FillSchema } from '../execution/contracts'
-import { usesReconciledXenonBaskets, v59EquityPolicyHash } from '../jev/protocol-schema'
+import {
+  usesReconciledXenonBaskets,
+  v59EquityPolicyHash,
+  v59UnclampedEntryEquityPolicyHash,
+} from '../jev/protocol-schema'
 import { isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
@@ -113,7 +117,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)} = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
         AND (${portfolio.xenonOpeningEntryOnly !== true} OR
-             ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
+             ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} IN (${v59EquityPolicyHash}, ${v59UnclampedEntryEquityPolicyHash}))
         AND ${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonHistory)}
             IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
         AND NOT EXISTS (

@@ -1,5 +1,5 @@
 import { hasCompleteObstructionWindow } from './target-obstruction'
-import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import { equityMacroContext } from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
   isJevProtocolV58,
@@ -9,7 +9,7 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
-import { usesXenonVetoes } from './protocol-schema'
+import { tradeAnchoredEntryPolicyForProtocol, usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap } from './xenon-history'
 import { xenonEntryOrdersWithFeatures, type XenonCandidateFeatureContext } from './xenon-signals'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'

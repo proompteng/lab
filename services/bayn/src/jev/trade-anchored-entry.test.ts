@@ -19,7 +19,11 @@ import {
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
 } from './trade-anchored-entry'
-import { v52TradeAnchoredEntryPolicy } from './v47-equity-policy'
+import {
+  v52TradeAnchoredEntryPolicy,
+  v59UnclampedXenonTradeAnchoredEntryPolicy,
+  v59XenonTradeAnchoredEntryPolicy,
+} from './v47-equity-policy'
 
 const OBSERVED_AT = '2026-12-11T15:29:00.000000000Z'
 const QUOTE_EVENT_AT = '2026-12-11T15:28:59.500000000Z'
@@ -827,5 +831,174 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
         { numRuns: 150 },
       )
     })
+  })
+
+  it('v59 unclamped policy computes inward-quantized marketable limits while keeping all safety guards', () => {
+    // Medium-spread LONG (bid=63.80, ask=63.85, trade=63.82):
+    // clamped v59 caps to displayed ask ($63.85); unclamped allows trade + 10bp quantized DOWN ($63.88).
+    const medLong: TradeAnchoredEntryObservation = {
+      symbol: 'NFLX',
+      side: TradeAnchoredEntrySide.Long,
+      feed: EquityCutFeed.Iex,
+      observedAt: OBSERVED_AT,
+      quote: {
+        bidPriceMicros: '63800000',
+        askPriceMicros: '63850000',
+        eventAt: QUOTE_EVENT_AT,
+        ingestedAt: QUOTE_INGESTED_AT,
+      },
+      freshTrade: {
+        priceMicros: '63820000',
+        eventAt: TRADE_EVENT_AT,
+        ingestedAt: TRADE_INGESTED_AT,
+      },
+      completedBarClosePriceMicros: '63820000',
+      prior1mVolumeShares: '5000',
+      stopPriceMicros: '62860000',
+      takeProfitPriceMicros: '73390000',
+    }
+    const clampedLong = evaluateTradeAnchoredEntryPrice({
+      observation: medLong,
+      policy: v59XenonTradeAnchoredEntryPolicy,
+    })
+    expect(clampedLong).toMatchObject({
+      admitted: true,
+      entryLimitPriceMicros: '63850000',
+      clampedToDisplayedQuote: true,
+    })
+    const unclampedLong = evaluateTradeAnchoredEntryPrice({
+      observation: medLong,
+      policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+    })
+    expect(unclampedLong).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '63820000',
+      entryLimitPriceMicros: '63880000',
+      clampedToDisplayedQuote: false,
+    })
+
+    // Wide-spread SHORT where bid === trade (bid=398.26, ask=398.71, trade=398.26):
+    // clamped v59 floors to displayed bid ($398.26); unclamped allows trade - 10bp quantized UP ($397.87).
+    const wideShort: TradeAnchoredEntryObservation = {
+      symbol: 'TSLA',
+      side: TradeAnchoredEntrySide.Short,
+      feed: EquityCutFeed.Iex,
+      observedAt: OBSERVED_AT,
+      quote: {
+        bidPriceMicros: '398260000',
+        askPriceMicros: '398710000',
+        eventAt: QUOTE_EVENT_AT,
+        ingestedAt: QUOTE_INGESTED_AT,
+      },
+      freshTrade: {
+        priceMicros: '398260000',
+        eventAt: TRADE_EVENT_AT,
+        ingestedAt: TRADE_INGESTED_AT,
+      },
+      completedBarClosePriceMicros: '398260000',
+      prior1mVolumeShares: '5000',
+      stopPriceMicros: '404230000',
+      takeProfitPriceMicros: '338520000',
+    }
+    const clampedShort = evaluateTradeAnchoredEntryPrice({
+      observation: wideShort,
+      policy: v59XenonTradeAnchoredEntryPolicy,
+    })
+    expect(clampedShort).toMatchObject({
+      admitted: true,
+      entryLimitPriceMicros: '398260000',
+      clampedToDisplayedQuote: true,
+    })
+    const unclampedShort = evaluateTradeAnchoredEntryPrice({
+      observation: wideShort,
+      policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+    })
+    expect(unclampedShort).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '398260000',
+      entryLimitPriceMicros: '397870000',
+      clampedToDisplayedQuote: false,
+    })
+
+    // Fail-closed guards stay active on the unclamped policy.
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...medLong, stopPriceMicros: '63750000' },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: {
+          ...medLong,
+          quote: { ...medLong.quote, bidPriceMicros: '62000000', askPriceMicros: '65000000' },
+        },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...medLong, symbol: 'COHR' },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.SymbolExcludedFromSpreadBypass,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...medLong, prior1mVolumeShares: '99' },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.Prior1mVolumeBelowMinimumForBypass,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: {
+          ...medLong,
+          trailing5sTradeBucket: {
+            highPriceMicros: '64200000',
+            lowPriceMicros: '63800000',
+            closePriceMicros: '63820000',
+            tradeCount: 3,
+          },
+        },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.Trailing5sTradeRangeExceedsCap,
+    })
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: {
+          ...medLong,
+          freshTrade: {
+            ...medLong.freshTrade,
+            eventAt: '2026-12-11T15:28:20.000000000Z',
+            ingestedAt: '2026-12-11T15:28:20.005000000Z',
+          },
+        },
+        policy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.StaleTrade,
+    })
+
+    // Existing clamped v59 policy hash stays untouched and distinct from the unclamped policy hash.
+    expect(v59XenonTradeAnchoredEntryPolicy.clampToDisplayedQuote).toBeUndefined()
+    expect(v59UnclampedXenonTradeAnchoredEntryPolicy.clampToDisplayedQuote).toBe(false)
+    expect(Result.getOrThrow(canonicalHashV1Result(v59UnclampedXenonTradeAnchoredEntryPolicy))).not.toBe(
+      Result.getOrThrow(canonicalHashV1Result(v59XenonTradeAnchoredEntryPolicy)),
+    )
   })
 })

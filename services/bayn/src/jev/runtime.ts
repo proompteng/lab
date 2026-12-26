@@ -3,8 +3,8 @@ import {
   intradayRegimePolicyForProtocol,
   jevEquityEntryCutoffMs,
   shortLiquidityGatePolicyForProtocol,
-  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
+import { tradeAnchoredEntryPolicyForProtocol } from './protocol-schema'
 import {
   hasCompositeEntryProtocol,
   isJevProtocolV52OrNewer,

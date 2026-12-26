@@ -41,12 +41,22 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV59UnclampedEntryDocument,
+  candidateJevProtocolV59UnclampedEntryIdentity,
+  decodeChartJevProtocol,
   decodeJevProtocol,
   jevBehaviorHash,
   retainedVetoV59Document,
+  usesUnclampedXenonEntryLimits,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
+  v59UnclampedEntryEquityPolicyHash,
 } from './protocol'
+import { tradeAnchoredEntryPolicyForProtocol, usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { v59UnclampedXenonTradeAnchoredEntryPolicy } from './v47-equity-policy'
+import { matchesQualifyingJevProtocolIdentity } from './protocol'
+import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
+import { TimeInForce } from '../execution/contracts'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { compileJevEntry, loadNativeEntryObservation } from './runtime'
 import {
@@ -67,7 +77,9 @@ import { JevBatchPlanVersion } from './batch'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 
 const makeV59Fixture = (options?: {
-  readonly protocolDocument?: typeof candidateJevProtocolV59Document
+  readonly protocolDocument?:
+    | typeof candidateJevProtocolV59Document
+    | typeof candidateJevProtocolV59UnclampedEntryDocument
   readonly blockedOpening?: boolean
   readonly staleQuote?: string
   readonly missingQuote?: string
@@ -1332,5 +1344,122 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(originatingXenonDecisionMinute(182, 2, candidateJevProtocolV59Document, 210)).toBeNull()
     expect(originatingXenonDecisionMinute(195, 2, candidateJevProtocolV59Document, 210)).toBeNull()
     expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 390)).toBe(180)
+  })
+
+  test('candidateJevProtocolV59UnclampedEntryDocument preserves live v59 mandate and prevents post-Jev choke', async () => {
+    expect(v59UnclampedEntryEquityPolicyHash).not.toBe(v59EquityPolicyHash)
+    expect(candidateJevProtocolV59UnclampedEntryIdentity.protocolHash).not.toBe(
+      candidateJevProtocolV59Identity.protocolHash,
+    )
+    const decoded = Result.getOrThrow(decodeChartJevProtocol(candidateJevProtocolV59UnclampedEntryDocument))
+    expect(Result.isSuccess(decodeJevProtocol(candidateJevProtocolV59UnclampedEntryDocument))).toBe(true)
+    expect(
+      matchesQualifyingJevProtocolIdentity(decoded, candidateJevProtocolV59UnclampedEntryIdentity.protocolHash),
+    ).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(decoded, candidateJevProtocolV59Identity.protocolHash)).toBe(false)
+    expect(usesReconciledXenonBaskets(decoded)).toBe(true)
+    expect(usesXenonVetoes(decoded)).toBe(true)
+    expect(usesUnclampedXenonEntryLimits(decoded)).toBe(true)
+    expect(tradeAnchoredEntryPolicyForProtocol(decoded)).toBe(v59UnclampedXenonTradeAnchoredEntryPolicy)
+
+    // Compare post-Jev +1 cent ask drift on a tight spread end-to-end through compileJevEntry + deriveExecutionIntentPricing.
+    const driftAskUp = (snapshot: ReturnType<typeof makeV59Fixture>['snapshot'], symbol: string) => ({
+      ...snapshot,
+      latestQuotes: {
+        ...snapshot.latestQuotes,
+        [symbol]: {
+          ...snapshot.latestQuotes[symbol]!,
+          askPrice: Number((snapshot.latestQuotes[symbol]!.askPrice + 0.01).toFixed(2)),
+        },
+      },
+    })
+
+    const clampedFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV59Document,
+      minute: 180,
+      shortAllowed: false,
+      previousBucket: true,
+    })
+    const clampedBatch = await runV59BatchWithStubClient(clampedFixture, (_, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const clampedTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: clampedFixture.observation.payload,
+        batchPlan: clampedBatch.plan,
+        batchResult: clampedBatch.batchResult,
+        decidedAt: clampedBatch.decidedAt,
+      }),
+    )
+    expect(clampedTarget.selectedSymbols).toHaveLength(1)
+    const symbol = clampedTarget.selectedSymbols[0]!
+    const clampedPricingSnap = driftAskUp(clampedFixture.snapshot, symbol)
+    const clampedCompiled = Result.getOrThrow(
+      compileJevEntry(clampedTarget, clampedFixture.snapshot, clampedPricingSnap),
+    )
+    const clampedPlan = clampedTarget.exitPolicy.plans[symbol]!
+    const clampedCeiling =
+      clampedPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4'
+        ? BigInt(clampedPlan.levels.maximumEntryPriceMicros!)
+        : 0n
+    const clampedDriftedAsk = BigInt(clampedCompiled.askPriceMicros[symbol]!)
+    const clampedPricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: BigInt(clampedCompiled.maximumBuyQuantityAtoms[symbol]!),
+        referencePriceMicros: clampedDriftedAsk,
+        limitSlippageBps: 10n,
+        maximumBuyPriceMicros: clampedCeiling,
+      }),
+    )
+    // Clamped v59 chokes the execution limit below the live drifted ask (unfillable non-marketable limit).
+    expect(clampedPricing.expectedExecutionPriceMicros).toBeLessThan(clampedDriftedAsk)
+
+    const unclampedFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV59UnclampedEntryDocument,
+      minute: 180,
+      shortAllowed: false,
+      previousBucket: true,
+    })
+    const unclampedBatch = await runV59BatchWithStubClient(unclampedFixture, (_, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const unclampedTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: unclampedFixture.observation.payload,
+        batchPlan: unclampedBatch.plan,
+        batchResult: unclampedBatch.batchResult,
+        decidedAt: unclampedBatch.decidedAt,
+      }),
+    )
+    expect(unclampedTarget.selectedSymbols[0]).toBe(symbol)
+    const unclampedPricingSnap = driftAskUp(unclampedFixture.snapshot, symbol)
+    const unclampedCompiled = Result.getOrThrow(
+      compileJevEntry(unclampedTarget, unclampedFixture.snapshot, unclampedPricingSnap),
+    )
+    const unclampedPlan = unclampedTarget.exitPolicy.plans[symbol]!
+    const unclampedCeiling =
+      unclampedPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4'
+        ? BigInt(unclampedPlan.levels.maximumEntryPriceMicros!)
+        : 0n
+    const unclampedDriftedAsk = BigInt(unclampedCompiled.askPriceMicros[symbol]!)
+    const unclampedPricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: BigInt(unclampedCompiled.maximumBuyQuantityAtoms[symbol]!),
+        referencePriceMicros: unclampedDriftedAsk,
+        limitSlippageBps: 10n,
+        maximumBuyPriceMicros: unclampedCeiling,
+      }),
+    )
+    // Unclamped v59 keeps the execution limit marketable at/above the drifted ask and within the 10bp ceiling.
+    expect(unclampedPricing.expectedExecutionPriceMicros).toBeGreaterThanOrEqual(unclampedDriftedAsk)
+    expect(unclampedPricing.expectedExecutionPriceMicros).toBeLessThanOrEqual(unclampedCeiling)
   })
 })

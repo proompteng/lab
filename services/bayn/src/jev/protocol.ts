@@ -37,6 +37,7 @@ import {
   symmetricQuestionPolicyHash,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
+  v59UnclampedEntryEquityPolicyHash,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -120,6 +121,9 @@ export {
   v58EquityPolicyHash,
   v59EquityPolicy,
   v59EquityPolicyHash,
+  v59UnclampedEntryEquityPolicy,
+  v59UnclampedEntryEquityPolicyHash,
+  usesUnclampedXenonEntryLimits,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -354,6 +358,10 @@ export const candidateJevProtocolV59Document = Object.freeze({
   ...sessionV59,
   equityPolicyHash: v59EquityPolicyHash,
 } as const)
+export const candidateJevProtocolV59UnclampedEntryDocument = Object.freeze({
+  ...sessionV59,
+  equityPolicyHash: v59UnclampedEntryEquityPolicyHash,
+} as const)
 
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
@@ -407,6 +415,8 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === morningV59EquityPolicyHash) return retainedMorningV59Document
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
+    if (protocol.equityPolicyHash === v59UnclampedEntryEquityPolicyHash)
+      return candidateJevProtocolV59UnclampedEntryDocument
   }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }
@@ -509,4 +519,8 @@ export const candidateJevProtocolV58Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV59Document,
   v59EquityPolicyHash,
+)
+export const candidateJevProtocolV59UnclampedEntryIdentity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV59UnclampedEntryDocument,
+  v59UnclampedEntryEquityPolicyHash,
 )

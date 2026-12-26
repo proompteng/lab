@@ -88,8 +88,8 @@ import {
   jevEquityEntryCutoffMs,
   shortLiquidityGatePolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
-  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
+import { tradeAnchoredEntryPolicyForProtocol } from './protocol-schema'
 import { compareCodePoint } from '../compare'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({

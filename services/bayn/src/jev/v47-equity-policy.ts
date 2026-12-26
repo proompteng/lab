@@ -206,6 +206,11 @@ export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Obje
   maximumEntryLimitOffsetBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 })
 
+export const v59UnclampedXenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
+  ...v59XenonTradeAnchoredEntryPolicy,
+  clampToDisplayedQuote: false,
+})
+
 const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, PortfolioRiskPolicy>> = Object.freeze({
   v52: v52PortfolioRiskPolicy,
   v53: v53PortfolioRiskPolicy,
@@ -355,7 +360,11 @@ const tradeAnchoredEntryPoliciesByProfile: Readonly<Record<JevTradeAnchoredProfi
     v59: v59XenonTradeAnchoredEntryPolicy,
   })
 
-export const tradeAnchoredEntryPolicyForProtocol = (protocol: {
+/**
+ * Resolves the protocol-version default trade-anchored entry policy without importing `protocol-schema.ts`.
+ * Used directly by non-Xenon proposal builders (`entry-proposals.ts`, `short-entry.ts`) to avoid an ESM cycle.
+ */
+export const baseTradeAnchoredEntryPolicyForProtocol = (protocol: {
   readonly schemaVersion: string
 }): AnyTradeAnchoredEntryPolicy =>
   tradeAnchoredEntryPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.tradeAnchored ?? 'default']

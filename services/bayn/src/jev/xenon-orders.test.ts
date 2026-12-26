@@ -14,6 +14,7 @@ import { compileJevEntry } from './runtime'
 import { nativeJevDecisionEvidence } from './native.test-support'
 import { ShortLiquidityGateMode } from './short-liquidity-gate'
 import { TradeAnchoredEntrySide } from './trade-anchored-entry'
+import { v59UnclampedXenonTradeAnchoredEntryPolicy, v59XenonTradeAnchoredEntryPolicy } from './v47-equity-policy'
 import { xenonEntryFixture } from './xenon-entry.test-support'
 import { evaluateXenonGraceAntiChaseGuard, fundXenonEntry } from './xenon-orders'
 import { xenonEntryOrders } from './xenon-signals'
@@ -523,4 +524,96 @@ test('v59 L3 anti-chase grace guard enforces <= 25bp adverse drift fail-closed',
     }),
   )
   expect(chasedGrace).toBeNull()
+})
+
+test('v59 unclamped policy gives tight fresh quotes with a trade print a 10bp marketable buffer and keeps safety guards', () => {
+  const { fundingObservation, signalObservation, snapshot } = fixtureFunding(true, 1, 1000)
+  const orders = Result.getOrThrow(xenonEntryOrders(signalObservation))
+  const longOrder = orders.find((o) => o.side === 'LONG')!
+  const symbol = longOrder.symbol
+  const quote = snapshot.latestQuotes[symbol]!
+
+  // Tight quote (bid=100.19, ask=100.20, ~1bp spread) WITH a fresh trade print at 100.20.
+  const tightWithTradeObs = {
+    ...fundingObservation,
+    snapshot: {
+      ...snapshot,
+      latestQuotes: {
+        ...snapshot.latestQuotes,
+        [symbol]: { ...quote, bidPrice: 100.19, askPrice: 100.2, bidSize: 500, askSize: 500 },
+      },
+      trades: snapshot.trades.map((trade) => (trade.symbol === symbol ? { ...trade, price: 100.2 } : trade)),
+    },
+  }
+
+  const clamped = Result.getOrThrow(
+    fundXenonEntry(tightWithTradeObs, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      tradeAnchoredEntryPolicy: v59XenonTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(clamped).not.toBeNull()
+  expect(clamped!.exitPlan.levels.schemaVersion).toBe('bayn.jev-strategy-exit-plan.v4')
+  if (clamped!.exitPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4') {
+    // Clamped v59 pins maximumEntryPriceMicros to the stale observation ask ($100.20, 0bp buffer).
+    expect(clamped!.exitPlan.levels.maximumEntryPriceMicros).toBe('100200000')
+  }
+
+  const unclamped = Result.getOrThrow(
+    fundXenonEntry(tightWithTradeObs, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      tradeAnchoredEntryPolicy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(unclamped).not.toBeNull()
+  expect(unclamped!.tradeAnchoredEntryDecision).toBeUndefined()
+  expect(unclamped!.exitPlan.levels.schemaVersion).toBe('bayn.jev-strategy-exit-plan.v4')
+  if (unclamped!.exitPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4') {
+    // Unclamped v59 grants ask * (1 + 10bp) quantized DOWN = $100.30 and sizes conservatively at that ceiling.
+    expect(unclamped!.exitPlan.levels.maximumEntryPriceMicros).toBe('100300000')
+  }
+  const unclampedQty = BigInt(unclamped!.exitPlan.maximumQuantityAtoms) / 1_000_000_000n
+  expect(unclampedQty * 100_300_000n).toBeLessThanOrEqual(longOrder.notionalMicros)
+
+  // Zero displayed size on a tight quote still fails closed.
+  const zeroSizeObs = {
+    ...tightWithTradeObs,
+    snapshot: {
+      ...tightWithTradeObs.snapshot,
+      latestQuotes: {
+        ...tightWithTradeObs.snapshot.latestQuotes,
+        [symbol]: { ...tightWithTradeObs.snapshot.latestQuotes[symbol]!, bidSize: 0 },
+      },
+    },
+  }
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(zeroSizeObs, longOrder, plentyOfShares, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        tradeAnchoredEntryPolicy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+      }),
+    ),
+  ).toBeNull()
+
+  // Wide quote (~120bp) anchors to freshTrade + 10bp quantized DOWN (100.20 * 1.0010 = 100.3002 -> 100.30).
+  const wideObs = {
+    ...fundingObservation,
+    snapshot: {
+      ...snapshot,
+      latestQuotes: {
+        ...snapshot.latestQuotes,
+        [symbol]: { ...quote, bidPrice: 99.6, askPrice: 100.8, bidSize: 500, askSize: 500 },
+      },
+    },
+  }
+  const unclampedWide = Result.getOrThrow(
+    fundXenonEntry(wideObs, longOrder, plentyOfShares, {
+      executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      tradeAnchoredEntryPolicy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+    }),
+  )
+  expect(unclampedWide).not.toBeNull()
+  expect(unclampedWide!.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread).toBe(true)
+  expect(unclampedWide!.tradeAnchoredEntryDecision?.clampedToDisplayedQuote).toBe(false)
+  expect(unclampedWide!.tradeAnchoredEntryDecision?.entryLimitPriceMicros).toBe('100300000')
 })

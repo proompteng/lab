@@ -120,6 +120,7 @@ export const TradeAnchoredEntryPolicyV2Schema = Schema.Struct({
   minimumPrior1mVolumeSharesForBypass: PositiveIntegerSchema,
   maximumEntryLimitOffsetBps: OffsetBpsSchema,
   minimumEffectiveStopDistanceBps: MinimumStopDistanceBpsSchema,
+  clampToDisplayedQuote: Schema.optionalKey(Schema.Boolean),
 }).check(
   Schema.makeFilter((policy) => {
     const issues: Schema.FilterIssue[] = []
@@ -642,6 +643,20 @@ const computeTradeAnchoredEntryLimit = (
   policy: AnyTradeAnchoredEntryPolicy,
 ): { readonly entryLimit: bigint; readonly clampedToDisplayedQuote: boolean } => {
   const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
+  if (isTradeAnchoredEntryPolicyV2(policy) && policy.clampToDisplayedQuote === false) {
+    if (side === TradeAnchoredEntrySide.Long) {
+      const rawLimit = (anchor * (BPS + offsetBps)) / BPS
+      return {
+        entryLimit: quantizeInstrumentPriceMicros(symbol, rawLimit, 'DOWN'),
+        clampedToDisplayedQuote: false,
+      }
+    }
+    const rawLimit = (anchor * (BPS - offsetBps) + BPS - 1n) / BPS
+    return {
+      entryLimit: quantizeInstrumentPriceMicros(symbol, rawLimit, 'UP'),
+      clampedToDisplayedQuote: false,
+    }
+  }
   if (side === TradeAnchoredEntrySide.Long) {
     const rawLimit = (anchor * (BPS + offsetBps)) / BPS
     const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'UP')

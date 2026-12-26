@@ -1,5 +1,5 @@
 import { Result } from 'effect'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { tradeAnchoredEntryPolicyForProtocol, usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
@@ -11,7 +11,7 @@ import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } fr
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
-import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import { shortLiquidityGatePolicyForProtocol } from './v47-equity-policy'
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>

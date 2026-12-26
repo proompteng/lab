@@ -33,6 +33,7 @@ import {
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import {
   evaluateTradeAnchoredEntryPrice,
+  isTradeAnchoredEntryPolicyV2,
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
   type TradeAnchoredEntryPolicyV2,
@@ -339,7 +340,51 @@ export const fundXenonEntry = (
         (ask - bid) * 20_000n <= BigInt(shortLiquidityGatePolicy.tightQuoteFallbackMaxSpreadBps) * (ask + bid)
 
       let antiChaseReferenceMicros: bigint
-      if (latestTrade !== undefined && tradeMicros !== undefined) {
+      const useTightQuoteFirst =
+        isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) && tradeAnchoredPolicy.clampToDisplayedQuote === false
+      const evaluateTightQuote = (): {
+        readonly entry: bigint
+        readonly antiChaseReferenceMicros: bigint
+      } | null => {
+        const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
+        const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
+        if (short) {
+          const tightEntry = quantizeInstrumentPriceMicros(
+            symbol,
+            (bid * (10_000n - offsetBps) + 9_999n) / 10_000n,
+            'UP',
+          )
+          if (
+            tightEntry <= 0n ||
+            tightEntry >= stopPriceMicros ||
+            bid >= stopPriceMicros ||
+            tightEntry <= target ||
+            bid <= target ||
+            (stopPriceMicros - tightEntry) * 10_000n < minStopBps * tightEntry ||
+            (stopPriceMicros - bid) * 10_000n < minStopBps * bid
+          )
+            return null
+          return { entry: tightEntry, antiChaseReferenceMicros: bid }
+        }
+        const tightEntry = quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
+        if (
+          tightEntry <= stopPriceMicros ||
+          ask <= stopPriceMicros ||
+          tightEntry >= target ||
+          ask >= target ||
+          (tightEntry - stopPriceMicros) * 10_000n < minStopBps * tightEntry ||
+          (ask - stopPriceMicros) * 10_000n < minStopBps * ask
+        )
+          return null
+        return { entry: tightEntry, antiChaseReferenceMicros: ask }
+      }
+
+      if (useTightQuoteFirst && tightFreshQuoteConfirmed && snapshot.manifest.feed === tradeAnchoredPolicy.feed) {
+        const tight = evaluateTightQuote()
+        if (tight === null) return null
+        entry = tight.entry
+        antiChaseReferenceMicros = tight.antiChaseReferenceMicros
+      } else if (latestTrade !== undefined && tradeMicros !== undefined) {
         const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
         const decision = yield* Result.try({
           try: () =>
@@ -379,34 +424,10 @@ export const fundXenonEntry = (
         tradeAnchoredEntryDecision = decision
       } else {
         if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
-        const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
-        const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
-        if (short) {
-          entry = quantizeInstrumentPriceMicros(symbol, (bid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
-          if (
-            entry <= 0n ||
-            entry >= stopPriceMicros ||
-            bid >= stopPriceMicros ||
-            entry <= target ||
-            bid <= target ||
-            (stopPriceMicros - entry) * 10_000n < minStopBps * entry ||
-            (stopPriceMicros - bid) * 10_000n < minStopBps * bid
-          )
-            return null
-          antiChaseReferenceMicros = bid
-        } else {
-          entry = quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
-          if (
-            entry <= stopPriceMicros ||
-            ask <= stopPriceMicros ||
-            entry >= target ||
-            ask >= target ||
-            (entry - stopPriceMicros) * 10_000n < minStopBps * entry ||
-            (ask - stopPriceMicros) * 10_000n < minStopBps * ask
-          )
-            return null
-          antiChaseReferenceMicros = ask
-        }
+        const tight = evaluateTightQuote()
+        if (tight === null) return null
+        entry = tight.entry
+        antiChaseReferenceMicros = tight.antiChaseReferenceMicros
       }
 
       const validBracketOrdering = short

@@ -10,12 +10,15 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV59UnclampedEntryDocument,
+  candidateJevProtocolV59UnclampedEntryIdentity,
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
   matchesQualifyingJevProtocolIdentity,
 } from './jev/protocol'
 import { shortLiquidityGateForSizingMode } from './jev/short-liquidity-gate'
+import { tradeAnchoredEntryPolicyForProtocol } from './jev/protocol-schema'
 import {
   adaptiveStopCollarPolicyForProtocol,
   executionRiskParityMode,
@@ -26,11 +29,11 @@ import {
   portfolioRiskPolicyForProtocol,
   probabilityCalibrationPolicyForProtocol,
   shortLiquidityGatePolicyForProtocol,
-  tradeAnchoredEntryPolicyForProtocol,
   v52TradeAnchoredEntryPolicy,
   v56PortfolioRiskPolicy,
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
+  v59UnclampedXenonTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
 } from './jev/v47-equity-policy'
 import { regularEquitySessions } from './market-hours'
@@ -107,6 +110,18 @@ describe('active strategy composition', () => {
     })
     expect(hasShortBidDepthGateProtocol(protocol)).toBe(true)
     expect(tradeAnchoredEntryPolicyForProtocol(protocol)).toBe(v59XenonTradeAnchoredEntryPolicy)
+    expect(tradeAnchoredEntryPolicyForProtocol(candidateJevProtocolV59UnclampedEntryDocument)).toBe(
+      v59UnclampedXenonTradeAnchoredEntryPolicy,
+    )
+    expect(
+      matchesQualifyingJevProtocolIdentity(
+        candidateJevProtocolV59UnclampedEntryDocument,
+        candidateJevProtocolV59UnclampedEntryIdentity.protocolHash,
+      ),
+    ).toBe(true)
+    expect(
+      matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV59UnclampedEntryIdentity.protocolHash),
+    ).toBe(false)
     expect(shortLiquidityGatePolicyForProtocol(protocol)).toBe(v57ShortLiquidityGatePolicy)
     expect(shortLiquidityGateForSizingMode(executionRiskParityMode(protocol))).toBe(v57ShortLiquidityGatePolicy)
     // v58 retains legacy trade-anchored and displayed-bid-depth behavior unchanged.

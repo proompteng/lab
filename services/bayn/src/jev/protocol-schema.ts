@@ -45,7 +45,9 @@ import { retainedFilteredChartStages, retainedObservedChartStages } from './reta
 import { retainedMarketEntryJudgmentPolicy } from './retained-entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
 import { stagedChartQuestionPolicy } from './staged-chart-questions'
+import type { AnyTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 import {
+  baseTradeAnchoredEntryPolicyForProtocol,
   v47EquityPolicyHash,
   v51CandidateSymbols,
   v51EntryCutoffMinutesBeforeClose,
@@ -66,6 +68,7 @@ import {
   v57EquityPolicyHash,
   v57ShortLiquidityGatePolicy,
   v58SafetyTakeProfitBps,
+  v59UnclampedXenonTradeAnchoredEntryPolicy,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
@@ -176,18 +179,35 @@ export const v59EquityPolicy = Object.freeze({
   }),
 })
 export const v59EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59EquityPolicy))
+export const v59UnclampedEntryEquityPolicy = Object.freeze({
+  ...v59EquityPolicy,
+  tradeAnchoredEntryPolicy: v59UnclampedXenonTradeAnchoredEntryPolicy,
+})
+export const v59UnclampedEntryEquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v59UnclampedEntryEquityPolicy))
 
 interface XenonPolicyIdentity {
   readonly schemaVersion: string
   readonly equityPolicyHash?: string
 }
 
+export const usesUnclampedXenonEntryLimits = (protocol: XenonPolicyIdentity): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59UnclampedEntryEquityPolicyHash
+
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash
+  protocol.schemaVersion === 'bayn.jev.protocol.v59' &&
+  (protocol.equityPolicyHash === v59EquityPolicyHash || protocol.equityPolicyHash === v59UnclampedEntryEquityPolicyHash)
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
+
+export const tradeAnchoredEntryPolicyForProtocol = (protocol: {
+  readonly schemaVersion: string
+  readonly equityPolicyHash?: string
+}): AnyTradeAnchoredEntryPolicy =>
+  usesUnclampedXenonEntryLimits(protocol)
+    ? v59UnclampedXenonTradeAnchoredEntryPolicy
+    : baseTradeAnchoredEntryPolicyForProtocol(protocol)
 
 const questionPolicyHashByKind: Readonly<Record<JevQuestionPolicyKind, string>> = Object.freeze({
   entry: entryQuestionPolicyHash,
@@ -256,6 +276,7 @@ const equityPolicyHashForProtocol = (protocol: {
   if (profile === 'none') return undefined
   if (profile === 'v59') {
     if (protocol.entryMaxMinutesFromOpen !== undefined) return morningV59EquityPolicyHash
+    if (protocol.equityPolicyHash === v59UnclampedEntryEquityPolicyHash) return v59UnclampedEntryEquityPolicyHash
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59EquityPolicyHash
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash
@@ -270,6 +291,7 @@ const expectedEntryMaxMinutesFromOpen = (
 ): number | undefined =>
   descriptor.equityPolicyProfile === 'v59'
     ? equityPolicyHash === v59EquityPolicyHash ||
+      equityPolicyHash === v59UnclampedEntryEquityPolicyHash ||
       equityPolicyHash === retainedVetoV59EquityPolicyHash ||
       equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? descriptor.defaultEntryMaxMinutesFromOpen
@@ -485,6 +507,7 @@ export const JevProtocolSchema = Schema.Struct({
       retainedRollingV59EquityPolicyHash,
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
+      v59UnclampedEntryEquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

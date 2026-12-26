@@ -1,12 +1,12 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
 import {
+  baseTradeAnchoredEntryPolicyForProtocol,
   equityAlphaFilterPolicyForProtocol,
   equityRiskParityMode,
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
-  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import { isJevProtocolV57, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -935,7 +935,7 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
           tradeAnchoredEvaluator = yield* Result.try({
             try: () =>
               prepareTradeAnchoredBracketEvaluator({
-                policy: tradeAnchoredEntryPolicyForProtocol(protocol),
+                policy: baseTradeAnchoredEntryPolicyForProtocol(protocol),
                 side: TradeAnchoredEntrySide.Long,
                 observation: {
                   symbol,
