@@ -3,6 +3,7 @@ import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import {
   applyV59BasketHedgePolicy,
   evaluateV59XenonJevFilter,
+  type V59P2ConcentrationPolicy,
   type V59XenonFilterDecision,
   type V59XenonJevRequest,
 } from './v59-xenon-jev-questions'
@@ -50,6 +51,7 @@ export const selectFundedXenonBasket = (
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
   lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
+  options?: { readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy },
 ) =>
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
@@ -101,13 +103,33 @@ export const selectFundedXenonBasket = (
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
+    const p2ConcentrationPolicy = options?.p2ConcentrationPolicy
+    const hasP2Mid = orders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_'))
+    const p2OccupiedFills =
+      !reconciled && p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' && hasP2Mid
+        ? new Set(
+            orders
+              .filter(
+                (order) =>
+                  order.action === 'ENTER' &&
+                  order.tag.startsWith('P2_') &&
+                  (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+              )
+              .map((order) => order.symbol),
+          )
+        : undefined
     const selectBasket = () =>
       applyV59BasketHedgePolicy({
         orders,
         decisionsBySymbol,
         mode: 'STRICT_HEDGE_PRESERVING',
         equityMicros,
-        ...(reconciled ? { reconciledFills: filledSet } : {}),
+        ...(p2ConcentrationPolicy === undefined ? {} : { p2ConcentrationPolicy }),
+        ...(reconciled
+          ? { reconciledFills: filledSet }
+          : p2OccupiedFills !== undefined && p2OccupiedFills.size > 0
+            ? { reconciledFills: p2OccupiedFills }
+            : {}),
       })
     const basket = selectBasket()
     if (!reconciled) {
