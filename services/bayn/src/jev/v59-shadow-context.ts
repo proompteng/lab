@@ -107,6 +107,7 @@ export const V59_SHADOW_CHART_LEGEND = Object.freeze({
 
 export type V59ShadowStopToVolatilityBucket = 'TIGHT_VS_ATR' | 'ALIGNED_VS_ATR' | 'WIDE_VS_ATR'
 export type V59ShadowTapeContinuity = 'COMPLETE_CONTINUOUS' | 'MINOR_GAPS' | 'SPARSE_GAPS'
+export type V59ShadowSessionContext = 'OPENING_WITH_PRIOR_CLOSE' | 'INTRADAY_CONTINUOUS'
 
 export const V59ShadowCandidateStateSchema = Schema.Struct({
   symbol: SymbolSchema,
@@ -130,6 +131,7 @@ export const V59ShadowCandidateStateSchema = Schema.Struct({
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
     stopToVolatility: Schema.Literals(['TIGHT_VS_ATR', 'ALIGNED_VS_ATR', 'WIDE_VS_ATR']),
     tapeContinuity: Schema.Literals(['COMPLETE_CONTINUOUS', 'MINOR_GAPS', 'SPARSE_GAPS']),
+    sessionContext: Schema.Literals(['OPENING_WITH_PRIOR_CLOSE', 'INTRADAY_CONTINUOUS']),
   }),
 })
 export type V59ShadowCandidateState = typeof V59ShadowCandidateStateSchema.Type
@@ -847,9 +849,10 @@ export const buildV59ShadowCandidateState = (input: {
   readonly features: XenonFeatureInputs
   readonly chartAssetKey: string
   readonly tapeContinuity: V59ShadowTapeContinuity
+  readonly sessionContext?: V59ShadowSessionContext
 }): Result.Result<V59ShadowCandidateState, JevContractError> =>
   Result.gen(function* () {
-    const { features, chartAssetKey, tapeContinuity } = input
+    const { features, chartAssetKey, tapeContinuity, sessionContext = 'INTRADAY_CONTINUOUS' } = input
     if (!V59_CHART_ASSET_KEY_PATTERN.test(chartAssetKey)) {
       return yield* invalid('v59 shadow chart asset key must match bayn_chart_image_<sha256>')
     }
@@ -889,6 +892,7 @@ export const buildV59ShadowCandidateState = (input: {
         stopWidthBucket: bucketXenonStopWidth(features.stopBps),
         stopToVolatility: bucketStopToVolatility(features.stopBps, features.atr10Bps),
         tapeContinuity,
+        sessionContext,
       },
     }
     return yield* Schema.decodeUnknownResult(
@@ -906,6 +910,7 @@ export const buildV59ShadowContextRequest = (input: {
   readonly pngBase64: string
   readonly pngHash?: string
   readonly tapeContinuity: V59ShadowTapeContinuity
+  readonly sessionContext?: V59ShadowSessionContext
   readonly reverseChoiceOptions?: boolean
 }): Result.Result<PreparedV59ShadowContextRequest, JevContractError> =>
   Result.gen(function* () {
@@ -914,6 +919,7 @@ export const buildV59ShadowContextRequest = (input: {
       features: input.features,
       chartAssetKey: assetKey,
       tapeContinuity: input.tapeContinuity,
+      sessionContext: input.sessionContext ?? 'INTRADAY_CONTINUOUS',
     })
     const { sleeveFamily, basketRole } = yield* mapXenonTagToSemantics(input.features.tag)
     const questions = buildV59ShadowQuestions(
@@ -991,6 +997,7 @@ export interface V59ShadowContextDiagnostics {
   readonly shadowLiquidityTier: XenonLiquidityTier
   readonly stopToVolatility: V59ShadowStopToVolatilityBucket
   readonly tapeContinuity: V59ShadowTapeContinuity
+  readonly sessionContext: V59ShadowSessionContext
   readonly controlRequestHash: string
   readonly shadowRequestHash: string
   readonly shadowPolicyHash: string
@@ -1147,11 +1154,14 @@ export const buildV59ShadowCandidatePair = (
       favorableExcursionPrice: shadowFavorablePrice,
     })
 
+    const sessionContext: V59ShadowSessionContext =
+      prior.length > 0 ? 'OPENING_WITH_PRIOR_CLOSE' : 'INTRADAY_CONTINUOUS'
     const prepared = yield* buildV59ShadowContextRequest({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
       tapeContinuity: visibleWindow.tapeContinuity,
+      sessionContext,
     })
 
     const controlState = controlBuilt.jevRequest.state as {
@@ -1188,6 +1198,7 @@ export const buildV59ShadowCandidatePair = (
       shadowLiquidityTier: prepared.request.state.candidate.liquidityTier,
       stopToVolatility: prepared.request.state.candidate.stopToVolatility,
       tapeContinuity: visibleWindow.tapeContinuity,
+      sessionContext,
       controlRequestHash: controlBuilt.jevRequestHash,
       shadowRequestHash: prepared.requestHash,
       shadowPolicyHash: prepared.policyHash,

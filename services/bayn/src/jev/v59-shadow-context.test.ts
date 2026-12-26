@@ -224,6 +224,71 @@ describe('v59-shadow-context', () => {
     expect(pair.candidate.requestHash).not.toBe(pair.control.requestHash)
     expect(pair.candidate.policyHash).toBe(v59ShadowContextPolicyHash)
     expect(pair.candidate.request.state.legend).toEqual(V59_SHADOW_CHART_LEGEND)
+    expect(pair.candidate.request.state.candidate.sessionContext).toBe('INTRADAY_CONTINUOUS')
+    expect(pair.diagnostics.sessionContext).toBe('INTRADAY_CONTINUOUS')
+  })
+
+  test('regression: preserves 30-bar opening prior-close context, divider, and role phrasing at m=1', () => {
+    const f1 = makeRollingObservation({
+      minute: 1,
+      trending: true,
+      atr10RangeBpsBySymbol: { QQQ: 130, NVDA: 245, AAPL: 180 },
+    })
+    const f1Contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(f1.observation, { graceMinutes: 2 }))
+    const f1EtfCtx = f1Contexts.find((c) => c.order.tag === 'F1_DIR_ETF')
+    const f1HedgeCtx = f1Contexts.find((c) => c.order.tag === 'F1_MEGA_HEDGE')
+    if (f1EtfCtx === undefined || f1HedgeCtx === undefined) {
+      throw new Error('Expected F1_DIR_ETF and F1_MEGA_HEDGE opening contexts')
+    }
+
+    const directControl = Result.getOrThrow(
+      buildV59XenonJevRequestFromEntryInput(
+        Result.getOrThrow(xenonV59RequestFromObservation(f1.observation, f1EtfCtx)).input,
+      ),
+    )
+    expect(directControl.context.openingHistory).toHaveLength(30)
+
+    const etfPair = Result.getOrThrow(buildV59ShadowCandidatePair(f1.observation, f1EtfCtx))
+    expect(etfPair.control.requestHash).toBe(directControl.jevRequestHash)
+    expect(etfPair.diagnostics.sessionContext).toBe('OPENING_WITH_PRIOR_CLOSE')
+    expect(etfPair.candidate.request.state.candidate.sessionContext).toBe('OPENING_WITH_PRIOR_CLOSE')
+    expect(etfPair.diagnostics.shadowExcursionBps).toBe(26)
+    // Fixture closingBars already span [98, 100] (200bp), so shadow fills the plot (232/250px) vs compressed control (~188px).
+    expect(etfPair.diagnostics.shadowCandleHeightPx).toBeGreaterThan(200)
+    expect(etfPair.diagnostics.shadowCandleHeightPx).toBeGreaterThan(etfPair.diagnostics.controlCandleHeightPx * 1.2)
+    expect(lintV59ShadowContextRequest(etfPair.candidate.request)).toEqual([])
+
+    const etfAsset = etfPair.candidate.request.assets[etfPair.candidate.request.state.chart]!
+    const etfPng = Result.getOrThrow(inspectIndexedPng(Buffer.from(etfAsset.data_base64, 'base64')))
+    expect(etfPng.colorCounts[PaletteIndex.Divider]).toBeGreaterThan(300)
+
+    const hedgePair = Result.getOrThrow(buildV59ShadowCandidatePair(f1.observation, f1HedgeCtx))
+    expect(hedgePair.diagnostics.sessionContext).toBe('OPENING_WITH_PRIOR_CLOSE')
+    expect(JSON.stringify(hedgePair.candidate.request.questions[V59_XENON_QUESTION_NAMES.catalystConfirmed])).toContain(
+      'calm room',
+    )
+    expect(lintV59ShadowContextRequest(hedgePair.candidate.request)).toEqual([])
+
+    const f3 = makeRollingObservation({
+      minute: 1,
+      trending: false,
+      atr10RangeBpsBySymbol: { QQQ: 130, NVDA: 245, AMD: 426, AVGO: 291, AAPL: 180, AMZN: 229, MSFT: 290, MU: 400 },
+    })
+    const f3Contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(f3.observation, { graceMinutes: 2 }))
+    const f3Ctx = f3Contexts.find((c) => c.order.tag.startsWith('F3_W1A_'))
+    if (f3Ctx === undefined) throw new Error('Expected F3_W1A opening context')
+
+    const f3Pair = Result.getOrThrow(buildV59ShadowCandidatePair(f3.observation, f3Ctx))
+    expect(f3Pair.diagnostics.sessionContext).toBe('OPENING_WITH_PRIOR_CLOSE')
+    expect(f3Pair.candidate.request.state.candidate.sessionContext).toBe('OPENING_WITH_PRIOR_CLOSE')
+    expect(f3Pair.diagnostics.actualStopBps).toBe(300)
+    expect(f3Pair.diagnostics.shadowExcursionBps).toBeLessThan(300)
+    expect(f3Pair.diagnostics.shadowCandleHeightPx).toBeGreaterThan(200)
+    expect(f3Pair.diagnostics.shadowCandleHeightPx).toBeGreaterThanOrEqual(f3Pair.diagnostics.controlCandleHeightPx * 2)
+    expect(JSON.stringify(f3Pair.candidate.request.questions[V59_XENON_QUESTION_NAMES.catalystConfirmed])).toContain(
+      'prior extension',
+    )
+    expect(lintV59ShadowContextRequest(f3Pair.candidate.request)).toEqual([])
   })
 
   test('regression: preserves missing-bar gaps in wall-clock coordinates and repairs lookbackStartIndex shift', () => {
