@@ -2123,3 +2123,265 @@ def test_wtq_competing_order_portfolio_causality_is_non_vacuous() -> None:
     )
     assert s_after.fill_attempts == 2
     assert s_after.filled_orders == 1
+
+
+def test_funded_allocation_flags_validation_and_default_parity() -> None:
+    default_env = PortfolioEnvelopeConfig()
+    assert default_env.min_plan_target_bps == 0.0
+    assert default_env.normalize_positive_risk_multiplier is False
+
+    for bad in (-1.0, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="min_plan_target_bps"):
+            PortfolioEnvelopeConfig(min_plan_target_bps=bad)
+
+    for bad_ext in (0.0, -1.5, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="target_extension_multiplier"):
+            PortfolioEnvelopeConfig(target_extension_multiplier=bad_ext)
+
+    # Non-finite / non-positive candidate multipliers fail closed in replay_passive_queue_portfolio.
+    p = _prop("bad_mult", symbol="AAPL", entry_px=100.0, stop_px=99.0, target_px=102.0)
+    quotes = {("AAPL", TEST_DATE): {BASE_MS: _qb(BASE_MS, 99.98, 100.00, bsz=1_000, asz=1_000)}}
+    bars = {("AAPL", TEST_DATE): _bars_from(30, 385, 100.0)}
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH")
+    env = PortfolioEnvelopeConfig(use_breadth_flip_exit=False)
+    for bad_mult in (0.0, -0.5, math.nan, math.inf, -math.inf):
+        res = replay_passive_queue_portfolio(
+            "bad_mult",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p, bad_mult)]},
+            quotes,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg,
+            env,
+        )
+        assert res.fill_attempts == 0
+        assert res.filled_orders == 0
+
+
+def test_min_plan_target_bps_rejects_without_reserving_capacity() -> None:
+    arr0 = BASE_MS
+    ev0 = arr0 - 1_000
+    ev1 = arr0
+    # p_small has 25bp planned target (below 40bp floor); p_nan has NaN target_bps.
+    p_small = replace(_prop("small", symbol="NVDA", entry_px=100.0, stop_px=99.5, target_px=100.25), cluster="C1")
+    p_nan = replace(
+        _prop("nan_tgt", symbol="TSLA", entry_px=100.0, stop_px=99.5, target_px=101.0),
+        cluster="C2",
+        target_bps=math.nan,
+    )
+    # p_good arrives 1s later with 60bp target and must fill cleanly since earlier ones reserve nothing.
+    p_good = replace(_prop("good", symbol="MSFT", entry_px=100.0, stop_px=99.5, target_px=100.60), cluster="C3")
+
+    quotes = {
+        ("NVDA", TEST_DATE): {arr0: _qb(arr0, 99.98, 100.00, bsz=1_000, asz=1_000)},
+        ("TSLA", TEST_DATE): {arr0: _qb(arr0, 99.98, 100.00, bsz=1_000, asz=1_000)},
+        ("MSFT", TEST_DATE): {arr0 + 5_000: _qb(arr0 + 5_000, 99.98, 100.00, bsz=1_000, asz=1_000)},
+    }
+    bars = {
+        ("NVDA", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("TSLA", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    env_off = PortfolioEnvelopeConfig(max_concurrent_positions=1, use_breadth_flip_exit=False, min_plan_target_bps=0.0)
+    env_on = replace(env_off, min_plan_target_bps=40.0)
+
+    cands = {TEST_DATE: [(ev0, p_small, 1.0), (ev0 + 500, p_nan, 1.0), (ev1, p_good, 1.0)]}
+    s_off = replay_passive_queue_portfolio(
+        "off", [TEST_DATE], cands, quotes, {}, bars, {TEST_DATE: 390}, None, cfg, env_off
+    )
+    s_on = replay_passive_queue_portfolio(
+        "on", [TEST_DATE], cands, quotes, {}, bars, {TEST_DATE: 390}, None, cfg, env_on
+    )
+
+    # With floor off, p_small takes the single slot; with floor on, p_small and p_nan are skipped and p_good fills.
+    assert s_off.fill_attempts == 1 and s_off.filled_orders == 1
+    assert s_on.fill_attempts == 1 and s_on.filled_orders == 1
+    assert s_off.filled_shares_total == s_on.filled_shares_total
+
+    # Confirm only p_good fills when p_small and p_nan are run alone with min_plan_target_bps=40.0.
+    s_rej = replay_passive_queue_portfolio(
+        "rej_only",
+        [TEST_DATE],
+        {TEST_DATE: [(ev0, p_small, 1.0), (ev0 + 500, p_nan, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_on,
+    )
+    assert s_rej.fill_attempts == 0 and s_rej.filled_orders == 0
+
+
+def test_normalize_positive_risk_multiplier_deploys_unit_budget_without_extra_leverage() -> None:
+    p = _prop("u1", symbol="AAPL", direction=-1, entry_px=100.0, stop_px=102.0, target_px=98.0, prior_vol=50_000.0)
+    quotes = {("AAPL", TEST_DATE): {BASE_MS: _qb(BASE_MS, 100.00, 100.02, bsz=5_000, asz=5_000)}}
+    bars = {("AAPL", TEST_DATE): _bars_from(30, 385, 100.0)}
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    base_env = PortfolioEnvelopeConfig(
+        starting_equity_usd=93_005.28,
+        envelope="conservative_v6",
+        use_breadth_flip_exit=False,
+        allow_intraday_profit_reuse=False,
+        risk_budget_bps_override=100.0,
+        normalize_positive_risk_multiplier=True,
+    )
+
+    # 0.25, 1.0, and 1.5 must all size identically when normalized; 0.0 and -0.5 stay vetoed.
+    results = {}
+    for m in (0.25, 1.0, 1.5):
+        results[m] = replay_passive_queue_portfolio(
+            f"m_{m}",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p, m)]},
+            quotes,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg,
+            base_env,
+        )
+    assert results[0.25].filled_shares_total == results[1.0].filled_shares_total
+    assert results[1.5].filled_shares_total == results[1.0].filled_shares_total
+    # Short at 100.00 with 1.5x collateral on $93,005.28 caps notional <= $62,003.52 (620 sh).
+    # Unit risk budget = $930.05 / $2.00 = 465 sh -> strictly > 0.25x unnormalized (116 sh) and <= 620 sh.
+    unnorm = replay_passive_queue_portfolio(
+        "unnorm_025",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p, 0.25)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        replace(base_env, normalize_positive_risk_multiplier=False),
+    )
+    assert results[0.25].filled_shares_total > unnorm.filled_shares_total
+    assert results[0.25].filled_shares_total == 465
+    assert unnorm.filled_shares_total == 116
+
+    for veto_m in (0.0, -0.5):
+        s_v = replay_passive_queue_portfolio(
+            f"v_{veto_m}",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p, veto_m)]},
+            quotes,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg,
+            base_env,
+        )
+        assert s_v.fill_attempts == 0 and s_v.filled_orders == 0
+
+    # Verify strict 1.5x short collateral cap when risk budget would exceed funded cash.
+    p_tight = _prop(
+        "tight_s", symbol="AAPL", direction=-1, entry_px=100.0, stop_px=100.5, target_px=98.0, prior_vol=50_000.0
+    )
+    s_cap = replay_passive_queue_portfolio(
+        "short_cap",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p_tight, 1.5)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        base_env,
+    )
+    assert s_cap.filled_shares_total == math.floor((93_005.28 / 1.5) / 100.0)
+
+
+def test_funded_allocation_causality_perturbation() -> None:
+    arr0 = BASE_MS
+    ev0 = arr0 - 1_000
+    ev_comp = arr0 + 6_000
+    p0 = replace(
+        _prop("c_p0", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=100.60, prior_vol=50_000.0), cluster="C1"
+    )
+    comp_p = replace(
+        _prop("c_comp", symbol="MSFT", entry_px=100.0, stop_px=99.0, target_px=100.60, prior_vol=50_000.0), cluster="C2"
+    )
+
+    q_base = {
+        ("NVDA", TEST_DATE): {
+            arr0: _qb(arr0, 99.98, 100.00, bsz=500, asz=50),
+            arr0 + 15_000: _qb(arr0 + 15_000, 99.98, 100.00, bsz=500, asz=50),
+            arr0 + 70_000: _qb(arr0 + 70_000, 99.98, 100.00, bsz=500, asz=500),
+        },
+        ("MSFT", TEST_DATE): {arr0 + 10_000: _qb(arr0 + 10_000, 99.98, 100.00, bsz=500, asz=500)},
+    }
+    q_mut = {
+        **q_base,
+        ("NVDA", TEST_DATE): {
+            arr0: _qb(arr0, 99.98, 100.00, bsz=500, asz=50),
+            arr0 + 15_000: _qb(arr0 + 15_000, 99.98, 100.00, bsz=500, asz=50),
+            # Mutate strictly after the 12-bucket working window (arr0 + 65_000).
+            arr0 + 70_000: _qb(arr0 + 70_000, 105.00, 105.02, bsz=500, asz=5_000),
+        },
+    }
+    t_mut = {
+        ("NVDA", TEST_DATE): {arr0 + 70_000: _tb(arr0 + 70_000, 105.0, 106.0, 95.0, 105.0, 10_000)},
+        ("MSFT", TEST_DATE): {},
+    }
+    bars = {
+        ("NVDA", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    cfg = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B",
+        extra_aggressive_slip_bps=0.0,
+        exit_slip_bps=2.0,
+        max_entry_drift_bps=10.0,
+        reject_entry_past_target=True,
+    )
+    env = PortfolioEnvelopeConfig(
+        starting_equity_usd=93_005.28,
+        envelope="conservative_v6",
+        max_concurrent_positions=1,
+        use_breadth_flip_exit=False,
+        target_extension_multiplier=2.0,
+        allow_intraday_profit_reuse=False,
+        min_plan_target_bps=40.0,
+        normalize_positive_risk_multiplier=True,
+    )
+
+    pair = {TEST_DATE: [(ev0, p0, 0.3), (ev_comp, comp_p, 0.8)]}
+    s_base = replay_passive_queue_portfolio(
+        "base", [TEST_DATE], pair, q_base, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    s_mut = replay_passive_queue_portfolio(
+        "mut", [TEST_DATE], pair, q_mut, t_mut, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+
+    assert s_base.fill_attempts == 1 and s_mut.fill_attempts == 1
+    assert s_base.filled_orders == 1 and s_mut.filled_orders == 1
+    assert s_base.filled_shares_total == s_mut.filled_shares_total
+    assert s_base.total_net_pnl_usd == s_mut.total_net_pnl_usd
+
+    # Non-vacuous check: competing order fills on its own.
+    s_solo = replay_passive_queue_portfolio(
+        "solo", [TEST_DATE], {TEST_DATE: [(ev_comp, comp_p, 0.8)]}, q_base, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    assert s_solo.filled_orders == 1
+
+    # World B: under wait_for_tight_quote=True with zero ask size at arr0, p0 stays working
+    # with no subsequent quotes so it never fills, yet comp_p inside its working window stays blocked.
+    cfg_wtq = replace(cfg, wait_for_tight_quote=True)
+    q_wide = {
+        **q_base,
+        ("NVDA", TEST_DATE): {arr0: _qb(arr0, 99.98, 100.00, bsz=500, asz=0)},
+    }
+    s_b = replay_passive_queue_portfolio(
+        "world_b", [TEST_DATE], pair, q_wide, {}, bars, {TEST_DATE: 390}, None, cfg_wtq, env
+    )
+    assert s_b.fill_attempts == 1 and s_b.filled_orders == 0

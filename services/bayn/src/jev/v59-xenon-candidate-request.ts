@@ -1,19 +1,22 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
-import { computeXenonBoundedExcursionPrice, renderXenonCandidateChart } from './annotated-chart-renderer'
+import {
+  computeXenonBoundedExcursionPrice,
+  prewarmXenonCandidateChartBatch,
+  renderXenonCandidateChart,
+  type XenonCandidateChartInput,
+} from './annotated-chart-renderer'
+import type { VisualBar } from './chart-evidence'
 import { JevContractError, type JevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { usesXenonVetoes } from './protocol-schema'
 import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
-import {
-  V59_XENON_ORDER_TAGS,
-  buildV59XenonJevRequest,
-  v59XenonJevPolicyHash,
-  type XenonFeatureInputs,
-} from './v59-xenon-jev-questions'
+import { v59XenonJevPolicyHash, V59_XENON_ORDER_TAGS, type XenonFeatureInputs } from './v59-xenon-jev-questions'
+import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
 
 export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
@@ -62,13 +65,19 @@ export interface BuiltV59XenonCandidateRequest {
   readonly policyHash: string
 }
 
-/**
- * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
- * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
- */
-export const buildV59XenonJevRequestFromEntryInput = (
+// Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
+const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+
+const extractXenonChartParameters = (
   input: EntryInferenceMaterial,
-): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
+): Result.Result<
+  {
+    readonly context: XenonV59CandidateNumericalContext
+    readonly bars: readonly VisualBar[]
+    readonly chartInput: XenonCandidateChartInput
+  },
+  JevContractError
+> =>
   Result.gen(function* () {
     if (!usesXenonJevSystemOneFilter(input.protocol)) {
       return yield* Result.fail(
@@ -145,18 +154,63 @@ export const buildV59XenonJevRequestFromEntryInput = (
         Math.abs(bars[0]!.open - lastClose) >= maximumUnverifiedGap * lastClose)
     )
       return yield* Result.fail(new JevContractError({ message: 'Discontinuous Xenon opening chart' }))
-    const rendered = yield* renderXenonCandidateChart([...prior, ...bars], {
-      referencePrice,
-      ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
-      direction: context.side,
-      stopPrice,
-      stopBps: context.stopBps,
-      lookbackStartIndex: prior.length + lookbackStartIndex,
-      lookbackEndIndex: prior.length + lookbackEndIndex,
-      favorableExcursionPrice,
-    })
+    return {
+      context,
+      bars: prior.length === 0 ? bars : [...prior, ...bars],
+      chartInput: {
+        referencePrice,
+        ...(prior.length === 0 ? { vwapSeries: context.visibleSessionVwap } : { sessionStartIndex: prior.length }),
+        direction: context.side,
+        stopPrice,
+        stopBps: context.stopBps,
+        lookbackStartIndex: prior.length + lookbackStartIndex,
+        lookbackEndIndex: prior.length + lookbackEndIndex,
+        favorableExcursionPrice,
+      },
+    }
+  })
+
+/**
+ * Concurrently renders and caches `XENON_CANDIDATE` PNGs for a batch of v59 inputs.
+ * Malformed or non-v59 entries are skipped so callers continue to enforce fail-closed validation.
+ */
+export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
+  const entries: { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput }[] = []
+  for (const raw of inputs) {
+    if (typeof raw !== 'object' || raw === null) continue
+    if (isFrozenEvidence(raw) && frozenBuiltV59Requests.has(raw)) continue
+    const candidate = raw as EntryInferenceMaterial
+    if (
+      candidate.protocol === undefined ||
+      candidate.numericalState === undefined ||
+      candidate.chartSource === undefined ||
+      !Array.isArray(candidate.chartSource.bars)
+    )
+      continue
+    const extracted = extractXenonChartParameters(candidate)
+    if (Result.isFailure(extracted)) continue
+    entries.push({ bars: extracted.success.bars, input: extracted.success.chartInput })
+  }
+  return prewarmXenonCandidateChartBatch(entries)
+}
+
+/**
+ * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
+ * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
+ */
+export const buildV59XenonJevRequestFromEntryInput = (
+  input: EntryInferenceMaterial,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  const frozen = isFrozenEvidence(input)
+  if (frozen) {
+    const cached = frozenBuiltV59Requests.get(input)
+    if (cached !== undefined) return Result.succeed(cached)
+  }
+  return Result.gen(function* () {
+    const { context, bars, chartInput } = yield* extractXenonChartParameters(input)
+    const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
-    const prepared = yield* buildV59XenonJevRequest({
+    const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
@@ -169,11 +223,16 @@ export const buildV59XenonJevRequestFromEntryInput = (
     }).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Xenon v59 chart binding', cause })),
     )
-    return {
+    const result: BuiltV59XenonCandidateRequest = Object.freeze({
       context,
       jevRequest: prepared.request,
       jevRequestHash: prepared.requestHash,
       chartHash,
       policyHash: v59XenonJevPolicyHash,
+    })
+    if (frozen) {
+      frozenBuiltV59Requests.set(input, result)
     }
+    return result
   })
+}
