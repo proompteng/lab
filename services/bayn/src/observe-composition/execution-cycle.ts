@@ -19,6 +19,7 @@ export {
   readUnfinishedMutationCycles,
   recoverBoundExecutionContext,
   validateMutationExecutionProgram,
+  withPassCycleDecisionDocumentRead,
 } from './execution-cycle/contracts'
 export { executeProtectionReleaseClose, recoverExpiredEntryBeforeReconciliation } from './execution-cycle/containment'
 export {

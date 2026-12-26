@@ -4,6 +4,7 @@ import { TestClock } from 'effect/testing'
 
 import { atTestTime } from '../effect-test-support'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
+import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import { MutationEventType } from '../execution/mutations/model'
@@ -40,7 +41,7 @@ import {
   v53EquityPolicyHash,
   v54EquityPolicyHash,
 } from '../jev/v47-equity-policy'
-import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
@@ -64,6 +65,7 @@ import {
   prepareClosingExecutionCycleDecision,
 } from './decision-builder'
 import { adverseClosingQuotePrices } from './intraday-market-data'
+import { withPassCycleDecisionDocumentRead } from './execution-cycle'
 import { advancePositionProtection } from './position-protection-interpreter'
 import { prepareObserveStartup } from './startup'
 
@@ -566,6 +568,256 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
       expect(muRejected.failure.operation).toBe('close-quote-not-ready')
       expect(muRejected.failure.symbol).toBe('MU')
     }
+  })
+
+  const buildSnapWithTrade = (
+    symbol: string,
+    bidPrice: number,
+    askPrice: number,
+    trade: { readonly price: number; readonly eventAt: string; readonly ingestedAt?: string },
+    purpose: IntradaySnapshotPurpose = IntradaySnapshotPurpose.Liquidation,
+    observedAtOverride?: string,
+  ) => {
+    const { candidateSymbols: _candidates, candidateEvidencePolicy: _candidatePolicy, ...baseQuery } = native.query
+    const query =
+      observedAtOverride === undefined
+        ? { ...baseQuery, purpose }
+        : { ...baseQuery, observedAt: observedAtOverride, purpose }
+    const raw = makeJevMarketTestSnapshot(native.protocol, { ...query, archiveWatermarks: [] }, { [symbol]: 0.02 }, 10)
+    const sampleQuote = raw.quotes.find((quote) => quote.symbol === symbol)
+    if (sampleQuote === undefined) throw new Error(`Missing template quote for ${symbol}`)
+    const { bidPrice: _bp, bidSize: _bs, askPrice: _ap, askSize: _as, ...tradeIdentity } = sampleQuote
+    const quoteEventAt = sampleQuote.eventAt
+    const quoteIngestedAt = sampleQuote.ingestedAt
+    const tradeRecord = {
+      ...tradeIdentity,
+      symbol,
+      price: trade.price,
+      size: 100,
+      eventAt: trade.eventAt,
+      ingestedAt: trade.ingestedAt ?? trade.eventAt,
+      sourceTopic: query.sourceTopics.trades,
+      sourcePartition: 0,
+      sourceOffset: '999999',
+    }
+    return streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) =>
+          quote.symbol === symbol
+            ? { ...quote, bidPrice, askPrice, eventAt: quoteEventAt, ingestedAt: quoteIngestedAt }
+            : quote,
+        ),
+        trades: [...raw.trades.filter((entry) => entry.symbol !== symbol), tradeRecord],
+      },
+      query,
+    ).snapshot
+  }
+
+  test('Liquidation wide quote recovers opposite-side stub via causal sidecar trade anchor (LONG Dec 24 NVDA shape & SHORT mirror)', async () => {
+    const freshTradeAt = new Date(Date.parse(at) - 1_000).toISOString()
+
+    // LONG Dec 24 RT#5 NVDA shape: clean bid 141.47 (2.1bp from trade 141.50), stub ask 142.00 (37.4bp spread).
+    const nvdaLongSnap = buildSnapWithTrade('NVDA', 141.47, 142.0, {
+      price: 141.5,
+      eventAt: freshTradeAt,
+    })
+    expect(nvdaLongSnap.trades).toHaveLength(0)
+    const nvdaLongResult = adverseClosingQuotePrices(nvdaLongSnap, ['NVDA'], {
+      positionSides: { NVDA: 'LONG' },
+    })
+    expect(Result.isSuccess(nvdaLongResult)).toBe(true)
+    if (Result.isSuccess(nvdaLongResult)) {
+      expect(nvdaLongResult.success.bidPriceMicros['NVDA']).toBe('141470000')
+    }
+
+    // SHORT mirror: stub bid 139.00, clean ask 139.75 (0.7bp from trade 139.74), 53.8bp spread.
+    const nvdaShortSnap = buildSnapWithTrade('NVDA', 139.0, 139.75, {
+      price: 139.74,
+      eventAt: freshTradeAt,
+    })
+    const nvdaShortResult = adverseClosingQuotePrices(nvdaShortSnap, ['NVDA'], {
+      positionSides: { NVDA: 'SHORT' },
+    })
+    expect(Result.isSuccess(nvdaShortResult)).toBe(true)
+    if (Result.isSuccess(nvdaShortResult)) {
+      expect(nvdaShortResult.success.askPriceMicros['NVDA']).toBe('139750000')
+    }
+
+    // Full closing decision path recovers in 1 broker reconciliation (zero fallback to reconciled position mark).
+    let snapshotLoads = 0
+    let reads = 0
+    const nvdaFixture = await makeEntryFixture('NVDA')
+    const wideOppMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          snapshotLoads += 1
+          const raw = makeJevMarketTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { NVDA: 0.02 },
+            10,
+          )
+          const tradeAt = new Date(Date.parse(query.observedAt) - 1_000).toISOString()
+          const sampleQuote = raw.quotes.find((quote) => quote.symbol === 'NVDA')
+          if (sampleQuote === undefined) throw new Error('Missing template quote for NVDA')
+          const { bidPrice: _bp, bidSize: _bs, askPrice: _ap, askSize: _as, ...tradeIdentity } = sampleQuote
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) =>
+                quote.symbol === 'NVDA' ? { ...quote, bidPrice: 141.47, askPrice: 142.0 } : quote,
+              ),
+              trades: [
+                ...raw.trades.filter((entry) => entry.symbol !== 'NVDA'),
+                {
+                  ...tradeIdentity,
+                  symbol: 'NVDA',
+                  price: 141.5,
+                  size: 100,
+                  eventAt: tradeAt,
+                  ingestedAt: tradeAt,
+                  sourceTopic: query.sourceTopics.trades,
+                  sourcePartition: 0,
+                  sourceOffset: '999999',
+                },
+              ],
+            },
+            query,
+          ).snapshot
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const closed = await runWithConstruction(
+      atTestTime(Date.parse(at) + 60_000, () =>
+        prepareClosingExecutionCycleDecision({
+          ...nvdaFixture,
+          input: { ...nvdaFixture.input, intradayMarketData: wideOppMarket },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => {
+              reads += 1
+              return makeHeldFacts(now, 'NVDA', '183000000000', '141410000')
+            }),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(snapshotLoads).toBe(1)
+    expect(reads).toBe(1)
+    expect(closed.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    expect(closed.document.bindings.executionMarketData?.schemaVersion).not.toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+  })
+
+  test('Liquidation wide quote still fails closed on executing-side stubs, >10bp drift, and stale/future trades while keeping <=20bp quotes passing', () => {
+    const freshTradeAt = new Date(Date.parse(at) - 1_000).toISOString()
+    const staleTradeAt = new Date(Date.parse(at) - 15_000).toISOString()
+
+    // LONG executing-side stub (AMZN 254.47 vs trade 267.30) MUST fail closed.
+    const amznExecStub = adverseClosingQuotePrices(
+      buildSnapWithTrade('AMZN', 254.47, 267.4, { price: 267.3, eventAt: freshTradeAt }),
+      ['AMZN'],
+      { positionSides: { AMZN: 'LONG' } },
+    )
+    expect(Result.isFailure(amznExecStub)).toBe(true)
+    if (Result.isFailure(amznExecStub)) {
+      expect(amznExecStub.failure.operation).toBe('close-quote-not-ready')
+      expect(amznExecStub.failure.message).toContain('drifts beyond 10 bps')
+    }
+
+    // SHORT executing-side stub (ask 105.00 vs trade 100.10) MUST fail closed.
+    const shortExecStub = adverseClosingQuotePrices(
+      buildSnapWithTrade('AAPL', 100.0, 105.0, { price: 100.1, eventAt: freshTradeAt }),
+      ['AAPL'],
+      { positionSides: { AAPL: 'SHORT' } },
+    )
+    expect(Result.isFailure(shortExecStub)).toBe(true)
+    if (Result.isFailure(shortExecStub)) {
+      expect(shortExecStub.failure.operation).toBe('close-quote-not-ready')
+      expect(shortExecStub.failure.message).toContain('drifts beyond 10 bps')
+    }
+
+    // Borderline 15bp executing-side drift MUST fail closed.
+    const borderlineDrift = adverseClosingQuotePrices(
+      buildSnapWithTrade('NVDA', 141.29, 142.0, { price: 141.5, eventAt: freshTradeAt }),
+      ['NVDA'],
+      { positionSides: { NVDA: 'LONG' } },
+    )
+    expect(Result.isFailure(borderlineDrift)).toBe(true)
+    if (Result.isFailure(borderlineDrift)) {
+      expect(borderlineDrift.failure.message).toContain('drifts beyond 10 bps')
+    }
+
+    // Stale trade on wide quote MUST fail closed (STALE_TRADE).
+    const staleWide = adverseClosingQuotePrices(
+      buildSnapWithTrade('NVDA', 141.47, 142.0, { price: 141.5, eventAt: staleTradeAt }),
+      ['NVDA'],
+      { positionSides: { NVDA: 'LONG' } },
+    )
+    expect(Result.isFailure(staleWide)).toBe(true)
+    if (Result.isFailure(staleWide)) {
+      expect(staleWide.failure.message).toContain('STALE_TRADE')
+    }
+
+    // Normal <=20bp quote with stale (>10s) trade MUST still pass without regression.
+    const normalTightWithStaleTrade = adverseClosingQuotePrices(
+      buildSnapWithTrade('NVDA', 141.4, 141.65, { price: 141.5, eventAt: staleTradeAt }),
+      ['NVDA'],
+      { positionSides: { NVDA: 'LONG' } },
+    )
+    expect(Result.isSuccess(normalTightWithStaleTrade)).toBe(true)
+  })
+
+  test('withPassCycleDecisionDocumentRead deduplicates reads within one pass and invalidates on bindDecision', async () => {
+    const doc = aaplFixture.entryDocument
+    let reads = 0
+    const store: CycleStoreShape = {
+      acquire: () => Effect.die('unused'),
+      read: () => Effect.die('unused'),
+      readAuthoritySlot: () => Effect.die('unused'),
+      readDecisionDocument: () =>
+        Effect.sync(() => {
+          reads += 1
+          return Option.some(doc)
+        }),
+      readOldestUnfinished: () => Effect.die('unused'),
+      activate: () => Effect.die('unused'),
+      bindDecision: (cycleId) =>
+        Effect.succeed({
+          cycle: { ...aaplFixture.cycle, identity: { ...aaplFixture.cycle.identity, cycleId } },
+          changed: true,
+        }),
+      finish: () => Effect.die('unused'),
+      block: () => Effect.die('unused'),
+    }
+
+    await Effect.runPromise(
+      withPassCycleDecisionDocumentRead(
+        Effect.gen(function* () {
+          const cycleStore = yield* CycleStore
+          const r1 = yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          const r2 = yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          const r3 = yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(Option.isSome(r1) && Option.isSome(r2) && Option.isSome(r3)).toBe(true)
+          expect(reads).toBe(1)
+          yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
+          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(reads).toBe(2)
+        }),
+      ).pipe(Effect.provideService(CycleStore, store)),
+    )
+    // Separate pass starts with a fresh cache.
+    await Effect.runPromise(
+      withPassCycleDecisionDocumentRead(
+        Effect.gen(function* () {
+          const cycleStore = yield* CycleStore
+          yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
+          expect(reads).toBe(3)
+        }),
+      ).pipe(Effect.provideService(CycleStore, store)),
+    )
   })
 })
 

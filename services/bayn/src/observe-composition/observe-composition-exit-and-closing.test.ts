@@ -22,7 +22,7 @@ import {
   prepareNextMutationIntent,
   ensureExecutionCycleClosure,
 } from './execution-cycle'
-import { BrokerRead } from '../broker/alpaca/model'
+import { BrokerRead, mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { CycleState, CycleTerminalReason } from '../cycle/model'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import { attachCycleDecisionStoreEvidence } from '../cycle/store/decision-contract'
@@ -1651,6 +1651,7 @@ test.each(['wide-iex-armed', 'gap-armed', 'timed', 'wide-iex-absent', 'midday-na
     } else if (scenario === 'gap-armed' || scenario === 'timed') {
       expect(result).toMatchObject({
         _tag: 'PostMutationReconciliation',
+        delayMs: mutationConsistencyDelayMs,
         protectionReleaseCycleId: fixture.boundCycle.identity.cycleId,
       })
       expect(calls).toEqual([`${intent.intentId}:armed-target-order`])

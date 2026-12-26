@@ -33,6 +33,7 @@ import {
   readUnfinishedMutationCycles,
   recoverExpiredEntryBeforeReconciliation,
   runRecoveryFirstCyclePass,
+  withPassCycleDecisionDocumentRead,
 } from '../execution-cycle'
 import {
   executionDecisionFinalizationHeadroomMs,
@@ -454,6 +455,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             : 'Idle',
         ).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
       ),
+      withPassCycleDecisionDocumentRead,
       withObservedStage('bayn.execution.cycle-pass'),
     )
     const advance = runRestateAdvanceWithinTimeout(operationPermit, runCycleAdvance, cyclePassTimeoutMs, observeTimeout)

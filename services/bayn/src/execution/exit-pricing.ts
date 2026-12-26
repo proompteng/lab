@@ -589,6 +589,13 @@ export const guardEquityClosingQuote = (
     ...input.quote,
     ingestedAt: normalizeSkewedIngestedAt(input.quote.eventAt, input.quote.ingestedAt, input.observedAt, skewMs),
   }
+  const normalizedTrade: GuardedExitTrade | null =
+    input.trade === undefined || input.trade === null
+      ? null
+      : {
+          ...input.trade,
+          ingestedAt: normalizeSkewedIngestedAt(input.trade.eventAt, input.trade.ingestedAt, input.observedAt, skewMs),
+        }
   return deriveGuardedExitPricing(
     {
       symbol: input.symbol,
@@ -597,7 +604,7 @@ export const guardEquityClosingQuote = (
       quantityAtoms: input.quantityAtoms ?? quantityScale,
       observedAt: input.observedAt,
       quote: normalizedQuote,
-      trade: input.trade ?? null,
+      trade: normalizedTrade,
       ...(input.priorBarCloseMicros === undefined ? {} : { priorBarCloseMicros: input.priorBarCloseMicros }),
       ...(input.minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros: input.minimumSellPriceMicros }),
       ...(input.maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros: input.maximumBuyPriceMicros }),

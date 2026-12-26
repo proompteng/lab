@@ -41,6 +41,7 @@ import {
   readBoundMutationDocument,
   readUnfinishedMutationCycles,
   recoverBoundExecutionContext,
+  withPassCycleDecisionDocumentRead,
   type ExecutionReconciliation,
 } from './contracts'
 
@@ -463,4 +464,4 @@ export const runRecoveryFirstCyclePass = (
       pass = continuation.snapshot
       cycle = continuation.cycle
     }
-  }).pipe(withPassMarketCalendarRead)
+  }).pipe(withPassMarketCalendarRead, withPassCycleDecisionDocumentRead)

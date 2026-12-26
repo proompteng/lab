@@ -184,6 +184,38 @@ export const readBoundMutationDocument = (
     ),
   )
 
+/** Share immutable decision-document reads within a single bounded recovery pass only. */
+export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const store = yield* CycleStore
+    const cached = new Map<string, CycleDecisionDocument>()
+    const cachedStore: typeof store = {
+      ...store,
+      readDecisionDocument: (cycleId) => {
+        const hit = cached.get(cycleId)
+        if (hit !== undefined) return Effect.succeed(Option.some(hit))
+        return store.readDecisionDocument(cycleId).pipe(
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              if (Option.isSome(result)) {
+                cached.set(cycleId, result.value)
+              }
+            }),
+          ),
+        )
+      },
+      bindDecision: (cycleId, document, observedAt, evidence) =>
+        store.bindDecision(cycleId, document, observedAt, evidence).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              cached.delete(cycleId)
+            }),
+          ),
+        ),
+    }
+    return yield* effect.pipe(Effect.provideService(CycleStore, cachedStore))
+  })
+
 export const readExecutionCycleClosure = (
   cycleId: string,
   store: ExecutionCycleClosureStoreShape,

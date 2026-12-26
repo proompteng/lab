@@ -38,7 +38,9 @@ import {
   buildHftOfiGateCandidate,
   evaluateHftOfiGateFromBuckets,
   readHftOfiSymbolBuckets,
+  selectLatestCausalTradeAnchor,
   selectTrailingCompleted5sTradeRange,
+  type CausalTradeAnchor,
   type HftOfiGateEvaluationInput,
   type HftOfiSymbolBuckets,
   type ReadHftOfiBucketsOptions,
@@ -116,6 +118,9 @@ const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<st
 const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
   'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
 )
+const streamingSnapshotLiquidationTradeAnchorsSlot = createInternalSlot<Readonly<Record<string, CausalTradeAnchor>>>(
+  'bayn.marketData.streamingSnapshotLiquidationTradeAnchors',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   ownedSnapshotFlag.has(snapshot)
@@ -134,6 +139,14 @@ export const trailing5sTradeBucketsForSnapshot = (
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
   streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
 
+/**
+ * Read side-channel latest causal trade anchors captured alongside a quote-only `Liquidation`
+ * snapshot. Never alters the snapshot manifest, `snapshot.trades`, or content hashes.
+ */
+export const liquidationTradeAnchorsForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, CausalTradeAnchor>> | undefined => streamingSnapshotLiquidationTradeAnchorsSlot.get(snapshot)
+
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
   snapshot: StrategyMarketSnapshot,
@@ -142,6 +155,39 @@ export const replayWithTrailing5sTradeBuckets = (
   const replay = { ...snapshot }
   streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, buckets)
   return Object.freeze(replay)
+}
+
+const computeLiquidationTradeAnchors = (
+  state: Pick<StreamingProjection, 'hftOfi' | 'rejections' | 'discardedRejectionsThroughMs'>,
+  request: IntradaySnapshotQuery,
+): Readonly<Record<string, CausalTradeAnchor>> | undefined => {
+  if (request.purpose !== IntradaySnapshotPurpose.Liquidation) return undefined
+  const rangeStartMs = Date.parse(request.rangeStartAt)
+  const observedAtMs = Date.parse(request.observedAt)
+  const tradeTopic = request.sourceTopics.trades
+  if ((state.discardedRejectionsThroughMs.get(tradeTopic) ?? Number.NEGATIVE_INFINITY) >= rangeStartMs) {
+    return undefined
+  }
+  const tradePrefix = `${tradeTopic}:`
+  for (const [key, history] of state.rejections) {
+    if (!key.startsWith(tradePrefix)) continue
+    if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs)) {
+      return undefined
+    }
+  }
+  const targetSymbols = [...new Set(request.symbols ?? request.universe)].sort()
+  if (targetSymbols.length === 0) return undefined
+  const rangeStartNanos = intradayInstantNanos(request.rangeStartAt)
+  const anchorsBySymbol: Record<string, CausalTradeAnchor> = {}
+  let hasAny = false
+  for (const symbol of targetSymbols) {
+    const anchor = selectLatestCausalTradeAnchor(state.hftOfi, symbol, request.observedAt, observedAtMs)
+    if (anchor !== undefined && intradayInstantNanos(anchor.eventAt) >= rangeStartNanos) {
+      anchorsBySymbol[symbol] = Object.freeze(anchor)
+      hasAny = true
+    }
+  }
+  return hasAny ? Object.freeze(anchorsBySymbol) : undefined
 }
 
 const computeTrailing5sTradeBuckets = (
@@ -176,6 +222,7 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
   attachments?: {
     readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+    readonly liquidationTradeAnchors?: Readonly<Record<string, CausalTradeAnchor>> | undefined
   },
 ) =>
   Result.gen(function* () {
@@ -195,6 +242,9 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
     }
     if (attachments?.trailing5sTradeBuckets !== undefined) {
       streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    if (attachments?.liquidationTradeAnchors !== undefined) {
+      streamingSnapshotLiquidationTradeAnchorsSlot.attach(snapshot, attachments.liquidationTradeAnchors)
     }
     return freezeEvidence(snapshot)
   })
@@ -343,9 +393,10 @@ export const constructStreamingSnapshot = (
       }
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const liquidationTradeAnchors = computeLiquidationTradeAnchors(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
-      { hftOfiBuckets, trailing5sTradeBuckets },
+      { hftOfiBuckets, trailing5sTradeBuckets, liquidationTradeAnchors },
     )
   })
 
@@ -596,9 +647,10 @@ export const constructSimulatedSnapshot = (
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const liquidationTradeAnchors = computeLiquidationTradeAnchors(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
-      { trailing5sTradeBuckets },
+      { trailing5sTradeBuckets, liquidationTradeAnchors },
     )
   })
 
