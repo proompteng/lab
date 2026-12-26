@@ -420,3 +420,22 @@ test('the future opening price cannot resize an order, choose another leg or rel
   const basket = (price: number) => replayRollingXenon({ ...atPrice(price), equity: 49000 }, 'rolling', 'bars').trades
   expect(basket(101)).toEqual(basket(100.45).slice(1))
 })
+
+test('short funding reserves the higher planned price and fails closed if actual collateral exceeds cash', () => {
+  const replay = (improve: number) => {
+    const plan = planWindows({
+      ...session,
+      equityMicros: '93005280000',
+      bars: session.bars.map((b) => {
+        const price = 200 - b.open + (b.minute === 47 ? improve : 0)
+        return { ...b, open: price, high: price, low: price, close: price }
+      }),
+    })
+    return replayRollingXenon({ ...plan, windows: [plan.windows[0]!] }, 'rolling', 'bars')
+  }
+  const result = replay(0)
+  expect(result.trades.map((t) => t.requested)).toEqual([361, 261])
+  expect(result.trades.reduce((sum, t) => sum + 1.5 * 99.55 * t.requested, 0)).toBeLessThanOrEqual(93005.28)
+  expect(result.netUsd).not.toBeNull()
+  expect(replay(0.25)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { 'insufficient-collateral': 1 } })
+})

@@ -192,7 +192,8 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
     }).admitted
   )
     return 'adverse-grace'
-  return { limit: Number(limit) / 1e6, quote, anchorAt }
+  const pendingPrice = Math.max(reference, Number(anchor) / 1e6, Number(limit) / 1e6)
+  return { limit: Number(limit) / 1e6, pendingPrice, quote, anchorAt }
 }
 
 type Entry = Exclude<ReturnType<typeof entry>, string>
@@ -319,10 +320,10 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           skip(order)
           continue
         }
-        const { limit } = order
-        const collateral = limit * (long ? 1 : portfolioShortCollateralBps / 10000)
+        const { limit, pendingPrice } = order
+        const collateral = pendingPrice * (long ? 1 : portfolioShortCollateralBps / 10000)
         const requested = Math.floor(
-          Math.min(notionalUsd / limit, cash / collateral, riskLeft / Math.abs(limit - stopLimit)),
+          Math.min(notionalUsd / pendingPrice, cash / collateral, riskLeft / Math.abs(limit - stopLimit)),
         )
         if (requested < 1) {
           skip('funding')
@@ -335,7 +336,7 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
             symbol,
             side,
             plannedQuantityAtoms: BigInt(requested) * quantityScale,
-            plannedNotionalMicros: usdToMicros(requested * limit),
+            plannedNotionalMicros: usdToMicros(requested * pendingPrice),
             prior1mVolumeShares: BigInt(Math.floor(plan.tape.get(symbol)!.get(minute)!.volume)),
             displayedBidQuantityAtoms: BigInt(Math.floor(plan.book.get(minute + '/' + symbol)![3][4])) * quantityScale,
             tightFreshQuoteConfirmed: true,
@@ -345,13 +346,13 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           skip('short-liquidity')
           continue
         }
-        pending.push({ signal, order, requested, collateral, cluster })
+        pending.push({ signal, order, requested, cluster })
         cash -= requested * collateral
         riskLeft -= requested * Math.abs(limit - stopLimit)
         reserved.set(cluster, count + 1)
         if (mode !== 'bars' || schedule === 'one-per-window') break
       }
-      for (const { signal, order, requested, collateral, cluster } of pending) {
+      for (const { signal, order, requested, cluster } of pending) {
         const { symbol, side, stop, stopLimit } = signal
         const long = side === 'LONG'
         const { limit } = order
@@ -376,6 +377,12 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           incomplete = true
           break
         }
+        const funded = shares * price * (long ? 1 : portfolioShortCollateralBps / 10000)
+        if (funded > buyingPower) {
+          skip('insufficient-collateral')
+          incomplete = true
+          break
+        }
         const exit = mark(plan, signal, entryMinute, fill.unwind, mode)
         if (exit === null) {
           skip('unpriced')
@@ -385,7 +392,7 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
         if (exit.stopped) stoppedSides.add(symbol + side)
         filled.add(symbol)
         clusters.set(cluster, (clusters.get(cluster) ?? 0) + 1)
-        buyingPower -= shares * collateral
+        buyingPower -= funded
         availableRisk -= shares * Math.abs(limit - stopLimit)
         lastExit = Math.max(lastExit, exit.exitMinute)
         firstExit = Math.min(firstExit, exit.exitMinute)
