@@ -4318,10 +4318,12 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     for (const [index, color] of colors.entries()) {
       const button = buttons.nth(index)
       const light = button.locator(':scope > span')
+      await expect(button).toHaveCSS('cursor', 'default')
       await expect(light).toHaveCSS('background-color', color)
+      await expect(light).toHaveCSS('background-image', /linear-gradient/)
       await expect(light).toHaveCSS('width', '14px')
       await expect(light).toHaveCSS('height', '14px')
-      await expect(light.locator(':scope > span')).toHaveCSS('opacity', '0')
+      await expect(light.locator('svg')).toHaveCSS('opacity', '0')
       const target = await button.boundingBox()
       if (!target) throw new Error(`${app} window control is missing`)
       expect(target.width).toBeGreaterThanOrEqual(24)
@@ -4337,7 +4339,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-idle.png`) })
     await controls.getByRole('button', { name: `Minimize ${app}` }).hover()
     for (const button of await buttons.all()) {
-      await expect(button.locator(':scope > span > span')).toHaveCSS('opacity', '1')
+      await expect(button.locator('svg')).toHaveCSS('opacity', '1')
     }
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-hover.png`) })
     await controls.getByRole('button', { name: `Maximize ${app}` }).click()
@@ -4361,6 +4363,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
       .evaluateAll((elements) => elements.map((light) => getComputedStyle(light).backgroundColor))
     expect(new Set(inactiveColors).size).toBe(1)
     expect(colors).not.toContain(inactiveColors[0])
+    await expect(buttons.first().locator(':scope > span')).toHaveCSS('background-image', 'none')
     await exactButton(dock, `Open ${app}`).click()
     await controls.getByRole('button', { name: `Close ${app}` }).press('Enter')
     await expect(frame).toHaveCount(0)
@@ -4549,6 +4552,8 @@ test('keeps Dock tooltips above magnified artwork, centers idle icons, and stays
   const expectWithinViewport = async (button: Locator) => {
     const tooltip = button.locator('[role="tooltip"]')
     await expect(tooltip).toHaveCSS('opacity', '1')
+    await expect(tooltip).toBeInViewport({ ratio: 0.99 })
+    await expect(button.locator('img')).toBeInViewport({ ratio: 0.99 })
     const bounds = await tooltip.boundingBox()
     if (!bounds) throw new Error('Dock tooltip is missing')
     expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -4605,6 +4610,7 @@ test('keeps a wide focused Dock tooltip within the viewport while neighbouring i
   await expect.poll(async () => (await code.locator('img').boundingBox())?.width ?? 0).toBeGreaterThan(70)
   await expect(finder).toBeFocused()
   await expect(tooltip).toHaveCSS('opacity', '1')
+  await expect(tooltip).toBeInViewport({ ratio: 0.99 })
   const bounds = await tooltip.boundingBox()
   if (!bounds) throw new Error('Focused Dock tooltip is missing')
   expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -9696,6 +9702,7 @@ for (const width of [320, 390, 430]) {
           page.locator('[data-tengri-dock-container]').evaluate((element) => element.getBoundingClientRect().height),
         )
         .toBe(0)
+      await expect(page.locator('[data-tengri-dock]')).toBeHidden()
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
         .toBeLessThanOrEqual(1)
@@ -9711,6 +9718,7 @@ for (const width of [320, 390, 430]) {
         .poll(() => page.locator('main.tengri-theme').evaluate((element) => element.getBoundingClientRect().height))
         .toBe(844)
       await expect(composer).toHaveValue('Keep this unsent phone draft')
+      await expect(desktopDock(page)).toBeVisible()
       await composer.blur()
       await exactButton(chat, 'Show conversations').tap()
       const sidebar = chat.getByTestId('agent-conversation-sidebar')

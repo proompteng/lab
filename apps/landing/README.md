@@ -267,9 +267,9 @@ The chat sidebar has its own surface and becomes a dismissible drawer in narrow 
 when a file opens and closing the last file returns focus to chat without focusing the composer.
 See [browser architecture and research](../../docs/tengri/browser.md).
 
-Desktop, setup, and confirmation windows share their traffic-light controls: 14 px flat circles with 23 px between centers,
-with colors and rounded hover glyphs matched to native macOS screenshots. Each retains a separate 24 px hit target.
-Available actions show symbols on hover or keyboard focus; unavailable actions are gray and disabled.
+Desktop, setup, and confirmation windows share 14 px traffic lights with 23 px between centers. Each light has a
+subtle gradient, a vector symbol and a separate 24 px hit target. Available actions show symbols on hover or
+keyboard focus. Touch and forced-color displays keep the symbols visible. Unavailable actions are gray and disabled.
 Closing a confirmation cancels it, and its controls stay
 disabled while the confirmed operation runs.
 
@@ -279,7 +279,9 @@ updates its own leaf component. Minimized windows retain their application sessi
 corresponding Dock icon. Reduced-motion preferences update while the desktop is open.
 
 Dock magnification reserves space between icons and expands its translucent surface with transforms, using cached
-geometry and limiting expansion at narrow viewport edges. Activating a window returns keyboard focus to its last
+geometry and limiting expansion at narrow viewport edges. The rounded clip applies to the glass itself so raised
+icons and labels stay visible in narrow previews. When the keyboard leaves too little space for the Dock, the
+desktop hides it until it fits again. Activating a window returns keyboard focus to its last
 control; Terminal is ready for typing when opened. Minimize preserves the window's zoom state and normal bounds.
 Maximized windows fill the desktop below the menu bar with square corners and no margins. The Dock hides until the
 pointer reaches the bottom edge or a Dock control receives keyboard focus. Normal windows remain above the Dock.
