@@ -445,6 +445,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             DecisionReadinessReason.ArchiveWatermark,
             DecisionReadinessReason.LookbackWarmup,
             DecisionReadinessReason.SignalWindowObserved,
+            DecisionReadinessReason.DecisionPending,
           ].includes(result.readiness.reason) &&
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&
