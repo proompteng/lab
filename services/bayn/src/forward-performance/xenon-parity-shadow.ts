@@ -9,6 +9,11 @@ import {
   xenonDirectionalWinnerHoldPolicyHash,
 } from '../jev/exit-economics'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
+import {
+  defaultSessionReentryPolicyHash,
+  evaluateSessionReentryGate,
+  type SessionClosedRoundTrip,
+} from '../jev/session-reentry-policy'
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import {
   defaultV59RollingOpportunityGatePolicy,
@@ -175,6 +180,20 @@ export interface XenonParityLegComparison {
   readonly exitParityShortfallMicros: string | null
 }
 
+export interface XenonV59ReentryParity {
+  readonly policyHash: string
+  readonly reentryBlockedCount: number
+  readonly reentryBlockedByReason: Readonly<Record<string, number>>
+  readonly coverageGaps: readonly string[]
+  readonly trajectoryLegCount: number
+  readonly trajectoryGrossPnlMicros: string
+  readonly trajectoryFeesMicros: string
+  readonly trajectoryNetPnlMicros: string
+  readonly trajectoryNotionalMicros: string
+  readonly vsApprovedNetPnlMicros: string
+  readonly trajectoryLegs: readonly XenonTheoreticalLeg[]
+}
+
 export interface XenonV59ApprovalParity {
   readonly sessionClassification:
     | 'MEASURED_ACTIVE'
@@ -218,6 +237,7 @@ export interface XenonV59ApprovalParity {
   readonly v59GatedTrajectoryNotionalMicros: string
   readonly v59GatedTrajectoryVsDeterministicNetPnlMicros: string
   readonly v59GatedTrajectoryLegs: readonly XenonTheoreticalLeg[]
+  readonly v59ReentryParity?: XenonV59ReentryParity
 }
 
 export interface XenonParityShadowReceipt {
@@ -267,6 +287,7 @@ export interface XenonShadowChallengerReceipt {
     | 'xenon-v59-jev-approved-parity'
     | 'xenon-v59-jev-approved-causal-control'
     | 'xenon-v59-jev-winner-hold-shadow'
+    | 'xenon-v59-jev-reentry-gated-parity'
   readonly strategyName: 'xenon-intraday-core'
   readonly protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
   readonly sessionDate: string
@@ -652,7 +673,11 @@ interface TrajectoryParams {
   readonly feeBpsPerSide: number
   readonly rollingEntries: boolean
   readonly sessionDateForRegulatoryFees: string | null
-  readonly admitEnterOrder?: (order: XenonPlannedEnterOrder, signalMinute: number) => AdmissionDecision
+  readonly admitEnterOrder?: (
+    order: XenonPlannedEnterOrder,
+    signalMinute: number,
+    closedLegsForSymbol: readonly XenonTheoreticalLeg[],
+  ) => AdmissionDecision
   readonly causalNextOpenMaxHold?: boolean
   readonly winnerHoldExtension?: boolean
   readonly rollingOpportunityGatePolicy?: V59RollingOpportunityGatePolicy
@@ -730,6 +755,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   const openPositions = new Map<string, ActiveSimPosition>()
   const pendingEntries: PendingSimEntry[] = []
   const theoreticalLegs: XenonTheoreticalLeg[] = []
+  const closedLegsBySymbol = new Map<string, XenonTheoreticalLeg[]>()
+  const recordClosedLeg = (leg: XenonTheoreticalLeg): void => {
+    theoreticalLegs.push(leg)
+    const list = closedLegsBySymbol.get(leg.symbol)
+    if (list === undefined) closedLegsBySymbol.set(leg.symbol, [leg])
+    else list.push(leg)
+  }
   const coverageGaps: string[] = []
   let extendedLegCount = 0
   if (!hasValidPriorHistory(input.priorHistory, symbols)) {
@@ -825,7 +857,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
               sessionDateForRegulatoryFees,
             )
             if (Result.isFailure(closed)) return Result.fail(closed.failure)
-            theoreticalLegs.push(closed.success)
+            recordClosedLeg(closed.success)
             openPositions.delete(symbol)
           }
         }
@@ -880,7 +912,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           sessionDateForRegulatoryFees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
-        theoreticalLegs.push(closed.success)
+        recordClosedLeg(closed.success)
         openPositions.delete(symbol)
         continue
       }
@@ -897,7 +929,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           sessionDateForRegulatoryFees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
-        theoreticalLegs.push(closed.success)
+        recordClosedLeg(closed.success)
         openPositions.delete(symbol)
         continue
       }
@@ -955,7 +987,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           sessionDateForRegulatoryFees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
-        theoreticalLegs.push(closed.success)
+        recordClosedLeg(closed.success)
         openPositions.delete(symbol)
       }
     }
@@ -1090,7 +1122,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           sessionDateForRegulatoryFees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
-        theoreticalLegs.push(closed.success)
+        recordClosedLeg(closed.success)
         openPositions.delete(order.symbol)
         continue
       }
@@ -1100,7 +1132,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const signalPriceMicros = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
 
       if (admitEnterOrder !== undefined) {
-        const decision = admitEnterOrder(order, m)
+        const decision = admitEnterOrder(order, m, closedLegsBySymbol.get(order.symbol) ?? [])
         if (!decision.admit) continue
         if (decision.entryMinute !== undefined && decision.entryMinute > m + 1) {
           if (decision.entryMinute < flattenMinute) {
@@ -1173,7 +1205,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         sessionDateForRegulatoryFees,
       )
       if (Result.isFailure(closed)) return Result.fail(closed.failure)
-      theoreticalLegs.push(closed.success)
+      recordClosedLeg(closed.success)
     } else {
       coverageGaps.push(`UNCLOSED_POSITION:${symbol}`)
     }
@@ -1541,6 +1573,100 @@ export const simulateXenonParityShadow = (
     const gatedNet = sim2.success.netPnlMicros
     const gatedNotional = gatedLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
 
+    const reentryConsumedEvalIds = new Set<string>()
+    const v59ReentryGatedCoverageGaps: string[] = []
+    let reentryBlockedCount = 0
+    const reentryBlockedByReasonBig = new Map<string, number>()
+    const sim3 = runXenonCausalTrajectory({
+      input,
+      symbols,
+      equityUsd,
+      feeBpsPerSide,
+      rollingEntries,
+      sessionDateForRegulatoryFees,
+      admitEnterOrder: (order, signalMinute, closedLegsForSymbol) => {
+        const closedRoundTrips: readonly SessionClosedRoundTrip[] = closedLegsForSymbol.map((leg) => ({
+          symbol: leg.symbol,
+          side: leg.side,
+          netPnlMicros: leg.netPnlMicros,
+          closedMinute: leg.exitMinute,
+        }))
+        const gate = evaluateSessionReentryGate({
+          symbol: order.symbol,
+          side: order.side,
+          evaluatedMinute: signalMinute,
+          closedRoundTrips,
+        })
+        if (!gate.admitted) {
+          if (gate.reason === 'NON_CAUSAL_PRIOR_CLOSE' || gate.reason === 'INVALID_REENTRY_INPUT') {
+            v59ReentryGatedCoverageGaps.push(
+              `GATED_REENTRY_${gate.reason}:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`,
+            )
+            return { admit: false }
+          }
+          reentryBlockedCount += 1
+          const reason = gate.reason ?? 'REENTRY_BLOCKED'
+          reentryBlockedByReasonBig.set(reason, (reentryBlockedByReasonBig.get(reason) ?? 0) + 1)
+          return { admit: false }
+        }
+        const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
+        const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
+        const terminal = matchJevEvaluations(
+          evaluationsByKey,
+          order.symbol,
+          order.side,
+          order.tag,
+          signalMinute,
+          reentryConsumedEvalIds,
+          v59ReentryGatedCoverageGaps,
+        )
+        if (terminal === null) {
+          if (!isSim1Candidate) {
+            v59ReentryGatedCoverageGaps.push(
+              `GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`,
+            )
+          }
+          return { admit: false }
+        }
+        if (!terminal.ev.usable) {
+          if (!isSim1Candidate) {
+            v59ReentryGatedCoverageGaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
+          }
+          return { admit: false }
+        }
+        if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
+        const entryMinute = Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS)
+        if (entryMinute >= flattenMinute) {
+          v59ReentryGatedCoverageGaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
+          return { admit: false }
+        }
+        return { admit: true, entryMinute }
+      },
+    })
+    if (Result.isFailure(sim3)) return Result.fail(sim3.failure)
+    v59ReentryGatedCoverageGaps.push(...sim3.success.coverageGaps)
+    const dedupedReentryGaps = [...new Set(v59ReentryGatedCoverageGaps)].sort()
+    const reentryLegs = sim3.success.legs
+    const reentryGross = reentryLegs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
+    const reentryFees = reentryLegs.reduce((sum, leg) => sum + BigInt(leg.feesMicros), 0n)
+    const reentryNet = sim3.success.netPnlMicros
+    const reentryNotional = reentryLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
+    const v59ReentryParity: XenonV59ReentryParity = {
+      policyHash: defaultSessionReentryPolicyHash,
+      reentryBlockedCount,
+      reentryBlockedByReason: Object.fromEntries(
+        [...reentryBlockedByReasonBig.entries()].toSorted(([a], [b]) => compareCodePoint(a, b)),
+      ),
+      coverageGaps: dedupedReentryGaps,
+      trajectoryLegCount: reentryLegs.length,
+      trajectoryGrossPnlMicros: reentryGross.toString(),
+      trajectoryFeesMicros: reentryFees.toString(),
+      trajectoryNetPnlMicros: reentryNet.toString(),
+      trajectoryNotionalMicros: reentryNotional.toString(),
+      vsApprovedNetPnlMicros: (reentryNet - gatedNet).toString(),
+      trajectoryLegs: reentryLegs,
+    }
+
     const unconsumed = timedEvaluations
       .filter((entry) => !consumedEvalIds.has(entry.ev.id))
       .toSorted(
@@ -1642,6 +1768,7 @@ export const simulateXenonParityShadow = (
       v59GatedTrajectoryNotionalMicros: gatedNotional.toString(),
       v59GatedTrajectoryVsDeterministicNetPnlMicros: (gatedNet - theoreticalNet).toString(),
       v59GatedTrajectoryLegs: gatedLegs,
+      v59ReentryParity,
     }
   }
 
@@ -1832,33 +1959,32 @@ export const xenonParityToShadowChallengerReceipt = (
   return Result.succeed({ ...material, contentHash: hashed.success })
 }
 
-export const xenonV59ApprovedToShadowChallengerReceipt = (
-  receipt: XenonParityShadowReceipt,
-): Result.Result<XenonShadowChallengerReceipt, XenonParityError> => {
-  const approval = receipt.v59ApprovalParity
-  const incomplete =
-    receipt.status === 'INCOMPLETE' ||
-    approval === null ||
-    approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
-    approval.preFilterBlockedCount > 0 ||
-    approval.v59GatedCoverageGaps.length > 0
-
-  if (incomplete || approval === null) {
+const buildV59ChallengerReceipt = (input: {
+  readonly challengerId: 'xenon-v59-jev-approved-parity' | 'xenon-v59-jev-reentry-gated-parity'
+  readonly sessionDate: string
+  readonly incomplete: boolean
+  readonly legs: readonly XenonTheoreticalLeg[]
+  readonly grossPnlMicros: string
+  readonly feesMicros: string
+  readonly netPnlMicros: string
+  readonly tradedNotionalMicros: string
+}): Result.Result<XenonShadowChallengerReceipt, XenonParityError> => {
+  if (input.incomplete) {
     const material = {
       schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
       mode: 'shadow' as const,
       grantsLiveCapitalAuthority: false as const,
-      challengerId: 'xenon-v59-jev-approved-parity' as const,
+      challengerId: input.challengerId,
       strategyName: 'xenon-intraday-core' as const,
       protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
-      sessionDate: receipt.sessionDate,
+      sessionDate: input.sessionDate,
       status: 'INCOMPLETE' as const,
-      entries: approval?.v59GatedTrajectoryLegCount ?? 0,
-      fills: (approval?.v59GatedTrajectoryLegCount ?? 0) * 2,
+      entries: input.legs.length,
+      fills: input.legs.length * 2,
       grossPnlMicros: null,
-      feesMicros: approval?.v59GatedTrajectoryFeesMicros ?? '0',
+      feesMicros: input.feesMicros,
       netPnlMicros: null,
-      tradedNotionalMicros: approval?.v59GatedTrajectoryNotionalMicros ?? '0',
+      tradedNotionalMicros: input.tradedNotionalMicros,
       entryFillRate: null,
       entryVsSignalMedianBps: null,
       entryVsReferenceMedianBps: null,
@@ -1870,21 +1996,20 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
     }
     const hashed = canonicalHashV1Result(material)
     if (Result.isFailure(hashed)) {
-      return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 approved challenger receipt' })
+      return Result.fail({ _tag: 'XenonParityError', message: `Failed to hash ${input.challengerId} receipt` })
     }
     return Result.succeed({ ...material, contentHash: hashed.success })
   }
 
-  const gatedLegs = approval.v59GatedTrajectoryLegs
-  if (gatedLegs.length === 0) {
+  if (input.legs.length === 0) {
     const material = {
       schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
       mode: 'shadow' as const,
       grantsLiveCapitalAuthority: false as const,
-      challengerId: 'xenon-v59-jev-approved-parity' as const,
+      challengerId: input.challengerId,
       strategyName: 'xenon-intraday-core' as const,
       protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
-      sessionDate: receipt.sessionDate,
+      sessionDate: input.sessionDate,
       status: 'NO_FILLS' as const,
       entries: 0,
       fills: 0,
@@ -1903,28 +2028,28 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
     }
     const hashed = canonicalHashV1Result(material)
     if (Result.isFailure(hashed)) {
-      return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 approved challenger receipt' })
+      return Result.fail({ _tag: 'XenonParityError', message: `Failed to hash ${input.challengerId} receipt` })
     }
     return Result.succeed({ ...material, contentHash: hashed.success })
   }
 
-  const signalSlippages = gatedLegs.flatMap((leg) => (leg.entryVsSignalBps === null ? [] : [leg.entryVsSignalBps]))
-  const roundTripSlippages = gatedLegs.flatMap((leg) => (leg.roundTripBps === null ? [] : [leg.roundTripBps]))
+  const signalSlippages = input.legs.flatMap((leg) => (leg.entryVsSignalBps === null ? [] : [leg.entryVsSignalBps]))
+  const roundTripSlippages = input.legs.flatMap((leg) => (leg.roundTripBps === null ? [] : [leg.roundTripBps]))
   const material = {
     schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
-    challengerId: 'xenon-v59-jev-approved-parity' as const,
+    challengerId: input.challengerId,
     strategyName: 'xenon-intraday-core' as const,
     protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
-    sessionDate: receipt.sessionDate,
+    sessionDate: input.sessionDate,
     status: 'MEASURED' as const,
-    entries: gatedLegs.length,
-    fills: gatedLegs.length * 2,
-    grossPnlMicros: approval.v59GatedTrajectoryGrossPnlMicros,
-    feesMicros: approval.v59GatedTrajectoryFeesMicros,
-    netPnlMicros: approval.v59GatedTrajectoryNetPnlMicros,
-    tradedNotionalMicros: approval.v59GatedTrajectoryNotionalMicros,
+    entries: input.legs.length,
+    fills: input.legs.length * 2,
+    grossPnlMicros: input.grossPnlMicros,
+    feesMicros: input.feesMicros,
+    netPnlMicros: input.netPnlMicros,
+    tradedNotionalMicros: input.tradedNotionalMicros,
     // Minute bars establish a mark. They do not establish a filled order.
     entryFillRate: null,
     entryVsSignalMedianBps: medianOrNull(signalSlippages),
@@ -1937,9 +2062,55 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
   }
   const hashed = canonicalHashV1Result(material)
   if (Result.isFailure(hashed)) {
-    return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 approved challenger receipt' })
+    return Result.fail({ _tag: 'XenonParityError', message: `Failed to hash ${input.challengerId} receipt` })
   }
   return Result.succeed({ ...material, contentHash: hashed.success })
+}
+
+export const xenonV59ApprovedToShadowChallengerReceipt = (
+  receipt: XenonParityShadowReceipt,
+): Result.Result<XenonShadowChallengerReceipt, XenonParityError> => {
+  const approval = receipt.v59ApprovalParity
+  const incomplete =
+    receipt.status === 'INCOMPLETE' ||
+    approval === null ||
+    approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
+    approval.preFilterBlockedCount > 0 ||
+    approval.v59GatedCoverageGaps.length > 0
+  return buildV59ChallengerReceipt({
+    challengerId: 'xenon-v59-jev-approved-parity',
+    sessionDate: receipt.sessionDate,
+    incomplete,
+    legs: approval?.v59GatedTrajectoryLegs ?? [],
+    grossPnlMicros: approval?.v59GatedTrajectoryGrossPnlMicros ?? '0',
+    feesMicros: approval?.v59GatedTrajectoryFeesMicros ?? '0',
+    netPnlMicros: approval?.v59GatedTrajectoryNetPnlMicros ?? '0',
+    tradedNotionalMicros: approval?.v59GatedTrajectoryNotionalMicros ?? '0',
+  })
+}
+
+export const xenonV59ReentryGatedToShadowChallengerReceipt = (
+  receipt: XenonParityShadowReceipt,
+): Result.Result<XenonShadowChallengerReceipt, XenonParityError> => {
+  const approval = receipt.v59ApprovalParity
+  const reentry = approval?.v59ReentryParity
+  const incomplete =
+    receipt.status === 'INCOMPLETE' ||
+    approval === null ||
+    reentry === undefined ||
+    approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
+    approval.preFilterBlockedCount > 0 ||
+    reentry.coverageGaps.length > 0
+  return buildV59ChallengerReceipt({
+    challengerId: 'xenon-v59-jev-reentry-gated-parity',
+    sessionDate: receipt.sessionDate,
+    incomplete,
+    legs: reentry?.trajectoryLegs ?? [],
+    grossPnlMicros: reentry?.trajectoryGrossPnlMicros ?? '0',
+    feesMicros: reentry?.trajectoryFeesMicros ?? '0',
+    netPnlMicros: reentry?.trajectoryNetPnlMicros ?? '0',
+    tradedNotionalMicros: reentry?.trajectoryNotionalMicros ?? '0',
+  })
 }
 
 export interface XenonV59WinnerHoldShadowResult {

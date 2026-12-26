@@ -1,0 +1,298 @@
+import { Result, Schema } from 'effect'
+
+import { compareCodePoint } from '../compare'
+import { type Fill, OrderSide } from '../execution/contracts'
+import { canonicalHashV1Result } from '../hash'
+import { compareIntradayInstants } from '../market-data/intraday/time'
+import { quantityScale } from '../quantity'
+import {
+  NonNegativeIntegerSchema,
+  PositiveIntegerSchema,
+  SignedMicrosSchema,
+  SymbolSchema,
+  UtcSourceTimestampSchema,
+} from '../schemas'
+import { accountTradingDate } from '../time'
+import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
+
+export const SESSION_REENTRY_POLICY_SCHEMA_VERSION = 'bayn.jev-session-reentry-policy.v1' as const
+
+export type SessionReentrySide = 'LONG' | 'SHORT'
+
+export type SessionReentryRejectionReason =
+  | 'MAX_SYMBOL_ROUND_TRIPS_REACHED'
+  | 'PRIOR_CLOSE_NON_POSITIVE'
+  | 'OPPOSITE_SIDE_REENTRY_BLOCKED'
+  | 'NON_CAUSAL_PRIOR_CLOSE'
+  | 'INVALID_REENTRY_INPUT'
+
+export interface SessionReentryError {
+  readonly _tag: 'SessionReentryError'
+  readonly message: string
+}
+
+export const SessionReentryPolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal(SESSION_REENTRY_POLICY_SCHEMA_VERSION),
+  maxClosedRoundTripsPerSymbol: PositiveIntegerSchema,
+  requirePriorCloseNetPositive: Schema.Boolean,
+  requireSameSideAfterClose: Schema.Boolean,
+  ignoreZeroFillTerminalOrders: Schema.Literal(true),
+})
+export type SessionReentryPolicy = typeof SessionReentryPolicySchema.Type
+
+/**
+ * Empirically verified post-exit reentry policy (`POST_WIN_SAME_ONLY_AND_MAX_2`):
+ * after a symbol closes a flat-to-flat round trip in the current ET session, admit
+ * a subsequent entry on that symbol only when:
+ * 1. fewer than 2 round trips have closed on that symbol in the session,
+ * 2. the most recent closed round trip was strictly net-profitable (`> 0n` micros), and
+ * 3. the new entry is on the same side as that most recent closed round trip.
+ *
+ * Zero-fill canceled/expired orders never open or close a round trip; partial fills
+ * accumulate until signed position returns strictly to `0n`.
+ */
+export const defaultSessionReentryPolicy: SessionReentryPolicy = Object.freeze({
+  schemaVersion: SESSION_REENTRY_POLICY_SCHEMA_VERSION,
+  maxClosedRoundTripsPerSymbol: 2,
+  requirePriorCloseNetPositive: true,
+  requireSameSideAfterClose: true,
+  ignoreZeroFillTerminalOrders: true,
+})
+
+const computedPolicyHash = canonicalHashV1Result(defaultSessionReentryPolicy)
+if (Result.isFailure(computedPolicyHash)) {
+  throw new Error('Failed to compute canonical session reentry policy hash')
+}
+export const defaultSessionReentryPolicyHash: string = computedPolicyHash.success
+
+export const SessionClosedRoundTripSchema = Schema.Struct({
+  symbol: SymbolSchema,
+  side: Schema.Literals(['LONG', 'SHORT']),
+  netPnlMicros: SignedMicrosSchema,
+  closedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  closedMinute: Schema.optionalKey(NonNegativeIntegerSchema),
+})
+export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
+
+export interface SessionReentryGateDecision {
+  readonly admitted: boolean
+  readonly reason: SessionReentryRejectionReason | null
+  readonly closedRoundTripCount: number
+  readonly lastClosedSide: SessionReentrySide | null
+  readonly lastClosedNetPnlMicros: string | null
+}
+
+const CASH_DENOMINATOR = quantityScale * 1_000n
+const SIGNED_INT_PATTERN = /^-?(?:0|[1-9][0-9]*)$/
+
+const parseBigIntStrict = (value: string): bigint | null => {
+  if (!SIGNED_INT_PATTERN.test(value)) return null
+  try {
+    return BigInt(value)
+  } catch {
+    return null
+  }
+}
+
+const fail = (message: string): Result.Result<never, SessionReentryError> =>
+  Result.fail({ _tag: 'SessionReentryError', message })
+
+/**
+ * Derive completed flat-to-flat round trips per symbol from reconciled broker fills
+ * during `sessionDate` (optionally capped strictly before `asOf` for causal evaluation).
+ *
+ * Each fill's notional is rounded half-up to micros before summing signed cashflows
+ * (matching `accounting/domain.ts` and `tools/multi-account-daily-sleeves/reentry.ts`).
+ * Partial fills accumulate until net position returns strictly to `0n`; still-open
+ * positions and zero-quantity records are not emitted. A fill sequence that flips
+ * directly across zero or repeats a `fillId` fails closed.
+ */
+export const deriveSessionClosedRoundTrips = (input: {
+  readonly fills: readonly Fill[]
+  readonly sessionDate: string
+  readonly asOf?: string
+}): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+  const seenFillIds = new Set<string>()
+  const fillsBySymbol = new Map<string, Fill[]>()
+
+  for (const fill of input.fills) {
+    if (seenFillIds.has(fill.fillId)) {
+      return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
+    }
+    seenFillIds.add(fill.fillId)
+
+    const qty = parseBigIntStrict(fill.quantityAtoms)
+    const price = parseBigIntStrict(fill.priceAtoms)
+    const fee = parseBigIntStrict(fill.feeMicros)
+    if (qty === null || price === null || fee === null || qty < 0n || price <= 0n || fee < 0n) {
+      return fail(`Invalid fill numeric fields for fillId: ${fill.fillId}`)
+    }
+    if (qty === 0n) continue
+    if (accountTradingDate(fill.occurredAt) !== input.sessionDate) continue
+    if (input.asOf !== undefined && compareIntradayInstants(fill.occurredAt, input.asOf) >= 0) continue
+
+    const list = fillsBySymbol.get(fill.symbol)
+    if (list === undefined) fillsBySymbol.set(fill.symbol, [fill])
+    else list.push(fill)
+  }
+
+  const closedTrips: SessionClosedRoundTrip[] = []
+  const orderedSymbols = [...fillsBySymbol.keys()].toSorted(compareCodePoint)
+
+  for (const symbol of orderedSymbols) {
+    const symbolFills = fillsBySymbol.get(symbol)!
+    symbolFills.sort((left, right) => {
+      const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
+      return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
+    })
+
+    let positionAtoms = 0n
+    let openingSide: SessionReentrySide | null = null
+    let netCashMicros = 0n
+
+    for (const fill of symbolFills) {
+      const qty = BigInt(fill.quantityAtoms)
+      const price = BigInt(fill.priceAtoms)
+      const fee = BigInt(fill.feeMicros)
+      const notional = roundUnsignedHalfUp(qty * price, CASH_DENOMINATOR)
+      if (Result.isFailure(notional)) {
+        return fail(`Failed to round fill notional for fillId: ${fill.fillId}`)
+      }
+      const isBuy = fill.side === OrderSide.Buy
+      const signedQty = isBuy ? qty : -qty
+      const signedCash = (isBuy ? -notional.success : notional.success) - fee
+
+      if (positionAtoms === 0n) {
+        openingSide = isBuy ? 'LONG' : 'SHORT'
+        positionAtoms = signedQty
+        netCashMicros = signedCash
+        continue
+      }
+
+      const nextPosition = positionAtoms + signedQty
+      if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
+        return fail(`Fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
+      }
+
+      positionAtoms = nextPosition
+      netCashMicros += signedCash
+
+      if (positionAtoms === 0n) {
+        if (openingSide === null) {
+          return fail(`Missing opening side when closing position for ${symbol}`)
+        }
+        closedTrips.push({
+          symbol,
+          side: openingSide,
+          netPnlMicros: netCashMicros.toString(),
+          closedAt: fill.occurredAt,
+        })
+        openingSide = null
+        netCashMicros = 0n
+      }
+    }
+  }
+
+  return Result.succeed(closedTrips)
+}
+
+const rejectDecision = (
+  reason: SessionReentryRejectionReason,
+  closedRoundTripCount: number,
+  lastClosedSide: SessionReentrySide | null,
+  lastClosedNetPnlMicros: string | null,
+): SessionReentryGateDecision => ({
+  admitted: false,
+  reason,
+  closedRoundTripCount,
+  lastClosedSide,
+  lastClosedNetPnlMicros,
+})
+
+/**
+ * Pure, fail-closed gate evaluating whether a new entry on `(symbol, side)` is admitted
+ * given prior closed round trips in the current session.
+ *
+ * When `evaluatedAt` is supplied, every prior close for `symbol` must satisfy
+ * `closedAt < evaluatedAt`. When `evaluatedMinute` is supplied, every prior close for
+ * `symbol` must satisfy `closedMinute <= evaluatedMinute` (in Xenon bar replay, exits
+ * at minute `m` settle before new entries at minute `m`).
+ */
+export const evaluateSessionReentryGate = (input: {
+  readonly symbol: string
+  readonly side: SessionReentrySide
+  readonly evaluatedAt?: string
+  readonly evaluatedMinute?: number
+  readonly closedRoundTrips: readonly SessionClosedRoundTrip[]
+  readonly policy?: SessionReentryPolicy
+}): SessionReentryGateDecision => {
+  const policy = input.policy ?? defaultSessionReentryPolicy
+  if (!Number.isInteger(policy.maxClosedRoundTripsPerSymbol) || policy.maxClosedRoundTripsPerSymbol < 1) {
+    return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
+  }
+  if (input.evaluatedMinute !== undefined && (!Number.isInteger(input.evaluatedMinute) || input.evaluatedMinute < 0)) {
+    return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
+  }
+
+  const symbolTrips = input.closedRoundTrips.filter((trip) => trip.symbol === input.symbol)
+
+  for (const trip of symbolTrips) {
+    if (parseBigIntStrict(trip.netPnlMicros) === null) {
+      return rejectDecision('INVALID_REENTRY_INPUT', symbolTrips.length, null, null)
+    }
+    if (input.evaluatedAt !== undefined) {
+      if (trip.closedAt === undefined) {
+        return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+      }
+      if (compareIntradayInstants(trip.closedAt, input.evaluatedAt) >= 0) {
+        return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+      }
+    }
+    if (input.evaluatedMinute !== undefined) {
+      if (trip.closedMinute === undefined || !Number.isInteger(trip.closedMinute) || trip.closedMinute < 0) {
+        return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+      }
+      if (trip.closedMinute > input.evaluatedMinute) {
+        return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+      }
+    }
+  }
+
+  if (symbolTrips.length === 0) {
+    return {
+      admitted: true,
+      reason: null,
+      closedRoundTripCount: 0,
+      lastClosedSide: null,
+      lastClosedNetPnlMicros: null,
+    }
+  }
+
+  const orderedTrips =
+    input.evaluatedAt !== undefined
+      ? symbolTrips.toSorted((left, right) => compareIntradayInstants(left.closedAt!, right.closedAt!))
+      : input.evaluatedMinute !== undefined
+        ? symbolTrips.toSorted((left, right) => left.closedMinute! - right.closedMinute!)
+        : symbolTrips
+
+  const last = orderedTrips.at(-1)!
+  const lastNet = BigInt(last.netPnlMicros)
+
+  if (orderedTrips.length >= policy.maxClosedRoundTripsPerSymbol) {
+    return rejectDecision('MAX_SYMBOL_ROUND_TRIPS_REACHED', orderedTrips.length, last.side, last.netPnlMicros)
+  }
+  if (policy.requirePriorCloseNetPositive && lastNet <= 0n) {
+    return rejectDecision('PRIOR_CLOSE_NON_POSITIVE', orderedTrips.length, last.side, last.netPnlMicros)
+  }
+  if (policy.requireSameSideAfterClose && last.side !== input.side) {
+    return rejectDecision('OPPOSITE_SIDE_REENTRY_BLOCKED', orderedTrips.length, last.side, last.netPnlMicros)
+  }
+
+  return {
+    admitted: true,
+    reason: null,
+    closedRoundTripCount: orderedTrips.length,
+    lastClosedSide: last.side,
+    lastClosedNetPnlMicros: last.netPnlMicros,
+  }
+}
