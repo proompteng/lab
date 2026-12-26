@@ -20,9 +20,13 @@ import {
 import {
   compareXenonSchedules,
   simulateXenonParityShadow,
+  simulateXenonV59P2SingleLegWinnerHoldShadow,
+  simulateXenonV59WinnerHoldShadow,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
+  xenonV59P2SingleLegWinnerHoldChallengerId,
+  xenonV59WinnerHoldChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
   type XenonMinuteBar,
@@ -64,6 +68,7 @@ export const XENON_PARITY_FEE_BPS_PER_SIDE = 0
 export const xenonLiveSleeveId = 'xenon-v2d-live' as const
 export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
 export const xenonV59ApprovedChallengerId = 'xenon-v59-jev-approved-parity' as const
+export { xenonV59WinnerHoldChallengerId, xenonV59P2SingleLegWinnerHoldChallengerId }
 
 const policyRule = {
   version: 'bayn.xenon.shadow.v2',
@@ -119,6 +124,8 @@ export type XenonParityMeasurement =
       readonly parity: XenonParityShadowReceipt
       readonly challenger: XenonShadowChallengerReceipt
       readonly v59ApprovedChallenger?: XenonShadowChallengerReceipt
+      readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59P2SingleLegWinnerHoldChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
 
@@ -344,6 +351,10 @@ export const extractXenonV59JevEvaluations = (
       convictionAdmitted: ev.convictionAdmitted,
       convictionReason: ev.convictionReason,
       basketDroppedReason: ev.basketDroppedReason,
+      ...(ev.excursionBand === undefined ? {} : { excursionBand: ev.excursionBand }),
+      ...(ev.catalystBand === undefined ? {} : { catalystBand: ev.catalystBand }),
+      ...(ev.redFlagBand === undefined ? {} : { redFlagBand: ev.redFlagBand }),
+      ...(ev.compositeQualityMicros === undefined ? {} : { compositeQualityMicros: ev.compositeQualityMicros }),
       signalMinute: signalMinuteFromBarClose(ev.barCloseAt, calendar),
       barCloseAt: ev.barCloseAt ?? null,
       decidedAt: ev.decidedAt,
@@ -532,12 +543,22 @@ export const measureXenonParity = <E, R>(
       if (Result.isFailure(v59ChallengerResult)) {
         return { status: 'unavailable' as const, reason: v59ChallengerResult.failure.message }
       }
+      const winnerHoldResult = simulateXenonV59WinnerHoldShadow(parityInput, parityResult.success)
+      if (Result.isFailure(winnerHoldResult)) {
+        return { status: 'unavailable' as const, reason: winnerHoldResult.failure.message }
+      }
+      const p2SingleLegWinnerHoldResult = simulateXenonV59P2SingleLegWinnerHoldShadow(parityInput, parityResult.success)
+      if (Result.isFailure(p2SingleLegWinnerHoldResult)) {
+        return { status: 'unavailable' as const, reason: p2SingleLegWinnerHoldResult.failure.message }
+      }
       return {
         status: 'ok' as const,
         scheduleComparison,
         parity: parityResult.success,
         challenger: challengerResult.success,
         v59ApprovedChallenger: v59ChallengerResult.success,
+        v59WinnerHoldChallenger: winnerHoldResult.success.challenger,
+        v59P2SingleLegWinnerHoldChallenger: p2SingleLegWinnerHoldResult.success.challenger,
       }
     }
     return {
@@ -627,9 +648,17 @@ export const learnXenonShadow = (
     if (last !== undefined && last.sessionDate >= day.sessionDate) return null
   }
 
-  // On v59 sessions, evaluate only the Jev-gated challenger (never propose a no-Jev baseline).
+  // On v59 sessions, evaluate only Jev-gated challengers (never propose a no-Jev baseline).
   const challengers: readonly ShadowChallengerReceiptLike[] = [
-    ...(day.parity.status === 'ok' ? [day.parity.v59ApprovedChallenger ?? day.parity.challenger] : []),
+    ...(day.parity.status === 'ok'
+      ? [
+          day.parity.v59ApprovedChallenger ?? day.parity.challenger,
+          ...(day.parity.v59WinnerHoldChallenger !== undefined ? [day.parity.v59WinnerHoldChallenger] : []),
+          ...(day.parity.v59P2SingleLegWinnerHoldChallenger !== undefined
+            ? [day.parity.v59P2SingleLegWinnerHoldChallenger]
+            : []),
+        ]
+      : []),
     ...day.extraChallengers,
   ]
   const observationMaterial = {

@@ -637,12 +637,22 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(p.v59ApprovalParity?.vetoedCount).toBe(vetoedLegs.length)
       expect(scored.xenonShadowDay.parity.v59ApprovedChallenger?.challengerId).toBe('xenon-v59-jev-approved-parity')
       expect(scored.xenonShadowDay.parity.v59ApprovedChallenger?.status).toBe('MEASURED')
+      expect(scored.xenonShadowDay.parity.v59WinnerHoldChallenger?.challengerId).toBe(
+        'xenon-v59-jev-winner-hold-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59WinnerHoldChallenger?.status).toBe('MEASURED')
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.challengerId).toBe(
+        'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.status).toBe('MEASURED')
     }
 
     if ('shadowComparison' in scored.scorecard && scored.scorecard.shadowComparison !== undefined) {
-      // Only the Jev-gated challenger enters scorecard.shadowComparison on v59 sessions (no no-Jev baseline).
+      // Only Jev-gated challengers enter scorecard.shadowComparison on v59 sessions (no no-Jev baseline).
       expect(scored.scorecard.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
         'xenon-v59-jev-approved-parity',
+        'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
+        'xenon-v59-jev-winner-hold-shadow',
       ])
     } else {
       throw new Error('Expected shadowComparison on scored JEV_V59 scorecard')
@@ -655,7 +665,25 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(learned!.report.v59PairedSummary!.verdict).toBe('INSUFFICIENT_PAIRED_EVIDENCE')
     expect(learned!.report.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
       'xenon-v59-jev-approved-parity',
+      'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
+      'xenon-v59-jev-winner-hold-shadow',
     ])
+
+    // Legacy persisted track with only the original approved challenger continues advancing cleanly.
+    const legacyObservations = learned!.track.observations.map((obs) => {
+      const { contentHash: _old, ...rest } = obs
+      const material = {
+        ...rest,
+        challengers: obs.challengers.filter((c) => c.challengerId === 'xenon-v59-jev-approved-parity'),
+      }
+      return { ...material, contentHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    })
+    const legacyTrack = {
+      ...learned!.track,
+      observations: legacyObservations,
+      historyHash: Result.getOrThrow(canonicalHashV1Result(legacyObservations)),
+    }
+    expect(legacyTrack.observations[0]!.challengers).toHaveLength(1)
 
     // All-vetoed clean no-trade day -> MEASURED_NO_TRADE_V59_BLOCKED and NO_FILLS challenger.
     const tuesday = '2026-12-22'
@@ -706,6 +734,26 @@ describe('xenon-shadow daily sleeves wiring', () => {
       )
       expect(allVetoedScore.xenonShadowDay.parity.v59ApprovedChallenger?.status).toBe('NO_FILLS')
       expect(allVetoedScore.xenonShadowDay.parity.v59ApprovedChallenger?.netPnlMicros).toBe('0')
+      expect(allVetoedScore.xenonShadowDay.parity.v59WinnerHoldChallenger?.status).toBe('NO_FILLS')
+      expect(allVetoedScore.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.status).toBe('NO_FILLS')
     }
+
+    // Advance learned track from Monday into Tuesday without tampering/breakage.
+    const step2 = learnXenonShadow(
+      learned!.track,
+      allVetoedScore.xenonShadowDay!,
+      '2026-12-23T10:20:00.000Z',
+      'c'.repeat(40),
+    )
+    expect(step2).not.toBeNull()
+    expect(step2!.report.sessionsObserved).toBe(2)
+    const legacyStep2 = learnXenonShadow(
+      legacyTrack,
+      allVetoedScore.xenonShadowDay!,
+      '2026-12-23T10:20:00.000Z',
+      'd'.repeat(40),
+    )
+    expect(legacyStep2).not.toBeNull()
+    expect(legacyStep2!.report.sessionsObserved).toBe(2)
   })
 })

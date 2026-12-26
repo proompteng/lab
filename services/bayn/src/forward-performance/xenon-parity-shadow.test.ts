@@ -6,9 +6,13 @@ import {
   compareXenonSchedules,
   defaultXenonParitySymbols,
   simulateXenonParityShadow,
+  simulateXenonV59P2SingleLegWinnerHoldShadow,
+  simulateXenonV59WinnerHoldShadow,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
+  xenonV59P2SingleLegWinnerHoldChallengerId,
+  xenonV59WinnerHoldChallengerId,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
   type XenonV59JevEvaluationObservation,
@@ -1204,4 +1208,200 @@ test('keeps the two model paths comparable without crediting an unresolved paper
   expect(unresolved.scheduled.totalShortfallMicros).toBeNull()
   expect(baseline.comparison.netDeltaMicros).not.toBeNull()
   expect(unresolved.comparison).toEqual(baseline.comparison)
+})
+
+describe('v59 directional winner hold (causal next-bar exit) and P2 single-leg integration', () => {
+  const makeDirectionalFixture = (totalMinutes: 210 | 390, priceAt: (symbol: string, m: number) => XenonMinuteBar) => {
+    const symbols = defaultXenonParitySymbols.map((s) => (s.symbol === 'QQQ' ? s : { ...s, tobUsd: 1 }))
+    const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+    const minuteBarsBySymbol = Object.fromEntries(
+      symbols.map(({ symbol }) => [symbol, Array.from({ length: totalMinutes }, (_, m) => priceAt(symbol, m))]),
+    )
+    return {
+      sessionDate: totalMinutes === 210 ? '2026-11-27' : '2026-12-21',
+      totalMinutes,
+      symbols,
+      minuteBarsBySymbol,
+      openingEquityMicros: '93005280000',
+      priorHistory: {
+        histCloses: history(100),
+        histRanges: history(200),
+        histDvols: history(100_000_000),
+        lastSymbols: symbols.map((s) => s.symbol),
+      },
+      slippageBps: 2,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      rollingEntries: true,
+      liveLegs: [],
+    }
+  }
+
+  test('declining extension schedules a strictly causal bar[m+1].open exit (no same-close exit)', () => {
+    // QQQ enters LONG at m=46 (signalMinute=45, maxHold=149 -> exitDeadlineMinute=194).
+    // At m=194 close is below entry (not profitable), so EXT_DIR_0 must NOT extend and must NOT exit at m=194 close;
+    // it must exit at m=195 open.
+    const makeBars = (openAt195: number, lowAt195?: number) =>
+      makeDirectionalFixture(390, (symbol, m) => {
+        if (symbol !== 'QQQ') return { open: 100, high: 100, low: 100, close: 100, volume: 10_000 }
+        if (m < 30) return { open: 100, high: 100, low: 100, close: 100, volume: 10_000 }
+        if (m < 194) return { open: 100.1, high: 100.1, low: 100.1, close: 100.1, volume: 10_000 }
+        if (m === 194) return { open: 100.0, high: 100.05, low: 99.9, close: 99.95, volume: 10_000 }
+        if (m === 195) {
+          return { open: openAt195, high: openAt195, low: lowAt195 ?? openAt195, close: openAt195, volume: 10_000 }
+        }
+        return { open: openAt195, high: openAt195, low: openAt195, close: openAt195, volume: 10_000 }
+      })
+
+    const baseInput = makeBars(99.7)
+    const det = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const hashBefore = det.contentHash
+    const evals = approveAllEvaluations(det)
+    const fullInput = { ...baseInput, jevEvaluations: evals }
+    const control = Result.getOrThrow(simulateXenonParityShadow(fullInput))
+    const controlHash = control.contentHash
+
+    const whA = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(fullInput, control))
+    expect(control.contentHash).toBe(controlHash)
+    expect(det.contentHash).toBe(hashBefore)
+    expect(whA.challenger.challengerId).toBe(xenonV59WinnerHoldChallengerId)
+    expect(whA.challenger.status).toBe('MEASURED')
+    expect(whA.extendedLegCount).toBe(0)
+    const legA = whA.legs.find((l) => l.signalMinute === 45)
+    expect(legA).toBeDefined()
+    expect(legA!.exitReason).toBe('MAX_HOLD')
+    // Must exit on bar[195].open, NOT bar[194].close.
+    expect(legA!.exitMinute).toBe(195)
+
+    // Perturb bar[195].open: exit fill price must change while decision (no extension) stays identical.
+    const perturbedInput = { ...makeBars(99.4), jevEvaluations: evals }
+    const whB = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(perturbedInput))
+    expect(whB.extendedLegCount).toBe(0)
+    const legB = whB.legs.find((l) => l.signalMinute === 45)
+    expect(legB).toBeDefined()
+    expect(legB!.exitMinute).toBe(195)
+    expect(BigInt(legB!.exitPriceMicros)).toBeLessThan(BigInt(legA!.exitPriceMicros))
+
+    // Protective stop on bar[195] must preempt pendingMaxHoldExit.
+    const stopInput = { ...makeBars(99.7, 98.0), jevEvaluations: evals }
+    const whStop = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(stopInput))
+    const legStop = whStop.legs.find((l) => l.signalMinute === 45)
+    expect(legStop).toBeDefined()
+    expect(legStop!.exitMinute).toBe(195)
+    expect(legStop!.exitReason).toBe('STOP')
+
+    // Missing bar[195] must fail closed as INCOMPLETE with MISSING_EXIT_BAR.
+    const gapBars: Record<string, (XenonMinuteBar | null)[]> = { ...baseInput.minuteBarsBySymbol }
+    const qqqGap: (XenonMinuteBar | null)[] = [...gapBars['QQQ']!]
+    qqqGap[195] = null
+    gapBars['QQQ'] = qqqGap
+    const whGap = Result.getOrThrow(
+      simulateXenonV59WinnerHoldShadow({ ...baseInput, minuteBarsBySymbol: gapBars, jevEvaluations: evals }),
+    )
+    expect(whGap.challenger.status).toBe('INCOMPLETE')
+    expect(whGap.challenger.netPnlMicros).toBeNull()
+    expect(whGap.coverageGaps.some((g) => g.startsWith('MISSING_EXIT_BAR:QQQ:m195'))).toBe(true)
+  })
+
+  test('extends profitable directional P2_MID leg to flattenMinute while respecting EOD_FLATTEN', () => {
+    const baseInput = makeDirectionalFixture(390, (symbol, m) => {
+      if (symbol !== 'QQQ') return { open: 100, high: 100, low: 100, close: 100, volume: 10_000 }
+      if (m < 30) return { open: 100, high: 100, low: 100, close: 100, volume: 10_000 }
+      // Strictly profitable at m=194 and runs higher through flattenMinute=385.
+      const px = m < 194 ? 100.1 + m * 0.002 : 100.5 + (m - 194) * 0.01
+      return { open: px, high: px, low: px, close: px, volume: 10_000 }
+    })
+    const det = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const evals = approveAllEvaluations(det)
+    const input = { ...baseInput, jevEvaluations: evals }
+    const control = Result.getOrThrow(simulateXenonParityShadow(input))
+    const wh = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(input, control))
+    expect(wh.challenger.status).toBe('MEASURED')
+    expect(wh.extendedLegCount).toBe(1)
+    expect(wh.legs[0]!.exitReason).toBe('EOD_FLATTEN')
+    expect(wh.legs[0]!.exitMinute).toBe(385)
+    expect(BigInt(wh.legs[0]!.netPnlMicros)).toBeGreaterThan(
+      BigInt(control.v59ApprovalParity!.v59GatedTrajectoryNetPnlMicros),
+    )
+  })
+
+  test('combined P2 single-leg + causal winner hold caps rolling P2 window and keeps Jev consequential', () => {
+    // Allow NVDA and QQQ so a single rolling P2 window proposes multiple P2 legs.
+    const symbols = defaultXenonParitySymbols.map((s) =>
+      s.symbol === 'QQQ' || s.symbol === 'NVDA' ? s : { ...s, tobUsd: 1 },
+    )
+    const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+    const minuteBarsBySymbol = Object.fromEntries(
+      symbols.map(({ symbol }) => [
+        symbol,
+        Array.from({ length: 390 }, (_, m) => {
+          const isDriver = symbol === 'QQQ' || symbol === 'NVDA'
+          const px = isDriver && m >= 30 ? 100.1 + m * 0.003 : 100
+          return { open: px, high: px, low: px, close: px, volume: 10_000 }
+        }),
+      ]),
+    )
+    const baseInput = {
+      sessionDate: '2026-12-21',
+      totalMinutes: 390 as const,
+      symbols,
+      minuteBarsBySymbol,
+      openingEquityMicros: '93005280000',
+      priorHistory: {
+        histCloses: history(100),
+        histRanges: history(200),
+        histDvols: history(100_000_000),
+        lastSymbols: symbols.map((s) => s.symbol),
+      },
+      slippageBps: 2,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      rollingEntries: true,
+      liveLegs: [],
+    }
+    const det = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const m45Det = det.theoreticalLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    expect(m45Det.length).toBeGreaterThanOrEqual(2)
+    const allApproved = approveAllEvaluations(det)
+    const control = Result.getOrThrow(simulateXenonParityShadow({ ...baseInput, jevEvaluations: allApproved }))
+    const controlHash = control.contentHash
+
+    const combined = Result.getOrThrow(
+      simulateXenonV59P2SingleLegWinnerHoldShadow({ ...baseInput, jevEvaluations: allApproved }, control),
+    )
+    expect(control.contentHash).toBe(controlHash)
+    expect(combined.challenger.challengerId).toBe(xenonV59P2SingleLegWinnerHoldChallengerId)
+    expect(combined.challenger.status).toBe('MEASURED')
+    expect(combined.challenger.grantsLiveCapitalAuthority).toBe(false)
+    expect(combined.p2SelectionPolicyHash).not.toBeNull()
+    expect(combined.p2ConcentrationDroppedCount).toBeGreaterThan(0)
+    const m45Combined = combined.legs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    expect(m45Combined).toHaveLength(1)
+    const firstLeg = m45Combined[0]!
+
+    // Jev consequentiality: vetoing the first admitted leg must promote the second Jev-admitted leg!
+    const vetoFirst = allApproved.map((ev) =>
+      ev.symbol === firstLeg.symbol && ev.signalMinute === 45
+        ? { ...ev, activeAdmitted: false, activeReason: 'RED_FLAG_VETO' }
+        : ev,
+    )
+    const promotedControl = Result.getOrThrow(simulateXenonParityShadow({ ...baseInput, jevEvaluations: vetoFirst }))
+    const promoted = Result.getOrThrow(
+      simulateXenonV59P2SingleLegWinnerHoldShadow({ ...baseInput, jevEvaluations: vetoFirst }, promotedControl),
+    )
+    const m45Promoted = promoted.legs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    expect(m45Promoted).toHaveLength(1)
+    expect(m45Promoted[0]!.symbol).not.toBe(firstLeg.symbol)
+  })
+
+  test('fails closed on non-v59 sessions without mutating v58 control receipt hash', () => {
+    const baseInput = { ...rollingFixture(390, true), protocolSchemaVersion: 'bayn.jev.protocol.v58' as const }
+    const control = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const hashBefore = control.contentHash
+    const wh = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(baseInput, control))
+    const comb = Result.getOrThrow(simulateXenonV59P2SingleLegWinnerHoldShadow(baseInput, control))
+    expect(control.contentHash).toBe(hashBefore)
+    expect(wh.challenger.status).toBe('INCOMPLETE')
+    expect(wh.coverageGaps).toContain('WINNER_HOLD_REQUIRES_V59')
+    expect(comb.challenger.status).toBe('INCOMPLETE')
+    expect(comb.coverageGaps).toContain('WINNER_HOLD_REQUIRES_V59')
+  })
 })
