@@ -10,6 +10,12 @@ the existing patch helper and standard `/usr/bin/env` interpreter path. The imag
 for uv-managed Linux CPython and puts the Nix GCC runtime and zlib on `LD_LIBRARY_PATH` for
 manylinux wheels. Installing a wheel does not require locating libraries under `/nix/store`.
 
+Agent Shell and Codex AgentRuns use [Poteto's official pstack](https://github.com/cursor/plugins/tree/main/pstack).
+Both builds verify the archive against [source.json](../../services/agents/scripts/pstack/source.json) and run
+[the Codex adapter](../../services/agents/scripts/pstack/build.py). It keeps the playbooks and agent briefs,
+maps skill calls to `$skill`, and defaults workers to the current Codex model. Cursor-only integrations
+require an available equivalent. Agent Shell links the skills into `$HOME/.agents/skills` on startup.
+
 The runner shares the pinned `pstack` bundle from agents-shell at `/opt/agents-shell/pstack`. Before starting Codex
 app-server it links the bundled skills into the pod's writable `$CODEX_HOME/skills` (normally `~/.codex/skills`),
 preserving any existing entries. The runner uses the bundle when present. `AGENTS_RUNNER_PSTACK_ENABLED=true`
@@ -27,6 +33,18 @@ Headless Chromium is pinned to Playwright 1.59.1 and revision 1217 on AMD64 and 
 and their ELF dependencies are resolved at build time. The image provides fonts and fontconfig, the Playwright browser
 cache path and `PLATFORM_UI_CHROMIUM`. Browser downloads are disabled. Update both architecture hashes and the version
 contract when changing the checkout's Playwright dependency. A checkout with a different version fails acceptance.
+
+## OpenResearch
+
+The AgentRun image used by AGY and Codex, AnyPi, Agent Shell, OpenCode and the Hermes toolchain
+ship [OpenResearch](https://github.com/alphaXiv/OpenResearch). The Linux archives share the version and
+SHA-256 pins in [openresearch.json](../../nix/images/openresearch.json). Image builds disable runtime
+updates and analytics. Use `orx skill` for the guide, `orx skill orx-lit-review` for the literature workflow,
+`orx discover keyword "order execution" --limit 3` to search and `orx paper 1706.03762` to read a report.
+
+`orx projects --json` lists the local store. A runner's home may disappear after the job. Keep durable
+evidence in private artifact storage, verify its digest on readback and record the source revision.
+Never expose the unauthenticated dashboard on a runner's network interface.
 
 ## Acceptance
 

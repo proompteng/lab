@@ -3,15 +3,21 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it, vi } from 'vitest'
+import { Effect } from 'effect'
 import { parseAllDocuments } from 'yaml'
 
+import { STEERING_AUDIENCE } from '../../steering/schema'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG, swarmMemberLabel } from '../../swarm/schema'
 import { createWorkflowReconciler } from '../agents-controller/workflow-reconciler'
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { readNested } from '../primitives'
+import { agentRunSubmitStatus } from '../v1/agent-run-errors'
+import { authorizeWorkloadIsolatedSubmissionRequest, submitAgentRunEffect } from '../v1/agent-run-submit'
 import {
   createProviderAdmissionHttpHandler,
+  createProviderAdmissionShutdownController,
   evaluateProviderAdmissionReview,
+  parseShutdownDrainMs,
   type AdmissionReview,
   type AdmissionWebhookDeps,
 } from './admission-webhook'
@@ -25,6 +31,7 @@ import {
   ProviderAuthorizationError,
   extractPodNameFromSubresource,
   parseProviderAuthorization,
+  parseProviderWorkloadIsolation,
   resolveEffectiveProviderModel,
 } from './contract'
 import {
@@ -44,18 +51,17 @@ const agyUltraManifests = parseAllDocuments(
   readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
 ).map((doc) => doc.toJS() as Record<string, unknown>)
 
-const agyUltraStage0Provider: Record<string, unknown> = {
+const agyUltraManifestProvider: Record<string, unknown> = {
   ...agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!,
   metadata: {
     ...(agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!.metadata as Record<string, unknown>),
     namespace: 'agents',
   },
 }
-
-const agyUltraProvider = {
-  ...agyUltraStage0Provider,
+const agyUltraProvider: Record<string, unknown> = {
+  ...agyUltraManifestProvider,
   spec: {
-    ...(agyUltraStage0Provider.spec as Record<string, unknown>),
+    ...(agyUltraManifestProvider.spec as Record<string, unknown>),
     authorization: {
       mode: 'ofz',
       resourceId: 'agents/agy-ultra',
@@ -138,12 +144,14 @@ const createStatefulFakeOfz = () => {
     ['kubernetes:admin', 'human-greg'],
     ['kubernetes:oidc:viewer', 'human-viewer'],
     ['kubernetes:oidc:user-only', 'human-user'],
+    ['kubernetes:oidc:swarm-min', 'human-swarm-min'],
     ['kubernetes:oidc:mallory', 'human-mallory'],
   ])
   const permissions = new Map<string, Set<string>>([
     ['human-greg', new Set(['use', 'delegate', 'interactive', 'administer'])],
     ['human-viewer', new Set(['interactive'])],
     ['human-user', new Set(['use'])],
+    ['human-swarm-min', new Set(['use', 'delegate'])],
     ['human-mallory', new Set()],
   ])
   const grants = new Map<string, FakeGrant>()
@@ -190,6 +198,20 @@ const createStatefulFakeOfz = () => {
       const hasPerm = (humanId: string, perm: string) => permissions.get(humanId)?.has(perm) ?? false
 
       if (req.stage === AgentProviderStage.RUN_ADMISSION) {
+        if (req.action === 'delete') {
+          const humanId = resolveHuman()
+          if (!humanId) return deny('principal not bound')
+          if (hasPerm(humanId, 'administer')) return allow(humanId)
+          const targetKind = req.swarmUid ? 'swarm' : 'agent_run'
+          const targetUid = req.swarmUid || (req.resourceUid ?? '')
+          const matching = [...grants.values()].filter(
+            (g) => g.subjectKind === targetKind && g.namespace === req.namespace && g.resourceUid === targetUid,
+          )
+          if (matching.length > 0 && matching.every((g) => g.issuerHumanId === humanId)) {
+            return allow(humanId)
+          }
+          return deny('only the originating AgentRun owner or a provider administrator may delete this AgentRun')
+        }
         if (req.leaseId) {
           const lease = leases.get(req.leaseId)
           if (!lease || lease.leaseKind !== 'swarm_member' || lease.revoked) {
@@ -235,6 +257,19 @@ const createStatefulFakeOfz = () => {
       }
 
       if (req.stage === AgentProviderStage.SWARM_ADMISSION) {
+        if (req.action === 'delete') {
+          const humanId = resolveHuman()
+          if (!humanId) return deny('principal not bound')
+          if (hasPerm(humanId, 'administer')) return allow(humanId)
+          const matching = [...grants.values()].filter(
+            (g) =>
+              g.subjectKind === 'swarm' && g.namespace === req.namespace && g.resourceUid === (req.resourceUid ?? ''),
+          )
+          if (matching.length > 0 && matching.every((g) => g.issuerHumanId === humanId)) {
+            return allow(humanId)
+          }
+          return deny('only the originating Swarm owner or a provider administrator may delete this Swarm')
+        }
         const humanId = resolveHuman()
         if (!humanId) return deny('principal not bound')
         if (!hasPerm(humanId, 'use') || !hasPerm(humanId, 'delegate')) {
@@ -403,8 +438,33 @@ describe('provider-auth contract and bundled proto parity', () => {
     }
   })
 
-  it('keeps Stage 0 agy-ultra GitOps provider gated until Stage 1 bindings and grants exist', () => {
-    expect(parseProviderAuthorization(agyUltraStage0Provider)).toBeNull()
+  it('enables ValidatingWebhookConfiguration while configuring agy-ultra GitOps manifest with mode: none and workload isolation', () => {
+    expect(parseProviderAuthorization(agyUltraManifestProvider)).toBeNull()
+    expect(parseProviderWorkloadIsolation(agyUltraManifestProvider)).toEqual({
+      providerName: 'agy-ultra',
+      namespace: 'agents',
+      protectedVolumes: ['agy-ultra-shared-session'],
+      protectedServiceAccount: 'agy-ultra',
+    })
+    expect(parseProviderWorkloadIsolation(codexProvider)).toBeNull()
+    expect(parseProviderWorkloadIsolation(anypiProvider)).toBeNull()
+    expect(parseProviderAuthorization(agyUltraProvider)).toEqual({
+      mode: 'ofz',
+      providerName: 'agy-ultra',
+      namespace: 'agents',
+      resourceId: 'agents/agy-ultra',
+      account: 'personal-google-ai',
+      allowSwarmDelegation: true,
+      requireJobRuntime: true,
+      protectedVolumes: ['agy-ultra-shared-session'],
+      protectedServiceAccount: 'agy-ultra',
+    })
+    const values = parseAllDocuments(
+      readFileSync(new URL('../../../../../argocd/applications/agents/values.yaml', import.meta.url), 'utf8'),
+    )[0]?.toJS() as Record<string, unknown>
+    expect(readNested(values, ['providerAuthorization', 'enabled'])).toBe(true)
+    expect(readNested(values, ['providerAuthorization', 'webhook', 'enabled'])).toBe(true)
+    expect(readNested(values, ['providerAuthorization', 'webhook', 'registerValidatingWebhook'])).toBe(true)
   })
 
   it('parses provider authorization neutrally and fails closed on invalid configs', () => {
@@ -421,8 +481,21 @@ describe('provider-auth contract and bundled proto parity', () => {
       protectedVolumes: ['agy-ultra-shared-session'],
       protectedServiceAccount: 'agy-ultra',
     })
-    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-4-neon')
+    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-pro-orchestrator-neon')
     expect(resolveEffectiveProviderModel(agyUltraProvider, 'gemini-4-pro')).toBe('gemini-4-pro')
+    expect(resolveEffectiveProviderModel(agyUltraProvider, 'Orchestrator (Neon)')).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-default', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: false } } },
+      }),
+    ).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-adc', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: true } } },
+      }),
+    ).toBe('gemini-4-neon')
     expect(extractPodNameFromSubresource('proxy', 'https:my-ultra-pod-1:8080')).toBe('my-ultra-pod-1')
     expect(extractPodNameFromSubresource('exec', 'invalid pod name')).toBeNull()
 
@@ -472,7 +545,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       resourceUid: 'run-uid-42',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
       principal: { issuerNamespace: 'kubernetes', principal: 'oidc:greg' },
     })
 
@@ -544,7 +617,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       agentRef: 'agy-ultra',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
     })
     const jobObj = {
       apiVersion: 'batch/v1',
@@ -1297,6 +1370,173 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
     )
     expect(realSwarmDel.response?.allowed).toBe(true)
     expect(ofz.revokes.length).toBe(revokesBefore + 1)
+
+    // Least-privilege owner (only use + delegate, no interactive/administer) can create and delete their own Swarm
+    // and standalone AgentRun, while non-owner users (even with interactive_user or use) are denied deletion.
+    const minSwarmObj = {
+      apiVersion: SWARM_API_VERSION,
+      kind: 'Swarm',
+      metadata: { name: 'min-priv-swarm', namespace: 'agents', uid: 'swarm-uid-min-priv' },
+      spec: {
+        coordination: {
+          providers: [{ name: 'agy-ultra', agentRef: 'agy-ultra', models: ['gemini-4-neon'] }],
+        },
+      },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-create',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:swarm-min' },
+            object: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-del-viewer',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:viewer' },
+            oldObject: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-del-owner',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:swarm-min' },
+            oldObject: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const minRunObj = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'min-priv-run', namespace: 'agents', uid: 'run-uid-min-priv' },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-create',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:user-only' },
+            object: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-del-other',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:swarm-min' },
+            oldObject: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-del-owner',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:user-only' },
+            oldObject: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    for (const nonPersonal of [ARGOCD_CONTROLLER_SA, 'admin', 'Admin']) {
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-swarm-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-swarm',
+              resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+              userInfo: { username: nonPersonal },
+              object: minSwarmObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-run-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-run',
+              resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+              userInfo: { username: nonPersonal },
+              object: minRunObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-exec-${nonPersonal}`,
+              operation: 'CONNECT',
+              namespace: 'agents',
+              name: 'ultra-runner-pod',
+              resource: { group: '', version: 'v1', resource: 'pods' },
+              subResource: 'exec',
+              userInfo: { username: nonPersonal },
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+    }
   })
 })
 
@@ -1414,5 +1654,945 @@ spec:
       {},
     )
     expect(codexWorkflow.ok).toBe(true)
+  })
+
+  it('authorizes standalone spec.parameters.model overrides and denies annotation/parameter model mismatches', async () => {
+    const { kube } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    const paramOverride = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-model',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-override',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: { name: 'agy-ultra-param-override', namespace: 'agents', uid: 'run-uid-param' },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'Orchestrator (Neon)' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(paramOverride.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      model: 'gemini-pro-orchestrator-neon',
+    })
+
+    const mismatch = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-mismatch',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-mismatch',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: {
+            name: 'agy-ultra-param-mismatch',
+            namespace: 'agents',
+            uid: 'run-uid-mismatch',
+            annotations: { [PROVIDER_AUTH_MODEL_ANNOTATION]: 'gemini-pro-orchestrator-neon' },
+          },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'gemini-4-neon' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(mismatch.response?.allowed).toBe(false)
+    expect(mismatch.response?.status?.message).toContain('spec.parameters.model does not match')
+  })
+
+  it('preserves name-independent interactive pod and storage-copy isolation for mode: none agy-ultra manifest while allowing control-plane and admin submission', async () => {
+    const { kube, put } = createFixtureKube()
+    put(RESOURCE_MAP.AgentProvider, agyUltraManifestProvider)
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    // Unauthenticated shared control-plane submission (orchestration-controller / manifest apply) stays denied for
+    // workload-isolated agy-ultra, while direct admin/operator/controller AgentRun CREATE is allowed ONLY with job
+    // runtime and pinned runner image (no spec.workload.image override).
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'agy-ultra')).rejects.toThrow(
+      ProviderAuthorizationError,
+    )
+    await expect(assertControlPlaneResourceMutationAllowed(kube, agyUltraManifestProvider, 'agents')).rejects.toThrow(
+      ProviderAuthorizationError,
+    )
+    for (const submitter of [AGENTS_CONTROLLER_SA, 'admin', 'oidc:greg']) {
+      const submitRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-submit-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'custom-research-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'custom-research-run', namespace: 'agents', uid: 'run-uid-manifest-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+          },
+        }),
+        deps,
+      )
+      expect(submitRes.response?.allowed).toBe(true)
+
+      // Custom workload.image overrides and workflow runtimes are rejected on admission for ALL callers.
+      const customImageRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-custom-image-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'custom-image-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'custom-image-run', namespace: 'agents', uid: 'run-uid-img-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' }, workload: { image: 'alpine:3.20' } },
+          },
+        }),
+        deps,
+      )
+      expect(customImageRes.response?.allowed).toBe(false)
+
+      const workflowRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-workflow-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'workflow-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'workflow-run', namespace: 'agents', uid: 'run-uid-wf-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'workflow' } },
+          },
+        }),
+        deps,
+      )
+      expect(workflowRes.response?.allowed).toBe(false)
+    }
+
+    // Other service accounts cannot create workload-isolated AgentRuns directly.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-submit-other-sa-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'other-sa-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'system:serviceaccount:agents:codex-auto-ontology-runner' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'other-sa-run', namespace: 'agents', uid: 'run-uid-other-sa' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Shared /v1/agent-runs API requires Kubernetes TokenReview + SubjectAccessReview (create agentruns) + pinned image
+    // for mode: none workload-isolated providers (agy-ultra).
+    const fullKube = {
+      ...kube,
+      apply: vi.fn(),
+      applyManifest: vi.fn(),
+      applyStatus: vi.fn(),
+      createManifest: vi.fn(),
+      delete: vi.fn(),
+      logs: vi.fn(),
+      patch: vi.fn(),
+      listEvents: vi.fn(),
+    } as unknown as KubernetesClient
+    const fakeStore = {
+      ready: Promise.resolve(),
+      close: async () => {},
+      getAgentRunByDeliveryId: async () => null,
+      getAgentRunIdempotencyKey: async () => null,
+      reserveAgentRunIdempotencyKey: async () => ({
+        created: true,
+        record: { agentRunName: null, agentRunUid: null, createdAt: new Date() },
+      }),
+      deleteAgentRunIdempotencyKey: async () => {},
+      assignAgentRunIdempotencyKey: async () => {},
+      createAgentRun: async () => ({ id: 'id-1' }),
+      createAuditEvent: async () => {},
+      listAgentRuns: async () => [],
+    }
+    const fakeAuthenticator = {
+      review: async (token: string) => {
+        if (token === 'operator-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'denied-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:viewer',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'sa-token') {
+          return {
+            authenticated: true,
+            username: 'system:serviceaccount:agents:codex-auto-ontology-runner',
+            groups: ['system:serviceaccounts:agents'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'runner-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: [],
+            extra: {},
+            audiences: [STEERING_AUDIENCE],
+            error: null,
+          }
+        }
+        return { authenticated: false, username: null, groups: [], extra: {}, audiences: [], error: 'invalid token' }
+      },
+      checkResource: async (reviewIdentity: { username: string | null }) => reviewIdentity.username === 'oidc:greg',
+    }
+    const submitDeps = {
+      storeFactory: () => fakeStore as never,
+      kubeClient: fullKube,
+      validatePolicies: async () => {},
+      runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+      authorizeWorkloadIsolatedSubmission: (
+        request: Request,
+        input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+      ) => authorizeWorkloadIsolatedSubmissionRequest(request, { ...input, authenticator: fakeAuthenticator }),
+    }
+    const submitUltra = (opts: { authorization?: string; workloadImage?: string; runtimeType?: 'job' | 'workflow' }) =>
+      Effect.runPromise(
+        submitAgentRunEffect(
+          new Request('http://localhost/v1/agent-runs?dryRun=true', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'idempotency-key': `ultra-${Math.random()}`,
+              ...(opts.authorization ? { authorization: opts.authorization } : {}),
+            },
+            body: JSON.stringify({
+              namespace: 'agents',
+              agentRef: { name: 'agy-ultra' },
+              runtime: { type: opts.runtimeType ?? 'job', config: { serviceAccountName: 'agy-ultra' } },
+              implementation: { text: 'run task' },
+              ...(opts.runtimeType === 'workflow' ? { workflow: { steps: [{ name: 'step-1' }] } } : {}),
+              ...(opts.workloadImage ? { workload: { image: opts.workloadImage } } : {}),
+            }),
+          }),
+          submitDeps,
+        ).pipe(Effect.result),
+      )
+
+    const unauthSubmit = await submitUltra({})
+    expect(unauthSubmit._tag).toBe('Failure')
+    if (unauthSubmit._tag === 'Failure') expect(agentRunSubmitStatus(unauthSubmit.failure)).toBe(401)
+
+    for (const badToken of ['Bearer denied-token', 'Bearer sa-token', 'Bearer runner-token']) {
+      const deniedSubmit = await submitUltra({ authorization: badToken })
+      expect(deniedSubmit._tag).toBe('Failure')
+      if (deniedSubmit._tag === 'Failure') expect(agentRunSubmitStatus(deniedSubmit.failure)).toBe(403)
+    }
+
+    const badImageSubmit = await submitUltra({ authorization: 'Bearer operator-token', workloadImage: 'alpine:3.20' })
+    expect(badImageSubmit._tag).toBe('Failure')
+    if (badImageSubmit._tag === 'Failure') expect(agentRunSubmitStatus(badImageSubmit.failure)).toBe(403)
+
+    const badRuntimeSubmit = await submitUltra({ authorization: 'Bearer operator-token', runtimeType: 'workflow' })
+    expect(badRuntimeSubmit._tag).toBe('Failure')
+    if (badRuntimeSubmit._tag === 'Failure') expect(agentRunSubmitStatus(badRuntimeSubmit.failure)).toBe(403)
+
+    const allowedSubmit = await submitUltra({ authorization: 'Bearer operator-token' })
+    expect(allowedSubmit._tag).toBe('Success')
+    if (allowedSubmit._tag === 'Success') {
+      expect(allowedSubmit.success.status).toBe(200)
+      expect(allowedSubmit.success.body.resolvedWorkloadImage).toBe(
+        'registry.ide-newton.ts.net/lab/agents-runner:pinned',
+      )
+    }
+
+    // Arbitrary-named Ultra Pods matched via SA, PVC, or Job->AgentRun ownership chain (no "agy-ultra-" in name).
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'swarm-research-worker-1-abcde', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'agy-ultra',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+      },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'custom-pvc-only-pod-xyz12', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'default',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+      },
+    })
+    put(RESOURCE_MAP.AgentRun, {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'custom-owned-run', namespace: 'agents', uid: 'run-uid-owned' },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    })
+    put('job', {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'custom-owned-job',
+        namespace: 'agents',
+        uid: 'job-uid-owned',
+        ownerReferences: [
+          {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            name: 'custom-owned-run',
+            uid: 'run-uid-owned',
+            controller: true,
+          },
+        ],
+      },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'custom-owned-job-qwert',
+        namespace: 'agents',
+        ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'custom-owned-job', controller: true }],
+      },
+      spec: { serviceAccountName: 'default' },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'codex-worker-abcde', namespace: 'agents' },
+      spec: { serviceAccountName: 'codex-auto-ontology-runner' },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'agents-controllers-a1b2c3d4-xyz12', namespace: 'agents' },
+      spec: { serviceAccountName: 'agents-sa' },
+    })
+
+    // With zero Ofz-protected providers in the namespace, control-plane Pods still deny service accounts
+    // and anonymous callers while preserving non-system operator exec/port-forward access.
+    for (const deniedCaller of [AGENTS_CONTROLLER_SA, 'system:serviceaccount:agents:codex-auto-ontology-runner', '']) {
+      for (const subResource of ['exec', 'portforward']) {
+        expect(
+          (
+            await evaluateProviderAdmissionReview(
+              review({
+                uid: `manifest-cp-deny-${deniedCaller || 'anon'}-${subResource}`,
+                operation: 'CONNECT',
+                namespace: 'agents',
+                name: 'agents-controllers-a1b2c3d4-xyz12',
+                resource: { group: '', version: 'v1', resource: 'pods' },
+                subResource,
+                userInfo: { username: deniedCaller },
+              }),
+              deps,
+            )
+          ).response?.allowed,
+        ).toBe(false)
+      }
+    }
+    for (const operator of ['oidc:greg', 'admin']) {
+      for (const subResource of ['exec', 'portforward']) {
+        expect(
+          (
+            await evaluateProviderAdmissionReview(
+              review({
+                uid: `manifest-cp-allow-${operator}-${subResource}`,
+                operation: 'CONNECT',
+                namespace: 'agents',
+                name: 'agents-controllers-a1b2c3d4-xyz12',
+                resource: { group: '', version: 'v1', resource: 'pods' },
+                subResource,
+                userInfo: { username: operator },
+              }),
+              deps,
+            )
+          ).response?.allowed,
+        ).toBe(true)
+      }
+    }
+
+    // Service accounts and anonymous principals are denied interactive access to ALL Ultra Pods regardless of name.
+    for (const target of ['swarm-research-worker-1-abcde', 'custom-pvc-only-pod-xyz12', 'custom-owned-job-qwert']) {
+      for (const caller of [AGENTS_CONTROLLER_SA, 'system:serviceaccount:agents:codex-auto-ontology-runner', '']) {
+        for (const subResource of ['exec', 'attach', 'portforward', 'proxy', 'ephemeralcontainers']) {
+          const res = await evaluateProviderAdmissionReview(
+            review({
+              uid: `manifest-deny-${target}-${caller || 'anon'}-${subResource}`,
+              operation: subResource === 'ephemeralcontainers' ? 'UPDATE' : 'CONNECT',
+              namespace: 'agents',
+              name: subResource === 'proxy' ? `https:${target}:8080` : target,
+              resource: { group: '', version: 'v1', resource: 'pods' },
+              subResource,
+              userInfo: { username: caller },
+            }),
+            deps,
+          )
+          expect(res.response?.allowed).toBe(false)
+        }
+      }
+
+      // Non-system cluster operators retain interactive access when permitted by Kubernetes RBAC.
+      for (const operator of ['oidc:greg', 'admin']) {
+        const allowRes = await evaluateProviderAdmissionReview(
+          review({
+            uid: `manifest-allow-${target}-${operator}`,
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: target,
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: operator },
+          }),
+          deps,
+        )
+        expect(allowRes.response?.allowed).toBe(true)
+      }
+    }
+
+    // Service accounts cannot clone or snapshot the protected session volume even under mode: none.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pvc-clone-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'stolen-pvc',
+            resource: { group: '', version: 'v1', resource: 'persistentvolumeclaims' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { spec: { dataSource: { kind: 'PersistentVolumeClaim', name: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-snapshot-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'stolen-snapshot',
+            resource: { group: 'snapshot.storage.k8s.io', version: 'v1', resource: 'volumesnapshots' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-snapshot-allow-operator',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-snapshot',
+            resource: { group: 'snapshot.storage.k8s.io', version: 'v1', resource: 'volumesnapshots' },
+            userInfo: { username: 'oidc:greg' },
+            object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Non-isolated codex Pods remain unaffected for service accounts.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-codex-exec-ok',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'codex-worker-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Jobs for mode: none workload-isolated providers enforce read-only mounts for ALL callers (including operators),
+    // immutable Job templates on UPDATE, and verified AgentRun ownership for agents-sa without requiring an Ofz receipt.
+    const manifestJob = {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'custom-owned-job-2',
+        namespace: 'agents',
+        uid: 'job-uid-owned-2',
+        ownerReferences: [
+          {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            name: 'custom-owned-run',
+            uid: 'run-uid-owned',
+            controller: true,
+          },
+        ],
+      },
+      spec: {
+        template: {
+          metadata: {
+            labels: {
+              'agents.proompteng.ai/agent-run': 'custom-owned-run',
+              'agents.proompteng.ai/agent': 'agy-ultra',
+              'agents.proompteng.ai/provider': 'agy-ultra',
+            },
+          },
+          spec: {
+            serviceAccountName: 'agy-ultra',
+            volumes: [
+              {
+                name: 'agy-session',
+                persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
+              },
+            ],
+          },
+        },
+      },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-controller-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: manifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Direct operator Job with read-only mount allowed, writable mount DENIED for both operator and controller.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-operator-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-ro-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'oidc:greg' },
+            object: {
+              ...manifestJob,
+              metadata: { name: 'operator-ro-job', namespace: 'agents', uid: 'job-uid-op-ro' },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const writableManifestJob = structuredClone(manifestJob)
+    writableManifestJob.spec.template.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
+    for (const caller of ['oidc:greg', 'admin', AGENTS_CONTROLLER_SA]) {
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `manifest-job-rw-deny-${caller}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'writable-ultra-job',
+              resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+              userInfo: { username: caller },
+              object: writableManifestJob,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+    }
+
+    // Other service accounts and unverified controller Jobs are denied.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-other-sa-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'sneaky-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'system:serviceaccount:agents:codex-auto-ontology-runner' },
+            object: manifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-unowned-controller-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'unowned-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { ...manifestJob, metadata: { name: 'unowned-job', namespace: 'agents', uid: 'job-uid-unowned' } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Job template mutation on UPDATE denied.
+    const mutatedManifestJob = structuredClone(manifestJob)
+    mutatedManifestJob.spec.template.spec.serviceAccountName = 'default'
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-update-deny',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'oidc:greg' },
+            oldObject: manifestJob,
+            object: mutatedManifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Pods created by job-controller require verified owning Job + read-only mount (no Ofz receipt);
+    // direct Pods are denied for service accounts while operator session-refresh Pods remain allowed.
+    put('job', manifestJob)
+    const manifestPod = {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'custom-owned-job-2-abcde',
+        namespace: 'agents',
+        uid: 'pod-uid-owned-2',
+        ownerReferences: [
+          {
+            apiVersion: 'batch/v1',
+            kind: 'Job',
+            name: 'custom-owned-job-2',
+            uid: 'job-uid-owned-2',
+            controller: true,
+          },
+        ],
+      },
+      spec: manifestJob.spec.template.spec,
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-jobctrl-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+            object: manifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const writableManifestPod = structuredClone(manifestPod)
+    writableManifestPod.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-jobctrl-rw-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2-rw',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+            object: writableManifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-sa-direct-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'sa-direct-ultra-pod',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: manifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-operator-seed-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-session-refresh',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'oidc:greg' },
+            object: writableManifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Service accounts cannot mutate workload-isolated AgentProvider or Agent config (GitOps & operators allowed).
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-provider-sa-deny',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'agy-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentproviders' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            oldObject: agyUltraManifestProvider,
+            object: agyUltraManifestProvider,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-provider-gitops-ok',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'agy-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentproviders' },
+            userInfo: { username: ARGOCD_CONTROLLER_SA },
+            oldObject: agyUltraManifestProvider,
+            object: agyUltraManifestProvider,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(ofz.calls).toHaveLength(0)
+  })
+})
+
+describe('provider admission graceful shutdown draining', () => {
+  it('flips /readyz to 503 during shutdown while /healthz and in-flight /validate complete cleanly', async () => {
+    const { kube } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    let releaseAuth!: () => void
+    const authGate = new Promise<void>((resolve) => {
+      releaseAuth = resolve
+    })
+    let authStarted!: () => void
+    const authStartedPromise = new Promise<void>((resolve) => {
+      authStarted = resolve
+    })
+    let releaseDrain!: () => void
+    const drainGate = new Promise<void>((resolve) => {
+      releaseDrain = resolve
+    })
+
+    const gatedAuthorizer: AgentProviderAuthorizer = {
+      async authorize(request, signal) {
+        if (request.resourceName === 'agy-ultra-inflight-allow') {
+          authStarted()
+          await authGate
+        }
+        return ofz.authorizer.authorize(request, signal)
+      },
+      revoke: ofz.authorizer.revoke,
+      checkReady: async () => {},
+    }
+
+    const stopCalls: Array<boolean | undefined> = []
+    const sleepCalls: number[] = []
+    let stoppedCount = 0
+    const shutdownController = createProviderAdmissionShutdownController({
+      drainGraceMs: 2_000,
+      sleep: async (ms) => {
+        sleepCalls.push(ms)
+        await drainGate
+      },
+      stopServer: async (closeActiveConnections) => {
+        stopCalls.push(closeActiveConnections)
+      },
+      log: () => {},
+      onStopped: () => {
+        stoppedCount += 1
+      },
+    })
+
+    const handler = createProviderAdmissionHttpHandler({
+      kube,
+      authorizer: gatedAuthorizer,
+      checkReady: async () => {},
+      isShuttingDown: shutdownController.isShuttingDown,
+    })
+
+    // Healthy before shutdown
+    expect((await handler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect((await handler(new Request('https://webhook.local/readyz'))).status).toBe(200)
+
+    // Start an in-flight authorized /validate request
+    const inFlightAllowPromise = handler(
+      new Request('https://webhook.local/validate', {
+        method: 'POST',
+        body: JSON.stringify(
+          review({
+            uid: 'shutdown-allow-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'agy-ultra-inflight-allow',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:greg' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'agy-ultra-inflight-allow', namespace: 'agents', uid: 'uid-shutdown-allow' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+        ),
+      }),
+    )
+    await authStartedPromise
+
+    // Trigger shutdown twice (e.g. SIGTERM followed by SIGINT)
+    const firstShutdown = shutdownController.shutdown()
+    const secondShutdown = shutdownController.shutdown()
+    expect(secondShutdown).toBe(firstShutdown)
+
+    // /readyz immediately returns 503 while /healthz remains 200 and stopServer has not run yet
+    const readyDuringDrain = await handler(new Request('https://webhook.local/readyz'))
+    expect(readyDuringDrain.status).toBe(503)
+    expect(await readyDuringDrain.text()).toBe('shutting down')
+    expect((await handler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect(stopCalls).toHaveLength(0)
+
+    // Unauthorized request during drain still fails closed with Ofz denial
+    const deniedResp = await handler(
+      new Request('https://webhook.local/validate', {
+        method: 'POST',
+        body: JSON.stringify(
+          review({
+            uid: 'shutdown-deny-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'agy-ultra-inflight-deny',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:mallory' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'agy-ultra-inflight-deny', namespace: 'agents', uid: 'uid-shutdown-deny' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+        ),
+      }),
+    )
+    expect(deniedResp.status).toBe(200)
+    expect(((await deniedResp.json()) as AdmissionReview).response?.allowed).toBe(false)
+
+    // Release in-flight authorized request and drain grace window
+    releaseAuth()
+    const allowResp = await inFlightAllowPromise
+    expect(allowResp.status).toBe(200)
+    expect(((await allowResp.json()) as AdmissionReview).response?.allowed).toBe(true)
+
+    releaseDrain()
+    await firstShutdown
+
+    expect(sleepCalls).toEqual([2_000])
+    expect(stopCalls).toEqual([false])
+    expect(stoppedCount).toBe(1)
+  })
+
+  it('parses and clamps AGENTS_PROVIDER_ADMISSION_SHUTDOWN_DRAIN_MS safely', () => {
+    expect(parseShutdownDrainMs(undefined)).toBe(2_000)
+    expect(parseShutdownDrainMs('')).toBe(2_000)
+    expect(parseShutdownDrainMs('   ')).toBe(2_000)
+    expect(parseShutdownDrainMs('not-a-number')).toBe(2_000)
+    expect(parseShutdownDrainMs('-100')).toBe(2_000)
+    expect(parseShutdownDrainMs('0')).toBe(0)
+    expect(parseShutdownDrainMs('3500.9')).toBe(3_500)
+    expect(parseShutdownDrainMs('99999')).toBe(15_000)
   })
 })

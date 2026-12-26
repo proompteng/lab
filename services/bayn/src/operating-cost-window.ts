@@ -2,6 +2,7 @@ import { Result } from 'effect'
 
 import { canonicalHashV1Result } from './hash'
 import { OperatingCostError, type OperatingCostEvidence } from './operating-costs'
+import { compareCodePoint } from './compare'
 
 export type CostWindowDocument = {
   readonly identity: string
@@ -47,9 +48,9 @@ export const validateOperatingCostWindow = (evidence: readonly OperatingCostEvid
           identity: `line:${identity}`,
           material: {
             ...line,
-            credits: line.credits.toSorted((a, b) => a.documentId.localeCompare(b.documentId)),
+            credits: line.credits.toSorted((a, b) => compareCodePoint(a.documentId, b.documentId)),
             allocations: line.allocations.toSorted((a, b) =>
-              `${a.accountBindingHash}:${a.sessionDate}`.localeCompare(`${b.accountBindingHash}:${b.sessionDate}`),
+              compareCodePoint(`${a.accountBindingHash}:${a.sessionDate}`, `${b.accountBindingHash}:${b.sessionDate}`),
             ),
           },
           requiredScopes: line.allocations.flatMap((allocation) => {

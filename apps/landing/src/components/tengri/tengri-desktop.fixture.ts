@@ -65,6 +65,7 @@ export type MockOptions = {
   resumeThreadErrors?: Array<{ status: number; error: string; code?: string }>
   resumeThreadTruncatedOnce?: boolean
   resumeThreadRawJson?: string
+  earlierHistory?: { cursor: string; rawJson: string }
   resumeThreadRawJsonById?: Record<string, string>
   searchDelays?: Record<string, number>
   searchTruncated?: boolean
@@ -278,7 +279,11 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         result = agent
         break
       case 'get-app-publications':
-        result = { prepared: null, published: [] }
+        result = {
+          prepared: null,
+          published: [],
+          saved: action.saved ? { entries: [], nextCursor: '', unavailableCount: 0 } : undefined,
+        }
         break
       case 'find-preview-apps':
         result = { ports: [], snapshot: '' }
@@ -494,8 +499,8 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
           contentType: 'application/x-ndjson; charset=utf-8',
           body:
             options.resumeThreadTruncatedOnce && resumeThreadRequests === 1
-              ? recoveryRecords(String(action.threadId), options).replace('{"type":"complete"}\n', '')
-              : recoveryRecords(String(action.threadId), options),
+              ? recoveryRecords(String(action.threadId), options, action.cursor).replace('{"type":"complete"}\n', '')
+              : recoveryRecords(String(action.threadId), options, action.cursor),
         })
         return
       case 'active-codex-runs': {
@@ -686,7 +691,11 @@ export function emitCodexEvents(page: Page, events: Partial<TengriCodexEvent>[])
   }, events.map(codexEvent))
 }
 
-function recoveryRecords(threadId: string, options: MockOptions) {
+function recoveryRecords(threadId: string, options: MockOptions, cursor?: unknown) {
+  const earlier = options.earlierHistory
+  if (earlier && cursor === earlier.cursor) {
+    return recoveryRecords(threadId, { ...options, earlierHistory: undefined, resumeThreadRawJson: earlier.rawJson })
+  }
   const result = JSON.parse(
     options.resumeThreadRawJsonById?.[threadId] ?? options.resumeThreadRawJson ?? '{"thread":{"turns":[]}}',
   ) as Record<string, unknown>
@@ -726,6 +735,7 @@ function recoveryRecords(threadId: string, options: MockOptions) {
       eventSequence: page.sequence,
       rawJson: JSON.stringify({
         data: page.data,
+        olderCursor: index === pages.length - 1 ? earlier?.cursor : undefined,
         nextCursor: index === pages.length - 1 ? null : `items-${index + 1}`,
       }),
     })

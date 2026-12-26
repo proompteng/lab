@@ -1,3 +1,4 @@
+import { projectAgySwarmModelOverride } from '../agy-model'
 import { addAgyMcpServer } from '../server/agents-controller/provider-mcp'
 import { asRecord } from '../server/primitives'
 import { SWARM_BRIDGE_PATH, SWARM_WORKSPACE_PATH, type SwarmRunConfig } from './schema'
@@ -36,12 +37,13 @@ export const projectSwarmAdapter = (
   const adapter = asRecord(provider.adapter) ?? {}
   const key = adapterType === 'agy-cli' ? 'agy' : 'codex'
   const base = asRecord(adapter[key]) ?? {}
+  const modelBase = key === 'agy' ? projectAgySwarmModelOverride(base, swarm.model) : base
   const next = {
-    ...base,
+    ...modelBase,
     cwd: SWARM_WORKSPACE_PATH,
     prompt: undefined,
     threadId: swarm.sessionId,
-    ...(swarm.model ? { model: swarm.model } : {}),
+    ...(key !== 'agy' && swarm.model ? { model: swarm.model } : {}),
   }
   const threadConfig = asRecord(base.threadConfig) ?? {}
   return {

@@ -23,6 +23,7 @@ import {
 } from './jev/chart-checkpoint'
 import { StagedCheckpointSchema } from './jev/staged-checkpoint'
 import { readStagedInferenceCostEvidence } from './jev/staged-inference-cost-evidence'
+import { compareCodePoint } from './compare'
 
 export class InferenceCostError extends Data.TaggedError('InferenceCostError')<{
   readonly message: string
@@ -702,7 +703,7 @@ export const prepareInferenceRateCard = (rateCardInput: unknown) =>
     )
     const rateCardHash = yield* canonicalHashV1Result({
       schemaVersion: rateCard.schemaVersion,
-      rates: [...rates].sort((a, b) => a.rateHash.localeCompare(b.rateHash)).map((value) => value.rate),
+      rates: [...rates].sort((a, b) => compareCodePoint(a.rateHash, b.rateHash)).map((value) => value.rate),
     })
     return { rates, rateCardHash }
   })
@@ -715,7 +716,7 @@ export const inferenceRatesCoverWindow = (
   let coveredUntil = window.startAt
   for (const rate of rates
     .filter((rate) => rate.provider === window.provider && rate.model === window.model)
-    .toSorted((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom))) {
+    .toSorted((a, b) => compareCodePoint(a.effectiveFrom, b.effectiveFrom))) {
     if (rate.effectiveFrom > coveredUntil) break
     if (rate.effectiveUntil > coveredUntil) coveredUntil = rate.effectiveUntil
   }
@@ -827,7 +828,7 @@ export const makeInferenceCostReport = (
         }
       }
     }
-    const requests = lines.sort((a, b) => inferenceStageKey(a).localeCompare(inferenceStageKey(b)))
+    const requests = lines.sort((a, b) => compareCodePoint(inferenceStageKey(a), inferenceStageKey(b)))
     const evidenceHash = yield* canonicalHashV1Result({
       schemaVersion: evidence.schemaVersion,
       accountBindingHash: evidence.accountBindingHash,
@@ -878,7 +879,7 @@ export const makeInferenceCostReport = (
       knownEstimatedCostMicros,
       estimatedTotalCostMicros: complete ? knownEstimatedCostMicros : null,
       requests,
-      requestTimings: timings.sort((a, b) => a.requestKey.localeCompare(b.requestKey)),
+      requestTimings: timings.sort((a, b) => compareCodePoint(a.requestKey, b.requestKey)),
     }
     return { ...material, reportHash: yield* canonicalHashV1Result(material) }
   }).pipe(

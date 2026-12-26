@@ -1,0 +1,571 @@
+import { Effect } from 'effect'
+
+import { MutationOperation } from '../../broker/alpaca-mutations/model'
+import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
+import type { CycleRunnerError } from '../../cycle/runner/model'
+import { recover as recoverMutation, type PreparedProtectionClose } from '../../execution/coordinator'
+import { IntentStore } from '../../execution/intents/domain'
+import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
+import { MutationStore } from '../../execution/mutations/model'
+import { SubmissionDenialReason } from '../../execution/submission-denial'
+import { quantityScale } from '../../quantity'
+import { regularEquitySessionCloseAt } from '../../market-hours'
+import type { ReconciliationPassResult } from '../../reconciler'
+import type { Policy } from '../../risk'
+import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
+import { strategyTradingProtocol } from '../../strategy'
+import { TargetPlanReason, TargetPlanStatus } from '../../target-planner/index'
+import { currentUtcInstant } from '../../time'
+import { startBoundCyclePhase, stepBoundCyclePhase } from '../cycle-scheduler-machines'
+import {
+  reconciliationRunnerError,
+  requireMutationAuthorityGeneration,
+  type ReconciliationPassError,
+} from '../decision-builder'
+import { boundExecutionCycleCloseWindow } from '../execution-window'
+import type {
+  BoundExecutionCycleOutcome,
+  ExecutionCapability,
+  ExecutionMutationLogContext,
+  ObserveAutonomousCycleInput,
+  ObserveDecisionRuntime,
+  ObserveStartupPreparation,
+  ReconciliationRuntime,
+  RecoveryFirstRuntime,
+} from '../model'
+import { mutationIntentReconciliationDelayMs, type PreparedMutationCycleStep } from '../mutation-decisions'
+import {
+  prepareMutationIntent,
+  type MutationPreparationFacts,
+  type MutationPreparationFactsRequest,
+} from '../mutation-intent-interpreter'
+import {
+  executeMutationIntent,
+  executeMutationIntentWithExecutor,
+  mutationRunnerError,
+  restrictMutationAuthority,
+} from '../mutation-interpreter'
+import { advancePositionProtection } from '../position-protection-interpreter'
+import { ensureExecutionCycleClosure, entryExecutionCycleIntentEvidence } from './closure'
+import {
+  blockedEntryRequiresCloseOnlyContainment,
+  closeWindowForCycle,
+  executionMutationSubmissionAllowed,
+  readExecutionCycleClosure,
+  readLatestExecutionCycleCloseReplan,
+  runtimeStrategyMatchesCycle,
+  type ExecutionReconciliation,
+} from './contracts'
+
+const readMutationPreparationFacts = (
+  request: MutationPreparationFactsRequest<
+    ObserveDecisionRuntime,
+    ReconciliationPassError,
+    ObserveAutonomousCycleInput,
+    ObserveStartupPreparation
+  >,
+): Effect.Effect<MutationPreparationFacts, CycleRunnerError, ObserveDecisionRuntime> =>
+  Effect.gen(function* () {
+    const reconciliation = yield* request.reconcile.pipe(Effect.mapError(reconciliationRunnerError))
+    const evaluatedAt = yield* currentUtcInstant
+    const authority = yield* Effect.fromResult(
+      requireMutationAuthorityGeneration(reconciliation, request.policy, request.input.authorityGenerationHash),
+    ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
+    return {
+      snapshot: {
+        contentHash: request.document.bindings.snapshotContentHash,
+        finalizedAt: request.document.bindings.snapshotFinalizedAt,
+      },
+      reconciliation,
+      authority: authority.authority,
+      evaluatedAt,
+    }
+  })
+
+export interface PrepareNextMutationIntentInput {
+  readonly input: ObserveAutonomousCycleInput
+  readonly preparation: ObserveStartupPreparation
+  readonly policy: Policy
+  readonly cycle: AutonomousCycle
+  readonly document: ExecutionDecisionDocument
+  readonly reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, ReconciliationRuntime>
+  readonly allowSubmit?: boolean
+  readonly drainOpenOrders?: boolean
+}
+
+export const prepareNextMutationIntent = (
+  request: PrepareNextMutationIntentInput,
+): Effect.Effect<PreparedMutationCycleStep, CycleRunnerError, ObserveDecisionRuntime | IntentStore | MutationStore> =>
+  prepareMutationIntent(
+    request.input,
+    request.preparation,
+    request.policy,
+    request.cycle,
+    request.document,
+    request.reconcile,
+    request.allowSubmit ?? true,
+    request.drainOpenOrders ?? false,
+    {
+      now: currentUtcInstant,
+      readFacts: readMutationPreparationFacts,
+      restrictAuthority: restrictMutationAuthority,
+    },
+  )
+
+export const executePreparedMutationCycleStep = (
+  cycle: AutonomousCycle,
+  step: Extract<PreparedMutationCycleStep, { readonly _tag: 'Execute' }>,
+  capability: ExecutionCapability,
+  closeOnly: boolean,
+  protectionClose?: PreparedProtectionClose,
+  regularEquityCloseAt?: string,
+): Effect.Effect<BoundExecutionCycleOutcome, CycleRunnerError, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
+    const logContext: ExecutionMutationLogContext = {
+      cycleId: cycle.identity.cycleId,
+      intentId: step.intentId,
+      mutationAction: step.action,
+      mutationPhase: closeOnly ? 'CLOSE' : 'ENTRY',
+    }
+    if (capability._tag === 'CloseOnly' && step.action === 'SUBMIT' && !closeOnly) {
+      return yield* mutationRunnerError({
+        message: 'close-only recovery cannot submit an entry',
+        failure: 'contract',
+      })
+    }
+    yield* Effect.logInfo('Execution mutation selected').pipe(Effect.annotateLogs(logContext))
+    const execute =
+      capability._tag !== 'RecoveryOnly'
+        ? executeMutationIntent(
+            capability.executionProgram,
+            step.intentId,
+            step.action,
+            step.action === 'SUBMIT' ? step.submitExpiresAt : undefined,
+            step.action === 'CANCEL' ? step.cancellationAdmission : undefined,
+            protectionClose,
+            regularEquityCloseAt,
+          )
+        : executeMutationIntentWithExecutor({
+            executor: { recover: recoverMutation },
+            intentId: step.intentId,
+            action: step.action,
+            submitExpiresAt: step.action === 'SUBMIT' ? step.submitExpiresAt : undefined,
+          })
+    const executed = yield* execute.pipe(
+      Effect.tapError((error) =>
+        Effect.logError('Execution mutation failed').pipe(
+          Effect.annotateLogs({ ...logContext, failure: error.failure }),
+        ),
+      ),
+    )
+    yield* Effect.logInfo('Execution mutation settled').pipe(
+      Effect.annotateLogs({
+        ...logContext,
+        mutationOperation: executed.operation,
+        mutationAdvanced: executed.mutationAdvanced,
+        settlement: executed.settlement.outcome,
+        ...(executed.denialReason === undefined ? {} : { denialReason: executed.denialReason }),
+      }),
+    )
+    const staleScopedClose =
+      protectionClose !== undefined &&
+      executed.settlement.outcome === 'denied' &&
+      executed.denialReason === SubmissionDenialReason.BrokerStateStale
+    if (
+      executed.operation === MutationOperation.Submit &&
+      executed.settlement.outcome !== 'accepted' &&
+      !staleScopedClose
+    ) {
+      yield* restrictMutationAuthority(
+        executionCycleRestrictionSubject,
+        `bound cycle ${cycle.identity.cycleId}: intent ${step.intentId} submit settled ${executed.settlement.outcome}`,
+      )
+    }
+    if (executed.mutationAdvanced)
+      return {
+        _tag: 'PostMutationReconciliation',
+        cycle,
+        delayMs: mutationIntentReconciliationDelayMs(executed),
+        logContext,
+        observedAt: step.observedAt,
+        cancellationConfirmationIntentId: step.action === 'CANCEL' ? step.intentId : undefined,
+      }
+    return { _tag: 'Wait' as const, observedAt: step.observedAt, waitReason: 'MUTATION_NOT_ADVANCED' }
+  })
+
+export const executeBoundExecutionCycle = (
+  input: ObserveAutonomousCycleInput,
+  preparation: ObserveStartupPreparation,
+  policy: Policy,
+  cycle: AutonomousCycle,
+  document: ExecutionDecisionDocument,
+  reconciliation: ExecutionReconciliation,
+  capability: ExecutionCapability,
+): Effect.Effect<BoundExecutionCycleOutcome, CycleRunnerError, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
+    const reconcile = reconciliation.read
+    const observedAt = yield* currentUtcInstant
+    const runtimeMatchesCycle = runtimeStrategyMatchesCycle(input, cycle)
+    if (!runtimeMatchesCycle || preparation.executionModel.schemaVersion !== 'bayn.execution-model.v6') {
+      return yield* mutationRunnerError({
+        message: 'bound execution cycle does not match the active intraday runtime',
+        failure: 'contract',
+      })
+    }
+    const protocol = strategyTradingProtocol(input.strategy)
+    const closeWindow = yield* closeWindowForCycle(cycle, document, protocol, observedAt)
+    const entrySubmissionCutoffAt =
+      cycle.window.submissionCutoffAt < closeWindow.startAt ? cycle.window.submissionCutoffAt : closeWindow.startAt
+    const entryPhaseInput: ObserveAutonomousCycleInput = {
+      ...input,
+      mutationPhase: 'ENTRY',
+    }
+    const committedClosure =
+      input.executionCycleClosureStore === undefined
+        ? undefined
+        : yield* readExecutionCycleClosure(cycle.identity.cycleId, input.executionCycleClosureStore)
+    const isPerLegAlphaClosure =
+      document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+      (document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
+        document.strategyDecision.phase === 'NOISE_AREA_TREND')
+    const closeDue =
+      observedAt >= closeWindow.startAt ||
+      (!isPerLegAlphaClosure &&
+        committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5')
+    const closeOnlyContainmentReason =
+      document.targetPlan.status === TargetPlanStatus.Blocked &&
+      (document.targetPlan.reason === TargetPlanReason.ShortPositionNotAllowed ||
+        document.targetPlan.reason === TargetPlanReason.InputMismatch ||
+        document.targetPlan.reason === TargetPlanReason.IdentityMismatch ||
+        document.targetPlan.reason === TargetPlanReason.InsufficientBuyLiquidity ||
+        document.targetPlan.reason === TargetPlanReason.InsufficientSellLiquidity)
+    const entryRequiresCloseOnlyContainment = closeOnlyContainmentReason
+      ? yield* reconcile.pipe(
+          Effect.mapError((cause) =>
+            reconciliationRunnerError(cause, 'blocked entry containment reconciliation failed'),
+          ),
+          Effect.map(({ brokerState }) =>
+            blockedEntryRequiresCloseOnlyContainment(document.targetPlan, brokerState.positions, protocol.universe),
+          ),
+        )
+      : false
+    let closeOnly = false
+    let phaseInput = entryPhaseInput
+    let step: PreparedMutationCycleStep | undefined
+    let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
+      type: 'START',
+      closeDue,
+      entryRequiresCloseOnlyContainment,
+      hasPerLegClosure: !closeDue && committedClosure !== undefined && isPerLegAlphaClosure,
+    })
+
+    if (phase.matches('ReturnWait')) {
+      return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'CLOSE_ONLY_UNTIL_CLOSE' }
+    }
+
+    if (phase.matches('EntryDraining')) {
+      const entryDrain = yield* prepareNextMutationIntent({
+        input: entryPhaseInput,
+        preparation,
+        policy,
+        cycle,
+        document,
+        reconcile,
+        allowSubmit: false,
+        drainOpenOrders: capability._tag !== 'RecoveryOnly',
+      })
+      phase = stepBoundCyclePhase(phase, {
+        type: 'ENTRY_DRAIN_RESULT',
+        outcome:
+          entryDrain._tag === 'Execute' ? 'Execute' : entryDrain._tag === 'Complete' ? 'Complete' : 'WaitOrBlock',
+      })
+      if (entryDrain._tag === 'Execute') {
+        step = entryDrain
+      } else if (entryDrain._tag !== 'Complete') {
+        return entryDrain
+      }
+    }
+
+    if (step === undefined) {
+      let closeDocument: ExecutionDecisionDocument | undefined
+      let closeReconciliation: ReconciliationPassResult | undefined
+      if (phase.matches('ClosureReplanning')) {
+        const ongoing = yield* ensureExecutionCycleClosure({
+          input,
+          preparation,
+          policy,
+          cycle,
+          entryDocument: document,
+          closeWindow,
+          reconcile,
+          refreshReconciliation: reconciliation.refresh,
+          existing: committedClosure,
+        })
+        phase = stepBoundCyclePhase(phase, {
+          type: 'CLOSURE_RESULT',
+          outcome:
+            ongoing._tag === 'Close'
+              ? 'Close'
+              : ongoing._tag === 'LegSettled'
+                ? 'LegSettled'
+                : ongoing._tag === 'Wait'
+                  ? 'Wait'
+                  : 'CompleteOrBlock',
+        })
+        if (ongoing._tag === 'Close') {
+          closeDocument = ongoing.document
+          closeReconciliation = ongoing.reconciliation
+        } else if (ongoing._tag !== 'LegSettled') return ongoing
+      }
+      if (phase.matches('ProtectionChecking')) {
+        const activeClosure =
+          committedClosure === undefined || input.executionCycleClosureStore === undefined
+            ? undefined
+            : readLatestExecutionCycleCloseReplan(cycle.identity.cycleId, input.executionCycleClosureStore).pipe(
+                Effect.map((latest) => latest ?? committedClosure),
+              )
+        const protectionFacts = yield* reconcile.pipe(Effect.mapError(reconciliationRunnerError))
+        const protection = yield* advancePositionProtection({
+          input,
+          cycle,
+          document,
+          protocol,
+          policy,
+          reconciliation: protectionFacts,
+          capability,
+          closeDue: true,
+          closeExpiresAt: closeWindow.expiresAt,
+          ...(activeClosure === undefined ? {} : { committedClosure: activeClosure }),
+        })
+        phase = stepBoundCyclePhase(phase, {
+          type: 'PROTECTION_RESULT',
+          outcome:
+            protection._tag === 'PostMutationReconciliation'
+              ? 'WaitOrReconcile'
+              : protection._tag === 'Ready'
+                ? 'Ready'
+                : protection.step._tag === 'Execute'
+                  ? 'Execute'
+                  : protection.step._tag === 'Complete'
+                    ? 'Complete'
+                    : 'WaitOrReconcile',
+          hasCommittedClosure: committedClosure !== undefined,
+        })
+        if (protection._tag === 'PostMutationReconciliation') return protection
+        if (protection._tag === 'Step') {
+          if (protection.step._tag === 'Execute') {
+            step = { ...protection.step, observedAt: yield* currentUtcInstant }
+            closeOnly = true
+          } else if (phase.matches('Terminalizing') || phase.matches('ReturnWait')) {
+            return protection.step
+          }
+        }
+        if (phase.matches('ClosurePlanning') || phase.matches('ClosureReplanning')) {
+          const closure = yield* ensureExecutionCycleClosure({
+            input,
+            preparation,
+            policy,
+            cycle,
+            entryDocument: document,
+            closeWindow,
+            reconcile,
+            refreshReconciliation: reconciliation.refresh,
+            existing: committedClosure,
+            closeDue: true,
+          })
+          phase = stepBoundCyclePhase(phase, {
+            type: 'CLOSURE_RESULT',
+            outcome:
+              closure._tag === 'Close'
+                ? 'Close'
+                : closure._tag === 'LegSettled'
+                  ? 'LegSettled'
+                  : closure._tag === 'Wait'
+                    ? 'Wait'
+                    : 'CompleteOrBlock',
+          })
+          if (closure._tag === 'LegSettled' || phase.matches('AwaitingReconciliation')) {
+            return {
+              _tag: 'Wait',
+              observedAt: yield* currentUtcInstant,
+              waitReason: 'CLOSE_RECONCILIATION_PENDING',
+            }
+          }
+          if (closure._tag !== 'Close') return closure
+          closeDocument = closure.document
+          closeReconciliation = closure.reconciliation
+        }
+      }
+      if (step === undefined) {
+        const boundCloseWindow =
+          closeDocument === undefined ? closeWindow : boundExecutionCycleCloseWindow(closeWindow, closeDocument)
+        closeOnly = closeDocument !== undefined
+        phaseInput = closeOnly
+          ? {
+              ...input,
+              mutationPhase: 'CLOSE',
+              executionCycleCloseSubmitCutoffAt: boundCloseWindow.submitCutoffAt,
+              executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
+            }
+          : entryPhaseInput
+        const submissionObservedAt = yield* currentUtcInstant
+        step = yield* prepareNextMutationIntent({
+          input: phaseInput,
+          preparation,
+          policy,
+          cycle,
+          document: closeDocument ?? document,
+          reconcile: closeReconciliation === undefined ? reconcile : Effect.succeed(closeReconciliation),
+          allowSubmit: executionMutationSubmissionAllowed({
+            capability: capability._tag,
+            phase: closeOnly ? 'CLOSE' : 'ENTRY',
+            submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
+            observedAt: submissionObservedAt,
+          }),
+        })
+      }
+    }
+    if (step._tag !== 'Execute') {
+      if (step._tag !== 'Complete') return step
+      const entryCutoffAt = closeWindow.startAt
+      const terminalFacts = yield* reconcile.pipe(
+        Effect.mapError((cause) => reconciliationRunnerError(cause, 'entry execution terminal reconciliation failed')),
+      )
+      const entryIntentEvidence = yield* entryExecutionCycleIntentEvidence(document, terminalFacts.brokerState.orders)
+      if (entryIntentEvidence === 'MISSING') {
+        return { _tag: 'Block', reason: CycleTerminalReason.MissedSubmission, observedAt: step.observedAt }
+      }
+      const terminalObservedAt = yield* currentUtcInstant
+      const terminalization = decideExecutionMandateCycleTerminalization({
+        closeOnly,
+        observedAt: terminalObservedAt,
+        entryCutoffAt,
+        entryHasUnsuccessfulIntent: entryIntentEvidence === 'UNSUCCESSFUL',
+        entrySettledWithoutFill: entryIntentEvidence === 'BENIGN_ZERO_FILL',
+      })
+      switch (terminalization._tag) {
+        case 'WaitForClose': {
+          phase = stepBoundCyclePhase(phase, { type: 'ENTRY_STEP_RESULT', outcome: 'WaitForClose' })
+          if (input.intradayMarketData === undefined || document.executionSession === undefined)
+            return yield* mutationRunnerError({
+              message: 'Jev position management requires its market reader and bound session',
+              failure: 'contract',
+            })
+          if (terminalFacts.riskContext.unknownMutationCount !== 0 || !terminalFacts.report.metrics.accountingExact)
+            return { _tag: 'Wait', observedAt: step.observedAt, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' }
+          const protection = yield* advancePositionProtection({
+            input,
+            cycle,
+            document,
+            protocol,
+            policy,
+            reconciliation: terminalFacts,
+            capability,
+            closeDue: false,
+            closeExpiresAt: closeWindow.expiresAt,
+            minimumProtectionQuantityAtoms: quantityScale,
+            fractionalProtectionSupported: false,
+          })
+          const needsLiquidation =
+            protection._tag === 'Ready'
+              ? protection.exitTarget !== undefined || protection.liquidationRequired === true
+              : undefined
+          phase = stepBoundCyclePhase(phase, {
+            type: 'PROTECTION_RESULT',
+            outcome:
+              protection._tag === 'PostMutationReconciliation'
+                ? 'WaitOrReconcile'
+                : protection._tag === 'Ready'
+                  ? 'Ready'
+                  : protection.step._tag === 'Execute'
+                    ? 'Execute'
+                    : protection.step._tag === 'Complete'
+                      ? 'Complete'
+                      : 'WaitOrReconcile',
+            hasCommittedClosure: committedClosure !== undefined,
+            ...(needsLiquidation === undefined ? {} : { needsLiquidation }),
+          })
+          if (protection._tag === 'PostMutationReconciliation') return protection
+          if (protection._tag === 'Step') {
+            if (protection.step._tag !== 'Execute') return protection.step
+            step = { ...protection.step, observedAt: yield* currentUtcInstant }
+            closeOnly = true
+            break
+          }
+          if (phase.matches('ReturnHeld'))
+            return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'JEV_POSITION_HELD' }
+          const closure = yield* ensureExecutionCycleClosure({
+            input,
+            preparation,
+            policy,
+            cycle,
+            entryDocument: document,
+            closeWindow,
+            reconcile,
+            refreshReconciliation: reconciliation.refresh,
+            existing: committedClosure,
+            ...(protection.exitTarget === undefined ? {} : { exitTarget: protection.exitTarget }),
+            ...(protection.liquidationRequired === true ? { forceLiquidate: true } : {}),
+          })
+          phase = stepBoundCyclePhase(phase, {
+            type: 'CLOSURE_RESULT',
+            outcome:
+              closure._tag === 'Close'
+                ? 'Close'
+                : closure._tag === 'LegSettled'
+                  ? 'LegSettled'
+                  : closure._tag === 'Wait'
+                    ? 'Wait'
+                    : 'CompleteOrBlock',
+          })
+          if (closure._tag === 'LegSettled') {
+            return {
+              _tag: 'Wait',
+              observedAt: yield* currentUtcInstant,
+              waitReason: phase.matches('AwaitingReconciliation')
+                ? 'CLOSE_RECONCILIATION_PENDING'
+                : 'JEV_POSITION_HELD',
+            }
+          }
+          if (closure._tag !== 'Close') return closure
+          const boundCloseWindow = boundExecutionCycleCloseWindow(closeWindow, closure.document)
+          closeOnly = true
+          phaseInput = {
+            ...input,
+            mutationPhase: 'CLOSE',
+            executionCycleCloseSubmitCutoffAt: boundCloseWindow.submitCutoffAt,
+            executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
+          }
+          step = yield* prepareNextMutationIntent({
+            input: phaseInput,
+            preparation,
+            policy,
+            cycle,
+            document: closure.document,
+            reconcile: closure.reconciliation === undefined ? reconcile : Effect.succeed(closure.reconciliation),
+            allowSubmit: executionMutationSubmissionAllowed({
+              capability: capability._tag,
+              phase: 'CLOSE',
+              submissionCutoffAt: boundCloseWindow.submitCutoffAt,
+              observedAt: yield* currentUtcInstant,
+            }),
+          })
+          if (step._tag !== 'Execute') return step
+          step = { ...step, observedAt: yield* currentUtcInstant }
+          break
+        }
+        case 'Block':
+          return { _tag: 'Block', reason: CycleTerminalReason.Risk, observedAt: step.observedAt }
+        case 'Complete':
+          return step
+      }
+    }
+    return yield* executePreparedMutationCycleStep(
+      cycle,
+      step,
+      capability,
+      closeOnly,
+      undefined,
+      regularEquitySessionCloseAt(document.executionSession?.calendar, cycle.identity.executionSessionDate),
+    )
+  })

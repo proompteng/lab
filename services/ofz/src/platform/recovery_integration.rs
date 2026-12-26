@@ -777,15 +777,32 @@ async fn qualify(
     assert_eq!(agents.starts(), 0);
     ofz_disabled_task.abort();
 
-    // 2. Enabled ResultStore + Relay (both direct service and real gRPC channel).
+    // 2. Enabled ResultStore loaded from a Kubernetes-style projected `..data` symlink key file.
+    let key_mount = config_dir.join("result-key-mount");
+    let key_ts_dir = key_mount.join("..2026_12_14_00_00_00.000001");
+    std::fs::create_dir_all(&key_ts_dir).unwrap();
+    std::fs::write(key_ts_dir.join("result_key"), [0x5au8; 32]).unwrap();
+    let key_symlink = key_mount.join("result_key");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&key_ts_dir, key_mount.join("..data")).unwrap();
+        std::os::unix::fs::symlink(key_mount.join("..data/result_key"), &key_symlink).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&key_symlink, [0x5au8; 32]).unwrap();
+    }
+    let wrong_key_file = config_dir.join("wrong-result.key");
+    std::fs::write(&wrong_key_file, [0x6bu8; 32]).unwrap();
+
     let (ofz_ch, ofz_task) = spawn_ofz(
         database.clone(),
         native.clone(),
-        ResultStore::new(&[0x5a; 32]).unwrap(),
+        ResultStore::from_path(&key_symlink).unwrap(),
     )
     .await;
     let relay = relay::service::Service::new(
-        clients,
+        clients.clone(),
         vec![
             agents_connector(
                 "agents",
@@ -869,9 +886,158 @@ async fn qualify(
     ))
     .await;
 
+    Box::pin(phase_key_isolation_and_replica_faults(
+        database,
+        native,
+        &clients,
+        &relay,
+        &agents,
+        &agents_endpoint,
+        &ca_file,
+        &token_file,
+        &key_symlink,
+        &wrong_key_file,
+        &run_uid,
+    ))
+    .await;
+
     relay_grpc_task.abort();
     ofz_task.abort();
     agents_task.abort();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn phase_key_isolation_and_replica_faults(
+    database: &Database,
+    native: &Native,
+    clients: &sdk::GetPlatformConfigurationResponse,
+    primary_relay: &relay::service::Service,
+    agents: &AgentsFixture,
+    agents_endpoint: &str,
+    ca_file: &Path,
+    token_file: &Path,
+    key_symlink: &Path,
+    wrong_key_file: &Path,
+    run_uid: &str,
+) {
+    use wire::relay_service_server::RelayService;
+
+    // Retain an encrypted execution result through the primary Ofz replica.
+    let starts_before = agents.starts();
+    let payload = start_run_payload(
+        "fixture-client",
+        "agents",
+        run_uid,
+        "step/replica-key-isolation",
+        "verify multi-replica key parity and mismatch fail-closed",
+        None,
+        None,
+        true,
+        true,
+        Some(300),
+        None,
+    );
+    let body = serde_json::to_string(&payload).unwrap();
+    let resp = primary_relay
+        .execute(workload_execute(body.as_bytes(), FIXTURE_FIRST))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(resp.result.is_empty());
+    assert!(is_valid_result_reference(&resp.result_reference));
+    assert_eq!(agents.starts(), starts_before + 1);
+
+    let make_relay = |ch: tonic::transport::Channel| {
+        relay::service::Service::new(
+            clients.clone(),
+            vec![agents_connector(
+                "agents",
+                agents_endpoint,
+                ca_file,
+                token_file,
+                16_384,
+                true,
+            )],
+            ch,
+        )
+        .unwrap()
+    };
+
+    // 1. A second Ofz replica loaded from the matching symlink key file decrypts cleanly with zero upstream retries.
+    let (replica_ok_ch, replica_ok_task) = spawn_ofz(
+        database.clone(),
+        native.clone(),
+        ResultStore::from_path(key_symlink).unwrap(),
+    )
+    .await;
+    let relay_ok = make_relay(replica_ok_ch);
+    let fetched = relay_ok
+        .get_execution_result(workload_result_lookup(
+            &body,
+            &resp.result_reference,
+            FIXTURE_FIRST,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        Sha256::digest(&fetched.result).as_slice(),
+        resp.result_hash.as_slice()
+    );
+    assert_eq!(agents.starts(), starts_before + 1);
+    replica_ok_task.abort();
+
+    // 2. An Ofz replica booted with a mismatched 32-byte key fails closed with DataLoss without re-dispatching.
+    let (replica_mismatch_ch, replica_mismatch_task) = spawn_ofz(
+        database.clone(),
+        native.clone(),
+        ResultStore::from_path(wrong_key_file).unwrap(),
+    )
+    .await;
+    let relay_mismatch = make_relay(replica_mismatch_ch);
+    assert_eq!(
+        relay_mismatch
+            .get_execution_result(workload_result_lookup(
+                &body,
+                &resp.result_reference,
+                FIXTURE_FIRST,
+                None,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    assert_eq!(agents.starts(), starts_before + 1);
+    replica_mismatch_task.abort();
+
+    // 3. An Ofz replica booted without the key (disabled) fails closed with FailedPrecondition on body fetch,
+    // while metadata-only GetExecution lookup still succeeds honestly.
+    let (replica_disabled_ch, replica_disabled_task) =
+        spawn_ofz(database.clone(), native.clone(), ResultStore::disabled()).await;
+    let relay_disabled = make_relay(replica_disabled_ch);
+    assert_eq!(
+        relay_disabled
+            .get_execution_result(workload_result_lookup(
+                &body,
+                &resp.result_reference,
+                FIXTURE_FIRST,
+                None,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    let lookup = relay_disabled
+        .get_execution(workload_lookup(&body, FIXTURE_FIRST, None, None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(lookup.execution.unwrap().result_hash, resp.result_hash);
+    assert_eq!(agents.starts(), starts_before + 1);
+    replica_disabled_task.abort();
 }
 
 async fn phase_reference_path(

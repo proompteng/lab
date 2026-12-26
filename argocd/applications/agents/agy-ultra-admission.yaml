@@ -3,7 +3,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agents-agy-ultra-configuration
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -36,8 +36,10 @@ spec:
     - name: resource
       expression: >-
         request.operation == 'DELETE' ? dyn(oldObject) : dyn(object)
-    - name: owner
-      expression: request.userInfo.username in ['admin', 'oidc:greg', 'system:serviceaccount:argocd:argocd-application-controller']
+    - name: systemPrincipal
+      expression: request.userInfo.username.startsWith('system:')
+    - name: gitops
+      expression: request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'
     - name: controller
       expression: request.userInfo.username == 'system:serviceaccount:agents:agents-sa'
     - name: protectedRun
@@ -53,24 +55,32 @@ spec:
             ((has(variables.resource.spec.providerRef) && variables.resource.spec.providerRef.name == 'agy-ultra') ||
               (oldObject != null && has(dyn(oldObject).spec.providerRef) && dyn(oldObject).spec.providerRef.name == 'agy-ultra'))))
   validations:
+    # Enforce configuration and controller isolation invariants directly in kube-apiserver while allowing
+    # shared control-plane (agents-sa) and direct operator submissions of agy-ultra AgentRuns.
     - expression: >-
-        !(variables.protectedRun || variables.protectedConfiguration) || variables.owner ||
-        (variables.controller &&
-          ((request.operation == 'UPDATE' && object.spec == oldObject.spec) ||
-            (variables.protectedRun && request.operation == 'DELETE' && has(dyn(oldObject).status) &&
-              has(dyn(oldObject).status.phase) && dyn(oldObject).status.phase in ['Succeeded', 'Failed', 'Cancelled'])))
-      message: The personal Ultra runner is managed by its owner.
+        !(variables.protectedRun || variables.protectedConfiguration) ||
+        !variables.systemPrincipal ||
+        (variables.gitops && variables.protectedConfiguration) ||
+        (variables.controller && variables.protectedRun &&
+          (request.operation == 'CREATE' ||
+            request.operation == 'DELETE' ||
+            (request.operation == 'UPDATE' && object.spec == oldObject.spec)))
+      message: Ultra Agent/AgentProvider configuration is restricted to GitOps or cluster operators; only the Agents controller or non-system callers may manage Ultra AgentRuns.
     - expression: >-
         !variables.protectedRun ||
-        (variables.resource.metadata.name.startsWith('agy-ultra-') && variables.resource.spec.runtime.type == 'job')
-      message: Personal Ultra runs require the job runtime and an agy-ultra- name.
+        (variables.resource.spec.runtime.type == 'job' &&
+          (!has(variables.resource.spec.workload) ||
+            !has(variables.resource.spec.workload.image) ||
+            variables.resource.spec.workload.image == '') &&
+          (request.operation != 'UPDATE' || object.spec == oldObject.spec))
+      message: Protected Ultra runs require the job runtime, the pinned runner image (no spec.workload.image override), and an immutable spec.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agents-agy-ultra-configuration
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   policyName: agents-agy-ultra-configuration
   validationActions: [Deny]
@@ -80,7 +90,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agents-agy-ultra-workload
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -127,8 +137,8 @@ spec:
     - name: podMetadata
       expression: >-
         variables.pod ? dyn(object).metadata : dyn(object).spec.template.metadata
-    - name: owner
-      expression: request.userInfo.username in ['admin', 'oidc:greg']
+    - name: systemPrincipal
+      expression: request.userInfo.username.startsWith('system:')
     - name: gitops
       expression: request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'
     - name: deploymentController
@@ -157,7 +167,7 @@ spec:
     - expression: >-
         !has(variables.podSpec.serviceAccountName) || variables.podSpec.serviceAccountName != 'agents-sa' ||
         (request.resource.resource == 'deployments' ?
-          (object.metadata.name in ['agents', 'agents-controllers'] && (variables.owner || variables.gitops)) :
+          (object.metadata.name in ['agents', 'agents-controllers'] && (!variables.systemPrincipal || variables.gitops)) :
           (variables.job ? (variables.gitops && object.metadata.name in variables.smokeHooks) :
             (has(object.metadata.ownerReferences) &&
             (request.resource.resource == 'replicasets' ?
@@ -174,7 +184,7 @@ spec:
         !has(variables.podSpec.serviceAccountName) ||
         !(variables.podSpec.serviceAccountName in ['agents-swarm', 'agents-provider-admission']) ||
         (request.resource.resource == 'deployments' ?
-          (object.metadata.name == variables.podSpec.serviceAccountName && (variables.owner || variables.gitops)) :
+          (object.metadata.name == variables.podSpec.serviceAccountName && (!variables.systemPrincipal || variables.gitops)) :
           (has(object.metadata.ownerReferences) &&
             (request.resource.resource == 'replicasets' ?
               (variables.deploymentController &&
@@ -189,29 +199,31 @@ spec:
       message: The Agents Swarm and provider-admission control-plane identities are reserved for their managed Deployments.
     - expression: >-
         !(variables.sessionMount || variables.runnerAccount || variables.runnerLabels) ||
-        (object.metadata.name.startsWith('agy-ultra-') &&
-          (variables.owner || (variables.runnerAccount && variables.runnerLabels &&
+        (!variables.systemPrincipal && (variables.pod || variables.job)) ||
+        (variables.runnerAccount && variables.runnerLabels &&
+          (!has(variables.podSpec.volumes) ||
             variables.podSpec.volumes.all(volume, !has(volume.persistentVolumeClaim) ||
               volume.persistentVolumeClaim.claimName != 'agy-ultra-shared-session' ||
-              (has(volume.persistentVolumeClaim.readOnly) && volume.persistentVolumeClaim.readOnly)) &&
-            has(object.metadata.ownerReferences) &&
-            (variables.job ?
-              (request.userInfo.username == 'system:serviceaccount:agents:agents-sa' &&
-                object.metadata.ownerReferences.exists(ref, ref.kind == 'AgentRun' &&
-                  ref.apiVersion == 'agents.proompteng.ai/v1alpha1' && ref.name.startsWith('agy-ultra-') &&
-                  'agents.proompteng.ai/agent-run' in variables.podMetadata.labels &&
-                  variables.podMetadata.labels['agents.proompteng.ai/agent-run'] == ref.name)) :
-              (variables.jobController &&
-                object.metadata.ownerReferences.exists(ref, ref.kind == 'Job' && ref.apiVersion == 'batch/v1' &&
-                  ref.name.startsWith('agy-ultra-') && has(ref.controller) && ref.controller))))))
-      message: The personal Ultra session volume and runner identity are reserved for owner-created or controller-managed Ultra workloads.
+              (has(volume.persistentVolumeClaim.readOnly) && volume.persistentVolumeClaim.readOnly))) &&
+          has(object.metadata.ownerReferences) &&
+          (variables.job ?
+            (request.userInfo.username == 'system:serviceaccount:agents:agents-sa' &&
+              object.metadata.ownerReferences.exists(ref, ref.kind == 'AgentRun' &&
+                ref.apiVersion == 'agents.proompteng.ai/v1alpha1' &&
+                has(ref.uid) && ref.uid != '' &&
+                'agents.proompteng.ai/agent-run' in variables.podMetadata.labels &&
+                variables.podMetadata.labels['agents.proompteng.ai/agent-run'] == ref.name)) :
+            (variables.pod && variables.jobController &&
+              object.metadata.ownerReferences.exists(ref, ref.kind == 'Job' && ref.apiVersion == 'batch/v1' &&
+                has(ref.controller) && ref.controller && has(ref.uid) && ref.uid != ''))))
+      message: The personal Ultra session volume and runner identity require read-only mounting and verified Job/AgentRun ownership.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agents-agy-ultra-workload
   annotations:
-    argocd.argoproj.io/sync-wave: '-2'
+    argocd.argoproj.io/sync-wave: '-5'
 spec:
   policyName: agents-agy-ultra-workload
   validationActions: [Deny]
@@ -238,11 +250,14 @@ spec:
         operations: [UPDATE]
         resources: [pods/ephemeralcontainers]
   validations:
+    # Defense-in-depth against service-account interactive access; dynamic Pod inspection (SA, PVC,
+    # and Job->AgentRun ownership regardless of Pod name) is enforced for both Ofz-authorized and
+    # workload-isolated (mode: none) providers by ValidatingWebhookConfiguration/agents-provider-authorization.
     - expression: >-
         !(request.name.contains('agy-ultra-') ||
           request.name.matches('^(https?:)?agents((-controllers|-swarm|-provider-admission)?-[a-z0-9]{8,10}|-smoke-(run|cleanup))-[a-z0-9]{5}(:[0-9]+)?$')) ||
-        request.userInfo.username in ['admin', 'oidc:greg']
-      message: Only the owner may access Ultra and Agents control-plane containers.
+        !request.userInfo.username.startsWith('system:')
+      message: Service accounts may not access Ultra or Agents control-plane containers.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -276,14 +291,16 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [volumesnapshots]
   validations:
+    # Service accounts may never clone or snapshot the session volume; ValidatingWebhookConfiguration/
+    # agents-provider-authorization enforces matching workload-isolation and Ofz admin checks dynamically.
     - expression: >-
-        request.userInfo.username in ['admin', 'oidc:greg'] ||
+        !request.userInfo.username.startsWith('system:') ||
         (request.resource.resource == 'persistentvolumeclaims' ?
           ((!has(dyn(object).spec.dataSource) || dyn(object).spec.dataSource.name != 'agy-ultra-shared-session') &&
             (!has(dyn(object).spec.dataSourceRef) || dyn(object).spec.dataSourceRef.name != 'agy-ultra-shared-session')) :
           (!has(dyn(object).spec.source.persistentVolumeClaimName) ||
             dyn(object).spec.source.persistentVolumeClaimName != 'agy-ultra-shared-session'))
-      message: Only the personal Ultra session owner may copy its credential volume.
+      message: Service accounts may not copy or snapshot the personal Ultra credential volume.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

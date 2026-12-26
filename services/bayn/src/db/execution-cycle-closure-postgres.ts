@@ -6,6 +6,7 @@ import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { currentUtcInstant } from '../time'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
+import { ClosureDocumentPaths, jsonbValue } from './jsonb-paths'
 import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
 import {
   ExecutionCycleClosureStore,
@@ -309,13 +310,13 @@ const makeStore = Effect.gen(function* () {
           SELECT 1
           FROM intents AS target
           JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = target.cycle_id,
-          LATERAL jsonb_array_elements_text(closure.document #> '{document,orderedIntentIds}') AS intent(value)
+          LATERAL jsonb_array_elements_text(${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)}) AS intent(value)
           WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
         ) OR EXISTS (
           SELECT 1
           FROM intents AS target
           JOIN autonomous_cycle_paper_close_replans AS replan ON replan.cycle_id = target.cycle_id,
-          LATERAL jsonb_array_elements_text(replan.document #> '{document,orderedIntentIds}') AS intent(value)
+          LATERAL jsonb_array_elements_text(${jsonbValue('replan.document', ClosureDocumentPaths.orderedIntentIds)}) AS intent(value)
           WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
         ) AS contains
       `.pipe(

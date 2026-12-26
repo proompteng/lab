@@ -167,11 +167,29 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   const name = spec.volumes?.find((v) => v.name === 'sql-routing')?.configMap?.name
   expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
   const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
-  expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['sql-routing.patch']).toBeUndefined()
   expect(configMap.data['model-error-propagation.patch']).toContain('class UpstreamModelError(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')
   expect(configMap.data['entity-coverage-non-reasoning.patch']).toContain('get_non_reasoning_llm_client()')
+})
+
+test('frontend patches Better Auth opaque token validation for offline_access after session expiry', () => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', 'frontend').spec.template
+  const frontend = spec.containers.find(({ name }) => name === 'frontend')
+  const init = spec.initContainers.find(({ name }) => name === 'patch-oauth-offline-access')
+  expect(init?.image).toMatch(/@sha256:[0-9a-f]{64}$/)
+  expect(init?.image).toBe(frontend?.image)
+  expect(frontend?.volumeMounts).toContainEqual({
+    name: 'frontend-server-chunks',
+    mountPath: '/app/app/.next/server/chunks',
+    subPath: 'chunks',
+    readOnly: true,
+  })
+  const cmName = spec.volumes?.find((v) => v.name === 'frontend-oauth-patch')?.configMap?.name
+  expect(cmName).toMatch(/^auto-ontology-frontend-oauth-[a-z0-9]+$/)
+  const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', cmName!)
+  expect(configMap.data['frontend-oauth-offline-access.mjs']).toContain('offline_access')
 })
 
 test('ingestion loads the corrected client from its own pinned image', () => {

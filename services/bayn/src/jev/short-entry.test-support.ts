@@ -10,6 +10,8 @@ import { nativeJevBatchResult, nativeJevFixture } from './native.test-support'
 import { makeJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
 import { defaultJevProtocolDocument } from './protocol'
+import { isJevProtocolV55OrNewer } from './protocol-features'
+import { v52CandidateSymbols } from './v47-equity-policy'
 import { makeJevTradingSignalBatch } from './trading-signals'
 
 /** Synthetic provider responses exercise the actual native receipt, selection and execution contracts. */
@@ -19,13 +21,19 @@ export const shortNativeEntryFixture = (
   momentum = true,
 ) =>
   Result.gen(function* () {
+    const isV55 =
+      typeof protocolDocument === 'object' &&
+      protocolDocument !== null &&
+      'schemaVersion' in protocolDocument &&
+      typeof protocolDocument.schemaVersion === 'string' &&
+      isJevProtocolV55OrNewer({ schemaVersion: protocolDocument.schemaVersion })
     const native = nativeJevFixture(
       JevPurpose.Entry,
       undefined,
       accountId,
       protocolDocument,
       undefined,
-      undefined,
+      isV55 ? Object.fromEntries(v52CandidateSymbols.map((sym) => [sym, -0.002])) : undefined,
       undefined,
       true,
       momentum,

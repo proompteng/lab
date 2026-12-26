@@ -16,6 +16,7 @@ import numpy as np
 from bayn_research.data.alpha37 import DEV_END, SESSIONS, STOCKS, Panel, load_panel
 from bayn_research.experiments.alpha37_colab import SPECS
 from bayn_research.experiments.alpha37_fit import FIRST_REFIT
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.layout import archived_repo_path, archived_revision
 from bayn_research.experiments.run_alpha37 import PROTOCOL, _git, _json
 from bayn_research.models.alpha37_sdf_gan_kelly import EMBARGO, GRID, PRIMARY, PURGE, SEEDS
@@ -55,7 +56,9 @@ def register(directory: Path) -> dict:
     return _tool("run-recursive-discovery.ts", "--register-cohort", request, directory / "registry.json")
 
 
-def discovery(directory: Path, registry: Path, panel: Panel, family: np.ndarray, binding: dict) -> dict:
+def discovery(
+    directory: Path, registry: Path, panel: Panel, family: np.ndarray, turnover: np.ndarray, binding: dict
+) -> dict:
     (record,) = json.loads(registry.read_bytes())["records"]
     cohort = record["cohort"]
     if cohort["memberIds"] != LABELS:
@@ -96,8 +99,7 @@ def discovery(directory: Path, registry: Path, panel: Panel, family: np.ndarray,
         {
             "manifest": manifest,
             "registeredCohort": cohort,
-            "candidateReturns": family[GRID.index(PRIMARY)].tolist(),
-            "familyReturnMatrix": family.tolist(),
+            **discovery_paths(family, turnover, GRID.index(PRIMARY)),
             "incumbentSleeveReturns": panel.baseline.T.tolist(),
             "incumbentPortfolioReturns": panel.baseline.mean(1).tolist(),
             "totalTrialsEvaluated": len(GRID),
@@ -289,7 +291,7 @@ def _verify(directory: Path) -> tuple[Path, dict, dict, dict, Panel]:
 def formal(directory: Path) -> dict:
     evidence, transport, gpu, canonical, panel = _verify(directory)
     with np.load(evidence / "formal-returns.npz", allow_pickle=False) as data:
-        family, chosen = data["zero_fee"], data["primary"]
+        family, chosen, turnover = data["zero_fee"], data["primary"], data["daily_turnover"]
     if family.shape != (len(GRID), SESSIONS) or chosen.shape != (len(FEES), SESSIONS):
         raise ValueError("formal paths do not cover the full 12-trial CUDA evaluation")
     for bp, daily in zip(FEES, chosen, strict=True):
@@ -303,7 +305,7 @@ def formal(directory: Path) -> dict:
             atol=5e-10,
             equal_nan=True,
         )
-    overall = discovery(evidence, directory / "registry.json", panel, family, gpu["binding"])
+    overall = discovery(evidence, directory / "registry.json", panel, family, turnover, gpu["binding"])
     first = FIRST_REFIT + 1
     paired = {str(bp): shadow(evidence, panel, path, bp, first) for bp, path in zip(FEES, chosen, strict=True)}
     summary = {

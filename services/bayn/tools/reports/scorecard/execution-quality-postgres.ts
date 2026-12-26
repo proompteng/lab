@@ -1,8 +1,16 @@
 import type { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 
+import { feeActivitiesCovered } from '@/src/db/fee-posting'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
-import { NonNegativeIntegerSchema, StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '@/src/schemas'
+import {
+  NonNegativeIntegerSchema,
+  SignedMicrosSchema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+  strictParseOptions,
+} from '@/src/schemas'
 import {
   ExecutionQualityFillSlippageRow,
   ExecutionQualityOrderChurnRow,
@@ -23,6 +31,47 @@ const WindowFilledIntentRow = Schema.Struct({
 
 const decodeRows = <S extends Schema.Constraint>(schema: S) =>
   Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(schema), strictParseOptions))
+
+// A silent fee table is also possible while Alpaca has announced a fee but the REST
+// activity has not arrived. Use the latest account cut, never the last successful one.
+export const readOvernightCash = (sql: PgClient.PgClient, date: string, account: string, nextOpen: string | null) =>
+  sql`
+    WITH bounds AS (
+      SELECT (${date}::date + 1)::timestamp AT TIME ZONE 'America/New_York' AS midnight,
+             (${date}::date + 2)::timestamp AT TIME ZONE 'America/New_York' AS following_midnight,
+             ${nextOpen}::timestamptz AS next_open
+    ), latest AS (
+      SELECT account_id, account_event_id, position_snapshot_id, reconciled_at, status, discrepancies
+      FROM reconciliations WHERE account_id=${account}
+      ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1
+    )
+    SELECT to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "reconciledAt",
+           a.cash_micros::text AS "cashMicros"
+    FROM latest r
+    JOIN account_snapshots a ON a.account_id=r.account_id AND a.event_id=r.account_event_id
+    JOIN position_snapshots p ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
+    CROSS JOIN bounds b
+    WHERE r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0
+      AND p.position_count=0 AND a.cash_micros=a.equity_micros
+      AND r.reconciled_at >= b.midnight
+      AND (
+        (r.reconciled_at < b.following_midnight AND (r.reconciled_at AT TIME ZONE 'America/New_York')::time < TIME '09:30')
+        OR (b.next_open > b.following_midnight
+          AND statement_timestamp() < b.next_open - interval '2 hours'
+          AND statement_timestamp() < b.midnight + interval '72 hours'
+          AND NOT EXISTS (
+            SELECT 1 FROM broker_events e
+            WHERE e.account_id=r.account_id AND e.event_kind IN ('ORDER','FILL')
+              AND e.occurred_at >= b.midnight
+          ))
+      )
+      AND r.reconciled_at > statement_timestamp() - interval '2 minutes'
+      AND r.reconciled_at <= statement_timestamp()
+      AND ${feeActivitiesCovered(sql, account, sql`r.reconciled_at`)}
+  `.pipe(
+    decodeRows(Schema.Struct({ reconciledAt: UtcInstantSchema, cashMicros: SignedMicrosSchema })),
+    Effect.map((rows) => rows.at(0) ?? null),
+  )
 
 export const readExecutionQuality = (
   sql: PgClient.PgClient,

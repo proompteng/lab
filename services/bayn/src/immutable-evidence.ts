@@ -1,5 +1,6 @@
 import { types } from 'node:util'
 
+// Memoization tracker for already-frozen object graphs (cannot attach own properties post-freeze).
 const frozen = new WeakSet<object>()
 
 export const isFrozenEvidence = (value: unknown): boolean =>

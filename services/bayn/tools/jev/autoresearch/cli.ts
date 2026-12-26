@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, writeFileSync } from 'node:fs'
+import { createReadStream, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
+import { sha256 as evidenceHash } from '@/src/hash'
+import { ResearchRunSchema, validResearchCostRate } from '@/src/research-inference/contract'
+import { strictParseOptions } from '@/src/schemas'
 
 import { jevInstructions } from '@/src/jev/instructions'
 import { retainedJevProtocolV44Document } from '@/src/jev/protocol'
@@ -12,11 +15,24 @@ import {
   openCodeVersion,
 } from '@/src/opencode/configuration'
 import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
-import { calibrationInventoryDevelopmentCutoffDate } from '../calibration-inventory'
-import { auditTarget, labelProjection, summarize } from './ablation'
+import { auditTarget, calibrationInventoryDevelopmentCutoffDate, labelProjection, summarize } from './ablation'
 import { lintRequest } from './jaggedness'
 
-export const nativeEditor = () => ({
+type AllocationFiles = { rate: string; evidence: string }
+
+function readAllocation({ rate, evidence }: AllocationFiles) {
+  const basis = Schema.decodeUnknownSync(
+    ResearchRunSchema.fields.costBasis,
+    strictParseOptions,
+  )(JSON.parse(readFileSync(rate, 'utf8')))
+  if (basis === null || !validResearchCostRate(basis)) throw new Error('Invalid capacity rate')
+  const source = readFileSync(evidence)
+  if (source.length === 0 || evidenceHash(source) !== basis.sourceEvidenceHash)
+    throw new Error('Capacity source evidence mismatch')
+  return basis
+}
+
+export const nativeEditor = (files?: AllocationFiles) => ({
   baseline: jevInstructions,
   editor: {
     policy: {
@@ -29,7 +45,7 @@ export const nativeEditor = () => ({
       temperature: 0.6,
       max_tokens: 4096,
     },
-    costBasis: null,
+    costBasis: files === undefined ? null : readAllocation(files),
   },
 })
 
@@ -109,10 +125,16 @@ export async function run(mode: string, path: string, sha256: string) {
 
 if (import.meta.main) {
   const [mode, input, digest, output, ...extra] = process.argv.slice(2)
-  if (mode === 'editor' && input === undefined) console.log(JSON.stringify(nativeEditor()))
-  else {
+  if (mode === 'editor') {
+    if (input === undefined) console.log(JSON.stringify(nativeEditor()))
+    else if (digest !== undefined && output === undefined)
+      console.log(JSON.stringify(nativeEditor({ rate: input, evidence: digest })))
+    else throw new Error('Usage: cli editor [<rate.json> <source-evidence>]')
+  } else {
     if (mode === undefined || input === undefined || digest === undefined || output === undefined || extra.length > 0)
-      throw new Error('Usage: cli editor | (audit|project|lint) <input.ndjson> <sha256> <new-output.json>')
+      throw new Error(
+        'Usage: cli editor [<rate.json> <source-evidence>] | (audit|project|lint) <input.ndjson> <sha256> <new-output.json>',
+      )
     writeFileSync(output, JSON.stringify(await run(mode, input, digest)) + '\n', { flag: 'wx', mode: 0o600 })
   }
 }

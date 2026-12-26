@@ -1,3 +1,5 @@
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer } from '../jev/protocol-features'
+import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
@@ -81,7 +83,10 @@ export interface ExecutionProgramDependencies {
   readonly entrySubmitExpiresAt?: string
   /** Close-only intents may finish recovery until this separate close lease expires. */
   readonly closeSubmitExpiresAt?: string
-  readonly isCloseOnlyIntent?: (intentId: string) => Effect.Effect<boolean, FinalSubmitAuthorizationFailure>
+  readonly isCloseOnlyIntent?: (
+    intentId: string,
+    knownIntent?: Intent,
+  ) => Effect.Effect<boolean, FinalSubmitAuthorizationFailure>
   readonly readProtectionSubmit?: (
     intentId: string,
     proofId: string,
@@ -154,6 +159,7 @@ const finalBrokerAuthorization = (
   closeOnly: boolean,
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<
   { readonly account: Account; readonly entryCryptoFeeBound: CryptoTakerFeeBps | null },
   FinalSubmitAuthorizationFailure
@@ -223,6 +229,7 @@ const finalBrokerAuthorization = (
         peakEquityMicros: riskContext.peakEquityMicros,
         maxDrawdownMicros: dependencies.riskPolicy.maxDrawdownMicros,
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
+        ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)
@@ -268,6 +275,8 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
   transmit: Effect.Effect<A, E, R>,
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
+  resolvedCloseOnly?: boolean,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> =>
   Effect.suspend(() => {
     let transmission = initialTransition(submitTransmissionMachine)[0]
@@ -280,9 +289,11 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
       .transaction(
         Effect.gen(function* () {
           const closeOnly =
-            dependencies.isCloseOnlyIntent !== undefined
-              ? yield* dependencies.isCloseOnlyIntent(intent.intentId)
-              : false
+            resolvedCloseOnly !== undefined
+              ? resolvedCloseOnly
+              : dependencies.isCloseOnlyIntent !== undefined
+                ? yield* dependencies.isCloseOnlyIntent(intent.intentId, intent)
+                : false
           yield* dependencies.mutationStore.authorizeSubmit(intent.intentId, closeOnly)
           // The writer-fence transaction owns Bayn's PostgreSQL writer for this interval, so the started intent bytes are
           // stable until commit. Reuse them and re-evaluate only the time-bound risk decision after broker I/O.
@@ -299,6 +310,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
             closeOnly,
             dependencies,
             protectionProofId,
+            regularEquityCloseAt,
           )
           const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           yield* Effect.fromResult(
@@ -381,6 +393,8 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
   const coordinatorDependencies = (
     submitExpiresAt?: string,
     protectionProofId?: string,
+    resolvedCloseOnly?: boolean,
+    regularEquityCloseAt?: string,
   ): ExecutionProgramDependencies => {
     const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
     return {
@@ -388,7 +402,15 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
         brokerMutation: scoped.brokerMutation,
         finalSubmitAuthorization: (intent, transmit) =>
-          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId),
+          authorizeFinalBrokerSubmit(
+            mutationAuthority,
+            intent,
+            transmit,
+            scoped,
+            protectionProofId,
+            resolvedCloseOnly,
+            regularEquityCloseAt,
+          ),
       }),
     }
   }
@@ -403,14 +425,15 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     invalidateBrokerState: dependencies.brokerStateCache.invalidate,
     dryRunSubmit: (intentId: string) =>
       provideCoordinatorDependencies(dryRunSubmit(intentId), defaultCoordinatorDependencies),
-    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string) => {
-      const submissionDependencies = coordinatorDependencies(submitExpiresAt)
-      return isCloseOnlyIntent(intentId).pipe(
+    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string, regularEquityCloseAt?: string) =>
+      isCloseOnlyIntent(intentId).pipe(
         Effect.flatMap((closeOnly) =>
-          provideCoordinatorDependencies(submit(intentId, consistencyDelayMs, closeOnly), submissionDependencies),
+          provideCoordinatorDependencies(
+            submit(intentId, consistencyDelayMs, closeOnly),
+            coordinatorDependencies(submitExpiresAt, undefined, closeOnly, regularEquityCloseAt),
+          ),
         ),
-      )
-    },
+      ),
     submitProtectionClose: (prepared: PreparedProtectionClose, consistencyDelayMs: number) =>
       provideCoordinatorDependencies(
         submitProtectionClose(prepared, consistencyDelayMs),
@@ -437,12 +460,33 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         )
       }
       const command = input.be30
-      const v47 = authority.strategy.parameterSchemaVersion === 'bayn.jev.protocol.v47'
-      if (command === undefined && !v47) return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+      if (isJevProtocolV55OrNewer(protocol))
+        return Effect.fail(
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.FatalContract,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: `${protocol.schemaVersion} disables BE20/BE30 breakeven stop replacement`,
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: input.parent.brokerOrderId,
+          }),
+        )
+      const requiresBe30 = hasBreakevenRatchetProtocol(protocol)
+      if (command === undefined && !requiresBe30)
+        return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const expectedBeConfig = be30ConfigForProtocol(protocol)
+      const collar = expectedBeConfig.limitSlippageBps
+      const expectedTriggerBps = expectedBeConfig.policy.breakevenRatchet.activateFavorableBps
       const transmit = dependencies.intentStore.transmitBe30
       if (
-        !v47 ||
+        !requiresBe30 ||
         command === undefined ||
+        input.config?.limitSlippageBps !== collar ||
+        input.config.policy.breakevenRatchet.mode !== 'entry_breakeven' ||
+        input.config.policy.breakevenRatchet.activateFavorableBps !== expectedTriggerBps ||
+        (command.limitSlippageBps ?? be30Config.limitSlippageBps) !== collar ||
+        (command.triggerBps ?? be30Config.policy.breakevenRatchet.activateFavorableBps) !== expectedTriggerBps ||
         authority.strategy.name !== 'jev' ||
         command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
         command.accountId !== authority.brokerIdentity.accountId ||
@@ -454,7 +498,8 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.FatalContract,
             recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-            message: 'BE30 requires matching v47 mutation authority, a fenced reservation and atomic stop replacement',
+            message:
+              'BE30 requires matching composite mutation authority, a fenced reservation and atomic stop replacement',
             retryable: false,
             sentToBroker: false,
             brokerOrderId: input.parent.brokerOrderId,
@@ -489,38 +534,64 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       exitTarget: JevExitTarget | undefined,
       reanchor?: boolean,
     ) =>
-      dependencies.brokerStateCache.invalidate.pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const observedAt = yield* dependencies.currentUtcInstant
-            const admission = yield* dependencies.intentStore.beginProtectionCancel(
-              intentId,
-              brokerOrderId,
-              observedAt,
-              exitTarget,
-              reanchor,
+      Effect.gen(function* () {
+        const observedAt = yield* dependencies.currentUtcInstant
+        let admission = yield* dependencies.intentStore.beginProtectionCancel(
+          intentId,
+          brokerOrderId,
+          observedAt,
+          exitTarget,
+          reanchor,
+        )
+        if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
+          // No SQL lease spans this network read. A child lookup may omit its verified parent.
+          const { parentBrokerOrderId } = admission.verifyWorkingOrder
+          const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+          const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+          if (Result.isFailure(read)) {
+            return { _tag: 'PendingUnknown', command: admission.command } as const
+          }
+          const { value, evidence } = read.success
+          const retryObservedAt = yield* dependencies.currentUtcInstant
+          admission = yield* dependencies.intentStore.beginProtectionCancel(
+            intentId,
+            brokerOrderId,
+            retryObservedAt,
+            exitTarget,
+            reanchor,
+            {
+              requestedAt: admission.command.requestedAt,
+              startedAt: observedAt,
+              read: {
+                evidence,
+                value:
+                  parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                    ? { ...value, parentBrokerOrderId }
+                    : value,
+              },
+            },
+          )
+        }
+        switch (admission._tag) {
+          case 'NotEligible':
+            return { _tag: 'NotEligible' } as const
+          case 'PendingUnknown':
+            return admission
+          case 'Accepted':
+            return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
+          case 'New': {
+            const receipt = yield* dependencies.brokerStateCache.invalidate.pipe(
+              Effect.andThen(defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)),
+              Effect.ensuring(dependencies.brokerStateCache.invalidate),
             )
-            switch (admission._tag) {
-              case 'NotEligible':
-                return { _tag: 'NotEligible' } as const
-              case 'PendingUnknown':
-                return admission
-              case 'Accepted':
-                return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
-              case 'New': {
-                const receipt = yield* defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)
-                const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(
-                  admission.command,
-                  receipt,
-                )
-                return accepted._tag === 'Accepted'
-                  ? ({ _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const)
-                  : accepted
-              }
+            const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(admission.command, receipt)
+            if (accepted._tag === 'Accepted') {
+              return { _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const
             }
-          }),
-        ),
-      ),
+            return accepted
+          }
+        }
+      }),
     cancel: (
       intentId: string,
       consistencyDelayMs: number,

@@ -79,20 +79,31 @@ integration('research attempt durability with real PostgreSQL', () => {
             yield* sql`CREATE FUNCTION reject_evidence_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'immutable fixture'; END; $$`
             yield* migration
             const store = makeResearchStore(sql)
-            expect(yield* store.coverage).toEqual({ unpriced: 0, pending: 0, lag: 0, ambiguous: 0 })
+            expect(yield* store.coverage).toEqual({
+              unpriced: 0,
+              pending: 0,
+              lag: 0,
+              ambiguous: 0,
+              unallocated: 0,
+              unsuccessful: 0,
+              lastUnpriced: 0,
+            })
             expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
             const receipts = [
               { cost: undefined, age: 900, verified: false },
-              { cost: null, age: 800, verified: false },
+              { cost: null, age: 800, verified: false, outcome: 'COMPLETE', costBasis: null },
               { cost: '0', age: 600, verified: false },
               { cost: '7', age: 120, verified: false },
               { cost: '9', age: 1_000, verified: true },
+              { cost: null, age: 150, verified: false, outcome: 'EXPIRED', costBasis: {} },
+              { cost: null, age: 120, verified: false, outcome: 'COMPLETE', costBasis: {} },
+              { cost: null, age: 95, verified: false, outcome: 'REJECTED', costBasis: null },
             ]
             for (let index = 0; index < receipts.length + 2; index++) {
               const runId = index.toString(16).padStart(64, '0')
               const receipt = receipts[index]
               yield* sql`INSERT INTO research_inference_runs (run_id, payload, claimed_at)
-                VALUES (${runId}, ${sql.json({ schemaVersion: 'bayn.research-run.v1' })},
+                VALUES (${runId}, ${sql.json({ schemaVersion: 'bayn.research-run.v1', ...(receipt?.costBasis === undefined ? {} : { costBasis: receipt.costBasis }) })},
                   transaction_timestamp() - ${index === receipts.length + 1 ? 0 : 300} * interval '1 second')`
               if (receipt === undefined) continue
               const receiptHash = 'a'.repeat(64)
@@ -101,6 +112,7 @@ integration('research attempt durability with real PostgreSQL', () => {
                 runId,
                 receiptHash,
                 qualification: 'UNQUALIFIED',
+                ...(receipt.outcome === undefined ? {} : { outcome: receipt.outcome }),
                 ...(receipt.cost === undefined ? {} : { costPicoUsd: receipt.cost }),
               }
               yield* sql`INSERT INTO research_inference_receipts (run_id, receipt_hash, payload, created_at)
@@ -116,7 +128,13 @@ integration('research attempt durability with real PostgreSQL', () => {
             const before = yield* elapsed
             const coverage = yield* store.coverage
             const after = yield* elapsed
-            expect(coverage.unpriced).toBe(2)
+            expect(coverage.unpriced).toBe(5)
+            expect(coverage.unallocated).toBe(1)
+            expect(coverage.unsuccessful).toBe(2)
+            const [reference] = yield* sql<{
+              latest: number
+            }>`SELECT extract(epoch FROM transaction_timestamp() - interval '95 seconds')::double precision AS latest`
+            expect(coverage.lastUnpriced).toEqual(reference!.latest)
             expect(coverage.pending).toBe(2)
             expect(yield* store.continuation).toEqual({ pending: true, nextWakeAt: null })
             expect(coverage.ambiguous).toBe(1)
@@ -124,7 +142,7 @@ integration('research attempt durability with real PostgreSQL', () => {
             expect(coverage.lag).toBeLessThanOrEqual(600 + after)
             yield* store.acknowledge('2'.padStart(64, '0'))
             yield* store.acknowledge('3'.padStart(64, '0'))
-            expect(yield* store.coverage).toEqual({ unpriced: 2, pending: 0, lag: 0, ambiguous: 1 })
+            expect(yield* store.coverage).toEqual({ ...coverage, pending: 0, lag: 0 })
             expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
             yield* sql`DROP SCHEMA ${sql(schema)} CASCADE`
           }),

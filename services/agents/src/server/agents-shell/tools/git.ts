@@ -1,9 +1,9 @@
 import { Effect } from 'effect'
 
-import { READ_SCOPES, WRITE_SCOPES, destructiveAnnotations, openReadOnlyAnnotations } from '../constants'
+import { READ_SCOPES, ADMIN_SCOPES, destructiveAnnotations, openReadOnlyAnnotations } from '../constants'
 import { normalizeCliArgs, readOnlyGitArgs } from '../cli-policy'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { toolSecurityMeta, type EffectTool } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import { CliInputSchema, GitWriteInputSchema, CommandResultSchema, type CliInput, type GitWriteInput } from '../schemas'
 
@@ -17,7 +17,6 @@ export const createGitTools = (): EffectTool[] => [
     outputSchema: CommandResultSchema,
     annotations: openReadOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: CliInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {
@@ -26,7 +25,7 @@ export const createGitTools = (): EffectTool[] => [
             await runner.runProcess({
               command: 'git',
               args: gitArgs,
-              cwd: args.cwd,
+              cwd: runner.resolveInspectionPath(args.cwd, args.sessionId, auth),
               sessionId: args.sessionId,
               timeoutSeconds: args.timeoutSeconds,
               maxOutputBytes: args.maxOutputBytes,
@@ -46,8 +45,7 @@ export const createGitTools = (): EffectTool[] => [
     inputSchema: GitWriteInputSchema,
     outputSchema: CommandResultSchema,
     annotations: destructiveAnnotations,
-    scopes: WRITE_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
+    scopes: ADMIN_SCOPES,
     handler: (args: GitWriteInput, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {

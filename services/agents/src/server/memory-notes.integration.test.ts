@@ -1,3 +1,4 @@
+import { testShellConfig } from './agents-shell/test-config'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -18,12 +19,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { memoryIdentityFixture } from '../memory-mcp/__tests__/identity'
 import { MEMORY_ACCESS_ANNOTATION } from '../memory-mcp/config'
 import { createMemoryMcpHandler } from '../memory-mcp/server'
-import {
-  AgentsShellRunner,
-  createAgentsShellServer,
-  defaultAgentsShellConfigFromEnv,
-  type AuthContext,
-} from './agents-shell-mcp'
+import { AgentsShellRunner, createAgentsShellServer, type AuthContext } from './agents-shell-mcp'
 import type { AgentsDatabase } from './db'
 import { createPostgresMemoriesStore } from './memory-notes-store'
 import * as initial from './migrations/20260521_agents_memory_notes'
@@ -425,7 +421,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
   it.each(['https://agents-shell.example.test', 'https://agents-shell-tunnel.example.test'])(
     'serves memory tools for %s without a repo session',
     async (resource) => {
-      const config = defaultAgentsShellConfigFromEnv({
+      const config = testShellConfig({
         AGENTS_SHELL_WORKSPACE_ROOT: root,
         AGENTS_SHELL_RESOURCE: resource,
         AGENTS_SHELL_MAX_OUTPUT_BYTES: '4096',
@@ -434,7 +430,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
         subject: 'memory-test',
         email: 'test@example.test',
         username: 'test',
-        scopes: new Set(['agents-shell.read']),
+        scopes: new Set(['agents-shell.write']),
         payload: {},
       }
       const runner = new AgentsShellRunner(config)

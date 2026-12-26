@@ -5,6 +5,7 @@ import { SqlClient } from 'effect/sql'
 
 import riskValuationIndexes from '../../migrations/0117_risk_valuation_indexes'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { postedOpeningCashFees } from './fee-posting'
 import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -26,6 +27,49 @@ describePostgres('native risk valuation index coverage', () => {
     runtime = ManagedRuntime.make(PgClient.layer({ url: Redacted.make(url.toString()), maxConnections: 1 }))
   })
   afterAll(async () => runtime?.dispose())
+
+  test('opening debit includes only the entire set of unaccrued prior-session cash fees acknowledged by the account cut', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE broker_fee_accounting(
+       account_id text,activity_id text, fee_date date,net_amount_micros numeric,data jsonb,
+       first_observed_at timestamptz,read_evidence jsonb,posted_at timestamptz,ledger_plan_hash text) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE broker_fee_posting_acknowledgements(
+       account_id text,source_kind text,source_id text,ledger_plan_hash text,acknowledged_at timestamptz) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE broker_fee_accrual_matches(account_id text,activity_id text) ON COMMIT DROP`
+            const read = (at = '2026-12-15T14:28:03Z') => postedOpeningCashFees(sql, 'paper', at)
+            expect(yield* read()).toBeNull()
+            yield* sql`INSERT INTO broker_fee_accounting
+       SELECT id,k,'2026-12-14',amount,'{}',at,jsonb_build_object('observedAt',at),'2026-12-15T07:54:55Z',k
+       FROM (VALUES
+         ('paper','a',-1130000,'2026-12-15T07:54:51Z'::timestamptz),
+         ('paper','b',-10000,'2026-12-15T07:54:51Z'),
+         ('paper','prior',-20000,'2026-12-15T04:59:59Z'),
+         ('paper','later',-20000,'2026-12-15T14:28:04Z'),
+         ('other','a',-20000,'2026-12-15T07:54:51Z')
+       ) x(id,k,amount,at)`
+            yield* sql`INSERT INTO broker_fee_posting_acknowledgements VALUES
+       ('paper','ACTIVITY','a','a','2026-12-15T07:54:56Z'),('paper','ACTIVITY','b','wrong','2026-12-15T07:54:57Z')`
+            expect(yield* read()).toBeNull()
+            yield* sql`UPDATE broker_fee_posting_acknowledgements SET ledger_plan_hash='b' WHERE source_id='b'`
+            expect(yield* read('2026-12-15T07:54:56Z')).toBeNull()
+            expect(yield* read()).toBe('1140000')
+            expect(yield* read('2026-12-15T14:28:05Z')).toBeNull()
+            yield* sql`UPDATE broker_fee_accounting SET fee_date='2026-12-15' WHERE activity_id='b'`
+            expect(yield* read()).toBeNull()
+            yield* sql`UPDATE broker_fee_accounting SET fee_date='2026-12-14',data='{"coinDebit":true}' WHERE activity_id='b'`
+            expect(yield* read()).toBeNull()
+            yield* sql`UPDATE broker_fee_accounting SET data='{}' WHERE activity_id='b'`
+            yield* sql`INSERT INTO broker_fee_accrual_matches VALUES ('paper','a')`
+            expect(yield* read()).toBeNull()
+          }),
+        )
+      }),
+    )
+  })
 
   test('preserves account, cutoff, session boundaries and tie-breaking without scanning history', async () => {
     await runtime.runPromise(
@@ -104,6 +148,13 @@ describePostgres('native risk valuation index coverage', () => {
               ('fall-prior', 'dst-account', '2026-11-01T03:59:59Z', 900),
               ('fall-open', 'dst-account', '2026-11-01T04:00Z', 600),
               ('fall-next', 'dst-account', '2026-11-02T05:00Z', 800)`
+            const first = { date: '2026-03-08', dayStartEquityMicros: '550' }
+            const anchor = (at: string, amount = first.dayStartEquityMicros) =>
+              firstSessionEquityQuery(sql, 'dst-account', at, { ...first, dayStartEquityMicros: amount })
+            expect(yield* anchor('2026-03-09T03:59:59Z')).toEqual([{ equity_micros: '550' }])
+            expect(yield* anchor('2026-03-09T03:59:59Z', '300')).toEqual([{ equity_micros: '400' }])
+            expect(yield* anchor('2026-03-09T04:00:00Z')).toEqual([{ equity_micros: '500' }])
+            expect(yield* firstSessionEquityQuery(sql, 'missing-account', '2026-03-09T03:59:59Z', first)).toEqual([])
             expect(yield* firstSessionEquityQuery(sql, 'dst-account', '2026-03-09T03:59:59Z')).toEqual([
               { equity_micros: '400' },
             ])

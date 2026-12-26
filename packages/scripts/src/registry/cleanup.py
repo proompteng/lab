@@ -18,6 +18,17 @@ DIGEST = re.compile(r"sha256:([0-9a-f]{64})\Z")
 BUILD_TAG = re.compile(
     r"(?:[0-9a-f]{7,64}|(?:prepare-|kargo-)?sha-[0-9a-f]{7,64}(?:-run-[0-9]+(?:-[a-z0-9.-]+)?)?)\Z"
 )
+AUXILIARY_BUILD_TAG = re.compile(
+    r"(?:"
+    r"[0-9a-f]{7,64}-(?:amd64|arm64)"
+    r"|(?:(?:prepare|prepared|kargo)-)?sha-[0-9a-f]{7,64}(?:-run-[0-9]+(?:-[a-z0-9.-]+)?)?-(?:amd64|arm64)"
+    r"|prepared-[0-9a-f]{7,64}(?:-(?:amd64|arm64))?"
+    r"|receipt-kargo-sha-[0-9a-f]{7,64}-run-[0-9]+(?:-[a-z0-9.-]+)?"
+    r"|(?:build|release)-[0-9a-f]{7,64}-run-[0-9]+(?:-[a-z0-9.-]+)?"
+    r"|kvm-tests-[0-9a-f]{7,64}-(?:amd64|arm64)-[0-9]+-[0-9]+"
+    r"|cache-pr-[0-9]+(?:-(?:amd64|arm64))?"
+    r")\Z"
+)
 INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -333,23 +344,25 @@ class Store:
         _, protected_tags = self.protected(references, tags)
         deletes = []
         for repository, values in tags.items():
-            builds = sorted(
-                (
-                    (tag, value)
-                    for tag, value in values.items()
-                    if BUILD_TAG.fullmatch(tag)
-                ),
-                key=lambda row: (row[1]["signature"][3], row[0]),
-                reverse=True,
-            )
-            for tag, value in builds[keep:]:
-                if (
-                    value["signature"][3] < cutoff_ns
-                    and (repository, tag) not in protected_tags
-                ):
-                    deletes.append(
-                        {"repository": repository, "tag": tag, "value": value}
-                    )
+            for matcher in (BUILD_TAG, AUXILIARY_BUILD_TAG):
+                builds = sorted(
+                    (
+                        (tag, value)
+                        for tag, value in values.items()
+                        if matcher.fullmatch(tag)
+                        and (matcher is BUILD_TAG or not BUILD_TAG.fullmatch(tag))
+                    ),
+                    key=lambda row: (row[1]["signature"][3], row[0]),
+                    reverse=True,
+                )
+                for tag, value in builds[keep:]:
+                    if (
+                        value["signature"][3] < cutoff_ns
+                        and (repository, tag) not in protected_tags
+                    ):
+                        deletes.append(
+                            {"repository": repository, "tag": tag, "value": value}
+                        )
         return deletes
 
     @staticmethod
@@ -421,7 +434,7 @@ class Store:
             list(map_work(verify, expected_sizes.items()))
         return marked, {digest: manifests[digest] for digest in visited}
 
-    def prepare(self, references, keep=5, days=7, prune_tags=True):
+    def prepare(self, references, keep=5, days=7, prune_tags=True, max_tags=1500):
         if not isinstance(keep, int) or keep < 5 or days < 7:
             raise ValueError("Retention requires keep>=5 and days>=7")
         started = time.monotonic()
@@ -432,6 +445,15 @@ class Store:
             if prune_tags
             else []
         )
+        if max_tags is not None and len(deletes) > max_tags:
+            deletes.sort(
+                key=lambda row: (
+                    row["value"]["signature"][3],
+                    row["repository"],
+                    row["tag"],
+                )
+            )
+            deletes = deletes[:max_tags]
         roots, deletes = self.retained_roots(tags, recent, references, deletes)
         emit(
             "roots", repositories=len(tags), roots=len(roots), tagsToRemove=len(deletes)
@@ -455,12 +477,21 @@ class Store:
                     result.append({"digest": digest, "signature": value})
             return result
 
+        def warm_tag(row):
+            path = self.repository(row["repository"]) / "_manifests/tags" / row["tag"]
+            try:
+                tag_inventory(path)
+            except (FileNotFoundError, ValueError):
+                return
+
         with worker_pool(self.workers) as map_work:
             blobs = [
                 row
                 for rows in map_work(candidates, (self.root / "blobs/sha256").iterdir())
                 for row in rows
             ]
+            if deletes:
+                list(map_work(warm_tag, deletes))
         blobs.sort(key=lambda row: row["signature"][2], reverse=True)
         result = {
             "version": 2,

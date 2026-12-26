@@ -1,14 +1,16 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 import { FeeAccrualSchema, prepareFeeAccrual } from '../accounting/fee-accrual'
+import { compareCodePoint } from '../compare'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { JournalService } from '../ledger'
 import { IsoDateSchema, Sha256Schema, strictParseOptions } from '../schemas'
 import { CashReportingQuantumSchema, reportedCashMicros } from '../broker/alpaca/cash-reporting'
-import { ReconciliationStoreError, type BrokerSnapshot } from './reconciliation'
+import { ReconciliationStoreError, type BrokerSnapshot } from './reconciliation/types'
 import { OrderSide } from '../execution/contracts'
 import { acknowledgeFeePosting, FeePostingKind, readAcknowledgedFeePostings } from './fee-posting'
 import { readOpeningCash } from './account-baseline'
+import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from './jsonb-paths'
 import {
   createBoundedLruMap,
   MAX_ACCOUNT_CACHE_ENTRIES,
@@ -16,7 +18,7 @@ import {
   valuesDeepEqual,
   type BoundedLruMap,
   type ReconciliationTableFingerprints,
-} from './reconciliation-cache'
+} from '../reconciliation/cache'
 
 const integer = Schema.String.check(Schema.isPattern(/^(?:0|[1-9][0-9]*)$/))
 export const StoredAccrual = Schema.Struct({
@@ -147,7 +149,9 @@ export const feeAccrualCohortSettled = (
 export const cashAccrualReportingOffsetMicros = (records: readonly (typeof StoredAccrual.Type)[]): string => {
   const latest = records
     .filter((record) => record.posted && record.data.kind === 'CASH' && !feeAccrualCohortSettled(record, records))
-    .toSorted((a, b) => a.data.observedAt.localeCompare(b.data.observedAt) || a.accrual_id.localeCompare(b.accrual_id))
+    .toSorted(
+      (a, b) => compareCodePoint(a.data.observedAt, b.data.observedAt) || compareCodePoint(a.accrual_id, b.accrual_id),
+    )
     .at(-1)
   if (latest === undefined || latest.data.kind !== 'CASH') return '0'
   return (
@@ -442,11 +446,11 @@ export const prepareObservedCoinFeesTracked = (
               GROUP BY activity_id
             ), debits AS (
               SELECT
-                ((f.data->'coinDebit'->>'quantityAtoms')::numeric - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+                (${jsonbNumeric('f.data', FeeDataJsonbPaths.coinDebitQuantityAtoms)} - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
                 f.coin_cost_basis_micros AS cost_basis_micros
               FROM broker_fee_accounting f
               LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
-              WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND (f.data->'coinDebit'->>'symbol') = ${position.symbol}
+              WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND ${jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol)} = ${position.symbol}
               UNION ALL
               SELECT coin_quantity_atoms AS quantity_atoms, expense_micros AS cost_basis_micros
               FROM broker_fee_accruals

@@ -23,13 +23,17 @@ import {
   makeResearchCapitalGrantGenerationResult,
   type AuthorityState,
 } from '../execution/contracts'
-import type { AuthorityGenerationStoreShape, CapitalGrantLifecycleStoreShape } from '../db/execution-store/contract'
+import {
+  ExecutionStoreError,
+  type AuthorityGenerationStoreShape,
+  type CapitalGrantLifecycleStoreShape,
+} from '../db/execution-store/contract'
 import { executionObserveSuccessorGenerationHash } from '../blocked-generation-recovery'
 import { strategyProtocolCutoverRestrictionReason } from '../execution/mandate'
 import { CapitalActivationReconciliationNotExact, OperationalError } from '../errors'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeBuildContractRiskPolicy, makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
 import {
   configuredCapitalActivation,
@@ -263,14 +267,7 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
 })
 
 test('held OBSERVE records a rejected build contract while strict capital validation rejects it', async () => {
-  const placeholder = Result.getOrThrow(
-    makeExecutionRiskPolicy(
-      'build-contract',
-      fixtureRuntime.definition.parameters.universe,
-      BrokerEnvironment.Sandbox,
-      true,
-    ),
-  )
+  const placeholder = Result.getOrThrow(makeBuildContractRiskPolicy(fixtureRuntime.definition.parameters.universe))
   const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(placeholder)))))
   const configured = Result.getOrThrow(configuredCapitalActivation(current))
   if (configured === null) throw new Error('fixture lacks a configured mandate')
@@ -766,3 +763,120 @@ test('an incomplete reconciliation retains only the exact restricted generation 
     })
   }
 })
+
+test.each(['unchanged', 'mutated'] as const)(
+  'preflight store restriction reaches RecoverCurrent deferral when rearm fails (%s)',
+  async (scenario) => {
+    const at = '2026-11-10T16:49:33.128Z'
+    const policy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
+    const current = request({}, Result.getOrThrow(canonicalHashV1Result(policy)))
+    const retained = generation(current, 'a'.repeat(64))
+    let authority: AuthorityState = {
+      schemaVersion: 'bayn.paper-authority.v1',
+      generationHash: retained.generationHash,
+      maximum: Authority.Execution,
+      effective: Authority.Observe,
+      kill: KillState.Active,
+      reason:
+        'execution cycle loop restricted effective authority: read-oldest-unfinished: oldest unfinished mutation cycle read failed',
+      version: 2,
+      updatedAt: at,
+    }
+    let rearmAttempts = 0
+    const reconciliation = {
+      schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+      accountId,
+      reconciliationId: '2'.repeat(64),
+      contentHash: '3'.repeat(64),
+      expectedHash: '4'.repeat(64),
+      observedHash: '4'.repeat(64),
+      status: ReconciliationStatus.Exact,
+      discrepancies: [],
+      reconciledAt: at,
+    }
+    const brokerState: ReconciledBrokerState = {
+      account: {
+        schemaVersion: 'bayn.paper-account-snapshot.v2',
+        cryptoFeeTier: null,
+        accountId,
+        status: AccountStatus.Active,
+        currency: 'USD',
+        cashMicros: '100000000000',
+        equityMicros: '100000000000',
+        buyingPowerMicros: '100000000000',
+        observedAt: at,
+      },
+      positions: [],
+      orders: [],
+      positionsObservedAt: at,
+      ordersObservedAt: at,
+      accountingHash: '1'.repeat(64),
+      unknownOrderCount: 0,
+      reconciliation,
+    }
+    const forbidden = Effect.die('deferred recovery must not activate a new grant')
+    const store: AuthorityGenerationStoreShape = {
+      readAuthorityState: Effect.sync(() => authority),
+      readResearchAuthorityGeneration: () => Effect.succeed(retained),
+      readOrInitializeObserveAuthority: () => forbidden,
+      readAuthorityGenerationLineage: () => forbidden,
+      ensureAuthorityGeneration: (input) =>
+        Effect.suspend(() => {
+          rearmAttempts += 1
+          expect(input.preserveCyclePlanHash).toBe(retained.proofPlanHash)
+          if (scenario === 'mutated') {
+            authority = { ...authority, version: authority.version + 1 }
+          }
+          return Effect.fail(
+            new ExecutionStoreError({
+              operation: 'authority',
+              failure: 'conflict',
+              message: 'active cycle prevents immediate rearm',
+            }),
+          )
+        }),
+    }
+    const reconcile = Effect.succeed({
+      report: {
+        reconciliation,
+        metrics: {
+          brokerPollAgeMs: 0,
+          oldestUnknownMutationAgeMs: 0,
+          cashDifferenceMicros: '0',
+          positionDifferenceMicros: '0',
+          equityDifferenceMicros: '0',
+          accountingExact: true,
+          discrepancyCount: 0,
+        },
+      },
+      brokerState,
+      riskContext: {
+        tradingDate: '2026-11-10' as const,
+        authority,
+        authorityObservedAt: at,
+        unknownMutationCount: 0,
+        dailyTradedNotionalMicros: '0',
+        dayStartEquityMicros: brokerState.account.equityMicros,
+        peakEquityMicros: brokerState.account.equityMicros,
+      },
+    })
+    const result = await Effect.runPromise(
+      prepareOrRecoverResearchCapitalActivation(
+        plan(),
+        current,
+        null,
+        null,
+        store,
+        { activateResearchCapitalGrant: () => forbidden },
+        reconcile,
+        1000,
+      ).pipe(Effect.result),
+    )
+    expect(rearmAttempts).toBe(1)
+    if (scenario === 'unchanged') {
+      expect(result).toEqual(Result.succeed(retained))
+    } else {
+      expect(Result.isFailure(result)).toBe(true)
+    }
+  },
+)

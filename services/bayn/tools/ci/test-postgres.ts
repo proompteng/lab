@@ -7,8 +7,9 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 
 export const postgresIntegrationFiles: readonly string[] = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
-  'tools/jev/calibration-inventory.integration.test.ts',
+  'tools/jev/receipt-observability-export.integration.test.ts',
   'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
+  'tools/reports/live-profitability/overnight.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',
@@ -28,7 +29,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/jev-trade-plan-migration.integration.test.ts',
   'src/db/jev-entry-limits-migration.integration.test.ts',
   'src/execution/writer-fence.integration.test.ts',
-  'src/execution/mutations/execution-build.integration.test.ts',
+  'src/execution/dispatch-latency.integration.test.ts',
   'src/execution/mutations/expired-entry-cancellation.integration.test.ts',
   'src/db/postgres-backend-tracing.integration.test.ts',
   'src/db/snapshot-rows.integration.test.ts',
@@ -69,7 +70,8 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/jev-native-exit-deadline-postgres.integration.test.ts',
   'src/db/jev-native-exit-recovery-postgres.integration.test.ts',
   'src/db/jev-native-position-postgres.integration.test.ts',
-  'src/db/v48-shadow-postgres.integration.test.ts',
+  'src/db/drop-unused-v48-and-legacy-tables.integration.test.ts',
+  'src/db/drop-archived-legacy-tables.integration.test.ts',
   'src/db/jev-position-protection-evidence.integration.test.ts',
   'src/intraday-replay/clock.integration.test.ts',
   'src/intraday-replay/fresh-anchor-witness.integration.test.ts',
@@ -91,8 +93,8 @@ export const shadowDecisionsPattern = 'migrated cycle guard|PostgreSQL entry bin
 
 // These suites inspect or create fixed cluster-wide roles (bayn_audit_ro, bayn_research_writer,
 // bayn_app_fixture) without duplicate-role exception guards. Running them outside the concurrent
-// worker pool prevents pg_authid_rolname_index lock collisions with calibration-inventory
-// (bayn_audit_ro) and concurrent migration 0234 (bayn_research_writer).
+// worker pool prevents pg_authid_rolname_index lock collisions with concurrent migration 0234
+// (bayn_research_writer).
 export const clusterExclusiveFiles: ReadonlySet<string> = new Set([
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',

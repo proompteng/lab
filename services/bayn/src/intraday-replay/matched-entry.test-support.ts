@@ -1,3 +1,4 @@
+import { protectedEntryShortEligibility } from '../strategy/runtime-decision'
 import { instrumentMarket } from '../instruments'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { Effect, Schema, Result } from 'effect'
@@ -57,6 +58,7 @@ export const matchedCommittedTargetFixture = (
   Effect.gen(function* () {
     const compiled = yield* Effect.fromResult(compileJevEntry(decision, native.snapshot, pricingSnapshot))
     const broker = native.portfolio.brokerState
+    const shortEntries = protectedEntryShortEligibility(decision)
     const at = decision.decidedAt
     const cycle = { ...makeInitialCycle(native.draft, native.observation.payload.observedAt), state: CycleState.Active }
     const policy = yield* Schema.decodeUnknownEffect(PolicySchema)({
@@ -113,9 +115,7 @@ export const matchedCommittedTargetFixture = (
         snapshotContentHash: market.contentHash,
         maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
         maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
-        ...(native.observation.payload.equityShortEligibility === undefined
-          ? {}
-          : { equityShortEntries: native.observation.payload.equityShortEligibility }),
+        ...(Object.keys(shortEntries).length === 0 ? {} : { equityShortEntries: shortEntries }),
       },
       maximumInputAgeMs: 120_000,
       submissionCutoffAt: cycle.window.submissionCutoffAt,
@@ -177,9 +177,9 @@ export const matchedCommittedTargetFixture = (
             expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
             marketDataObservedAt: market.observedAt,
             entryQuote: compiled.entryQuotes[target.symbol],
-            ...(native.observation.payload.equityShortEligibility?.[target.symbol] === undefined
+            ...(shortEntries[target.symbol] === undefined
               ? {}
-              : { equityShortEligibility: native.observation.payload.equityShortEligibility[target.symbol] }),
+              : { equityShortEligibility: shortEntries[target.symbol] }),
             executionSession,
             reservedBuyingPowerMicros: '0',
             evaluatedAt: at,

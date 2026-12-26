@@ -1,0 +1,513 @@
+import { describe, expect, test } from 'bun:test'
+import { ConfigProvider, Effect, Result } from 'effect'
+import { HttpClient } from 'effect/http'
+
+import {
+  evaluateShadowCompoundingStep,
+  initializeShadowCompounding,
+  ShadowSleeveLifecycle,
+} from '@/src/compounding/shadow-advisor'
+import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { canonicalHashV1Result } from '@/src/hash'
+import { v52CandidateSymbols } from '@/src/jev/v47-equity-policy'
+import type { Panel } from '@/src/strategy/deterministic-intraday-core/model'
+import type { XenonHistorySnapshot } from '@/src/strategy/xenon-intraday-core/signals'
+import { EntrySkipReason, type AuditInput } from '@/tools/reports/live-profitability/evidence'
+import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { scorePaperDay } from './paper-results'
+import {
+  buildXenonShadowDay,
+  isXenonV58Session,
+  learnXenonShadow,
+  xenonShadowCompoundingConfig,
+  xenonShadowPolicy,
+} from './xenon-shadow'
+
+const accountId = '11111111-1234-4234-8123-000000000001'
+const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
+const at = (date: string, time: string) => `${date}T${time}:00.000Z`
+
+const makeHistory = (): XenonHistorySnapshot => {
+  const days = 20
+  const n = v52CandidateSymbols.length
+  return {
+    histCloses: Array.from({ length: days }, (_, d) =>
+      Array.from({ length: n }, (_, i) => 100 + i * 2 + (d % 3) * 0.1),
+    ),
+    histRanges: Array.from({ length: days }, () => Array.from({ length: n }, () => 200)),
+    histDvols: Array.from({ length: days }, () => Array.from({ length: n }, () => 100_000_000)),
+    lastSymbols: [...v52CandidateSymbols],
+  }
+}
+
+const makePanel = (totalMinutes: 390 | 210, gapSymbol?: string, gapMinute?: number): Panel => {
+  const panel: Record<
+    string,
+    ({ open: number; high: number; low: number; close: number; vwap: number; volume: number } | null)[]
+  > = {}
+  for (let i = 0; i < v52CandidateSymbols.length; i += 1) {
+    const sym = v52CandidateSymbols[i]!
+    const prevClose = 100 + i * 2 + (19 % 3) * 0.1
+    const isQqq = sym === 'QQQ'
+    const isSemi = sym === 'NVDA' || sym === 'AMD' || sym === 'SMH' || sym === 'AVGO'
+    panel[sym] = Array.from({ length: totalMinutes }, (_, m) => {
+      if (sym === gapSymbol && m === gapMinute) return null
+      const drift = isQqq ? 0.004 : isSemi ? 0.012 : 0.002
+      const open = m === 0 ? prevClose * (1 + drift) : prevClose * (1 + drift + m * 0.00002)
+      const close = open * (m < 120 ? 1.0003 : 0.9999)
+      return {
+        open,
+        high: Math.max(open, close) * 1.0005,
+        low: Math.min(open, close) * 0.9995,
+        close,
+        vwap: (open + close) / 2,
+        volume: 10_000,
+      }
+    })
+  }
+  return panel
+}
+
+const makeXenonAuditInput = (
+  date: AuditInput['sessions'][number]['date'],
+  overrides: Partial<AuditInput['sessions'][number]> = {},
+): AuditInput => ({
+  schemaVersion: 'bayn.live-profitability-evidence.v3',
+  sessions: [
+    {
+      date,
+      asOf: at(date, '21:35'),
+      expectedSession: null,
+      dayStartAt: at(date, '05:00'),
+      calendar: { openAt: at(date, '14:30'), closeAt: at(date, '21:00') },
+      openingEquityMicros: '100000000000',
+      openingPositions: [],
+      positionMarks: [],
+      reconciliation: {
+        at: at(date, '21:31'),
+        positionsAt: at(date, '21:30'),
+        exact: true,
+        coversActivity: true,
+        positionCount: 0,
+        positions: [],
+      },
+      postedFeeDebitMicros: '0',
+      pendingFees: 0,
+      missingFillEvents: 0,
+      unverifiedDecisions: 0,
+      market: { bars: [], quotes: [] },
+      controller: [
+        {
+          id: 'pass-1',
+          at: at(date, '15:00'),
+          noAdmissibleCut: false,
+          closeMarketDataUnavailable: false,
+          closeWindowExpired: false,
+        },
+      ],
+      entries: [
+        {
+          id: `${date}-entry-1`,
+          sleeve: 'JEV_V58',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          quantityAtoms: '10000000000',
+          signalMicros: '100000000',
+          referenceMicros: '100000000',
+          holdMinutes: 119,
+          xenonTag: 'F1_DIR_SEMI',
+          barCloseAt: at(date, '14:32'),
+          decidedAt: `${date}T14:32:00.400Z`,
+        },
+      ],
+      skippedEntries: [
+        {
+          id: `${date}-skip-short`,
+          sleeve: 'JEV_V58',
+          symbol: 'MRVL',
+          side: OrderSide.Sell,
+          xenonTag: 'F3_W1A_S',
+          reason: EntrySkipReason.ShortBidDepth,
+          plannedNotionalMicros: '21000000000',
+          barCloseAt: at(date, '15:00'),
+          decidedAt: `${date}T15:00:00.300Z`,
+          detail: 'Displayed bid depth below minimum',
+        },
+      ],
+      orders: [
+        {
+          id: `${date}-ord-in`,
+          entryId: `${date}-entry-1`,
+          parentId: null,
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          type: OrderType.Limit,
+          status: OrderStatus.Filled,
+          quantityAtoms: '10000000000',
+          limitMicros: '100100000',
+          stopMicros: null,
+          exitReferenceMicros: null,
+          openedAt: `${date}T14:32:00.900Z`,
+          terminalAt: `${date}T14:32:01.200Z`,
+          submitStartedAt: `${date}T14:32:00.600Z`,
+          brokerAckAt: `${date}T14:32:00.900Z`,
+          protective: false,
+        },
+        {
+          id: `${date}-ord-out`,
+          entryId: null,
+          parentId: null,
+          symbol: 'NVDA',
+          side: OrderSide.Sell,
+          type: OrderType.Limit,
+          status: OrderStatus.Filled,
+          quantityAtoms: '10000000000',
+          limitMicros: '102000000',
+          stopMicros: null,
+          exitReferenceMicros: '102000000',
+          openedAt: at(date, '16:31'),
+          terminalAt: `${date}T16:31:00.200Z`,
+          protective: false,
+        },
+      ],
+      fills: [
+        {
+          id: `${date}-fill-in`,
+          orderId: `${date}-ord-in`,
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          at: `${date}T14:32:01.200Z`,
+          quantityAtoms: '10000000000',
+          priceAtoms: '100050000000',
+          feeMicros: '0',
+          realizedMicros: '0',
+        },
+        {
+          id: `${date}-fill-out`,
+          orderId: `${date}-ord-out`,
+          symbol: 'NVDA',
+          side: OrderSide.Sell,
+          at: `${date}T16:31:00.200Z`,
+          quantityAtoms: '10000000000',
+          priceAtoms: '102000000000',
+          feeMicros: '0',
+          realizedMicros: '19500000',
+        },
+      ],
+      ...overrides,
+    },
+  ],
+})
+
+const runScore = (
+  date: string,
+  auditInput: AuditInput,
+  xenonMarket: {
+    readonly readPriorHistory: (sessionDate: string) => Effect.Effect<XenonHistorySnapshot, unknown>
+    readonly readOneMinBars: () => Effect.Effect<Panel, unknown>
+  },
+  strategyProtocol: string | null = v58Protocol,
+) =>
+  Effect.runPromise(
+    scorePaperDay(
+      { sessionDate: date },
+      {
+        input: auditInput,
+        clocks: undefined,
+        overnightCash: { reconciledAt: at(date, '21:35'), cashMicros: '100019500000' },
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: [],
+          windowFilledIntents: { overall: 0, byStrategySymbol: [] },
+        },
+        daily: { intradayAccountId: accountId, date, strategyProtocol },
+      },
+      { xenonMarket },
+    ).pipe(
+      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({})),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die('must not hit network in unit test')),
+      ),
+    ),
+  )
+
+describe('xenon-shadow daily sleeves wiring', () => {
+  test('wires Xenon parity shortfall, self-learning feedback, and ShadowSession into Monday scorePaperDay', async () => {
+    const monday = '2026-12-21'
+    const history = makeHistory()
+    const panel = makePanel(390)
+    const result = await runScore(monday, makeXenonAuditInput(monday), {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(panel),
+    })
+
+    expect(result.scorecard.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(result.scorecard).toHaveProperty('xenonDiagnostics')
+    expect(result.scorecard).toHaveProperty('shadowComparison')
+    expect(result.xenonShadowDay).not.toBeNull()
+    const day = result.xenonShadowDay!
+    expect(day.schemaVersion).toBe('bayn.xenon-daily-shadow.v1')
+    expect(day.mode).toBe('shadow')
+    expect(day.grantsLiveCapitalAuthority).toBe(false)
+    expect(day.parity.status).toBe('ok')
+    if (day.parity.status === 'ok') {
+      expect(day.parity.parity.schemaVersion).toBe('bayn.xenon-parity-shadow.v1')
+      expect(day.parity.parity.grantsLiveCapitalAuthority).toBe(false)
+      expect(day.parity.parity.status).toBe('MEASURED')
+      expect(day.parity.parity.theoreticalLegCount).toBeGreaterThan(0)
+      expect(day.parity.challenger.challengerId).toBe('xenon-v2d-theoretical-parity')
+    }
+    expect(day.selfLearningFeedback.schemaVersion).toBe('bayn.self-learning-feedback.v1')
+    expect(day.selfLearningFeedback.grantsLiveCapitalAuthority).toBe(false)
+    expect(day.shadowSession.status).toBe('ready')
+    if (day.shadowSession.status === 'ready') {
+      const init = Result.getOrThrow(initializeShadowCompounding(xenonShadowCompoundingConfig))
+      const stepped = Result.getOrThrow(evaluateShadowCompoundingStep(init, day.shadowSession.session))
+      expect(stepped.receipt.grantsLiveCapitalAuthority).toBe(false)
+      expect(stepped.receipt.sessionDate).toBe(monday)
+    }
+    expect(result.intraday).toHaveProperty('xenonParityShadow')
+    expect(result.intraday).toHaveProperty('selfLearningFeedback')
+    expect(result.intraday).toHaveProperty('shadowCompoundingSession')
+  })
+
+  test('fails closed on missing bars, missing history, unsettled live sessions, and unclosed legs', async () => {
+    const monday = '2026-12-21'
+    const history = makeHistory()
+
+    // 1. Failed history fetch -> unavailable parity & blocked compounding session.
+    const noHistory = await runScore(monday, makeXenonAuditInput(monday), {
+      readPriorHistory: () => Effect.fail({ _tag: 'IntradayShadowMarketError', stage: 'config', message: 'missing' }),
+      readOneMinBars: () => Effect.succeed(makePanel(390)),
+    })
+    expect(noHistory.xenonShadowDay?.parity).toEqual({ status: 'unavailable', reason: 'history:config' })
+    expect(noHistory.xenonShadowDay?.shadowSession.status).toBe('blocked')
+
+    // 2. Missing minute bar during active trade -> INCOMPLETE parity & blocked compounding session.
+    const gapped = await runScore(monday, makeXenonAuditInput(monday), {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(makePanel(390, 'NVDA', 15)),
+    })
+    expect(gapped.xenonShadowDay?.parity.status).toBe('ok')
+    if (gapped.xenonShadowDay?.parity.status === 'ok') {
+      expect(gapped.xenonShadowDay.parity.parity.status).toBe('INCOMPLETE')
+    }
+    expect(gapped.xenonShadowDay?.shadowSession.status).toBe('blocked')
+
+    // 3. Pending fees on live session -> blocked compounding session.
+    const pending = await runScore(monday, makeXenonAuditInput(monday, { pendingFees: 1 }), {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(makePanel(390)),
+    })
+    expect(pending.xenonShadowDay?.shadowSession.status).toBe('blocked')
+
+    // 4. Unclosed live leg (entry filled, no exit order/fill) -> INCOMPLETE parity.
+    const base = makeXenonAuditInput(monday).sessions[0]!
+    const unclosed = await runScore(
+      monday,
+      makeXenonAuditInput(monday, {
+        orders: [base.orders[0]!],
+        fills: [base.fills[0]!],
+      }),
+      {
+        readPriorHistory: () => Effect.succeed(history),
+        readOneMinBars: () => Effect.succeed(makePanel(390)),
+      },
+    )
+    expect(unclosed.xenonShadowDay?.parity.status).toBe('ok')
+    if (unclosed.xenonShadowDay?.parity.status === 'ok') {
+      expect(unclosed.xenonShadowDay.parity.parity.status).toBe('INCOMPLETE')
+      expect(unclosed.xenonShadowDay.parity.parity.liveNetPnlMicros).toBeNull()
+    }
+    expect(unclosed.xenonShadowDay?.shadowSession.status).toBe('blocked')
+  })
+
+  test('learnXenonShadow compounds multi-day sessions and rejects continuity tampering', async () => {
+    const monday = '2026-12-21'
+    const tuesday = '2026-12-22'
+    const history = makeHistory()
+    const panel = makePanel(390)
+    const reader = {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(panel),
+    }
+
+    const d1 = (await runScore(monday, makeXenonAuditInput(monday), reader)).xenonShadowDay!
+    const d2 = (await runScore(tuesday, makeXenonAuditInput(tuesday), reader)).xenonShadowDay!
+    const step1 = learnXenonShadow(null, d1, '2026-12-22T10:20:00.000Z', 'a'.repeat(40))
+    expect(step1).not.toBeNull()
+    expect(step1!.report.sessionsObserved).toBe(1)
+    expect(step1!.report.compounding.status).toBe('evaluated')
+    if (step1!.report.compounding.status === 'evaluated') {
+      const snap = step1!.report.compounding.snapshot
+      expect(snap.grantsLiveCapitalAuthority).toBe(false)
+      expect(snap.openingPlan.experimentWeightMicros).toBe('200000')
+      expect(snap.sleeves.map((s) => s.lifecycle)).toEqual([
+        ShadowSleeveLifecycle.AuthorizedMicro,
+        ShadowSleeveLifecycle.AuthorizedMicro,
+      ])
+      expect(snap.closingWealthMicros).not.toBe(snap.openingWealthMicros)
+    }
+
+    const step2 = learnXenonShadow(step1!.track, d2, '2026-12-23T10:20:00.000Z', 'a'.repeat(40))
+    expect(step2).not.toBeNull()
+    expect(step2!.report.sessionsObserved).toBe(2)
+    expect(step2!.report.shadowComparison.totalLiveSessions).toBe(2)
+    expect(step2!.report.compounding.status).toBe('evaluated')
+    if (step1!.report.compounding.status === 'evaluated' && step2!.report.compounding.status === 'evaluated') {
+      expect(step2!.report.compounding.snapshot.previousReceiptSha256).toBe(step1!.report.compounding.snapshot.sha256)
+      expect(step2!.report.compounding.snapshot.closingWealthMicros).not.toBe(
+        step1!.report.compounding.snapshot.closingWealthMicros,
+      )
+    }
+
+    // Duplicate session date, non-monotonic timestamp, account mismatch, and tampered historyHash all fail closed.
+    expect(learnXenonShadow(step1!.track, d1, '2026-12-23T10:20:00.000Z', 'a'.repeat(40))).toBeNull()
+    expect(learnXenonShadow(step1!.track, d2, '2026-12-22T10:19:00.000Z', 'a'.repeat(40))).toBeNull()
+    expect(
+      learnXenonShadow(
+        { ...step1!.track, historyHash: '0'.repeat(64) },
+        d2,
+        '2026-12-23T10:20:00.000Z',
+        'a'.repeat(40),
+      ),
+    ).toBeNull()
+    expect(
+      learnXenonShadow(
+        { ...step1!.track, accountHash: 'f'.repeat(64) },
+        d2,
+        '2026-12-23T10:20:00.000Z',
+        'a'.repeat(40),
+      ),
+    ).toBeNull()
+
+    // Blocked day 3 keeps compounding blocked without fabricating wealth.
+    const wednesday = '2026-12-23'
+    const wedAudit = analyzeProfitability(makeXenonAuditInput(wednesday)).sessions[0]!
+    const d3Blocked = buildXenonShadowDay({
+      accountId,
+      analyzed: wedAudit,
+      parity: { status: 'unavailable', reason: 'bars:http-503' },
+      shadowComparison: null,
+    })
+    const step3 = learnXenonShadow(step2!.track, d3Blocked, '2026-12-24T10:20:00.000Z', 'a'.repeat(40))
+    expect(step3).not.toBeNull()
+    expect(step3!.report.compounding.status).toBe('blocked')
+    expect(step3!.report.policy).toBe(xenonShadowPolicy.hash)
+    expect(Result.getOrThrow(canonicalHashV1Result(step3!.track.observations))).toBe(step3!.track.historyHash)
+  })
+
+  test('non-Xenon sessions skip Xenon parity market reads and omit Xenon fields from intraday', async () => {
+    const monday = '2026-12-21'
+    let calls = 0
+    const nonXenon = makeXenonAuditInput(monday, {
+      entries: [],
+      skippedEntries: [],
+      orders: [],
+      fills: [],
+    })
+    expect(isXenonV58Session(jevPrograms.JEV_V53.strategyProtocol, nonXenon.sessions[0]!)).toBe(false)
+    const result = await runScore(
+      monday,
+      nonXenon,
+      {
+        readPriorHistory: () => {
+          calls += 1
+          return Effect.die('must not call Xenon reader for non-Xenon session')
+        },
+        readOneMinBars: () => {
+          calls += 1
+          return Effect.die('must not call Xenon reader for non-Xenon session')
+        },
+      },
+      jevPrograms.JEV_V53.strategyProtocol,
+    )
+    expect(calls).toBe(0)
+    expect(result.xenonShadowDay).toBeNull()
+    expect('xenonParityShadow' in result.intraday).toBe(false)
+    expect('selfLearningFeedback' in result.intraday).toBe(false)
+    expect('shadowCompoundingSession' in result.intraday).toBe(false)
+  })
+
+  test('keeps empty Xenon sessions on the exact morning or rolling v59 identity without qualifying missing evidence', async () => {
+    const monday = '2026-12-21'
+    const morning = '3a89ed161395b2f7ea106bb7e769695bb84cfb8112452090cd9ac8bb134dff56'
+    const audit = makeXenonAuditInput(monday, {
+      entries: [],
+      skippedEntries: [],
+      fills: [],
+      orders: [],
+      unverifiedDecisions: 1,
+      controller: [
+        {
+          id: 'reconcile',
+          at: at(monday, '14:35'),
+          noAdmissibleCut: true,
+          closeMarketDataUnavailable: false,
+          closeWindowExpired: false,
+        },
+      ],
+    })
+    expect(isXenonV58Session(null, audit.sessions[0]!)).toBe(false)
+    expect(isXenonV58Session('0'.repeat(64), audit.sessions[0]!)).toBe(false)
+    for (const strategyProtocol of [morning, jevPrograms.JEV_V59.strategyProtocol]) {
+      const result = await runScore(
+        monday,
+        audit,
+        {
+          readPriorHistory: () => Effect.succeed(makeHistory()),
+          readOneMinBars: () => Effect.succeed(makePanel(390)),
+        },
+        strategyProtocol,
+      )
+      expect(result.scorecard.intraday.slippage).toMatchObject({ cohort: 'JEV_V59', strategyProtocol, samples: 0 })
+      expect(result.scorecard.QUALIFICATION_GATE).toBe(Gate.Fail)
+      expect(result.scorecard.blockingReasons.join(' ')).toContain('Unverified decisions: 1')
+      expect(result.scorecard.registeredSessions).toBe(0)
+      expect(result.xenonShadowDay?.parity.status).toBe('ok')
+      const measured = result.xenonShadowDay!.parity
+      if (measured.status !== 'ok') throw new Error('Missing parity')
+      expect(measured.challenger.protocolSchemaVersion).toBe('bayn.jev.protocol.v58')
+      if (strategyProtocol === morning) expect(measured.scheduleComparison).toBeNull()
+      else {
+        expect(measured.scheduleComparison?.rolling.variant).toBe('rolling')
+        expect(measured.scheduleComparison?.netDeltaMicros).toEqual(
+          (
+            BigInt(measured.scheduleComparison!.rolling.theoreticalNetPnlMicros!) -
+            BigInt(measured.parity.theoreticalNetPnlMicros)
+          ).toString(),
+        )
+      }
+    }
+  })
+
+  test('recognizes JEV_V59 protocol and sleeve for daily sleeves Xenon shadow', async () => {
+    const monday = '2026-12-21'
+    const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+    const baseSession = makeXenonAuditInput(monday).sessions[0]!
+    const v59Audit = makeXenonAuditInput(monday, {
+      entries: baseSession.entries.map((entry) => ({ ...entry, sleeve: 'JEV_V59' })),
+      skippedEntries: (baseSession.skippedEntries ?? []).map((entry) => ({
+        ...entry,
+        sleeve: 'JEV_V59',
+      })),
+    })
+    expect(isXenonV58Session(v59Protocol, v59Audit.sessions[0]!)).toBe(true)
+    const result = await runScore(
+      monday,
+      v59Audit,
+      {
+        readPriorHistory: () => Effect.succeed(makeHistory()),
+        readOneMinBars: () => Effect.succeed(makePanel(390)),
+      },
+      v59Protocol,
+    )
+    expect(result.scorecard).toHaveProperty('xenonDiagnostics')
+    expect(result.xenonShadowDay).not.toBeNull()
+    expect(result.xenonShadowDay?.parity.status).toBe('ok')
+  })
+})

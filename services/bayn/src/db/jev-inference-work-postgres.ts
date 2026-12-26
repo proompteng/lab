@@ -7,6 +7,7 @@ import { KillState } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { decodeJevBatchPlan, JevBatchPlanSchema, JevCandidatePlanStatus } from '../jev/batch'
 import { makeClaimedJevSource } from '../jev/batch-evaluation'
+import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
 import { makeJevDispatch } from '../jev/evaluation'
 import {
   JevInferenceWorkStore,
@@ -22,6 +23,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcDatabaseInstantSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeJevBatchStore } from './jev-batch-postgres'
+import { InferenceWorkPayloadPaths, jsonbText, jsonbTimestamptz } from './jsonb-paths'
 
 const WorkRow = Schema.Struct({
   batch_id: Sha256Schema,
@@ -88,8 +90,8 @@ export const awaitJevInferenceDispatch = (scope: JevInferenceController, previou
                 AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
             )
             SELECT EXISTS (SELECT 1 FROM controller) AS active, ARRAY(
-              SELECT batch_id FROM unresolved WHERE payload->>'expiresAt' > ${now}
-              ORDER BY payload->>'expiresAt', batch_id
+              SELECT batch_id FROM unresolved WHERE ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} > ${now}
+              ORDER BY ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)}, batch_id
               LIMIT ${maximumWatchedInferenceJobs}
             ) AS jobs`.pipe(Effect.flatMap(Schema.decodeUnknownEffect(InferenceQueue)))
           if (!active) return { active: false } satisfies JevInferenceWatchResult
@@ -135,8 +137,8 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       const rows = yield* decodeRows(
         yield* sql`
         SELECT work.batch_id, plan.cycle_id, plan.authority_generation_hash,
-          plan.payload->>'observedAt' AS observed_at, plan.payload->>'expiresAt' AS expires_at,
-          plan.payload->>'schemaVersion' AS plan_version, work.claimed_at IS NOT NULL AS claimed,
+          ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)} AS observed_at, ${jsonbText('plan.payload', InferenceWorkPayloadPaths.expiresAt)} AS expires_at,
+          ${jsonbText('plan.payload', InferenceWorkPayloadPaths.schemaVersion)} AS plan_version, work.claimed_at IS NOT NULL AS claimed,
           to_char(work.admission_deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS admission_deadline_at
         FROM jev_inference_work AS work JOIN jev_batch_plans AS plan USING (batch_id)
         WHERE work.batch_id = ${jobId}`,
@@ -162,11 +164,11 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
             AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
         )
         SELECT batch_id, cycle_id, authority_generation_hash,
-          payload->>'observedAt' AS observed_at, payload->>'expiresAt' AS expires_at,
-          payload->>'schemaVersion' AS plan_version, claimed_at IS NOT NULL AS claimed,
+          ${jsonbText('payload', InferenceWorkPayloadPaths.observedAt)} AS observed_at, ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} AS expires_at,
+          ${jsonbText('payload', InferenceWorkPayloadPaths.schemaVersion)} AS plan_version, claimed_at IS NOT NULL AS claimed,
           to_char(admission_deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS admission_deadline_at
-        FROM unresolved WHERE payload->>'expiresAt' > ${now}
-        ORDER BY payload->>'expiresAt', batch_id LIMIT 64`,
+        FROM unresolved WHERE ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} > ${now}
+        ORDER BY ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)}, batch_id LIMIT 64`,
       )
       return rows.map(jobFromRow)
     }).pipe(Effect.mapError(failure))
@@ -210,10 +212,10 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
           AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)`
       const select = (after: typeof CursorRow.Type | undefined) =>
         sql`WITH unresolved AS MATERIALIZED (${unresolved})
-          SELECT batch_id, payload->>'expiresAt' AS expires_at FROM unresolved
-          WHERE payload->>'expiresAt' <= ${now}
-            AND ${after === undefined ? sql`true` : sql`(payload->>'expiresAt', batch_id COLLATE "C") > (${after.last_expires_at}, ${after.last_batch_id} COLLATE "C")`}
-          ORDER BY payload->>'expiresAt', batch_id COLLATE "C" LIMIT 64`.pipe(
+          SELECT batch_id, ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} AS expires_at FROM unresolved
+          WHERE ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} <= ${now}
+            AND ${after === undefined ? sql`true` : sql`(${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)}, batch_id COLLATE "C") > (${after.last_expires_at}, ${after.last_batch_id} COLLATE "C")`}
+          ORDER BY ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)}, batch_id COLLATE "C" LIMIT 64`.pipe(
           Effect.flatMap(
             Schema.decodeUnknownEffect(
               Schema.Array(Schema.Struct({ batch_id: Sha256Schema, expires_at: Schema.String })),
@@ -251,7 +253,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         strictParseOptions,
       )(
         yield* sql`WITH unresolved AS MATERIALIZED (${unresolved})
-          SELECT EXISTS (SELECT 1 FROM unresolved WHERE payload->>'expiresAt' <= ${now}) AS remaining`,
+          SELECT EXISTS (SELECT 1 FROM unresolved WHERE ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} <= ${now}) AS remaining`,
       )
       return {
         sealed,
@@ -314,9 +316,12 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         new Set(row.dispatches.map(({ requestId }) => requestId)).size !== requests.length
       )
         return yield* failure('Claimed inference dispatches do not cover the admitted cohort')
+      if (requests.length > 0)
+        yield* prewarmNativeChartEvidenceBatch(requests.map((request) => request.request.chartSource))
+      const retainedByRequestId = new Map(row.dispatches.map((entry) => [entry.requestId, entry]))
       const dispatches = yield* Effect.forEach(requests, (request) =>
         Effect.gen(function* () {
-          const retained = row.dispatches.find(({ requestId }) => requestId === request.requestId)
+          const retained = retainedByRequestId.get(request.requestId)
           if (retained === undefined) return yield* failure('Claimed inference request is absent from its cohort')
           const dispatch = yield* Effect.fromResult(makeJevDispatch({ request, claimedAt: retained.claimedAt }))
           if (
@@ -350,9 +355,9 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         JOIN jev_batch_results AS result USING (batch_id)
         JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
         WHERE plan.cycle_id = ${cycleId} AND plan.authority_generation_hash = ${generation}
-          AND (plan.payload->>'expiresAt')::timestamptz > ${now}::timestamptz
+          AND ${jsonbTimestamptz('plan.payload', InferenceWorkPayloadPaths.expiresAt)} > ${now}::timestamptz
           AND (work.admission_deadline_at IS NULL OR work.admission_deadline_at > ${now}::timestamptz)
-        ORDER BY plan.payload->>'observedAt' DESC, work.batch_id DESC LIMIT 1`,
+        ORDER BY ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)} DESC, work.batch_id DESC LIMIT 1`,
       )
       const row = rows[0]
       if (row === undefined) return null

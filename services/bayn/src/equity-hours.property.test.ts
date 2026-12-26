@@ -8,12 +8,8 @@ import { equityClockSession, equityDataSession, equityFeatureSegmentStartMs } fr
 import { canonicalHashV1Result } from './hash'
 import { makeCycleExecutionPolicyFromModel } from './cycle/construction'
 import { selectIntradayExecutionSession } from './cycle/runner/calendar-decisions'
-import { OrderSide } from './execution/contracts'
 import { defaultJevProtocolDocument, decodeJevProtocol } from './jev/protocol'
 import { resolveExecutionCycleCloseWindow } from './observe-composition/execution-window'
-import { planNoiseAreaExit } from './strategy/etf-noise-area/exit-plan'
-import { defaultEtfNoiseAreaPolicy } from './strategy/etf-noise-area/policy'
-import { evaluateNoiseAreaCheckpoint, noiseAreaSessionSchedule } from './strategy/etf-noise-area/signals'
 import { makeIntradayAlphaPolicy } from './strategy/intraday-alpha/policy'
 import { makeIntradayAlphaEntryQuery } from './strategy/intraday-alpha/runtime'
 import { marketHoursAreCanonical, executionCloseRecoveryExpiry } from './market-hours'
@@ -233,8 +229,7 @@ test('property: regular close, not the extended IEX envelope, cuts off entries a
     fc.property(
       fc.constantFrom(...sessions),
       fc.integer({ min: 0, max: 4 * 60 * minute }),
-      fc.constantFrom('LONG' as const, 'SHORT' as const),
-      ([date, offset, halfDay], late, side) => {
+      ([date, offset, halfDay], late) => {
         const hours = calendar(date, halfDay ? '13:00' : '16:00', halfDay ? '1700' : '2000')
         const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(date)
         const midnight = Date.parse(date + 'T00:00:00Z') + offset * 60 * minute
@@ -266,37 +261,18 @@ test('property: regular close, not the extended IEX envelope, cuts off entries a
           expect(window.startAt).toBe(iso(cutoff))
           if (tick < close) expect(window.submitCutoffAt).toBe(iso(close))
         }
-        const schedule = Result.getOrThrow(noiseAreaSessionSchedule(defaultEtfNoiseAreaPolicy, session))
-        expect(schedule.earlyClose).toBe(halfDay)
-        expect(schedule.flattenAt).toBe(iso(close - 2 * minute))
-        expect(schedule.checkpointTimes.length).toBe(halfDay ? 6 : 11)
-        expect(schedule.checkpointTimes.every((t) => Date.parse(t) <= close - 30 * minute)).toBe(true)
-        for (const tick of [close - 2 * minute, close - 1, close + late]) {
-          const input = {
-            policy: defaultEtfNoiseAreaPolicy,
-            symbol: 'QQQ' as const,
-            sessionDate,
-            providerSessions: hours.providerSessions,
-            priorSessions: [],
-            bars: [],
-            checkpointAt: schedule.checkpointTimes.at(-1)!,
-            observedAt: iso(tick),
-          }
-          expect(
-            Result.getOrThrow(evaluateNoiseAreaCheckpoint({ ...input, position: { _tag: 'Flat', entryTaken: false } })),
-          ).toEqual({ _tag: 'NoSignal' })
-          const exit = Result.getOrThrow(evaluateNoiseAreaCheckpoint({ ...input, position: { _tag: 'Holding', side } }))
-          if (exit._tag !== 'TimedFlatten' && exit._tag !== 'TimedHalfDayFlatten')
-            throw new Error('Position left open at flatten deadline')
-          expect(planNoiseAreaExit(exit)).toEqual({
-            symbol: 'QQQ',
-            reduceOnly: true,
-            side: side === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
-            reason: halfDay ? 'TimedHalfDayFlatten' : 'TimedFlatten',
-            flattenAt: iso(close - 2 * minute),
-          })
-        }
       },
     ),
   )
+})
+
+test('equityClockSession respects an early regular close on the matching exchange date only', () => {
+  const earlyCloseAt = '2026-12-24T18:00:00.000Z'
+  expect(equityClockSession('2026-12-24T17:59:59.999Z', earlyCloseAt)).toBe('regular')
+  expect(equityClockSession('2026-12-24T18:00:00.000Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T19:30:00.000Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T21:59:59.999Z', earlyCloseAt)).toBe('post')
+  expect(equityClockSession('2026-12-24T22:00:00.000Z', earlyCloseAt)).toBeNull()
+  // A regularCloseAt from another session date does not alter the current date's classification.
+  expect(equityClockSession('2026-12-23T19:30:00.000Z', earlyCloseAt)).toBe('regular')
 })

@@ -90,9 +90,9 @@ import { StreamingIntradayMarketDataLive } from '../market-data/streaming/servic
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { strictParseOptions } from '../schemas'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { readReconciliationSnapshot } from '../simulation-reconciliation/broker-history'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { readReconciliationSnapshot } from '../reconciliation/broker-history'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import {
   cycleStoreFixture,
@@ -1143,7 +1143,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (result.document?.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v47')
+      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
       expect(
         Object.keys(result.document.strategyDecision.evidence.observation.equityShortEligibility ?? {}).sort(),
       ).toEqual([...v44EquityProfile.candidateSymbols].sort())

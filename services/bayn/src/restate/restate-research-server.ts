@@ -2,6 +2,8 @@ import { OtlpMetrics, OtlpSerialization } from 'effect/observability'
 import {
   researchHeartbeat,
   researchUnpriced,
+  researchUnpricedReason,
+  researchLastUnpriced,
   researchPendingExpenses,
   researchExpenseLag,
   researchAmbiguous,
@@ -46,6 +48,29 @@ export const researchServerConfig = Config.all({
 })
 export const researchModelEndpoint = 'http://flamingo.flamingo.svc.cluster.local/v1/chat/completions'
 
+export const formatResearchTerminalError = (cause: unknown): restate.TerminalError => {
+  if (cause instanceof restate.TerminalError) return cause
+  const detail =
+    cause instanceof Error
+      ? cause.message.trim().length > 0
+        ? `${cause.name}: ${cause.message}`
+        : cause.name
+      : String(cause)
+  const boundedDetail = detail.slice(0, 240)
+  const error = new restate.TerminalError(
+    `Research attempt failed before a durable receipt; retained claims remain ambiguous (${boundedDetail})`,
+    {
+      errorCode: 500,
+      metadata: {
+        causeName: cause instanceof Error ? cause.name.slice(0, 80) : typeof cause,
+        causeMessage: boundedDetail,
+      },
+    },
+  )
+  error.cause = cause
+  return error
+}
+
 export const researchServerProgram = Effect.gen(function* () {
   const config = yield* researchServerConfig
   yield* Effect.fromResult(validateResearchApprovalKey(config.approvalKey))
@@ -71,6 +96,16 @@ export const researchServerProgram = Effect.gen(function* () {
           Effect.flatMap((row) =>
             Effect.all([
               Metric.update(researchUnpriced, row.unpriced),
+              Metric.update(researchLastUnpriced, row.lastUnpriced),
+              Metric.update(
+                Metric.withAttributes(researchUnpricedReason, { reason: 'missing_allocation' }),
+                row.unallocated,
+              ),
+              Metric.update(Metric.withAttributes(researchUnpricedReason, { reason: 'incomplete' }), row.unsuccessful),
+              Metric.update(
+                Metric.withAttributes(researchUnpricedReason, { reason: 'unexplained' }),
+                row.unpriced - row.unallocated - row.unsuccessful,
+              ),
               Metric.update(researchPendingExpenses, row.pending),
               Metric.update(researchExpenseLag, row.lag),
               Metric.update(researchAmbiguous, row.ambiguous),
@@ -104,10 +139,8 @@ export const researchServerProgram = Effect.gen(function* () {
           return Effect.runPromiseWith(context)(
             parent === undefined ? attempt : attempt.pipe(Effect.withParentSpan(parent)),
             { signal },
-          ).catch(() => {
-            throw new restate.TerminalError(
-              'Research attempt failed before a durable receipt; retained claims remain ambiguous',
-            )
+          ).catch((error: unknown) => {
+            throw formatResearchTerminalError(error)
           })
         },
       },

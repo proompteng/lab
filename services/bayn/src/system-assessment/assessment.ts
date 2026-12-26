@@ -33,6 +33,7 @@ import { costAttributionRule } from './cost-attribution'
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { decisionPersistenceAssumptions } from './decision-admissions'
 import { nativeOrderEvidenceAssumptions } from './execution-order-terms'
+import { compareCodePoint } from '../compare'
 
 export enum ProfitabilityStatus {
   Profitable = 'PROFITABLE',
@@ -278,7 +279,7 @@ export const evaluateSystemAssessment = (
       (o) => o.class === ObligationClass.Decision || o.class === ObligationClass.Reconciliation,
     )
     const byId = (a: { readonly obligationId: string }, b: { readonly obligationId: string }) =>
-      a.obligationId.localeCompare(b.obligationId)
+      compareCodePoint(a.obligationId, b.obligationId)
     if (
       (yield* canonicalHashV1Result(providedScheduledWork.toSorted(byId))) !==
       (yield* canonicalHashV1Result(expectedSchedule.toSorted(byId)))

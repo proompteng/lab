@@ -1,3 +1,22 @@
+import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
+import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
+import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
+import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
+import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
+import nativeArrivalToastVacuum from '../../migrations/0266_native_arrival_toast_vacuum'
+import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
+import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
+import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import executionShadowDecisionMetadata from '../../migrations/0252_execution_shadow_decision_metadata'
+import intradayAlphaV4Admission from '../../migrations/0251_intraday_alpha_v4_admission'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import cycleLiquidityBlocks from '../../migrations/0249_cycle_liquidity_blocks'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v48DeterministicCoreShadow from '../../migrations/0247_v48_deterministic_core_shadow'
 import be30Protection from '../../migrations/0246_be30_protection'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
@@ -248,8 +267,27 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
-  '246_be30_protection': be30Protection,
+  '254_v53_protocol_cutover': v53ProtocolCutover,
+  '255_v54_protocol_cutover': v54ProtocolCutover,
+  '256_v55_protocol_cutover': v55ProtocolCutover,
+  '257_v56_protocol_cutover': v56ProtocolCutover,
+  '258_v57_protocol_cutover': v57ProtocolCutover,
+  '259_v58_protocol_cutover': v58ProtocolCutover,
+  '260_v59_protocol_cutover': v59ProtocolCutover,
+  '261_v59_session_schedule': v59SessionSchedule,
+  '262_drop_unused_v48_and_legacy_tables': dropUnusedV48AndLegacyTables,
+  '263_drop_archived_legacy_tables': dropArchivedLegacyTables,
+  '264_xenon_paper_vetoes': xenonPaperVetoes,
+  '265_xenon_reconciled_baskets': xenonReconciledBaskets,
+  '266_native_arrival_toast_vacuum': nativeArrivalToastVacuum,
+  '253_v52_protocol_cutover': v52ProtocolCutover,
+  '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
+  '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
+  '250_v50_protocol_cutover': v50ProtocolCutover,
+  '249_cycle_liquidity_blocks': cycleLiquidityBlocks,
+  '248_v49_protocol_cutover': v49ProtocolCutover,
   '247_v48_deterministic_core_shadow': v48DeterministicCoreShadow,
+  '246_be30_protection': be30Protection,
   '245_v47_protocol_cutover': v47ProtocolCutover,
   '244_paper_fee_recovery': paperFeeRecovery,
   '243_mutation_observation_fence': mutationObservationFence,

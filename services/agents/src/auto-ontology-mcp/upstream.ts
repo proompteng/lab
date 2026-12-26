@@ -121,12 +121,14 @@ type UpstreamOptions = {
   maxResponseBytes: number
   timeoutMs: number
   chatTimeoutMs: number
+  modelConcurrency?: number
   fetch?: FetchLike
 }
 
-const createModelGate = () => {
-  // Two replicas share one model. Keep this gateway's contribution below the failed five-way decode batch.
-  let available = 2
+const createModelGate = (maxConcurrent = 1) => {
+  // Two gateway replicas share one backend model pod; default 1 slot per replica caps
+  // cluster-wide concurrent ReAct loops at 2 so parallel waves queue instead of timing out.
+  let available = Math.max(1, Math.trunc(maxConcurrent))
   const queue = new Set<() => void>()
   const acquire = async (signal: AbortSignal) => {
     signal.throwIfAborted()
@@ -168,7 +170,7 @@ const MODEL_COOLDOWN_SECONDS = 30
 
 export const createAutoOntologyUpstream = (options: UpstreamOptions) => {
   const fetchImpl = options.fetch ?? fetch
-  const withModelSlot = createModelGate()
+  const withModelSlot = createModelGate(options.modelConcurrency)
   let modelRetryAt = 0
   const json = (text: string) => {
     const value = decodeJson(text)

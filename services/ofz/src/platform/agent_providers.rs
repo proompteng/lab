@@ -18,11 +18,17 @@ const DEFAULT_MEMBER_LEASE_TTL_MS: u64 = 1_800_000;
 const MAX_MEMBER_LEASE_TTL_MS: u64 = 3_600_000;
 const LAUNCH_RECEIPT_TTL_MS: u64 = 120_000;
 
-const RESERVED_CONTROL_PLANE_PRINCIPALS: &[&str] = &[
+pub(crate) const RESERVED_CONTROL_PLANE_PRINCIPALS: &[&str] = &[
     "system:serviceaccount:agents:agents-sa",
     "system:serviceaccount:agents:agents-swarm",
     "system:serviceaccount:agents:agents-provider-admission",
 ];
+
+pub(crate) fn is_forbidden_human_principal(principal: &str) -> bool {
+    RESERVED_CONTROL_PLANE_PRINCIPALS.contains(&principal)
+        || principal.starts_with("system:")
+        || principal.eq_ignore_ascii_case("admin")
+}
 
 fn valid_namespace(value: &str) -> bool {
     !value.is_empty()
@@ -103,9 +109,9 @@ async fn resolve_principal(
             "invalid originating principal format",
         ));
     }
-    if RESERVED_CONTROL_PLANE_PRINCIPALS.contains(&principal.principal.as_str()) {
+    if is_forbidden_human_principal(&principal.principal) {
         return Err(Status::permission_denied(
-            "shared control-plane service account cannot assert human provider authority",
+            "shared service accounts and generic admin principals cannot assert personal human provider authority",
         ));
     }
     let row = connection
@@ -2812,6 +2818,7 @@ pub async fn put_principal_binding(
     if !matches!(request.issuer_namespace.as_str(), "kubernetes" | "oidc")
         || !valid_token(&request.principal, 256)
         || RESERVED_CONTROL_PLANE_PRINCIPALS.contains(&request.principal.as_str())
+        || (request.enabled && is_forbidden_human_principal(&request.principal))
     {
         return Err(Status::invalid_argument(
             "invalid or reserved external principal",

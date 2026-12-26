@@ -99,6 +99,12 @@ describe('Tengri BFF action schema', () => {
     const version = 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1'
     accepts({ action: 'get-app-publications', agentId })
     accepts({ action: 'get-app-publications', agentId, preview })
+    const library = { action: 'get-app-publications', agentId, saved: { cursor: '' } }
+    accepts(library)
+    accepts({ ...library, saved: { cursor: revision + '-5173' } })
+    rejects({ ...library, preview })
+    for (const cursor of ['../workspace', revision + '-8080', revision + '-05174', revision + '-99999'])
+      rejects({ ...library, saved: { cursor } })
     rejects({ action: 'get-app-publications', agentId, preview: { port: 5173 } })
     const publish = { action: 'publish-app', agentId, ...preview, revision, expectedVersion: '' }
     accepts(publish)

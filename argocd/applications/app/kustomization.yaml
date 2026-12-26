@@ -1,7 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-- postgres-upgrade-backup.yaml
 - deployment.yaml
 - service.yaml
 - ingressroute.yaml
@@ -9,4 +8,4 @@ resources:
 - secret.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/app
-  digest: sha256:3c7f0d0294d5c8a11a53ab66543fdb077a4145898790711c78d316148b6d2c84
+  digest: sha256:74bed98f1c9d998ea669e40fb6dd4e6a098392baa881d85f27ee7ba111428d71

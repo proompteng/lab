@@ -1,0 +1,623 @@
+import { Effect, Result } from 'effect'
+import type { HttpClient } from 'effect/http'
+
+import { buildShadowSessionFromScorecard, type LiveSessionBridgeInput } from '@/src/compounding/scorecard-bridge'
+import {
+  evaluateShadowCompoundingStep,
+  initializeShadowCompounding,
+  type ShadowAdvisorConfig,
+  type ShadowSession,
+} from '@/src/compounding/shadow-advisor'
+import { OrderSide } from '@/src/execution/contracts'
+import {
+  buildSelfLearningFeedbackReceipt,
+  compareLiveVsShadowChallengers,
+  type LiveSessionSummaryForComparison,
+  type ProspectiveShadowComparisonReceipt,
+  type SelfLearningFeedbackReceipt,
+  type ShadowChallengerReceiptLike,
+} from '@/src/forward-performance/prospective-shadow-challenger'
+import {
+  simulateXenonParityShadow,
+  compareXenonSchedules,
+  type XenonScheduleComparison,
+  xenonParityToShadowChallengerReceipt,
+  type XenonLiveLegObservation,
+  type XenonLiveSkipObservation,
+  type XenonMinuteBar,
+  type XenonParityShadowReceipt,
+  type XenonShadowChallengerReceipt,
+} from '@/src/forward-performance/xenon-parity-shadow'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
+import { quantityScale } from '@/src/quantity'
+import type { Panel } from '@/src/strategy/deterministic-intraday-core/model'
+import type { XenonHistorySnapshot } from '@/src/strategy/xenon-intraday-core/signals'
+import { roundUnsignedHalfUp } from '@/src/unsigned-round-half-up'
+import type { AuditFill, AuditSession } from '@/tools/reports/live-profitability/evidence'
+import type {
+  analyzeProfitability,
+  ClosedEpisode,
+} from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { jevPrograms, rollingXenonProgram, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
+
+type AnalyzedAuditSession = ReturnType<typeof analyzeProfitability>['sessions'][number]
+import {
+  xenonParityOneMinBars,
+  xenonParityPriorHistory,
+  type ShadowMarketError,
+  type ShadowSession as MarketShadowSession,
+} from './intraday-shadow/market'
+
+const digest = (value: unknown): string => Result.getOrThrow(canonicalHashV1Result(value))
+
+export const XENON_PARITY_SLIPPAGE_BPS = 2
+export const XENON_PARITY_FEE_BPS_PER_SIDE = 0
+export const xenonLiveSleeveId = 'xenon-v2d-live' as const
+export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
+
+const policyRule = {
+  version: 'bayn.xenon.shadow.v1',
+  controlCohort: jevPrograms.JEV_V58.cohort,
+  controlProtocol: jevPrograms.JEV_V58.strategyProtocol,
+  paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
+  parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
+  liveSleeveId: xenonLiveSleeveId,
+  paritySleeveId: xenonParityChallengerId,
+  returnBoundMicros: '50000',
+} as const
+
+export const xenonShadowPolicy = { ...policyRule, hash: digest(policyRule) } as const
+
+export const xenonShadowCompoundingConfig: ShadowAdvisorConfig = {
+  initialWealthMicros: '100000000000',
+  initialPeakMicros: '100000000000',
+  maxDrawdownMicros: '150000',
+  maxStepLossMicros: '50000',
+  maxLeverageMicros: '2000000',
+  maxStepCostMicros: '10000000',
+  aggregateExperimentCapMicros: '200000',
+  shadowMicroCapMicros: '100000',
+  floorScoreMicros: '100000',
+  learningRateMicros: '500000',
+  decay: {
+    returnBoundMicros: xenonShadowPolicy.returnBoundMicros,
+    betMicros: '4000000',
+    thresholdMultiplier: '20',
+  },
+  sleeves: [
+    {
+      sleeveId: xenonLiveSleeveId,
+      manifestGen: 0,
+      initialScoreMicros: '1000000',
+      maxWeightMicros: '1000000',
+      ownedSymbols: ['QQQ'],
+    },
+    {
+      sleeveId: xenonParityChallengerId,
+      manifestGen: 0,
+      initialScoreMicros: '1000000',
+      maxWeightMicros: '1000000',
+      ownedSymbols: ['NVDA'],
+    },
+  ],
+}
+
+export type XenonParityMeasurement =
+  | {
+      readonly status: 'ok'
+      readonly scheduleComparison: XenonScheduleComparison | null
+      readonly parity: XenonParityShadowReceipt
+      readonly challenger: XenonShadowChallengerReceipt
+    }
+  | { readonly status: 'unavailable'; readonly reason: string }
+
+export type XenonShadowSessionOutcome =
+  | { readonly status: 'ready'; readonly session: ShadowSession }
+  | { readonly status: 'blocked'; readonly reason: string }
+
+export type XenonShadowCompoundingSnapshot = Result.Result.Success<
+  ReturnType<typeof evaluateShadowCompoundingStep>
+>['receipt']
+
+export type XenonShadowCompoundingOutcome =
+  | {
+      readonly status: 'evaluated'
+      readonly sessions: number
+      readonly snapshot: XenonShadowCompoundingSnapshot
+    }
+  | {
+      readonly status: 'blocked'
+      readonly reason: string
+      readonly sessions: number
+      readonly latestSnapshot: XenonShadowCompoundingSnapshot | null
+    }
+
+export interface XenonShadowDay {
+  readonly schemaVersion: 'bayn.xenon-daily-shadow.v1'
+  readonly mode: 'shadow'
+  readonly grantsLiveCapitalAuthority: false
+  readonly sessionDate: string
+  readonly accountHash: string
+  readonly policy: string
+  readonly liveSession: LiveSessionSummaryForComparison
+  readonly liveBridge: LiveSessionBridgeInput
+  readonly parity: XenonParityMeasurement
+  readonly extraChallengers: readonly ShadowChallengerReceiptLike[]
+  readonly shadowComparison: ProspectiveShadowComparisonReceipt | null
+  readonly selfLearningFeedback: SelfLearningFeedbackReceipt
+  readonly shadowSession: XenonShadowSessionOutcome
+  readonly contentHash: string
+}
+
+export interface XenonShadowTrackObservation {
+  readonly sessionDate: string
+  readonly liveSession: LiveSessionSummaryForComparison
+  readonly parity: XenonParityShadowReceipt | null
+  readonly challengers: readonly ShadowChallengerReceiptLike[]
+  readonly shadowSession: ShadowSession | null
+  readonly contentHash: string
+}
+
+export interface XenonShadowTrack {
+  readonly policy: string
+  readonly accountHash: string
+  readonly lastFrozenAt: string
+  readonly historyHash: string
+  readonly observations: readonly XenonShadowTrackObservation[]
+}
+
+export interface XenonShadowReport {
+  readonly mode: 'shadow'
+  readonly grantsLiveCapitalAuthority: false
+  readonly session: string
+  readonly frozenAt: string
+  readonly revision: string
+  readonly policy: string
+  readonly historyHash: string
+  readonly sessionsObserved: number
+  readonly dayParity: XenonParityMeasurement
+  readonly shadowComparison: ProspectiveShadowComparisonReceipt
+  readonly selfLearningFeedback: SelfLearningFeedbackReceipt
+  readonly dayShadowSession: XenonShadowSessionOutcome
+  readonly compounding: XenonShadowCompoundingOutcome
+}
+
+export interface XenonParityMarketReaders<E = ShadowMarketError, R = HttpClient.HttpClient> {
+  readonly readPriorHistory: (sessionDate: string) => Effect.Effect<XenonHistorySnapshot, E, R>
+  readonly readOneMinBars: (day: MarketShadowSession) => Effect.Effect<Panel, E, R>
+}
+
+export const defaultXenonParityMarketReaders: XenonParityMarketReaders = {
+  readPriorHistory: xenonParityPriorHistory,
+  readOneMinBars: xenonParityOneMinBars,
+}
+
+const isXenonAuditSleeve = (sleeve: string): boolean =>
+  sleeve === jevPrograms.JEV_V58.cohort || sleeve === jevPrograms.JEV_V59.cohort
+
+export const isXenonV58Session = (
+  strategyProtocol: string | null | undefined,
+  session: Pick<AuditSession, 'entries' | 'skippedEntries'>,
+): boolean =>
+  xenonStrategyProtocols.some((hash) => hash === strategyProtocol) ||
+  session.entries.some((entry) => isXenonAuditSleeve(entry.sleeve)) ||
+  (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
+
+const closedMarketDay = (session: AuditSession): MarketShadowSession | null => {
+  if (session.calendar === null || Date.parse(session.asOf) < Date.parse(session.calendar.closeAt)) return null
+  const openMs = Date.parse(session.calendar.openAt)
+  const minutes = (Date.parse(session.calendar.closeAt) - openMs) / 60_000
+  return minutes === 390 || minutes === 210 ? { session: session.date, openMs, minutes } : null
+}
+
+const fillTotals = (fills: readonly AuditFill[]) => {
+  let quantityAtoms = 0n
+  let units = 0n
+  let feesMicros = 0n
+  let realizedMicros = 0n
+  let realizedComplete = true
+  for (const fill of fills) {
+    const qty = BigInt(fill.quantityAtoms)
+    quantityAtoms += qty
+    units += qty * BigInt(fill.priceAtoms)
+    feesMicros += BigInt(fill.feeMicros)
+    if (fill.realizedMicros === null) realizedComplete = false
+    else realizedMicros += BigInt(fill.realizedMicros)
+  }
+  return { quantityAtoms, units, feesMicros, realizedMicros, realizedComplete }
+}
+
+const vwapMicros = (units: bigint, quantityAtoms: bigint): string | null => {
+  if (quantityAtoms <= 0n) return null
+  const rounded = roundUnsignedHalfUp(units, quantityAtoms * 1_000n)
+  return Result.isSuccess(rounded) ? rounded.success.toString() : null
+}
+
+export const extractXenonLiveLegs = (
+  analyzed: AnalyzedAuditSession,
+  episodes: readonly ClosedEpisode[],
+): readonly XenonLiveLegObservation[] => {
+  const legs: XenonLiveLegObservation[] = []
+  const closedEntryIds = new Set<string>()
+  for (const episode of episodes) {
+    if (!isXenonAuditSleeve(episode.entry.sleeve)) continue
+    closedEntryIds.add(episode.entry.id)
+    const entered = fillTotals(episode.entered)
+    const exited = fillTotals(episode.exited)
+    const complete =
+      entered.quantityAtoms > 0n &&
+      entered.quantityAtoms === exited.quantityAtoms &&
+      entered.realizedComplete &&
+      exited.realizedComplete
+    const totalFees = entered.feesMicros + exited.feesMicros
+    const netPnl = complete ? (entered.realizedMicros + exited.realizedMicros - totalFees).toString() : null
+    legs.push({
+      entryId: episode.entry.id,
+      symbol: episode.entry.symbol,
+      side: episode.entry.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+      tag: episode.entry.xenonTag ?? null,
+      filledShares: Number(entered.quantityAtoms) / Number(quantityScale),
+      entryVwapMicros: vwapMicros(entered.units, entered.quantityAtoms),
+      exitVwapMicros: vwapMicros(exited.units, exited.quantityAtoms),
+      netPnlMicros: netPnl,
+      feesMicros: totalFees.toString(),
+      signalMicros: episode.entry.signalMicros,
+    })
+  }
+  // Surface any filled Xenon entry (JEV_V58 / JEV_V59) without a closed flat-to-flat episode so parity fails closed as INCOMPLETE.
+  for (const entry of analyzed.entries) {
+    if (!isXenonAuditSleeve(entry.sleeve) || closedEntryIds.has(entry.id)) continue
+    const filledAtoms = BigInt(entry.filledQuantityAtoms)
+    if (filledAtoms <= 0n) continue
+    legs.push({
+      entryId: entry.id,
+      symbol: entry.symbol,
+      side: entry.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+      tag: entry.xenonTag ?? null,
+      filledShares: Number(filledAtoms) / Number(quantityScale),
+      entryVwapMicros: null,
+      exitVwapMicros: null,
+      netPnlMicros: null,
+      feesMicros: '0',
+      signalMicros: entry.signalMicros,
+    })
+  }
+  return legs
+}
+
+export const extractXenonLiveSkips = (analyzed: AnalyzedAuditSession): readonly XenonLiveSkipObservation[] =>
+  (analyzed.skipAttribution?.legs ?? []).map((leg) => ({
+    symbol: leg.symbol,
+    side: leg.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+    tag: leg.xenonTag,
+    reason: leg.reason,
+  }))
+
+export const toLiveSessionSummaryForComparison = (analyzed: AnalyzedAuditSession): LiveSessionSummaryForComparison => ({
+  date: analyzed.date,
+  metrics: {
+    netRealizedMicros: analyzed.metrics.netRealizedMicros,
+    entryFillRate: analyzed.metrics.entryFillRate,
+    collarMissRate: analyzed.metrics.collarMissRate,
+    entryVsSignal: analyzed.metrics.entryVsSignal,
+    entryVsReference: analyzed.metrics.entryVsReference,
+    roundTrip: analyzed.metrics.roundTrip,
+    entries: analyzed.metrics.entries,
+    fills: analyzed.metrics.fills,
+    nonFlatEodPositions: analyzed.metrics.nonFlatEodPositions,
+  },
+  evidence: {
+    openingEquityMicros: analyzed.evidence.openingEquityMicros,
+    reconciliationExact: analyzed.evidence.reconciliationExact,
+    pendingFees: analyzed.evidence.pendingFees,
+    eodEvidence: analyzed.evidence.eodEvidence,
+    unresolvedOrders: analyzed.evidence.unresolvedOrders,
+    unresolvedFills: analyzed.evidence.unresolvedFills,
+    unverifiedDecisions: analyzed.evidence.unverifiedDecisions,
+    missingFillEvents: analyzed.evidence.missingFillEvents,
+  },
+  entries: analyzed.entries.map((entry) => ({ side: entry.side })),
+  ...(analyzed.byTag === undefined
+    ? {}
+    : {
+        byTag: analyzed.byTag.map((row) => ({
+          tag: row.tag,
+          fills: row.fills,
+          netRealizedMicros: row.netRealizedMicros,
+        })),
+      }),
+  ...(analyzed.skipAttribution === undefined
+    ? {}
+    : {
+        skipAttribution: {
+          totalSkipped: analyzed.skipAttribution.totalSkipped,
+          byReason: analyzed.skipAttribution.byReason,
+          legs: analyzed.skipAttribution.legs.map((leg) => ({
+            side: leg.side,
+            reason: leg.reason,
+            stage: leg.stage,
+          })),
+        },
+      }),
+  ...(analyzed.executionLatency === undefined
+    ? {}
+    : {
+        executionLatency: {
+          submitToAckMs: {
+            samples: analyzed.executionLatency.submitToAckMs.samples,
+            p95Ms: analyzed.executionLatency.submitToAckMs.p95Ms,
+          },
+          barCloseToFirstFillMs: {
+            samples: analyzed.executionLatency.barCloseToFirstFillMs.samples,
+            p95Ms: analyzed.executionLatency.barCloseToFirstFillMs.p95Ms,
+          },
+        },
+      }),
+})
+
+export const toLiveSessionBridgeInput = (analyzed: AnalyzedAuditSession): LiveSessionBridgeInput => ({
+  sessionDate: analyzed.date,
+  sleeveId: xenonLiveSleeveId,
+  manifestGen: 0,
+  openingEquityMicros: analyzed.evidence.openingEquityMicros,
+  netRealizedMicros: analyzed.metrics.netRealizedMicros,
+  directFeesMicros: analyzed.metrics.directFeesMicros,
+  unallocatedPostedFeesMicros: analyzed.metrics.unallocatedPostedFeesMicros,
+  reconciliationExact: analyzed.evidence.reconciliationExact,
+  pendingFees: analyzed.evidence.pendingFees,
+  eodNonFlatCount: analyzed.metrics.nonFlatEodPositions,
+})
+
+const sanitizeMarketError = (error: unknown): string => {
+  if (error !== null && typeof error === 'object') {
+    const record = error as {
+      readonly _tag?: unknown
+      readonly stage?: unknown
+      readonly status?: unknown
+      readonly reason?: unknown
+    }
+    if (record._tag === 'TimeoutError') return 'timeout'
+    if (record._tag === 'IntradayShadowMarketError') {
+      const stage = typeof record.stage === 'string' ? record.stage : 'market'
+      if (stage === 'config') return 'config'
+      if (typeof record.status === 'number') return `${stage}:http-${record.status}`
+      return `${stage}:${typeof record.reason === 'string' ? record.reason : 'failed'}`
+    }
+  }
+  return 'unavailable'
+}
+
+export const measureXenonParity = <E, R>(
+  session: AuditSession,
+  analyzed: AnalyzedAuditSession,
+  episodes: readonly ClosedEpisode[],
+  strategyProtocol: string | null | undefined,
+  readers: XenonParityMarketReaders<E, R> = defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<
+    E,
+    R
+  >,
+): Effect.Effect<XenonParityMeasurement, never, R> =>
+  Effect.gen(function* () {
+    const day = closedMarketDay(session)
+    if (day === null) return { status: 'unavailable' as const, reason: 'session-not-closed' }
+    if (session.openingEquityMicros === null || BigInt(session.openingEquityMicros) <= 0n) {
+      return { status: 'unavailable' as const, reason: 'missing-opening-equity' }
+    }
+    const [historyResult, barsResult] = yield* Effect.all(
+      [
+        readers.readPriorHistory(session.date).pipe(Effect.timeout('30 seconds'), Effect.result),
+        readers.readOneMinBars(day).pipe(Effect.timeout('30 seconds'), Effect.result),
+      ],
+      { concurrency: 2 },
+    )
+    if (Result.isFailure(historyResult)) {
+      return { status: 'unavailable' as const, reason: `history:${sanitizeMarketError(historyResult.failure)}` }
+    }
+    if (Result.isFailure(barsResult)) {
+      return { status: 'unavailable' as const, reason: `bars:${sanitizeMarketError(barsResult.failure)}` }
+    }
+    const minuteBarsBySymbol: Record<string, readonly (XenonMinuteBar | null)[]> = {}
+    for (const [symbol, series] of Object.entries(barsResult.success)) {
+      if (series !== undefined) minuteBarsBySymbol[symbol] = series
+    }
+    const input = {
+      sessionDate: session.date,
+      totalMinutes: day.minutes,
+      openingEquityMicros: session.openingEquityMicros,
+      priorHistory: historyResult.success,
+      minuteBarsBySymbol,
+      slippageBps: XENON_PARITY_SLIPPAGE_BPS,
+      feeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
+      liveLegs: extractXenonLiveLegs(analyzed, episodes),
+      liveSkips: extractXenonLiveSkips(analyzed),
+    }
+    const parityResult =
+      rollingXenonProgram(strategyProtocol ?? null) === undefined
+        ? Result.map(simulateXenonParityShadow(input), (scheduled) => ({ scheduled, comparison: null }))
+        : compareXenonSchedules(input)
+    if (parityResult._tag === 'Failure') {
+      return { status: 'unavailable' as const, reason: parityResult.failure.message }
+    }
+    const challengerResult = xenonParityToShadowChallengerReceipt(parityResult.success.scheduled)
+    if (Result.isFailure(challengerResult)) {
+      return { status: 'unavailable' as const, reason: challengerResult.failure.message }
+    }
+    return {
+      status: 'ok' as const,
+      parity: parityResult.success.scheduled,
+      scheduleComparison: parityResult.success.comparison,
+      challenger: challengerResult.success,
+    }
+  })
+
+export const buildXenonShadowDay = (input: {
+  readonly accountId: string
+  readonly analyzed: AnalyzedAuditSession
+  readonly parity: XenonParityMeasurement
+  readonly shadowComparison: ProspectiveShadowComparisonReceipt | null
+  readonly extraChallengers?: readonly ShadowChallengerReceiptLike[]
+}): XenonShadowDay => {
+  const liveSession = toLiveSessionSummaryForComparison(input.analyzed)
+  const liveBridge = toLiveSessionBridgeInput(input.analyzed)
+  const extraChallengers = input.extraChallengers ?? []
+  const selfLearningResult = buildSelfLearningFeedbackReceipt({
+    liveSessions: [liveSession],
+    xenonParityReceipts: input.parity.status === 'ok' ? [input.parity.parity] : [],
+    ...(input.shadowComparison === null ? {} : { shadowComparison: input.shadowComparison }),
+  })
+  const selfLearningFeedback = Result.getOrThrow(selfLearningResult)
+
+  let shadowSession: XenonShadowSessionOutcome
+  if (input.parity.status === 'unavailable') {
+    shadowSession = { status: 'blocked', reason: `Xenon parity unavailable: ${input.parity.reason}` }
+  } else {
+    const bridgeResult = buildShadowSessionFromScorecard({
+      live: liveBridge,
+      challengers: [
+        {
+          sleeveId: xenonParityChallengerId,
+          manifestGen: 0,
+          status: input.parity.challenger.status,
+          netPnlMicros: input.parity.challenger.netPnlMicros,
+          feesMicros: input.parity.challenger.feesMicros,
+        },
+      ],
+      returnBoundMicros: xenonShadowPolicy.returnBoundMicros,
+    })
+    shadowSession = Result.isSuccess(bridgeResult)
+      ? { status: 'ready', session: bridgeResult.success }
+      : { status: 'blocked', reason: bridgeResult.failure.message }
+  }
+
+  const material = {
+    schemaVersion: 'bayn.xenon-daily-shadow.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    sessionDate: input.analyzed.date,
+    accountHash: sha256(input.accountId),
+    policy: xenonShadowPolicy.hash,
+    liveSession,
+    liveBridge,
+    parity: input.parity,
+    extraChallengers,
+    shadowComparison: input.shadowComparison,
+    selfLearningFeedback,
+    shadowSession,
+  }
+  return { ...material, contentHash: digest(material) }
+}
+
+export const learnXenonShadow = (
+  prior: XenonShadowTrack | null,
+  day: XenonShadowDay,
+  frozenAt: string,
+  revision: string,
+): { readonly track: XenonShadowTrack; readonly report: XenonShadowReport } | null => {
+  if (day.policy !== xenonShadowPolicy.hash) return null
+  if (prior !== null) {
+    if (
+      prior.policy !== xenonShadowPolicy.hash ||
+      prior.accountHash !== day.accountHash ||
+      prior.lastFrozenAt >= frozenAt ||
+      prior.historyHash !== digest(prior.observations)
+    ) {
+      return null
+    }
+    const last = prior.observations.at(-1)
+    if (last !== undefined && last.sessionDate >= day.sessionDate) return null
+  }
+
+  const challengers: readonly ShadowChallengerReceiptLike[] = [
+    ...(day.parity.status === 'ok' ? [day.parity.challenger] : []),
+    ...day.extraChallengers,
+  ]
+  const observationMaterial = {
+    sessionDate: day.sessionDate,
+    liveSession: day.liveSession,
+    parity: day.parity.status === 'ok' ? day.parity.parity : null,
+    challengers,
+    shadowSession: day.shadowSession.status === 'ready' ? day.shadowSession.session : null,
+  }
+  const observations: readonly XenonShadowTrackObservation[] = [
+    ...(prior?.observations ?? []),
+    { ...observationMaterial, contentHash: digest(observationMaterial) },
+  ]
+  const historyHash = digest(observations)
+
+  const allLiveSessions = observations.map((row) => row.liveSession)
+  const allChallengers = observations.flatMap((row) => row.challengers)
+  const allParityReceipts = observations.flatMap((row) => (row.parity === null ? [] : [row.parity]))
+  const comparisonResult = compareLiveVsShadowChallengers(allLiveSessions, allChallengers)
+  if (Result.isFailure(comparisonResult)) return null
+  const feedbackResult = buildSelfLearningFeedbackReceipt({
+    liveSessions: allLiveSessions,
+    xenonParityReceipts: allParityReceipts,
+    shadowComparison: comparisonResult.success,
+  })
+  if (Result.isFailure(feedbackResult)) return null
+
+  const init = initializeShadowCompounding(xenonShadowCompoundingConfig)
+  if (Result.isFailure(init)) return null
+  let state = init.success
+  let evaluatedCount = 0
+  let latestSnapshot: XenonShadowCompoundingSnapshot | null = null
+  for (const row of observations) {
+    if (row.shadowSession === null) continue
+    // Activate advisory sleeves into AuthorizedMicro on the first evaluated session so weights respond to returns
+    // while keeping grantsLiveCapitalAuthority strictly false.
+    const sessionToEvaluate: ShadowSession =
+      evaluatedCount === 0 && (row.shadowSession.actions === undefined || row.shadowSession.actions.length === 0)
+        ? {
+            ...row.shadowSession,
+            actions: [
+              { _tag: 'AuthorizeMicroExperiment', sleeveId: xenonLiveSleeveId, killEpoch: state.killEpoch },
+              { _tag: 'AuthorizeMicroExperiment', sleeveId: xenonParityChallengerId, killEpoch: state.killEpoch },
+            ],
+          }
+        : row.shadowSession
+    const step = evaluateShadowCompoundingStep(state, sessionToEvaluate)
+    if (Result.isFailure(step)) {
+      return null
+    }
+    state = step.success.state
+    latestSnapshot = step.success.receipt
+    evaluatedCount += 1
+  }
+
+  const compounding: XenonShadowCompoundingOutcome =
+    day.shadowSession.status === 'ready' && latestSnapshot !== null
+      ? { status: 'evaluated', sessions: evaluatedCount, snapshot: latestSnapshot }
+      : {
+          status: 'blocked',
+          reason:
+            day.shadowSession.status === 'blocked'
+              ? day.shadowSession.reason
+              : 'No evaluated shadow compounding snapshot available',
+          sessions: evaluatedCount,
+          latestSnapshot,
+        }
+
+  const track: XenonShadowTrack = {
+    policy: xenonShadowPolicy.hash,
+    accountHash: day.accountHash,
+    lastFrozenAt: frozenAt,
+    historyHash,
+    observations,
+  }
+  const report: XenonShadowReport = {
+    mode: 'shadow',
+    grantsLiveCapitalAuthority: false,
+    session: day.sessionDate,
+    frozenAt,
+    revision,
+    policy: xenonShadowPolicy.hash,
+    historyHash,
+    sessionsObserved: observations.length,
+    dayParity: day.parity,
+    shadowComparison: comparisonResult.success,
+    selfLearningFeedback: feedbackResult.success,
+    dayShadowSession: day.shadowSession,
+    compounding,
+  }
+  return { track, report }
+}

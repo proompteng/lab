@@ -23,6 +23,7 @@ import {
   runnerStatusOutputArtifacts,
 } from '../server/agents-controller/runner-status'
 import { RESOURCE_MAP } from '../server/kube-types'
+import { setProviderAuthorizerForTest } from '../server/provider-auth/ofz-client'
 import { getAgentRunLogsHandler } from '../server/v1/agent-run-logs'
 import { createRunnerArtifactHandlers } from '../server/v1/runner-artifacts'
 import {
@@ -472,9 +473,24 @@ describe('agy-ultra private artifact handoff integration', () => {
     ]) {
       vi.stubEnv(key, '')
     }
+    setProviderAuthorizerForTest({
+      authorize: vi.fn(async () => ({
+        allowed: true,
+        auditReceiptId: 'audit-handoff-launch',
+        revision: '1',
+        recoveryGeneration: 1,
+        grantId: 'grant-handoff-1',
+        leaseId: 'receipt-handoff-1',
+        issuerHumanId: 'human-owner',
+        expiresAtUnixMs: Date.now() + 120_000,
+        reason: '',
+      })),
+      revoke: vi.fn(),
+    })
   })
 
   afterEach(() => {
+    setProviderAuthorizerForTest(null)
     vi.unstubAllEnvs()
   })
 

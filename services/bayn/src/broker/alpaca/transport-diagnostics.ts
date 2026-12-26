@@ -2,6 +2,7 @@ import { NodeHttpClient } from '@effect/platform-node'
 import type * as Undici from '@effect/platform-node/Undici'
 import { Cause, Clock, Effect, Exit } from 'effect'
 
+import { createInternalSlot } from '../../internal-brand'
 import type { MutationOperation } from '../alpaca-mutations/model'
 import type { BrokerReadOperation } from './failures'
 
@@ -25,7 +26,7 @@ interface Observation {
 }
 
 // Only a private, request-local opaque token opts a request in. No global Undici subscribers or request values.
-const observations = new WeakMap<object, Observation>()
+const observationSlot = createInternalSlot<Observation>('bayn.broker.transportObservation')
 const note = (observation: Observation, update: () => void) => {
   if (!observation.active) return
   try {
@@ -37,7 +38,7 @@ const note = (observation: Observation, update: () => void) => {
 
 export const brokerTransportInterceptor: Undici.Dispatcher.DispatchInterceptor = (dispatch) => (options, handler) => {
   const opaque: unknown = Object.getOwnPropertyDescriptor(options, 'opaque')?.value
-  const observation = typeof opaque === 'object' && opaque !== null ? observations.get(opaque) : undefined
+  const observation = observationSlot.get(opaque)
   if (observation === undefined) return dispatch(options, handler)
   note(observation, () => {
     observation.attempts++
@@ -83,7 +84,7 @@ export const withBrokerTransportCoverage =
     Effect.gen(function* () {
       const options = yield* NodeHttpClient.UndiciOptions
       const opaque: unknown = Object.getOwnPropertyDescriptor(options, 'opaque')?.value
-      const observation = typeof opaque === 'object' && opaque !== null ? observations.get(opaque) : undefined
+      const observation = observationSlot.get(opaque)
       if (observation !== undefined)
         note(observation, () => {
           observation.interceptorInstalled = interceptorInstalled
@@ -95,6 +96,53 @@ export const withBrokerTransportCoverage =
 
 const elapsed = (start: bigint | undefined, end: bigint) =>
   start === undefined ? 0 : Math.max(0, Number(end - start) / 1_000_000)
+
+export interface BrokerTransportCounters {
+  readonly attempts: number
+  readonly started: number
+}
+
+export interface BrokerTransportAttemptSnapshot {
+  readonly attempts: number
+  readonly started: number
+  readonly headersReceived: boolean
+  readonly preDispatchMs: number
+  readonly responseWaitMs: number
+}
+
+const currentObservation: Effect.Effect<Observation | null> = Effect.gen(function* () {
+  const options = yield* NodeHttpClient.UndiciOptions
+  const opaque: unknown = Object.getOwnPropertyDescriptor(options, 'opaque')?.value
+  return observationSlot.get(opaque) ?? null
+}).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(null))))
+
+export const currentBrokerTransportCounters: Effect.Effect<BrokerTransportCounters> = currentObservation.pipe(
+  Effect.map((observation) =>
+    observation === null
+      ? { attempts: 0, started: 0 }
+      : { attempts: observation.attempts, started: observation.started },
+  ),
+  Effect.catchCause((cause) =>
+    Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed({ attempts: 0, started: 0 }),
+  ),
+)
+
+export const snapshotBrokerTransportAttempt: Effect.Effect<BrokerTransportAttemptSnapshot | undefined> =
+  currentObservation.pipe(
+    Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(null))),
+    Effect.map((observation) => {
+      if (observation === null) return undefined
+      const end = observation.now()
+      return {
+        attempts: observation.attempts,
+        started: observation.started,
+        headersReceived: observation.headersAt !== undefined,
+        preDispatchMs: elapsed(observation.attemptAt, observation.startedAt ?? end),
+        responseWaitMs:
+          observation.startedAt === undefined ? 0 : elapsed(observation.startedAt, observation.headersAt ?? end),
+      }
+    }),
+  )
 
 /** Pre-dispatch includes pool wait and connection setup; it is not a DNS, CONNECT or TLS latency measurement. */
 export const withBrokerTransportDiagnostics =
@@ -111,7 +159,7 @@ export const withBrokerTransportDiagnostics =
         started: 0,
         phase: TransportPhase.Unobserved,
       }
-      observations.set(token, observation)
+      observationSlot.attach(token, observation)
       // Undici accepts arbitrary opaque data; the platform reference fixes its generic to the default null.
       const requestOptions = { ...options, opaque: token } as unknown as Partial<Undici.Dispatcher.RequestOptions>
       return yield* effect.pipe(
@@ -119,7 +167,7 @@ export const withBrokerTransportDiagnostics =
         Effect.onExit((exit) =>
           Effect.gen(function* () {
             observation.active = false
-            observations.delete(token)
+            observationSlot.clear(token)
             const end = observation.now()
             const attributes = {
               ...(observation.interceptorInstalled === undefined

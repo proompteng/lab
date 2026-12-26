@@ -1,7 +1,8 @@
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
+import { regularEquitySessionCloseAt } from './market-hours'
 import { intentPlanSchemaVersion } from './execution/contracts'
-import { canonicalHashV1Result } from './hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { instrumentMarket } from './instruments'
 import { cashSpotLimitTimeInForce } from './execution/order-terms'
 
@@ -40,7 +41,7 @@ import {
   type ReferenceIntent,
 } from './execution/contracts'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import { evaluate, isAuthorityNotGrantedReason, PolicySchema, StateSchema, type Policy, type State } from './risk'
 import {
   ExecutionMarketDataBindingSchema,
@@ -74,6 +75,7 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from './schemas'
+import { compareCodePoint } from './compare'
 
 export interface ShadowSnapshotBinding {
   readonly snapshotId: string
@@ -250,24 +252,6 @@ const revalueInitialPositions = (
     }),
   ).pipe(Result.map((revalued) => revalued.sort(compareSymbols)))
 
-const plannerBrokerStateMaterial = (input: TargetPlannerInput) => ({
-  account: input.brokerState.account,
-  positions: input.brokerState.positions,
-  positionsObservedAt: input.brokerState.positionsObservedAt,
-  orders: input.brokerState.orders,
-  ordersObservedAt: input.brokerState.ordersObservedAt,
-  accountingHash: input.brokerState.accountingHash,
-})
-
-const riskBrokerStateMaterial = (state: State) => ({
-  account: state.account,
-  positions: state.positions,
-  positionsObservedAt: state.positionsObservedAt,
-  orders: state.orders,
-  ordersObservedAt: state.ordersObservedAt,
-  accountingHash: state.accountingHash,
-})
-
 const hashValue = (
   value: unknown,
   failure: ShadowDecisionError['failure'],
@@ -370,7 +354,7 @@ const validateBindings = (
         ({ symbol, quantityAtoms }) =>
           isFlatExecutionTarget(decision) && decision.symbols.includes(symbol) && BigInt(quantityAtoms) !== 0n,
       )
-      .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+      .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
     const bindingMatchesReconciliation =
       executionMarketData.reconciliationId === plannerInput.brokerState.reconciliation.reconciliationId &&
       executionMarketData.reconciliationHash === plannerInput.brokerState.reconciliation.contentHash &&
@@ -512,12 +496,9 @@ const validateRiskState = (
       error('binding', 'shadow risk must use the exact planned target price, account, and reconciliation state'),
     )
   }
-  const riskStateHash = hashValue(
-    riskBrokerStateMaterial(state),
-    'contract',
-    'shadow risk broker state is not canonicalizable',
-  )
-  if (Result.isFailure(riskStateHash)) return Result.fail(riskStateHash.failure)
+  const riskStateHash = reconciledStateHash(state)
+  if (Result.isFailure(riskStateHash))
+    return Result.fail(error('contract', 'shadow risk broker state is not canonicalizable', riskStateHash.failure))
   const riskReconciliationHash = hashValue(
     state.reconciliation,
     'contract',
@@ -581,6 +562,10 @@ const reduceShadowDelta = (
     isProtectedEntryTarget(context.input.compiledDecision)
       ? context.input.compiledDecision.exitPolicy.plans[targetIntent.symbol]
       : undefined,
+    regularEquitySessionCloseAt(
+      provided.state.executionSession.calendar,
+      provided.state.executionSession.executionSession.date,
+    ),
   )
   const intent = makeRiskIntent(
     {
@@ -674,6 +659,7 @@ const reduceShadowDelta = (
 }
 
 interface ShadowDecisionContext {
+  readonly planningBrokerStateHash: string
   readonly input: ObserveShadowDecisionInput
   readonly strategyDecisionHash: string
   readonly policyHash: string
@@ -728,8 +714,14 @@ const decodeShadowDecisionContext = (
   if (Result.isFailure(strategyDecisionHash)) return Result.fail(strategyDecisionHash.failure)
   const policyHash = hashValue(input.policy, 'contract', 'shadow risk policy is not canonicalizable')
   if (Result.isFailure(policyHash)) return Result.fail(policyHash.failure)
+  const planningBrokerStateHash = reconciledStateHash(input.plannerInput.brokerState)
+  if (Result.isFailure(planningBrokerStateHash))
+    return Result.fail(
+      error('contract', 'planning broker state hash could not be derived', planningBrokerStateHash.failure),
+    )
   return Result.succeed({
     input,
+    planningBrokerStateHash: planningBrokerStateHash.success,
     strategyDecisionHash: strategyDecisionHash.success,
     policyHash: policyHash.success,
   })
@@ -766,12 +758,6 @@ const prepareShadowRisk = (context: ShadowDecisionContext): Result.Result<Prepar
   const baseReservedBuyingPower = firstRiskInput?.state.reservedBuyingPowerMicros ?? '0'
   const baseDailyTradedNotional = firstRiskInput?.state.dailyTradedNotionalMicros ?? '0'
   const commonExecutionSessionHash = firstRiskInput?.state.executionSession.bindingHash ?? ''
-  const plannerBrokerStateHash = hashValue(
-    plannerBrokerStateMaterial(input.plannerInput),
-    'contract',
-    'target-planning broker state is not canonicalizable',
-  )
-  if (Result.isFailure(plannerBrokerStateHash)) return Result.fail(plannerBrokerStateHash.failure)
   const plannerReconciliationHash = hashValue(
     input.plannerInput.brokerState.reconciliation,
     'contract',
@@ -793,7 +779,7 @@ const prepareShadowRisk = (context: ShadowDecisionContext): Result.Result<Prepar
       candidate,
       firstRiskInput?.state.authority.effective ?? Authority.Observe,
       commonExecutionSessionHash,
-      plannerBrokerStateHash.success,
+      context.planningBrokerStateHash,
       plannerReconciliationHash.success,
     )
     if (Result.isFailure(stateValidation)) return Result.fail(stateValidation.failure)
@@ -856,11 +842,6 @@ const assembleShadowDecisionDocument = (
   reduction: ShadowReduction,
 ): Result.Result<ObserveShadowDecisionDocument, ShadowDecisionError> => {
   const { input, policyHash, strategyDecisionHash } = context
-  const planningBrokerStateHash = Result.mapError(
-    reconciledStateHash(plannerBrokerStateMaterial(input.plannerInput)),
-    (cause) => error('contract', 'planning broker state hash could not be derived', cause),
-  )
-  if (Result.isFailure(planningBrokerStateHash)) return Result.fail(planningBrokerStateHash.failure)
   const document = Result.mapError(
     makeObserveShadowDecisionDocument({
       schemaVersion: observeShadowDecisionSchemaVersion,
@@ -876,7 +857,7 @@ const assembleShadowDecisionDocument = (
         strategyDecisionHash,
         policyHash,
         accountId: input.plannerInput.accountId,
-        planningBrokerStateHash: planningBrokerStateHash.success,
+        planningBrokerStateHash: context.planningBrokerStateHash,
         reconciliationId: input.plannerInput.brokerState.reconciliation.reconciliationId,
         reconciliationHash: input.plannerInput.brokerState.reconciliation.contentHash,
         ...(input.decisionMarketData === undefined ? {} : { decisionMarketData: input.decisionMarketData }),
@@ -925,6 +906,21 @@ export const constructObserveShadowDecision = (
     withObservedStage('bayn.execution.decision-build', { operation: Authority.Observe }),
   )
 
+const recordPlannerInput = (
+  input: TargetPlannerInput,
+  decision: RuntimeStrategyDecision,
+): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
+  if (!isProtectedEntryTarget(decision)) return input
+  const observed = decision.evidence.observation.portfolio.brokerState
+  const { brokerState, ...facts } = input
+  // A fresh reconciliation can attest to the same account, orders and positions.
+  const { reconciliation } = brokerState
+  if (!canonicalJsonEqualV1(brokerState, { ...observed, reconciliation })) return input
+  return canonicalJsonEqualV1(reconciliation, observed.reconciliation)
+    ? facts
+    : { ...facts, refreshedReconciliation: reconciliation }
+}
+
 const assembleExecutionDecisionDocument = (
   context: ShadowDecisionContext,
   reduction: ShadowReduction,
@@ -937,29 +933,6 @@ const assembleExecutionDecisionDocument = (
   closeLimitSlippageBps?: number,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionError> => {
   const { input, policyHash, strategyDecisionHash } = context
-  const planningBrokerStateHash = Result.mapError(
-    reconciledStateHash(plannerBrokerStateMaterial(input.plannerInput)),
-    (cause) => error('contract', 'planning broker state hash could not be derived', cause),
-  )
-  if (Result.isFailure(planningBrokerStateHash)) return Result.fail(planningBrokerStateHash.failure)
-  const sourceDecision = input.compiledDecision
-  const repeatsObservationState = isProtectedEntryTarget(sourceDecision)
-    ? Result.gen(function* () {
-        const planned = yield* hashValue(
-          input.plannerInput.brokerState,
-          'contract',
-          'planning broker state is not canonicalizable',
-        )
-        const observed = yield* hashValue(
-          sourceDecision.evidence.observation.portfolio.brokerState,
-          'contract',
-          'observation broker state is not canonicalizable',
-        )
-        return planned === observed
-      })
-    : Result.succeed(false)
-  if (Result.isFailure(repeatsObservationState)) return Result.fail(repeatsObservationState.failure)
-  const { brokerState: _brokerState, ...plannerFacts } = input.plannerInput
   return Result.mapError(
     makeExecutionDecisionDocument({
       schemaVersion: executionCycleDecisionSchemaVersion,
@@ -976,7 +949,7 @@ const assembleExecutionDecisionDocument = (
         strategyDecisionHash,
         policyHash,
         accountId: input.plannerInput.accountId,
-        planningBrokerStateHash: planningBrokerStateHash.success,
+        planningBrokerStateHash: context.planningBrokerStateHash,
         reconciliationId: input.plannerInput.brokerState.reconciliation.reconciliationId,
         reconciliationHash: input.plannerInput.brokerState.reconciliation.contentHash,
         authorityGenerationHash,
@@ -990,12 +963,22 @@ const assembleExecutionDecisionDocument = (
       ...(input.executionMarketDataRows === undefined
         ? {}
         : { executionMarketDataRows: input.executionMarketDataRows }),
-      plannerInput: repeatsObservationState.success ? plannerFacts : input.plannerInput,
+      plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
       riskPolicy: input.policy,
       ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
       ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
       targetPlan: input.targetPlan,
-      deltaRisk: reduction.deltaRisk,
+      // validateRiskState has already verified every risk input against this exact planner snapshot.
+      deltaRisk: isProtectedEntryTarget(input.compiledDecision)
+        ? reduction.deltaRisk.map((risk) =>
+            risk.facts === undefined
+              ? risk
+              : {
+                  ...risk,
+                  facts: { ...risk.facts, state: { ...risk.facts.state, orders: 'PLANNER' as const } },
+                },
+          )
+        : reduction.deltaRisk,
       orderedIntentIds: reduction.deltaRisk.map((risk) => risk.evaluation.input.intentId),
       ...(reduction.riskBlock === undefined ? {} : { riskBlock: reduction.riskBlock }),
       ...(replanGenerationHash === undefined ? {} : { replanGenerationHash }),

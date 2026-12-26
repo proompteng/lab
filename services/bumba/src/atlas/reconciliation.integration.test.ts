@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +11,8 @@ import { runWithActivityContext, type ActivityContext } from '@proompteng/tempor
 import activities, { __test__ as activityTest } from '../activities/index'
 import { __test__ as eventConsumerTest } from '../event-consumer'
 import { LEGACY_RECONCILE_PENDING_ERROR } from './ingestion-status'
+import { coverGithubEventFromPublishedSnapshot } from './event-coverage'
+import { ATLAS_PUBLICATION_VERSION, buildAtlasReconciliationWorkflowId } from './reconciliation'
 
 const databaseUrl = process.env.ATLAS_INTEGRATION_DATABASE_URL?.trim()
 if (process.env.ATLAS_REQUIRE_INTEGRATION_TESTS === '1' && !databaseUrl) {
@@ -178,7 +180,11 @@ beforeAll(async () => {
   await db`
     CREATE TABLE atlas.github_events (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-      delivery_id text NOT NULL UNIQUE
+      delivery_id text NOT NULL UNIQUE,
+      repository text NOT NULL DEFAULT 'proompteng/lab',
+      event_type text NOT NULL DEFAULT 'push',
+      payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+      processed_at timestamptz
     );
   `
   await db`
@@ -953,4 +959,223 @@ integrationTest(
     expect(retainedAfterRetry).toEqual(persistedBeforeRetry)
   },
   120_000,
+)
+
+const createCoverageFixture = async (label: string) => {
+  if (!db) throw new Error('integration database was not initialized')
+  const repository = `proompteng/event-coverage-${label}`
+  const path = join(checkout, `coverage-${label}.ts`)
+  await writeFile(path, 'export const covered = 1\n')
+  const older = await commitAndPush(`coverage ${label} parent`)
+  await writeFile(path, 'export const covered = 2\n')
+  const indexed = await commitAndPush(`coverage ${label} publication`)
+  await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+  const rows = (await db`SELECT metadata FROM atlas.repositories WHERE name = ${repository};`) as Array<{
+    metadata: Record<string, unknown>
+  }>
+  const metadata = rows[0]!.metadata
+  expect(metadata).toMatchObject({
+    indexStatus: 'ready',
+    indexedCommit: indexed,
+    publicationVersion: ATLAS_PUBLICATION_VERSION,
+  })
+  return { repository, older, indexed, metadata }
+}
+
+const createCoverageEvent = async (repository: string, commit: string) => {
+  if (!db) throw new Error('integration database was not initialized')
+  const deliveryId = `coverage-${randomUUID()}`
+  const payload = { after: commit, ref: 'refs/heads/main' }
+  const rows = (await db`
+    INSERT INTO atlas.github_events (delivery_id, repository, event_type, payload)
+    VALUES (${deliveryId}, ${repository}, 'push', ${JSON.stringify(payload)}::text::jsonb)
+    RETURNING id;
+  `) as Array<{ id: string }>
+  return { id: rows[0]!.id, delivery_id: deliveryId, repository, event_type: 'push', payload }
+}
+
+const coverageInput = (event: Awaited<ReturnType<typeof createCoverageEvent>>) => ({
+  eventId: event.id,
+  repository: event.repository,
+  repoRoot: checkout,
+  ref: 'main',
+  commit: event.payload.after,
+})
+
+const coverageConsumerConfig = () => ({
+  enabled: true,
+  defaultRef: 'main',
+  pollIntervalMs: 10_000,
+  batchSize: 20,
+  maxDispatchEventsPerTick: 20,
+  maxDispatchFailures: 6,
+  nonterminalIngestionStaleMs: 12 * 60 * 60 * 1000,
+  taskQueue: 'bumba',
+  repoRoot: checkout,
+})
+
+const waitForCoverageRowLock = async (database: SQL) => {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const rows = (await database`
+      SELECT count(*)::int AS count FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid()
+        AND wait_event_type = 'Lock' AND query LIKE ${'%FOR UPDATE OF e FOR SHARE OF r%'};
+    `) as Array<{ count: number }>
+    if (rows[0]!.count > 0) return
+    await Bun.sleep(25)
+  }
+  throw new Error('Coverage did not reach the held database row lock')
+}
+
+integrationTest(
+  'published snapshots cover ancestor and exact events without rebuilding or losing merge notes',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('accepted')
+    await git(checkout, ['fetch', '--quiet', '--depth=1', 'origin', fixture.indexed])
+    expect(await git(checkout, ['rev-parse', '--is-shallow-repository'])).toBe('true')
+    const notes: string[] = []
+    for (const commit of [fixture.older, fixture.indexed]) {
+      const event = await createCoverageEvent(fixture.repository, commit)
+      const result = await eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, {
+        startWorkflow: async () => {
+          throw new Error('Covered event dispatched a redundant reconciliation')
+        },
+        startMainMergeNoteWorkflow: async (_client, _config, input) => {
+          notes.push(input.commit)
+        },
+      })
+      expect(result).toMatchObject({ processed: true, dispatchStarted: 0, dispatchAlreadyStarted: 0 })
+      const rows = await db`
+      SELECT i.status, i.error, e.processed_at IS NOT NULL AS processed
+      FROM atlas.ingestions i JOIN atlas.github_events e ON e.id = i.event_id WHERE e.id = ${event.id}::uuid;
+    `
+      expect(rows).toEqual([
+        { status: 'skipped', error: `Covered by validated Atlas commit ${fixture.indexed}`, processed: true },
+      ])
+    }
+    expect(notes).toEqual([fixture.older, fixture.indexed])
+    const rows = await db`SELECT metadata FROM atlas.repositories WHERE name = ${fixture.repository};`
+    expect(rows[0].metadata).toEqual(fixture.metadata)
+  },
+  30_000,
+)
+
+integrationTest(
+  'event coverage rejects unverified snapshots, unrelated commits, mismatched events, and existing work',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('rejected')
+    for (const patch of [
+      { indexStatus: 'building' },
+      { indexStatus: 'failed' },
+      { publicationVersion: undefined },
+      { publicationVersion: 99 },
+    ]) {
+      const event = await createCoverageEvent(fixture.repository, fixture.older)
+      await db`UPDATE atlas.repositories SET metadata = ${JSON.stringify({ ...fixture.metadata, ...patch })}::text::jsonb WHERE name = ${fixture.repository};`
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      expect(await db`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+    }
+    await db`UPDATE atlas.repositories SET metadata = ${JSON.stringify(fixture.metadata)}::text::jsonb WHERE name = ${fixture.repository};`
+    const tree = await git(checkout, ['rev-parse', 'HEAD^{tree}'])
+    const unrelated = await git(checkout, ['commit-tree', tree, '-m', 'unrelated root'])
+    const newer = await git(checkout, ['commit-tree', tree, '-p', fixture.indexed, '-m', 'unpublished descendant'])
+    for (const commit of [unrelated, newer, 'f'.repeat(40)]) {
+      const event = await createCoverageEvent(fixture.repository, commit)
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      expect(await db`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+    }
+    const mismatch = await createCoverageEvent(fixture.repository, newer)
+    expect(
+      await coverGithubEventFromPublishedSnapshot(db, { ...coverageInput(mismatch), commit: fixture.older }),
+    ).toBeNull()
+    for (const status of ['running', 'failed']) {
+      const event = await createCoverageEvent(fixture.repository, fixture.older)
+      await db`INSERT INTO atlas.ingestions (event_id, workflow_id, status, error) VALUES (${event.id}::uuid, 'existing-work', ${status}, 'preserve this outcome');`
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      const rows = await db`SELECT status, error FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+      expect(rows).toEqual([{ status, error: 'preserve this outcome' }])
+    }
+  },
+  30_000,
+)
+
+integrationTest(
+  'coverage rechecks a snapshot that changes while its database lock is held',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const fixture = await createCoverageFixture('snapshot-race')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let pending: Promise<string | null> = Promise.resolve(null)
+    try {
+      await database.begin(async (tx) => {
+        await tx`UPDATE atlas.repositories SET metadata = metadata || '{"indexStatus":"building"}'::jsonb WHERE name = ${fixture.repository};`
+        pending = coverGithubEventFromPublishedSnapshot(database, coverageInput(event))
+        await waitForCoverageRowLock(database)
+      })
+    } finally {
+      expect(await pending).toBeNull()
+    }
+    expect(await database`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+  },
+  30_000,
+)
+
+integrationTest(
+  'coverage sees ingestion work committed while it waits for the event lock',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const fixture = await createCoverageFixture('ingestion-race')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let pending: Promise<string | null> = Promise.resolve(null)
+    try {
+      await database.begin(async (tx) => {
+        await tx`INSERT INTO atlas.ingestions (event_id, workflow_id, status) VALUES (${event.id}::uuid, 'concurrent-work', 'running');`
+        pending = coverGithubEventFromPublishedSnapshot(database, coverageInput(event))
+        await waitForCoverageRowLock(database)
+      })
+    } finally {
+      expect(await pending).toBeNull()
+    }
+    const rows = await database`SELECT workflow_id, status FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+    expect(rows).toEqual([{ workflow_id: 'concurrent-work', status: 'running' }])
+  },
+  30_000,
+)
+
+integrationTest(
+  'covered-event retries preserve merge-note dispatch after a partial failure',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('retry')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let attempts = 0
+    const dependencies = {
+      startWorkflow: async () => {
+        throw new Error('Covered retry dispatched a redundant reconciliation')
+      },
+      startMainMergeNoteWorkflow: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('temporary Temporal outage')
+      },
+    }
+    await expect(
+      eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, dependencies),
+    ).rejects.toThrow('temporary Temporal outage')
+    const before = await db`SELECT processed_at FROM atlas.github_events WHERE id = ${event.id}::uuid;`
+    expect(before[0].processed_at).toBeNull()
+    expect(
+      await eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, dependencies),
+    ).toMatchObject({ processed: true })
+    expect(attempts).toBe(2)
+    const ingestions = await db`SELECT workflow_id, status FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+    expect(ingestions).toEqual([
+      { workflow_id: buildAtlasReconciliationWorkflowId(fixture.repository), status: 'skipped' },
+    ])
+  },
+  30_000,
 )

@@ -1,4 +1,4 @@
-import { Data, Result, Schema } from 'effect'
+import { Array as Arr, Data, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../hash'
 import {
@@ -23,7 +23,7 @@ import {
   type RegisteredCohort,
   type SelectorEValue,
   type SequentialEProcessConfig,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 
 export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscoveryError')<{
   readonly message: string
@@ -31,7 +31,6 @@ export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscover
 
 export const StrategyFamilySchema = Schema.Literals([
   'etf-noise-area',
-  'macro-etf-core',
   'cross-sectional-carry',
   'volatility-managed-trend',
   'fundamental-xbrl',
@@ -756,6 +755,9 @@ const validateDailyTurnoverSeries = (
   expectedLength: number,
   label: string,
 ): Result.Result<void, RecursiveDiscoveryError> => {
+  if (!Array.isArray(turnover)) {
+    return Result.fail(new RecursiveDiscoveryError({ message: `${label} is required` }))
+  }
   if (turnover.length !== expectedLength) {
     return Result.fail(
       new RecursiveDiscoveryError({
@@ -779,7 +781,7 @@ const validateDailyTurnoverSeries = (
 /**
  * Per-session execution cost drag as a fraction of portfolio NAV:
  * `c_t(A) = tau_t * linearSlip + impactCoeff * tau_t^(3/2) * sqrt(A / ADV)`.
- * For `tau_t = 1` (legacy full-turnover-per-bar default), this reduces identically to
+ * For `tau_t = 1`, this reduces identically to
  * `linearSlip + impactCoeff * sqrt(A / ADV)`.
  */
 const computeBarExecutionCost = (
@@ -836,7 +838,7 @@ const validateProspectiveDates = (
 /**
  * Full second-moment matrix marginal log-growth & capacity-ceiling evaluator:
  * - Deducts modeled per-period execution cost `c_t(A) = tau_t * linearSlip + impactCoeff * tau_t^(3/2) * sqrt(A / ADV)`
- *   (defaulting to `tau_t = 1` when `candidateDailyTurnover` is omitted) from candidate returns BEFORE evaluating
+ *   from candidate returns before evaluating
  *   geometric log-growth, marginal alpha, and orthogonality so strategies that appear positive gross (or positive
  *   arithmetic net) but compound negatively net of costs are rejected fail-closed.
  * - Uses discrete-time second-moment matrix `Q = E[X X^T] = Sigma + mu mu^T` with exact Modified Gram-Schmidt projection.
@@ -848,8 +850,8 @@ const validateProspectiveDates = (
  */
 export const computeMatrixLogGrowthAndCapacity = (input: {
   readonly candidateReturns: readonly number[]
-  /** Optional per-session one-way traded NAV fraction (`sum_i |w_{i,t} - w_{i,t-1}|`, >= 0). Defaults to `1.0` per bar. */
-  readonly candidateDailyTurnover?: readonly number[]
+  /** Full traded notional divided by pre-cost NAV for each session, including idle sessions. */
+  readonly candidateDailyTurnover: readonly number[]
   /** Incumbent sleeve return series `[sleeveIdx][barIdx]` (at least 1 sleeve). */
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   /** Incumbent composite portfolio return series `[barIdx]` (same length). */
@@ -874,10 +876,8 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
       new RecursiveDiscoveryError({ message: 'Incumbent sleeve return rows must align with candidate' }),
     )
   }
-  if (input.candidateDailyTurnover !== undefined) {
-    const turnoverCheck = validateDailyTurnoverSeries(input.candidateDailyTurnover, n, 'candidateDailyTurnover')
-    if (Result.isFailure(turnoverCheck)) return Result.fail(turnoverCheck.failure)
-  }
+  const turnoverCheck = validateDailyTurnoverSeries(input.candidateDailyTurnover, n, 'candidateDailyTurnover')
+  if (Result.isFailure(turnoverCheck)) return Result.fail(turnoverCheck.failure)
   if (
     !Number.isFinite(input.oneWaySlippageBps) ||
     input.oneWaySlippageBps < 0 ||
@@ -899,7 +899,6 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   const linearSlip = input.oneWaySlippageBps / 10_000
   const impactCoeff = input.impactCoeffBps / 10_000
   const participationSqrt = Math.sqrt(Math.max(0, input.targetAumUsd / input.referenceAdvUsd))
-  const turnoverWeightedCosts = input.candidateDailyTurnover !== undefined
 
   // Exact NET incremental log-growth vs incumbent portfolio (defeats gross/arithmetic-positive, net-geometric-negative traps!)
   const netCandidateReturns: number[] = []
@@ -912,7 +911,7 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   let turnoverSum = 0
   let turnoverThreeHalvesSum = 0
   let modeledCostSum = 0
-  for (let t = 0; t < n; t += 1) {
+  for (const [t, tau] of input.candidateDailyTurnover.entries()) {
     const rGross = input.candidateReturns[t] ?? 0
     const rP = input.incumbentPortfolioReturns[t] ?? 0
     if (!Number.isFinite(rGross) || !Number.isFinite(rP) || rGross <= -0.99 || rP <= -0.99) {
@@ -920,7 +919,6 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
         new RecursiveDiscoveryError({ message: 'Return series contains non-finite or total-ruin bar (<= -99%)' }),
       )
     }
-    const tau = input.candidateDailyTurnover !== undefined ? (input.candidateDailyTurnover[t] ?? 0) : 1
     const barCost = computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
     const rNet = rGross - barCost
     if (!Number.isFinite(rNet) || rNet <= -0.99) {
@@ -1023,7 +1021,7 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     scalarOrthogonalityPassed,
     netExpectedReturnAtTargetAum: conservativeNetReturn,
     estimatedCapacityCeilingUsd,
-    turnoverWeightedCosts,
+    turnoverWeightedCosts: true,
     meanDailyTurnover,
     annualizedTurnover: meanDailyTurnover * TRADING_DAYS_PER_YEAR,
     meanModeledPeriodCostBps,
@@ -1047,11 +1045,11 @@ export const evaluateRecursiveCandidate = (input: {
   /** Single-assignment pre-registration registry binding `cohortId -> cohortDigest` before `manifest.bornAt`. */
   readonly cohortRegistry: CohortRegistry
   readonly candidateReturns: readonly number[]
-  /** Optional per-session one-way traded NAV fraction aligned with `candidateReturns` (>= 0). Requires `familyDailyTurnoverMatrix`. */
-  readonly candidateDailyTurnover?: readonly number[]
+  /** Full traded notional divided by pre-cost NAV for each session, including idle sessions. */
+  readonly candidateDailyTurnover: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
-  /** Optional per-arm per-session one-way traded NAV fractions aligned with `familyReturnMatrix` (>= 0). Requires `candidateDailyTurnover`. */
-  readonly familyDailyTurnoverMatrix?: readonly (readonly number[])[]
+  /** Same traded NAV fractions in familyReturnMatrix order. */
+  readonly familyDailyTurnoverMatrix: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   readonly incumbentPortfolioReturns: readonly number[]
   readonly totalTrialsEvaluated: number
@@ -1130,29 +1128,15 @@ export const evaluateRecursiveCandidate = (input: {
         new RecursiveDiscoveryError({ message: 'Retrospective-only inputs cannot use prospective evidence' }),
       )
     }
-    if ((input.candidateDailyTurnover === undefined) !== (input.familyDailyTurnoverMatrix === undefined)) {
+    if (input.familyDailyTurnoverMatrix?.length !== input.familyReturnMatrix.length) {
       return yield* Result.fail(
-        new RecursiveDiscoveryError({
-          message: 'candidateDailyTurnover and familyDailyTurnoverMatrix must be provided together',
-        }),
+        new RecursiveDiscoveryError({ message: 'familyDailyTurnoverMatrix must have one row per family arm' }),
       )
     }
-    if (input.familyDailyTurnoverMatrix !== undefined) {
-      if (input.familyDailyTurnoverMatrix.length !== input.familyReturnMatrix.length) {
-        return yield* Result.fail(
-          new RecursiveDiscoveryError({
-            message: 'familyDailyTurnoverMatrix row count must match familyReturnMatrix row count',
-          }),
-        )
-      }
-      for (let i = 0; i < input.familyDailyTurnoverMatrix.length; i += 1) {
-        const rowTurnover = input.familyDailyTurnoverMatrix[i]
-        const rowReturns = input.familyReturnMatrix[i]
-        if (rowTurnover === undefined || rowReturns === undefined) {
-          return yield* Result.fail(new RecursiveDiscoveryError({ message: 'Missing family turnover or return row' }))
-        }
-        yield* validateDailyTurnoverSeries(rowTurnover, rowReturns.length, `familyDailyTurnoverMatrix[${i}]`)
-      }
+    if (input.totalTrialsEvaluated < input.familyReturnMatrix.length) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({ message: 'Trial count cannot be smaller than the family' }),
+      )
     }
     if (input.prospectiveDates !== undefined) {
       if (input.prospectiveReturnDiffsMicros === undefined || input.prospectiveReturnDiffsMicros.length === 0) {
@@ -1216,7 +1200,7 @@ export const evaluateRecursiveCandidate = (input: {
     const manifestHash = yield* hashCandidateBirthManifest(input.manifest)
     const logGrowth = yield* computeMatrixLogGrowthAndCapacity({
       candidateReturns: input.candidateReturns,
-      ...(input.candidateDailyTurnover === undefined ? {} : { candidateDailyTurnover: input.candidateDailyTurnover }),
+      candidateDailyTurnover: input.candidateDailyTurnover,
       incumbentSleeveReturns: input.incumbentSleeveReturns,
       incumbentPortfolioReturns: input.incumbentPortfolioReturns,
       oneWaySlippageBps: input.manifest.oneWaySlippageBps,
@@ -1229,17 +1213,29 @@ export const evaluateRecursiveCandidate = (input: {
     const linearSlip = input.manifest.oneWaySlippageBps / 10_000
     const impactCoeff = input.manifest.impactCoeffBps / 10_000
     const participationSqrt = Math.sqrt(Math.max(0, input.manifest.targetAumUsd / input.manifest.referenceAdvUsd))
-    const netCandidateReturns = input.candidateReturns.map((r, t) => {
-      const tau = input.candidateDailyTurnover !== undefined ? (input.candidateDailyTurnover[t] ?? 0) : 1
-      return r - computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
-    })
-    const netFamilyReturnMatrix = input.familyReturnMatrix.map((row, armIdx) => {
-      const armTurnover = input.familyDailyTurnoverMatrix?.[armIdx]
-      return row.map((r, t) => {
-        const tau = armTurnover !== undefined ? (armTurnover[t] ?? 0) : 1
-        return r - computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
-      })
-    })
+    const netFamilyReturnMatrix: number[][] = []
+    let netCandidateReturns: number[] | undefined
+    for (const [i, row] of input.familyReturnMatrix.entries()) {
+      const turnover = input.familyDailyTurnoverMatrix[i]
+      if (turnover === undefined || row.length !== input.candidateReturns.length) {
+        return yield* Result.fail(new RecursiveDiscoveryError({ message: 'Family rows must align with the candidate' }))
+      }
+      yield* validateDailyTurnoverSeries(turnover, row.length, `familyDailyTurnoverMatrix[${i}]`)
+      const net = Arr.zipWith(
+        row,
+        turnover,
+        (r, tau) => r - computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau),
+      )
+      netFamilyReturnMatrix.push(net)
+      if (row.every((r, t) => r === input.candidateReturns[t] && turnover[t] === input.candidateDailyTurnover[t])) {
+        netCandidateReturns = net
+      }
+    }
+    if (netCandidateReturns === undefined) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({ message: 'Candidate returns and turnover must match the same family row' }),
+      )
+    }
     const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: netFamilyReturnMatrix, ...input.cpcvDesign })
 
     // Derive cross-trial Sharpe variance from the evaluated net family when not explicitly supplied

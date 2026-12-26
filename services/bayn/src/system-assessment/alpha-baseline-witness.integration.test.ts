@@ -300,6 +300,133 @@ postgres('committed prospective alpha baseline preparation', () => {
     )
   }, 20000)
 
+  test('commits the v4 preopen baseline with prev2Close for a regular-hours cycle and witnesses it later', async () => {
+    const registration = preparedAlphaRegistrationFixture(
+      nativeRegistrationFixture(
+        { ...registrationFixture('2026-09-03T11:00:00.000Z', 1), priorAttemptHash: testHash(history) },
+        fixture.payload.calendar,
+      ),
+      { candidate: ResearchStrategyEngine.IntradayAlphaV4 },
+    )
+    const candidate = registration.policies.find((row) => row.policy === 'JEV')
+    if (candidate?.strategyBinding.engine !== ResearchStrategyEngine.IntradayAlphaV4 || session === undefined)
+      throw new Error('Expected the exact v4 policy')
+    const policy = candidate.strategyBinding.parameters
+    const fixtureV4 = preparedAlphaBaselineFixture(fixture.payload.sessionDate, policy)
+    expect(fixtureV4.payload.acquisition.startedAt < session.openAt).toBe(true)
+    expect(fixtureV4.payload.acquisition.trailingBaseline.symbols['AAPL']?.prev2Close).toBeGreaterThan(0)
+    const draftV4 = Result.getOrThrow(
+      makeIntradayCycleDraft(
+        {
+          cycleBindingId: candidate.authorityGenerationHash,
+          strategyName: 'jev',
+          strategyProtocolHash: candidate.protocolHash,
+          accountId,
+          executionPolicy,
+        },
+        fixture.payload.calendar,
+        session,
+      ),
+    )
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* setClock('2026-09-03T12:00:00.000Z')
+        yield* registerSystemQualification(
+          registration,
+          new Set([
+            registration.calendar.sourceHash,
+            ...registration.costAllocationPlans.map((plan) => plan.basisSourceHash),
+            ...registration.statisticalPlan.supports.map((support) => support.sourceHash),
+          ]),
+        )
+        yield* setClock(fixtureV4.recordedAt)
+        yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,maximum,authority_version,account_id,
+        broker_identity_schema_version,broker_identity_hash,broker_provider,broker_environment,activated_at)
+        VALUES (${candidate.authorityGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${accountId},
+          'bayn.broker-identity.v2',${identity.identityHash},'alpaca','sandbox',${startedAt})`
+        yield* (yield* makeCycleStore({ now: sql`${startedAt}::timestamptz` })).acquire(draftV4, startedAt)
+        yield* sql`INSERT INTO execution_controller_status(controller_key,plan_hash,active,epoch,next_sequence)
+        VALUES (${identity.identityHash},${registration.obligations.configuration.controllerPlanHash},true,1,0)`
+        // Preopen v4 baseline missing prev2Close must be rejected by guard_alpha_baseline_preparation.
+        const missingPrev2Symbols = Object.fromEntries(
+          Object.entries(fixtureV4.payload.acquisition.trailingBaseline.symbols).map(([symbol, entry]) => {
+            if (symbol !== 'AAPL') return [symbol, entry]
+            const { prev2Close: _omitted, ...withoutPrev2 } = entry
+            return [symbol, withoutPrev2]
+          }),
+        )
+        const invalidPayload = {
+          ...fixtureV4.payload,
+          cycleId: draftV4.identity.cycleId,
+          authorityGenerationHash: candidate.authorityGenerationHash,
+          accountId,
+          executionBuild: {
+            sourceRevision: candidate.sourceRevision,
+            imageRepository:
+              candidate.capitalAuthorization?.buildLineage.activation.imageRepository ?? 'ghcr.io/proompteng/bayn',
+            imageDigest: `sha256:${candidate.imageDigest}`,
+          },
+          acquisition: {
+            ...fixtureV4.payload.acquisition,
+            trailingBaseline: {
+              ...fixtureV4.payload.acquisition.trailingBaseline,
+              symbols: missingPrev2Symbols,
+            },
+          },
+        }
+        const invalidPayloadText = Result.getOrThrow(canonicalJsonV1Result(invalidPayload))
+        if (fixtureV4.payload.calendar.schemaVersion !== 'bayn.alpaca-market-calendar-observation.v2')
+          throw new Error('Expected equity calendar')
+        const invalidScopeText = Result.getOrThrow(
+          canonicalJsonV1Result({
+            schemaVersion: 'bayn.intraday-alpha-baseline-preparation-scope.v1',
+            accountId,
+            authorityGenerationHash: candidate.authorityGenerationHash,
+            sessionDate: fixtureV4.payload.sessionDate,
+            policy: fixtureV4.payload.policy,
+            executionBuild: invalidPayload.executionBuild,
+            query: fixtureV4.payload.acquisition.query,
+            nativeSession: fixtureV4.payload.calendar.sessions[0],
+            providerSession: fixtureV4.payload.calendar.providerSessions[0],
+          }),
+        )
+        const rejected = yield* sql`INSERT INTO intraday_alpha_baseline_preparations
+          (content_hash, scope_hash, scope_text, cycle_id, authority_generation_hash, account_id, session_date, payload_text)
+          VALUES (${sha256(invalidPayloadText)}, ${sha256(invalidScopeText)}, ${invalidScopeText},
+            ${draftV4.identity.cycleId}, ${candidate.authorityGenerationHash}, ${accountId},
+            ${fixtureV4.payload.sessionDate}, ${invalidPayloadText})`.pipe(Effect.result)
+        expect(Result.isFailure(rejected)).toBe(true)
+        if (Result.isFailure(rejected)) {
+          const reason = rejected.failure.reason
+          expect(reason._tag).toBe('ConstraintError')
+          expect(String(reason.cause)).toContain(
+            'preopen baseline preparation requires complete symbol and noise-checkpoint coverage',
+          )
+        }
+
+        const stored = yield* recordNativeAlphaBaselinePreparation(sql, {
+          ...fixtureV4.payload,
+          cycleId: draftV4.identity.cycleId,
+          authorityGenerationHash: candidate.authorityGenerationHash,
+          accountId,
+          executionBuild: {
+            sourceRevision: candidate.sourceRevision,
+            imageRepository:
+              candidate.capitalAuthorization?.buildLineage.activation.imageRepository ?? 'ghcr.io/proompteng/bayn',
+            imageDigest: `sha256:${candidate.imageDigest}`,
+          },
+        })
+        const witnessed = () => sql`SELECT source_hash FROM system_durable_observations
+        WHERE registration_hash=${testHash(registration)} AND kind='ALPHA_BASELINE'`
+        expect(yield* witnessed()).toEqual([])
+        yield* setClock('2026-09-04T12:02:00.000Z')
+        yield* witness
+        expect(yield* witnessed()).toEqual([{ source_hash: stored.contentHash }])
+      }),
+    )
+  }, 20000)
+
   for (const regularCoverage of ['improved', 'still-partial'] as const) {
     test(`pending preopen coverage leaves no source or witness and a new regular acquisition is ${regularCoverage}`, async () => {
       await runtime.runPromise(register.pipe(Effect.andThen(initializeCycle)))
