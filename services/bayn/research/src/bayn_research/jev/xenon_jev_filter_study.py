@@ -46,7 +46,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -82,10 +82,11 @@ from bayn_research.jev.xenon_execution_parity import (
     _compute_net_pnl,
     _compute_sharpe,
     _evaluate_leg_execution,
+    _OpeningExit,
     _PendingBasketLeg,
+    _scheduled_legs,
     _session_summary,
     _simulate_position_exit,
-    _simulate_scheduled_flatten_exit,
     load_iex_sessions,
     load_session_calendar,
     resolve_ex_ante_hft_dates,
@@ -1602,6 +1603,17 @@ def _bundle_exec_config() -> ExecConfig:
     )
 
 
+class _OpeningMeta(NamedTuple):
+    event_index: int
+    entry_price: float
+    shares: int
+    exit_minute: int | None
+    prior: _OpeningExit
+
+
+_ExitCache = dict[tuple[Any, ...], tuple[float | None, int | None, _OpeningExit]]
+
+
 def generate_xenon_candidate_events(
     iex_sessions: Sequence[SessionData],
     *,
@@ -1633,23 +1645,23 @@ def generate_xenon_candidate_events(
         is_hft = sess.date in hft_dates
         open_pos_theo: list[XenonOpenPos] = []
         open_pos_for_bundle: list[XenonOpenPos] = []
-        m1_theo_meta: dict[str, tuple[int, float, int, int | None]] = {}
-        m1_bundle_meta: dict[str, tuple[int, float, int, int | None]] = {}
+        m1_theo_meta: dict[str, _OpeningMeta] = {}
+        m1_bundle_meta: dict[str, _OpeningMeta] = {}
 
         def _prune_exited_positions(
             positions: list[XenonOpenPos],
-            meta_map: dict[str, tuple[int, float, int, int | None]],
+            meta_map: dict[str, _OpeningMeta],
             *,
             minute: int = 29,
         ) -> None:
             exited_syms = {
-                sym
-                for sym, (_idx, _ent, _sh, orig_exit_m) in meta_map.items()
-                if orig_exit_m is not None and orig_exit_m <= minute
+                sym for sym, leg in meta_map.items() if leg.exit_minute is not None and leg.exit_minute <= minute
             }
-            if not exited_syms:
-                return
-            positions[:] = [p for p in positions if p.symbol not in exited_syms]
+            positions[:] = [
+                replace(p, shares=p.shares - meta_map[p.symbol].prior.shares)
+                for p in positions
+                if p.symbol not in exited_syms
+            ]
             for sym in exited_syms:
                 meta_map.pop(sym, None)
 
@@ -1696,7 +1708,7 @@ def generate_xenon_candidate_events(
 
         def _settle_w1b_exits(
             exits: Sequence[XenonPlannedOrder],
-            meta_map: dict[str, tuple[int, float, int, int | None]],
+            meta_map: dict[str, _OpeningMeta],
             *,
             is_bundle: bool,
             minute: int = 29,
@@ -1708,16 +1720,11 @@ def generate_xenon_candidate_events(
                 info = meta_map.pop(ex.symbol, None)
                 if info is None:
                     continue
-                ev_idx, ent_px, shares, orig_exit_m = info
+                ev_idx, ent_px, shares, orig_exit_m, prior = info
                 # Only override if the opening leg had not already stopped out by the m=29 close.
                 if orig_exit_m is not None and orig_exit_m <= minute:
                     continue
-                ex_px, ex_m_actual = _simulate_scheduled_flatten_exit(
-                    _sess,
-                    symbol=ex.symbol,
-                    start_minute=minute,
-                    shares=shares,
-                )
+                ex_px, ex_m_actual = prior.settle_drop(_sess, ex.symbol, shares)
                 ev = events[ev_idx]
                 assert ev.order.side is not None
                 if ex_px is None or ex_m_actual is None:
@@ -1775,8 +1782,8 @@ def generate_xenon_candidate_events(
             _is_hft: bool = is_hft,
             _open_pos_theo: list[XenonOpenPos] = open_pos_theo,
             _open_pos: list[XenonOpenPos] = open_pos_for_bundle,
-            _m1_theo_meta: dict[str, tuple[int, float, int, int | None]] = m1_theo_meta,
-            _m1_bundle_meta: dict[str, tuple[int, float, int, int | None]] = m1_bundle_meta,
+            _m1_theo_meta: dict[str, _OpeningMeta] = m1_theo_meta,
+            _m1_bundle_meta: dict[str, _OpeningMeta] = m1_bundle_meta,
         ) -> None:
             enters = [o for o in planned if o.action == "ENTER"]
             if not enters:
@@ -1840,6 +1847,7 @@ def generate_xenon_candidate_events(
                 t_filled = bool(
                     t_leg.admitted and t_leg.filled and t_leg.fill_price_micros is not None and t_filled_sh > 0
                 )
+                t_prior = _OpeningExit()
                 t_val_missing = False
                 t_pnl: float | None = 0.0
                 t_ret_bps: float | None = 0.0
@@ -1859,6 +1867,7 @@ def generate_xenon_candidate_events(
                         max_hold_minutes=order.max_hold_minutes,
                         exit_override_minute=exit_override,
                         shares=t_sh,
+                        opening_exit=t_prior,
                     )
                     if t_ex is None or t_ex_m is None:
                         t_pnl = None
@@ -1882,6 +1891,7 @@ def generate_xenon_candidate_events(
                 # BUNDLE_L1_L2T10_L3_G2 execution (uses bundle_planned order when m=29 diverges)
                 b_order = order if bundle_by_sym is None else bundle_by_sym.get(order.symbol)
                 b_filled = False
+                b_prior = _OpeningExit()
                 b_val_missing = False
                 b_pnl: float | None = 0.0
                 b_ret_bps: float | None = 0.0
@@ -1943,6 +1953,7 @@ def generate_xenon_candidate_events(
                             max_hold_minutes=b_order.max_hold_minutes,
                             exit_override_minute=exit_override,
                             shares=b_allowed,
+                            opening_exit=b_prior,
                         )
                         if b_ex is None or b_ex_m is None:
                             b_pnl = None
@@ -1964,9 +1975,7 @@ def generate_xenon_candidate_events(
                 b_m29_pnl: float | None = None
                 if m == 1 and not planner.f1_fired:
                     if t_sh > 0:
-                        t_m29_px, t_m29_m = _simulate_scheduled_flatten_exit(
-                            _sess, symbol=order.symbol, start_minute=29, shares=t_sh
-                        )
+                        t_m29_px, t_m29_m = t_prior.settle_drop(_sess, order.symbol, t_sh)
                         if t_m29_px is not None and t_m29_m is not None:
                             t_m29_pnl = _compute_net_pnl(
                                 side=order.side,
@@ -1977,9 +1986,7 @@ def generate_xenon_candidate_events(
                                 session_date=_sess.date,
                             )
                     if b_filled:
-                        b_m29_px, b_m29_m = _simulate_scheduled_flatten_exit(
-                            _sess, symbol=order.symbol, start_minute=29, shares=b_allowed
-                        )
+                        b_m29_px, b_m29_m = b_prior.settle_drop(_sess, order.symbol, b_allowed)
                         if b_m29_px is not None and b_m29_m is not None:
                             b_m29_pnl = _compute_net_pnl(
                                 side=order.side,
@@ -2020,9 +2027,9 @@ def generate_xenon_candidate_events(
                 )
                 if m == 1 and not planner.f1_fired:
                     if t_filled:
-                        _m1_theo_meta[order.symbol] = (ev_idx, t_ent, t_sh, t_ex_m)
+                        _m1_theo_meta[order.symbol] = _OpeningMeta(ev_idx, t_ent, t_sh, t_ex_m, t_prior)
                     if b_filled:
-                        _m1_bundle_meta[order.symbol] = (ev_idx, b_ent, b_allowed, b_ex_m)
+                        _m1_bundle_meta[order.symbol] = _OpeningMeta(ev_idx, b_ent, b_allowed, b_ex_m, b_prior)
             _open_pos_theo.extend(basket_theo_filled)
             _open_pos.extend(basket_filled_pos)
 
@@ -2158,7 +2165,7 @@ def _evaluate_basket_policy_panel(
     hft_dates: frozenset[str] = frozenset(),
     bundle_cfg: ExecConfig | None = None,
     _exec_cache: dict[tuple[Any, ...], LegExecutionResult] | None = None,
-    _exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] | None = None,
+    _exit_cache: _ExitCache | None = None,
 ) -> dict[str, Any]:
     """Evaluate a basket-hedge policy across events using a given boolean admission predicate."""
     baskets: dict[str, list[XenonCandidateEvent]] = defaultdict(list)
@@ -2236,7 +2243,7 @@ def _evaluate_basket_policy_panel(
             executed: list[XenonPlannedOrder] = []
             pending_legs: list[_PendingBasketLeg] = []
             basket_new_open: list[tuple[XenonOpenPos, int | None]] = []
-            for idx, o in enumerate(res.admitted_orders):
+            for o, timing in _scheduled_legs(sess, res.admitted_orders, b_minute, cfg, has_5s):
                 assert o.side is not None and o.bracket is not None
                 b_stop_px = o.bracket.stop_price_micros / 1e6
                 b_stop_lim_px = o.bracket.stop_limit_price_micros / 1e6
@@ -2245,13 +2252,14 @@ def _evaluate_basket_policy_panel(
                     if o.bracket.safety_take_profit_price_micros is not None
                     else None
                 )
-                arr_offset_s = 1 + idx * cfg.leg_latency_s
+                arr_offset_s = timing.arrival_offset_s
                 if cfg.ofi_mode != "off":
                     leg = _evaluate_leg_execution(
                         sess,
                         o,
                         decision_minute=b_minute,
                         arrival_offset_s=arr_offset_s,
+                        timing=timing,
                         config=cfg,
                         has_5s_quotes=has_5s,
                         open_positions=[p for p, _ in open_pos],
@@ -2259,15 +2267,12 @@ def _evaluate_basket_policy_panel(
                         equity_usd=equity_usd,
                     )
                 else:
-                    at_s = (
-                        (b_minute + 1) * 60 if cfg.collar_mode == "theoretical" else (b_minute + 1) * 60 + arr_offset_s
-                    )
-                    causal_open = _causal_open_positions_at([p for p, _ in open_pos], pending_legs, at_s)
+                    causal_open = _causal_open_positions_at([p for p, _ in open_pos], pending_legs, timing.decision_s)
                     open_key = tuple((p.symbol, p.side, p.shares, round(p.mark_price, 6)) for p in causal_open)
                     ckey = (
                         b_date,
                         b_minute,
-                        idx,
+                        timing.decision_s,
                         o.symbol,
                         round(o.notional_usd, 2),
                         o.stop_bps,
@@ -2282,6 +2287,7 @@ def _evaluate_basket_policy_panel(
                             o,
                             decision_minute=b_minute,
                             arrival_offset_s=arr_offset_s,
+                            timing=timing,
                             config=cfg,
                             has_5s_quotes=has_5s,
                             open_positions=causal_open,
@@ -2331,6 +2337,7 @@ def _evaluate_basket_policy_panel(
                 )
                 cached_exit = exit_cache.get(xkey)
                 if cached_exit is None:
+                    prior = _OpeningExit()
                     b_ex, _, b_ex_m = _simulate_position_exit(
                         sess,
                         symbol=o.symbol,
@@ -2343,10 +2350,11 @@ def _evaluate_basket_policy_panel(
                         max_hold_minutes=o.max_hold_minutes,
                         exit_override_minute=exit_override,
                         shares=allowed,
+                        opening_exit=prior,
                     )
-                    cached_exit = (b_ex, b_ex_m)
+                    cached_exit = (b_ex, b_ex_m, prior)
                     exit_cache[xkey] = cached_exit
-                b_ex, b_ex_m = cached_exit
+                b_ex, b_ex_m, prior = cached_exit
                 full_pnl: float | None = None
                 if b_ex is not None and b_ex_m is not None:
                     full_pnl = _compute_net_pnl(
@@ -2359,9 +2367,7 @@ def _evaluate_basket_policy_panel(
                     )
                 m29_pnl: float | None = None
                 if b_minute == 1 and o.tag.startswith("F3_W1A_"):
-                    m29_px, m29_m = _simulate_scheduled_flatten_exit(
-                        sess, symbol=o.symbol, start_minute=29, shares=allowed
-                    )
+                    m29_px, m29_m = prior.settle_drop(sess, o.symbol, allowed)
                     drop_exit_minutes[o.symbol] = m29_m
                     if m29_px is not None and m29_m is not None:
                         m29_pnl = _compute_net_pnl(
@@ -2374,7 +2380,7 @@ def _evaluate_basket_policy_panel(
                         )
                 executed.append(o)
                 reexec_results[o.symbol] = (full_pnl, m29_pnl, b_ex_m)
-                basket_new_open.append((XenonOpenPos(o.symbol, o.side, allowed, b_ent), b_ex_m))
+                basket_new_open.append((XenonOpenPos(o.symbol, o.side, allowed - prior.shares, b_ent), b_ex_m))
             open_pos.extend(basket_new_open)
         else:
             executed = [
@@ -2518,7 +2524,7 @@ def _monte_carlo_hedge_sweep(
     out: dict[str, Any] = {}
     bundle_cfg = _bundle_exec_config()
     exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
-    exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] = {}
+    exit_cache: _ExitCache = {}
     for vr in veto_rates:
         label = f"veto_{round(vr * 100)}pct"
         out[label] = {}
@@ -2871,7 +2877,7 @@ def run_full_study(
     sessions_by_date = {s.date: s for s in iex_sessions}
     panel_cfg = _bundle_exec_config()
     shared_exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
-    shared_exit_cache: dict[tuple[Any, ...], tuple[float | None, int | None]] = {}
+    shared_exit_cache: _ExitCache = {}
 
     # (1) Real matched receipts (pass-through when unmatched vs fail-closed when unmatched)
     matched_pass_map = {f"{j.candidate.basket_id}:{j.candidate.order.symbol}": j.v53_pass for j in primary_joins}

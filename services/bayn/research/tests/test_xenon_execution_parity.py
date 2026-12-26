@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from bayn_research.jev.xenon_execution_parity import (
     ATOMIC_LATENCY_GRID_S,
@@ -29,6 +31,7 @@ from bayn_research.jev.xenon_execution_parity import (
     XenonPlannedOrder,
     _build_rejection_assessment,
     _causal_open_positions_at,
+    _compute_net_pnl,
     _evaluate_leg_execution,
     _PendingBasketLeg,
     _simulate_limit_fill_1m,
@@ -50,6 +53,11 @@ from bayn_research.jev.xenon_execution_parity import (
     run_true_excluded_symbol_loso,
     run_xenon_replay,
     usd_to_micros,
+)
+from bayn_research.jev.xenon_jev_filter_study import (
+    _bundle_exec_config,
+    _evaluate_basket_policy_panel,
+    generate_xenon_candidate_events,
 )
 
 
@@ -2059,3 +2067,137 @@ def test_scheduled_drop_waits_for_later_opens_and_volume() -> None:
         None,
         None,
     )
+
+
+def test_triggered_stop_limits_recover_at_marketable_open_or_intrabar_cross() -> None:
+    for side, stop, limit, gap in (("LONG", 98.50, 98.30, 95), ("SHORT", 101.50, 101.70, 105)):
+        for price, expected in ((100, 100), (gap, limit)):
+            recovery = Bar1m(price, max(price, 100), min(price, 100), 100, 100)
+            session, _ = _make_single_order_session(
+                quotes_5s={},
+                trades_5s={},
+                bars_override={
+                    3: Bar1m(gap, gap + 1, gap - 1, gap, 100),
+                    4: recovery,
+                },
+            )
+            assert _simulate_position_exit(
+                session,
+                symbol="NVDA",
+                side=side,
+                entry_minute=2,
+                entry_price=100,
+                stop_price=stop,
+                stop_limit_price=limit,
+                safety_tp_price=None,
+                max_hold_minutes=119,
+                shares=100,
+            ) == (expected, "STOP_LIMIT", 4)
+
+
+def _two_long_session(*, recover_ofi: bool = True) -> tuple[SessionData, list[XenonPlannedOrder]]:
+    sessions, orders = [], []
+    for symbol in ("NVDA", "AMD"):
+        quotes = {}
+        trades = {}
+        for t in range(110, 191, 5):
+            # NVDA stays adverse through t=130. Its t=130 bucket is observable at 135.
+            ofi = 100 if symbol == "AMD" or (recover_ofi and t >= 130) else -1
+            quotes[t] = QuoteBucket5s(t, 99_990_000, 100_010_000, 2000, 2000, 2000.0, 2000.0, 2.0, ofi)
+            trades[t] = TradeBucket5s(
+                t, 10, 100_000_000, 100_000_000, 100_000_000, 100_000_000, 3000, 100_000_000, 1500, 1500
+            )
+        session, order = _make_single_order_session(symbol=symbol, quotes_5s=quotes, trades_5s=trades)
+        sessions.append(session)
+        orders.append(order)
+    first, second = sessions
+    return replace(
+        first,
+        bars={**first.bars, **second.bars},
+        quotes_5s={**first.quotes_5s, **second.quotes_5s},
+        trades_5s={**first.trades_5s, **second.trades_5s},
+    ), orders
+
+
+def test_m29_drop_preserves_completed_partial_exit_and_reserves_only_the_balance() -> None:
+    session, original = _two_long_session()
+    orders = [replace(order, tag="F3_W1A_L", notional_usd=10_012.0) for order in original]
+    bars = session.bars["NVDA"]
+    bars[5] = Bar1m(100, 100, 98, 100, 50)
+    for minute in range(6, 30):
+        bars[minute] = Bar1m(97, 97, 97, 97, 1_000)
+    bars[30] = Bar1m(110, 110, 110, 110, 50)
+    bars[31] = Bar1m(90, 90, 90, 90, 1_000)
+    reservations = []
+
+    def plan(planner, minute, **kwargs):
+        if minute == 1:
+            planner.w1a_scores = {"NVDA": 1.0, "AMD": 2.0}
+            return orders
+        if minute == 29:
+            reservations.append({p.symbol: p.shares for p in kwargs["positions"]})
+            return [XenonPlannedOrder(action="EXIT", symbol="NVDA", tag="F3_W1B_DROP")]
+        return []
+
+    config = _bundle_exec_config()
+    days = frozenset([session.date])
+    with patch.object(XenonIntradayCorePlanner, "on_bar", plan):
+        replay = run_xenon_replay([session], config, panel_name="HFT", use_5s_quotes=True)
+        events, dates = generate_xenon_candidate_events(
+            [session], start_date=session.date, end_date=session.date, hft_dates=days
+        )
+    dropped = next(iv for iv in replay.filled_intervals if iv.symbol == "NVDA")
+    assert (dropped.shares, dropped.exit_minute, dropped.exit_price) == (100, 30, 104.25)
+    assert reservations == [{"NVDA": 50, "AMD": 100}] * 3
+    expected = _compute_net_pnl(
+        side="LONG", shares=100, entry_price=100, exit_price=104.25, cost_bps_per_side=3, session_date=session.date
+    )
+    event = next(ev for ev in events if ev.order.symbol == "NVDA")
+    assert event.theo_m29_pnl_usd == event.bundle_m29_pnl_usd == event.theo_pnl_usd == event.bundle_pnl_usd == expected
+    cache = {}
+    for _ in range(2):
+        panel = _evaluate_basket_policy_panel(
+            [replace(ev, w1b_d_am=-1) for ev in events],
+            dates,
+            lambda _: True,
+            mode="INDEPENDENT_PER_LEG",
+            use_bundle_pnl=True,
+            sessions_by_date={session.date: session},
+            hft_dates=days,
+            bundle_cfg=config,
+            _exit_cache=cache,
+        )
+        assert panel["totalUsd"] == replay.headline_total_usd
+
+
+def test_deferred_ofi_reserves_in_decision_order_for_replay_and_policy_panel() -> None:
+    config = replace(_bundle_exec_config(), leg_latency_s=10, ofi_mode="defer_15s")
+    for recovers in (False, True):
+        session, original = _two_long_session(recover_ofi=recovers)
+        orders = [replace(order, notional_usd=100_000.0) for order in original]
+        # Different returns make reversed sizing visible in the policy panel's total as well.
+        session.bars["AMD"][121] = Bar1m(101, 101, 101, 101, 1_000)
+        days = frozenset([session.date])
+        with patch.object(
+            XenonIntradayCorePlanner,
+            "on_bar",
+            side_effect=lambda minute, orders=orders, **_: orders if minute == 1 else [],
+        ):
+            replay = run_xenon_replay([session], config, panel_name="HFT", use_5s_quotes=True)
+            events, dates = generate_xenon_candidate_events(
+                [session], start_date=session.date, end_date=session.date, hft_dates=days
+            )
+        filled = {iv.symbol: iv.shares for iv in replay.filled_intervals}
+        # AMD at t=131 precedes NVDA's verdict at t=136, regardless of the t=135 observation.
+        assert filled == ({"AMD": 998, "NVDA": 550} if recovers else {"AMD": 998})
+        panel = _evaluate_basket_policy_panel(
+            events,
+            dates,
+            lambda _: True,
+            mode="INDEPENDENT_PER_LEG",
+            use_bundle_pnl=True,
+            sessions_by_date={session.date: session},
+            hft_dates=days,
+            bundle_cfg=config,
+        )
+        assert panel["totalUsd"] == replay.headline_total_usd

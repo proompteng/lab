@@ -1993,6 +1993,24 @@ def _simulate_scheduled_flatten_exit(
     return None, None
 
 
+@dataclass
+class _OpeningExit:
+    """Only executions observable by the m29 close, even if the original exit finishes later."""
+
+    shares: int = 0
+    notional: float = 0.0
+    last_minute: int | None = None
+
+    def settle_drop(self, session: SessionData, symbol: str, shares: int) -> tuple[float | None, int | None]:
+        remaining = shares - self.shares
+        if remaining == 0:
+            return self.notional / shares, self.last_minute
+        price, minute = _simulate_scheduled_flatten_exit(session, symbol=symbol, start_minute=29, shares=remaining)
+        if price is None or self.shares == 0:
+            return price, minute
+        return (self.notional + remaining * price) / shares, minute
+
+
 def _simulate_position_exit(
     session: SessionData,
     *,
@@ -2006,6 +2024,7 @@ def _simulate_position_exit(
     max_hold_minutes: int,
     exit_override_minute: int | None = None,
     shares: int = 1,
+    opening_exit: _OpeningExit | None = None,
 ) -> tuple[float | None, str, int | None]:
     """Causal volume-bounded minute-bar protective bracket & timed exit simulation.
 
@@ -2022,136 +2041,53 @@ def _simulate_position_exit(
     if exit_override_minute is not None:
         max_exit_m = min(max_exit_m, exit_override_minute)
     already_stopped = (side == "LONG" and entry_price <= stop_price) or (side == "SHORT" and entry_price >= stop_price)
-    if already_stopped:
-        remaining = shares
-        notional_sum = 0.0
-        for m in range(entry_minute + 1, flatten_min + 1):
-            bar = sb.get(m)
-            avail = _bar_available_shares(bar)
-            if avail <= 0:
-                continue
-            assert bar is not None
-            take = min(remaining, avail)
-            notional_sum += take * bar.open
-            remaining -= take
-            if remaining == 0:
-                return (bar.open if take == shares else notional_sum / shares), "STOP_BREACHED_AT_FILL", m
-        return None, "MISSING_EXIT_VALUATION", None
-
-    eff_stop_limit = min(stop_price, stop_limit_price) if side == "LONG" else max(stop_price, stop_limit_price)
-    stop_triggered = False
     remaining = shares
     notional_sum = 0.0
 
-    for m in range(entry_minute + 1, max_exit_m + 1):
+    is_long = side == "LONG"
+    limit = min(stop_price, stop_limit_price) if is_long else max(stop_price, stop_limit_price)
+    stop_triggered = False
+    timed_reason = "PHASE_EXIT" if max_exit_m == exit_override_minute else "TIME_EXIT"
+    for m in range(entry_minute + 1, flatten_min + 1):
         bar = sb.get(m)
         avail = _bar_available_shares(bar)
         if avail <= 0:
             continue
         assert bar is not None
-        if side == "LONG":
-            if stop_triggered:
-                if bar.high >= eff_stop_limit:
-                    take = min(remaining, avail)
-                    notional_sum += take * eff_stop_limit
-                    remaining -= take
-                    avail -= take
-                    if remaining == 0:
-                        return (eff_stop_limit if take == shares else notional_sum / shares), "STOP_LIMIT", m
-            elif bar.low <= stop_price:
-                stop_px: float | None
-                if bar.open > stop_price:
-                    stop_px = stop_price
-                elif bar.open >= eff_stop_limit:
-                    stop_px = bar.open
-                elif bar.high >= eff_stop_limit:
-                    stop_px = eff_stop_limit
-                else:
-                    stop_px = None
-                stop_triggered = True
-                if stop_px is not None:
-                    take = min(remaining, avail)
-                    notional_sum += take * stop_px
-                    remaining -= take
-                    avail -= take
-                    if remaining == 0:
-                        return (stop_px if take == shares else notional_sum / shares), "STOP_LIMIT", m
-            elif safety_tp_price is not None and bar.high >= safety_tp_price:
-                take = min(remaining, avail)
-                notional_sum += take * safety_tp_price
-                remaining -= take
-                avail -= take
-                if remaining == 0:
-                    return (safety_tp_price if take == shares else notional_sum / shares), "SAFETY_TP", m
+        px: float | None = None
+        reason = "STOP_LIMIT"
+        if already_stopped:
+            px, reason = bar.open, "STOP_BREACHED_AT_FILL"
+        elif m > max_exit_m:
+            px, reason = bar.open, "STOP_LIMIT_UNFILLED_FLATTEN" if stop_triggered else timed_reason
         else:
-            if stop_triggered:
-                if bar.low <= eff_stop_limit:
-                    take = min(remaining, avail)
-                    notional_sum += take * eff_stop_limit
-                    remaining -= take
-                    avail -= take
-                    if remaining == 0:
-                        return (eff_stop_limit if take == shares else notional_sum / shares), "STOP_LIMIT", m
-            elif bar.high >= stop_price:
-                stop_px = None
-                if bar.open < stop_price:
-                    stop_px = stop_price
-                elif bar.open <= eff_stop_limit:
-                    stop_px = bar.open
-                elif bar.low <= eff_stop_limit:
-                    stop_px = eff_stop_limit
+            # A fresh trigger cannot claim the better pre-trigger open. Once working, the
+            # limit trades at the open if marketable, or at the limit on an intrabar recovery.
+            if not stop_triggered and (bar.low <= stop_price if is_long else bar.high >= stop_price):
                 stop_triggered = True
-                if stop_px is not None:
-                    take = min(remaining, avail)
-                    notional_sum += take * stop_px
-                    remaining -= take
-                    avail -= take
-                    if remaining == 0:
-                        return (stop_px if take == shares else notional_sum / shares), "STOP_LIMIT", m
-            elif safety_tp_price is not None and bar.low <= safety_tp_price:
-                take = min(remaining, avail)
-                notional_sum += take * safety_tp_price
-                remaining -= take
-                avail -= take
-                if remaining == 0:
-                    return (safety_tp_price if take == shares else notional_sum / shares), "SAFETY_TP", m
-
-        if m == max_exit_m and remaining > 0 and avail > 0:
+                if (is_long and bar.open > stop_price) or (not is_long and bar.open < stop_price):
+                    px = stop_price
+            if stop_triggered and px is None:
+                if (is_long and bar.high >= limit) or (not is_long and bar.low <= limit):
+                    px = max(bar.open, limit) if is_long else min(bar.open, limit)
+            elif (
+                not stop_triggered
+                and safety_tp_price is not None
+                and (bar.high >= safety_tp_price if is_long else bar.low <= safety_tp_price)
+            ):
+                px, reason = safety_tp_price, "SAFETY_TP"
+            if px is None and m == max_exit_m:
+                px, reason = bar.close, "STOP_LIMIT_UNFILLED_FLATTEN" if stop_triggered else timed_reason
+        if px is not None:
             take = min(remaining, avail)
-            notional_sum += take * bar.close
+            notional_sum += take * px
             remaining -= take
+            if opening_exit is not None and m <= 29:
+                opening_exit.shares += take
+                opening_exit.notional = notional_sum
+                opening_exit.last_minute = m
             if remaining == 0:
-                reason = (
-                    "STOP_LIMIT_UNFILLED_FLATTEN"
-                    if stop_triggered
-                    else (
-                        "PHASE_EXIT"
-                        if exit_override_minute is not None and max_exit_m == exit_override_minute
-                        else "TIME_EXIT"
-                    )
-                )
-                return (bar.close if take == shares else notional_sum / shares), reason, max_exit_m
-
-    if remaining > 0:
-        reason = (
-            "STOP_LIMIT_UNFILLED_FLATTEN"
-            if stop_triggered
-            else (
-                "PHASE_EXIT" if exit_override_minute is not None and max_exit_m == exit_override_minute else "TIME_EXIT"
-            )
-        )
-        for m in range(max_exit_m + 1, flatten_min + 1):
-            bar = sb.get(m)
-            avail = _bar_available_shares(bar)
-            if avail <= 0:
-                continue
-            assert bar is not None
-            take = min(remaining, avail)
-            notional_sum += take * bar.open
-            remaining -= take
-            if remaining == 0:
-                return (bar.open if take == shares else notional_sum / shares), reason, m
-
+                return (px if take == shares else notional_sum / shares), reason, m
     return None, "MISSING_EXIT_VALUATION", None
 
 
@@ -2703,6 +2639,67 @@ def _summarize_replay(
     )
 
 
+@dataclass(frozen=True)
+class _LegTiming:
+    arrival_offset_s: int
+    decision_s: int
+    deferred_s: int = 0
+    rejection: str | None = None
+
+
+def _leg_timing(
+    session: SessionData,
+    order: XenonPlannedOrder,
+    decision_minute: int,
+    arrival_offset_s: int,
+    config: ExecConfig,
+    has_5s_quotes: bool,
+) -> _LegTiming:
+    start = (decision_minute + 1) * 60
+    if config.collar_mode == "theoretical":
+        return _LegTiming(arrival_offset_s, start)
+    arrival = start + arrival_offset_s
+    deadline = start + (config.grace_minutes + 1) * 60
+    if arrival >= deadline:
+        return _LegTiming(arrival_offset_s, arrival, rejection="DROPPED_MINUTE_BOUNDARY")
+    if not has_5s_quotes or config.ofi_mode == "off":
+        return _LegTiming(arrival_offset_s, arrival)
+    assert order.side is not None
+    quotes = list(session.quotes_5s.get(order.symbol, {}).values())
+    trades = list(session.trades_5s.get(order.symbol, {}).values())
+    defer = 0
+    while True:
+        gate = evaluate_hft_ofi_gate(
+            side=order.side,
+            evaluated_at_s=arrival + defer,
+            quote_buckets=quotes,
+            trade_buckets=trades,
+            policy=DEFAULT_HFT_OFI_POLICY,
+        )
+        if gate.admitted:
+            return _LegTiming(arrival_offset_s, arrival + defer, defer)
+        if config.ofi_mode == "veto":
+            return _LegTiming(arrival_offset_s, arrival, rejection="HFT_OFI_UNANIMOUS_ADVERSE")
+        if defer == 15 or arrival + defer + 5 >= deadline:
+            return _LegTiming(arrival_offset_s, arrival + defer, defer, "HFT_OFI_DEFER_EXHAUSTED")
+        defer += 5
+
+
+def _scheduled_legs(
+    session: SessionData,
+    orders: Sequence[XenonPlannedOrder],
+    decision_minute: int,
+    config: ExecConfig,
+    has_5s_quotes: bool,
+) -> list[tuple[XenonPlannedOrder, _LegTiming]]:
+    """OFI depends only on the tape. Resolve each clock, then reserve headroom in submission order."""
+    scheduled = [
+        (order, _leg_timing(session, order, decision_minute, 1 + idx * config.leg_latency_s, config, has_5s_quotes))
+        for idx, order in enumerate(orders)
+    ]
+    return sorted(scheduled, key=lambda pair: pair[1].decision_s)
+
+
 def _evaluate_leg_execution(
     session: SessionData,
     order: XenonPlannedOrder,
@@ -2714,6 +2711,7 @@ def _evaluate_leg_execution(
     open_positions: Sequence[XenonOpenPos] = (),
     pending_legs: Sequence[_PendingBasketLeg] = (),
     equity_usd: float = DEFAULT_EQUITY_USD,
+    timing: _LegTiming | None = None,
 ) -> LegExecutionResult:
     """Evaluate strictly causal admission, sizing, and post-submission fill for one leg."""
     if arrival_offset_s < 0:
@@ -2836,63 +2834,22 @@ def _evaluate_leg_execution(
             filled_shares=planned_shares,
         )
 
-    t_arr_s = t0_s + arrival_offset_s
-    # Strict single-minute window in live v58 drops any leg arriving after t0_s + 59s.
-    # Grace window allows continuation anchored to the originating decision minute.
-    max_allowed_s = t0_s + 59 if config.grace_minutes == 0 else t0_s + (config.grace_minutes + 1) * 60 - 1
-    if t_arr_s > max_allowed_s:
+    clock = timing or _leg_timing(session, order, decision_minute, arrival_offset_s, config, has_5s_quotes)
+    t_arr_s = clock.decision_s
+    ofi_deferred_s = clock.deferred_s
+    if clock.rejection is not None:
+        boundary = clock.rejection == "DROPPED_MINUTE_BOUNDARY"
         return _reject(
-            "DROPPED_MINUTE_BOUNDARY",
+            clock.rejection,
             decision_time_s=t_arr_s,
-            entry_minute=decision_minute + 1,
-            dropped_minute_boundary=True,
+            dropped_minute_boundary=boundary,
+            entry_minute=decision_minute + 1 if boundary else None,
+            ofi_vetoed=not boundary,
+            ofi_deferred_s=ofi_deferred_s,
         )
-
-    ofi_deferred_s = 0
     if has_5s_quotes:
         q_map = session.quotes_5s.get(sym, {})
         t_map = session.trades_5s.get(sym, {})
-
-        # Lever 4: Causal #17488 5s CKS-OFI gate (zero lookahead: bucket_start + 5 <= t_arr_s).
-        if config.ofi_mode != "off":
-            q_list = list(q_map.values())
-            t_list = list(t_map.values())
-            dec = evaluate_hft_ofi_gate(
-                side=side,
-                evaluated_at_s=t_arr_s,
-                quote_buckets=q_list,
-                trade_buckets=t_list,
-                policy=DEFAULT_HFT_OFI_POLICY,
-            )
-            if not dec.admitted:
-                if config.ofi_mode == "veto":
-                    return _reject("HFT_OFI_UNANIMOUS_ADVERSE", decision_time_s=t_arr_s, ofi_vetoed=True)
-                # Defer in 5s steps up to 15s (bounded by grace window)
-                admitted_after_defer = False
-                for extra in (5, 10, 15):
-                    cand_s = t_arr_s + extra
-                    if cand_s > max_allowed_s:
-                        break
-                    dec2 = evaluate_hft_ofi_gate(
-                        side=side,
-                        evaluated_at_s=cand_s,
-                        quote_buckets=q_list,
-                        trade_buckets=t_list,
-                        policy=DEFAULT_HFT_OFI_POLICY,
-                    )
-                    if dec2.admitted:
-                        t_arr_s = cand_s
-                        ofi_deferred_s = extra
-                        admitted_after_defer = True
-                        break
-                if not admitted_after_defer:
-                    return _reject(
-                        "HFT_OFI_DEFER_EXHAUSTED",
-                        decision_time_s=t_arr_s,
-                        ofi_vetoed=True,
-                        ofi_deferred_s=15,
-                    )
-
         t_submit_s = t_arr_s
         # Strictly causal completed 5s snapshots: bucket_start_s + 5 <= t_submit_s (and <= t0_s for origin).
         q_orig = _latest_quote_at(q_map, t0_s - 5, 30)
@@ -3327,6 +3284,7 @@ def run_xenon_replay(
             continue
         scored_dates_list.append(sess.date)
         first_interval = len(filled_intervals)
+        opening_exits: dict[str, _OpeningExit] = {}
         planner.on_session_start(equity_usd=equity_usd, total_minutes=sess.total_minutes)
         open_positions: list[XenonOpenPos] = []
         pos_exit_info: dict[str, tuple[int | None, float, Literal["LONG", "SHORT"], int, float | None, int]] = {}
@@ -3346,18 +3304,14 @@ def run_xenon_replay(
                 str, tuple[int | None, float, Literal["LONG", "SHORT"], int, float | None, int]
             ] = pos_exit_info,
             _pos_interval_idx: dict[str, int] = pos_interval_idx,
+            _opening_exits: dict[str, _OpeningExit] = opening_exits,
         ) -> None:
             exits = [o for o in planned if o.action == "EXIT"]
             enters = [o for o in planned if o.action == "ENTER"]
             for ex in exits:
                 if ex.symbol in _pos_exit_info:
                     _ent_m, ent_px, p_side, sh, _, rec_idx = _pos_exit_info.pop(ex.symbol)
-                    ex_px, ex_m_actual = _simulate_scheduled_flatten_exit(
-                        _sess,
-                        symbol=ex.symbol,
-                        start_minute=m,
-                        shares=sh,
-                    )
+                    ex_px, ex_m_actual = _opening_exits[ex.symbol].settle_drop(_sess, ex.symbol, sh)
                     ex_reason = ex.tag if (ex_px is not None and ex_m_actual is not None) else "MISSING_EXIT_VALUATION"
                     iv_idx = _pos_interval_idx.pop(ex.symbol, None)
                     if iv_idx is not None:
@@ -3422,9 +3376,8 @@ def run_xenon_replay(
             pending_basket_legs: list[_PendingBasketLeg] = []
             basket_filled_positions: list[XenonOpenPos] = []
 
-            for leg_idx, order in enumerate(enters):
+            for order, timing in _scheduled_legs(_sess, enters, m, config, has_5s):
                 assert order.side is not None and order.bracket is not None
-                arr_offset_s = 1 + leg_idx * config.leg_latency_s
                 # Compute theoretical full-fill reference PnL for missed-winner attribution.
                 theo_exec_m = m + 1
                 theo_bar = _sess.bars.get(order.symbol, {}).get(theo_exec_m)
@@ -3466,7 +3419,8 @@ def run_xenon_replay(
                     _sess,
                     order,
                     decision_minute=m,
-                    arrival_offset_s=arr_offset_s,
+                    arrival_offset_s=timing.arrival_offset_s,
+                    timing=timing,
                     config=config,
                     has_5s_quotes=has_5s,
                     open_positions=_open_positions,
@@ -3543,6 +3497,7 @@ def run_xenon_replay(
                         max_hold_minutes=order.max_hold_minutes,
                         exit_override_minute=exit_override,
                         shares=filled_sh,
+                        opening_exit=(_opening_exits.setdefault(order.symbol, _OpeningExit()) if m == 1 else None),
                     )
                     stop_px_usd = order.bracket.stop_price_micros / MICROS
                     stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
@@ -3688,6 +3643,9 @@ def run_xenon_replay(
                         )
                 open_positions[:] = [p for p in open_positions if p.symbol != sym_ex]
 
+            open_positions[:] = [
+                replace(pos, shares=pos.shares - opening_exits[pos.symbol].shares) for pos in open_positions
+            ]
             closes_0_to_29: list[list[float]] = []
             for sym in V52_CANDIDATE_SYMBOLS:
                 if sym in excluded_symbols:
