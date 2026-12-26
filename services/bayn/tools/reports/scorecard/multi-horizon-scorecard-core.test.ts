@@ -1254,6 +1254,7 @@ test('scorecard attaches shadowComparison and renders Xenon diagnostics & challe
   expect(md).toContain('F1_DIR_SEMI')
   expect(md).toContain('SHORT_BID_DEPTH=1')
   expect(md).toContain('jev-v57-shadow')
+  expect(md).toContain('excluding each metric’s best three dates shadow=— excess=—')
 
   // Legacy JEV_V49 scorecard must NOT include xenonDiagnostics or shadowComparison keys.
   const legacyCard = scoreJevDay(jevDay())

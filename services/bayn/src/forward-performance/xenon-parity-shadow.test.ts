@@ -5,6 +5,7 @@ import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import {
   defaultXenonParitySymbols,
   simulateXenonParityShadow,
+  compareXenonSchedules,
   xenonParityToShadowChallengerReceipt,
   type XenonMinuteBar,
 } from './xenon-parity-shadow'
@@ -254,4 +255,109 @@ describe('xenon-parity-shadow', () => {
     // Round-trip reflects entry signal-to-open gap + exit slippage, not just constant 2 * slippageBps.
     expect(challenger.roundTrip.medianBps).not.toBe(4)
   })
+})
+
+// Isolate the rolling candidate by leaving only QQQ eligible and holding all prices flat through m29.
+const rollingFixture = (totalMinutes: 210 | 390, drift: boolean) => {
+  const symbols = defaultXenonParitySymbols.map((s) => (s.symbol === 'QQQ' ? s : { ...s, tobUsd: 1 }))
+  const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+  const minuteBarsBySymbol = Object.fromEntries(
+    symbols.map(({ symbol }) => [
+      symbol,
+      Array.from({ length: totalMinutes }, (_, m) => {
+        const price = drift && symbol === 'QQQ' && m >= 30 ? 100.1 : 100
+        return { open: price, high: price, low: price, close: price, volume: 10_000 }
+      }),
+    ]),
+  )
+  return {
+    sessionDate: totalMinutes === 210 ? '2026-11-27' : '2026-12-21',
+    totalMinutes,
+    symbols,
+    minuteBarsBySymbol,
+    openingEquityMicros: '93005280000',
+    priorHistory: {
+      histCloses: history(100),
+      histRanges: history(200),
+      histDvols: history(100_000_000),
+      lastSymbols: symbols.map((s) => s.symbol),
+    },
+    slippageBps: 2,
+    liveLegs: [],
+  } as const
+}
+
+for (const n of [210, 390] as const) {
+  test(`prices rolling signals independently of the fixed schedule over ${n} minutes`, () => {
+    const input = rollingFixture(n, true)
+    const { scheduled, comparison } = Result.getOrThrow(compareXenonSchedules(input))
+    expect(scheduled).toEqual(Result.getOrThrow(simulateXenonParityShadow(input)))
+    expect(scheduled.theoreticalLegs).toEqual([])
+    expect(comparison.rolling.theoreticalLegs.map((l) => [l.symbol, l.tag, l.entryMinute])).toEqual([
+      ['QQQ', 'P2_MID_ETF', 46],
+    ])
+    expect(comparison.rolling.variant).toBe('rolling')
+    expect(comparison.netDeltaMicros).toEqual(comparison.rolling.theoreticalNetPnlMicros)
+    expect(BigInt(comparison.netDeltaMicros!)).toBeLessThan(0n)
+    expect(comparison.rolling.grantsLiveCapitalAuthority).toBe(false)
+    expect(comparison.rolling).not.toHaveProperty('comparisons')
+    const flat = Result.getOrThrow(compareXenonSchedules(rollingFixture(n, false)))
+    expect(flat.comparison.netDeltaMicros).toBe('0')
+    expect(flat.comparison.rolling.status).toBe('NO_FILLS')
+  })
+}
+test('withholds the paired delta for incomplete history, lookbacks and missing entry bars', () => {
+  for (const m of [13, 15, 45, 46]) {
+    const input = rollingFixture(390, true)
+    const rows: (XenonMinuteBar | null)[] = [...input.minuteBarsBySymbol['QQQ']!]
+    rows[m] = null
+    const { comparison } = Result.getOrThrow(
+      compareXenonSchedules({ ...input, minuteBarsBySymbol: { ...input.minuteBarsBySymbol, QQQ: rows } }),
+    )
+    expect(comparison.rolling.status).toBe('INCOMPLETE')
+    expect(comparison.rolling.theoreticalNetPnlMicros).toBeNull()
+    expect(comparison.netDeltaMicros).toBeNull()
+  }
+  const input = rollingFixture(390, true)
+  for (const badHistory of [
+    { histRanges: [] },
+    { histDvols: input.priorHistory.histDvols.slice(1) },
+    { histCloses: input.priorHistory.histCloses.map((row) => row.map(() => 0)) },
+    { histRanges: input.priorHistory.histRanges.map((row) => row.map(() => -1)) },
+    { lastSymbols: input.priorHistory.lastSymbols.toReversed() },
+  ]) {
+    const { comparison } = Result.getOrThrow(
+      compareXenonSchedules({ ...input, priorHistory: { ...input.priorHistory, ...badHistory } }),
+    )
+    expect(comparison.netDeltaMicros).toBeNull()
+  }
+})
+
+test('keeps the two model paths comparable without crediting an unresolved paper leg', () => {
+  const input = rollingFixture(390, true)
+  const baseline = Result.getOrThrow(compareXenonSchedules(input))
+  const unresolved = Result.getOrThrow(
+    compareXenonSchedules({
+      ...input,
+      liveLegs: [
+        {
+          entryId: 'unfinished',
+          symbol: 'QQQ',
+          side: 'LONG',
+          tag: 'P2_MID_ETF',
+          filledShares: 1,
+          entryVwapMicros: '100120020',
+          exitVwapMicros: null,
+          netPnlMicros: null,
+          feesMicros: '0',
+          signalMicros: null,
+        },
+      ],
+    }),
+  )
+  expect(unresolved.scheduled.status).toBe('INCOMPLETE')
+  expect(unresolved.scheduled.liveNetPnlMicros).toBeNull()
+  expect(unresolved.scheduled.totalShortfallMicros).toBeNull()
+  expect(baseline.comparison.netDeltaMicros).not.toBeNull()
+  expect(unresolved.comparison).toEqual(baseline.comparison)
 })
