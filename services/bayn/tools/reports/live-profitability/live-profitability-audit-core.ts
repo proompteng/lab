@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale, quantityToDecimal } from '@/src/quantity'
 import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
@@ -389,6 +389,19 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
                   ? EntrySkipReason.OrderCanceled
                   : undefined
           : undefined
+      const preSubmitIntentSkipReason: EntrySkipReason | undefined =
+        filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
+          ? entry.intentTerminalOutcome === TerminalOutcome.Expired
+            ? EntrySkipReason.WindowExpiry
+            : entry.intentTerminalOutcome === TerminalOutcome.Rejected
+              ? EntrySkipReason.BrokerRejected
+              : entry.intentTerminalOutcome === TerminalOutcome.Canceled
+                ? EntrySkipReason.OrderCanceled
+                : entry.intentTerminalOutcome === TerminalOutcome.Blocked
+                  ? EntrySkipReason.OtherUnfunded
+                  : undefined
+          : undefined
+      const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
       const firstOrder = orders[0]
       const firstFill = matched[0]
       const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
@@ -414,7 +427,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       }
       const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
       const includeSkipReason =
-        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || postSubmitSkipReason !== undefined
+        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
       const displaySlip = (reference: (fill: Fill) => string | null) => {
         const result = slippage(matched, reference)
         return result === null ? null : round(result)
@@ -428,7 +441,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         versusSignalBps: displaySlip(() => entry.signalMicros),
         versusReferenceBps: displaySlip(() => entry.referenceMicros),
         versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
-        ...(includeSkipReason && postSubmitSkipReason !== undefined ? { skipReason: postSubmitSkipReason } : {}),
+        ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
         ...(hasAnyLatency ? { latenciesMs } : {}),
       }
     })
@@ -851,11 +864,16 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         side: entry.side,
         xenonTag: entry.xenonTag ?? null,
         reason: entry.skipReason,
-        stage: 'POST_SUBMIT' as const,
+        stage: entry.orderIds.length === 0 ? ('PRE_SUBMIT' as const) : ('POST_SUBMIT' as const),
         plannedNotionalMicros,
         barCloseAt: entry.barCloseAt ?? null,
         decidedAt: entry.decidedAt ?? null,
-        detail: entry.collarMissed ? 'Outside-collar quote observed at submission' : null,
+        detail:
+          entry.orderIds.length === 0 && entry.intentTerminalOutcome != null
+            ? 'Intent terminated before broker order submission'
+            : entry.collarMissed
+              ? 'Outside-collar quote observed at submission'
+              : null,
       },
     ]
   })

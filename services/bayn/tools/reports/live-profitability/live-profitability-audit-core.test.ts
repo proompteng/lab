@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { HttpClient } from 'effect/http'
 import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
 import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
@@ -2346,4 +2346,63 @@ test('fails closed on matched P2 single-leg shadow economics when a closed dropp
     matchedCounterfactualGrossDeltaMicros: null,
     matchedCounterfactualDirectFeesSavedMicros: null,
   })
+})
+
+test('attributes unsubmitted expired JEV_V59 intents as PRE_SUBMIT WindowExpiry', () => {
+  const day = '2026-12-23'
+  const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
+  const audit = analyzeProfitability(
+    wrap({
+      ...session,
+      date: day,
+      dayStartAt: ts('05:00'),
+      asOf: '2026-12-24T01:10:00.000Z',
+      calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+      controller: [pass(ts('19:03'))],
+      reconciliation: {
+        at: '2026-12-24T01:05:00.000Z',
+        positionsAt: '2026-12-24T01:04:00.000Z',
+        exact: true,
+        coversActivity: true,
+        positionCount: 0,
+        positions: [],
+      },
+      entries: [
+        {
+          id: 'e-nvda-expired-retry',
+          sleeve: 'JEV_V59',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(183),
+          signalMicros: '139030000',
+          referenceMicros: '139040000',
+          holdMinutes: 149,
+          xenonTag: 'P2_MID_SEMI',
+          barCloseAt: ts('19:03'),
+          decidedAt: ts('19:03'),
+          intentTerminalOutcome: TerminalOutcome.Expired,
+        },
+      ],
+      orders: [],
+      fills: [],
+      market: { bars: [], quotes: [] },
+    }),
+  )
+  const s = audit.sessions[0]!
+  expect(s.entries[0]).toMatchObject({
+    id: 'e-nvda-expired-retry',
+    filledQuantityAtoms: '0',
+    orderIds: [],
+    skipReason: EntrySkipReason.WindowExpiry,
+  })
+  expect(s.skipAttribution?.byReason[EntrySkipReason.WindowExpiry]).toBe(1)
+  expect(s.skipAttribution?.legs).toEqual([
+    expect.objectContaining({
+      id: 'e-nvda-expired-retry',
+      stage: 'PRE_SUBMIT',
+      reason: EntrySkipReason.WindowExpiry,
+      detail: 'Intent terminated before broker order submission',
+    }),
+  ])
+  expect(s.xenonAttribution?.byPhase.rolling.expiredZeroFillEntries).toBe(1)
 })
