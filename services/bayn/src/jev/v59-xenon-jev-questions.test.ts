@@ -12,6 +12,7 @@ import type { VisualBar } from './chart-evidence'
 import { decodeJevResponse, prepareJevRequest } from './contract'
 import {
   V59_CHOICE_COMPANION_NOULS,
+  V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
   V59_XENON_JEV_MODEL,
   V59_XENON_ORDER_TAGS,
   V59_XENON_QUESTION_NAMES,
@@ -29,6 +30,8 @@ import {
   lintV59XenonJevRequest,
   reverseV59ChoiceOptions,
   shrinkV59ScoreToMicros,
+  v59P2SingleLegSelectionPolicy,
+  v59P2SingleLegSelectionPolicyHash,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,
@@ -913,4 +916,165 @@ test('applyV59BasketHedgePolicy enforces hedge policy when F1 directional orders
   expect(netCappedRes.admittedOrders.map((o) => o.symbol)).toEqual(['NVDA'])
   expect(netCappedRes.admittedOrders[0]?.notionalUsd).toBe(50_000)
   expect(netCappedRes.unhedgedEmitted).toBe(true)
+})
+
+test('v59P2SingleLegSelectionPolicy is shadow-only and keeps active v59 policy hash unchanged', () => {
+  expect(v59P2SingleLegSelectionPolicy).toEqual({
+    schemaVersion: V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
+    mode: 'SHADOW_AND_REPLAY_ONLY',
+    grantsLiveCapitalAuthority: false,
+    baseV59PolicyHash: v59XenonJevPolicyHash,
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+    maximumUnhedgedP2LegsPerWindow: 1,
+    rejectionReason: 'VETO_UNHEDGED_P2_CONCENTRATION',
+  })
+  expect(v59P2SingleLegSelectionPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
+})
+
+test('applyV59BasketHedgePolicy enforces SINGLE_LEG_PER_WINDOW on P2_MID without changing F1/F3/W1B', () => {
+  const p2Orders = [
+    makeOrder('NVDA', 'P2_MID_SEMI', 'LONG', 26_000),
+    makeOrder('SMH', 'P2_MID_SEMI', 'LONG', 26_000),
+    makeOrder('QQQ', 'P2_MID_ETF', 'LONG', 32_000),
+  ]
+  const allAdmitted = {
+    NVDA: makeDecision('NVDA', 'P2_MID_SEMI', 'LONG', true),
+    SMH: makeDecision('SMH', 'P2_MID_SEMI', 'LONG', true),
+    QQQ: makeDecision('QQQ', 'P2_MID_ETF', 'LONG', true),
+  }
+
+  // Regression: default / UNBOUNDED keeps all three correlated P2_MID legs
+  expect(
+    applyV59BasketHedgePolicy({ orders: p2Orders, decisionsBySymbol: allAdmitted }).admittedOrders.map((o) => o.symbol),
+  ).toEqual(['NVDA', 'SMH', 'QQQ'])
+  expect(
+    applyV59BasketHedgePolicy({
+      orders: p2Orders,
+      decisionsBySymbol: allAdmitted,
+      p2ConcentrationPolicy: 'UNBOUNDED',
+    }).admittedOrders.map((o) => o.symbol),
+  ).toEqual(['NVDA', 'SMH', 'QQQ'])
+
+  // SINGLE_LEG_PER_WINDOW admits only first Jev-admitted leg
+  const capped = applyV59BasketHedgePolicy({
+    orders: p2Orders,
+    decisionsBySymbol: allAdmitted,
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+  })
+  expect(capped.admittedOrders.map((o) => o.symbol)).toEqual(['NVDA'])
+  expect(capped.droppedReasons).toEqual({
+    SMH: 'VETO_UNHEDGED_P2_CONCENTRATION',
+    QQQ: 'VETO_UNHEDGED_P2_CONCENTRATION',
+  })
+
+  // Consequential Jev veto: rejecting NVDA promotes SMH and drops QQQ
+  const promoted = applyV59BasketHedgePolicy({
+    orders: p2Orders,
+    decisionsBySymbol: {
+      ...allAdmitted,
+      NVDA: makeDecision('NVDA', 'P2_MID_SEMI', 'LONG', false),
+    },
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+  })
+  expect(promoted.admittedOrders.map((o) => o.symbol)).toEqual(['SMH'])
+  expect(promoted.droppedReasons).toEqual({
+    NVDA: 'RED_FLAG_VETO',
+    QQQ: 'VETO_UNHEDGED_P2_CONCENTRATION',
+  })
+
+  // All legs vetoed -> empty basket
+  const vetoedAll = applyV59BasketHedgePolicy({
+    orders: p2Orders,
+    decisionsBySymbol: {
+      NVDA: makeDecision('NVDA', 'P2_MID_SEMI', 'LONG', false),
+      SMH: makeDecision('SMH', 'P2_MID_SEMI', 'LONG', false),
+      QQQ: makeDecision('QQQ', 'P2_MID_ETF', 'LONG', false),
+    },
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+  })
+  expect(vetoedAll.admittedOrders).toEqual([])
+
+  // Once a P2_MID leg is filled, no additional correlated legs are admitted
+  const filledBlocked = applyV59BasketHedgePolicy({
+    orders: p2Orders,
+    decisionsBySymbol: {
+      SMH: makeDecision('SMH', 'P2_MID_SEMI', 'LONG', true),
+      QQQ: makeDecision('QQQ', 'P2_MID_ETF', 'LONG', true),
+    },
+    reconciledFills: new Set(['NVDA']),
+    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+  })
+  expect(filledBlocked.admittedOrders.map((o) => o.symbol)).toEqual(['NVDA'])
+  expect(filledBlocked.droppedReasons).toEqual({
+    SMH: 'VETO_UNHEDGED_P2_CONCENTRATION',
+    QQQ: 'VETO_UNHEDGED_P2_CONCENTRATION',
+  })
+
+  // F1, F3_W1A, and F3_W1B_ETF remain identical under SINGLE_LEG_PER_WINDOW
+  const f1Orders = [
+    makeOrder('AAPL', 'F1_MEGA_HEDGE', 'SHORT', 30_000),
+    makeOrder('NVDA', 'F1_DIR_SEMI', 'LONG', 30_000),
+    makeOrder('QQQ', 'F1_DIR_ETF', 'LONG', 30_000),
+  ]
+  const f1Decs = {
+    AAPL: makeDecision('AAPL', 'F1_MEGA_HEDGE', 'SHORT', true),
+    NVDA: makeDecision('NVDA', 'F1_DIR_SEMI', 'LONG', true),
+    QQQ: makeDecision('QQQ', 'F1_DIR_ETF', 'LONG', true),
+  }
+  expect(
+    applyV59BasketHedgePolicy({
+      orders: f1Orders,
+      decisionsBySymbol: f1Decs,
+      p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+    }),
+  ).toEqual(
+    applyV59BasketHedgePolicy({
+      orders: f1Orders,
+      decisionsBySymbol: f1Decs,
+      p2ConcentrationPolicy: 'UNBOUNDED',
+    }),
+  )
+
+  const f3Orders = [
+    makeOrder('NVDA', 'F3_W1A_L', 'LONG', 21_000),
+    makeOrder('AMD', 'F3_W1A_L', 'LONG', 21_000),
+    makeOrder('META', 'F3_W1A_S', 'SHORT', 21_000),
+    makeOrder('TSLA', 'F3_W1A_S', 'SHORT', 21_000),
+  ]
+  const f3Decs = {
+    NVDA: makeDecision('NVDA', 'F3_W1A_L', 'LONG', true),
+    AMD: makeDecision('AMD', 'F3_W1A_L', 'LONG', true),
+    META: makeDecision('META', 'F3_W1A_S', 'SHORT', true),
+    TSLA: makeDecision('TSLA', 'F3_W1A_S', 'SHORT', true),
+  }
+  expect(
+    applyV59BasketHedgePolicy({
+      orders: f3Orders,
+      decisionsBySymbol: f3Decs,
+      p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+    }),
+  ).toEqual(
+    applyV59BasketHedgePolicy({
+      orders: f3Orders,
+      decisionsBySymbol: f3Decs,
+      p2ConcentrationPolicy: 'UNBOUNDED',
+    }),
+  )
+
+  const w1bOrders = [makeOrder('QQQ', 'F3_W1B_ETF', 'LONG', 40_000)]
+  const w1bDecs = { QQQ: makeDecision('QQQ', 'F3_W1B_ETF', 'LONG', true) }
+  expect(
+    applyV59BasketHedgePolicy({
+      orders: w1bOrders,
+      decisionsBySymbol: w1bDecs,
+      p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+    }),
+  ).toEqual(
+    applyV59BasketHedgePolicy({
+      orders: w1bOrders,
+      decisionsBySymbol: w1bDecs,
+      p2ConcentrationPolicy: 'UNBOUNDED',
+    }),
+  )
 })
