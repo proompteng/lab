@@ -182,6 +182,19 @@ const XenonJevFilterSummary = Schema.Struct({
   counterfactualConvictionRejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
   basketDropped: Count,
   basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  counterfactualShadow: Schema.optionalKey(
+    Schema.Struct({
+      policyId: Schema.Literal('DISTRIBUTION_GUARD'),
+      policyHash: Sha256Schema,
+      admitted: Count,
+      rejected: Count,
+      rejectionsByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+      basketDropped: Count,
+      basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+      activeAdmittedRejectedByShadow: Count,
+      activeRejectedAdmittedByShadow: Count,
+    }),
+  ),
 })
 const XenonAttributionSummary = Schema.Struct({
   byPhase: Schema.Struct({

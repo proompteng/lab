@@ -1365,4 +1365,46 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(md).toContain('Xenon phase gross: Opening $14.18')
   expect(md).toContain('unhedged opening legs: 1')
   expect(md).toContain('Xenon matched Jev filter: 3 unique (4 raw)')
+
+  // Optional counterfactualShadow rolls up cleanly and renders in markdown
+  const withShadow = {
+    ...audit,
+    sessions: [
+      {
+        ...audit.sessions[0]!,
+        xenonAttribution: {
+          ...audit.sessions[0]!.xenonAttribution!,
+          jevFilter: {
+            ...audit.sessions[0]!.xenonAttribution!.jevFilter!,
+            counterfactualShadow: {
+              policyId: 'DISTRIBUTION_GUARD' as const,
+              policyHash: 'a'.repeat(64),
+              admitted: 2,
+              rejected: 1,
+              rejectionsByReason: { HOSTILE_TAPE_REGIME: 1 },
+              basketDropped: 1,
+              basketDroppedByReason: { VETO_ORPHAN_HEDGE: 1 },
+              activeAdmittedRejectedByShadow: 1,
+              activeRejectedAdmittedByShadow: 0,
+            },
+          },
+        },
+      },
+    ],
+  }
+  const shadowCard = Result.getOrThrow(
+    buildScorecard({ intraday: [withShadow] }, { ...jevScope, strategyProtocol: v59Protocol }),
+  )
+  expect(shadowCard.xenonDiagnostics?.attribution?.jevFilter?.counterfactualShadow).toEqual({
+    policyId: 'DISTRIBUTION_GUARD',
+    policyHash: 'a'.repeat(64),
+    admitted: 2,
+    rejected: 1,
+    basketDropped: 1,
+    activeAdmittedRejectedByShadow: 1,
+    activeRejectedAdmittedByShadow: 0,
+  })
+  expect(renderScorecardMarkdown(shadowCard)).toContain(
+    'counterfactual DISTRIBUTION_GUARD 2 admitted / 1 rejected (1 basket-dropped, 1 newly rejected vs active)',
+  )
 })

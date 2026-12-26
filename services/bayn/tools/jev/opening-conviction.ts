@@ -14,6 +14,7 @@ import {
   openingLegDetail,
   type OpeningUnpricedReason,
 } from './opening-outcomes'
+import { evaluateV59ShadowAdmission, type V59ShadowRejectionReason } from './v59-shadow-admission'
 
 const variants = [
   'baseline',
@@ -23,9 +24,11 @@ const variants = [
   'noCompositeFloor',
   'neitherFloorNorCatalyst',
   'vetoOnly',
+  'distributionGuard',
   'unfiltered',
 ] as const
 type Variant = (typeof variants)[number]
+type ReplayVariant = Exclude<Variant, 'distributionGuard'>
 const scale = Number(policy.scale)
 const tailLimit = Number(policy.bimodalLowerTailP0P1RejectAtLeastMicros)
 
@@ -52,7 +55,7 @@ function compositeGate({ catalystBand, excursionBand, redFlagBand }: Decision, v
   return 'MIDDLE_BAND_UNCERTAIN'
 }
 
-export function replayOpeningGate(base: Decision, variant: Variant, twoPeaks: boolean): Decision {
+export function replayOpeningGate(base: Decision, variant: ReplayVariant, twoPeaks: boolean): Decision {
   if (variant === 'unfiltered') {
     return {
       ...base,
@@ -131,6 +134,13 @@ export const scoreOpeningConviction = (
     if (replay.tier !== base.tier || replay.rejectionReason !== rejectionReason || replay.admitted !== base.admitted)
       throw new Error('Opening gate drift ' + symbol)
     const vetoDecision = replayOpeningGate(base, 'vetoOnly', twoPeaks)
+    const shadowDecision = evaluateV59ShadowAdmission({
+      request,
+      rawResponse: responses.get(requestHash),
+      symbol,
+      tag,
+      side,
+    })
     const role = tag === 'F1_MEGA_HEDGE' ? 'hedge' : tag.startsWith('F1_') ? 'direction' : 'pair'
     const detail = openingLegDetail(order, bars, sessionDate)
     const gate = compositeGate(base, 'baseline')
@@ -152,6 +162,7 @@ export const scoreOpeningConviction = (
       requiredComposite: typeof gate === 'string' ? null : Number(gate.floor) / scale,
       rejectionReason,
       vetoOnlyRejectionReason: vetoDecision.rejectionReason,
+      distributionGuardRejectionReason: shadowDecision.rejectionReason as V59ShadowRejectionReason | null,
       netUsd: detail.ok ? detail.netUsd : null,
       netBps: detail.ok ? detail.netBps : null,
       unpricedReason: (detail.ok ? null : detail.reason) as OpeningUnpricedReason | null,
@@ -159,7 +170,19 @@ export const scoreOpeningConviction = (
     }
   })
   const comparisons = variants.map((variant) => {
-    const adjusted = decisions.map((base, i) => replayOpeningGate(base, variant, legs[i]!.anyTwoPeaks))
+    const adjusted = decisions.map((base, i) => {
+      if (variant === 'distributionGuard') {
+        const leg = legs[i]!
+        const shadowReason = leg.distributionGuardRejectionReason
+        return {
+          ...base,
+          admitted: shadowReason === null,
+          rejectionReason: shadowReason as Decision['rejectionReason'],
+          tier: null,
+        }
+      }
+      return replayOpeningGate(base, variant, legs[i]!.anyTwoPeaks)
+    })
     const basket = {
       orders: pairs.map((p) => p.order),
       decisionsBySymbol: Object.fromEntries(adjusted.map((d) => [d.symbol, d])),

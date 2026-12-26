@@ -42,6 +42,11 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order } from '@/src/jev/xenon-basket'
+import {
+  V59_SHADOW_ADMISSION_POLICY_ID,
+  evaluateV59ShadowAdmission,
+  type V59ShadowAdmissionDecision,
+} from '@/tools/jev/v59-shadow-admission'
 import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from '@/src/jev/xenon-signals'
 import { evaluateShortLiquidityGateV2 } from '@/src/jev/short-liquidity-gate'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
@@ -378,6 +383,11 @@ const extractXenonV59DecisionAudit = (
     string,
     Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
   > = {}
+  const shadowBySymbol = new Map<string, V59ShadowAdmissionDecision | null>()
+  const shadowDecisionsBySymbol: Record<
+    string,
+    Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+  > = {}
   const convictionBySymbol = new Map<string, V59XenonFilterDecision | null>()
 
   for (const order of ordersForBasket) {
@@ -385,7 +395,9 @@ const extractXenonV59DecisionAudit = (
     if (reconciled) {
       if (held !== undefined || filledSet.has(order.symbol)) continue
     } else if (filledSet.has(order.symbol) || held === order.side) {
-      decisionsBySymbol[order.symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
+      const heldPass = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
+      decisionsBySymbol[order.symbol] = heldPass
+      shadowDecisionsBySymbol[order.symbol] = heldPass
       continue
     }
     const plannedCandidate = plan.candidates.find((c) => c.symbol === order.symbol)
@@ -394,12 +406,21 @@ const extractXenonV59DecisionAudit = (
     if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
       activeBySymbol.set(order.symbol, null)
       convictionBySymbol.set(order.symbol, null)
+      shadowBySymbol.set(order.symbol, null)
       continue
     }
     usableBySymbol.add(order.symbol)
+    const jevRequest = inf.handoff.disposition.jevRequest as V59XenonJevRequest
     const activeDecision = evaluateV59XenonJevFilter({
       admission: admissionMode,
-      request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+      request: jevRequest,
+      rawResponse: inf.jev.inference.response,
+      symbol: order.symbol,
+      tag: order.tag,
+      side: order.side,
+    })
+    const shadowDecision = evaluateV59ShadowAdmission({
+      request: jevRequest,
       rawResponse: inf.jev.inference.response,
       symbol: order.symbol,
       tag: order.tag,
@@ -410,15 +431,21 @@ const extractXenonV59DecisionAudit = (
         ? activeDecision
         : evaluateV59XenonJevFilter({
             admission: 'CONVICTION',
-            request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+            request: jevRequest,
             rawResponse: inf.jev.inference.response,
             symbol: order.symbol,
             tag: order.tag,
             side: order.side,
           })
     activeBySymbol.set(order.symbol, activeDecision)
+    shadowBySymbol.set(order.symbol, shadowDecision)
     convictionBySymbol.set(order.symbol, convictionDecision)
     decisionsBySymbol[order.symbol] = activeDecision
+    shadowDecisionsBySymbol[order.symbol] = {
+      admitted: shadowDecision.admitted,
+      rejectionReason: shadowDecision.rejectionReason as V59XenonFilterDecision['rejectionReason'],
+      compositeQualityMicros: shadowDecision.compositeQualityMicros,
+    }
   }
 
   const equityMicros =
@@ -430,16 +457,26 @@ const extractXenonV59DecisionAudit = (
     equityMicros,
     ...(reconciled ? { reconciledFills: filledSet } : {}),
   })
+  const shadowBasketResult = applyV59BasketHedgePolicy({
+    orders: ordersForBasket,
+    decisionsBySymbol: shadowDecisionsBySymbol,
+    mode: 'STRICT_HEDGE_PRESERVING',
+    equityMicros,
+    ...(reconciled ? { reconciledFills: filledSet } : {}),
+  })
 
   const jevEvaluations: AuditJevEvaluation[] = []
   for (const order of ordersForBasket) {
     if (!activeBySymbol.has(order.symbol)) continue
     const active = activeBySymbol.get(order.symbol) ?? null
+    const shadow = shadowBySymbol.get(order.symbol) ?? null
     const conviction = convictionBySymbol.get(order.symbol) ?? null
     const usable = usableBySymbol.has(order.symbol)
     const requestHash = requestHashBySymbol.get(order.symbol)
     const activeAdmitted = active?.admitted ?? false
+    const shadowAdmitted = shadow?.admitted ?? false
     const basketDroppedReason = activeAdmitted ? (basketResult.droppedReasons[order.symbol] ?? null) : null
+    const shadowBasketDroppedReason = shadowAdmitted ? (shadowBasketResult.droppedReasons[order.symbol] ?? null) : null
     jevEvaluations.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}:jev`,
       cycleId,
@@ -455,6 +492,10 @@ const extractXenonV59DecisionAudit = (
       convictionAdmitted: conviction?.admitted ?? false,
       convictionReason: conviction === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : conviction.rejectionReason,
       basketDroppedReason,
+      shadowPolicyId: V59_SHADOW_ADMISSION_POLICY_ID,
+      shadowAdmitted,
+      shadowReason: shadow === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : shadow.rejectionReason,
+      shadowBasketDroppedReason,
       barCloseAt,
       decidedAt: target.decidedAt,
       ...(requestHash === undefined ? {} : { requestHash }),

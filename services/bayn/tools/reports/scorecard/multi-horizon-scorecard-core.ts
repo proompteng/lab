@@ -524,6 +524,13 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
     let jevConvictionAdmitted = 0
     let jevConvictionRejected = 0
     let jevBasketDropped = 0
+    let shadowPolicyId: 'DISTRIBUTION_GUARD' | null = null
+    let shadowPolicyHash: string | null = null
+    let shadowAdmitted = 0
+    let shadowRejected = 0
+    let shadowBasketDropped = 0
+    let activeAdmittedRejectedByShadow = 0
+    let activeRejectedAdmittedByShadow = 0
     for (const audit of attributedAudits) {
       const attr = audit.xenonAttribution!
       unhedgedOpeningLegCount += attr.byPhase.openingBasket.unhedgedOpeningLegs.length
@@ -545,6 +552,15 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
         jevConvictionAdmitted += attr.jevFilter.counterfactualConvictionAdmitted
         jevConvictionRejected += attr.jevFilter.counterfactualConvictionRejected
         jevBasketDropped += attr.jevFilter.basketDropped
+        if (attr.jevFilter.counterfactualShadow !== undefined) {
+          shadowPolicyId = attr.jevFilter.counterfactualShadow.policyId
+          shadowPolicyHash = attr.jevFilter.counterfactualShadow.policyHash
+          shadowAdmitted += attr.jevFilter.counterfactualShadow.admitted
+          shadowRejected += attr.jevFilter.counterfactualShadow.rejected
+          shadowBasketDropped += attr.jevFilter.counterfactualShadow.basketDropped
+          activeAdmittedRejectedByShadow += attr.jevFilter.counterfactualShadow.activeAdmittedRejectedByShadow
+          activeRejectedAdmittedByShadow += attr.jevFilter.counterfactualShadow.activeRejectedAdmittedByShadow
+        }
       }
       for (const row of audit.bySymbol) {
         if (row.fills === 0) continue
@@ -597,6 +613,19 @@ const summarizeXenonDiagnostics = (audits: readonly AuditSession[]) => {
             counterfactualConvictionAdmitted: jevConvictionAdmitted,
             counterfactualConvictionRejected: jevConvictionRejected,
             basketDropped: jevBasketDropped,
+            ...(shadowPolicyId !== null && shadowPolicyHash !== null
+              ? {
+                  counterfactualShadow: {
+                    policyId: shadowPolicyId,
+                    policyHash: shadowPolicyHash,
+                    admitted: shadowAdmitted,
+                    rejected: shadowRejected,
+                    basketDropped: shadowBasketDropped,
+                    activeAdmittedRejectedByShadow,
+                    activeRejectedAdmittedByShadow,
+                  },
+                }
+              : {}),
           }
         : null,
     }
@@ -967,7 +996,11 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
                 ...(scorecard.xenonDiagnostics.attribution.jevFilter === null
                   ? []
                   : [
-                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}.`,
+                      `- Xenon matched Jev filter: ${scorecard.xenonDiagnostics.attribution.jevFilter.uniqueEvaluations} unique (${scorecard.xenonDiagnostics.attribution.jevFilter.rawEvaluations} raw), ${scorecard.xenonDiagnostics.attribution.jevFilter.usableAnswers} usable / ${scorecard.xenonDiagnostics.attribution.jevFilter.unusableAnswers} unusable, active ${scorecard.xenonDiagnostics.attribution.jevFilter.activeAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.activeRejected} rejected, counterfactual CONVICTION ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionAdmitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualConvictionRejected} rejected, basket-dropped ${scorecard.xenonDiagnostics.attribution.jevFilter.basketDropped}${
+                        scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow === undefined
+                          ? ''
+                          : `, counterfactual ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow.policyId} ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow.admitted} admitted / ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow.rejected} rejected (${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow.basketDropped} basket-dropped, ${scorecard.xenonDiagnostics.attribution.jevFilter.counterfactualShadow.activeAdmittedRejectedByShadow} newly rejected vs active)`
+                      }.`,
                     ]),
               ]),
         ]

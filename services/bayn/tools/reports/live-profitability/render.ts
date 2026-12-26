@@ -131,10 +131,15 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                   ? ''
                   : ` (${cancellations.bySymbol.map((r) => `${r.symbol}: ${r.filled}/${r.submitted} filled, ${r.canceledZeroFill} canceled`).join('; ')})`
               }`
+              const cs = jevFilter?.counterfactualShadow
+              const shadowText =
+                cs === undefined
+                  ? ''
+                  : `; counterfactual ${cs.policyId}: ${cs.admitted} admitted / ${cs.rejected} rejected (${cs.basketDropped} basket-dropped, ${cs.activeAdmittedRejectedByShadow} newly rejected vs active)`
               const jevText =
                 jevFilter === null
                   ? 'no Jev evaluations recorded'
-                  : `${jevFilter.uniqueEvaluations} unique (${jevFilter.rawEvaluations} raw), ${jevFilter.usableAnswers} usable / ${jevFilter.unusableAnswers} unusable; active ${jevFilter.activePolicy}: ${jevFilter.activeAdmitted} admitted / ${jevFilter.activeRejected} rejected; counterfactual CONVICTION: ${jevFilter.counterfactualConvictionAdmitted} admitted / ${jevFilter.counterfactualConvictionRejected} rejected; basket-hedge dropped: ${jevFilter.basketDropped}`
+                  : `${jevFilter.uniqueEvaluations} unique (${jevFilter.rawEvaluations} raw), ${jevFilter.usableAnswers} usable / ${jevFilter.unusableAnswers} unusable; active ${jevFilter.activePolicy}: ${jevFilter.activeAdmitted} admitted / ${jevFilter.activeRejected} rejected; counterfactual CONVICTION: ${jevFilter.counterfactualConvictionAdmitted} admitted / ${jevFilter.counterfactualConvictionRejected} rejected; basket-hedge dropped: ${jevFilter.basketDropped}${shadowText}`
               return [
                 '',
                 '### Xenon Matched-Decision Attribution',

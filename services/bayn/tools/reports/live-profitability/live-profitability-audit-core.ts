@@ -18,6 +18,7 @@ import {
   type AuditOrder as Order,
   type XenonEntryTag,
 } from '@/tools/reports/live-profitability/evidence'
+import { V59_SHADOW_ADMISSION_POLICY_ID, v59ShadowAdmissionPolicyHash } from '@/tools/jev/v59-shadow-admission'
 
 const priceScale = 1_000_000_000n
 const promotionBps = 2.5
@@ -1068,6 +1069,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const activeRejectionsByReason = new Map<string, number>()
       const counterfactualConvictionRejectionsByReason = new Map<string, number>()
       const basketDroppedByReason = new Map<string, number>()
+      const shadowRejectionsByReason = new Map<string, number>()
+      const shadowBasketDroppedByReason = new Map<string, number>()
       let usableAnswers = 0
       let unusableAnswers = 0
       let activeAdmitted = 0
@@ -1075,6 +1078,12 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       let counterfactualConvictionAdmitted = 0
       let counterfactualConvictionRejected = 0
       let basketDropped = 0
+      let hasShadow = false
+      let shadowAdmitted = 0
+      let shadowRejected = 0
+      let shadowBasketDropped = 0
+      let activeAdmittedRejectedByShadow = 0
+      let activeRejectedAdmittedByShadow = 0
       for (const row of uniqueRows) {
         byDecisionStatus[row.decisionStatus] += 1
         byPhase[xenonPhaseForTag(row.xenonTag)] += 1
@@ -1103,6 +1112,25 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
             (basketDroppedByReason.get(row.basketDroppedReason) ?? 0) + 1,
           )
         }
+        if (row.shadowPolicyId !== undefined) {
+          hasShadow = true
+          const isShadowAdmitted = row.shadowAdmitted === true
+          if (isShadowAdmitted) shadowAdmitted += 1
+          else {
+            shadowRejected += 1
+            const r = row.shadowReason ?? 'UNKNOWN'
+            shadowRejectionsByReason.set(r, (shadowRejectionsByReason.get(r) ?? 0) + 1)
+          }
+          if (row.shadowBasketDroppedReason !== undefined && row.shadowBasketDroppedReason !== null) {
+            shadowBasketDropped += 1
+            shadowBasketDroppedByReason.set(
+              row.shadowBasketDroppedReason,
+              (shadowBasketDroppedByReason.get(row.shadowBasketDroppedReason) ?? 0) + 1,
+            )
+          }
+          if (row.activeAdmitted && !isShadowAdmitted) activeAdmittedRejectedByShadow += 1
+          if (!row.activeAdmitted && isShadowAdmitted) activeRejectedAdmittedByShadow += 1
+        }
       }
       const sortedRecord = (map: Map<string, number>) =>
         Object.fromEntries([...map.entries()].toSorted(([a], [b]) => byKey(a, b)))
@@ -1122,6 +1150,21 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         counterfactualConvictionRejectionsByReason: sortedRecord(counterfactualConvictionRejectionsByReason),
         basketDropped,
         basketDroppedByReason: sortedRecord(basketDroppedByReason),
+        ...(hasShadow
+          ? {
+              counterfactualShadow: {
+                policyId: V59_SHADOW_ADMISSION_POLICY_ID,
+                policyHash: v59ShadowAdmissionPolicyHash,
+                admitted: shadowAdmitted,
+                rejected: shadowRejected,
+                rejectionsByReason: sortedRecord(shadowRejectionsByReason),
+                basketDropped: shadowBasketDropped,
+                basketDroppedByReason: sortedRecord(shadowBasketDroppedByReason),
+                activeAdmittedRejectedByShadow,
+                activeRejectedAdmittedByShadow,
+              },
+            }
+          : {}),
       }
     }
 

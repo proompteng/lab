@@ -921,6 +921,21 @@ test('extracts JEV_V59 jevEvaluations and classifies JEV_VETO and BASKET_UNPAIRE
     ),
   ).toBe(true)
   expect(s.jevEvaluations?.some((e) => e.usable && e.activeAdmitted && e.basketDroppedReason !== null)).toBe(true)
+  expect(
+    s.jevEvaluations?.every((e) => e.shadowPolicyId === 'DISTRIBUTION_GUARD' && typeof e.shadowAdmitted === 'boolean'),
+  ).toBe(true)
+  expect(
+    s.jevEvaluations?.some(
+      (e) =>
+        e.usable &&
+        e.shadowAdmitted === false &&
+        e.shadowReason === 'RED_FLAG_VETO' &&
+        e.shadowBasketDroppedReason === null,
+    ),
+  ).toBe(true)
+  expect(
+    s.jevEvaluations?.some((e) => e.usable && e.shadowAdmitted === true && e.shadowBasketDroppedReason !== null),
+  ).toBe(true)
   const skipReasons = new Set((s.skippedEntries ?? []).map((sk) => sk.reason))
   expect(
     skipReasons.has(

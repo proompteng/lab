@@ -187,8 +187,10 @@ test('summarizeOpeningConviction separates eligible vs admitted legs, gap-throug
   const scored = scoreOpeningConviction(session, pairs, 'candidate', responses)
   const summary = summarizeOpeningConviction([scored])
   const vetoVariant = summary.variants.find((v) => v.variant === 'vetoOnly')!
+  const shadowVariant = summary.variants.find((v) => v.variant === 'distributionGuard')!
   const unfilteredVariant = summary.variants.find((v) => v.variant === 'unfiltered')!
   expect(vetoVariant.eligibleLegs).toBe(pairs.length - 1)
+  expect(shadowVariant.eligibleLegs).toBe(pairs.length - 1)
   expect(unfilteredVariant.eligibleLegs).toBe(pairs.length)
   expect(unfilteredVariant.admittedLegs).toBeGreaterThan(0)
   expect(unfilteredVariant.markedOnly?.topSymbol).not.toBeNull()

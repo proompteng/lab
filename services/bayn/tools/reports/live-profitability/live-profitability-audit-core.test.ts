@@ -1911,3 +1911,90 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   expect(md).toContain('counterfactual CONVICTION: 3 admitted / 14 rejected')
   expect(md).toContain('symbol/tag/phase rows exclude unallocated posted/pending fees')
 })
+
+test('aggregates optional counterfactualShadow fields without affecting legacy sessions', () => {
+  const dec24 = '2026-12-24'
+  const ts = (hhmm: string) => `${dec24}T${hhmm}:00.000Z`
+  const shadowSession: Session = {
+    ...session,
+    date: dec24,
+    dayStartAt: ts('05:00'),
+    asOf: '2026-12-25T01:06:00.000Z',
+    calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+    reconciliation: {
+      at: '2026-12-25T01:05:00.000Z',
+      positionsAt: '2026-12-25T01:04:00.000Z',
+      exact: true,
+      coversActivity: true,
+      positionCount: 0,
+      positions: [],
+    },
+    entries: [],
+    orders: [],
+    fills: [],
+    jevEvaluations: [
+      {
+        id: 'jev-s1',
+        cycleId: 'cyc-s1',
+        decisionHash: 'dh-s1',
+        decisionStatus: 'NO_TRADE',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        xenonTag: 'F1_DIR_SEMI',
+        admissionMode: 'VETO_ONLY',
+        usable: true,
+        activeAdmitted: true,
+        activeReason: null,
+        convictionAdmitted: false,
+        convictionReason: 'BOTH_CORE_UNCERTAIN',
+        basketDroppedReason: null,
+        shadowPolicyId: 'DISTRIBUTION_GUARD',
+        shadowAdmitted: false,
+        shadowReason: 'HOSTILE_VWAP_POSTURE',
+        shadowBasketDroppedReason: null,
+        barCloseAt: ts('14:32'),
+        decidedAt: ts('14:32'),
+        requestHash: 'rh-s1',
+      },
+      {
+        id: 'jev-s2',
+        cycleId: 'cyc-s1',
+        decisionHash: 'dh-s1',
+        decisionStatus: 'NO_TRADE',
+        symbol: 'AAPL',
+        side: OrderSide.Sell,
+        xenonTag: 'F1_MEGA_HEDGE',
+        admissionMode: 'VETO_ONLY',
+        usable: true,
+        activeAdmitted: true,
+        activeReason: null,
+        convictionAdmitted: false,
+        convictionReason: 'BOTH_CORE_UNCERTAIN',
+        basketDroppedReason: null,
+        shadowPolicyId: 'DISTRIBUTION_GUARD',
+        shadowAdmitted: true,
+        shadowReason: null,
+        shadowBasketDroppedReason: 'VETO_ORPHAN_HEDGE',
+        barCloseAt: ts('14:32'),
+        decidedAt: ts('14:32'),
+        requestHash: 'rh-s2',
+      },
+    ],
+  }
+  const audit = analyzeProfitability(wrap(shadowSession))
+  const s = audit.sessions[0]!
+  expect(s.xenonAttribution?.jevFilter?.counterfactualShadow).toMatchObject({
+    policyId: 'DISTRIBUTION_GUARD',
+    admitted: 1,
+    rejected: 1,
+    rejectionsByReason: { HOSTILE_VWAP_POSTURE: 1 },
+    basketDropped: 1,
+    basketDroppedByReason: { VETO_ORPHAN_HEDGE: 1 },
+    activeAdmittedRejectedByShadow: 1,
+    activeRejectedAdmittedByShadow: 0,
+  })
+  const md = renderAuditMarkdown(audit)
+  expect(md).toContain(
+    'counterfactual DISTRIBUTION_GUARD: 1 admitted / 1 rejected (1 basket-dropped, 1 newly rejected vs active)',
+  )
+})

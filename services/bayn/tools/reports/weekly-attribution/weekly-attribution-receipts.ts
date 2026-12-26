@@ -150,6 +150,17 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
           counterfactualConvictionAdmitted: Count,
           counterfactualConvictionRejected: Count,
           basketDropped: Count,
+          counterfactualShadow: Schema.optionalKey(
+            Schema.Struct({
+              policyId: Schema.Literal('DISTRIBUTION_GUARD'),
+              policyHash: Sha256Schema,
+              admitted: Count,
+              rejected: Count,
+              basketDropped: Count,
+              activeAdmittedRejectedByShadow: Count,
+              activeRejectedAdmittedByShadow: Count,
+            }),
+          ),
         }),
       ),
     }),
