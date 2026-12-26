@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +26,7 @@ from bayn_research.jev.passive_entry_queue import (
     compute_arrival_bucket_ms,
     evaluate_adverse_selection_cohort,
     evaluate_undisplaced_matched_comparison,
+    load_jev_request_counts_by_date,
     replay_passive_queue_portfolio,
     simulate_entry_execution,
 )
@@ -1145,11 +1149,14 @@ def test_default_flags_preserve_exact_baseline_behavior() -> None:
     cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B")
     env = PortfolioEnvelopeConfig()
     assert cfg.wait_for_tight_quote is False
+    assert cfg.max_entry_drift_bps is None
+    assert cfg.reject_entry_past_target is False
     assert env.early_inflection_setup_noul_ceiling is None
     assert env.borrow_bps_per_short_entry == 0.0
     assert env.request_cost_usd == 0.0
     assert env.max_symbol_usd_override is None
     assert env.risk_budget_bps_override is None
+    assert env.allow_intraday_profit_reuse is True
 
 
 def test_wait_for_tight_quote_uses_portfolio_stop_floor_on_recovery() -> None:
@@ -1194,3 +1201,492 @@ def test_wait_for_tight_quote_uses_portfolio_stop_floor_on_recovery() -> None:
     )
     assert s_50.filled_orders == 0
     assert s_15.filled_orders == 1
+
+
+@dataclass(frozen=True)
+class _UnboundCapTestEnv(PortfolioEnvelopeConfig):
+    """Test helper allowing fund_room to bind directly without net/gross/sym caps interfering."""
+
+    _bp_mult: float | None = None
+    _max_open_risk_bps: float = 5000.0
+    _risk_budget_bps: float = 2500.0
+
+    def limits(self) -> tuple[float, float, float, float, float, float | None]:
+        eq = self.starting_equity_usd
+        mult = self._bp_mult if self._bp_mult is not None else 1.0
+        return (
+            eq * 2.0 * mult,
+            eq * 2.0 * mult,
+            eq * 2.0 * mult,
+            self._max_open_risk_bps,
+            self._risk_budget_bps,
+            self._bp_mult,
+        )
+
+
+def test_keep_decision_res_clamps_to_shrunk_cash_collateral_and_risk() -> None:
+    eq0 = 100_000.0
+    # 1) 1x cash overspend repro (mirrors payproof): short A gaps to $300.02 inside B's arrival window.
+    p_a = replace(_prop("A", symbol="AAPL", direction=-1, entry_px=100.0, stop_px=105.0, target_px=80.0), cluster="C1")
+    p_b = replace(_prop("B", symbol="MSFT", direction=1, entry_px=100.0, stop_px=80.0, target_px=140.0), cluster="C2")
+    p_a = replace(p_a, prior_bar_volume=100_000.0)
+    p_b = replace(p_b, prior_bar_volume=100_000.0)
+    ev_a = BASE_MS - 4_000  # arr=BASE_MS, obs=BASE_MS+5s
+    ev_b = BASE_MS + 6_000  # arr=BASE_MS+10s, obs=BASE_MS+15s
+    quotes = {
+        ("AAPL", TEST_DATE): {
+            BASE_MS: _qb(BASE_MS, 100.00, 100.02, bsz=10_000, asz=10_000),
+            BASE_MS + 5_000: _qb(BASE_MS + 5_000, 300.00, 300.02, bsz=10_000, asz=10_000),
+        },
+        ("MSFT", TEST_DATE): {
+            # Missing arrival quote at BASE_MS+10s; recovers tight quote at BASE_MS+15s.
+            BASE_MS + 15_000: _qb(BASE_MS + 15_000, 99.98, 100.00, bsz=10_000, asz=10_000),
+        },
+    }
+    bars = {
+        ("AAPL", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    cfg = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0, wait_for_tight_quote=True
+    )
+    env_1x = _UnboundCapTestEnv(starting_equity_usd=eq0, use_breadth_flip_exit=False, hard_halt_drawdown_bps=5000.0)
+    s_1x = replay_passive_queue_portfolio(
+        "clamp_1x",
+        [TEST_DATE],
+        {TEST_DATE: [(ev_a, p_a, 0.02), (ev_b, p_b, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_1x,
+    )
+    # A fills 100 sh, loses ~$20,002 -> remaining cash ~$79,998 -> B clamped from 850 sh to 799 sh.
+    assert s_1x.filled_shares_total == 100 + 799
+
+    # 2) 4x Reg-T loss shrink: cap_base drops from $400k (minus $15k col = $385k) to ~$319,992.
+    env_4x = _UnboundCapTestEnv(
+        starting_equity_usd=eq0,
+        use_breadth_flip_exit=False,
+        hard_halt_drawdown_bps=5000.0,
+        _bp_mult=4.0,
+        _max_open_risk_bps=10_000.0,
+        _risk_budget_bps=10_000.0,
+    )
+    s_4x = replay_passive_queue_portfolio(
+        "clamp_4x",
+        [TEST_DATE],
+        {TEST_DATE: [(ev_a, p_a, 0.005), (ev_b, p_b, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_4x,
+    )
+    # A fills 100 sh @ $100 (risk $500 = 0.005 * 100k), loses ~$20,002 -> cap_base = ~$319,992 -> B <= 3199 sh.
+    assert s_4x.filled_shares_total == 100 + 3199
+
+    # 3) Clamping under realized loss applies to delayed IOC even when recovery quote has a different spread.
+    # Also verify under 1x cash when Order B has a WIDE (not missing) arrival quote that recovers at +5s.
+    quotes_wide = {
+        ("AAPL", TEST_DATE): quotes[("AAPL", TEST_DATE)],
+        ("MSFT", TEST_DATE): {
+            BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.50, 100.50, bsz=10_000, asz=10_000),  # 100bp wide
+            BASE_MS + 15_000: _qb(BASE_MS + 15_000, 99.98, 100.00, bsz=10_000, asz=10_000),
+        },
+    }
+    s_wide = replay_passive_queue_portfolio(
+        "clamp_1x_wide",
+        [TEST_DATE],
+        {TEST_DATE: [(ev_a, p_a, 0.02), (ev_b, p_b, 1.0)]},
+        quotes_wide,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_1x,
+    )
+    assert s_wide.filled_shares_total == 100 + 799
+
+
+def test_entry_drift_collar_and_past_target_guard_matched_across_wtq_and_nowtq() -> None:
+    arr_ms = BASE_MS
+    # Long: +26bp adverse chase (100.26 vs proxy 100.0) and quote past target (100.50 vs 100.40).
+    q_long_drift = {
+        arr_ms: _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.24, 100.26, bsz=1000, asz=1000),
+    }
+    q_long_tgt = {
+        arr_ms: _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.48, 100.50, bsz=1000, asz=1000),
+    }
+    q_long_ok = {
+        arr_ms: _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.08, 100.10, bsz=1000, asz=1000),
+    }
+    # Short: -26bp adverse chase (99.74 vs proxy 100.0) and quote past target (99.50 vs 99.60).
+    q_short_drift = {
+        arr_ms: _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 99.74, 99.76, bsz=1000, asz=1000),
+    }
+    q_short_tgt = {
+        arr_ms: _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 99.50, 99.52, bsz=1000, asz=1000),
+    }
+
+    for wtq in (True, False):
+        cfg = PassiveEntryConfig(
+            mode="IOC_MULTISLICE_12B", extra_aggressive_slip_bps=0.0, wait_for_tight_quote=wtq, max_entry_drift_bps=25.0
+        )
+        # Direct checks for both WTQ and NOWTQ on tight arrivals when NOWTQ, wide arrivals when WTQ.
+        if wtq:
+            assert (
+                simulate_entry_execution(
+                    1, 100, 99.0, arr_ms, q_long_drift, {}, cfg, entry_proxy_usd=100.0
+                ).filled_shares
+                == 0
+            )
+            assert (
+                simulate_entry_execution(
+                    1, 100, 99.0, arr_ms, q_long_tgt, {}, cfg, entry_proxy_usd=100.0, target_price_usd=100.40
+                ).filled_shares
+                == 0
+            )
+            assert (
+                simulate_entry_execution(
+                    1, 100, 99.0, arr_ms, q_long_ok, {}, cfg, entry_proxy_usd=100.0, target_price_usd=100.40
+                ).filled_shares
+                == 100
+            )
+            assert (
+                simulate_entry_execution(
+                    -1, 100, 101.0, arr_ms, q_short_drift, {}, cfg, entry_proxy_usd=100.0
+                ).filled_shares
+                == 0
+            )
+            assert (
+                simulate_entry_execution(
+                    -1, 100, 101.0, arr_ms, q_short_tgt, {}, cfg, entry_proxy_usd=100.0, target_price_usd=99.60
+                ).filled_shares
+                == 0
+            )
+        else:
+            q_tight_drift = {arr_ms: _qb(arr_ms, 100.24, 100.26, bsz=1000, asz=1000)}
+            # Within +25bp collar (+20bp), yet past target 100.15 -> triggers ARRIVAL_PAST_TARGET.
+            q_tight_tgt = {arr_ms: _qb(arr_ms, 100.18, 100.20, bsz=1000, asz=1000)}
+            r_d = simulate_entry_execution(1, 100, 99.0, arr_ms, q_tight_drift, {}, cfg, entry_proxy_usd=100.0)
+            r_t = simulate_entry_execution(
+                1, 100, 99.0, arr_ms, q_tight_tgt, {}, cfg, entry_proxy_usd=100.0, target_price_usd=100.15
+            )
+            assert r_d.filled_shares == 0 and r_d.arrival_rejected_reason == "ARRIVAL_DRIFT_EXCEEDS_CAP"
+            assert r_t.filled_shares == 0 and r_t.arrival_rejected_reason == "ARRIVAL_PAST_TARGET"
+
+            # Follow-up IOC slice past collar or past target is also skipped on NOWTQ.
+            q_follow = {
+                arr_ms: _qb(arr_ms, 99.98, 100.00, bsz=40, asz=40),
+                arr_ms + 5_000: _qb(arr_ms + 5_000, 100.24, 100.26, bsz=100, asz=100),  # +26bp > 25bp
+                arr_ms + 10_000: _qb(arr_ms + 10_000, 100.40, 100.42, bsz=100, asz=100),  # past 100.40 target
+                arr_ms + 15_000: _qb(arr_ms + 15_000, 100.08, 100.10, bsz=100, asz=100),  # allowed
+            }
+            r_f = simulate_entry_execution(
+                1, 100, 99.0, arr_ms, q_follow, {}, cfg, entry_proxy_usd=100.0, target_price_usd=100.40
+            )
+            assert r_f.filled_shares == 100
+            assert r_f.last_fill_ms == arr_ms + 20_000
+
+    # Portfolio-level checks: matched constraints reject out-of-collar & past-target on both WTQ and NOWTQ.
+    p_chase = _prop("chase", entry_px=100.0, stop_px=99.0, target_px=101.0)
+    p_past = _prop("past", entry_px=100.0, stop_px=99.0, target_px=100.20)
+    q_chase = {("NVDA", TEST_DATE): {arr_ms: _qb(arr_ms, 100.24, 100.26, bsz=1000, asz=1000)}}
+    q_past = {("NVDA", TEST_DATE): {arr_ms: _qb(arr_ms, 100.20, 100.22, bsz=1000, asz=1000)}}
+    bars = {("NVDA", TEST_DATE): _bars_from(30, 385, 100.0)}
+    env = PortfolioEnvelopeConfig(use_breadth_flip_exit=False)
+
+    for wtq in (True, False):
+        cfg_p = PassiveEntryConfig(
+            mode="IOC_MULTISLICE_12B",
+            extra_aggressive_slip_bps=0.0,
+            wait_for_tight_quote=wtq,
+            max_entry_drift_bps=25.0,
+            reject_entry_past_target=True,
+        )
+        s_ch = replay_passive_queue_portfolio(
+            "ch",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p_chase, 1.0)]},
+            q_chase,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg_p,
+            env,
+        )
+        s_pa = replay_passive_queue_portfolio(
+            "pa",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p_past, 1.0)]},
+            q_past,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg_p,
+            env,
+        )
+        assert s_ch.filled_orders == 0
+        assert s_pa.filled_orders == 0
+
+    # Kwarg override matches PassiveEntryConfig.max_entry_drift_bps.
+    cfg_nokw = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", wait_for_tight_quote=True)
+    s_kw = replay_passive_queue_portfolio(
+        "kw",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p_chase, 1.0)]},
+        q_chase,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg_nokw,
+        env,
+        max_entry_drift_bps=25.0,
+    )
+    assert s_kw.filled_orders == 0
+    # WTQ enforces past-target guard even when reject_entry_past_target=False.
+    s_wtq_tgt = replay_passive_queue_portfolio(
+        "wtq_tgt",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p_past, 1.0)]},
+        q_past,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg_nokw,
+        env,
+    )
+    assert s_wtq_tgt.filled_orders == 0
+
+
+@pytest.mark.parametrize("bad_kind", ["missing", "wide", "zero_size", "out_of_collar"])
+def test_bad_arrival_quote_aborts_on_arrival_bucket_trade_stop_breach(bad_kind: str) -> None:
+    arr_ms = BASE_MS
+    quotes: dict[int, QuoteBar] = {
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 99.98, 100.00, bsz=1000, asz=1000),
+    }
+    if bad_kind == "wide":
+        quotes[arr_ms] = _qb(arr_ms, 99.50, 100.50, bsz=1000, asz=1000)
+    elif bad_kind == "zero_size":
+        quotes[arr_ms] = _qb(arr_ms, 99.98, 100.00, bsz=1000, asz=0)
+    elif bad_kind == "out_of_collar":
+        quotes[arr_ms] = _qb(arr_ms, 100.28, 100.30, bsz=1000, asz=1000)
+    trades = {arr_ms: _tb(arr_ms, 99.50, 100.00, 98.50, 99.50, 500)}
+    cfg = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B",
+        extra_aggressive_slip_bps=0.0,
+        wait_for_tight_quote=True,
+        max_entry_drift_bps=25.0,
+    )
+    res = simulate_entry_execution(1, 100, 99.0, arr_ms, quotes, trades, cfg, entry_proxy_usd=100.0)
+    assert res.filled_shares == 0
+    assert res.stop_invalidated_while_waiting is True
+    assert res.arrival_rejected_reason == "STOP_BREACHED_WAITING_QUOTE"
+    assert res.working_end_ms == arr_ms + 5_000
+
+    # Portfolio replay also aborts on arrival-bucket trade stop breach and frees the slot for a later candidate.
+    p1 = _prop("bad1", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=102.0)
+    p2 = replace(_prop("ok2", symbol="AAPL", entry_px=100.0, stop_px=99.0, target_px=102.0), cluster="TECH")
+    port_quotes = {
+        ("NVDA", TEST_DATE): quotes,
+        ("AAPL", TEST_DATE): {arr_ms + 10_000: _qb(arr_ms + 10_000, 99.98, 100.00, bsz=1000, asz=1000)},
+    }
+    port_trades = {("NVDA", TEST_DATE): trades}
+    bars = {("NVDA", TEST_DATE): _bars_from(30, 385, 100.0), ("AAPL", TEST_DATE): _bars_from(30, 385, 100.0)}
+    s = replay_passive_queue_portfolio(
+        f"bad_{bad_kind}",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p1, 1.0), (BASE_MS + 6_000, p2, 1.0)]},
+        port_quotes,
+        port_trades,
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        PortfolioEnvelopeConfig(max_concurrent_positions=1, use_breadth_flip_exit=False),
+    )
+    assert s.fill_attempts == 1
+    assert s.filled_orders == 1
+
+
+def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> None:
+    idle_date = "2026-11-27"
+    dates = [TEST_DATE, idle_date]
+    env = PortfolioEnvelopeConfig(request_cost_usd=0.001)
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH")
+
+    with pytest.raises(ValueError, match="required"):
+        replay_passive_queue_portfolio("none", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date=None)
+
+    with pytest.raises(ValueError, match="missing"):
+        replay_passive_queue_portfolio(
+            "miss_idle", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: 10}
+        )
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        replay_passive_queue_portfolio(
+            "neg", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: -1, idle_date: 0}
+        )
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        replay_passive_queue_portfolio(
+            "bool", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: True, idle_date: 0}
+        )
+
+    s = replay_passive_queue_portfolio(
+        "ok", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: 10, idle_date: 0}
+    )
+    assert s.daily_pnls == pytest.approx([-0.01, 0.0])
+
+
+def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposals(tmp_path: Path) -> None:
+    hdr = "request_id\tsymbol\tobserved_at\tjev_completed_at\tjev_status\tproposals_json\n"
+    multi_props = json.dumps([{"proposalId": "p1"}, {"proposalId": "p2"}, {"proposalId": "p3"}])
+    rows = [
+        # 1 request_id with 3 proposals -> counts as 1 unique request_id.
+        f"req1\tNVDA\t2026-11-18T15:00:00Z\t2026-11-18T15:00:01Z\tRECEIVED\t{multi_props}\n",
+        # Duplicate request_id row -> still 1.
+        f"req1\tNVDA\t2026-11-18T15:00:00Z\t2026-11-18T15:00:01Z\tRECEIVED\t{multi_props}\n",
+        # FAILED row on same date -> included when received_only=False, excluded when True.
+        "req2\tAAPL\t2026-11-18T15:05:00Z\t\tFAILED\t[]\n",
+        # Non-V54 symbol -> excluded when symbols filter is passed.
+        "req3\tETH/USD\t2026-11-18T15:10:00Z\t2026-11-18T15:10:01Z\tRECEIVED\t[]\n",
+        # UTC midnight+30m falls on 2026-11-17 in America/New_York!
+        "req4\tNVDA\t2026-11-18T00:30:00Z\t2026-11-18T00:30:01Z\tRECEIVED\t[]\n",
+    ]
+    tsv_path = tmp_path / "receipts.tsv"
+    tsv_path.write_text(hdr + "".join(rows), encoding="utf-8")
+    gz_path = tmp_path / "receipts.tsv.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+        fh.write(hdr + "".join(rows))
+
+    dates = ["2026-11-17", "2026-11-18", "2026-11-27"]
+    for path in (tsv_path, gz_path):
+        assert load_jev_request_counts_by_date(path, dates) == {"2026-11-17": 1, "2026-11-18": 3, "2026-11-27": 0}
+        assert load_jev_request_counts_by_date(path, dates, symbols={"NVDA", "AAPL"}) == {
+            "2026-11-17": 1,
+            "2026-11-18": 2,
+            "2026-11-27": 0,
+        }
+        assert load_jev_request_counts_by_date(path, dates, symbols={"NVDA", "AAPL"}, received_only=True) == {
+            "2026-11-17": 1,
+            "2026-11-18": 1,
+            "2026-11-27": 0,
+        }
+
+    bad_path = tmp_path / "bad_receipts.tsv"
+    bad_path.write_text(hdr + "\tNVDA\t2026-11-18T15:00:00Z\t\tRECEIVED\t[]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing request_id"):
+        load_jev_request_counts_by_date(bad_path, ["2026-11-18"])
+
+
+def test_allow_intraday_profit_reuse_blocks_unsettled_gains_but_applies_losses() -> None:
+    eq0 = 100_000.0
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    # Trade 1 at m=30 (BASE_MS): 100 sh @ $100, target $200 hits in m=31 (strictly through $201) -> +$10,000.
+    p_win = replace(
+        _prop("W1", symbol="AAPL", direction=1, entry_px=100.0, stop_px=90.0, target_px=200.0, entry_min=31),
+        cluster="C1",
+        prior_bar_volume=100_000.0,
+    )
+    p_loss = replace(
+        _prop("L1", symbol="AAPL", direction=1, entry_px=100.0, stop_px=90.0, target_px=200.0, entry_min=31),
+        cluster="C1",
+        prior_bar_volume=100_000.0,
+    )
+    # Trade 2 at m=33 (BASE_MS + 180s): long $100 stock, stop $90, tries to deploy all cash.
+    p2 = replace(
+        _prop("T2", symbol="MSFT", direction=1, entry_px=100.0, stop_px=90.0, target_px=150.0, entry_min=34),
+        cluster="C2",
+        prior_bar_volume=100_000.0,
+    )
+    ev1 = BASE_MS - 1_000
+    ev2 = BASE_MS + 180_000 - 1_000
+    quotes = {
+        ("AAPL", TEST_DATE): {BASE_MS: _qb(BASE_MS, 99.98, 100.00, bsz=10_000, asz=10_000)},
+        ("MSFT", TEST_DATE): {BASE_MS + 180_000: _qb(BASE_MS + 180_000, 99.98, 100.00, bsz=10_000, asz=10_000)},
+    }
+    win_bars = {
+        ("AAPL", TEST_DATE): {
+            **_bars_from(30, 385, 100.0),
+            # 1.5x ext_tgt = 100 + 100*1.5 = 250 -> set target_extension_multiplier=1.0 so ext_tgt=200.
+            31: MinuteBar(100.0, 205.0, 100.0, 202.0, 10_000.0, 190.0),
+        },
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    loss_bars = {
+        ("AAPL", TEST_DATE): {
+            **_bars_from(30, 385, 100.0),
+            31: MinuteBar(100.0, 100.0, 89.0, 90.0, 10_000.0, 95.0),
+        },
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    env_reuse = _UnboundCapTestEnv(
+        starting_equity_usd=eq0,
+        use_breadth_flip_exit=False,
+        target_extension_multiplier=1.0,
+        hard_halt_drawdown_bps=5000.0,
+        allow_intraday_profit_reuse=True,
+        _max_open_risk_bps=5000.0,
+        _risk_budget_bps=2500.0,
+    )
+    env_noreuse = replace(env_reuse, allow_intraday_profit_reuse=False)
+
+    # Profit case: reuse spends ~$109,999 (1099 sh); no-reuse stays capped at eq0 ($100k = 1000 sh).
+    # mult=0.04 -> rb = 1000 -> 100 sh for T1; mult=1.0 -> rb = 25000 -> notional binds at $100k / ~$110k.
+    s_win_reuse = replay_passive_queue_portfolio(
+        "win_reuse",
+        [TEST_DATE],
+        {TEST_DATE: [(ev1, p_win, 0.04), (ev2, p2, 1.0)]},
+        quotes,
+        {},
+        win_bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_reuse,
+    )
+    s_win_noreuse = replay_passive_queue_portfolio(
+        "win_noreuse",
+        [TEST_DATE],
+        {TEST_DATE: [(ev1, p_win, 0.04), (ev2, p2, 1.0)]},
+        quotes,
+        {},
+        win_bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_noreuse,
+    )
+    assert s_win_reuse.filled_shares_total == 100 + 1099
+    assert s_win_noreuse.filled_shares_total == 100 + 1000
+
+    # Loss case: realized loss of ~$1,000 (100 sh * $10) reduces cap_base to ~$98,999 even when profit reuse is False.
+    s_loss_noreuse = replay_passive_queue_portfolio(
+        "loss_noreuse",
+        [TEST_DATE],
+        {TEST_DATE: [(ev1, p_loss, 0.04), (ev2, p2, 1.0)]},
+        quotes,
+        {},
+        loss_bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_noreuse,
+    )
+    assert s_loss_noreuse.filled_shares_total == 100 + 989
