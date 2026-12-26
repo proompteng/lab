@@ -18,6 +18,7 @@ import { nativeJevBatchResult, nativeJevDecisionEvidence } from '../jev/native.t
 import { makeJevDefinition } from '../jev/decision'
 import { jevBehaviorHash } from '../jev/protocol'
 import { BrokerRead } from '../broker/alpaca/model'
+import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { CycleTerminalReason } from '../cycle/model'
@@ -56,6 +57,7 @@ import {
   terminalizeBlockedExecutionCycle,
   recoverBoundExecutionContext,
 } from './execution-cycle'
+import { executePreparedMutationCycleStep } from './execution-cycle/bound-execution'
 import { executeMutationIntent } from './mutation-interpreter'
 import {
   Authority,
@@ -1297,6 +1299,216 @@ describe('OBSERVE runtime composition — mutation lifecycle', () => {
       })
     },
   )
+
+  test.each([
+    {
+      name: 'marks RECOVER_SUBMIT reconciledTerminalObservation when SUBMIT_ACCEPTED order is already terminal in EXACT reconciliation',
+      eventKind: 'accepted' as const,
+      orderStatus: OrderStatus.Filled,
+      includeReconciledOrder: true,
+      unknownMutationCount: 0,
+      expectedReconciledTerminal: true,
+    },
+    {
+      name: 'does not mark RECOVER_SUBMIT reconciledTerminalObservation for SUBMIT_UNKNOWN',
+      eventKind: 'unknown' as const,
+      orderStatus: OrderStatus.Filled,
+      includeReconciledOrder: true,
+      unknownMutationCount: 1,
+      expectedReconciledTerminal: false,
+    },
+    {
+      name: 'does not mark RECOVER_SUBMIT reconciledTerminalObservation when order is missing from reconciliation',
+      eventKind: 'accepted' as const,
+      orderStatus: OrderStatus.Filled,
+      includeReconciledOrder: false,
+      unknownMutationCount: 0,
+      expectedReconciledTerminal: false,
+    },
+    {
+      name: 'does not mark RECOVER_SUBMIT reconciledTerminalObservation when reconciled order is non-terminal',
+      eventKind: 'accepted' as const,
+      orderStatus: OrderStatus.New,
+      includeReconciledOrder: true,
+      unknownMutationCount: 0,
+      expectedReconciledTerminal: false,
+    },
+    {
+      name: 'does not mark RECOVER_SUBMIT reconciledTerminalObservation when unknownMutationCount is non-zero',
+      eventKind: 'accepted' as const,
+      orderStatus: OrderStatus.Filled,
+      includeReconciledOrder: true,
+      unknownMutationCount: 1,
+      expectedReconciledTerminal: false,
+    },
+  ])(
+    '$name',
+    async ({ eventKind, orderStatus, includeReconciledOrder, unknownMutationCount, expectedReconciledTerminal }) => {
+      const fixture = await executionLifecycleFixture()
+      const occurredAt = fixture.document.createdAt
+      const observedAt = utcInstantFromEpochMillis(Date.parse(occurredAt) + 1_000)
+      const accepted = acceptedSubmit(fixture.intent, 'reconciled-terminal-order', occurredAt)
+      const pending = Result.getOrThrow(decidePreparedMutationIntent(fixture.intent, accepted))
+      if (pending._tag !== 'Pending') throw new Error('Expected an acknowledged order')
+      const event: MutationEvent =
+        eventKind === 'accepted'
+          ? accepted
+          : {
+              schemaVersion: 'bayn.paper-mutation-event.v1',
+              eventId: '4'.repeat(64),
+              mutationId: '5'.repeat(64),
+              intentId: fixture.intent.intentId,
+              sequence: 2,
+              operation: MutationOperation.Submit,
+              eventType: MutationEventType.SubmitUnknown,
+              requestHash: '6'.repeat(64),
+              consistencyDelayMs: 1_000,
+              occurredAt,
+            }
+      const record = storedIntent(
+        fixture.intent,
+        eventKind === 'accepted' ? IntentState.Acknowledged : IntentState.Unknown,
+        occurredAt,
+      )
+      const reconciledOrders: readonly Order[] = includeReconciledOrder
+        ? [
+            {
+              ...pending.order,
+              status: orderStatus,
+              filledQuantityAtoms: orderStatus === OrderStatus.Filled ? (pending.order.quantityAtoms ?? '0') : '0',
+              observedAt,
+            },
+          ]
+        : []
+      const step = await prepareStoredExecutionStep(fixture, record, event, observedAt, {
+        unknownMutationCount,
+        reconciledOrders,
+      })
+      if (orderStatus === OrderStatus.New) {
+        expect(step).toEqual({ _tag: 'Wait', observedAt, waitReason: 'intent-nonterminal' })
+        return
+      }
+      expect(step).toMatchObject({
+        _tag: 'Execute',
+        action: 'RECOVER_SUBMIT',
+        intentId: fixture.intent.intentId,
+        observedAt,
+      })
+      if (step._tag !== 'Execute' || step.action !== 'RECOVER_SUBMIT') throw new Error('Expected RECOVER_SUBMIT')
+      expect(step.reconciledTerminalObservation === true).toBe(expectedReconciledTerminal)
+
+      const outcome = await Effect.runPromise(
+        executePreparedMutationCycleStep(
+          fixture.boundCycle,
+          step,
+          {
+            _tag: 'Mutation',
+            executionProgram: {
+              ...sandboxExecutionProgram(),
+              recover: () =>
+                Effect.succeed({
+                  ...accepted,
+                  eventId: 'f'.repeat(64),
+                  sequence: 3,
+                  eventType: MutationEventType.RecoveryFound,
+                  occurredAt: observedAt,
+                }),
+            },
+          },
+          false,
+          undefined,
+          undefined,
+        ).pipe(
+          withFixtureMutationStore({
+            latest: (_id, op) => Effect.succeed(op === MutationOperation.Submit ? event : undefined),
+          }),
+          Effect.provideService(IntentStore, intentStoreFixture(noProtection)),
+          Effect.provideService(CycleStore, cycleStoreFixture({})),
+          Effect.provideService(
+            BrokerRead,
+            decisionBrokerRead(() => Effect.die(new Error('unused broker read'))),
+          ),
+          withExecutionStores(unusedExecutionStores),
+          Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+          withEmptyCandidateObservations,
+          provideJevTestServices,
+        ),
+      )
+      expect(outcome).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        delayMs: expectedReconciledTerminal ? 1 : 1_000,
+      })
+      if (outcome._tag === 'PostMutationReconciliation') {
+        expect(outcome.brokerRefreshRequired).toBe(expectedReconciledTerminal ? false : undefined)
+      }
+    },
+  )
+
+  test('falls back to POST_MUTATION_RECONCILIATION when healthSnapshot fails during RECOVER_SUBMIT', async () => {
+    const fixture = await executionLifecycleFixture()
+    const occurredAt = fixture.document.createdAt
+    const observedAt = utcInstantFromEpochMillis(Date.parse(occurredAt) + 1_000)
+    const accepted = acceptedSubmit(fixture.intent, 'invalidated-during-recovery', occurredAt)
+    const baseBroker = decisionBrokerRead(() => Effect.die(new Error('unused broker read')))
+    const invalidatedBroker = {
+      ...baseBroker,
+      projection: {
+        healthSnapshot: Effect.fail(observationUnavailable('observation invalidated during recovery')),
+        reconciliationSnapshot: Effect.die(new Error('unused reconciliationSnapshot')),
+        submissionSnapshot: () => Effect.die(new Error('unused submissionSnapshot')),
+        fresh: baseBroker,
+        invalidate: Effect.void,
+        withMutation: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+      },
+    }
+    const outcome = await Effect.runPromise(
+      executePreparedMutationCycleStep(
+        fixture.boundCycle,
+        {
+          _tag: 'Execute',
+          action: 'RECOVER_SUBMIT',
+          intentId: fixture.intent.intentId,
+          observedAt,
+          reconciledTerminalObservation: true,
+        },
+        {
+          _tag: 'Mutation',
+          executionProgram: {
+            ...sandboxExecutionProgram(),
+            recover: () =>
+              Effect.succeed({
+                ...accepted,
+                eventId: 'f'.repeat(64),
+                sequence: 3,
+                eventType: MutationEventType.RecoveryFound,
+                occurredAt: observedAt,
+              }),
+          },
+        },
+        false,
+        undefined,
+        undefined,
+      ).pipe(
+        withFixtureMutationStore({
+          latest: (_id, op) => Effect.succeed(op === MutationOperation.Submit ? accepted : undefined),
+        }),
+        Effect.provideService(IntentStore, intentStoreFixture(noProtection)),
+        Effect.provideService(CycleStore, cycleStoreFixture({})),
+        Effect.provideService(BrokerRead, invalidatedBroker),
+        withExecutionStores(unusedExecutionStores),
+        Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+        withEmptyCandidateObservations,
+        provideJevTestServices,
+      ),
+    )
+    expect(outcome).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      delayMs: 1_000,
+    })
+    if (outcome._tag === 'PostMutationReconciliation') {
+      expect(outcome.brokerRefreshRequired).toBeUndefined()
+    }
+  })
 
   test('never creates a fresh submit POST once the immutable cutoff is reached', async () => {
     const fixture = await executionLifecycleFixture()

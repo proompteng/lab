@@ -226,7 +226,10 @@ test.each([
               const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
               const [query, parameters] = statement.compile()
               if (query.startsWith('observation.cycle_id =')) return statement
-              if (query.includes('SELECT plan.payload AS plan')) return Effect.succeed([{ plan, result: persisted }])
+              if (query.includes('FROM jev_batch_plans AS plan'))
+                return Effect.succeed([
+                  { plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: persisted },
+                ])
               if (query.includes('SELECT batch_id FROM jev_batch_plans'))
                 return Effect.succeed([{ batch_id: plan.batchId }])
               if (query.includes('SELECT payload FROM intraday_candidate_observations'))
@@ -236,6 +239,9 @@ test.each([
                   {
                     content_hash: scenario.sourceMatches ? plan.observationHash : 'f'.repeat(64),
                     payload: fixture.observation.payload,
+                    ...(query.includes('observation_pg_sha256')
+                      ? { observation_pg_sha256: 'b'.repeat(64), seal_verified: false }
+                      : {}),
                     ...(query.includes('AS matching_request_ids')
                       ? { matching_request_ids: requests.map((request) => request.requestId) }
                       : { matching_symbols: requests.map((request) => request.symbol) }),
@@ -352,7 +358,7 @@ test.each([
             }
             if (query.includes('SELECT payload FROM intraday_candidate_observations'))
               return Effect.succeed(scenario.source === 'stored' ? [{ payload: storedObservation }] : [])
-            if (query.includes('SELECT plan.payload AS plan')) {
+            if (query.includes('FROM jev_batch_plans AS plan')) {
               if (!admitted && scenario.mutate) {
                 // The source owner can change its graph while admission awaits this read.
                 const selected = scenario.source === 'stored' ? storedObservation : suppliedObservation
@@ -360,7 +366,9 @@ test.each([
                 if (typeof quote !== 'object' || quote === null) throw new Error('Expected a fixture quote to mutate')
                 Object.assign(quote, { ask_price: 999999 })
               }
-              return Effect.succeed(admitted ? [{ plan, result: null }] : [])
+              return Effect.succeed(
+                admitted ? [{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }] : [],
+              )
             }
             if (query.includes('AS matches')) {
               if (!admitted && scenario.mutate && scenario.source === 'stored' && !mutatedStored) {
@@ -495,7 +503,7 @@ test.each([
                       : fixture.observation.payload,
                   },
                 ])
-              if (query.includes('SELECT plan.payload AS plan')) return Effect.succeed([])
+              if (query.includes('FROM jev_batch_plans AS plan')) return Effect.succeed([])
               throw new Error(`Unexpected admission query: ${query}`)
             },
           })
@@ -574,7 +582,8 @@ test('batch finalization binds its observation lookup to the indexed cycle and m
             statements.push({ query, parameters })
             if (query.includes('SELECT batch_id FROM jev_batch_plans'))
               return Effect.succeed([{ batch_id: plan.batchId }])
-            if (query.includes('SELECT plan.payload AS plan')) return Effect.succeed([{ plan, result: null }])
+            if (query.includes('FROM jev_batch_plans AS plan'))
+              return Effect.succeed([{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }])
             if (query.includes('SELECT payload FROM intraday_candidate_observations'))
               return Effect.succeed([{ payload: fixture.observation.payload }])
             if (query.includes('AS matching_symbols'))
@@ -698,17 +707,24 @@ test('terminal settlement walks past a full page of unexpired batches', async ()
                     : [],
               )
             }
-            if (query.includes('SELECT plan.payload AS plan')) {
+            if (query.includes('FROM jev_batch_plans AS plan')) {
               const batchId = parameters.find(
-                (parameter): parameter is string => typeof parameter === 'string' && /^[0-9a-f]{64}$/.test(parameter),
+                (parameter): parameter is string => typeof parameter === 'string' && plans.has(parameter),
               )
               const plan = batchId === undefined ? undefined : plans.get(batchId)
               if (plan === undefined) return Effect.succeed([])
               if (plan.batchId === expiredPlan.batchId) {
                 expiredReads += 1
-                return Effect.succeed([{ plan, result: expiredReads > 1 ? expiredResult : null }])
+                return Effect.succeed([
+                  {
+                    plan,
+                    plan_pg_sha256: 'a'.repeat(64),
+                    plan_matches: false,
+                    result: expiredReads > 1 ? expiredResult : null,
+                  },
+                ])
               }
-              return Effect.succeed([{ plan, result: null }])
+              return Effect.succeed([{ plan, plan_pg_sha256: 'a'.repeat(64), plan_matches: false, result: null }])
             }
             if (query.includes('SELECT batch_id FROM jev_batch_plans WHERE batch_id'))
               return Effect.succeed([{ batch_id: expiredPlan.batchId }])
@@ -819,7 +835,7 @@ test('terminal settlement carries bounded progress across passes and retries aft
                 })),
               )
             }
-            if (query.includes('SELECT plan.payload AS plan')) {
+            if (query.includes('FROM jev_batch_plans AS plan')) {
               const batchId = parameters.find(
                 (parameter): parameter is string => typeof parameter === 'string' && orderedIds.has(parameter),
               )
@@ -830,7 +846,12 @@ test('terminal settlement carries bounded progress across passes and retries aft
               readCounts.set(batchId, reads)
               if (pendingPlans.slice(0, 2).some((candidate) => candidate.batchId === batchId)) return Effect.succeed([])
               return Effect.succeed([
-                { plan, result: batchId === expiredPlan.batchId && reads > 1 ? expiredResult : null },
+                {
+                  plan,
+                  plan_pg_sha256: 'a'.repeat(64),
+                  plan_matches: false,
+                  result: batchId === expiredPlan.batchId && reads > 1 ? expiredResult : null,
+                },
               ])
             }
             throw new Error(`Unexpected cursor fairness query: ${query}`)
@@ -933,7 +954,7 @@ test('terminal settlement progress is isolated by account', async () => {
               firstBatchByAccount.set(account, plan.batchId)
               return Effect.succeed([{ batch_id: plan.batchId, terminal_at: databaseInstant(observed) }])
             }
-            if (query.includes('SELECT plan.payload AS plan')) return Effect.succeed([])
+            if (query.includes('FROM jev_batch_plans AS plan')) return Effect.succeed([])
             throw new Error(`Unexpected account isolation query: ${query}`)
           },
         })

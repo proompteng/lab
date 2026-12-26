@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Deferred, Effect, Exit, Layer, Logger, Option, Redacted, Result, Schema, Scope } from 'effect'
+import { Clock, Context, Deferred, Effect, Exit, Layer, Logger, Option, Redacted, Result, Schema, Scope } from 'effect'
 import { Reactivity } from 'effect/reactivity'
 import { TestClock } from 'effect/testing'
 
@@ -392,6 +392,7 @@ const makeControlledV44Harness = (options: {
   readonly reconciliationCut?: () => BrokerReconciliationCut
   readonly isReconciliationCurrent?: NonNullable<NonNullable<BrokerReadShape['projection']>['isReconciliationCurrent']>
   readonly beforeReconciliationSnapshot?: Effect.Effect<void, BrokerReadError>
+  readonly jevBatchStore?: Partial<Context.Service.Shape<typeof JevBatchStore>>
 }) =>
   Effect.gen(function* () {
     const startTimeMs = options.startTimeMs ?? Date.parse(evaluatedAt)
@@ -945,18 +946,20 @@ const makeControlledV44Harness = (options: {
         latestJevWindowEnd: () => Effect.succeed(Option.none()),
       }),
       Layer.succeed(JevBatchStore, {
-        read: () => Effect.die('Unexpected batch read'),
-        pending: () => Effect.succeed([]),
-        begin: ({ plan }) =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((now) => ({
-              plan,
-              dispatches: [],
-              result: nativeJevBatchResult(plan, new Date(now).toISOString(), (symbol) => symbol === 'AAPL'),
-            })),
-          ),
-        complete: () => Effect.die('Unexpected batch complete'),
-        finish: () => Effect.die('Unexpected batch finish'),
+        read: options.jevBatchStore?.read ?? (() => Effect.die('Unexpected batch read')),
+        pending: options.jevBatchStore?.pending ?? (() => Effect.succeed([])),
+        begin:
+          options.jevBatchStore?.begin ??
+          (({ plan }) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((now) => ({
+                plan,
+                dispatches: [],
+                result: nativeJevBatchResult(plan, new Date(now).toISOString(), (symbol) => symbol === 'AAPL'),
+              })),
+            )),
+        complete: options.jevBatchStore?.complete ?? (() => Effect.die('Unexpected batch complete')),
+        finish: options.jevBatchStore?.finish ?? (() => Effect.die('Unexpected batch finish')),
       }),
       Layer.succeed(JevEvaluationStore, {
         read: () => Effect.die('Unexpected evaluation read'),
@@ -1320,6 +1323,182 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     expect(result.counters.eligibilityAccountReads).toBe(1)
     expect(result.counters.eligibilityConfigReads).toBe(1)
     expect(result.counters.authorityRestrictions).toBe(0)
+  })
+
+  test('DecisionPending wait retains exact flat reconciliation across resume and falls back when cut changes', async () => {
+    const records = buildV44Records(v44EntryQuery, { includeFeatures: true })
+    const transport = new ControlledKafkaTransport(records.all)
+    let cutCurrent = true
+    let completed = false
+    let storedPlan: Parameters<typeof nativeJevBatchResult>[0] | undefined
+
+    const result = await runTest(
+      Effect.gen(function* () {
+        const harness = yield* makeControlledV44Harness({
+          transports: [transport],
+          reconciliationIntervalMs: 5_000,
+          reconciliationCut: () => ({ generation: 1, snapshotHash: '1'.repeat(64) }),
+          isReconciliationCurrent: () => Effect.sync(() => cutCurrent),
+          jevBatchStore: {
+            pending: () => Effect.succeed(storedPlan === undefined ? [] : [storedPlan.batchId]),
+            read: (batchId) =>
+              Clock.currentTimeMillis.pipe(
+                Effect.map((now) =>
+                  storedPlan !== undefined && storedPlan.batchId === batchId
+                    ? {
+                        plan: storedPlan,
+                        result: completed
+                          ? nativeJevBatchResult(storedPlan, new Date(now).toISOString(), (symbol) => symbol === 'AAPL')
+                          : null,
+                      }
+                    : null,
+                ),
+              ),
+            begin: ({ plan }) => {
+              storedPlan = plan
+              return Effect.succeed({
+                plan,
+                dispatches: [],
+                result: null,
+              })
+            },
+            finish: (batchId) =>
+              Clock.currentTimeMillis.pipe(
+                Effect.map((now) => {
+                  if (storedPlan === undefined || storedPlan.batchId !== batchId) {
+                    throw new Error(`Unexpected batch id ${batchId}`)
+                  }
+                  return {
+                    plan: storedPlan,
+                    result: completed
+                      ? nativeJevBatchResult(storedPlan, new Date(now).toISOString(), (symbol) => symbol === 'AAPL')
+                      : null,
+                  }
+                }),
+              ),
+          },
+        })
+
+        // Wake 1: full reconciliation, Jev batch starts and waits with DECISION_PENDING.
+        const wake1 = yield* harness.advance()
+        // Wake 2: batch completes while broker cut is still current -> reuses flat reconciliation via isReconciliationCurrent.
+        completed = true
+        yield* TestClock.adjust('1 second')
+        const wake2 = yield* harness.advance()
+        const reusedCounters = {
+          reconciliations: harness.counters.reconciliations,
+          reconciliationCurrentChecks: harness.counters.reconciliationCurrentChecks,
+        }
+        yield* Scope.close(harness.projectionScope, Exit.void)
+        return { wake1, wake2, reusedCounters, document: harness.document }
+      }),
+    )
+
+    expect(result.wake1.observation.result).toBe('SUCCESS')
+    expect(result.wake1.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      readiness: { reason: DecisionReadinessReason.DecisionPending },
+    })
+    expect(result.reusedCounters).toEqual({
+      reconciliations: 1,
+      reconciliationCurrentChecks: 1,
+    })
+    expect(result.wake2.observation.result).toBe('SUCCESS')
+    expect(result.wake2.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      waitReason: 'POST_MUTATION_RECONCILIATION',
+    })
+    expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
+
+    // Fallback when isReconciliationCurrent returns false: forces a fresh reconciliation.
+    const transport2 = new ControlledKafkaTransport(records.all)
+    let cutCurrent2 = true
+    let completed2 = false
+    let storedPlan2: Parameters<typeof nativeJevBatchResult>[0] | undefined
+
+    const fallback = await runTest(
+      Effect.gen(function* () {
+        const harness = yield* makeControlledV44Harness({
+          transports: [transport2],
+          reconciliationIntervalMs: 5_000,
+          reconciliationCut: () => ({
+            generation: cutCurrent2 ? 1 : 2,
+            snapshotHash: (cutCurrent2 ? '1' : '2').repeat(64),
+          }),
+          isReconciliationCurrent: () => Effect.sync(() => cutCurrent2),
+          jevBatchStore: {
+            pending: () => Effect.succeed(storedPlan2 === undefined ? [] : [storedPlan2.batchId]),
+            read: (batchId) =>
+              Clock.currentTimeMillis.pipe(
+                Effect.map((now) =>
+                  storedPlan2 !== undefined && storedPlan2.batchId === batchId
+                    ? {
+                        plan: storedPlan2,
+                        result: completed2
+                          ? nativeJevBatchResult(
+                              storedPlan2,
+                              new Date(now).toISOString(),
+                              (symbol) => symbol === 'AAPL',
+                            )
+                          : null,
+                      }
+                    : null,
+                ),
+              ),
+            begin: ({ plan }) => {
+              storedPlan2 = plan
+              return Effect.succeed({
+                plan,
+                dispatches: [],
+                result: null,
+              })
+            },
+            finish: (batchId) =>
+              Clock.currentTimeMillis.pipe(
+                Effect.map((now) => {
+                  if (storedPlan2 === undefined || storedPlan2.batchId !== batchId) {
+                    throw new Error(`Unexpected batch id ${batchId}`)
+                  }
+                  return {
+                    plan: storedPlan2,
+                    result: completed2
+                      ? nativeJevBatchResult(storedPlan2, new Date(now).toISOString(), (symbol) => symbol === 'AAPL')
+                      : null,
+                  }
+                }),
+              ),
+          },
+        })
+        const wake1 = yield* harness.advance()
+        cutCurrent2 = false
+        completed2 = true
+        yield* TestClock.adjust('1 second')
+        const wake2 = yield* harness.advance()
+        const counters = {
+          reconciliations: harness.counters.reconciliations,
+          reconciliationCurrentChecks: harness.counters.reconciliationCurrentChecks,
+        }
+        yield* Scope.close(harness.projectionScope, Exit.void)
+        return { wake1, wake2, counters }
+      }),
+    )
+
+    expect(fallback.wake1.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      readiness: { reason: DecisionReadinessReason.DecisionPending },
+    })
+    expect(fallback.counters).toEqual({
+      reconciliations: 2,
+      reconciliationCurrentChecks: 1,
+    })
+    expect(fallback.wake2.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      waitReason: 'POST_MUTATION_RECONCILIATION',
+    })
   })
 
   test('unavailable (rebuilding projection): fails fast before snapshot transfer or broker reads without restricting authority', async () => {
