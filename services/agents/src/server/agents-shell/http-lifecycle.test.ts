@@ -39,6 +39,9 @@ describe('Agents Shell process shutdown', () => {
        startAgentsShellServer({
          ...defaultAgentsShellConfigFromEnv({
            AGENTS_SHELL_WORKSPACE_ROOT: ${JSON.stringify(root)},
+           AGENTS_SHELL_REPOSITORY: 'test/sample',
+           AGENTS_SHELL_ORIGIN: 'https://example.test/test/sample.git',
+           AGENTS_SHELL_CHECKOUT_PATH: ${JSON.stringify(join(root, 'sample'))},
            AGENTS_SHELL_OAUTH_ISSUER: issuer,
            AGENTS_SHELL_RESOURCE: resource,
            AGENTS_SHELL_JWKS_URL: 'http://127.0.0.1:' + jwksServer.port + '/jwks',
