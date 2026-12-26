@@ -27,28 +27,47 @@ export const StreamingIntradayMarketDataLive = Layer.effect(
     const observed = new Map<string, StreamingVerifiedSnapshotReference>()
     const loadSnapshot = (query: IntradaySnapshotQuery) =>
       Effect.gen(function* () {
-        const cut = yield* kafka
-          .read(query)
-          .pipe(
-            Effect.mapError((cause) =>
-              marketDataOperationError(
-                'load',
-                cause._tag === 'KafkaMarketFailure'
-                  ? 'Kafka market projection is not ready'
-                  : 'Streaming snapshot verification failed',
-                cause,
-              ),
-            ),
-          )
-        const snapshot = yield* Effect.fromResult(constructStreamingSnapshot(cut, query)).pipe(
-          Effect.tapError((cause) =>
-            Effect.logWarning('Streaming market snapshot rejected').pipe(
-              Effect.annotateLogs(snapshotFailureMeasurement(cause, query, cut.projection)),
-              Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, query) }),
-            ),
-          ),
-          Effect.mapError((cause) => marketDataOperationError('load', 'Streaming snapshot verification failed', cause)),
-        )
+        const snapshot =
+          kafka.readSnapshot !== undefined
+            ? yield* kafka
+                .readSnapshot(query)
+                .pipe(
+                  Effect.mapError((cause) =>
+                    marketDataOperationError(
+                      'load',
+                      cause._tag === 'KafkaMarketFailure'
+                        ? 'Kafka market projection is not ready'
+                        : 'Streaming snapshot verification failed',
+                      cause,
+                    ),
+                  ),
+                )
+            : yield* Effect.gen(function* () {
+                const cut = yield* kafka
+                  .read(query)
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      marketDataOperationError(
+                        'load',
+                        cause._tag === 'KafkaMarketFailure'
+                          ? 'Kafka market projection is not ready'
+                          : 'Streaming snapshot verification failed',
+                        cause,
+                      ),
+                    ),
+                  )
+                return yield* Effect.fromResult(constructStreamingSnapshot(cut, query)).pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning('Streaming market snapshot rejected').pipe(
+                      Effect.annotateLogs(snapshotFailureMeasurement(cause, query, cut.projection)),
+                      Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, query) }),
+                    ),
+                  ),
+                  Effect.mapError((cause) =>
+                    marketDataOperationError('load', 'Streaming snapshot verification failed', cause),
+                  ),
+                )
+              })
         observed.set(snapshot.manifest.snapshotId, streamingSnapshotReference(snapshot))
         if (observed.size > 32) {
           const oldest = observed.keys().next()

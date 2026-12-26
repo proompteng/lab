@@ -1641,3 +1641,138 @@ test('Xenon v58 and v59 suppress REST short-eligibility reads past early-close c
     expect(requiredAt(minute, candidateJevProtocolV58Document)).toBe(false)
   }
 })
+
+test('Xenon v59 entry with readXenonWindow loads snapshot exactly once after eligibility and fails closed before snapshot on predecessor waits', async () => {
+  const x = xenonEntryFixture(true, 2)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const nowMs = Date.parse(x.snapshot.manifest.observedAt)
+  const xenonHistory = x.observation.payload.xenonHistory
+  if (xenonHistory === undefined) throw new Error('Expected Xenon history fixture')
+  const runtime = makeXenonV58Runtime(candidateJevProtocolV59Document)
+  const reads = shortEntryBrokerReads(x.portfolio.brokerState.account, x.snapshot.manifest.observedAt)
+
+  const runScenario = async (scenario: 'ready' | 'same-window' | 'unresolved-predecessor' | 'stale') => {
+    const events: string[] = []
+    let snapshotCalls = 0
+    let readXenonWindowCalls = 0
+    const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+    const snapshot =
+      scenario === 'stale'
+        ? { ...x.snapshot, manifest: { ...x.snapshot.manifest, observedAt: new Date(nowMs + 20_000).toISOString() } }
+        : x.snapshot
+    const latestWindow =
+      scenario === 'same-window'
+        ? Option.some(x.query.rangeEndAt)
+        : scenario === 'unresolved-predecessor'
+          ? Option.some(new Date(Date.parse(x.query.rangeEndAt) - 60_000).toISOString())
+          : Option.none<string>()
+    const outcome = await Effect.runPromise(
+      TestClock.setTime(nowMs).pipe(
+        Effect.andThen(
+          observeNativeEntry({
+            strategy: runtime,
+            query: x.query,
+            observation: {
+              cycleId: x.draft.identity.cycleId,
+              authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+              protocol: candidateJevProtocolV59Document,
+              portfolio: { ...x.portfolio, concurrentDisjointPositions: true as const },
+            },
+            calendar,
+            sessionDate: x.draft.identity.executionSessionDate,
+            observedAt: x.snapshot.manifest.observedAt,
+            admissionExpiresAt: nowMs + 60_000,
+            loadSnapshot: () =>
+              Effect.sync(() => {
+                snapshotCalls += 1
+                events.push('snapshot')
+                return snapshot
+              }),
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          account: Effect.sync(() => events.push('account')).pipe(Effect.andThen(reads.account)),
+          accountConfiguration: Effect.sync(() => events.push('configuration')).pipe(
+            Effect.andThen(reads.accountConfiguration),
+          ),
+          assetBySymbol: (symbol, purpose) =>
+            Effect.sync(() => events.push(`asset:${symbol}`)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
+        }),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(latestWindow),
+          readXenonWindow: () =>
+            Effect.sync(() => {
+              readXenonWindowCalls += 1
+              events.push('readXenonWindow')
+              return scenario === 'unresolved-predecessor'
+                ? [
+                    {
+                      cycleId: 'other-cycle-id',
+                      authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+                      symbol: 'AAPL',
+                      protectionIntentIds: ['c'.repeat(64)],
+                    },
+                  ]
+                : null
+            }),
+        }),
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan, source: { payload: observation } }) =>
+            Effect.sync(() => {
+              admitted.push({ plan, observation })
+              return { plan, result: null, dispatches: null }
+            }),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(Layer.succeed(XenonHistorySource, { load: () => Effect.succeed(xenonHistory) })),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    return { outcome, events, snapshotCalls, readXenonWindowCalls, admitted }
+  }
+
+  const ready = await runScenario('ready')
+  expect(ready.readXenonWindowCalls).toBe(1)
+  expect(ready.snapshotCalls).toBe(1)
+  expect(ready.events.indexOf('readXenonWindow')).toBeLessThan(ready.events.indexOf('account'))
+  expect(ready.events.at(-1)).toBe('snapshot')
+  expect(ready.admitted).toHaveLength(1)
+  const admission = ready.admitted[0]!
+  expect(Result.getOrThrow(reproduceJevCandidateObservation(structuredClone(admission.observation))).contentHash).toBe(
+    admission.plan.observationHash,
+  )
+  expect(
+    Result.getOrThrow(
+      reproduceJevTradingSignalBatch(structuredClone(admission.observation), structuredClone(admission.plan)),
+    ).batchId,
+  ).toBe(admission.plan.batchId)
+
+  const sameWindow = await runScenario('same-window')
+  expect(sameWindow.readXenonWindowCalls).toBe(1)
+  expect(sameWindow.snapshotCalls).toBe(0)
+  expect(sameWindow.events).toEqual(['readXenonWindow'])
+  expect(sameWindow.outcome).toMatchObject({ _tag: 'Failure', failure: { _tag: 'JevAwaitingFreshWindow' } })
+
+  const unresolved = await runScenario('unresolved-predecessor')
+  expect(unresolved.readXenonWindowCalls).toBe(1)
+  expect(unresolved.snapshotCalls).toBe(0)
+  expect(unresolved.events).toEqual(['readXenonWindow'])
+  expect(unresolved.outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevAwaitingEvidence', readiness: DecisionReadinessReason.DecisionPending },
+  })
+
+  const stale = await runScenario('stale')
+  expect(stale.snapshotCalls).toBe(1)
+  expect(stale.outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevAwaitingEvidence', readiness: DecisionReadinessReason.SnapshotStale },
+  })
+})

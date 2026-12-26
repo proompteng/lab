@@ -18,7 +18,12 @@ import {
 import { projectionWorkerProgram, serveProjectionWorker } from './market-projection-worker'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { KafkaMarketFailure, type KafkaProjectionTransportFactory } from './kafka'
-import { constructStreamingSnapshot } from './snapshot'
+import {
+  constructStreamingSnapshot,
+  hftOfiBucketsForSnapshot,
+  isOwnedMarketSnapshot,
+  trailing5sTradeBucketsForSnapshot,
+} from './snapshot'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { reproduceStreamingSnapshot } from './replay'
 
@@ -254,8 +259,44 @@ test('rejected queries retain their snapshot reason and facts across the worker 
           message: rejected.failure.message,
           facts: rejected.failure.facts,
         })
+        const rejectedSnapshot = yield* projection.readSnapshot(request).pipe(Effect.result)
+        if (Result.isSuccess(rejectedSnapshot))
+          throw new Error('Incomplete source window must be rejected by readSnapshot')
+        expect(rejectedSnapshot.failure).toMatchObject({
+          _tag: 'IntradaySnapshotFailure',
+          reason: rejected.failure.reason,
+          message: rejected.failure.message,
+          facts: rejected.failure.facts,
+        })
       }),
     ),
+  )
+}, 10_000)
+
+test('readSnapshot builds bit-identical owned snapshots across the worker boundary in a single pass', async () => {
+  const fixture = setup('fixture')
+  const expected = streamingFixture()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projection = yield* fixture.projection
+        const snapshot = yield* projection.readSnapshot(expected.query)
+        expect(isOwnedMarketSnapshot(snapshot)).toBe(true)
+        expect(snapshot.manifest).toEqual(expected.snapshot.manifest)
+        expect(snapshot.manifest.snapshotId).toBe(expected.snapshot.manifest.snapshotId)
+        expect(snapshot.manifest.contentHash).toBe(expected.snapshot.manifest.contentHash)
+        expect(snapshot.manifest.barsContentHash).toBe(expected.snapshot.manifest.barsContentHash)
+        expect(snapshot.manifest.quotesContentHash).toBe(expected.snapshot.manifest.quotesContentHash)
+        expect(snapshot.manifest.tradesContentHash).toBe(expected.snapshot.manifest.tradesContentHash)
+        expect(hftOfiBucketsForSnapshot(snapshot)).toEqual(hftOfiBucketsForSnapshot(expected.snapshot))
+        expect(trailing5sTradeBucketsForSnapshot(snapshot)).toEqual(
+          trailing5sTradeBucketsForSnapshot(expected.snapshot),
+        )
+        const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+        expect(rows).toEqual(Result.getOrThrow(persistIntradayRecordRows(expected.snapshot)))
+        expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows))).toEqual(snapshot)
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
   )
 }, 10_000)
 

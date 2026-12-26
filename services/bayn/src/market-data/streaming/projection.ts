@@ -394,7 +394,7 @@ const incorporateDecodedRecord = (
     return reject(state, record, availableAtMs, 'availability')
   switch (event.kind) {
     case RawMarketEventKind.Bar: {
-      const bar = event.value
+      const bar = Object.isFrozen(event.value) ? event.value : Object.freeze({ ...event.value })
       const existing = state.bars.get(bar.symbol) ?? []
       const newest = existing[0]
       const cmpNewest = newest === undefined ? 1 : compareIntradayInstants(bar.eventAt, newest.value.eventAt)

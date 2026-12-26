@@ -303,11 +303,21 @@ export const jevPricingQuery = (
   })
 }
 
+export type JevEntrySessionContext = {
+  readonly calendar: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']['manifest']['calendar']
+  readonly sessionDate: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']['manifest']['sessionDate']
+}
+
+export type JevObservationEvaluationOptions = JevBatchEvaluationOptions & {
+  readonly sessionContext?: JevEntrySessionContext
+}
+
 export const loadNativeEntryObservation = <E, R>(
   input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
+  sessionContext?: JevEntrySessionContext,
 ) =>
   Effect.gen(function* () {
     const store = yield* CandidateObservationStore
@@ -352,8 +362,10 @@ export const loadNativeEntryObservation = <E, R>(
       (sameWindow ||
         (usesXenonExecutionParityV2(input.protocol) && (Option.isNone(latest) || latest.value < rangeEndAt)))
     ) {
-      preloadedSnapshot = yield* loadSnapshot
-      const { calendar, sessionDate } = preloadedSnapshot.manifest
+      if (sessionContext === undefined) {
+        preloadedSnapshot = yield* loadSnapshot
+      }
+      const { calendar, sessionDate } = sessionContext ?? preloadedSnapshot!.manifest
       const session = isContinuousMarket(calendar)
         ? undefined
         : regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)
@@ -433,7 +445,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
   rangeEndAt: string,
   loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   planVersion: JevBatchPlanVersion,
-  options: JevBatchEvaluationOptions = {},
+  options: JevObservationEvaluationOptions = {},
   loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
 ) =>
   Effect.gen(function* () {
@@ -537,6 +549,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         rangeEndAt,
         loadSnapshot,
         loadEligibility,
+        options.sessionContext,
       )
       if (
         options.admissionDeadlineAt !== undefined &&

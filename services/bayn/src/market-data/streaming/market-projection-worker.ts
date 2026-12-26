@@ -33,6 +33,7 @@ import {
 } from './kafka'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
 import { compactStreamingProjection } from './query-cut'
+import { prepareStreamingSnapshotPayload } from './snapshot'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
 import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
@@ -105,6 +106,26 @@ export const serveProjectionWorker = (
                     _tag: 'Read',
                     id: request.id,
                     value: { ...cut, projection: bounded },
+                    status: yield* projection.status,
+                  } satisfies ProjectionWorkerResponse
+                }
+                case 'snapshot': {
+                  if (stopping) return yield* stoppedFailure()
+                  const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
+                    ? projection.readForLiquidation
+                    : projection.read
+                  const payload = yield* Effect.fromResult(prepareStreamingSnapshotPayload(cut, request.query)).pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logWarning('Streaming market snapshot rejected').pipe(
+                        Effect.annotateLogs(snapshotFailureMeasurement(cause, request.query, cut.projection)),
+                        Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, request.query) }),
+                      ),
+                    ),
+                  )
+                  return {
+                    _tag: 'Snapshot',
+                    id: request.id,
+                    value: payload,
                     status: yield* projection.status,
                   } satisfies ProjectionWorkerResponse
                 }

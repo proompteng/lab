@@ -321,3 +321,36 @@ test('compaction retains native Webull capture bytes and first availability alon
   expect(bar?.delivery.record.value).toBe(value)
   expect(bar?.delivery.availableAtMs).toBe(end + 1)
 })
+
+test('canonical encoding cache preserves exact hashes for frozen bars and never caches mutable unfrozen bars', () => {
+  const fixture = streamingFixture()
+  const baseBars = fixture.cut.projection.bars
+  const frozenBars = new Map(
+    [...baseBars].map(([symbol, history]) => [
+      symbol,
+      history.map((entry) => ({ ...entry, value: Object.freeze({ ...entry.value }) })),
+    ]),
+  )
+  const frozenCut = { ...fixture.cut, projection: { ...fixture.cut.projection, bars: frozenBars } }
+  const firstFrozen = Result.getOrThrow(constructStreamingSnapshot(frozenCut, fixture.query))
+  const secondFrozen = Result.getOrThrow(constructStreamingSnapshot(frozenCut, fixture.query))
+  expect(secondFrozen.manifest).toEqual(firstFrozen.manifest)
+  expect(secondFrozen.manifest.barsContentHash).toBe(fixture.snapshot.manifest.barsContentHash)
+  expect(secondFrozen.manifest.contentHash).toBe(fixture.snapshot.manifest.contentHash)
+  expect(secondFrozen.manifest.snapshotId).toBe(fixture.snapshot.manifest.snapshotId)
+  expect(Result.getOrThrow(persistIntradayRecordRows(secondFrozen))).toEqual(
+    Result.getOrThrow(persistIntradayRecordRows(fixture.snapshot)),
+  )
+
+  const mutableBars = new Map(
+    [...baseBars].map(([symbol, history]) => [symbol, history.map((entry) => ({ ...entry, value: { ...entry.value } }))]),
+  )
+  const firstMutableEntry = mutableBars.get('AAPL')?.[0]
+  if (firstMutableEntry === undefined) throw new Error('Expected mutable AAPL bar')
+  const mutableCut = { ...fixture.cut, projection: { ...fixture.cut.projection, bars: mutableBars } }
+  const beforeMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
+  ;(firstMutableEntry.value as { volume: number }).volume = firstMutableEntry.value.volume + 1
+  const afterMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
+  expect(afterMutation.manifest.barsContentHash).not.toBe(beforeMutation.manifest.barsContentHash)
+  expect(afterMutation.manifest.contentHash).not.toBe(beforeMutation.manifest.contentHash)
+})

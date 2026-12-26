@@ -213,15 +213,25 @@ const hashEncoded = (body: string) =>
       }),
   })
 
+const frozenRecordEncodingCache = new WeakMap<IntradayRecordIdentity, { readonly body: string; hash?: string }>()
+
 const hashRecords = (records: readonly IntradayRecordIdentity[], encoded: Map<IntradayRecordIdentity, string>) =>
   Result.gen(function* () {
     const bodies: string[] = []
     for (const [index, record] of records.entries()) {
-      const body = yield* canonicalJsonV1Result(record).pipe(
-        Result.mapError((cause) =>
-          failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
-        ),
-      )
+      const frozen = Object.isFrozen(record)
+      const cached = frozen ? frozenRecordEncodingCache.get(record) : undefined
+      let body: string
+      if (cached !== undefined) {
+        body = cached.body
+      } else {
+        body = yield* canonicalJsonV1Result(record).pipe(
+          Result.mapError((cause) =>
+            failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
+          ),
+        )
+        if (frozen) frozenRecordEncodingCache.set(record, { body })
+      }
       encoded.set(record, body)
       bodies.push(body)
     }
@@ -232,17 +242,35 @@ const recordReceipt = (
   entry: ObservedMarketValue<IntradayRecordIdentity>,
   encoded: ReadonlyMap<IntradayRecordIdentity, string>,
 ) => {
-  const body = encoded.get(entry.value)
-  return Result.map(
-    body === undefined ? hash(entry.value) : hashEncoded(body),
-    (contentHash): StreamingRecordReceipt => ({
+  const frozen = Object.isFrozen(entry.value)
+  const cached = frozen ? frozenRecordEncodingCache.get(entry.value) : undefined
+  if (cached?.hash !== undefined) {
+    return Result.succeed<StreamingRecordReceipt>({
       sourceTopic: entry.value.sourceTopic,
       sourcePartition: entry.value.sourcePartition,
       sourceOffset: entry.value.sourceOffset,
       availableAtMs: entry.availableAtMs,
       sequence: entry.sequence,
-      contentHash,
-    }),
+      contentHash: cached.hash,
+    })
+  }
+  const body = cached?.body ?? encoded.get(entry.value)
+  return Result.map(
+    body === undefined ? hash(entry.value) : hashEncoded(body),
+    (contentHash): StreamingRecordReceipt => {
+      if (frozen && body !== undefined) {
+        if (cached !== undefined) cached.hash = contentHash
+        else frozenRecordEncodingCache.set(entry.value, { body, hash: contentHash })
+      }
+      return {
+        sourceTopic: entry.value.sourceTopic,
+        sourcePartition: entry.value.sourcePartition,
+        sourceOffset: entry.value.sourceOffset,
+        availableAtMs: entry.availableAtMs,
+        sequence: entry.sequence,
+        contentHash,
+      }
+    },
   )
 }
 
@@ -302,10 +330,16 @@ export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: Intr
     return { request, sourceBootstrap, sourcePositions }
   })
 
-export const constructStreamingSnapshot = (
+export interface StreamingSnapshotPayload {
+  readonly snapshot: StreamingMarketSnapshot
+  readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
+  readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+}
+
+export const prepareStreamingSnapshotPayload = (
   cut: KafkaProjectionCut,
   query: IntradaySnapshotQuery,
-): Result.Result<StreamingVerifiedMarketSnapshot, IntradaySnapshotFailure> =>
+): Result.Result<StreamingSnapshotPayload, IntradaySnapshotFailure> =>
   Result.gen(function* () {
     const { request, sourceBootstrap, sourcePositions } = yield* prepareStreamingSnapshotCut(cut, query)
     const state = cut.projection
@@ -340,11 +374,27 @@ export const constructStreamingSnapshot = (
       }
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
-    return yield* ownSnapshot(
-      { ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const },
-      { hftOfiBuckets, trailing5sTradeBuckets },
-    )
+    return { snapshot, hftOfiBuckets, trailing5sTradeBuckets }
   })
+
+export const ownStreamingSnapshotPayload = (
+  payload: StreamingSnapshotPayload,
+  options?: { readonly clone?: boolean },
+): Result.Result<StreamingVerifiedMarketSnapshot, IntradaySnapshotFailure> => {
+  const snapshot = options?.clone === false ? payload.snapshot : structuredClone(payload.snapshot)
+  return ownSnapshot(
+    { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
+    { hftOfiBuckets: payload.hftOfiBuckets, trailing5sTradeBuckets: payload.trailing5sTradeBuckets },
+  )
+}
+
+export const constructStreamingSnapshot = (
+  cut: KafkaProjectionCut,
+  query: IntradaySnapshotQuery,
+): Result.Result<StreamingVerifiedMarketSnapshot, IntradaySnapshotFailure> =>
+  Result.flatMap(prepareStreamingSnapshotPayload(cut, query), (payload) =>
+    ownStreamingSnapshotPayload(payload, { clone: true }),
+  )
 
 type SnapshotProvenance =
   | {

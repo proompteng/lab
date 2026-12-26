@@ -12,6 +12,7 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
+import { isXenonProtocol } from '../../jev/protocol-features'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
   compileJevEntry,
@@ -405,15 +406,22 @@ export const compileObserveStrategyDecision = <R>(
     const hasCoHeldPositions =
       supportsConcurrentDisjointPositions(input.strategy) &&
       portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
+      ? undefined
+      : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+    const leaseCoversNextWindow =
+      !isXenonProtocol(protocol) ||
+      nextWindowDueMs === undefined ||
+      nextWindowDueMs + protocol.inferenceValidityMs <= admissionExpiresAt
     // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
+    // A flat Xenon attempt whose lease cannot cover the next signal window finalizes as NO_TRADE instead of
+    // blocking the next completed-bar boundary until unused-entry expiry.
     if (
       decision.selectedSymbols.length === 0 &&
       (hasCoHeldPositions ||
-        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
+        (leaseCoversNextWindow &&
+          admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)))
     ) {
-      const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
-        ? undefined
-        : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
       // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
       // signal window's inference interval; executionAdvanceDeadline already schedules the
       // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
