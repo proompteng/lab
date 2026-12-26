@@ -2,7 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { decideJevEntry } from './decision'
-import { jevEligibleEntryBoundaryCrossed, jevPendingEntryBoundaryCrossed } from './entry-invalidation'
+import {
+  evaluateJevEntryEvidenceDrift,
+  isXenonMiddayContinuationPlan,
+  JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+  jevEligibleEntryBoundaryCrossed,
+  jevPendingEntryBoundaryCrossed,
+  latestFreshTradeMicros,
+} from './entry-invalidation'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { shortNativeEntryFixture } from './short-entry.test-support'
 import { jevPricingQuery } from './runtime'
@@ -151,4 +158,294 @@ test('v52 wide-quote boundary invalidation triggers only when both sides cross s
       jevEligibleEntryBoundaryCrossed(longLevels, { ...quote, bidPrice: 99.0, askPrice: 99.9, bidSize: 0 }, true),
     ),
   ).toBe(false)
+})
+
+describe('spread-immune Jev entry evidence drift and thesis-reversal invalidation', () => {
+  const baseQuote = short.snapshot.latestQuotes['AAPL']!
+  const makeQuote = (bidPrice: number, askPrice: number, bidSize = 100, askSize = 100) => ({
+    ...baseQuote,
+    bidPrice,
+    askPrice,
+    bidSize,
+    askSize,
+  })
+  const baseTrade = short.snapshot.trades[0]!
+  const observedAt = '2026-09-04T15:00:05.000Z'
+  const makeTrade = (price: number, eventAt: string, ingestedAt = eventAt) => ({
+    ...baseTrade,
+    symbol: 'AAPL',
+    price,
+    eventAt,
+    ingestedAt,
+  })
+
+  test('enforces exact 10bp BigInt boundary for chase, post-observation reversal, and signal-bar reversal', () => {
+    expect(JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS).toBe(15)
+    const obsQuote = makeQuote(99.99, 100.01) // midpoint 100.00 (2bp spread)
+
+    // LONG chase: +10.000bp passes, +10.001bp fails
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(100.09, 100.11), // midpoint 100.10 (+10.000bp)
+        }),
+      ),
+    ).toMatchObject({ valid: true, kind: null, reason: null, observationAnchorKind: 'tight-quote-midpoint' })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(100.090001, 100.110001), // midpoint 100.100001 (+10.0001bp)
+        }),
+      ),
+    ).toMatchObject({ valid: false, kind: 'POST_OBSERVATION_CHASE', reason: 'Xenon entry quote drift' })
+
+    // SHORT chase: -10.000bp passes, -10.001bp fails
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: true,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(99.89, 99.91), // midpoint 99.90 (+10.000bp adverse)
+        }),
+      ),
+    ).toMatchObject({ valid: true, kind: null })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: true,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(99.889999, 99.909999),
+        }),
+      ),
+    ).toMatchObject({ valid: false, kind: 'POST_OBSERVATION_CHASE', reason: 'Xenon entry quote drift' })
+
+    // LONG post-observation reversal: -10.000bp passes, -10.001bp fails
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(99.89, 99.91),
+        }),
+      ),
+    ).toMatchObject({ valid: true, kind: null })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(99.889999, 99.909999),
+        }),
+      ),
+    ).toMatchObject({
+      valid: false,
+      kind: 'POST_OBSERVATION_REVERSAL',
+      reason: 'Jev post-observation thesis reversal',
+    })
+
+    // SHORT post-observation reversal: +10.000bp passes, +10.001bp fails
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: true,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(100.09, 100.11),
+        }),
+      ),
+    ).toMatchObject({ valid: true, kind: null })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: true,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: obsQuote,
+          pricingQuote: makeQuote(100.090001, 100.110001),
+        }),
+      ),
+    ).toMatchObject({
+      valid: false,
+      kind: 'POST_OBSERVATION_REVERSAL',
+      reason: 'Jev post-observation thesis reversal',
+    })
+
+    // Signal-bar reversal (0bp obs->pricing drift, >10bp bar->pricing reversal)
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: makeQuote(99.89, 99.91),
+          pricingQuote: makeQuote(99.89, 99.91),
+          signalBarCloseMicros: 100_000_000n,
+        }),
+      ),
+    ).toMatchObject({ valid: true, kind: null })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: makeQuote(99.88, 99.9),
+          pricingQuote: makeQuote(99.88, 99.9),
+          signalBarCloseMicros: 100_000_000n,
+        }),
+      ),
+    ).toMatchObject({ valid: false, kind: 'SIGNAL_BAR_REVERSAL', reason: 'Jev signal-bar thesis reversal' })
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: true,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: makeQuote(100.1, 100.12),
+          pricingQuote: makeQuote(100.1, 100.12),
+          signalBarCloseMicros: 100_000_000n,
+        }),
+      ),
+    ).toMatchObject({ valid: false, kind: 'SIGNAL_BAR_REVERSAL', reason: 'Jev signal-bar thesis reversal' })
+  })
+
+  test('ignores wide IEX stub quotes and falls back to fresh trade anchors cleanly', () => {
+    const wideObs = makeQuote(133.12, 135.58) // ~183bp spread
+    const wideCur = makeQuote(133.12, 135.58)
+
+    // Without fresh trade at observation, wide stub does not fabricate midpoint drift.
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: wideObs,
+          pricingQuote: wideCur,
+        }),
+      ),
+    ).toMatchObject({ valid: true, observationAnchorKind: null, pricingAnchorKind: null })
+
+    // With fresh trade anchors on wide spreads: +3.7bp admitted, +12bp chase & -12bp reversal rejected.
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: wideObs,
+          pricingQuote: wideCur,
+          observationTradeMicros: 134_350_000n,
+          pricingAnchorMicros: 134_400_000n,
+        }),
+      ),
+    ).toMatchObject({ valid: true, observationAnchorKind: 'fresh-trade', pricingAnchorKind: 'fresh-trade' })
+
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: wideObs,
+          pricingQuote: wideCur,
+          observationTradeMicros: 134_350_000n,
+          pricingAnchorMicros: 134_512_000n,
+        }),
+      ),
+    ).toMatchObject({
+      valid: false,
+      kind: 'POST_OBSERVATION_CHASE',
+      reason: 'Xenon entry quote drift',
+      observationAnchorKind: 'fresh-trade',
+      pricingAnchorKind: 'fresh-trade',
+    })
+
+    expect(
+      Result.getOrThrow(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: wideObs,
+          pricingQuote: wideCur,
+          observationTradeMicros: 134_350_000n,
+          pricingAnchorMicros: 134_188_000n,
+        }),
+      ),
+    ).toMatchObject({
+      valid: false,
+      kind: 'POST_OBSERVATION_REVERSAL',
+      reason: 'Jev post-observation thesis reversal',
+      observationAnchorKind: 'fresh-trade',
+      pricingAnchorKind: 'fresh-trade',
+    })
+  })
+
+  test('latestFreshTradeMicros enforces causality and fails closed on invalid inputs', () => {
+    const valid = makeTrade(100.25, '2026-09-04T15:00:00.000Z', '2026-09-04T15:00:00.100Z')
+    const futureEvent = makeTrade(101.0, '2026-09-04T15:00:06.000Z', '2026-09-04T15:00:06.000Z')
+    const futureIngest = makeTrade(102.0, '2026-09-04T15:00:04.000Z', '2026-09-04T15:00:06.000Z')
+    const invertedClock = makeTrade(103.0, '2026-09-04T15:00:04.000Z', '2026-09-04T15:00:03.000Z')
+    const stale = makeTrade(104.0, '2026-09-04T14:59:30.000Z', '2026-09-04T14:59:30.000Z')
+    expect(
+      Result.getOrThrow(
+        latestFreshTradeMicros([stale, valid, futureEvent, futureIngest, invertedClock], 'AAPL', observedAt, 30_000),
+      ),
+    ).toBe(100_250_000n)
+    expect(Result.getOrThrow(latestFreshTradeMicros([stale], 'AAPL', observedAt, 30_000))).toBeUndefined()
+    expect(Result.isFailure(latestFreshTradeMicros([valid], 'AAPL', observedAt, -1))).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: -1,
+          maximumReversalDriftBps: 10,
+          observationQuote: makeQuote(99.99, 100.01),
+          pricingQuote: makeQuote(99.99, 100.01),
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateJevEntryEvidenceDrift({
+          short: false,
+          maximumChaseDriftBps: 10,
+          maximumReversalDriftBps: 10,
+          observationQuote: makeQuote(99.99, 100.01),
+          pricingQuote: makeQuote(99.99, 100.01),
+          maximumTightQuoteSpreadBps: -5,
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('isXenonMiddayContinuationPlan matches only XENON_V2D P2_ tags', () => {
+    expect(isXenonMiddayContinuationPlan({ levels: { source: { setup: 'XENON_V2D', tag: 'P2_MID_SEMI' } } })).toBe(true)
+    expect(isXenonMiddayContinuationPlan({ levels: { source: { setup: 'XENON_V2D', tag: 'P2_MID_ETF' } } })).toBe(true)
+    expect(isXenonMiddayContinuationPlan({ levels: { source: { setup: 'XENON_V2D', tag: 'F1_DIR_SEMI' } } })).toBe(
+      false,
+    )
+    expect(isXenonMiddayContinuationPlan({ levels: { source: { setup: 'XENON_V2D', tag: 'F3_W1A_L' } } })).toBe(false)
+    expect(isXenonMiddayContinuationPlan({ levels: { source: { setup: 'SUPPORT_RECOVERY', tag: 'P2_MID' } } })).toBe(
+      false,
+    )
+  })
 })
