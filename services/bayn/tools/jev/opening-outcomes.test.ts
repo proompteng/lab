@@ -102,6 +102,11 @@ test('F1 holds past minute 29 and requires the hedge', () => {
   expect(openingOutcome(f1).netUsd).toBeCloseTo(-12.43, 5)
   const stress = openingBasketStress(f1.orders, bars, input.sessionDate)!
   expect(stress.hedge).toMatchObject({ netExposureBeforeUsd: 10000, netExposureAfterUsd: 0 })
+  const oddLots = bars.map((b) => (b.symbol === 'NVDA' && b.minute === 3 ? { ...b, open: 100.5 } : b))
+  expect(openingBasketStress(f1.orders, oddLots, input.sessionDate)?.hedge).toMatchObject({
+    netExposureBeforeUsd: 9949.5,
+    netExposureAfterUsd: 50.5,
+  })
   expect(stress.sixBpsNetUsd).toBeCloseTo(-24.43, 5)
   expect(openingBasketStress(f1.orders, [], input.sessionDate)).toBeNull()
   expect(openingOutcome({ ...f1, decisionsBySymbol: { NVDA: f1.decisionsBySymbol.NVDA } }).trades).toBe(0)
@@ -165,4 +170,37 @@ test('distinguishes stop-limit gap-through from missing bars and reports resumed
   const mixedReport = openingBasketReport(orders, mixedBars, '2026-12-23')
   expect(mixedReport.unpricedReasons).toEqual({ NVDA: 'STOP_LIMIT_GAP_THROUGH', AAPL: 'MISSING_BAR' })
   expect(mixedReport.gapThroughOpenMarkUsd).toBeNull()
+})
+
+test('regression: duplicate minute bars and corrupted entry bars return INVALID_BAR', () => {
+  const [long] = orders
+  const dupBars = [...bars, bars.find((b) => b.symbol === 'NVDA' && b.minute === 10)!]
+  expect(openingLegDetail(long, dupBars, '2026-12-23')).toEqual({
+    ok: false,
+    reason: 'INVALID_BAR',
+    gapOpenMarkUsd: null,
+  })
+
+  const dupEntryBars = [...bars, bars.find((b) => b.symbol === 'NVDA' && b.minute === 3)!]
+  expect(openingLegDetail(long, dupEntryBars, '2026-12-23')).toEqual({
+    ok: false,
+    reason: 'INVALID_BAR',
+    gapOpenMarkUsd: null,
+  })
+
+  const corruptEntry = bars.map((b) =>
+    b.symbol === 'NVDA' && b.minute === 3 ? { ...b, open: 95, low: 96, high: 97, close: 96, volume: 1000 } : b,
+  )
+  expect(openingLegDetail(long, corruptEntry, '2026-12-23')).toEqual({
+    ok: false,
+    reason: 'INVALID_BAR',
+    gapOpenMarkUsd: null,
+  })
+
+  const zeroVolEntry = bars.map((b) => (b.symbol === 'NVDA' && b.minute === 3 ? { ...b, volume: 0 } : b))
+  expect(openingLegDetail(long, zeroVolEntry, '2026-12-23')).toEqual({
+    ok: false,
+    reason: 'INVALID_BAR',
+    gapOpenMarkUsd: null,
+  })
 })
