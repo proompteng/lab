@@ -376,3 +376,47 @@ test('the first partial fill closes the entire grace window, without charging fo
   expect(replayRollingXenon(isolated, 'rolling', 'quotes').netUsd).toBeNull()
   expect(replayRollingXenon({ ...isolated, book: new Map() }, 'one-per-window', 'quotes').netUsd).toBeNull()
 })
+
+test('an execution quote cannot choose a substitute at the same timestamp', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const end = at(window.minute + 1)
+  const simulate = (ask: number) => {
+    const quotes = window.signals.map(
+      ({ symbol }, i) =>
+        [
+          sessionDate,
+          window.minute,
+          symbol,
+          [end + 900, end + 950, 100.45, 100.46, 100, 100],
+          [end + 2300, end + 2400, 100.45, i === 0 ? ask : 100.46, 100, 100],
+        ] as const,
+    )
+    const priced = planWindows(session, quotes)
+    return replayRollingXenon({ ...priced, windows: [window] }, 'one-per-window', 'quotes')
+  }
+  expect(simulate(100.46).trades.map((t) => t.symbol)).toEqual([window.signals[0]!.symbol])
+  expect(simulate(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+})
+
+test('the future opening price cannot resize an order, choose another leg or release its reserved capital', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const symbol = window.signals[0]!.symbol
+  const atPrice = (price: number) => {
+    const changed = planWindows({
+      ...session,
+      bars: session.bars.map((b) =>
+        b.symbol === symbol && b.minute === 47
+          ? { ...b, open: price, high: Math.max(b.high, price), low: Math.min(b.low, price) }
+          : b,
+      ),
+    })
+    return { ...changed, windows: [window] }
+  }
+  const run = (price: number) => replayRollingXenon(atPrice(price), 'one-per-window', 'bars')
+  expect(run(100.01).trades[0]!.requested).toBe(run(100.51).trades[0]!.requested)
+  expect(run(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+  const basket = (price: number) => replayRollingXenon({ ...atPrice(price), equity: 49000 }, 'rolling', 'bars').trades
+  expect(basket(101)).toEqual(basket(100.45).slice(1))
+})
