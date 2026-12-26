@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
@@ -133,6 +133,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
+  intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,
