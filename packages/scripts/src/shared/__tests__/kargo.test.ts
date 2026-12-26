@@ -562,11 +562,7 @@ const expected = {
     creationCriteria: 'single',
     images: [imageRepo('buzz')],
     apps: ['buzz'],
-    includePaths: [
-      'third_party/buzz',
-      '.github/workflows/buzz-relay-build-push.yml',
-      'argocd/applications/buzz',
-    ],
+    includePaths: ['third_party/buzz', '.github/workflows/buzz-relay-build-push.yml', 'argocd/applications/buzz'],
   },
 } as const
 

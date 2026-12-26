@@ -89,6 +89,7 @@ jobs:
               - '!packages/**/__snapshots__/**'
               - 'packages/scripts/src/jangar/**'
               - 'argocd/applications/jangar/**'
+              - 'argocd/bootstrap/jangar/**'
               - 'nix/images/jangar.nix'
               - 'patches/effect@4.1.4.patch'
               - 'tsconfig.base.json'
