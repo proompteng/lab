@@ -10,6 +10,12 @@ from pathlib import Path
 
 import pytest
 
+from bayn_research.jev import passive_entry_queue
+from bayn_research.jev.compound_stack_w2 import (
+    CompoundReplayConfig,
+    load_jev_request_counts_by_date,
+    replay_compound_portfolio,
+)
 from bayn_research.jev.jev_metalabel_calibration import (
     JevProposalRecord,
     MinuteBar,
@@ -27,7 +33,6 @@ from bayn_research.jev.passive_entry_queue import (
     compute_arrival_bucket_ms,
     evaluate_adverse_selection_cohort,
     evaluate_undisplaced_matched_comparison,
-    load_jev_request_counts_by_date,
     replay_passive_queue_portfolio,
     simulate_entry_execution,
 )
@@ -1539,6 +1544,21 @@ def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> 
             "miss_idle", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: 10}
         )
 
+    with pytest.raises(ValueError, match="missing"):
+        replay_passive_queue_portfolio(
+            "none_idle",
+            dates,
+            {},
+            {},
+            {},
+            {},
+            {},
+            None,
+            cfg,
+            env,
+            request_counts_by_date={TEST_DATE: 10, idle_date: None},
+        )
+
     with pytest.raises(ValueError, match="non-negative integer"):
         replay_passive_queue_portfolio(
             "neg", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: -1, idle_date: 0}
@@ -1556,6 +1576,9 @@ def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> 
 
 
 def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposals(tmp_path: Path) -> None:
+    # Conflicting duplicate loader removed from passive_entry_queue.
+    assert not hasattr(passive_entry_queue, "load_jev_request_counts_by_date")
+
     hdr = "request_id\tsymbol\tobserved_at\tjev_completed_at\tjev_status\tproposals_json\n"
     multi_props = json.dumps([{"proposalId": "p1"}, {"proposalId": "p2"}, {"proposalId": "p3"}])
     rows = [
@@ -1563,9 +1586,9 @@ def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposal
         f"req1\tNVDA\t2026-11-18T15:00:00Z\t2026-11-18T15:00:01Z\tRECEIVED\t{multi_props}\n",
         # Duplicate request_id row -> still 1.
         f"req1\tNVDA\t2026-11-18T15:00:00Z\t2026-11-18T15:00:01Z\tRECEIVED\t{multi_props}\n",
-        # FAILED row on same date -> included when received_only=False, excluded when True.
+        # FAILED row on same date -> excluded by default, included when requested (uses observed_at fallback).
         "req2\tAAPL\t2026-11-18T15:05:00Z\t\tFAILED\t[]\n",
-        # Non-V54 symbol -> excluded when symbols filter is passed.
+        # Crypto symbol -> excluded by default.
         "req3\tETH/USD\t2026-11-18T15:10:00Z\t2026-11-18T15:10:01Z\tRECEIVED\t[]\n",
         # UTC midnight+30m falls on 2026-11-17 in America/New_York!
         "req4\tNVDA\t2026-11-18T00:30:00Z\t2026-11-18T00:30:01Z\tRECEIVED\t[]\n",
@@ -1578,22 +1601,201 @@ def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposal
 
     dates = ["2026-11-17", "2026-11-18", "2026-11-27"]
     for path in (tsv_path, gz_path):
-        assert load_jev_request_counts_by_date(path, dates) == {"2026-11-17": 1, "2026-11-18": 3, "2026-11-27": 0}
-        assert load_jev_request_counts_by_date(path, dates, symbols={"NVDA", "AAPL"}) == {
+        # Default: RECEIVED only, crypto excluded, unobserved date 2026-11-27 strictly omitted.
+        default_counts = load_jev_request_counts_by_date(path, dates=dates)
+        assert default_counts == {"2026-11-17": 1, "2026-11-18": 1}
+        assert "2026-11-27" not in default_counts
+
+        assert load_jev_request_counts_by_date(
+            path, dates=dates, symbols={"NVDA", "AAPL"}, statuses={"RECEIVED", "FAILED"}
+        ) == {
             "2026-11-17": 1,
             "2026-11-18": 2,
-            "2026-11-27": 0,
         }
-        assert load_jev_request_counts_by_date(path, dates, symbols={"NVDA", "AAPL"}, received_only=True) == {
+        assert load_jev_request_counts_by_date(path, dates=dates, symbols={"NVDA", "AAPL"}, statuses={"RECEIVED"}) == {
             "2026-11-17": 1,
             "2026-11-18": 1,
-            "2026-11-27": 0,
         }
+
+        # Feeding raw loader output directly into replay fails closed on unobserved 2026-11-27.
+        with pytest.raises(ValueError, match="2026-11-27"):
+            replay_passive_queue_portfolio(
+                "raw_missing",
+                dates,
+                {},
+                {},
+                {},
+                {},
+                {},
+                None,
+                PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+                PortfolioEnvelopeConfig(request_cost_usd=0.001),
+                request_counts_by_date=default_counts,
+            )
 
     bad_path = tmp_path / "bad_receipts.tsv"
     bad_path.write_text(hdr + "\tNVDA\t2026-11-18T15:00:00Z\t\tRECEIVED\t[]\n", encoding="utf-8")
     with pytest.raises(ValueError, match="missing request_id"):
-        load_jev_request_counts_by_date(bad_path, ["2026-11-18"])
+        load_jev_request_counts_by_date(bad_path, dates=["2026-11-18"])
+
+
+def test_spendable_capital_parity_between_1m_and_5s_long_and_short() -> None:
+    eq0 = 93_005.28
+    day = TEST_DATE
+    ev_ms = BASE_MS - 1_000
+    # 1m bar volume large enough to never bind; wide stop so notional/funding binds strictly.
+    # For LONG @ $100: funding cap = $93,005.28 -> 930 sh.
+    # For SHORT @ $100 (1.5x collateral): funding cap = $93,005.28 / 1.5 = $62,003.52 -> 620 sh.
+    for direction, expected_sh in ((1, 930), (-1, 620)):
+        stop_px = 99.80 if direction == 1 else 100.20
+        tgt_px = 105.00 if direction == 1 else 95.00
+        p = replace(
+            _prop(
+                f"PAR_{direction}",
+                symbol="AAPL",
+                direction=direction,
+                entry_px=100.0,
+                stop_px=stop_px,
+                target_px=tgt_px,
+                entry_min=31,
+            ),
+            session_date=day,
+            decision_minute=29.983333,
+            cluster="C1",
+            prior_bar_volume=100_000.0,
+        )
+        bars = {(p.symbol, day): _bars_from(0, 385, 100.0)}
+        bid_px, ask_px = (99.98, 100.00) if direction == 1 else (100.00, 100.02)
+        quotes = {(p.symbol, day): {BASE_MS: _qb(BASE_MS, bid_px, ask_px, bsz=10_000, asz=10_000)}}
+        c_cfg = CompoundReplayConfig(
+            starting_equity_usd=eq0,
+            slippage_bps_per_side=0.0,
+            max_gross_weight=1.80,
+            max_net_weight=1.00,
+            max_position_weight=1.00,
+            max_open_risk_bps=400.0,
+            risk_budget_bps=250.0,
+            buying_power_multiplier=1.0,
+            allow_intraday_profit_reuse=False,
+        )
+        r_1m = replay_compound_portfolio(
+            {day: [p]}, [day], bars, lambda *_: 1.0, c_cfg, session_close_minutes_by_date={day: 390}
+        )
+        assert len(r_1m.replay.trades) == 1
+        assert r_1m.replay.trades[0].shares == expected_sh
+        assert r_1m.peak_bp_used_usd <= eq0 + 1e-9
+
+        p_env = PortfolioEnvelopeConfig(
+            starting_equity_usd=eq0,
+            envelope="conservative_v6",
+            use_breadth_flip_exit=False,
+            risk_budget_bps_override=250.0,
+            allow_intraday_profit_reuse=False,
+        )
+        p_cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+        r_5s = replay_passive_queue_portfolio(
+            f"par_{direction}",
+            [day],
+            {day: [(ev_ms, p, 1.0)]},
+            quotes,
+            {},
+            bars,
+            {day: 390},
+            None,
+            p_cfg,
+            p_env,
+        )
+        assert r_5s.filled_orders == 1
+        assert r_5s.filled_shares_total == expected_sh
+
+    # After a realized +$10,000 win, BOTH 1m and 5s with allow_intraday_profit_reuse=False cap the
+    # subsequent LONG entry at original equity ($93,005.28 -> 930 sh), NOT $103,005.28 (1030 sh).
+    p_win = replace(
+        _prop("W_PAR", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.80, target_px=120.0, entry_min=31),
+        session_date=day,
+        decision_minute=29.983333,
+        cluster="C1",
+        prior_bar_volume=100_000.0,
+    )
+    p_next = replace(
+        _prop("N_PAR", symbol="MSFT", direction=1, entry_px=100.0, stop_px=99.80, target_px=110.0, entry_min=34),
+        session_date=day,
+        decision_minute=32.983333,
+        cluster="C2",
+        prior_bar_volume=100_000.0,
+    )
+    b_aapl = _bars_from(0, 385, 100.0)
+    b_aapl[31] = MinuteBar(100.0, 131.0, 100.0, 130.0, 10_000.0, 120.0)
+    bars2 = {("AAPL", day): b_aapl, ("MSFT", day): _bars_from(0, 385, 100.0)}
+    quotes2 = {
+        ("AAPL", day): {BASE_MS: _qb(BASE_MS, 99.98, 100.00, bsz=10_000, asz=10_000)},
+        ("MSFT", day): {BASE_MS + 180_000: _qb(BASE_MS + 180_000, 99.98, 100.00, bsz=10_000, asz=10_000)},
+    }
+    c_cfg_nr = CompoundReplayConfig(
+        starting_equity_usd=eq0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        target_extension_multiplier=1.0,
+        max_gross_weight=1.80,
+        max_net_weight=1.00,
+        max_position_weight=1.00,
+        max_open_risk_bps=400.0,
+        risk_budget_bps=250.0,
+        buying_power_multiplier=1.0,
+        allow_intraday_profit_reuse=False,
+    )
+    r1_nr = replay_compound_portfolio(
+        {day: [p_win, p_next]}, [day], bars2, lambda *_: 1.0, c_cfg_nr, session_close_minutes_by_date={day: 390}
+    )
+    r1_re = replay_compound_portfolio(
+        {day: [p_win, p_next]},
+        [day],
+        bars2,
+        lambda *_: 1.0,
+        replace(c_cfg_nr, allow_intraday_profit_reuse=True),
+        session_close_minutes_by_date={day: 390},
+    )
+    assert [t.shares for t in r1_nr.replay.trades] == [930, 930]
+    assert [t.shares for t in r1_re.replay.trades] == [930, 1116]
+    assert r1_nr.peak_bp_used_usd <= eq0 + 1e-9
+
+    p_env_nr = PortfolioEnvelopeConfig(
+        starting_equity_usd=eq0,
+        envelope="conservative_v6",
+        use_breadth_flip_exit=False,
+        target_extension_multiplier=1.0,
+        risk_budget_bps_override=250.0,
+        allow_intraday_profit_reuse=False,
+    )
+    p_cfg2 = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    ev2 = BASE_MS + 180_000 - 1_000
+    r5_nr = replay_passive_queue_portfolio(
+        "nr2",
+        [day],
+        {day: [(ev_ms, p_win, 1.0), (ev2, p_next, 1.0)]},
+        quotes2,
+        {},
+        bars2,
+        {day: 390},
+        None,
+        p_cfg2,
+        p_env_nr,
+    )
+    r5_re = replay_passive_queue_portfolio(
+        "re2",
+        [day],
+        {day: [(ev_ms, p_win, 1.0), (ev2, p_next, 1.0)]},
+        quotes2,
+        {},
+        bars2,
+        {day: 390},
+        None,
+        p_cfg2,
+        replace(p_env_nr, allow_intraday_profit_reuse=True),
+    )
+    assert r5_nr.filled_shares_total == 1860  # 930 + 930
+    assert r5_re.filled_shares_total == 1860  # max_sym on conservative_v6 is fixed at eq0 (930 + 930)
+    assert r1_nr.replay.trades[1].shares == 930
 
 
 def test_allow_intraday_profit_reuse_blocks_unsettled_gains_but_applies_losses() -> None:
