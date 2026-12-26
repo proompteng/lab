@@ -454,7 +454,7 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
       },
     },
     shadowComparison: {
-      schemaVersion: 'bayn.prospective-shadow-comparison.v1' as const,
+      schemaVersion: 'bayn.prospective-shadow-comparison.v2' as const,
       mode: 'shadow' as const,
       grantsLiveCapitalAuthority: false as const,
       cohortId: 'bayn.prospective-shadow-cohort.v1',
@@ -469,6 +469,8 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
           cumulativeLiveNetMicros: '20000000',
           cumulativeChallengerNetMicros: '25000000',
           cumulativeExcessNetMicros: '5000000',
+          netExcludingBestThreeMicros: null,
+          excessExcludingBestThreeMicros: null,
           meanDailyExcessBps: 2.5,
           entryFillRateDelta: 0,
           entryVsSignalSlippageDeltaBps: 0,
