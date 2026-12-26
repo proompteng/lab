@@ -27,6 +27,8 @@ import {
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
+  xenonV59ReentryGatedChallengerId,
+  xenonV59ReentryGatedToShadowChallengerReceipt,
   xenonV59WinnerHoldChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
@@ -73,6 +75,7 @@ export {
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
+  xenonV59ReentryGatedChallengerId,
   xenonV59WinnerHoldChallengerId,
 }
 
@@ -134,8 +137,16 @@ export type XenonParityMeasurement =
       readonly v59P2SingleLegChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegWinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59ReentryGatedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
+
+const v59CausalSuiteChallengerIds = new Set<string>([
+  xenonV59CausalControlChallengerId,
+  xenonV59P2SingleLegChallengerId,
+  xenonV59WinnerHoldChallengerId,
+  xenonV59P2SingleLegWinnerHoldChallengerId,
+])
 
 /**
  * Returns the shadow challengers attached to a measured Xenon session.
@@ -151,7 +162,46 @@ export const collectXenonShadowChallengers = (
     ...(parity.v59P2SingleLegChallenger !== undefined ? [parity.v59P2SingleLegChallenger] : []),
     ...(parity.v59WinnerHoldChallenger !== undefined ? [parity.v59WinnerHoldChallenger] : []),
     ...(parity.v59P2SingleLegWinnerHoldChallenger !== undefined ? [parity.v59P2SingleLegWinnerHoldChallenger] : []),
+    ...(parity.v59ReentryGatedChallenger !== undefined ? [parity.v59ReentryGatedChallenger] : []),
   ]
+}
+
+/**
+ * Keeps the 4-arm causal suite strictly paired across accumulated track dates.
+ * When a track contains pre-rollout legacy 2-arm observations alongside 4-arm
+ * observations, exclude the 4 suite IDs on dates missing any arm (so legacy
+ * causal-control/winner-hold PnL cannot leak into only half the experiment) and
+ * coerce mixed-completeness suite dates to INCOMPLETE across all 4 arms.
+ * Independent challengers (e.g., approved default, reentry) keep full history.
+ */
+const filterPairedV59SuiteChallengers = (
+  observations: readonly XenonShadowTrackObservation[],
+): readonly ShadowChallengerReceiptLike[] => {
+  const hasFourArmSuite = observations.some((obs) =>
+    obs.challengers.some(
+      (c) =>
+        c.challengerId === xenonV59P2SingleLegChallengerId ||
+        c.challengerId === xenonV59P2SingleLegWinnerHoldChallengerId,
+    ),
+  )
+  if (!hasFourArmSuite) return observations.flatMap((obs) => obs.challengers)
+
+  return observations.flatMap((obs) => {
+    const suiteReceipts = obs.challengers.filter((c) => v59CausalSuiteChallengerIds.has(c.challengerId))
+    const suiteIdsOnDay = new Set(suiteReceipts.map((c) => c.challengerId))
+    if (suiteIdsOnDay.size < v59CausalSuiteChallengerIds.size) {
+      return obs.challengers.filter((c) => !v59CausalSuiteChallengerIds.has(c.challengerId))
+    }
+    const anyIncomplete = suiteReceipts.some((c) => c.status === 'INCOMPLETE' || c.netPnlMicros === null)
+    const anySettled = suiteReceipts.some((c) => c.status !== 'INCOMPLETE' && c.netPnlMicros !== null)
+    if (!anyIncomplete || !anySettled) return obs.challengers
+    return obs.challengers.map((c) => {
+      if (!v59CausalSuiteChallengerIds.has(c.challengerId) || c.status === 'INCOMPLETE' || c.netPnlMicros === null) {
+        return c
+      }
+      return { ...c, status: 'INCOMPLETE' as const, grossPnlMicros: null, netPnlMicros: null }
+    })
+  })
 }
 
 export type XenonShadowSessionOutcome =
@@ -568,6 +618,10 @@ export const measureXenonParity = <E, R>(
       if (Result.isFailure(suiteResult)) {
         return { status: 'unavailable' as const, reason: suiteResult.failure.message }
       }
+      const v59ReentryResult = xenonV59ReentryGatedToShadowChallengerReceipt(parityResult.success)
+      if (Result.isFailure(v59ReentryResult)) {
+        return { status: 'unavailable' as const, reason: v59ReentryResult.failure.message }
+      }
       return {
         status: 'ok' as const,
         scheduleComparison,
@@ -578,6 +632,7 @@ export const measureXenonParity = <E, R>(
         v59P2SingleLegChallenger: suiteResult.success.p2SingleLegChallenger,
         v59WinnerHoldChallenger: suiteResult.success.winnerHoldChallenger,
         v59P2SingleLegWinnerHoldChallenger: suiteResult.success.p2SingleLegWinnerHoldChallenger,
+        v59ReentryGatedChallenger: v59ReentryResult.success,
       }
     }
     return {
@@ -686,7 +741,7 @@ export const learnXenonShadow = (
   const historyHash = digest(observations)
 
   const allLiveSessions = observations.map((row) => row.liveSession)
-  const allChallengers = observations.flatMap((row) => row.challengers)
+  const allChallengers = filterPairedV59SuiteChallengers(observations)
   const allParityReceipts = observations.flatMap((row) => (row.parity === null ? [] : [row.parity]))
   const comparisonResult = compareLiveVsShadowChallengers(allLiveSessions, allChallengers)
   if (Result.isFailure(comparisonResult)) return null

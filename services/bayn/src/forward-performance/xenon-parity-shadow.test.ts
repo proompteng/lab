@@ -16,6 +16,8 @@ import {
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
+  xenonV59ReentryGatedChallengerId,
+  xenonV59ReentryGatedToShadowChallengerReceipt,
   xenonV59WinnerHoldChallengerId,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
@@ -2077,4 +2079,163 @@ test('gatedRolling skips weak windows, admits first strong window, and caps P2 b
   expect(missing.comparison.gatedRolling.theoreticalNetPnlMicros).toBeNull()
   expect(missing.comparison.gatedRollingVsRollingDeltaMicros).toBeNull()
   expect(missing.comparison.gatedRollingVsScheduledDeltaMicros).toBeNull()
+})
+
+test('v59 reentry-gated shadow challenger enforces POST_WIN_SAME_ONLY_AND_MAX_2 while requiring Jev approvals', () => {
+  const input = {
+    ...rollingFixture(390, true),
+    protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+    rollingEntries: true,
+    sessionOpenAt: '2026-12-21T14:30:00.000Z',
+  }
+  const control = Result.getOrThrow(simulateXenonParityShadow(input))
+  const approvals = approveAllEvaluations(control).map((ev) => {
+    const close = Date.parse(input.sessionOpenAt) + (ev.signalMinute! + 1) * 60_000
+    return { ...ev, barCloseAt: new Date(close).toISOString(), decidedAt: new Date(close + 400).toISOString() }
+  })
+
+  const full = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: approvals }))
+  const reentry = full.v59ApprovalParity?.v59ReentryParity
+  expect(reentry).toBeDefined()
+  expect(reentry!.policyHash).toMatch(/^[a-f0-9]{64}$/)
+  expect(reentry!.coverageGaps).toEqual([])
+  // Replay stays deterministic across repeated runs and never mutates sim1 or sim2.
+  const fullRepeat = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: approvals }))
+  expect(fullRepeat.v59ApprovalParity?.v59ReentryParity).toEqual(reentry)
+  expect(full.theoreticalLegs).toEqual(control.theoreticalLegs)
+
+  // Every leg in the reentry-gated trajectory respects the session cap, win-only, and same-side invariants.
+  const closedBySym = new Map<string, { side: 'LONG' | 'SHORT'; net: bigint }[]>()
+  for (const leg of reentry!.trajectoryLegs) {
+    const prior = closedBySym.get(leg.symbol) ?? []
+    expect(prior.length).toBeLessThan(2)
+    if (prior.length > 0) {
+      const last = prior.at(-1)!
+      expect(last.net > 0n).toBe(true)
+      expect(leg.side).toBe(last.side)
+    }
+    closedBySym.set(leg.symbol, [...prior, { side: leg.side, net: BigInt(leg.netPnlMicros) }])
+  }
+
+  const receipt = Result.getOrThrow(xenonV59ReentryGatedToShadowChallengerReceipt(full))
+  expect(receipt.challengerId).toBe('xenon-v59-jev-reentry-gated-parity')
+  expect(receipt.status).toBe(reentry!.trajectoryLegCount > 0 ? 'MEASURED' : 'NO_FILLS')
+  expect(receipt.entryFillRate).toBeNull()
+  expect(receipt.netPnlMicros).toBe(reentry!.trajectoryNetPnlMicros)
+
+  // Jev still has a consequential veto on every admitted entry: vetoing all yields NO_FILLS and 0 P&L.
+  const allVetoed = approvals.map((ev) => ({ ...ev, activeAdmitted: false, activeReason: 'RED_FLAG_VETO' }))
+  const vetoedRun = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: allVetoed }))
+  const vetoedReceipt = Result.getOrThrow(xenonV59ReentryGatedToShadowChallengerReceipt(vetoedRun))
+  expect(vetoedReceipt.status).toBe('NO_FILLS')
+  expect(vetoedReceipt.netPnlMicros).toBe('0')
+
+  // Missing Jev evaluation forces fail-closed INCOMPLETE status and null P&L.
+  const missingRun = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: [] }))
+  const missingReceipt = Result.getOrThrow(xenonV59ReentryGatedToShadowChallengerReceipt(missingRun))
+  expect(missingReceipt.status).toBe('INCOMPLETE')
+  expect(missingReceipt.netPnlMicros).toBeNull()
+})
+
+test('v59 reentry-gated shadow records blocks when a session has repeated losing or flipped entries', () => {
+  // Construct a synthetic session with alternating momentum reversals so rolling entries close and re-enter.
+  const n = v52CandidateSymbols.length
+  const totalMinutes = 390
+  const bars: Record<string, XenonMinuteBar[]> = {}
+  for (let i = 0; i < n; i += 1) {
+    const sym = v52CandidateSymbols[i]!
+    const base = 100 + i * 2
+    const rows: XenonMinuteBar[] = []
+    let px = base
+    for (let m = 0; m < totalMinutes; m += 1) {
+      // Sharp reversal between morning up-leg, midday drop, and afternoon rebound.
+      const step = m < 100 ? 0.0008 : m < 220 ? -0.0012 : 0.0009
+      const open = px
+      const close = px * (1 + (sym === 'QQQ' ? step * 0.5 : step))
+      rows.push({
+        open,
+        high: Math.max(open, close) * 1.0004,
+        low: Math.min(open, close) * 0.9996,
+        close,
+        volume: 10_000,
+      })
+      px = close
+    }
+    bars[sym] = rows
+  }
+  const input = {
+    sessionDate: '2026-12-22',
+    sessionOpenAt: '2026-12-22T14:30:00.000Z',
+    totalMinutes: 390 as const,
+    openingEquityMicros: '93005280000',
+    priorHistory: makeFlatHistory(),
+    minuteBarsBySymbol: bars,
+    slippageBps: 2,
+    feeBpsPerSide: 0,
+    applyRegulatoryFees: true,
+    protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+    rollingEntries: true,
+    liveLegs: [],
+  }
+  const control = Result.getOrThrow(simulateXenonParityShadow(input))
+  const approvals = approveAllEvaluations(control).map((ev) => {
+    const close = Date.parse(input.sessionOpenAt) + (ev.signalMinute! + 1) * 60_000
+    return { ...ev, barCloseAt: new Date(close).toISOString(), decidedAt: new Date(close + 400).toISOString() }
+  })
+  const run = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: approvals }))
+  const reentry = run.v59ApprovalParity!.v59ReentryParity!
+  expect(reentry.reentryBlockedCount).toBeGreaterThan(0)
+  const reasonSum = Object.values(reentry.reentryBlockedByReason).reduce((a, b) => a + b, 0)
+  expect(reasonSum).toBe(reentry.reentryBlockedCount)
+  expect(reentry.trajectoryLegCount).toBeLessThan(run.v59ApprovalParity!.v59GatedTrajectoryLegCount)
+  expect(BigInt(reentry.vsApprovedNetPnlMicros)).toBe(
+    BigInt(reentry.trajectoryNetPnlMicros) - BigInt(run.v59ApprovalParity!.v59GatedTrajectoryNetPnlMicros),
+  )
+})
+
+test('combined v59 rolling session runs approved, reentry, gatedRolling, and 4-arm suite with invariant hash and fail-closed nulls', () => {
+  const input = {
+    ...rollingFixture(390, true),
+    protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+    rollingEntries: true,
+    sessionOpenAt: '2026-12-21T14:30:00.000Z',
+  }
+  const control = Result.getOrThrow(simulateXenonParityShadow(input))
+  const approvals = approveAllEvaluations(control).map((ev) => {
+    const close = Date.parse(input.sessionOpenAt) + (ev.signalMinute! + 1) * 60_000
+    return { ...ev, barCloseAt: new Date(close).toISOString(), decidedAt: new Date(close + 400).toISOString() }
+  })
+  const fullInput = { ...input, jevEvaluations: approvals }
+
+  const before = Result.getOrThrow(simulateXenonParityShadow(fullInput))
+  const approvedReceipt = Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(before))
+  const reentryReceipt = Result.getOrThrow(xenonV59ReentryGatedToShadowChallengerReceipt(before))
+  const schedules = Result.getOrThrow(compareXenonSchedules(fullInput))
+  const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(fullInput, before))
+  const after = Result.getOrThrow(simulateXenonParityShadow(fullInput))
+
+  expect(after.contentHash).toBe(before.contentHash)
+  expect(approvedReceipt.challengerId).toBe('xenon-v59-jev-approved-parity')
+  expect(reentryReceipt.challengerId).toBe(xenonV59ReentryGatedChallengerId)
+  expect(schedules.comparison.gatedRolling.variant).toBe('gated_rolling')
+  expect(suite.matchedControlChallenger.challengerId).toBe(xenonV59CausalControlChallengerId)
+  expect(suite.p2SingleLegChallenger.challengerId).toBe(xenonV59P2SingleLegChallengerId)
+  expect(suite.winnerHoldChallenger.challengerId).toBe(xenonV59WinnerHoldChallengerId)
+  expect(suite.p2SingleLegWinnerHoldChallenger.challengerId).toBe(xenonV59P2SingleLegWinnerHoldChallengerId)
+
+  // Missing Jev evaluations fail all 6 challengers closed with null netPnlMicros.
+  const missingInput = { ...input, jevEvaluations: [] }
+  const missingParity = Result.getOrThrow(simulateXenonParityShadow(missingInput))
+  const missingSuite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(missingInput, missingParity))
+  for (const r of [
+    Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(missingParity)),
+    Result.getOrThrow(xenonV59ReentryGatedToShadowChallengerReceipt(missingParity)),
+    missingSuite.matchedControlChallenger,
+    missingSuite.p2SingleLegChallenger,
+    missingSuite.winnerHoldChallenger,
+    missingSuite.p2SingleLegWinnerHoldChallenger,
+  ]) {
+    expect(r.status).toBe('INCOMPLETE')
+    expect(r.netPnlMicros).toBeNull()
+  }
 })
