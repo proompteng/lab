@@ -693,3 +693,71 @@ def test_multislice_ioc_aborts_on_stop_breach_and_no_intrabucket_stop_lookahead(
     )
     assert r_crash.filled_shares == 100
     assert r_crash.avg_fill_price == pytest.approx(100.00)
+
+
+@pytest.mark.parametrize("mode", ["IOC_MULTISLICE_12B", "HYBRID_IOC1_PASS_MID_ESC"])
+def test_later_aggressive_slice_cannot_overspend_original_stop_budget(mode: str) -> None:
+    # The first 100 shares consume $100 of a $750 stop budget. The second quote
+    # widens stop distance from $1 to $2, leaving room for just 325 shares.
+    day = TEST_DATE
+    key = ("NVDA", day)
+    quotes = {
+        BASE_MS: _qb(BASE_MS, 99.98, 100.00, asz=100),
+        BASE_MS + 5000: _qb(BASE_MS + 5000, 100.98, 101.00, asz=1000),
+    }
+    result = replay_passive_queue_portfolio(
+        "risk",
+        [day],
+        {day: [(BASE_MS - 1, _prop("x", stop_px=99.00), 1.0)]},
+        {key: quotes},
+        {},
+        {key: _bars_from(30, 385, 100.00)},
+        {day: 390},
+        None,
+        PassiveEntryConfig(mode=mode, wait_secs=5),
+        PortfolioEnvelopeConfig(starting_equity_usd=75_000, envelope="v7_2_5x_capped"),
+    )
+    assert result.target_shares_total == 750
+    assert result.filled_shares_total == 425
+
+
+def test_passive_short_improvement_cannot_overdraw_collateral() -> None:
+    day = TEST_DATE
+    key = ("NVDA", day)
+    proposal = _prop("s", direction=-1, stop_px=100.50, target_px=99.00)
+    result = replay_passive_queue_portfolio(
+        "collateral",
+        [day],
+        {day: [(BASE_MS - 1, proposal, 1.0)]},
+        {key: {BASE_MS: _qb(BASE_MS, 100.00, 100.04)}},
+        {key: {BASE_MS + 5000: _tb(BASE_MS + 5000, 100.10, 100.10, 100.10, 100.10, 5000)}},
+        {key: _bars_from(30, 385, 100.0)},
+        {day: 390},
+        None,
+        PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=5),
+        PortfolioEnvelopeConfig(starting_equity_usd=90_000),
+    )
+    assert result.target_shares_total == 600
+    assert result.filled_shares_total == 599
+
+
+def test_marked_incomplete_position_retains_slot() -> None:
+    day = TEST_DATE
+    result = replay_passive_queue_portfolio(
+        "unpriced",
+        [day],
+        {day: [(BASE_MS - 1, _prop("a"), 1.0), (BASE_MS + 59_999, _prop("b", symbol="AAPL"), 1.0)]},
+        {
+            ("NVDA", day): {BASE_MS: _qb(BASE_MS, 99.98, 100.00)},
+            ("AAPL", day): {BASE_MS + 60_000: _qb(BASE_MS + 60_000, 99.98, 100.00)},
+        },
+        {},
+        {("AAPL", day): _bars_from(30, 385, 100.0)},
+        {day: 390},
+        None,
+        PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+        PortfolioEnvelopeConfig(max_concurrent_positions=1, incomplete_exit_policy="mark_incomplete"),
+    )
+    assert result.incomplete_exits == 1
+    assert result.fill_attempts == 1
+    assert result.n_trades == 0

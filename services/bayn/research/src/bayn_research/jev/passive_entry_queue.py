@@ -559,6 +559,9 @@ def simulate_entry_execution(
     quote_series: Mapping[int, QuoteBar],
     trade_series: Mapping[int, TradeBar],
     cfg: PassiveEntryConfig,
+    *,
+    reserved_notional_usd: float = math.inf,
+    reserved_risk_usd: float = math.inf,
 ) -> PassiveFillResult:
     """Strictly causal discrete-bucket entry simulator (aggressive, passive FIFO, or hybrid).
 
@@ -604,6 +607,23 @@ def simulate_entry_execution(
     ofi_canceled = False
     adverse_aborted = False
 
+    def _affordable(requested: int, price: float) -> int:
+        """Bound the next slice by the portfolio reservation at the observed fill price."""
+        if price <= 0.0:
+            return 0
+        cost = ioc_cost + pass_cost + esc_cost
+        shares = ioc_sh + pass_sh + esc_sh
+        distance = direction * (price - stop_price_usd)
+        if math.isfinite(reserved_risk_usd) and distance <= 0.0:
+            return 0
+        # Roundoff at a whole share must not cancel the final share.
+        if math.isfinite(reserved_notional_usd):
+            requested = min(requested, math.floor((reserved_notional_usd - cost + 1e-8) / price))
+        if math.isfinite(reserved_risk_usd):
+            used_risk = direction * (cost - shares * stop_price_usd)
+            requested = min(requested, math.floor((reserved_risk_usd - used_risk + 1e-8) / distance))
+        return max(0, requested)
+
     def _run_passive_leg(
         rem_sh: int,
         lim_px: float,
@@ -640,9 +660,12 @@ def simulate_entry_execution(
                         direction == -1 and tb.high_px >= lim_px - 1e-9
                     )
                     if touched:
-                        pass_sh += cur
-                        pass_cost += cur * lim_px
-                        cur = 0
+                        take = _affordable(cur, lim_px)
+                        if not take:
+                            break
+                        pass_sh += take
+                        pass_cost += take * lim_px
+                        cur -= take
                         if first_fill_ms is None:
                             first_fill_ms = bms + b_ms
                         last_fill_ms = bms + b_ms
@@ -674,8 +697,8 @@ def simulate_entry_execution(
                                 rem_q = 0
                             else:
                                 rem_q -= opp_vol
-                        if avail > 0:
-                            take = min(cur, avail)
+                        take = _affordable(min(cur, avail), lim_px)
+                        if take > 0:
                             pass_sh += take
                             pass_cost += take * lim_px
                             cur -= take
@@ -724,8 +747,10 @@ def simulate_entry_execution(
                 esp = qe.last_spread_bps()
                 esz = qe.opp_displayed_size(direction)
                 if esp <= cfg.max_spread_bps and esz > 0:
-                    take = min(cur, esz)
                     epx = qe.touch_price(direction) * (1.0 + direction * entry_slip)
+                    take = _affordable(min(cur, esz), epx)
+                    if not take:
+                        return cur
                     esc_sh += take
                     esc_cost += take * epx
                     cur -= take
@@ -737,10 +762,10 @@ def simulate_entry_execution(
 
     mode = cfg.mode
     if mode == "IOC_1SHOT_TOUCH":
-        take = min(target_shares, disp_sz)
-        ioc_sh = take
-        ioc_cost = take * touch_px * (1.0 + direction * entry_slip)
-        first_fill_ms = arr_close_ms
+        px = touch_px * (1.0 + direction * entry_slip)
+        ioc_sh = _affordable(min(target_shares, disp_sz), px)
+        ioc_cost = ioc_sh * px
+        first_fill_ms = arr_close_ms if ioc_sh else None
         last_fill_ms = arr_close_ms
         working_end_ms = arr_close_ms
     elif mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B"):
@@ -762,8 +787,10 @@ def simulate_entry_execution(
             sz = qb.opp_displayed_size(direction)
             if sz <= 0:
                 continue
-            take = min(rem, sz)
             px = qb.touch_price(direction) * (1.0 + direction * entry_slip)
+            take = _affordable(min(rem, sz), px)
+            if not take:
+                continue
             ioc_sh += take
             ioc_cost += take * px
             rem -= take
@@ -788,10 +815,10 @@ def simulate_entry_execution(
         "HYBRID_IOC1_PASS_MID",
         "HYBRID_IOC1_PASS_MID_ESC",
     ):
-        take = min(target_shares, disp_sz)
-        ioc_sh = take
-        ioc_cost = take * touch_px * (1.0 + direction * entry_slip)
-        first_fill_ms = arr_close_ms
+        px = touch_px * (1.0 + direction * entry_slip)
+        ioc_sh = _affordable(min(target_shares, disp_sz), px)
+        ioc_cost = ioc_sh * px
+        first_fill_ms = arr_close_ms if ioc_sh else None
         last_fill_ms = arr_close_ms
         working_end_ms = arr_close_ms
         rem = target_shares - ioc_sh
@@ -1355,7 +1382,21 @@ def replay_passive_queue_portfolio(
 
             fill_attempts += 1
             tgt_sh_total += tgt_sh
-            fill = simulate_entry_execution(d_sign, tgt_sh, p.stop_price_usd, arr_ms, q_d, t_d, cfg)
+            # A later slice can move against the stop or consume more short collateral.
+            # Spend only the amounts reserved at arrival, even when prices subsequently change.
+            reserved_notional = touch_px * tgt_sh
+            reserved_risk = stop_dist * tgt_sh
+            fill = simulate_entry_execution(
+                d_sign,
+                tgt_sh,
+                p.stop_price_usd,
+                arr_ms,
+                q_d,
+                t_d,
+                cfg,
+                reserved_notional_usd=reserved_notional,
+                reserved_risk_usd=reserved_risk,
+            )
             if fill.quote_disappeared:
                 q_dis_count += 1
             if fill.stop_invalidated_while_waiting:
@@ -1366,6 +1407,7 @@ def replay_passive_queue_portfolio(
                 adv_ab_count += 1
 
             filled_trade: PortfolioTrade | None = None
+            release_ms = fill.working_end_ms
             if fill.filled_shares > 0 and fill.avg_fill_price is not None:
                 avg_px = fill.avg_fill_price
                 bars = rth_bars.get((p.symbol, d))
@@ -1390,6 +1432,8 @@ def replay_passive_queue_portfolio(
                     incomplete_exits += 1
                     if env.incomplete_exit_policy == "raise":
                         raise
+                    # Unpriced positions still occupy a slot and collateral through session end.
+                    release_ms = open_ms + sess_close * 60_000
                 else:
                     sh = fill.filled_shares
                     gross_pnl = d_sign * (exit_px - avg_px) * sh
@@ -1428,7 +1472,7 @@ def replay_passive_queue_portfolio(
                         ioc_shares=fill.ioc_shares,
                         passive_shares=fill.passive_shares,
                         escalated_shares=fill.escalated_shares,
-                        entry_ms=arr_ms,
+                        entry_ms=fill.first_fill_ms,
                         exit_ms=open_ms + (exit_m + 1) * 60_000,
                         avg_entry_price=avg_px,
                         exit_price=exit_px,
@@ -1445,15 +1489,15 @@ def replay_passive_queue_portfolio(
                         exit_reason=exit_reason,
                     )
 
-            # Hold working-order reservation until working_end_ms even on zero fill / incomplete exit.
+            # Zero fills also reserve capacity throughout their working interval.
             working_orders.append(
                 WorkingOrderReservation(
                     symbol=p.symbol,
                     cluster=p.cluster,
                     direction=d_sign,
-                    reserved_notional_usd=touch_px * tgt_sh,
-                    reserved_risk_usd=stop_dist * tgt_sh,
-                    working_end_ms=fill.working_end_ms,
+                    reserved_notional_usd=reserved_notional,
+                    reserved_risk_usd=reserved_risk,
+                    working_end_ms=release_ms,
                     filled_trade=filled_trade,
                 )
             )
