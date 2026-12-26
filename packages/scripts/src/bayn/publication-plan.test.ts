@@ -73,12 +73,17 @@ test('one pending Bayn release can be replaced without cancelling an active publ
   expect(resolveGroup('workflow_dispatch', 'refs/heads/feature', sha)).not.toBe('bayn-build-push-main')
 })
 
-test('one image decision starts both validations and all platform preparations in parallel', () => {
-  for (const job of ['validation', 'broker-feed-validation', 'image', 'research-image', 'broker-feed-image']) {
+test('one image decision starts applicable validations and all platform preparations in parallel', () => {
+  for (const job of ['validation', 'image', 'research-image', 'broker-feed-image']) {
     const selected = workflow.jobs[job]
     expect([selected.needs].flat()).toEqual(['changes'])
     expect(selected.if).toBe("needs.changes.outputs.image == 'true'")
   }
+  expect(workflow.jobs.validation.with).toEqual({ base_sha: '${{ needs.changes.outputs.base_sha }}' })
+  expect([workflow.jobs['broker-feed-validation'].needs].flat()).toEqual(['changes'])
+  expect(workflow.jobs['broker-feed-validation'].if).toBe(
+    "needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'",
+  )
 })
 
 const runHistory = (id: number, sha: string, conclusion = 'success') => ({
@@ -157,6 +162,8 @@ const fixtureAt = (directory: string) => {
   const plan = (event = 'push') => {
     const step = workflow.jobs.changes.steps.find((item: { id?: string }) => item.id === 'plan')
     expect(workflow.jobs.changes.outputs.image).toBe('${{ steps.plan.outputs.image }}')
+    expect(workflow.jobs.changes.outputs.base_sha).toBe('${{ steps.plan.outputs.base_sha }}')
+    expect(workflow.jobs.changes.outputs.broker_feed).toBe('${{ steps.plan.outputs.broker_feed }}')
     expect(step.run).toBe('bun run packages/scripts/src/bayn/plan-publication.ts')
     const output = join(directory, 'output')
     writeFileSync(output, '')
@@ -172,7 +179,24 @@ const fixtureAt = (directory: string) => {
         GITHUB_OUTPUT: output,
       },
     })
-    return { status: result.exitCode, output: readFileSync(output, 'utf8'), stderr: result.stderr.toString() }
+    const raw = readFileSync(output, 'utf8')
+    const fields = Object.fromEntries(
+      raw
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => {
+          const split = line.indexOf('=')
+          return [line.slice(0, split), line.slice(split + 1)]
+        }),
+    )
+    return {
+      status: result.exitCode,
+      output: raw,
+      image: fields.image,
+      baseSha: fields.base_sha,
+      brokerFeed: fields.broker_feed,
+      stderr: result.stderr.toString(),
+    }
   }
   return { initial, commit, history, publisher, plan, git }
 }
@@ -186,14 +210,14 @@ test('a lockfile-only successor builds unreleased runtime changes even after a s
     history([runHistory(3, skipped), runHistory(2, release, 'cancelled'), runHistory(1, initial)])
     publisher(3, skipped, 'skipped')
     publisher(1, initial, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
 
     history([runHistory(4, latest), runHistory(3, skipped), runHistory(1, initial)])
     publisher(4, latest, 'success')
     commit({ 'bun.lock': lockfile('4.0.0') })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
     git('checkout', '--detach', release)
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -202,7 +226,7 @@ test('a lockfile-only push publishes if a Bayn dependency resolution changed', (
     commit({ 'bun.lock': lockfile('1.0.0', 'changed-bayn-client-integrity') })
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -215,7 +239,7 @@ test('offline research and docs do not publish when there are no unreleased imag
     commit({ 'apps/froussard/package.json': '{"name":"froussard"}' })
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -227,11 +251,11 @@ test('experiment evidence does not publish a cohort or hide unreleased research 
     })
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
 
     commit({ 'services/bayn/gepa/native.py': 'new packaged command' })
     commit({ 'services/bayn/research/experiments/studies/alpha77/ontology-delta.json': '{}\n' })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -263,20 +287,35 @@ test('non-shipped Python research, Colab, and standalone ontology tools do not p
     })
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
 
     // A typecheck-imported JSON under services/bayn/research still triggers publication.
     commit({ 'services/bayn/research/src/bayn_research/jev/jaggedness.json': '{}\n' })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
   })
 }, 15_000)
 
 test('missing history builds conservatively, but a failed history request is not an empty history', () => {
   withRepository(({ history, plan }) => {
     expect(plan()).toMatchObject({ status: 1, output: '' })
-    expect(plan('workflow_dispatch')).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan('workflow_dispatch')).toMatchObject({ status: 0, image: 'true', baseSha: '', brokerFeed: 'true' })
     history([])
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: '', brokerFeed: 'true' })
+  })
+}, 15_000)
+
+test('scopes broker-feed validation to Dorvud and broker-feed build inputs while passing verified base_sha', () => {
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    commit({
+      'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts': 'renamed service\n',
+      'argocd/applications/bayn/intraday-shadow-worker.yaml': 'kind: RestateDeployment\n',
+    })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
+
+    commit({ 'services/dorvud/websockets/src/main/kotlin/Feed.kt': 'class Feed\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'true' })
   })
 }, 15_000)
 
@@ -296,9 +335,9 @@ test('product.yaml retains the push wake-up trigger while skipping historical ag
       'packages/scripts/src/shared/__tests__/enabled-apps.test.ts': 'updated test',
     })
     expect(git('diff', '--name-only', published, retired).split('\n')).toContain(productApplicationSetFile)
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
     // Explicit recovery still publishes even when only an unrelated ApplicationSet element changed.
-    expect(plan('workflow_dispatch')).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan('workflow_dispatch')).toMatchObject({ status: 0, image: 'true', baseSha: '', brokerFeed: 'true' })
   })
 }, 15_000)
 
@@ -410,7 +449,7 @@ test.each(baynRelevantProductCases)(
       history([runHistory(10, published)])
       publisher(10, published, 'success')
       commit({ [productApplicationSetFile]: mutated })
-      expect(plan(), label).toMatchObject({ status: 0, output: 'image=true\n' })
+      expect(plan(), label).toMatchObject({ status: 0, image: 'true' })
     })
   },
   15_000,
@@ -435,7 +474,7 @@ test('product.yaml publishes on quoted-vs-plain YAML boolean key in Bayn retaine
         `${stageLine}                  diagnostic.proompteng.ai/enabled: on\n`,
       ),
     })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: published, brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -444,7 +483,7 @@ test('product.yaml publishes conservatively when base snapshot is missing', () =
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
     commit({ [productApplicationSetFile]: currentProductApplicationSet })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: '', brokerFeed: 'true' })
   })
 }, 15_000)
 
@@ -459,7 +498,7 @@ test('unrelated product.yaml change coalesced with a true Bayn input still publi
     history([runHistory(3, skippedUnrelated), runHistory(2, runtimeChange, 'cancelled'), runHistory(1, published)])
     publisher(3, skippedUnrelated, 'skipped')
     publisher(1, published, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: published, brokerFeed: 'false' })
 
     // Once that coalesced revision publishes, a subsequent unrelated edit skips and a stale head stays skipped.
     history([runHistory(4, appsetOnly), runHistory(3, skippedUnrelated), runHistory(1, published)])
@@ -471,9 +510,9 @@ test('unrelated product.yaml change coalesced with a true Bayn input still publi
       ),
     })
     expect(git('diff', '--name-only', appsetOnly, anotherUnrelated)).toBe(productApplicationSetFile)
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
     git('checkout', '--detach', runtimeChange)
-    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'false', baseSha: '', brokerFeed: 'false' })
   })
 }, 15_000)
 
@@ -487,7 +526,7 @@ test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mut
       [productApplicationSetFile]: currentProductApplicationSet,
       'argocd/applications/bayn/configmap.yaml': 'apiVersion: v1\nkind: ConfigMap\n',
     })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: published, brokerFeed: 'false' })
   })
 
   // Same-commit Bayn lockfile dependency change + unrelated product.yaml edit.
@@ -499,7 +538,7 @@ test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mut
       [productApplicationSetFile]: currentProductApplicationSet,
       'bun.lock': lockfile('1.0.0', 'changed-bayn-client-integrity'),
     })
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: published, brokerFeed: 'false' })
   })
 
   // Unreleased Bayn mutation in product.yaml followed by an unrelated product.yaml edit.
@@ -522,7 +561,7 @@ test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mut
     expect(baynEdit).not.toBe(laterUnrelated)
     history([runHistory(2, baynEdit, 'cancelled'), runHistory(1, published)])
     publisher(1, published, 'success')
-    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: published, brokerFeed: 'false' })
   })
 }, 15_000)
 

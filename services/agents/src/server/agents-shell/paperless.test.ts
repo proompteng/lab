@@ -21,16 +21,17 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AuthContext } from './auth'
-import { defaultAgentsShellConfigFromEnv } from './config'
-import { PaperlessClient, createPaperlessTools } from './paperless'
+import { testShellConfig } from './test-config'
+import { PaperlessClient, createPaperlessTools, validatePaperlessConfig } from './paperless'
 import { AgentsShellRunner } from './runner'
 import { createAgentsShellServer } from './server'
 
 const realFetch = globalThis.fetch
+const linuxTransfer = it.runIf(process.platform === 'linux')
 const MIB = 1024 * 1024
 const TOKEN = 'G9'.repeat(20)
 const TASK = '77bcd3b2-799f-4a63-a591-98640c2e5e73'
-const auth = (subject = 'owner', scopes = ['agents-shell.read']): AuthContext => ({
+const auth = (subject = 'owner', scopes = ['agents-shell.admin']): AuthContext => ({
   subject,
   scopes: new Set(scopes),
   email: null,
@@ -95,8 +96,10 @@ describe('Paperless MCP tools', () => {
     vi.stubEnv('AGENTS_SHELL_PAPERLESS_TOKEN_FILE', tokenFile)
     vi.stubEnv('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES', String(256 * MIB))
     runner = new AgentsShellRunner(
-      defaultAgentsShellConfigFromEnv({
+      testShellConfig({
         AGENTS_SHELL_WORKSPACE_ROOT: root,
+        AGENTS_SHELL_PAPERLESS_URL: process.env.AGENTS_SHELL_PAPERLESS_URL,
+        AGENTS_SHELL_PAPERLESS_TOKEN_FILE: tokenFile,
         AGENTS_SHELL_AUDIT_LOG_PATH: '',
       }),
     )
@@ -200,13 +203,16 @@ describe('Paperless MCP tools', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('fails missing scope before credentials or network access and keeps operation annotations honest', async () => {
+  it('fails missing scope before credentials or network access', async () => {
     await client.close()
     await server.close()
     await connect(auth('owner', []))
     expect((await call('status')).isError).toBe(true)
     expect((await call('update_document', { documentId: 12, changes: { title: 'changed' } })).isError).toBe(true)
     expect(request).not.toHaveBeenCalled()
+  })
+
+  it('keeps operation annotations honest', async () => {
     const catalog = await client.listTools()
     for (const name of [
       'paperless_status',
@@ -241,7 +247,7 @@ describe('Paperless MCP tools', () => {
     expect(JSON.stringify(denied)).not.toContain('upstream-private')
     request.mockRejectedValueOnce(new Error('Authorization: Token ' + TOKEN))
     expect(JSON.stringify(await call('status'))).not.toContain(TOKEN)
-    const api = new PaperlessClient({ AGENTS_SHELL_PAPERLESS_TOKEN_FILE: tokenFile }, request)
+    const api = new PaperlessClient(validatePaperlessConfig(process.env), request)
     await expect(api.request('http://attacker.invalid/api/documents/')).rejects.toThrow('Invalid Paperless API route')
   })
 
@@ -263,7 +269,25 @@ describe('Paperless MCP tools', () => {
     expect(JSON.stringify(await call('get_document', { documentId: 12 }))).toContain('reply limit')
   })
 
-  it('uploads an owned file as multipart then reads API v10 task completion', async () => {
+  it.runIf(process.platform !== 'linux')(
+    'rejects transfers on unsupported hosts before writing or sending data',
+    async () => {
+      const sessionId = 'session-paperless'
+      writeFileSync(join(worktree, 'source.txt'), 'LOCAL DATA')
+      const upload = await call('upload', { sessionId, path: 'source.txt' })
+      const download = await call('download', { sessionId, documentId: 12, path: 'result.pdf' })
+      for (const result of [upload, download]) {
+        expect(result).toMatchObject({
+          isError: true,
+          content: [{ type: 'text', text: 'Paperless file transfers require Linux with /proc/self/fd available.' }],
+        })
+      }
+      expect(request).not.toHaveBeenCalled()
+      expect(existsSync(join(worktree, 'result.pdf'))).toBe(false)
+    },
+  )
+
+  linuxTransfer('uploads an owned file as multipart then reads API v10 task completion', async () => {
     writeFileSync(join(worktree, 'invoice.txt'), 'SYNTHETIC INVOICE')
     let form: FormData | undefined
     request.mockImplementationOnce(async (_url, options) => {
@@ -305,7 +329,7 @@ describe('Paperless MCP tools', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('downloads original bytes exclusively and removes a failed download', async () => {
+  linuxTransfer('downloads original bytes exclusively and removes a failed download', async () => {
     request.mockResolvedValueOnce(new Response('PDF bytes', { headers: { 'content-type': 'application/pdf' } }))
     const result = await call('download', {
       sessionId: 'session-paperless',
@@ -357,7 +381,7 @@ describe('Paperless MCP tools', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('anchors failed download cleanup when its directory is replaced during HTTP', async () => {
+  linuxTransfer('anchors failed download cleanup when its directory is replaced during HTTP', async () => {
     const output = join(worktree, 'output')
     const moved = join(worktree, 'output-moved')
     const victim = join(root, 'victim')
@@ -373,6 +397,7 @@ describe('Paperless MCP tools', () => {
       (await call('download', { sessionId: 'session-paperless', documentId: 12, path: 'output/result.pdf' })).isError,
     ).toBe(true)
     expect(readFileSync(join(victim, 'result.pdf'), 'utf8')).toBe('PRESERVE EXISTING FILE')
+    expect(request).toHaveBeenCalledTimes(1)
     expect(existsSync(join(moved, 'result.pdf'))).toBe(false)
   })
 
@@ -401,24 +426,45 @@ describe('Paperless MCP tools', () => {
     )
   })
 
+  it('requires an explicit service origin and absolute credential path', () => {
+    expect(() => validatePaperlessConfig({})).toThrow('AGENTS_SHELL_PAPERLESS_URL')
+    const origin = { AGENTS_SHELL_PAPERLESS_URL: 'https://paperless.example.test' }
+    expect(() => validatePaperlessConfig(origin)).toThrow('AGENTS_SHELL_PAPERLESS_TOKEN_FILE')
+    expect(() => validatePaperlessConfig({ ...origin, AGENTS_SHELL_PAPERLESS_TOKEN_FILE: 'token' })).toThrow(
+      'AGENTS_SHELL_PAPERLESS_TOKEN_FILE',
+    )
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('validates the configurable file limit and reports the effective value', async () => {
-    expect(new PaperlessClient({}, request).maxFileBytes).toBe(256 * MIB)
+    const env = {
+      AGENTS_SHELL_PAPERLESS_URL: 'https://paperless.example.test',
+      AGENTS_SHELL_PAPERLESS_TOKEN_FILE: tokenFile,
+    }
+    expect(new PaperlessClient(validatePaperlessConfig(env), request).maxFileBytes).toBe(256 * MIB)
     for (const value of ['', '0', '-1', '1.5', 'Infinity', '1e8', '9007199254740992', 'invalid']) {
-      expect(() => new PaperlessClient({ AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES: value }, request)).toThrow(
+      expect(() => validatePaperlessConfig({ ...env, AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES: value })).toThrow(
         'must be a positive safe integer',
       )
     }
     vi.stubEnv('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES', '1024')
+    runner.config.paperless = validatePaperlessConfig(process.env)
     request.mockResolvedValueOnce(json(page([])))
     expect((await call('status')).structuredContent).toMatchObject({ maxFileBytes: 1024 })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  linuxTransfer('rejects uploads above the configured file limit before sending a request', async () => {
+    vi.stubEnv('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES', '1024')
+    runner.config.paperless = validatePaperlessConfig(process.env)
     writeFileSync(join(worktree, 'oversized.pdf'), Buffer.alloc(1025))
     expect(JSON.stringify(await call('upload', { sessionId: 'session-paperless', path: 'oversized.pdf' }))).toContain(
       'between 1 byte and 1024 bytes',
     )
-    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).not.toHaveBeenCalled()
   })
 
-  it('streams uploads and downloads above 32 MiB with bounded chunks and matching hashes', async () => {
+  linuxTransfer('streams uploads and downloads above 32 MiB with bounded chunks and matching hashes', async () => {
     const size = 33 * MIB
     const file = join(worktree, 'large.pdf')
     writeFileSync(file, '')
@@ -488,7 +534,7 @@ describe('Paperless MCP tools', () => {
     expect(timeout).toHaveBeenCalledWith(600000)
   })
 
-  it('sends byte-accurate multipart over real HTTP with UTF-8 fields and a quoted filename', async () => {
+  linuxTransfer('sends byte-accurate multipart over real HTTP with UTF-8 fields and a quoted filename', async () => {
     const filename = 'invoice-é"demo.txt'
     writeFileSync(join(worktree, filename), 'ORIGINAL FILE CONTENT')
     let receivedLength = 0
@@ -519,6 +565,7 @@ describe('Paperless MCP tools', () => {
     const address = http.address()
     if (!address || typeof address === 'string') throw new Error('Expected a TCP address.')
     vi.stubEnv('AGENTS_SHELL_PAPERLESS_URL', 'http://127.0.0.1:' + address.port)
+    runner.config.paperless = validatePaperlessConfig(process.env)
     request.mockImplementation((url, options) => realFetch(url, options))
     try {
       const result = await call('upload', {
@@ -545,7 +592,7 @@ describe('Paperless MCP tools', () => {
     }
   })
 
-  it('keeps uploads on the verified inode when the pathname is replaced', async () => {
+  linuxTransfer('keeps uploads on the verified inode when the pathname is replaced', async () => {
     const source = join(worktree, 'source.txt')
     writeFileSync(source, 'ORIGINAL CONTENT')
     request.mockImplementationOnce(async (_url, options) => {
@@ -560,7 +607,7 @@ describe('Paperless MCP tools', () => {
     expect((await call('upload', { sessionId: 'session-paperless', path: 'source.txt' })).isError).toBeUndefined()
   })
 
-  it.each([8, 24])('rejects a source resized to %i bytes without finishing its multipart body', async (size) => {
+  linuxTransfer.each([8, 24])('aborts multipart upload when source changes to %i bytes', async (size) => {
     const source = join(worktree, 'changing.txt')
     writeFileSync(source, '1234567890123456')
     let received = ''
@@ -588,7 +635,7 @@ describe('Paperless MCP tools', () => {
     expect(received).not.toContain('--' + boundary + '--')
   })
 
-  it.each([200, 403])('stops an upload after an early HTTP %i response', async (status) => {
+  linuxTransfer.each([200, 403])('stops an upload after an early HTTP %i response', async (status) => {
     writeFileSync(join(worktree, 'early.txt'), 'SOURCE CONTENT')
     let body: ReadableStream<Uint8Array> | undefined
     let signal: AbortSignal | undefined | null
@@ -602,8 +649,9 @@ describe('Paperless MCP tools', () => {
     expect(await body?.getReader().read()).toMatchObject({ done: true })
   })
 
-  it('rejects advertised and streamed overflow, sanitizes cancellation, and removes partial files', async () => {
+  linuxTransfer('rejects oversized downloads, sanitizes cancellation and removes partial files', async () => {
     vi.stubEnv('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES', '1024')
+    runner.config.paperless = validatePaperlessConfig(process.env)
     const canceled = vi.fn(() => {
       throw new Error('private transport failure ' + TOKEN)
     })
@@ -644,7 +692,7 @@ describe('Paperless MCP tools', () => {
     expect(existsSync(join(worktree, 'streamed.pdf'))).toBe(false)
   })
 
-  it('sanitizes midstream failures and preserves a replacement destination during cleanup', async () => {
+  linuxTransfer('sanitizes midstream failures and preserves a replacement destination during cleanup', async () => {
     const target = join(worktree, 'replaced.pdf')
     let chunks = 0
     request.mockImplementationOnce(
@@ -671,7 +719,7 @@ describe('Paperless MCP tools', () => {
     expect(readFileSync(target, 'utf8')).toBe('PRESERVE REPLACEMENT')
   })
 
-  it('writes no response bytes if the destination directory moves outside the session during HTTP', async () => {
+  linuxTransfer('writes no bytes if the destination moves outside the session during HTTP', async () => {
     const probe = await open(join(worktree, 'probe'), 'w')
     const writes = vi.spyOn(Object.getPrototypeOf(probe) as FileHandle, 'write')
     await probe.close()
@@ -689,10 +737,11 @@ describe('Paperless MCP tools', () => {
     })
     expect(result.isError).toBe(true)
     expect(existsSync(join(outside, 'result.pdf'))).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
     expect(writes).not.toHaveBeenCalled()
   })
 
-  it('completes short file writes before requesting more download data', async () => {
+  linuxTransfer('completes short file writes before requesting more download data', async () => {
     const probe = await open(join(worktree, 'probe'), 'w')
     const prototype = Object.getPrototypeOf(probe) as FileHandle
     // oxlint-disable-next-line typescript/unbound-method -- Forward the actual destination handle through Reflect.apply.

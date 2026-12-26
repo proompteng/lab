@@ -322,6 +322,15 @@ spec:
           - '^kargo-sha-[0-9a-f]{40}$'
         platform: linux/amd64
         cacheByTag: true
+    - image:
+        repoURL: ghcr.io/actions/actions-runner
+        imageSelectionStrategy: SemVer
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^2\.[0-9]+\.[0-9]+$'
+        platform: linux/amd64
+        cacheByTag: true
 ---
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Warehouse

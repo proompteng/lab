@@ -12,7 +12,73 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.12.1`
+- [Current chart version](Chart.yaml)
+
+## Agents Shell
+
+Configure one Git checkout per deployment. This example uses a pre-mounted checkout at
+`/workspace/src/product` with a matching fetch and push origin.
+
+```yaml
+agentsShell:
+  enabled: true
+  workspace:
+    existingClaim: product-workspace
+    repository: example/product
+    origin: https://git.example.org/example/product.git
+    checkoutPath: /workspace/src/product
+    baseBranch: trunk
+  env:
+    vars:
+      AGENTS_SHELL_RESOURCE: https://shell.example.org/mcp
+      AGENTS_SHELL_OAUTH_ISSUER: https://id.example.org
+      AGENTS_SHELL_ALLOWED_SUBJECTS: example-operator
+```
+
+Set `workspace.bootstrap.enabled` to `true` to clone a repository on startup.
+Use `workspace.root` to move the volume mount. Keep `checkoutPath` inside that root and outside
+the reserved `worktrees` and `.agents-shell` directories. Set both `AGENTS_SHELL_GIT_USER_NAME`
+and `AGENTS_SHELL_GIT_USER_EMAIL` for Git commits.
+
+The default shell has no optional integrations, Kubernetes role bindings or mounted service account token.
+Enable tool groups with `AGENTS_SHELL_INTEGRATIONS` and supply their required configuration.
+Available groups are `memory`, `kubernetes` (including target probes), `infrastructure`, `bmc`,
+`paperless`, `agent-runs`, `diagnostics` (trajectory inspection) and `ontology`. Separate names with commas.
+Paperless requires `AGENTS_SHELL_PAPERLESS_URL` and an absolute `AGENTS_SHELL_PAPERLESS_TOKEN_FILE`.
+Its file transfer operations require Linux with procfs. The server reads the token on each request.
+
+Before upgrading to 0.14, finish active jobs and close sessions after saving their changes. The new
+session format binds records to a checkout, origin and repository. Startup rejects old records.
+Replacing a pod discards an emptyDir workspace. Back up work before replacing the pod.
+
+For Kubernetes access, configure `agentsShell.serviceAccount.automountServiceAccountToken` and
+the appropriate role bindings explicitly. Anyone with shell execution can use the credentials mounted in the pod.
+
+### Agents Shell permissions
+
+The server accepts the OAuth scopes `agents-shell.read`, `agents-shell.write` and `agents-shell.admin`.
+Write includes read. Admin includes both and keeps the complete enabled catalog. An absent or unrelated scope grants no tools.
+The same requirements apply to discovery and direct calls. Sessions and jobs still require ownership.
+
+| Minimum role | Operations |
+| --- | --- |
+| Read | `agent_guide`, `runtime_doctor`, `repo_session_status`, `read_file`, `search`, `git`, `read`, `status` |
+| Read | `retrieve_context`, `memory_get`, `memory_list`, `memory_reflect`, `inspect_trajectories`, `auto_ontology` |
+| Read | `paperless_status`, `paperless_search`, `paperless_get_document`, `paperless_list_metadata`, `paperless_get_task` |
+| Read | `infrastructure`, `bmc`, `get_agent_run`, `get_agent_run_logs`, `inspect_agent_run` |
+| Write | `repo_session_open`, `repo_session_close`, `apply_patch`, `memory_save`, `memory_retire`, `memory_page` |
+| Write | `paperless_upload`, `paperless_download`, `paperless_create_metadata`, `paperless_update_document`, `paperless_ai_suggestions` |
+| Admin | `exec`, `cancel`, `git_write`, `kubectl`, `kubectl_admin`, `target_probe`, `create_agent_run`, `cancel_agent_run`, `steer_agent_run` |
+
+Each verified workload in `MCP_DEPLOYMENT_BINDINGS` must have exactly one entry in
+`AGENTS_SHELL_DEPLOYMENT_ROLES`, for example `{"system:serviceaccount:research:worker":"read"}`.
+An unmatched role or missing assignment stops startup. Workload roles do not replace OAuth scopes for users.
+
+Grant read only to callers trusted with all enabled data, including documents and job logs.
+Write can force-close its own sessions and modify shared documents or memory. Git helpers, unrestricted
+commands, privileged cluster clients and delegated jobs require admin. The inspection wrapper also
+uses the pod's Kubernetes identity. This is tool authorization within a trusted deployment. Use separate
+deployments, credentials and storage for different trust boundaries.
 
 ## AgentRun memory
 

@@ -26,7 +26,6 @@ resources:
   - tempo-compatibility-services.yaml
   - grafana-upgrade-backup.yaml
   - grafana-oidc-sealedsecret.yaml
-  - mimir-kafka-retained-backups.yaml
   - rook-ceph-rgw-loki-reflected-secret.yaml
   - tailscale-ingresses.yaml
   - ingressroute-grafana-k8s-private.yaml

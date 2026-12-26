@@ -1,7 +1,6 @@
 import { ChildProcess, type ChildProcessByStdio } from 'node:child_process'
 import { PassThrough } from 'node:stream'
-import { jsonTextResult } from './results'
-import { REPLY_META_RESERVE_BYTES } from './constants'
+import { JOB_REPLY_META_BYTES, jsonTextResult } from './results'
 import { describe, expect, it, vi } from 'vitest'
 import {
   appendTail,
@@ -206,11 +205,12 @@ describe('execution receipts and bounded replies', () => {
     'rejects a budget that fits metadata but cannot advance retained %s output',
     (outputEncoding) => {
       const job = completedJob('small-budget')
+      job.commandPreview = ''
       appendTail(job.stdout, Buffer.from('雪'), 1024)
       appendTail(job.stderr, Buffer.from('雪'), 1024)
       const cursor = { jobId: job.id, stdoutOffset: 0, stderrOffset: 0, outputEncoding }
       const consumed = readJobOutput(job, { ...cursor, stdoutOffset: 3, stderrOffset: 3 }, 4096)
-      const metadataBytes = Buffer.byteLength(JSON.stringify(jsonTextResult(consumed))) + REPLY_META_RESERVE_BYTES
+      const metadataBytes = Buffer.byteLength(JSON.stringify(jsonTextResult(consumed))) + JOB_REPLY_META_BYTES
       job.cwd += 'x'.repeat(Math.floor((4096 - metadataBytes) / 2))
       expect(() => readJobOutput(job, cursor, 4096)).toThrow('reply budget is too small for readable output')
       const page = readJobOutput(job, cursor, 8192)
@@ -220,30 +220,32 @@ describe('execution receipts and bounded replies', () => {
       expect(page.stderrNextOffset).toBe(3)
     },
   )
-  it.each(['utf8', 'base64'] as const)(
-    'pages both streams within the whole reply budget using %s',
-    (outputEncoding) => {
-      const job = completedJob('pages')
-      const expected = Buffer.from('\u0000\n"雪😀'.repeat(3000))
-      appendTail(job.stdout, expected, expected.length)
-      appendTail(job.stderr, expected, expected.length)
-      let cursor = { jobId: job.id, stdoutOffset: 0, stderrOffset: 0, outputEncoding }
-      const stdout: Buffer[] = []
-      const stderr: Buffer[] = []
-      while (cursor.stdoutOffset < expected.length || cursor.stderrOffset < expected.length) {
-        const page = readJobOutput(job, cursor, 8192)
-        expect(Buffer.byteLength(JSON.stringify(jsonTextResult(page))) + REPLY_META_RESERVE_BYTES).toBeLessThanOrEqual(
-          8192,
-        )
-        expect(page.stdoutNextOffset + page.stderrNextOffset).toBeGreaterThan(cursor.stdoutOffset + cursor.stderrOffset)
-        stdout.push(Buffer.from(page.stdout, outputEncoding))
-        stderr.push(Buffer.from(page.stderr, outputEncoding))
-        cursor = decodeOutputCursor(page.cursor, job.id)
-      }
-      expect(Buffer.concat(stdout)).toEqual(expected)
-      expect(Buffer.concat(stderr)).toEqual(expected)
-    },
-  )
+  it.each([
+    ['utf8', 4096],
+    ['base64', 4096],
+    ['utf8', 8192],
+    ['base64', 8192],
+  ] as const)('pages both streams within the whole reply budget using %s at %i bytes', (outputEncoding, maxBytes) => {
+    const job = completedJob('pages')
+    const expected = Buffer.from('\u0000\n"雪😀'.repeat(3000))
+    appendTail(job.stdout, expected, expected.length)
+    appendTail(job.stderr, expected, expected.length)
+    let cursor = { jobId: job.id, stdoutOffset: 0, stderrOffset: 0, outputEncoding }
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    while (cursor.stdoutOffset < expected.length || cursor.stderrOffset < expected.length) {
+      const page = readJobOutput(job, cursor, maxBytes)
+      expect(Buffer.byteLength(JSON.stringify(jsonTextResult(page))) + JOB_REPLY_META_BYTES).toBeLessThanOrEqual(
+        maxBytes,
+      )
+      expect(page.stdoutNextOffset + page.stderrNextOffset).toBeGreaterThan(cursor.stdoutOffset + cursor.stderrOffset)
+      stdout.push(Buffer.from(page.stdout, outputEncoding))
+      stderr.push(Buffer.from(page.stderr, outputEncoding))
+      cursor = decodeOutputCursor(page.cursor, job.id)
+    }
+    expect(Buffer.concat(stdout)).toEqual(expected)
+    expect(Buffer.concat(stderr)).toEqual(expected)
+  })
 
   it('rejects malformed, mismatched and future output cursors', () => {
     const job = completedJob('owned')
@@ -281,9 +283,7 @@ describe('execution receipts and bounded replies', () => {
     let cursor: string | undefined
     do {
       const page = listJobMetadata(jobs, cursor, 100)
-      expect(Buffer.byteLength(JSON.stringify(jsonTextResult(page))) + REPLY_META_RESERVE_BYTES).toBeLessThanOrEqual(
-        8192,
-      )
+      expect(Buffer.byteLength(JSON.stringify(jsonTextResult(page))) + JOB_REPLY_META_BYTES).toBeLessThanOrEqual(8192)
       for (const job of page.jobs) {
         expect(job).not.toHaveProperty('stdout')
         expect(job).not.toHaveProperty('stderr')

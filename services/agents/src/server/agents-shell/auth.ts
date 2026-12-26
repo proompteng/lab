@@ -5,7 +5,7 @@ import { createRemoteJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type J
 import { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
 import { createKubernetesClient } from '../kube-types'
 import { verifyDeploymentIdentity } from '../mcp-deployment-identity'
-import { PROTECTED_RESOURCE_PATH, SCOPES } from './constants'
+import { PROTECTED_RESOURCE_PATH } from './constants'
 import type { AgentsShellConfig } from './config'
 
 export type OAuthChallenge = {
@@ -43,9 +43,23 @@ export const oauthIdentityAllowed = (
   )
 }
 
-export const buildBearerChallenge = (config: AgentsShellConfig, error?: string, errorDescription?: string) => {
-  const metadataUrl = `${config.resource.replace(/\/$/, '')}${PROTECTED_RESOURCE_PATH}`
+export const protectedResourceMetadataPath = (resource: string) => {
+  const pathname = new URL(resource).pathname.replace(/\/+$/, '')
+  return pathname && pathname !== '/' ? `${PROTECTED_RESOURCE_PATH}${pathname}` : PROTECTED_RESOURCE_PATH
+}
+
+export const protectedResourceMetadataUrl = (resource: string) =>
+  `${new URL(resource).origin}${protectedResourceMetadataPath(resource)}`
+
+export const buildBearerChallenge = (
+  config: AgentsShellConfig,
+  error?: string,
+  errorDescription?: string,
+  scopes: readonly string[] = config.supportedScopes,
+) => {
+  const metadataUrl = protectedResourceMetadataUrl(config.resource)
   const parts = [`resource_metadata="${quoteAuthParam(metadataUrl)}"`]
+  if (scopes.length > 0) parts.push(`scope="${quoteAuthParam(scopes.join(' '))}"`)
   if (error) parts.push(`error="${error}"`)
   if (errorDescription) parts.push(`error_description="${quoteAuthParam(errorDescription)}"`)
   return `Bearer ${parts.join(', ')}`
@@ -165,7 +179,7 @@ export class AuthVerifier {
         subject: review.username,
         username: podName,
         email: null,
-        scopes: new Set([SCOPES.read, SCOPES.write, SCOPES.admin]),
+        scopes: new Set(this.config.deploymentScopes.get(review.username)),
         payload: { sub: review.username, aud: resource, podUid },
       }
     }
@@ -191,8 +205,8 @@ export class AuthVerifier {
   }
 }
 
-const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
-  acceptedScopes.some((scope) => auth.scopes.has(scope))
+export const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
+  !auth.authError && acceptedScopes.some((scope) => auth.scopes.has(scope))
 
 export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
   if (auth.authError) {
@@ -205,12 +219,3 @@ export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
     })
   }
 }
-
-export const anonymousAuthContext = (authError?: OAuthChallenge): AuthContext => ({
-  subject: 'unauthenticated',
-  email: null,
-  username: null,
-  scopes: new Set(),
-  payload: {},
-  authError,
-})
