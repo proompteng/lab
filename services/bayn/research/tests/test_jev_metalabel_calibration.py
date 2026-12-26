@@ -1086,3 +1086,415 @@ def test_walk_forward_model_recovers_planted_alpha_and_is_causal() -> None:
 
     loso = run_loso_analysis(all_props, fit.oos_dates[:4], rth_bars, mfn, cfg)
     assert loso["symbolsTested"] == 12
+
+
+def test_causal_belief_revision_is_strictly_chronological_and_batch_isolated() -> None:
+    from bayn_research.jev.jev_metalabel_calibration import attach_causal_belief_revisions
+
+    d1 = "2026-11-10"
+    d2 = "2026-11-11"
+    # Day 1:
+    #   t=10.5: two NVDA LONG proposals (0.60, 0.72) and one NVDA SHORT proposal (0.80).
+    #     Neither NVDA LONG may read the other at identical t=10.5; SHORT is separate key.
+    #     After batch t=10.5 completes, last[(NVDA, +1)] must be max(0.60, 0.72) = 0.72 regardless of input order.
+    #   t=15.5: NVDA LONG (0.82) -> delta = +0.10 vs 0.72; NVDA SHORT (0.65) -> delta = -0.15 vs 0.80.
+    #   t=20.5: NVDA LONG (0.62) -> delta = -0.20 vs 0.82.
+    # Day 2: resets strictly (no carry-over from Day 1).
+    p_l1 = _make_proposal(
+        proposal_id="l1",
+        session_date=d1,
+        decision_minute=10.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.60,
+        stop_noul=0.60,
+    )
+    p_l2 = _make_proposal(
+        proposal_id="l2",
+        session_date=d1,
+        decision_minute=10.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.72,
+        stop_noul=0.72,
+    )
+    p_s1 = _make_proposal(
+        proposal_id="s1",
+        session_date=d1,
+        decision_minute=10.5,
+        symbol="NVDA",
+        direction=-1,
+        setup="RESISTANCE_REJECTION",
+        stop_price=100.5,
+        target_price=99.0,
+        setup_noul=0.80,
+        stop_noul=0.80,
+    )
+    p_l3 = _make_proposal(
+        proposal_id="l3",
+        session_date=d1,
+        decision_minute=15.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.82,
+        stop_noul=0.82,
+    )
+    p_s2 = _make_proposal(
+        proposal_id="s2",
+        session_date=d1,
+        decision_minute=15.5,
+        symbol="NVDA",
+        direction=-1,
+        setup="RESISTANCE_REJECTION",
+        stop_price=100.5,
+        target_price=99.0,
+        setup_noul=0.65,
+        stop_noul=0.65,
+    )
+    p_l4 = _make_proposal(
+        proposal_id="l4",
+        session_date=d1,
+        decision_minute=20.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.62,
+        stop_noul=0.62,
+    )
+    p_d2 = _make_proposal(
+        proposal_id="d2_l1",
+        session_date=d2,
+        decision_minute=10.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.75,
+        stop_noul=0.75,
+    )
+
+    # Order invariance within same-timestamp batch.
+    res_a = attach_causal_belief_revisions({d1: [p_l1, p_l2, p_s1, p_l3, p_s2, p_l4], d2: [p_d2]})
+    res_b = attach_causal_belief_revisions({d1: [p_l4, p_s2, p_l2, p_s1, p_l1, p_l3], d2: [p_d2]})
+    by_id_a = {p.proposal_id: p for p in res_a[d1]}
+    by_id_b = {p.proposal_id: p for p in res_b[d1]}
+
+    for pid in ("l1", "l2", "s1"):
+        assert by_id_a[pid].has_prior_same_dir_receipt is False
+        assert by_id_a[pid].prior_same_dir_p_min2 is None
+        assert by_id_a[pid].belief_revision_delta == pytest.approx(0.0)
+    assert by_id_a["l3"].has_prior_same_dir_receipt is True
+    assert by_id_a["l3"].prior_same_dir_p_min2 == pytest.approx(0.72)
+    assert by_id_a["l3"].belief_revision_delta == pytest.approx(0.10)
+    assert by_id_a["s2"].prior_same_dir_p_min2 == pytest.approx(0.80)
+    assert by_id_a["s2"].belief_revision_delta == pytest.approx(-0.15)
+    assert by_id_a["l4"].prior_same_dir_p_min2 == pytest.approx(0.82)
+    assert by_id_a["l4"].belief_revision_delta == pytest.approx(-0.20)
+    assert res_a[d2][0].has_prior_same_dir_receipt is False
+    assert res_a[d2][0].belief_revision_delta == pytest.approx(0.0)
+
+    for pid in by_id_a:
+        assert by_id_a[pid].belief_revision_delta == pytest.approx(by_id_b[pid].belief_revision_delta)
+        assert by_id_a[pid].prior_same_dir_p_min2 == by_id_b[pid].prior_same_dir_p_min2
+
+    # Mutating future proposal at t=20.5 must NOT change annotations at t<=15.5.
+    p_l4_mut = _make_proposal(
+        proposal_id="l4",
+        session_date=d1,
+        decision_minute=20.5,
+        symbol="NVDA",
+        direction=1,
+        setup_noul=0.99,
+        stop_noul=0.99,
+    )
+    res_mut = attach_causal_belief_revisions({d1: [p_l1, p_l2, p_s1, p_l3, p_s2, p_l4_mut], d2: [p_d2]})
+    by_id_mut = {p.proposal_id: p for p in res_mut[d1]}
+    for pid in ("l1", "l2", "s1", "l3", "s2"):
+        assert by_id_mut[pid] == by_id_a[pid]
+
+
+def test_cal_rev_recovers_planted_belief_revision_alpha_and_fails_negative_controls() -> None:
+    from bayn_research.jev.jev_metalabel_calibration import (
+        _make_flipped_revision_multiplier,
+        attach_causal_belief_revisions,
+    )
+
+    dates = [f"2026-11-{day:02d}" for day in range(2, 16)]
+    raw_props: dict[str, list[JevProposalRecord]] = {}
+    rth_bars: dict[tuple[str, str], dict[int, MinuteBar]] = {}
+
+    for d in dates:
+        day_props: list[JevProposalRecord] = []
+        for idx in range(12):
+            sym = f"R{idx}"
+            good = idx % 2 == 0
+            # Keep raw_rr identical and p_min2 strictly uninformative on BOTH prev and cur receipts
+            # (mean p_prev = 0.65 for good & bad? Use symmetric pairs on prev AND separate cur by 50m):
+            #   prev (t=5.5+idx): outcomes balanced 50/50 for each p_prev in {0.50, 0.95}.
+            #   cur  (t=60.5+idx): p_cur=0.75 for ALL symbols, delta=+0.25 if good else -0.20.
+            p_prev = 0.50 if good else 0.95
+            dec_prev = 5.5 + idx
+            dec_cur = 60.5 + idx
+            entry_prev = math.floor(dec_prev) + 1
+            entry_cur = math.floor(dec_cur) + 1
+            bars = _flat_bars(100.0, volume=10_000.0)
+            # Balanced outcomes on prev window (non-overlapping with cur):
+            #   For good (p_prev=0.50, idx in 0,2,4,6,8,10): win if idx < 6, lose otherwise.
+            #   For bad  (p_prev=0.95, idx in 1,3,5,7,9,11): win if idx < 6, lose otherwise.
+            if idx < 6:
+                bars[entry_prev + 1] = _make_bar(100.5, 102.0, 100.4, 101.8, 10_000.0)
+            else:
+                bars[entry_prev + 1] = _make_bar(99.2, 99.3, 98.5, 98.7, 10_000.0)
+            if good:
+                bars[entry_cur + 2] = _make_bar(100.5, 102.0, 100.4, 101.8, 10_000.0)
+            else:
+                bars[entry_cur + 2] = _make_bar(99.2, 99.3, 98.5, 98.7, 10_000.0)
+            rth_bars[(sym, d)] = bars
+            day_props.append(
+                _make_proposal(
+                    proposal_id=f"{d}_{sym}_prev",
+                    session_date=d,
+                    decision_minute=dec_prev,
+                    symbol=sym,
+                    setup_noul=p_prev,
+                    stop_noul=p_prev,
+                    dir_gap_bps=0.0,
+                    qqq_align_bps=0.0,
+                )
+            )
+            day_props.append(
+                _make_proposal(
+                    proposal_id=f"{d}_{sym}_cur",
+                    session_date=d,
+                    decision_minute=dec_cur,
+                    symbol=sym,
+                    setup_noul=0.75,
+                    stop_noul=0.75,
+                    dir_gap_bps=0.0,
+                    qqq_align_bps=0.0,
+                )
+            )
+        raw_props[d] = day_props
+
+    all_props = attach_causal_belief_revisions(raw_props)
+    eval_props = {d: [p for p in all_props[d] if p.proposal_id.endswith("_cur")] for d in dates}
+
+    fit_cal = fit_walk_forward_models(
+        all_props, rth_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_only"
+    )
+    fit_rev = fit_walk_forward_models(
+        all_props, rth_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_rev"
+    )
+    assert fit_rev.cal_auc is not None and fit_cal.cal_auc is not None
+    assert fit_rev.cal_brier is not None and fit_cal.cal_brier is not None
+    assert fit_rev.cal_auc > fit_cal.cal_auc + 0.15
+    assert fit_rev.cal_brier < fit_cal.cal_brier
+
+    cfg = V53ReplayConfig(slippage_bps_per_side=2.0, be_trigger_bps=None)
+    r_cal = replay_v53_portfolio(
+        eval_props,
+        fit_rev.oos_dates,
+        rth_bars,
+        lambda d, p: fit_cal.models_by_date[d].score_multiplier(p).multiplier,
+        cfg,
+    )
+    r_rev = replay_v53_portfolio(
+        eval_props,
+        fit_rev.oos_dates,
+        rth_bars,
+        lambda d, p: fit_rev.models_by_date[d].score_multiplier(p).multiplier,
+        cfg,
+    )
+    r_neg = replay_v53_portfolio(
+        eval_props,
+        fit_rev.oos_dates,
+        rth_bars,
+        _make_flipped_revision_multiplier(fit_rev.models_by_date),
+        cfg,
+    )
+    assert r_rev.mean_daily_pnl_usd > r_cal.mean_daily_pnl_usd
+    assert r_rev.mean_daily_pnl_usd > r_neg.mean_daily_pnl_usd
+    assert r_neg.mean_daily_pnl_usd < 0.0
+
+    # Mutating test day's bars must leave the fitted cal_rev model hash identical.
+    last_d = dates[-1]
+    base_hash = fit_rev.models_by_date[last_d].canonical_hash()
+    mutated_bars = dict(rth_bars)
+    for idx in range(12):
+        mutated_bars[(f"R{idx}", last_d)] = _flat_bars(50.0, volume=10_000.0)
+    fit_rev_mut = fit_walk_forward_models(
+        all_props, mutated_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_rev"
+    )
+    assert fit_rev_mut.models_by_date[last_d].canonical_hash() == base_hash
+
+
+def test_5s_quote_trade_replay_causality_zero_size_collar_and_incomplete_exit(tmp_path: Path) -> None:
+    from bayn_research.jev.jev_metalabel_calibration import (
+        Quote5sBucket,
+        Quote5sReplayConfig,
+        Trade5sBucket,
+        load_hft_5s_pack,
+        replay_5s_quote_trade_portfolio,
+    )
+
+    # 1) load_hft_5s_pack DST handling (EDT in July: 09:30 ET = 13:30 UTC; EST in Dec: 09:30 ET = 14:30 UTC)
+    #    and unconditional META < 2022-06-09 masking.
+    q_path = tmp_path / "quotes.tsv.gz"
+    t_path = tmp_path / "trades.tsv.gz"
+    q_hdr = [
+        "symbol",
+        "bucket_5s_utc",
+        "quote_count",
+        "first_bid",
+        "first_ask",
+        "last_bid",
+        "last_ask",
+        "last_bid_sz",
+        "last_ask_sz",
+        "avg_bid_sz",
+        "avg_ask_sz",
+        "min_spread_bps",
+        "med_spread_bps",
+        "p95_spread_bps",
+        "cks_ofi_5s",
+    ]
+    t_hdr = [
+        "symbol",
+        "bucket_5s_utc",
+        "trade_count",
+        "open_px",
+        "high_px",
+        "low_px",
+        "close_px",
+        "volume",
+        "vwap",
+        "max_trade_sz",
+        "uptick_vol",
+        "downtick_vol",
+    ]
+    _write_gz_tsv(
+        q_path,
+        q_hdr,
+        [
+            ["NVDA", "2026-07-15T13:30:00Z", 5, 100.0, 100.02, 100.0, 100.02, 100, 100, 100, 100, 2, 2, 2, 0],
+            ["NVDA", "2026-12-10T14:30:05Z", 5, 100.0, 100.02, 100.0, 100.02, 100, 100, 100, 100, 2, 2, 2, 0],
+            ["META", "2022-06-08T13:30:00Z", 5, 100.0, 100.02, 100.0, 100.02, 100, 100, 100, 100, 2, 2, 2, 0],
+        ],
+    )
+    _write_gz_tsv(
+        t_path,
+        t_hdr,
+        [
+            ["NVDA", "2026-07-15T13:30:00Z", 5, 100.01, 100.02, 100.00, 100.01, 500, 100.01, 100, 250, 250],
+            ["NVDA", "2026-12-10T14:30:05Z", 5, 100.01, 100.02, 100.00, 100.01, 500, 100.01, 100, 250, 250],
+            ["META", "2022-06-08T13:30:00Z", 5, 100.01, 100.02, 100.00, 100.01, 500, 100.01, 100, 250, 250],
+        ],
+    )
+    q_loaded, t_loaded = load_hft_5s_pack(q_path, t_path)
+    assert 0 in q_loaded[("NVDA", "2026-07-15")]
+    assert 5 in q_loaded[("NVDA", "2026-12-10")]
+    assert 0 in t_loaded[("NVDA", "2026-07-15")]
+    assert 5 in t_loaded[("NVDA", "2026-12-10")]
+    assert ("META", "2022-06-08") not in q_loaded
+    assert ("META", "2022-06-08") not in t_loaded
+
+    # 2) Strict latency, zero-size rejection, NO candidate-#2 fallback, displayed size cap, and collar.
+    d = "2026-12-10"
+    # dec_min = 10.0 -> cur_sec = 600, +5s latency -> entry_sec = 605.
+    c1 = _make_proposal(
+        proposal_id="c1",
+        session_date=d,
+        decision_minute=10.0,
+        symbol="NVDA",
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=101.0,
+        setup_noul=0.90,
+        stop_noul=0.90,
+        prior_bar_volume=10_000.0,
+    )
+    c2 = _make_proposal(
+        proposal_id="c2",
+        session_date=d,
+        decision_minute=10.0,
+        symbol="AMD",
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=101.0,
+        setup_noul=0.72,
+        stop_noul=0.72,
+        prior_bar_volume=10_000.0,
+    )
+    q_good = Quote5sBucket(99.99, 100.01, 99.99, 100.01, 250.0, 40.0, 2.0)
+    q_zero_ask = Quote5sBucket(99.99, 100.01, 99.99, 100.01, 250.0, 0.0, 2.0)
+    q_collar_breach = Quote5sBucket(100.20, 100.25, 100.20, 100.25, 250.0, 250.0, 5.0)
+    t_flat = {s: Trade5sBucket(100.0, 100.05, 99.95, 100.0, 500.0) for s in range(605, 4_000, 5)}
+
+    cfg_1slot = Quote5sReplayConfig(
+        max_concurrent_positions=1,
+        entry_latency_seconds=5,
+        extra_slippage_bps_per_side=0.0,
+        entry_limit_collar_bps=10.0,
+        cap_to_displayed_size=True,
+    )
+    commits_zero: list[str] = []
+    res_zero = replay_5s_quote_trade_portfolio(
+        {d: [c1, c2]},
+        [d],
+        {("NVDA", d): {605: q_zero_ask}, ("AMD", d): {605: q_good}},
+        {("NVDA", d): t_flat, ("AMD", d): t_flat},
+        lambda _d, _p: 1.0,
+        cfg_1slot,
+        commit_hook=lambda _sd, _m, cs: commits_zero.extend(p.proposal_id for p in cs),
+    )
+    assert commits_zero == ["c1"]
+    assert res_zero.trade_count == 0
+    assert res_zero.skip_counts.get("INVALID_OR_ZERO_SIZE_QUOTE") == 1
+
+    # Limit collar breach (100.25 > 100.0 * 1.0010 = 100.10) rejects c1 cleanly without falling back to c2.
+    commits_collar: list[str] = []
+    res_collar = replay_5s_quote_trade_portfolio(
+        {d: [c1, c2]},
+        [d],
+        {("NVDA", d): {605: q_collar_breach}, ("AMD", d): {605: q_good}},
+        {("NVDA", d): t_flat, ("AMD", d): t_flat},
+        lambda _d, _p: 1.0,
+        cfg_1slot,
+        commit_hook=lambda _sd, _m, cs: commits_collar.extend(p.proposal_id for p in cs),
+    )
+    assert commits_collar == ["c1"]
+    assert res_collar.trade_count == 0
+    assert res_collar.skip_counts.get("LIMIT_COLLAR") == 1
+    assert commits_zero == commits_collar
+
+    # Displayed size cap limits long shares to avg_ask_sz=40 even when risk/notional allow more.
+    res_cap = replay_5s_quote_trade_portfolio(
+        {d: [c1]},
+        [d],
+        {("NVDA", d): {605: q_good}},
+        {("NVDA", d): t_flat},
+        lambda _d, _p: 1.0,
+        cfg_1slot,
+    )
+    assert res_cap.trade_count == 1
+    assert res_cap.trades[0].shares == 40
+
+    # 3) Missing exit preserves IncompleteExit (never silently dropped) and raises under policy='raise'.
+    res_inc = replay_5s_quote_trade_portfolio(
+        {d: [c1]},
+        [d],
+        {("NVDA", d): {605: q_good}},
+        {("NVDA", d): {605: Trade5sBucket(100.0, 100.05, 99.95, 100.0, 500.0)}},
+        lambda _d, _p: 1.0,
+        cfg_1slot,
+    )
+    assert res_inc.complete is False
+    assert len(res_inc.incomplete_exits) == 1
+    assert res_inc.skip_counts.get("INCOMPLETE_EXIT") == 1
+
+    with pytest.raises(ValueError, match="Incomplete 5s exit"):
+        replay_5s_quote_trade_portfolio(
+            {d: [c1]},
+            [d],
+            {("NVDA", d): {605: q_good}},
+            {("NVDA", d): {605: Trade5sBucket(100.0, 100.05, 99.95, 100.0, 500.0)}},
+            lambda _d, _p: 1.0,
+            Quote5sReplayConfig(incomplete_exit_policy="raise", extra_slippage_bps_per_side=0.0),
+        )

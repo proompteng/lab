@@ -29,9 +29,9 @@ import itertools
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +47,8 @@ NY_TZ = ZoneInfo("America/New_York")
 BPS_SCALE = 10_000.0
 BPS_SCALE_DEC = Decimal("10000")
 DEFAULT_EQUITY_USD = 100_000.0
+FIXED_CURRENT_CAPITAL_USD = 93_005.28
+BELIEF_REVISION_CLAMP = 0.5
 DEFAULT_SHORT_COLLATERAL_RATIO = 1.5
 META_TICKER_CUTOFF_DATE = "2022-06-09"
 CHOP_BULL_SPLIT_DATE = "2026-11-24"
@@ -79,7 +81,15 @@ SYMBOL_CLUSTERS: dict[str, str] = {
     "SPY": "BROAD_INDEX",
 }
 
-FeatureSetName = Literal["cal_only", "cal_gap", "cal_qqq", "cal_gap_qqq", "cal_gap_qqq_pm"]
+FeatureSetName = Literal[
+    "cal_only",
+    "cal_gap",
+    "cal_qqq",
+    "cal_gap_qqq",
+    "cal_gap_qqq_pm",
+    "cal_rev",
+    "cal_gap_qqq_rev",
+]
 CalibratorKind = Literal["l2_logistic", "isotonic_logistic"]
 IncompleteExitPolicy = Literal["raise", "mark_incomplete"]
 
@@ -89,6 +99,8 @@ FEATURE_SET_NAMES: tuple[FeatureSetName, ...] = (
     "cal_qqq",
     "cal_gap_qqq",
     "cal_gap_qqq_pm",
+    "cal_rev",
+    "cal_gap_qqq_rev",
 )
 
 
@@ -197,6 +209,9 @@ class JevProposalRecord:
     stop_beyond_structure: bool | None = None
     stop_touched_since_structure: bool | None = None
     deterministic_target_obstruction: str | None = None
+    prior_same_dir_p_min2: float | None = None
+    belief_revision_delta: float = 0.0
+    has_prior_same_dir_receipt: bool = False
 
     def passes_joint_confirm(self, floor: float = 0.70) -> bool:
         """Exact parity with ``hasJointConfirmation(setup, stop, floor)`` in ``composite-scoring.ts``."""
@@ -340,6 +355,7 @@ def extract_features(proposal: JevProposalRecord, feature_set: FeatureSetName) -
     pm_f = max(-300.0, min(300.0, proposal.pm_align_bps)) / 100.0
     rr_f = math.log(max(0.1, min(5.0, proposal.raw_rr)))
     p_f = max(0.0, min(1.0, proposal.p_min2))
+    rev_f = max(-BELIEF_REVISION_CLAMP, min(BELIEF_REVISION_CLAMP, proposal.belief_revision_delta))
 
     if feature_set == "cal_only":
         return (rr_f, p_f)
@@ -351,7 +367,63 @@ def extract_features(proposal: JevProposalRecord, feature_set: FeatureSetName) -
         return (gap_f, qqq_f, rr_f, p_f)
     if feature_set == "cal_gap_qqq_pm":
         return (gap_f, qqq_f, pm_f, rr_f, p_f)
+    if feature_set == "cal_rev":
+        return (rr_f, p_f, rev_f)
+    if feature_set == "cal_gap_qqq_rev":
+        return (gap_f, qqq_f, rr_f, p_f, rev_f)
     raise ValueError(f"Unsupported feature_set: {feature_set!r}")
+
+
+def attach_causal_belief_revisions(
+    proposals_by_date: Mapping[str, Sequence[JevProposalRecord]],
+) -> dict[str, list[JevProposalRecord]]:
+    """Annotate each proposal with strictly causal same-(symbol, direction) Jev probability revision.
+
+    Processes each session independently (zero cross-day carry-over). Within each exact
+    ``decision_minute`` batch, proposals only read the last value recorded at strictly earlier
+    timestamps ``t' < t``; after annotating the full batch, ``last_by_key[(symbol, direction)]``
+    advances to ``max(p.p_min2)`` over proposals in that batch sharing ``(symbol, direction)``
+    so results are strictly invariant to proposal ordering within identical timestamps.
+    """
+    annotated: dict[str, list[JevProposalRecord]] = {}
+    for session_date, proposals in proposals_by_date.items():
+        by_t: dict[float, list[JevProposalRecord]] = defaultdict(list)
+        for p in proposals:
+            by_t[p.decision_minute].append(p)
+        last_by_key: dict[tuple[str, int], float] = {}
+        out: list[JevProposalRecord] = []
+        for t in sorted(by_t):
+            batch = by_t[t]
+            batch_max: dict[tuple[str, int], float] = {}
+            for p in batch:
+                key = (p.symbol, p.direction)
+                prev = last_by_key.get(key)
+                if prev is not None:
+                    out.append(
+                        replace(
+                            p,
+                            prior_same_dir_p_min2=prev,
+                            belief_revision_delta=p.p_min2 - prev,
+                            has_prior_same_dir_receipt=True,
+                        )
+                    )
+                else:
+                    out.append(
+                        replace(
+                            p,
+                            prior_same_dir_p_min2=None,
+                            belief_revision_delta=0.0,
+                            has_prior_same_dir_receipt=False,
+                        )
+                    )
+                cur_max = batch_max.get(key)
+                if cur_max is None or p.p_min2 > cur_max:
+                    batch_max[key] = p.p_min2
+            for key, max_p in batch_max.items():
+                last_by_key[key] = max_p
+        out.sort(key=lambda p: (p.decision_minute, p.symbol, p.proposal_id))
+        annotated[session_date] = out
+    return annotated
 
 
 def _universe_rank(universe_id: str) -> int:
@@ -672,9 +744,7 @@ def load_jev_receipts(
                     )
                 )
 
-    for session_date in by_date:
-        by_date[session_date].sort(key=lambda p: (p.decision_minute, p.symbol, p.proposal_id))
-    return dict(by_date)
+    return attach_causal_belief_revisions(by_date)
 
 
 @dataclass(frozen=True)
@@ -1754,6 +1824,750 @@ def replay_v53_portfolio(
     )
 
 
+@dataclass(frozen=True)
+class Quote5sBucket:
+    """Single 5-second top-of-book quote bucket indexed by seconds from 09:30 ET."""
+
+    first_bid: float
+    first_ask: float
+    last_bid: float
+    last_ask: float
+    avg_bid_sz: float
+    avg_ask_sz: float
+    med_spread_bps: float
+
+
+@dataclass(frozen=True)
+class Trade5sBucket:
+    """Single 5-second trade print bucket indexed by seconds from 09:30 ET."""
+
+    open_px: float
+    high_px: float
+    low_px: float
+    close_px: float
+    volume: float
+
+
+@dataclass(frozen=True)
+class Quote5sReplayConfig:
+    """Execution, quote-quality, and portfolio settings for strict 5s quote+trade replay."""
+
+    starting_equity_usd: float = FIXED_CURRENT_CAPITAL_USD
+    entry_latency_seconds: int = 5
+    extra_slippage_bps_per_side: float = 2.0
+    max_entry_spread_bps: float = 15.0
+    entry_limit_collar_bps: float | None = 10.0
+    exit_quote_max_spread_bps: float = 20.0
+    cap_to_displayed_size: bool = True
+    target_extension_multiplier: float = 1.5
+    max_holding_minutes: int = 45
+    flatten_minute: int = 385
+    max_concurrent_positions: int = 4
+    max_gross_weight: float = 1.80
+    max_net_weight: float = 1.00
+    max_position_weight: float = 0.80
+    max_open_risk_bps: float = 300.0
+    max_same_dir_per_cluster: int = 2
+    risk_budget_bps: float = 75.0
+    hard_halt_drawdown_bps: float = 300.0
+    post_stop_cooldown_minutes: float = 15.0
+    min_plan_stop_bps: float = 15.0
+    min_effective_stop_bps: float = 15.0
+    max_participation_rate: float = 0.25
+    short_collateral_ratio: float = DEFAULT_SHORT_COLLATERAL_RATIO
+    incomplete_exit_policy: IncompleteExitPolicy = "mark_incomplete"
+
+    def __post_init__(self) -> None:
+        if self.starting_equity_usd <= 0.0:
+            raise ValueError("starting_equity_usd must be positive")
+        if self.entry_latency_seconds < 0:
+            raise ValueError("entry_latency_seconds must be non-negative")
+        if self.extra_slippage_bps_per_side < 0.0:
+            raise ValueError("extra_slippage_bps_per_side must be non-negative")
+        if self.max_entry_spread_bps <= 0.0:
+            raise ValueError("max_entry_spread_bps must be positive")
+        if self.entry_limit_collar_bps is not None and self.entry_limit_collar_bps < 0.0:
+            raise ValueError("entry_limit_collar_bps must be non-negative when set")
+        if self.exit_quote_max_spread_bps <= 0.0:
+            raise ValueError("exit_quote_max_spread_bps must be positive")
+        if self.target_extension_multiplier <= 0.0:
+            raise ValueError("target_extension_multiplier must be positive")
+        if self.max_holding_minutes < 0:
+            raise ValueError("max_holding_minutes must be non-negative")
+        if self.max_concurrent_positions < 1:
+            raise ValueError("max_concurrent_positions must be >= 1")
+        if self.hard_halt_drawdown_bps <= 0.0:
+            raise ValueError("hard_halt_drawdown_bps must be positive")
+        if not (0.0 < self.max_participation_rate <= 1.0):
+            raise ValueError("max_participation_rate must lie in (0, 1]")
+        if self.short_collateral_ratio <= 1.0:
+            raise ValueError("short_collateral_ratio must be > 1.0")
+        if self.incomplete_exit_policy not in ("raise", "mark_incomplete"):
+            raise ValueError(f"Unsupported incomplete_exit_policy: {self.incomplete_exit_policy!r}")
+
+
+def _ny_open_utc_seconds(session_date: str, cache: dict[str, int]) -> int:
+    """Return 09:30 America/New_York as seconds past UTC midnight (DST-safe, cached per date)."""
+    cached = cache.get(session_date)
+    if cached is not None:
+        return cached
+    d = date.fromisoformat(session_date)
+    open_ny = datetime(d.year, d.month, d.day, 9, 30, tzinfo=NY_TZ)
+    offset = open_ny.utcoffset()
+    offset_s = int(offset.total_seconds()) if offset is not None else 0
+    utc_s = (9 * 3600 + 30 * 60) - offset_s
+    cache[session_date] = utc_s
+    return utc_s
+
+
+def _parse_rth_sec_from_utc_iso(ts_utc: str, open_cache: dict[str, int]) -> tuple[str, int]:
+    """Parse ``YYYY-MM-DDTHH:MM:SS[.*]Z`` into ``(ny_session_date, seconds_from_0930_et)``."""
+    sd = ts_utc[:10]
+    hh = int(ts_utc[11:13])
+    mm = int(ts_utc[14:16])
+    ss = int(ts_utc[17:19])
+    utc_s = hh * 3600 + mm * 60 + ss
+    open_utc_s = _ny_open_utc_seconds(sd, open_cache)
+    return sd, utc_s - open_utc_s
+
+
+def load_hft_5s_pack(
+    quotes_path: Path,
+    trades_path: Path,
+    *,
+    symbols: Collection[str] | None = None,
+    min_date: str | None = None,
+) -> tuple[
+    dict[tuple[str, str], dict[int, Quote5sBucket]],
+    dict[tuple[str, str], dict[int, Trade5sBucket]],
+]:
+    """Load 5-second quote and trade buckets from ``jev-hft-pack-v1`` with DST-safe RTH indexing.
+
+    Enforces unconditional ``META < 2022-06-09`` masking and retains only ``0 <= sec < 23400``.
+    """
+    sym_filter = {s.upper() for s in symbols} if symbols is not None else None
+    open_cache: dict[str, int] = {}
+
+    quotes_5s: dict[tuple[str, str], dict[int, Quote5sBucket]] = defaultdict(dict)
+    opener_q = gzip.open if quotes_path.suffix == ".gz" else open
+    with opener_q(quotes_path, "rt", encoding="utf-8") as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        idx = {k: i for i, k in enumerate(header)}
+        i_sym = idx["symbol"]
+        i_ts = idx["bucket_5s_utc"]
+        i_fb = idx["first_bid"]
+        i_fa = idx["first_ask"]
+        i_lb = idx["last_bid"]
+        i_la = idx["last_ask"]
+        i_bsz = idx["avg_bid_sz"]
+        i_asz = idx["avg_ask_sz"]
+        i_spr = idx["med_spread_bps"]
+        for line in fh:
+            if not line:
+                continue
+            parts = line.rstrip("\n").split("\t")
+            sym = parts[i_sym].strip().upper()
+            if sym_filter is not None and sym not in sym_filter:
+                continue
+            ts = parts[i_ts].strip()
+            sd_raw = ts[:10]
+            if min_date is not None and sd_raw < min_date:
+                continue
+            if is_symbol_masked(sym, sd_raw):
+                continue
+            sd, sec = _parse_rth_sec_from_utc_iso(ts, open_cache)
+            if not (0 <= sec < 23_400):
+                continue
+            quotes_5s[(sym, sd)][sec] = Quote5sBucket(
+                first_bid=float(parts[i_fb]),
+                first_ask=float(parts[i_fa]),
+                last_bid=float(parts[i_lb]),
+                last_ask=float(parts[i_la]),
+                avg_bid_sz=float(parts[i_bsz]),
+                avg_ask_sz=float(parts[i_asz]),
+                med_spread_bps=float(parts[i_spr]),
+            )
+
+    trades_5s: dict[tuple[str, str], dict[int, Trade5sBucket]] = defaultdict(dict)
+    opener_t = gzip.open if trades_path.suffix == ".gz" else open
+    with opener_t(trades_path, "rt", encoding="utf-8") as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        idx = {k: i for i, k in enumerate(header)}
+        i_sym = idx["symbol"]
+        i_ts = idx["bucket_5s_utc"]
+        i_o = idx["open_px"]
+        i_h = idx["high_px"]
+        i_l = idx["low_px"]
+        i_c = idx["close_px"]
+        i_v = idx["volume"]
+        for line in fh:
+            if not line:
+                continue
+            parts = line.rstrip("\n").split("\t")
+            sym = parts[i_sym].strip().upper()
+            if sym_filter is not None and sym not in sym_filter:
+                continue
+            ts = parts[i_ts].strip()
+            sd_raw = ts[:10]
+            if min_date is not None and sd_raw < min_date:
+                continue
+            if is_symbol_masked(sym, sd_raw):
+                continue
+            sd, sec = _parse_rth_sec_from_utc_iso(ts, open_cache)
+            if not (0 <= sec < 23_400):
+                continue
+            trades_5s[(sym, sd)][sec] = Trade5sBucket(
+                open_px=float(parts[i_o]),
+                high_px=float(parts[i_h]),
+                low_px=float(parts[i_l]),
+                close_px=float(parts[i_c]),
+                volume=float(parts[i_v]),
+            )
+
+    return dict(quotes_5s), dict(trades_5s)
+
+
+@dataclass(frozen=True)
+class _Pending5sEntry:
+    proposal: JevProposalRecord
+    decision_sec: float
+    entry_sec: int
+    symbol: str
+    direction: int
+    cluster: str
+    planned_shares: int
+    notional_usd: float
+    risk_usd: float
+    trade_risk_budget: float
+    trade_notional_cap: float
+    prior_bar_volume: float
+    multiplier: float
+
+
+def _compute_headroom_5s(
+    direction: int,
+    open_positions: Sequence[_OpenPosition],
+    pending_entries: Sequence[_Pending5sEntry],
+    eq: float,
+    cash: float,
+    day_peak: float,
+    cfg: Quote5sReplayConfig,
+    *,
+    risk_multiplier: float = 1.0,
+) -> tuple[float, float]:
+    held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
+    open_net = sum(p.direction * p.notional_usd for p in open_positions)
+    # Never credit unfilled opposite-side pending reservations as net-exposure offsets.
+    same_dir_pending = sum(pe.notional_usd for pe in pending_entries if pe.direction == direction)
+    held_risk = sum(p.risk_usd for p in open_positions) + sum(pe.risk_usd for pe in pending_entries)
+
+    open_short_collateral = sum(
+        cfg.short_collateral_ratio * p.notional_usd for p in open_positions if p.direction == -1
+    )
+    pending_funding_used = sum(
+        pe.notional_usd if pe.direction == 1 else (cfg.short_collateral_ratio - 1.0) * pe.notional_usd
+        for pe in pending_entries
+    )
+    available_cash = cash - open_short_collateral - pending_funding_used
+
+    rem_gross = max(0.0, eq * cfg.max_gross_weight - held_gross)
+    rem_net = (
+        max(0.0, eq * cfg.max_net_weight - open_net - same_dir_pending)
+        if direction == 1
+        else max(0.0, eq * cfg.max_net_weight + open_net - same_dir_pending)
+    )
+    rem_risk = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
+
+    dd_bps = (day_peak - eq) / day_peak * BPS_SCALE if day_peak > 0.0 else 0.0
+    throttle = max(0.0, 1.0 - dd_bps / cfg.hard_halt_drawdown_bps)
+    trade_risk_budget = min(eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier, rem_risk)
+    funding_notional = (
+        0.0
+        if available_cash <= 0.0
+        else (available_cash / (cfg.short_collateral_ratio - 1.0) if direction == -1 else available_cash)
+    )
+    notional_cap = min(eq * cfg.max_position_weight, rem_gross, rem_net, funding_notional)
+    return trade_risk_budget, notional_cap
+
+
+DEFAULT_QUOTE5S_REPLAY_CONFIG = Quote5sReplayConfig()
+
+
+def replay_5s_quote_trade_portfolio(
+    proposals_by_date: Mapping[str, Sequence[JevProposalRecord]],
+    eval_dates: Sequence[str],
+    quotes_5s: Mapping[tuple[str, str], Mapping[int, Quote5sBucket]],
+    trades_5s: Mapping[tuple[str, str], Mapping[int, Trade5sBucket]],
+    multiplier_fn: Callable[[str, JevProposalRecord], float],
+    cfg: Quote5sReplayConfig = DEFAULT_QUOTE5S_REPLAY_CONFIG,
+    *,
+    exclude_symbol: str | None = None,
+    only_direction: int | None = None,
+    commit_hook: Callable[[str, float, list[JevProposalRecord]], None] | None = None,
+) -> ReplayResult:
+    """Run strict two-phase discrete-event 5s displayed-quote entry + 5s trade-anchored exit replay.
+
+    Anti-leakage guarantees:
+    - Phase 1 (decision at ``jev_completed_at``) NEVER reads future quotes/trades at ``entry_sec``.
+    - Entry executes strictly at ``ceil((cur_sec + entry_latency_seconds) / 5) * 5``.
+    - Zero fallback to candidate #2 when a committed entry fails on quote quality/size/collar.
+    - Unresolved exits preserve funded open reservations and record ``IncompleteExit``.
+    """
+    daily_pnl: dict[str, float] = {}
+    all_trades: list[SimulatedTrade] = []
+    incomplete_exits: list[IncompleteExit] = []
+    skip_counts: Counter[str] = Counter()
+    flatten_sec = cfg.flatten_minute * 60
+    cooldown_sec = cfg.post_stop_cooldown_minutes * 60.0
+    slip = cfg.extra_slippage_bps_per_side / BPS_SCALE
+
+    for session_date in eval_dates:
+        eq = cfg.starting_equity_usd
+        cash = cfg.starting_equity_usd
+        day_peak = cfg.starting_equity_usd
+        halted = False
+        day_net = 0.0
+        open_positions: list[_OpenPosition] = []
+        pending_entries: list[_Pending5sEntry] = []
+        last_stop_complete_sec: dict[tuple[str, int], float] = {}
+
+        by_t: dict[float, list[JevProposalRecord]] = defaultdict(list)
+        for p in proposals_by_date.get(session_date, ()):
+            if exclude_symbol is not None and p.symbol == exclude_symbol:
+                continue
+            if only_direction is not None and p.direction != only_direction:
+                continue
+            by_t[p.decision_minute * 60.0].append(p)
+
+        decision_secs = sorted(by_t.keys())
+        t_idx = 0
+
+        def _execute_due_pending_5s(
+            up_to_sec: float,
+            _sd: str = session_date,
+            _last_stop: dict[tuple[str, int], float] = last_stop_complete_sec,
+        ) -> None:
+            nonlocal open_positions, pending_entries, eq, cash, day_peak, halted, day_net
+            while True:
+                due = [pe for pe in pending_entries if pe.entry_sec <= up_to_sec]
+                if not due:
+                    break
+                next_exec_sec = min(pe.entry_sec for pe in due)
+                open_positions, eq, cash, day_peak, halted, day_net = _settle_positions(
+                    float(next_exec_sec),
+                    open_positions,
+                    eq,
+                    cash,
+                    day_peak,
+                    halted,
+                    day_net,
+                    _last_stop,
+                    cfg.hard_halt_drawdown_bps,
+                )
+                batch = [pe for pe in pending_entries if pe.entry_sec == next_exec_sec]
+                pending_entries = [pe for pe in pending_entries if pe.entry_sec != next_exec_sec]
+                for pe in batch:
+                    if halted:
+                        skip_counts["HALTED_BEFORE_EXEC"] += 1
+                        continue
+                    qmap = quotes_5s.get((pe.symbol, _sd))
+                    tmap = trades_5s.get((pe.symbol, _sd))
+                    if not qmap or not tmap:
+                        skip_counts["NO_5S_DATA"] += 1
+                        continue
+                    q = qmap.get(pe.entry_sec)
+                    if q is None:
+                        skip_counts["NO_ENTRY_QUOTE"] += 1
+                        continue
+                    disp_sz = q.avg_ask_sz if pe.direction == 1 else q.avg_bid_sz
+                    raw_px = q.first_ask if pe.direction == 1 else q.first_bid
+                    if raw_px <= 0.0 or disp_sz <= 0.0 or q.first_ask < q.first_bid:
+                        skip_counts["INVALID_OR_ZERO_SIZE_QUOTE"] += 1
+                        continue
+                    if q.med_spread_bps > cfg.max_entry_spread_bps:
+                        skip_counts["WIDE_ENTRY_SPREAD"] += 1
+                        continue
+                    if cfg.entry_limit_collar_bps is not None:
+                        lim = pe.proposal.entry_proxy_usd * (
+                            1.0 + pe.direction * cfg.entry_limit_collar_bps / BPS_SCALE
+                        )
+                        if (pe.direction == 1 and raw_px > lim) or (pe.direction == -1 and raw_px < lim):
+                            skip_counts["LIMIT_COLLAR"] += 1
+                            continue
+
+                    fill_in = raw_px * (1.0 + pe.direction * slip)
+                    if fill_in <= 0.0:
+                        skip_counts["INVALID_ENTRY_PRICE"] += 1
+                        continue
+                    eff_stop_dec = (
+                        (_dec(fill_in) - _dec(pe.proposal.stop_price_usd))
+                        if pe.direction == 1
+                        else (_dec(pe.proposal.stop_price_usd) - _dec(fill_in))
+                    )
+                    eff_stop_bps = float(eff_stop_dec * BPS_SCALE_DEC / _dec(fill_in))
+                    if eff_stop_dec <= 0 or eff_stop_bps < cfg.min_effective_stop_bps:
+                        skip_counts["EFFECTIVE_STOP_FLOOR"] += 1
+                        continue
+                    tgt_dist = (
+                        abs(pe.proposal.target_price_usd - pe.proposal.entry_proxy_usd)
+                        * cfg.target_extension_multiplier
+                    )
+                    ext_tgt = pe.proposal.entry_proxy_usd + pe.direction * tgt_dist
+                    if (pe.direction == 1 and fill_in >= ext_tgt) or (pe.direction == -1 and fill_in <= ext_tgt):
+                        skip_counts["ALREADY_PAST_TARGET"] += 1
+                        continue
+
+                    plan_stop_dec = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
+                    sizing_stop_dec = max(plan_stop_dec, eff_stop_dec)
+                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
+                    cap_list = [
+                        pe.planned_shares,
+                        _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec),
+                        _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), fill_in),
+                        max_part_shares,
+                    ]
+                    if cfg.cap_to_displayed_size:
+                        cap_list.append(math.floor(disp_sz))
+                    shares = min(cap_list)
+                    if shares < 1:
+                        skip_counts["EXEC_NO_CAPACITY"] += 1
+                        continue
+
+                    # Exit walk on 5s actual trade prints strictly after entry_sec.
+                    end_sec = min(pe.entry_sec + cfg.max_holding_minutes * 60, flatten_sec)
+                    ex_px: float | None = None
+                    ex_sec = pe.entry_sec
+                    ex_reason = "TIME"
+                    for s in range(pe.entry_sec + 5, end_sec + 5, 5):
+                        tb = tmap.get(s)
+                        if tb is None or tb.volume <= 0.0:
+                            continue
+                        if s >= end_sec:
+                            qq = qmap.get(s)
+                            if qq is not None and qq.first_ask >= qq.first_bid:
+                                q_ex_sz = qq.avg_bid_sz if pe.direction == 1 else qq.avg_ask_sz
+                                q_ex_px = qq.first_bid if pe.direction == 1 else qq.first_ask
+                                if (
+                                    q_ex_sz > 0.0
+                                    and q_ex_px > 0.0
+                                    and qq.med_spread_bps <= cfg.exit_quote_max_spread_bps
+                                ):
+                                    ex_px = q_ex_px * (1.0 - pe.direction * slip)
+                                else:
+                                    ex_px = tb.open_px * (1.0 - pe.direction * slip)
+                            else:
+                                ex_px = tb.open_px * (1.0 - pe.direction * slip)
+                            ex_sec = s
+                            ex_reason = "TIME"
+                            break
+                        # Stop checked strictly before target on ambiguous 5s buckets.
+                        if (pe.direction == 1 and tb.low_px <= pe.proposal.stop_price_usd) or (
+                            pe.direction == -1 and tb.high_px >= pe.proposal.stop_price_usd
+                        ):
+                            gap_stop = (
+                                min(tb.open_px, pe.proposal.stop_price_usd)
+                                if pe.direction == 1
+                                else max(tb.open_px, pe.proposal.stop_price_usd)
+                            )
+                            is_gap = (pe.direction == 1 and tb.open_px <= pe.proposal.stop_price_usd) or (
+                                pe.direction == -1 and tb.open_px >= pe.proposal.stop_price_usd
+                            )
+                            ex_px = gap_stop * (1.0 - pe.direction * slip)
+                            ex_sec = s
+                            ex_reason = "STOP_GAP" if is_gap else "STOP"
+                            break
+                        if (pe.direction == 1 and tb.high_px >= ext_tgt) or (
+                            pe.direction == -1 and tb.low_px <= ext_tgt
+                        ):
+                            ex_px = ext_tgt * (1.0 - pe.direction * slip)
+                            ex_sec = s
+                            ex_reason = "TARGET"
+                            break
+
+                    if ex_px is None:
+                        for s in range(end_sec + 5, 23_400, 5):
+                            tb = tmap.get(s)
+                            if tb is not None and tb.volume > 0.0:
+                                ex_px = tb.open_px * (1.0 - pe.direction * slip)
+                                ex_sec = s
+                                ex_reason = "TIME_DELAYED"
+                                break
+
+                    notional_in = shares * fill_in
+                    sizing_risk_usd = shares * float(sizing_stop_dec)
+                    if ex_px is None:
+                        skip_counts["INCOMPLETE_EXIT"] += 1
+                        if cfg.incomplete_exit_policy == "raise":
+                            raise ValueError(f"Incomplete 5s exit for {pe.symbol} on {_sd} entry_sec={pe.entry_sec}")
+                        if pe.direction == 1:
+                            cash -= notional_in
+                        else:
+                            cash += notional_in
+                        incomplete_exits.append(
+                            IncompleteExit(
+                                session_date=_sd,
+                                decision_minute=pe.decision_sec / 60.0,
+                                entry_minute=pe.entry_sec // 60,
+                                symbol=pe.symbol,
+                                direction=pe.direction,
+                                shares=shares,
+                                fill_price_usd=fill_in,
+                                notional_usd=notional_in,
+                            )
+                        )
+                        open_positions.append(
+                            _OpenPosition(
+                                symbol=pe.symbol,
+                                direction=pe.direction,
+                                cluster=pe.cluster,
+                                notional_usd=notional_in,
+                                risk_usd=sizing_risk_usd,
+                                release_minute=math.inf,
+                                trade=None,
+                            )
+                        )
+                        continue
+
+                    notional_out = shares * ex_px
+                    gross_pnl = pe.direction * (ex_px - fill_in) * shares
+                    fees = calculate_effective_regulatory_fees(
+                        shares,
+                        notional_in,
+                        notional_out,
+                        pe.direction,
+                        _sd,
+                    )
+                    net_pnl = gross_pnl - fees
+                    if pe.direction == 1:
+                        cash -= notional_in
+                    else:
+                        cash += notional_in
+
+                    trade = SimulatedTrade(
+                        session_date=_sd,
+                        decision_minute=pe.decision_sec / 60.0,
+                        entry_minute=pe.entry_sec // 60,
+                        exit_minute=ex_sec // 60,
+                        symbol=pe.symbol,
+                        direction=pe.direction,
+                        cluster=pe.cluster,
+                        setup=pe.proposal.setup,
+                        shares=shares,
+                        fill_price_usd=fill_in,
+                        exit_price_usd=ex_px,
+                        notional_usd=notional_in,
+                        risk_usd=sizing_risk_usd,
+                        gross_pnl_usd=gross_pnl,
+                        fees_usd=fees,
+                        net_pnl_usd=net_pnl,
+                        multiplier=pe.multiplier,
+                        exit_reason=ex_reason,
+                        is_stop=ex_reason in STOP_EXIT_REASONS,
+                        interior_missing_bars=0,
+                    )
+                    open_positions.append(
+                        _OpenPosition(
+                            symbol=pe.symbol,
+                            direction=pe.direction,
+                            cluster=pe.cluster,
+                            notional_usd=notional_in,
+                            risk_usd=sizing_risk_usd,
+                            release_minute=float(ex_sec + 5),
+                            trade=trade,
+                        )
+                    )
+                    all_trades.append(trade)
+
+        while t_idx < len(decision_secs):
+            cur_sec = decision_secs[t_idx]
+            t_idx += 1
+            _execute_due_pending_5s(cur_sec)
+            open_positions, eq, cash, day_peak, halted, day_net = _settle_positions(
+                cur_sec,
+                open_positions,
+                eq,
+                cash,
+                day_peak,
+                halted,
+                day_net,
+                last_stop_complete_sec,
+                cfg.hard_halt_drawdown_bps,
+            )
+            if halted:
+                skip_counts["DAY_HALTED"] += 1
+                continue
+            if len(open_positions) + len(pending_entries) >= cfg.max_concurrent_positions:
+                skip_counts["MAX_CONCURRENT_POSITIONS"] += 1
+                continue
+
+            # Phase 1: strictly causal decision-time scoring & commitment (zero future quote/trade reads).
+            ranked: list[tuple[tuple[float, float, float, str, str], float, JevProposalRecord]] = []
+            for p in by_t[cur_sec]:
+                if p.stop_bps < cfg.min_plan_stop_bps:
+                    skip_counts["PLAN_STOP_FLOOR"] += 1
+                    continue
+                if any(pos.symbol == p.symbol for pos in open_positions) or any(
+                    pe.symbol == p.symbol for pe in pending_entries
+                ):
+                    skip_counts["SYMBOL_ALREADY_HELD"] += 1
+                    continue
+                cluster_dir_count = sum(
+                    1 for pos in open_positions if pos.cluster == p.cluster and pos.direction == p.direction
+                ) + sum(1 for pe in pending_entries if pe.cluster == p.cluster and pe.direction == p.direction)
+                if cluster_dir_count >= cfg.max_same_dir_per_cluster:
+                    skip_counts["CLUSTER_DIRECTION_CAP"] += 1
+                    continue
+                last_stop = last_stop_complete_sec.get((p.symbol, p.direction))
+                if last_stop is not None and cur_sec - last_stop < cooldown_sec:
+                    skip_counts["POST_STOP_COOLDOWN"] += 1
+                    continue
+                entry_sec = int(math.ceil((cur_sec + cfg.entry_latency_seconds) / 5.0) * 5)
+                if entry_sec >= flatten_sec:
+                    skip_counts["PAST_FLATTEN_CUTOFF"] += 1
+                    continue
+                mult = multiplier_fn(session_date, p)
+                if not math.isfinite(mult) or mult <= 0.0:
+                    skip_counts["META_VETO"] += 1
+                    continue
+                if p.composite_rank is not None:
+                    rr_term = min(2.0, p.modeled_rr if p.modeled_rr is not None else p.raw_rr)
+                    base_score = p.composite_rank * rr_term
+                else:
+                    base_score = p.p_min2 * min(2.0, p.raw_rr)
+                score = mult * base_score
+                ranked.append(((score, p.p_min2, -p.stop_bps, p.symbol, p.proposal_id), mult, p))
+
+            if not ranked:
+                continue
+            ranked.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2], item[0][3], item[0][4]))
+            committed_here: list[JevProposalRecord] = []
+
+            for _, mult, p in ranked:
+                if len(open_positions) + len(pending_entries) >= cfg.max_concurrent_positions:
+                    break
+                if any(pos.symbol == p.symbol for pos in open_positions) or any(
+                    pe.symbol == p.symbol for pe in pending_entries
+                ):
+                    continue
+                cluster_dir_count = sum(
+                    1 for pos in open_positions if pos.cluster == p.cluster and pos.direction == p.direction
+                ) + sum(1 for pe in pending_entries if pe.cluster == p.cluster and pe.direction == p.direction)
+                if cluster_dir_count >= cfg.max_same_dir_per_cluster:
+                    continue
+
+                trade_risk_budget, notional_cap = _compute_headroom_5s(
+                    p.direction,
+                    open_positions,
+                    pending_entries,
+                    eq,
+                    cash,
+                    day_peak,
+                    cfg,
+                    risk_multiplier=mult,
+                )
+                if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
+                    skip_counts["NO_HEADROOM"] += 1
+                    continue
+
+                plan_stop_dec = abs(_dec(p.entry_proxy_usd) - _dec(p.stop_price_usd))
+                if plan_stop_dec <= 0:
+                    continue
+                max_part_shares = math.floor(p.prior_bar_volume * cfg.max_participation_rate)
+                planned_shares = min(
+                    _floor_div_shares(trade_risk_budget, plan_stop_dec),
+                    _floor_div_shares(notional_cap, p.entry_proxy_usd),
+                    max_part_shares,
+                )
+                if planned_shares < 1:
+                    skip_counts["PLANNED_SHARES_ZERO"] += 1
+                    continue
+
+                entry_sec = int(math.ceil((cur_sec + cfg.entry_latency_seconds) / 5.0) * 5)
+                pending_entries.append(
+                    _Pending5sEntry(
+                        proposal=p,
+                        decision_sec=cur_sec,
+                        entry_sec=entry_sec,
+                        symbol=p.symbol,
+                        direction=p.direction,
+                        cluster=p.cluster,
+                        planned_shares=planned_shares,
+                        notional_usd=planned_shares * p.entry_proxy_usd,
+                        risk_usd=planned_shares * float(plan_stop_dec),
+                        trade_risk_budget=trade_risk_budget,
+                        trade_notional_cap=notional_cap,
+                        prior_bar_volume=p.prior_bar_volume,
+                        multiplier=mult,
+                    )
+                )
+                committed_here.append(p)
+
+            if commit_hook is not None and committed_here:
+                commit_hook(session_date, cur_sec / 60.0, committed_here)
+
+        _execute_due_pending_5s(math.inf)
+        open_positions, eq, cash, day_peak, halted, day_net = _settle_positions(
+            math.inf,
+            open_positions,
+            eq,
+            cash,
+            day_peak,
+            halted,
+            day_net,
+            last_stop_complete_sec,
+            cfg.hard_halt_drawdown_bps,
+        )
+        for pos in open_positions:
+            if pos.trade is not None:
+                incomplete_exits.append(
+                    IncompleteExit(
+                        session_date=session_date,
+                        decision_minute=pos.trade.decision_minute,
+                        entry_minute=pos.trade.entry_minute,
+                        symbol=pos.symbol,
+                        direction=pos.direction,
+                        shares=pos.trade.shares,
+                        fill_price_usd=pos.trade.fill_price_usd,
+                        notional_usd=pos.trade.notional_usd,
+                    )
+                )
+        daily_pnl[session_date] = day_net
+
+    vals = np.array([daily_pnl[d] for d in eval_dates], dtype=float)
+    equity_curve = np.insert(np.cumsum(vals), 0, 0.0)
+    max_dd = float(np.max(np.maximum.accumulate(equity_curve) - equity_curve)) if len(equity_curve) else 0.0
+    std = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+    sharpe = float(np.mean(vals) / std * math.sqrt(252.0)) if std > 0.0 else 0.0
+    total_pnl = float(np.sum(vals))
+    mean_daily = float(np.mean(vals)) if len(vals) else 0.0
+    best_day = float(np.max(vals)) if len(vals) else 0.0
+    worst_day = float(np.min(vals)) if len(vals) else 0.0
+    ex_best_total = total_pnl - best_day
+    ex_best_mean = ex_best_total / (len(vals) - 1) if len(vals) > 1 else 0.0
+    win_rate = float(np.mean([t.net_pnl_usd > 0.0 for t in all_trades])) if all_trades else 0.0
+
+    return ReplayResult(
+        complete=len(incomplete_exits) == 0,
+        total_pnl_usd=total_pnl,
+        mean_daily_pnl_usd=mean_daily,
+        sharpe=sharpe,
+        max_drawdown_usd=max_dd,
+        trade_count=len(all_trades),
+        win_rate=win_rate,
+        positive_days=int(np.sum(vals > 0.0)),
+        negative_days=int(np.sum(vals < 0.0)),
+        idle_days=int(np.sum(vals == 0.0)),
+        worst_day_pnl_usd=worst_day,
+        best_day_pnl_usd=best_day,
+        ex_best_day_total_usd=ex_best_total,
+        ex_best_day_mean_usd=ex_best_mean,
+        daily_pnl=daily_pnl,
+        trades=tuple(all_trades),
+        incomplete_exits=tuple(incomplete_exits),
+        skip_counts=dict(skip_counts),
+    )
+
+
 def compute_cscv_pbo(arm_daily_returns: Mapping[str, Sequence[float]], groups: int = 8) -> dict[str, Any]:
     """Compute Bailey et al. CSCV Probability of Backtest Overfitting (PBO)."""
     if groups < 4 or groups % 2 != 0:
@@ -1954,6 +2768,7 @@ def _round_result_dict(res: ReplayResult) -> dict[str, Any]:
 def run_study(
     bundle_dir: Path,
     *,
+    starting_equity_usd: float | None = None,
     branch: str = "codex/jev-cmp-w1-metalabel",
     commit_sha: str = "",
     pr_number: int | None = None,
@@ -1967,7 +2782,11 @@ def run_study(
     """Run the full reproducible W1-METALABEL empirical study on the immutable bundle."""
     ledger_path = bundle_dir / "compounding-ledger.json"
     ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
-    equity_usd = float(ledger.get("liveProductionState", {}).get("account1EquityUsd", DEFAULT_EQUITY_USD))
+    equity_usd = (
+        float(starting_equity_usd)
+        if starting_equity_usd is not None
+        else float(ledger.get("liveProductionState", {}).get("account1EquityUsd", DEFAULT_EQUITY_USD))
+    )
     reconciled_baseline = ledger.get("reconciledBaseline", {})
 
     bars_path = bundle_dir / "live-ch" / "iex_1m_bars_20260824_20261218.tsv.gz"
@@ -2561,9 +3380,453 @@ def run_study(
     return proof_text, metrics
 
 
+def _make_flipped_revision_multiplier(
+    models_by_date: Mapping[str, FittedMetaLabelModel],
+) -> Callable[[str, JevProposalRecord], float]:
+    """Negative control: evaluate fitted ``cal_rev`` models with negated ``belief_revision_delta``."""
+
+    def _fn(session_date: str, proposal: JevProposalRecord) -> float:
+        model = models_by_date.get(session_date)
+        if model is None:
+            return 0.0
+        flipped = replace(proposal, belief_revision_delta=-proposal.belief_revision_delta)
+        return model.score_multiplier(flipped).multiplier
+
+    return _fn
+
+
+def _run_shuffled_revision_control(
+    v53_proposals_by_date: Mapping[str, Sequence[JevProposalRecord]],
+    eval_dates: Sequence[str],
+    rth_bars: Mapping[tuple[str, str], Mapping[int, MinuteBar]],
+    models_by_date: Mapping[str, FittedMetaLabelModel],
+    cfg: V53ReplayConfig,
+    *,
+    obs_mean_daily_usd: float,
+    n_draws: int,
+    seed: int,
+) -> dict[str, float]:
+    """Negative control: within-day shuffle of ``belief_revision_delta`` across admitted proposals."""
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_draws, dtype=float)
+    for draw in range(n_draws):
+        shuf_props: dict[str, list[JevProposalRecord]] = {}
+        for d in eval_dates:
+            props = list(v53_proposals_by_date.get(d, ()))
+            deltas = [p.belief_revision_delta for p in props]
+            rng.shuffle(deltas)
+            shuf_props[d] = [replace(p, belief_revision_delta=dv) for p, dv in zip(props, deltas, strict=True)]
+        res = replay_v53_portfolio(shuf_props, eval_dates, rth_bars, _make_model_multiplier(models_by_date), cfg)
+        means[draw] = res.mean_daily_pnl_usd
+    p_exceed = float((np.sum(means >= obs_mean_daily_usd) + 1) / (n_draws + 1))
+    return {
+        "draws": float(n_draws),
+        "observedMeanDailyUsd": round(obs_mean_daily_usd, 2),
+        "shuffledMeanDailyUsd": round(float(np.mean(means)), 2),
+        "shuffledStdDailyUsd": round(float(np.std(means)), 2),
+        "shuffledP95DailyUsd": round(float(np.percentile(means, 95)), 2),
+        "pValue": round(p_exceed, 4),
+    }
+
+
+def _symbol_concentration(trades: Sequence[SimulatedTrade], top_k: int = 6) -> list[dict[str, Any]]:
+    by_sym: dict[str, float] = defaultdict(float)
+    cnt_sym: Counter[str] = Counter()
+    for t in trades:
+        by_sym[t.symbol] += t.net_pnl_usd
+        cnt_sym[t.symbol] += 1
+    ordered = sorted(by_sym.items(), key=lambda x: -x[1])[:top_k]
+    return [{"symbol": s, "netPnlUsd": round(v, 2), "trades": cnt_sym[s]} for s, v in ordered]
+
+
+def run_belief_revision_study(
+    bundle_dir: Path,
+    *,
+    hft_pack_dir: Path | None = None,
+    starting_equity_usd: float = FIXED_CURRENT_CAPITAL_USD,
+    branch: str = "codex/bayn-w2-1226-jevvalue",
+    commit_sha: str = "",
+    pr_number: int | None = None,
+    warmup_sessions: int = 5,
+    confirmation_floor: float = 0.70,
+    n_permutations: int = 200,
+    n_bootstrap: int = 10_000,
+    seed: int = 42,
+) -> tuple[str, dict[str, Any]]:
+    """Evaluate causal same-(symbol, direction) Jev belief revision (``cal_rev``) at fixed capital."""
+    bars_path = bundle_dir / "live-ch" / "iex_1m_bars_20260824_20261218.tsv.gz"
+    receipts_path = bundle_dir / "live-pg" / "jev_completed_receipts.tsv.gz"
+    rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap = load_iex_bars(bars_path)
+    all_proposals = load_jev_receipts(receipts_path, rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap)
+    if all_proposals:
+        min_rec_date = min(all_proposals)
+        max_rec_date = max(all_proposals)
+        all_dates = sorted({d for (_sym, d) in rth_bars if min_rec_date <= d <= max_rec_date})
+    else:
+        all_dates = []
+
+    model_counts = Counter(p.model_version for ps in all_proposals.values() for p in ps)
+    v53_proposals: dict[str, list[JevProposalRecord]] = {
+        d: [
+            p
+            for p in all_proposals.get(d, ())
+            if p.passes_v53_structural and p.passes_v53_confirmation(confirmation_floor)
+        ]
+        for d in all_dates
+    }
+
+    target_fsets: tuple[FeatureSetName, ...] = ("cal_only", "cal_rev", "cal_gap_qqq", "cal_gap_qqq_rev")
+    fits: dict[FeatureSetName, WalkForwardFitResult] = {
+        fs: fit_walk_forward_models(
+            all_proposals,
+            rth_bars,
+            all_dates,
+            warmup_sessions=warmup_sessions,
+            feature_set=fs,
+            c_reg=0.05,
+            calibrator="l2_logistic",
+            train_morning_only=True,
+        )
+        for fs in target_fsets
+    }
+    oos_dates = fits["cal_rev"].oos_dates
+    if not oos_dates:
+        raise ValueError(
+            "Insufficient resolved two-class training labels to produce any out-of-sample window "
+            f"(warmup_sessions={warmup_sessions}, calendar_sessions={len(all_dates)})"
+        )
+
+    mfn_map: dict[str, Callable[[str, JevProposalRecord], float]] = {
+        "ctrl_v53_1x": _control_multiplier,
+        "cal_only": _make_model_multiplier(fits["cal_only"].models_by_date),
+        "cal_rev": _make_model_multiplier(fits["cal_rev"].models_by_date),
+        "cal_gap_qqq": _make_model_multiplier(fits["cal_gap_qqq"].models_by_date),
+        "cal_gap_qqq_rev": _make_model_multiplier(fits["cal_gap_qqq_rev"].models_by_date),
+        "neg_ctrl_flipped_dp": _make_flipped_revision_multiplier(fits["cal_rev"].models_by_date),
+    }
+
+    variants: tuple[tuple[str, float | None, int], ...] = (
+        ("v53_be20_45m", 20.0, 45),
+        ("v53_unchoked_45m", None, 45),
+        ("v53_unchoked_sess", None, 385),
+    )
+    bar_results: dict[str, dict[str, dict[str, ReplayResult]]] = {}
+    for vname, be_trig, max_hold in variants:
+        bar_results[vname] = {}
+        for slip in (2.0, 3.0, 5.0):
+            cfg = V53ReplayConfig(
+                starting_equity_usd=starting_equity_usd,
+                slippage_bps_per_side=slip,
+                be_trigger_bps=be_trig,
+                max_holding_minutes=max_hold,
+            )
+            bar_results[vname][str(int(slip))] = {
+                arm: replay_v53_portfolio(v53_proposals, oos_dates, rth_bars, mfn, cfg) for arm, mfn in mfn_map.items()
+            }
+
+    # Anti-overfitting battery & side/symbol splits on 1m bar replays @2bp/side.
+    bar_stats: dict[str, Any] = {}
+    for vname, be_trig, max_hold in variants:
+        cfg2 = V53ReplayConfig(
+            starting_equity_usd=starting_equity_usd,
+            slippage_bps_per_side=2.0,
+            be_trigger_bps=be_trig,
+            max_holding_minutes=max_hold,
+        )
+        r_ctrl = bar_results[vname]["2"]["ctrl_v53_1x"]
+        r_cal = bar_results[vname]["2"]["cal_only"]
+        r_rev = bar_results[vname]["2"]["cal_rev"]
+        d_ctrl = _daily_list(r_ctrl.daily_pnl, oos_dates)
+        d_cal = _daily_list(r_cal.daily_pnl, oos_dates)
+        d_rev = _daily_list(r_rev.daily_pnl, oos_dates)
+
+        boot_ctrl = run_block_bootstrap(d_rev, d_ctrl, n_draws=n_bootstrap, seed=seed)
+        boot_cal = run_block_bootstrap(d_rev, d_cal, n_draws=n_bootstrap, seed=seed)
+        pbo_ctrl = compute_cscv_pbo({"ctrl_v53_1x": d_ctrl, "cal_rev": d_rev}, groups=10)
+        pbo_cal = compute_cscv_pbo({"cal_only": d_cal, "cal_rev": d_rev}, groups=10)
+        loso = run_loso_analysis(v53_proposals, oos_dates, rth_bars, mfn_map["cal_rev"], cfg2)
+        side_splits: dict[str, Any] = {}
+        for side_val, side_name in ((1, "LONG_ONLY"), (-1, "SHORT_ONLY")):
+            sc = replay_v53_portfolio(
+                v53_proposals, oos_dates, rth_bars, mfn_map["ctrl_v53_1x"], cfg2, only_direction=side_val
+            )
+            scal = replay_v53_portfolio(
+                v53_proposals, oos_dates, rth_bars, mfn_map["cal_only"], cfg2, only_direction=side_val
+            )
+            srev = replay_v53_portfolio(
+                v53_proposals, oos_dates, rth_bars, mfn_map["cal_rev"], cfg2, only_direction=side_val
+            )
+            side_splits[side_name] = {
+                "ctrlMeanDailyUsd": round(sc.mean_daily_pnl_usd, 2),
+                "calOnlyMeanDailyUsd": round(scal.mean_daily_pnl_usd, 2),
+                "calRevMeanDailyUsd": round(srev.mean_daily_pnl_usd, 2),
+                "calRevSharpe": round(srev.sharpe, 2),
+                "calRevTrades": srev.trade_count,
+            }
+        entry: dict[str, Any] = {
+            "bootstrapVsCtrl": {k: round(v, 4) for k, v in boot_ctrl.items()},
+            "bootstrapVsCalOnly": {k: round(v, 4) for k, v in boot_cal.items()},
+            "cscvPbo10VsCtrl": pbo_ctrl,
+            "cscvPbo10VsCalOnly": pbo_cal,
+            "loso": {k: v for k, v in loso.items() if k != "perSymbolTotalUsd"},
+            "sideSplits": side_splits,
+            "topSymbols": _symbol_concentration(r_rev.trades),
+        }
+        if vname in ("v53_unchoked_45m", "v53_unchoked_sess"):
+            entry["shuffledRevisionControl"] = _run_shuffled_revision_control(
+                v53_proposals,
+                oos_dates,
+                rth_bars,
+                fits["cal_rev"].models_by_date,
+                cfg2,
+                obs_mean_daily_usd=r_rev.mean_daily_pnl_usd,
+                n_draws=n_permutations,
+                seed=seed,
+            )
+        bar_stats[vname] = entry
+
+    # Optional strict two-phase 5s displayed-quote entry + 5s trade-anchored exit replay.
+    hft_dates: tuple[str, ...] = ()
+    hft_summary: dict[str, Any] | None = None
+    hft_all_complete = True
+    if hft_pack_dir is not None:
+        q_path = hft_pack_dir / "hft_5s_quotes_ofi_20261111_20261218.tsv.gz"
+        t_path = hft_pack_dir / "hft_5s_trades_20261111_20261218.tsv.gz"
+        if not q_path.exists() or not t_path.exists():
+            raise FileNotFoundError(f"Missing 5s HFT pack files under {hft_pack_dir}")
+        hft_dates = tuple(d for d in oos_dates if d >= "2026-11-16")
+        active_syms = {p.symbol for d in hft_dates for p in v53_proposals.get(d, ())}
+        quotes_5s, trades_5s = load_hft_5s_pack(q_path, t_path, symbols=active_syms, min_date="2026-11-16")
+        hft_arms = ("ctrl_v53_1x", "cal_only", "cal_rev", "neg_ctrl_flipped_dp")
+        hft_summary = {}
+        for max_hold in (45, 385):
+            hold_key = f"hold_{max_hold}m"
+            hft_summary[hold_key] = {}
+            for cap_sz in (True, False):
+                cap_key = "cap_displayed_sz" if cap_sz else "prior_bar_vol_cap"
+                hft_summary[hold_key][cap_key] = {}
+                for slip in (0.0, 2.0, 3.0):
+                    slip_key = str(int(slip))
+                    cfg5 = Quote5sReplayConfig(
+                        starting_equity_usd=starting_equity_usd,
+                        entry_latency_seconds=5,
+                        extra_slippage_bps_per_side=slip,
+                        max_entry_spread_bps=15.0,
+                        entry_limit_collar_bps=10.0,
+                        exit_quote_max_spread_bps=20.0,
+                        cap_to_displayed_size=cap_sz,
+                        max_holding_minutes=max_hold,
+                    )
+                    arm_out: dict[str, Any] = {}
+                    for arm in hft_arms:
+                        r5 = replay_5s_quote_trade_portfolio(
+                            v53_proposals, hft_dates, quotes_5s, trades_5s, mfn_map[arm], cfg5
+                        )
+                        if not r5.complete:
+                            hft_all_complete = False
+                        d_dict = _round_result_dict(r5)
+                        d_dict["incompleteExits"] = len(r5.incomplete_exits)
+                        d_dict["skipCounts"] = r5.skip_counts
+                        arm_out[arm] = d_dict
+                    hft_summary[hold_key][cap_key][slip_key] = arm_out
+
+    last_rev_model = fits["cal_rev"].models_by_date[oos_dates[-1]]
+    cal_summary = {
+        fs: {
+            "rawBrier": round(fits[fs].raw_brier, 4) if fits[fs].raw_brier is not None else None,
+            "calBrier": round(fits[fs].cal_brier, 4) if fits[fs].cal_brier is not None else None,
+            "rawLogLoss": round(fits[fs].raw_logloss, 4) if fits[fs].raw_logloss is not None else None,
+            "calLogLoss": round(fits[fs].cal_logloss, 4) if fits[fs].cal_logloss is not None else None,
+            "rawEce": round(fits[fs].raw_ece, 4) if fits[fs].raw_ece is not None else None,
+            "calEce": round(fits[fs].cal_ece, 4) if fits[fs].cal_ece is not None else None,
+            "rawAuc": round(fits[fs].raw_auc, 4) if fits[fs].raw_auc is not None else None,
+            "calAuc": round(fits[fs].cal_auc, 4) if fits[fs].cal_auc is not None else None,
+            "oosLabeledCount": fits[fs].oos_labeled_count,
+        }
+        for fs in target_fsets
+    }
+
+    bar_all_complete = all(
+        res.complete for vmap in bar_results.values() for smap in vmap.values() for res in smap.values()
+    )
+    un45_2_rev = bar_results["v53_unchoked_45m"]["2"]["cal_rev"]
+    un45_2_cal = bar_results["v53_unchoked_45m"]["2"]["cal_only"]
+    un45_2_ctrl = bar_results["v53_unchoked_45m"]["2"]["ctrl_v53_1x"]
+    un45_2_neg = bar_results["v53_unchoked_45m"]["2"]["neg_ctrl_flipped_dp"]
+
+    gates = {
+        "all1mReplaysComplete": bar_all_complete,
+        "all5sReplaysComplete": hft_all_complete,
+        "calibrationImprovedVsCalOnly": (
+            fits["cal_rev"].cal_brier is not None
+            and fits["cal_only"].cal_brier is not None
+            and fits["cal_rev"].cal_auc is not None
+            and fits["cal_only"].cal_auc is not None
+            and fits["cal_rev"].cal_brier < fits["cal_only"].cal_brier
+            and fits["cal_rev"].cal_auc > fits["cal_only"].cal_auc
+        ),
+        "un45BeatsCtrlAndCalOnlyAt2bp": (
+            un45_2_rev.mean_daily_pnl_usd > un45_2_ctrl.mean_daily_pnl_usd
+            and un45_2_rev.mean_daily_pnl_usd > un45_2_cal.mean_daily_pnl_usd
+        ),
+        "un45BeatsNegativeControls": (
+            un45_2_rev.mean_daily_pnl_usd > un45_2_neg.mean_daily_pnl_usd
+            and un45_2_rev.mean_daily_pnl_usd
+            > float(bar_stats["v53_unchoked_45m"]["shuffledRevisionControl"]["shuffledMeanDailyUsd"])
+        ),
+        "un45BootstrapPositiveVsCalOnly": float(bar_stats["v53_unchoked_45m"]["bootstrapVsCalOnly"]["pPositive"])
+        > 0.95,
+        "un45LosoPositive": float(bar_stats["v53_unchoked_45m"]["loso"]["minTotalUsd"]) > 0.0,
+        "positiveAtAllCostsUn45AndSess": all(
+            bar_results[vn][bp]["cal_rev"].mean_daily_pnl_usd > 0.0
+            for vn in ("v53_unchoked_45m", "v53_unchoked_sess")
+            for bp in ("2", "3", "5")
+        ),
+    }
+    verdict = "SHADOW_CHALLENGER_READY" if all(gates.values()) else "NO_PROMOTION"
+
+    metrics: dict[str, Any] = {
+        "arm": "W2-JEVVALUE-BELIEF-REVISION",
+        "branch": branch,
+        "commitSha": commit_sha,
+        "prNumber": pr_number,
+        "verdict": verdict,
+        "category": "jev-belief-revision-calibration",
+        "fixedCapitalUsd": starting_equity_usd,
+        "legacyVsV59Audit": {
+            "proposalModelCounts": dict(model_counts),
+            "v59RowsInVault": model_counts.get("jev-1.16.0", 0),
+            "realized69DatePaperNetUsd": -6562.83,
+            "note": (
+                "Retained compound vault holds legacy jev-1.13.0 and jev-1.14.0 receipts only (zero v59/jev-1.16.0). "
+                "Evaluation below is strictly shadow-only historical replay, NOT realized broker fills."
+            ),
+        },
+        "oosWindow": {
+            "sessions": len(oos_dates),
+            "dateRange": f"{oos_dates[0]}..{oos_dates[-1]}",
+            "idleDates": [d for d in oos_dates if d not in all_proposals],
+            "warmupSessions": warmup_sessions,
+            "confirmationFloor": confirmation_floor,
+        },
+        "calibrationComparison": cal_summary,
+        "lastFoldCalRev": {
+            "features": ["log_raw_rr", "p_min2", "belief_revision_delta"],
+            "weights": [round(float(w), 6) for w in last_rev_model.weights],
+            "intercept": round(float(last_rev_model.intercept), 6),
+            "trainSessions": last_rev_model.train_sessions,
+            "trainExamples": last_rev_model.train_examples,
+            "canonicalHash": last_rev_model.canonical_hash(),
+        },
+        "barReplay1m": {
+            vname: {bp: {arm: _round_result_dict(res) for arm, res in smap.items()} for bp, smap in vmap.items()}
+            for vname, vmap in bar_results.items()
+        },
+        "barStats": bar_stats,
+        "quoteTradeReplay5s": {
+            "sessions": len(hft_dates),
+            "dateRange": f"{hft_dates[0]}..{hft_dates[-1]}" if hft_dates else None,
+            "results": hft_summary,
+        }
+        if hft_summary is not None
+        else None,
+        "gates": gates,
+    }
+
+    lines: list[str] = [
+        "========================================================================",
+        "W2-JEVVALUE — CAUSAL JEV BELIEF-REVISION CALIBRATION (cal_rev)",
+        "========================================================================",
+        f"Verdict          : {verdict}",
+        f"Branch           : {branch}",
+        f"Commit SHA       : {commit_sha or '(pending commit)'}",
+        f"PR               : {pr_number if pr_number is not None else '(draft pending)'}",
+        f"Fixed Capital    : ${starting_equity_usd:,.2f}",
+        f"OOS Window (1m)  : {len(oos_dates)} calendar sessions ({oos_dates[0]} .. {oos_dates[-1]})",
+        f"Vault Models     : {dict(model_counts)} (v59/jev-1.16.0 rows = {model_counts.get('jev-1.16.0', 0)})",
+        "Realized Baseline: 69 Jev PAPER dates = -$6,562.83 (separate from replay below; shadow-only)",
+        "",
+        "--- 1. EXPANDING-WINDOW OOS PROBABILITY CALIBRATION (PREDICTION) ---",
+    ]
+    for fs in target_fsets:
+        cs = cal_summary[fs]
+        lines.append(
+            f"  {fs:18s}: Brier {_fmt_opt(cs['rawBrier'])} -> {_fmt_opt(cs['calBrier'])} | "
+            f"LL {_fmt_opt(cs['rawLogLoss'])} -> {_fmt_opt(cs['calLogLoss'])} | "
+            f"ECE {_fmt_opt(cs['rawEce'])} -> {_fmt_opt(cs['calEce'])} | "
+            f"AUC {_fmt_opt(cs['rawAuc'])} -> {_fmt_opt(cs['calAuc'])} (N={cs['oosLabeledCount']})"
+        )
+    lines.append(
+        f"  Last-fold cal_rev weights (log_raw_rr, p_min2, belief_revision_delta) = "
+        f"{metrics['lastFoldCalRev']['weights']} intercept={metrics['lastFoldCalRev']['intercept']}"
+    )
+    lines.append(f"  Last-fold cal_rev hash = {metrics['lastFoldCalRev']['canonicalHash']}")
+
+    lines.extend(["", "--- 2. 1M BAR REPLAY (34 OOS CALENDAR SESSIONS, FIXED $93,005.28) ---"])
+    for vname, _, _ in variants:
+        lines.append(f"  [{vname}]")
+        for bp in ("2", "3", "5"):
+            lines.append(f"    slip={bp}bp/side:")
+            for arm in ("ctrl_v53_1x", "cal_only", "cal_rev", "cal_gap_qqq", "cal_gap_qqq_rev", "neg_ctrl_flipped_dp"):
+                r = bar_results[vname][bp][arm]
+                reg = _regime_split(r.daily_pnl)
+                lines.append(
+                    f"      {arm:20s} mean={r.mean_daily_pnl_usd:+7.2f}/d tot={r.total_pnl_usd:+8.2f} "
+                    f"Sh={r.sharpe:+5.2f} DD={r.max_drawdown_usd:7.2f} N={r.trade_count:3d} WR={r.win_rate:.3f} "
+                    f"chop={reg['chop']['meanDailyUsd']:+6.1f} bull={reg['bull']['meanDailyUsd']:+6.1f} "
+                    f"exB={r.ex_best_day_mean_usd:+6.1f} inc={len(r.incomplete_exits)}"
+                )
+        st = bar_stats[vname]
+        lines.append(
+            f"    stats @2bp: vs_ctrl={st['bootstrapVsCtrl']['meanDeltaDailyUsd']:+.2f}/d "
+            f"(P>0={st['bootstrapVsCtrl']['pPositive']:.4f}, PBO10={_fmt_opt(st['cscvPbo10VsCtrl']['pbo'])}) | "
+            f"vs_cal={st['bootstrapVsCalOnly']['meanDeltaDailyUsd']:+.2f}/d "
+            f"(P>0={st['bootstrapVsCalOnly']['pPositive']:.4f}, CI95=[{st['bootstrapVsCalOnly']['ci95LowUsd']:+.2f}, "
+            f"{st['bootstrapVsCalOnly']['ci95HighUsd']:+.2f}], PBO10={_fmt_opt(st['cscvPbo10VsCalOnly']['pbo'])}) | "
+            f"LOSO drop {st['loso']['minSymbol']}=${st['loso']['minDailyUsd']:+.2f}/d"
+        )
+        if "shuffledRevisionControl" in st:
+            shc = st["shuffledRevisionControl"]
+            lines.append(
+                f"    shuffled_dp control: mean={shc['shuffledMeanDailyUsd']:+.2f}/d "
+                f"(p95={shc['shuffledP95DailyUsd']:+.2f}/d, p={shc['pValue']:.4f})"
+            )
+
+    if hft_summary is not None:
+        lines.extend(
+            [
+                "",
+                f"--- 3. 5S DISPLAYED-QUOTE ENTRY + TRADE-ANCHORED EXIT "
+                f"({len(hft_dates)} DAYS, +5s LATENCY, 10bp COLLAR, <=15bp SPREAD) ---",
+            ]
+        )
+        for max_hold in (45, 385):
+            hold_key = f"hold_{max_hold}m"
+            for cap_key in ("cap_displayed_sz", "prior_bar_vol_cap"):
+                for slip_key in ("0", "2", "3"):
+                    lines.append(f"  [{hold_key} | {cap_key} | extra_slip={slip_key}bp]")
+                    for arm, d in hft_summary[hold_key][cap_key][slip_key].items():
+                        lines.append(
+                            f"    {arm:20s} mean={d['meanDailyUsd']:+7.2f}/d tot={d['totalUsd']:+8.2f} "
+                            f"Sh={d['sharpe']:+5.2f} DD={d['maxDrawdownUsd']:7.2f} N={d['trades']:3d} "
+                            f"inc={d['incompleteExits']}"
+                        )
+
+    lines.extend(["", "--- 4. GATES ---"])
+    for gname, passed in gates.items():
+        lines.append(f"  [{'PASS' if passed else 'FAIL'}] {gname}")
+    lines.append("")
+    lines.append(f"VERDICT: {verdict}")
+    proof_text = "\n".join(lines) + "\n"
+    return proof_text, metrics
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Causal Jev probability calibration & meta-labeling study.")
+    parser.add_argument("--study-mode", choices=("w1", "belief_revision"), default="w1")
     parser.add_argument("--bundle-dir", type=Path, required=True)
+    parser.add_argument("--hft-pack-dir", type=Path, default=None)
+    parser.add_argument("--starting-equity-usd", type=float, default=None)
     parser.add_argument("--proof-out", type=Path, default=Path("/tmp/jev-proof.txt"))
     parser.add_argument("--metrics-out", type=Path, default=Path("/tmp/jev-metrics.json"))
     parser.add_argument("--branch", type=str, default="codex/jev-cmp-w1-metalabel")
@@ -2577,18 +3840,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    proof_text, metrics = run_study(
-        args.bundle_dir,
-        branch=args.branch,
-        commit_sha=args.commit_sha,
-        pr_number=args.pr_number,
-        pr_merged=args.pr_merged,
-        warmup_sessions=args.warmup_sessions,
-        confirmation_floor=args.confirmation_floor,
-        n_permutations=args.permutations,
-        n_bootstrap=args.bootstrap,
-        seed=args.seed,
-    )
+    if args.study_mode == "belief_revision":
+        eq = FIXED_CURRENT_CAPITAL_USD if args.starting_equity_usd is None else args.starting_equity_usd
+        proof_text, metrics = run_belief_revision_study(
+            args.bundle_dir,
+            hft_pack_dir=args.hft_pack_dir,
+            starting_equity_usd=eq,
+            branch=args.branch,
+            commit_sha=args.commit_sha,
+            pr_number=args.pr_number,
+            warmup_sessions=args.warmup_sessions,
+            confirmation_floor=args.confirmation_floor,
+            n_permutations=args.permutations,
+            n_bootstrap=args.bootstrap,
+            seed=args.seed,
+        )
+    else:
+        proof_text, metrics = run_study(
+            args.bundle_dir,
+            starting_equity_usd=args.starting_equity_usd,
+            branch=args.branch,
+            commit_sha=args.commit_sha,
+            pr_number=args.pr_number,
+            pr_merged=args.pr_merged,
+            warmup_sessions=args.warmup_sessions,
+            confirmation_floor=args.confirmation_floor,
+            n_permutations=args.permutations,
+            n_bootstrap=args.bootstrap,
+            seed=args.seed,
+        )
     args.proof_out.parent.mkdir(parents=True, exist_ok=True)
     args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
     args.proof_out.write_text(proof_text, encoding="utf-8")
