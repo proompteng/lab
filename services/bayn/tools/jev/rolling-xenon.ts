@@ -138,9 +138,9 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         missing: minute + 1 - history.length,
       }
     })
-    const benchmarkSignal = signals.find((s) => s.tag === 'P2_MID_ETF') ?? signals[0]
-    const benchmarkAtr10Bps: number | null = benchmarkSignal?.atr10Bps ?? qqqAtr10Bps
-    const benchmarkRqBps: number | null = benchmarkSignal?.rqBps ?? null
+    const benchmarkEtfSignal = signals.find((s) => s.tag === 'P2_MID_ETF')
+    const benchmarkAtr10Bps: number | null = benchmarkEtfSignal?.atr10Bps ?? qqqAtr10Bps
+    const benchmarkRqBps: number | null = benchmarkEtfSignal?.rqBps ?? signals[0]?.rqBps ?? null
     const countAt = (m: number) =>
       protocol.candidateSymbols.filter((symbol) => {
         const bar = tape.get(symbol)?.get(m)

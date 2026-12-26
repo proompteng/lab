@@ -487,4 +487,26 @@ test('gated-rolling skips weak signals, waits for a fill before capping, and blo
   const study = createRollingXenonStudy('bars')(plan)
   expect(study.runs.gatedRolling.schedule).toBe('gated-rolling')
   expect(study.runs.gatedRolling.trades.every((t) => t.minute === study.runs.gatedRolling.trades[0]?.minute)).toBe(true)
+
+  // When no ETF leg is emitted (e.g. tight equity budget), planWindows still uses QQQ benchmark ATR10, not a semi leg's ATR
+  const tightSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          { ...stats, rangeBps: symbol === 'QQQ' ? 200 : 400 },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'QQQ' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstTightWindow = tightSemiOnly.windows[0]!
+  expect(firstTightWindow.signals.length).toBeGreaterThan(0)
+  expect(firstTightWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstTightWindow.benchmarkAtr10Bps).toBe(200)
 })
