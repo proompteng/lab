@@ -9,7 +9,7 @@ import {
   type RollingXenonSessionReturn,
 } from '@/src/jev/rolling-xenon-cost-shadow'
 import { xenonEntryOrdersWithFeatures } from '@/src/jev/xenon-signals'
-import { compareIntradayInstants } from '@/src/market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { quantityScale } from '@/src/quantity'
 import {
@@ -26,7 +26,14 @@ const minuteMs = 60_000
 const markMinutes = 15
 
 type Reference = { date: string; cycle: string; hash: string; created: Date }
-type Quote = { bidPrice: number; askPrice: number; bidSize: number; askSize: number; eventAt: string }
+type Quote = {
+  bidPrice: number
+  askPrice: number
+  bidSize: number
+  askSize: number
+  eventAt: string
+  ingestedAt?: string
+}
 
 interface Candidate {
   symbol: string
@@ -35,8 +42,38 @@ interface Candidate {
   signalEndMs: number
   decidedAt: string
   pricedAt: string | null
+  maximumQuoteAgeMs: number | null
   quote: Quote | undefined
   quantityAtoms: bigint
+}
+
+const isFreshCausalQuote = (
+  quote: Quote,
+  observedAt: string,
+  maximumQuoteAgeMs: number | null,
+  earliestEventAt?: string,
+): boolean => {
+  const { bidPrice, askPrice, bidSize, askSize, eventAt, ingestedAt } = quote
+  if (
+    ![bidPrice, askPrice, bidSize, askSize].every(Number.isFinite) ||
+    bidPrice <= 0 ||
+    askPrice < bidPrice ||
+    bidSize <= 0 ||
+    askSize <= 0 ||
+    maximumQuoteAgeMs === null ||
+    !Number.isSafeInteger(maximumQuoteAgeMs) ||
+    maximumQuoteAgeMs <= 0
+  )
+    return false
+  if (compareIntradayInstants(eventAt, observedAt) > 0) return false
+  if (earliestEventAt !== undefined && compareIntradayInstants(eventAt, earliestEventAt) < 0) return false
+  if (intradayAgeNanos(observedAt, eventAt) > millisecondsAsNanos(maximumQuoteAgeMs)) return false
+  if (
+    ingestedAt !== undefined &&
+    (compareIntradayInstants(ingestedAt, eventAt) < 0 || compareIntradayInstants(ingestedAt, observedAt) > 0)
+  )
+    return false
+  return true
 }
 
 const roundTripFeeBps = ({ symbol, quantityAtoms }: Candidate, mid: number, date: string) => {
@@ -49,34 +86,52 @@ const roundTripFeeBps = ({ symbol, quantityAtoms }: Candidate, mid: number, date
 }
 
 export const rollingXenonQuoteCosts = (leg: Candidate, date: string) => {
-  const { side, signalClose, signalEndMs, decidedAt, pricedAt, quote, quantityAtoms } = leg
-  const unavailable = { spreadBps: null, delayCostBps: null, feeBps: null }
+  const { side, signalClose, signalEndMs, decidedAt, pricedAt, maximumQuoteAgeMs, quote, quantityAtoms } = leg
+  const unavailable = {
+    entrySpreadBps: null,
+    spreadBps: null,
+    delayCostBps: null,
+    feeBps: null,
+    plannedShares: null,
+    displayedShares: null,
+    depthCoverageRatio: null,
+    quoteAgeMs: null,
+  }
+  const decidedAtMs = Date.parse(decidedAt)
+  const pricedAtMs = pricedAt === null ? Number.NaN : Date.parse(pricedAt)
   if (
     quote === undefined ||
     pricedAt === null ||
-    Date.parse(pricedAt) < Date.parse(decidedAt) ||
-    compareIntradayInstants(quote.eventAt, decidedAt) < 0 ||
-    compareIntradayInstants(quote.eventAt, pricedAt) > 0 ||
-    signalEndMs > Date.parse(decidedAt) ||
+    !Number.isFinite(decidedAtMs) ||
+    !Number.isFinite(pricedAtMs) ||
+    !Number.isFinite(signalEndMs) ||
+    pricedAtMs < decidedAtMs ||
+    signalEndMs > decidedAtMs ||
+    !Number.isFinite(signalClose) ||
     signalClose <= 0 ||
-    quantityAtoms <= 0n
+    quantityAtoms <= 0n ||
+    !isFreshCausalQuote(quote, pricedAt, maximumQuoteAgeMs, utcInstantFromEpochMillis(signalEndMs))
   )
     return unavailable
   const { bidPrice, askPrice, bidSize, askSize } = quote
-  if (
-    ![bidPrice, askPrice, bidSize, askSize, signalClose].every(Number.isFinite) ||
-    bidPrice <= 0 ||
-    askPrice < bidPrice ||
-    bidSize <= 0 ||
-    askSize <= 0 ||
-    (side === 'LONG' ? askSize : bidSize) < Number(quantityAtoms) / Number(quantityScale)
-  )
-    return unavailable
   const mid = (askPrice + bidPrice) / 2
-  const spreadBps = ((askPrice - bidPrice) / mid) * 10_000
+  const entrySpreadBps = ((askPrice - bidPrice) / mid) * 10_000
   const delayCostBps = Math.max(0, (((side === 'LONG' ? 1 : -1) * (mid - signalClose)) / signalClose) * 10_000)
   const feeBps = roundTripFeeBps(leg, mid, date)
-  return { spreadBps, delayCostBps, feeBps }
+  const plannedShares = Number(quantityAtoms) / Number(quantityScale)
+  const displayedShares = side === 'LONG' ? askSize : bidSize
+  const depthCoverageRatio = displayedShares / plannedShares
+  const quoteAgeMs = Number(intradayAgeNanos(pricedAt, quote.eventAt)) / 1_000_000
+  return {
+    entrySpreadBps,
+    spreadBps: entrySpreadBps,
+    delayCostBps,
+    feeBps,
+    plannedShares,
+    displayedShares,
+    depthCoverageRatio,
+    quoteAgeMs,
+  }
 }
 
 const selected = (
@@ -125,6 +180,11 @@ const selected = (
       : undefined
   const signalEndMs =
     Date.parse(observation.snapshot.manifest.rangeEndAt) - (context.signalMinute - context.originatingMinute) * minuteMs
+  const plannedIntent = decision.targetPlan.intentTargets.find((targetRow) => targetRow.symbol === symbol)
+  const quantityAtoms =
+    plannedIntent !== undefined && BigInt(plannedIntent.quantityAtoms) > 0n
+      ? BigInt(plannedIntent.quantityAtoms)
+      : BigInt(exit.maximumQuantityAtoms)
   return {
     symbol,
     side: context.order.side,
@@ -132,8 +192,9 @@ const selected = (
     signalEndMs,
     decidedAt: target.decidedAt,
     pricedAt: pricing?.manifest.observedAt ?? null,
+    maximumQuoteAgeMs: pricing?.manifest.maximumQuoteAgeMs ?? null,
     quote: pricing?.latestQuotes[symbol],
-    quantityAtoms: BigInt(exit.maximumQuantityAtoms),
+    quantityAtoms,
   }
 }
 
@@ -147,6 +208,7 @@ export const rollingXenonSessionMark = (
 ): SessionMark | undefined => {
   const observed = Result.getOrUndefined(reproduceJevCandidateObservation(mark.payload))
   const endMs = leg.signalEndMs + markMinutes * minuteMs
+  const observedMs = observed === undefined ? Number.NaN : Date.parse(observed.observedAt)
   if (
     observed === undefined ||
     observed.contentHash !== mark.hash ||
@@ -154,7 +216,7 @@ export const rollingXenonSessionMark = (
     observed.portfolio.brokerState.account.accountId !== account ||
     observed.snapshot.manifest.sessionDate !== date ||
     observed.snapshot.manifest.feed !== 'iex' ||
-    Date.parse(observed.observedAt) < endMs ||
+    observedMs < endMs ||
     observed.observedAt.slice(0, 10) !== date
   )
     return
@@ -164,11 +226,24 @@ export const rollingXenonSessionMark = (
   const bar = bars[0]
   const feeBps = roundTripFeeBps(leg, leg.signalClose, date)
   if (bars.length !== 1 || bar === undefined || !bar.final || feeBps === null) return
+  const exitQuote = observed.snapshot.latestQuotes[leg.symbol]
+  const exitSpreadBps =
+    observedMs - endMs <= minuteMs &&
+    exitQuote !== undefined &&
+    isFreshCausalQuote(
+      exitQuote,
+      observed.observedAt,
+      observed.snapshot.manifest.maximumQuoteAgeMs,
+      utcInstantFromEpochMillis(endMs - minuteMs),
+    )
+      ? ((exitQuote.askPrice - exitQuote.bidPrice) / ((exitQuote.askPrice + exitQuote.bidPrice) / 2)) * 10_000
+      : null
   return {
     sessionDate: date,
     symbol: leg.symbol,
     grossBps: (((leg.side === 'LONG' ? 1 : -1) * (bar.close - leg.signalClose)) / leg.signalClose) * 10_000,
     feeBps,
+    exitSpreadBps,
   }
 }
 
@@ -182,15 +257,31 @@ export const scoreRollingXenonSelection = (
     .filter((row) => row.sessionDate < date)
     .toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
     .slice(-20)
-  const { grossEdgeBps, uncertaintyBps, sampleSize } = estimateRollingXenonEdge(complete, date)
+  const { grossEdgeBps, uncertaintyBps, sampleSize, exitSpreadBps, exitSpreadSampleSize } = estimateRollingXenonEdge(
+    complete,
+    date,
+  )
   const priorFirstSelectionsBySymbol: Record<string, number> = {}
   for (const { symbol } of complete)
     priorFirstSelectionsBySymbol[symbol] = (priorFirstSelectionsBySymbol[symbol] ?? 0) + 1
+  const quoteCosts = rollingXenonQuoteCosts(leg, date)
+  // Avoid underestimating round-trip spread from tight-entry selection bias without discounting wide entry quotes.
+  const spreadBps =
+    quoteCosts.entrySpreadBps === null
+      ? null
+      : exitSpreadBps !== null
+        ? 0.5 * quoteCosts.entrySpreadBps + Math.max(0.5 * quoteCosts.entrySpreadBps, 0.5 * exitSpreadBps)
+        : quoteCosts.entrySpreadBps
   const costs = {
     grossEdgeBps,
     uncertaintyBps,
-    ...rollingXenonQuoteCosts(leg, date),
+    entrySpreadBps: quoteCosts.entrySpreadBps,
+    exitSpreadBps,
+    spreadBps,
+    delayCostBps: quoteCosts.delayCostBps,
+    feeBps: quoteCosts.feeBps,
     slippageBps: 6,
+    depthCoverageRatio: quoteCosts.depthCoverageRatio,
   }
   return {
     decisionHash: hash,
@@ -200,6 +291,11 @@ export const scoreRollingXenonSelection = (
     pricedAt: leg.pricedAt,
     signalEndAt: utcInstantFromEpochMillis(leg.signalEndMs),
     sampleSize,
+    exitSpreadSampleSize,
+    plannedShares: quoteCosts.plannedShares,
+    displayedShares: quoteCosts.displayedShares,
+    depthCoverageRatio: quoteCosts.depthCoverageRatio,
+    quoteAgeMs: quoteCosts.quoteAgeMs,
     priorFirstSelectionsBySymbol,
     costs,
     ...evaluateRollingXenonCostShadow(costs),
