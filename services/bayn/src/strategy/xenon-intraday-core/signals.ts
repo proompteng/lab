@@ -170,6 +170,7 @@ export interface XenonBarSignalMetrics {
   readonly volScale: number
   readonly mktEr: number | null
   readonly rqBps: number | null
+  readonly rqBenchmarkAtr10Bps: number | null
 }
 
 const BPS_BIG = 10_000n
@@ -443,6 +444,7 @@ export class XenonIntradayCorePlanner {
   private p2Done = false
   private lastMktEr: number | null = null
   private lastRqBps: number | null = null
+  private lastRqBenchmarkAtr10Bps: number | null = null
 
   constructor(policy: XenonIntradayCorePolicy) {
     this.policy = policy
@@ -495,6 +497,7 @@ export class XenonIntradayCorePlanner {
       volScale: this.volScale(atr),
       mktEr: this.lastMktEr,
       rqBps: this.lastRqBps,
+      rqBenchmarkAtr10Bps: this.lastRqBenchmarkAtr10Bps,
     }
   }
 
@@ -565,6 +568,7 @@ export class XenonIntradayCorePlanner {
     this.p2Done = false
     this.lastMktEr = null
     this.lastRqBps = null
+    this.lastRqBenchmarkAtr10Bps = null
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -1153,6 +1157,7 @@ export class XenonIntradayCorePlanner {
       const etfs = this.rankEtfs(cm, vm, valM, dv)
 
       let rqBps = 0.0
+      let rqBenchmarkAtr10Bps: number | null = null
       const topEtf = etfs[0]
       if (topEtf !== undefined) {
         const qi = topEtf.si
@@ -1167,6 +1172,7 @@ export class XenonIntradayCorePlanner {
           Number.isFinite(cmQ)
         ) {
           rqBps = (cmQ / c150Q - 1.0) * 1e4
+          rqBenchmarkAtr10Bps = atr[qi] ?? null
         } else {
           rqBps = computeMedianReturnBps(c150, cm, val150, valM)
         }
@@ -1174,6 +1180,7 @@ export class XenonIntradayCorePlanner {
         rqBps = computeMedianReturnBps(c150, cm, val150, valM)
       }
       this.lastRqBps = rqBps
+      this.lastRqBenchmarkAtr10Bps = rqBenchmarkAtr10Bps
 
       if (Math.abs(rqBps) >= this.policy.p2MidMinReturnBps) {
         const side: 1 | -1 = rqBps > 0.0 ? 1 : -1

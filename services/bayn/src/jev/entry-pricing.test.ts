@@ -21,8 +21,10 @@ import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
 import { decideJevEntry } from './decision'
 import { JevEvaluationStore } from './evaluation'
+import { compositeReversalDriftShadowCandidate, v59EvidenceDriftP2ReversalShadowCandidate } from './entry-invalidation'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import {
+  compareJevEntryWithEvidenceShadow,
   compileJevEntry,
   evaluateJevObservationFromSnapshot,
   JevAwaitingEvidence,
@@ -471,20 +473,58 @@ describe('Jev entry execution quote eligibility', () => {
     )
   })
 
-  test('opt-in composite reversal drift rejects a -12bp post-observation drop while default v50 stays unchanged', () => {
+  test('default v50 admits a -12bp drop while opt-in composite shadow candidate rejects it and preserves rejections', () => {
     const { fixture, decision, pricing } = pricingFixture(99.88, 99.9) // mid 99.89 (-12bp vs 100.01)
     expect(Result.isSuccess(compileJevEntry(decision, fixture.snapshot, pricing))).toBe(true)
-    const optedIn = compileJevEntry(decision, fixture.snapshot, pricing, {
-      enforceCompositeReversalDrift: true,
-      maximumReversalDriftBps: 10,
+
+    const compared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(decision, fixture.snapshot, pricing, compositeReversalDriftShadowCandidate),
+    )
+    expect(Result.isSuccess(compared.control)).toBe(true)
+    expect(compared.comparison).toMatchObject({
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      candidateId: compositeReversalDriftShadowCandidate.candidateId,
+      candidatePolicyHash: compositeReversalDriftShadowCandidate.policyHash,
+      controlProtocolSchemaVersion: 'bayn.jev.protocol.v50',
+      controlOutcome: 'ADMITTED',
+      shadowOutcome: 'REJECTED',
+      diverged: true,
+      controlRejectionReason: null,
+      shadowRejectionKind: 'POST_OBSERVATION_REVERSAL',
+      shadowRejectionReason: 'Jev post-observation thesis reversal',
+      shadowRejectedSymbol: 'AAPL',
     })
-    expect(Result.isFailure(optedIn)).toBe(true)
-    if (Result.isFailure(optedIn)) {
-      expect(optedIn.failure).toBeInstanceOf(JevAwaitingEvidence)
-      expect(optedIn.failure).toMatchObject({
-        readiness: DecisionReadinessReason.NoEligibleCandidate,
-        message: expect.stringContaining('Jev post-observation thesis reversal'),
-      })
-    }
+
+    // Control rejection (wide spread quote exclusion) stays monotonically rejected in shadow.
+    const wide = pricingFixture(99.0, 101.0)
+    const wideCompared = Result.getOrThrow(
+      compareJevEntryWithEvidenceShadow(
+        wide.decision,
+        wide.fixture.snapshot,
+        wide.pricing,
+        compositeReversalDriftShadowCandidate,
+      ),
+    )
+    expect(Result.isFailure(wideCompared.control)).toBe(true)
+    expect(wideCompared.comparison).toMatchObject({
+      controlOutcome: 'REJECTED',
+      shadowOutcome: 'REJECTED',
+      diverged: false,
+      shadowRejectedSymbol: null,
+      symbols: [],
+    })
+
+    // Wrong candidate scope (v59 candidate on v50 target) fails closed.
+    expect(
+      Result.isFailure(
+        compareJevEntryWithEvidenceShadow(
+          decision,
+          fixture.snapshot,
+          pricing,
+          v59EvidenceDriftP2ReversalShadowCandidate,
+        ),
+      ),
+    ).toBe(true)
   })
 })

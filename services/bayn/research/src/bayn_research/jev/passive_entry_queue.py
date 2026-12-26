@@ -39,7 +39,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +52,7 @@ from bayn_research.jev.compound_stack_w2 import (
     V54_CANDIDATE_SYMBOLS,
     BreadthSnapshot,
     _quantize_penny,
+    _resolve_request_counts_by_date,
     passes_v54_structural,
     precompute_causal_breadth,
     precompute_flow_exhaustion,
@@ -285,10 +286,16 @@ class PortfolioEnvelopeConfig:
     max_symbol_usd_override: float | None = None
     risk_budget_bps_override: float | None = None
     allow_intraday_profit_reuse: bool = True
+    min_plan_target_bps: float = 0.0
+    normalize_positive_risk_multiplier: bool = False
 
     def __post_init__(self) -> None:
         if not (0.0 < self.exit_bar_participation_cap <= 1.0):
             raise ValueError("exit_bar_participation_cap must lie in (0, 1]")
+        if not math.isfinite(self.target_extension_multiplier) or self.target_extension_multiplier <= 0.0:
+            raise ValueError("target_extension_multiplier must be finite and positive")
+        if not math.isfinite(self.min_plan_target_bps) or self.min_plan_target_bps < 0.0:
+            raise ValueError("min_plan_target_bps must be finite and non-negative")
         if (
             not math.isfinite(self.borrow_bps_per_short_entry)
             or self.borrow_bps_per_short_entry < 0.0
@@ -519,44 +526,6 @@ def verify_vault_digests(compound_dir: Path, hft_dir: Path) -> dict[str, str]:
         digests[f"jev-hft-pack-v1/{rel}"] = actual
 
     return digests
-
-
-def load_jev_request_counts_by_date(
-    receipts_path: Path,
-    dates: Sequence[str],
-    *,
-    symbols: Collection[str] | None = None,
-    received_only: bool = False,
-) -> dict[str, int]:
-    """Count unique completed Jev ``request_id`` values per NY session date.
-
-    Explicitly initializes every requested date (including idle sessions) to ``0``
-    and fails closed if a matched row lacks a non-empty ``request_id``.
-    """
-    date_set = set(dates)
-    by_date: dict[str, set[str]] = {d: set() for d in dates}
-    opener = gzip.open if receipts_path.suffix == ".gz" else open
-    with opener(receipts_path, "rt", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            ts_raw = (row.get("observed_at") or row.get("jev_completed_at") or "").strip()
-            if not ts_raw:
-                continue
-            norm = ts_raw[:-1] + "+00:00" if ts_raw.endswith("Z") else ts_raw
-            dt = datetime.fromisoformat(norm)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            session_date = dt.astimezone(NY_TZ).strftime("%Y-%m-%d")
-            if session_date not in date_set:
-                continue
-            if symbols is not None and (row.get("symbol") or "").strip() not in symbols:
-                continue
-            if received_only and row.get("jev_status") != "RECEIVED":
-                continue
-            rid = (row.get("request_id") or "").strip()
-            if not rid:
-                raise ValueError(f"Matched receipt row on {session_date} is missing request_id")
-            by_date[session_date].add(rid)
-    return {d: len(by_date[d]) for d in dates}
 
 
 def compute_arrival_bucket_ms(
@@ -1447,26 +1416,14 @@ def replay_passive_queue_portfolio(
     env: PortfolioEnvelopeConfig,
     *,
     side_filter: int | None = None,
-    request_counts_by_date: Mapping[str, int] | None = None,
+    request_counts_by_date: Mapping[str, int | None] | None = None,
     max_entry_drift_bps: float | None = None,
 ) -> PortfolioReplaySummary:
     """Strictly causal portfolio replay with working-order reservations over all eligible dates."""
     eff_max_drift = max_entry_drift_bps if max_entry_drift_bps is not None else cfg.max_entry_drift_bps
     if eff_max_drift is not None and (not math.isfinite(eff_max_drift) or eff_max_drift < 0.0):
         raise ValueError("max_entry_drift_bps must be a finite non-negative number when set")
-    if env.request_cost_usd > 0.0:
-        if request_counts_by_date is None:
-            raise ValueError("request_counts_by_date is required when env.request_cost_usd > 0")
-        missing_dates = [d for d in dates if d not in request_counts_by_date]
-        if missing_dates:
-            raise ValueError(
-                f"request_counts_by_date missing {len(missing_dates)} session date(s) "
-                f"(first: {missing_dates[0]!r}) with env.request_cost_usd={env.request_cost_usd}"
-            )
-        for d in dates:
-            cnt = request_counts_by_date[d]
-            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
-                raise ValueError(f"request_counts_by_date[{d!r}] must be a non-negative integer, got {cnt!r}")
+    resolved_request_counts = _resolve_request_counts_by_date(dates, request_counts_by_date, env.request_cost_usd)
     max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult = env.limits()
     eq0 = env.starting_equity_usd
     halt_usd = eq0 * (env.hard_halt_drawdown_bps / BPS_SCALE)
@@ -1489,11 +1446,7 @@ def replay_passive_queue_portfolio(
     total_pi_usd = 0.0
 
     for d in dates:
-        req_cost = (
-            request_counts_by_date[d] * env.request_cost_usd
-            if (env.request_cost_usd > 0.0 and request_counts_by_date is not None)
-            else 0.0
-        )
+        req_cost = resolved_request_counts[d] * env.request_cost_usd if resolved_request_counts is not None else 0.0
         day_candidates = sorted(
             admitted_by_date.get(d, ()),
             key=lambda x: (x[0], -(x[1].composite_rank or 0.0), x[1].symbol, x[1].proposal_id),
@@ -1551,7 +1504,7 @@ def replay_passive_queue_portfolio(
         pending: dict[int, tuple[int, WorkingOrderReservation]] = {}
         events: list[tuple[int, bool, int]] = []
         for i, (ev_ms, _, mult) in enumerate(day_candidates):
-            if mult > 0:
+            if math.isfinite(mult) and mult > 0.0:
                 arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
                 events.append((ev_ms, True, i))
                 events.append((arr_ms + cfg.bucket_ms, False, i))
@@ -1580,6 +1533,10 @@ def replay_passive_queue_portfolio(
             enforce_target_guard = cfg.reject_entry_past_target or can_wait_quote
             keep_decision_res = False
             if is_decision:
+                if env.min_plan_target_bps > 0.0 and (
+                    not math.isfinite(p.target_bps) or p.target_bps < env.min_plan_target_bps - 1e-12
+                ):
+                    continue
                 touch_px = p.entry_proxy_usd
             else:
                 arr_ms = now_ms - cfg.bucket_ms
@@ -1647,7 +1604,8 @@ def replay_passive_queue_portfolio(
             if notional_cap <= 0.0 or risk_room <= 0.0 or vol_cap_sh <= 0:
                 continue
 
-            risk_budget_usd = min(risk_room, eq0 * (risk_budget_bps / BPS_SCALE) * mult)
+            eff_mult = 1.0 if env.normalize_positive_risk_multiplier else mult
+            risk_budget_usd = min(risk_room, eq0 * (risk_budget_bps / BPS_SCALE) * eff_mult)
             tgt_sh = min(int(risk_budget_usd // stop_dist), int(notional_cap // touch_px), vol_cap_sh)
             if tgt_sh <= 0:
                 continue

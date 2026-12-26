@@ -2005,3 +2005,76 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
     }
   })
 })
+
+test('gatedRolling skips weak windows, admits first strong window, and caps P2 baskets at 1 per session', () => {
+  const symbols = defaultXenonParitySymbols.map((s) => (s.symbol === 'QQQ' ? s : { ...s, tobUsd: 1 }))
+  const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+  const totalMinutes = 390
+  // Construct QQQ tape:
+  // m=0..29: 100.00 (no opening move)
+  // m=30..59: 100.05 (+5 bps < 0.05 * 200 bps = 10 bps -> weak, blocked by gatedRolling, taken by rolling)
+  // m=60..61: 100.25 (+20 bps vs m=30 -> strong, gatedRolling enters its 1st P2 basket)
+  // m=62..179: 98.00 (triggers protective stop on both positions so both are flat before m=180)
+  // m=180..389: 98.20 (+20.4 bps vs m=150 -> strong, rolling enters a 2nd P2 basket, gatedRolling caps at 1)
+  const qqqPrices = Array.from({ length: totalMinutes }, (_, m) => {
+    if (m < 30) return 100
+    if (m < 60) return 100.05
+    if (m < 62) return 100.25
+    if (m < 180) return 98
+    return 98.2
+  })
+  const minuteBarsBySymbol = Object.fromEntries(
+    symbols.map(({ symbol }) => [
+      symbol,
+      Array.from({ length: totalMinutes }, (_, m) => {
+        const price = symbol === 'QQQ' ? qqqPrices[m]! : 100
+        return { open: price, high: price, low: price, close: price, volume: 10_000 }
+      }),
+    ]),
+  )
+  const input = {
+    sessionDate: '2026-12-21',
+    totalMinutes: 390 as const,
+    symbols,
+    minuteBarsBySymbol,
+    openingEquityMicros: '93005280000',
+    priorHistory: {
+      histCloses: history(100),
+      histRanges: history(200),
+      histDvols: history(100_000_000),
+      lastSymbols: symbols.map((s) => s.symbol),
+    },
+    slippageBps: 2,
+    liveLegs: [],
+  }
+
+  const { scheduled, comparison } = Result.getOrThrow(compareXenonSchedules(input))
+  expect(scheduled).toEqual(Result.getOrThrow(simulateXenonParityShadow(input)))
+  expect(comparison.gatedRolling.variant).toBe('gated_rolling')
+  expect(comparison.gatedRolling.grantsLiveCapitalAuthority).toBe(false)
+  expect(comparison.gatedRolling.status).toBe('MEASURED')
+  expect(comparison.rolling.theoreticalLegs.map((l) => l.signalMinute)).toEqual([45, 75])
+  expect(comparison.gatedRolling.theoreticalLegs.map((l) => l.signalMinute)).toEqual([60])
+  expect(comparison.gatedRolling.blockedWindows).toBeGreaterThanOrEqual(2)
+  expect(comparison.gatedRolling.blockedByReason['WEAK_VOL_NORMALIZED_SIGNAL']).toBeGreaterThanOrEqual(1)
+  expect(comparison.gatedRolling.blockedByReason['P2_SESSION_CAP_REACHED']).toBeGreaterThanOrEqual(1)
+  expect(comparison.gatedRollingVsRollingDeltaMicros).toBe(
+    (
+      BigInt(comparison.gatedRolling.theoreticalNetPnlMicros!) - BigInt(comparison.rolling.theoreticalNetPnlMicros!)
+    ).toString(),
+  )
+  expect(comparison.gatedRollingVsScheduledDeltaMicros).toBe(
+    (BigInt(comparison.gatedRolling.theoreticalNetPnlMicros!) - BigInt(scheduled.theoreticalNetPnlMicros)).toString(),
+  )
+
+  // Missing bar withholds gatedRolling deltas
+  const rows: (XenonMinuteBar | null)[] = [...input.minuteBarsBySymbol['QQQ']!]
+  rows[60] = null
+  const missing = Result.getOrThrow(
+    compareXenonSchedules({ ...input, minuteBarsBySymbol: { ...input.minuteBarsBySymbol, QQQ: rows } }),
+  )
+  expect(missing.comparison.gatedRolling.status).toBe('INCOMPLETE')
+  expect(missing.comparison.gatedRolling.theoreticalNetPnlMicros).toBeNull()
+  expect(missing.comparison.gatedRollingVsRollingDeltaMicros).toBeNull()
+  expect(missing.comparison.gatedRollingVsScheduledDeltaMicros).toBeNull()
+})
