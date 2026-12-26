@@ -523,7 +523,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const sleevesByFill = new Map<string, Entry['sleeve']>()
   const tagsByFill = new Map<string, XenonEntryTag>()
   const ownerEntryByFill = new Map<string, Entry>()
-  const closedEntryIds = new Set<string>()
+  const closedFillIds = new Set<string>()
   const openSleeves = new Map<string, Entry['sleeve']>()
   const openTags = new Map<string, XenonEntryTag>()
   const closeSleeves = new Map<string, Entry['sleeve']>()
@@ -570,7 +570,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           })
       }
       if (!open) {
-        closedEntryIds.add(owner.id)
+        for (const fill of [...entered, ...exited]) closedFillIds.add(fill.id)
         closed?.({ entry: owner, entered, exited })
         const entryBps = slippage(entered, () => owner?.signalMicros ?? owner?.referenceMicros ?? null)
         const exitBps = slippage(exited, (fill) => {
@@ -1208,7 +1208,13 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       ]
       const policyHash = policyHashes.length === 1 ? policyHashes[0]! : null
       const droppedFilledIdSet = new Set(droppedFilled.map((e) => e.id))
-      const unattributedDroppedFilledEntries = droppedFilled.filter((e) => !closedEntryIds.has(e.id)).length
+      const unattributedDroppedFilledEntries = droppedFilled.filter((e) => {
+        const entryFills = fills.filter((f) => entryFor(boundOrder(f))?.id === e.id)
+        return (
+          entryFills.length === 0 ||
+          entryFills.some((f) => ownerEntryByFill.get(f.id)?.id !== e.id || !closedFillIds.has(f.id))
+        )
+      }).length
       const droppedFills = fills.filter((f) => {
         const owner = ownerEntryByFill.get(f.id)
         return owner !== undefined && droppedFilledIdSet.has(owner.id)
@@ -1220,7 +1226,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         policyHash !== null &&
         all.realizedMicros !== null &&
         unattributedDroppedFilledEntries === 0 &&
-        droppedFills.every((f) => f.realizedMicros !== null)
+        droppedFills.every((f) => f.realizedMicros !== null && closedFillIds.has(f.id))
       const droppedGross = canComputeMatched ? add(droppedFills.map((f) => BigInt(f.realizedMicros ?? '0'))) : null
       const droppedDirectFees = canComputeMatched ? add(droppedFills.map((f) => BigInt(f.feeMicros))) : null
       const actualGross = all.realizedMicros === null ? null : BigInt(all.realizedMicros)
