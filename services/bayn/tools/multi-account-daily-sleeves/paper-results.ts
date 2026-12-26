@@ -200,17 +200,11 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         episodes,
         daily.strategyProtocol,
         options?.xenonMarket ?? (defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<unknown>),
-        daily.strategyProtocol,
       )
     : null
   const shadowChallengers = [
     ...(receipts.shadowChallengers ?? []),
-    ...(xenonParity?.status === 'ok'
-      ? [
-          xenonParity.challenger,
-          ...(xenonParity.v59ApprovedChallenger !== undefined ? [xenonParity.v59ApprovedChallenger] : []),
-        ]
-      : []),
+    ...(xenonParity?.status === 'ok' ? [xenonParity.v59ApprovedChallenger ?? xenonParity.challenger] : []),
   ]
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
