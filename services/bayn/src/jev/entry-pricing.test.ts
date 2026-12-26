@@ -470,4 +470,21 @@ describe('Jev entry execution quote eligibility', () => {
       ),
     )
   })
+
+  test('opt-in composite reversal drift rejects a -12bp post-observation drop while default v50 stays unchanged', () => {
+    const { fixture, decision, pricing } = pricingFixture(99.88, 99.9) // mid 99.89 (-12bp vs 100.01)
+    expect(Result.isSuccess(compileJevEntry(decision, fixture.snapshot, pricing))).toBe(true)
+    const optedIn = compileJevEntry(decision, fixture.snapshot, pricing, {
+      enforceCompositeReversalDrift: true,
+      maximumReversalDriftBps: 10,
+    })
+    expect(Result.isFailure(optedIn)).toBe(true)
+    if (Result.isFailure(optedIn)) {
+      expect(optedIn.failure).toBeInstanceOf(JevAwaitingEvidence)
+      expect(optedIn.failure).toMatchObject({
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+        message: expect.stringContaining('Jev post-observation thesis reversal'),
+      })
+    }
+  })
 })

@@ -1333,4 +1333,128 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(originatingXenonDecisionMinute(195, 2, candidateJevProtocolV59Document, 210)).toBeNull()
     expect(originatingXenonDecisionMinute(180, 2, candidateJevProtocolV59Document, 390)).toBe(180)
   })
+
+  test('v59 invalidates P2_MID post-observation and signal-bar reversals and wide-spread chase without blocking opening pullbacks or wide-IEX entries', async () => {
+    // 1. P2_MID post-observation tight-quote reversal (-11.2bp on 8.4bp spread, previously bypassed by tradeAnchored)
+    const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false, previousBucket: true })
+    const p2Batch = await runV59BatchWithStubClient(p2Fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)))
+    const p2Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2Fixture.observation.payload,
+        batchPlan: p2Batch.plan,
+        batchResult: p2Batch.batchResult,
+        decidedAt: p2Batch.decidedAt,
+      }),
+    )
+    const p2Sym = p2Target.selectedSymbols[0]!
+    expect(p2Target.exitPolicy.plans[p2Sym]?.levels.source).toMatchObject({ setup: 'XENON_V2D' })
+    const p2BaseQuote = p2Fixture.snapshot.latestQuotes[p2Sym]!
+    const p2ObsSnapshot = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.19, askPrice: 100.21 }, // mid 100.20 (2bp spread)
+      },
+    }
+    const p2ReversedPricing = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.045, askPrice: 100.13 }, // mid 100.0875 (~8.5bp spread, -11.2bp rev)
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) =>
+        trade.symbol === p2Sym ? { ...trade, price: 100.0875 } : trade,
+      ),
+    }
+    const revResult = compileJevEntry(p2Target, p2ObsSnapshot, p2ReversedPricing)
+    expect(Result.isFailure(revResult)).toBe(true)
+    if (Result.isFailure(revResult)) {
+      expect(revResult.failure).toMatchObject({
+        message: expect.stringContaining('Jev post-observation thesis reversal'),
+      })
+    }
+
+    // 2. P2_MID delayed-observation signal-bar reversal (0bp obs->pricing drift, -11.8bp below signal bar close 100.20)
+    const p2DelayedSnapshot = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 100.07, askPrice: 100.09 }, // mid 100.08 (-12.0bp below 100.20 bar close)
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.08 } : trade)),
+    }
+    const barRevResult = compileJevEntry(p2Target, p2DelayedSnapshot, p2DelayedSnapshot)
+    expect(Result.isFailure(barRevResult)).toBe(true)
+    if (Result.isFailure(barRevResult)) {
+      expect(barRevResult.failure).toMatchObject({
+        message: expect.stringContaining('Jev signal-bar thesis reversal'),
+      })
+    }
+
+    // 3. Wide-spread trade-anchored chase (+12bp) rejects on v59
+    const wideChaseObs = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 99.3, askPrice: 101.1 }, // ~180bp wide IEX stub
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.2 } : trade)),
+    }
+    const wideChasePricing = {
+      ...p2Fixture.snapshot,
+      latestQuotes: {
+        ...p2Fixture.snapshot.latestQuotes,
+        [p2Sym]: { ...p2BaseQuote, bidPrice: 99.3, askPrice: 101.1 },
+      },
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.32 } : trade)), // +12.0bp chase
+    }
+    const wideChaseResult = compileJevEntry(p2Target, wideChaseObs, wideChasePricing)
+    expect(Result.isFailure(wideChaseResult)).toBe(true)
+    if (Result.isFailure(wideChaseResult)) {
+      expect(wideChaseResult.failure).toMatchObject({
+        message: expect.stringContaining('Xenon entry quote drift'),
+      })
+    }
+
+    // 4. Wide-IEX trade-anchored entry with small fresh-trade drift (+3.4bp) is admitted
+    const wideOkPricing = {
+      ...wideChaseObs,
+      trades: p2Fixture.snapshot.trades.map((trade) => (trade.symbol === p2Sym ? { ...trade, price: 100.234 } : trade)),
+    }
+    expect(Result.isSuccess(compileJevEntry(p2Target, wideChaseObs, wideOkPricing))).toBe(true)
+
+    // 5. Opening sleeve (F1/F3 at minute 1) pullback (-15bp reversal) is admitted (no false rejection)
+    const openFixture = makeV59Fixture({ minute: 1, shortAllowed: false, previousBucket: true })
+    const openBatch = await runV59BatchWithStubClient(openFixture, (_symbol, req) =>
+      Effect.succeed(makeV59Response(req)),
+    )
+    const openTarget = Result.getOrThrow(
+      decideJevEntry({
+        observation: openFixture.observation.payload,
+        batchPlan: openBatch.plan,
+        batchResult: openBatch.batchResult,
+        decidedAt: openBatch.decidedAt,
+      }),
+    )
+    const openSym = openTarget.selectedSymbols[0]!
+    const openBaseQuote = openFixture.snapshot.latestQuotes[openSym]!
+    const openObs = {
+      ...openFixture.snapshot,
+      latestQuotes: {
+        ...openFixture.snapshot.latestQuotes,
+        [openSym]: { ...openBaseQuote, bidPrice: 100.19, askPrice: 100.21 },
+      },
+    }
+    const openPullback = {
+      ...openFixture.snapshot,
+      latestQuotes: {
+        ...openFixture.snapshot.latestQuotes,
+        [openSym]: { ...openBaseQuote, bidPrice: 100.04, askPrice: 100.06 }, // -15bp pullback
+      },
+      trades: openFixture.snapshot.trades.map((trade) =>
+        trade.symbol === openSym ? { ...trade, price: 100.05 } : trade,
+      ),
+    }
+    expect(Result.isSuccess(compileJevEntry(openTarget, openObs, openPullback))).toBe(true)
+  })
 })

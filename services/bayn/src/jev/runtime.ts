@@ -39,6 +39,11 @@ import {
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
 import { trailing5sTradeBucketForSymbol } from './trading-signals'
+import {
+  evaluateJevEntryEvidenceDrift,
+  isXenonMiddayContinuationPlan,
+  latestFreshTradeMicros,
+} from './entry-invalidation'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -708,6 +713,10 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
+  options?: {
+    readonly enforceCompositeReversalDrift?: boolean
+    readonly maximumReversalDriftBps?: number
+  },
 ) =>
   Result.gen(function* () {
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
@@ -1147,10 +1156,7 @@ export const compileJevEntry = (
                 ? 'profit target already reached'
                 : null)
       }
-      if (
-        ineligibleReason === null &&
-        (isJevProtocolV58(protocol) || (isJevProtocolV59(protocol) && tradeAnchoredDecisions[symbol] === undefined))
-      ) {
+      if (ineligibleReason === null && isJevProtocolV58(protocol)) {
         const original = short
           ? yield* priceNumberToMicros(originalQuote.bidPrice, 'bid', 'DOWN')
           : yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')
@@ -1158,6 +1164,67 @@ export const compileJevEntry = (
         const adverse = short ? original - current : current - original
         if (adverse * 10_000n > original * BigInt(protocol.maximumEntryQuoteDriftBps))
           ineligibleReason = 'Xenon entry quote drift'
+      } else if (ineligibleReason === null && isJevProtocolV59(protocol)) {
+        if (tradeAnchoredDecisions[symbol] === undefined) {
+          const original = short
+            ? yield* priceNumberToMicros(originalQuote.bidPrice, 'bid', 'DOWN')
+            : yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')
+          const current = BigInt((short ? quotePrices.bidPriceMicros : quotePrices.askPriceMicros)[symbol]!)
+          const adverse = short ? original - current : current - original
+          if (adverse * 10_000n > original * BigInt(protocol.maximumEntryQuoteDriftBps))
+            ineligibleReason = 'Xenon entry quote drift'
+        }
+        if (ineligibleReason === null) {
+          const tradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
+          const observationTradeMicros = yield* latestFreshTradeMicros(
+            decisionSnapshot.trades,
+            symbol,
+            decisionSnapshot.manifest.observedAt,
+            tradePolicy.maximumTradeAgeMs,
+          )
+          const anchoredMicros = tradeAnchoredDecisions[symbol]?.anchorPriceMicros
+          const pricingAnchorMicros =
+            anchoredMicros !== undefined && anchoredMicros !== null
+              ? BigInt(anchoredMicros)
+              : yield* latestFreshTradeMicros(
+                  pricingSnapshot.trades,
+                  symbol,
+                  pricingSnapshot.manifest.observedAt,
+                  tradePolicy.maximumTradeAgeMs,
+                )
+          const isP2Mid = isXenonMiddayContinuationPlan(plan)
+          const expectedDecisionBarMs = Date.parse(decisionSnapshot.manifest.rangeEndAt) - 60_000
+          const signalBar = isP2Mid
+            ? decisionSnapshot.bars.find(
+                (entry) =>
+                  entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedDecisionBarMs,
+              )
+            : undefined
+          const signalBarCloseMicros =
+            signalBar !== undefined && Number.isFinite(signalBar.close) && signalBar.close > 0
+              ? yield* priceNumberToMicros(signalBar.close, `bar close for ${symbol}`, 'NEAREST')
+              : undefined
+          const drift = yield* evaluateJevEntryEvidenceDrift({
+            short,
+            maximumChaseDriftBps: protocol.maximumEntryQuoteDriftBps,
+            maximumReversalDriftBps: isP2Mid ? protocol.maximumEntryQuoteDriftBps : null,
+            observationQuote: originalQuote,
+            pricingQuote: quote,
+            ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
+            ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
+            ...(signalBarCloseMicros === undefined ? {} : { signalBarCloseMicros }),
+          })
+          if (!drift.valid) ineligibleReason = drift.reason
+        }
+      } else if (ineligibleReason === null && !isIntradayAlpha && options?.enforceCompositeReversalDrift === true) {
+        const drift = yield* evaluateJevEntryEvidenceDrift({
+          short,
+          maximumChaseDriftBps: null,
+          maximumReversalDriftBps: options.maximumReversalDriftBps ?? 10,
+          observationQuote: originalQuote,
+          pricingQuote: quote,
+        })
+        if (!drift.valid) ineligibleReason = drift.reason
       }
       if (ineligibleReason !== null)
         return yield* Result.fail(
