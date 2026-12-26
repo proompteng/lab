@@ -8,7 +8,7 @@ import * as Schema from 'effect/Schema'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { auditStdout } from './audit'
-import { defaultAgentsShellConfigFromEnv } from './config'
+import { testShellConfig } from './test-config'
 import { AgentsShellRunner } from './runner'
 import { ExecutionOutputSchema } from './schemas'
 import { createAgentsShellServer } from './server'
@@ -20,7 +20,7 @@ const auth: AuthContext = {
   email: null,
   username: null,
   payload: {},
-  scopes: new Set(['agents-shell.read']),
+  scopes: new Set(['agents-shell.admin']),
 }
 const connections: Array<{
   runner: AgentsShellRunner
@@ -31,7 +31,7 @@ const roots: string[] = []
 const connect = async (maxConcurrentJobs = 4) => {
   const root = mkdtempSync(join(tmpdir(), 'shell-execution-'))
   roots.push(root)
-  const config = defaultAgentsShellConfigFromEnv({ AGENTS_SHELL_WORKSPACE_ROOT: root, AGENTS_SHELL_AUDIT_LOG_PATH: '' })
+  const config = testShellConfig({ AGENTS_SHELL_WORKSPACE_ROOT: root, AGENTS_SHELL_AUDIT_LOG_PATH: '' })
   config.maxConcurrentJobs = maxConcurrentJobs
   const runner = new AgentsShellRunner(config)
   const sessionId = 'repo-execution-test'
@@ -130,7 +130,7 @@ describe('one execution contract', () => {
     ['AGENTS_SHELL_MAX_OUTPUT_BYTES', 'NaN'],
     ['AGENTS_SHELL_MAX_TIMEOUT_SECONDS', '0'],
   ])('rejects invalid resource configuration %s=%s', (key, value) => {
-    expect(() => defaultAgentsShellConfigFromEnv({ [key]: value })).toThrow(key)
+    expect(() => testShellConfig({ [key]: value })).toThrow(key)
   })
   it('publishes one versioned catalog on both in-process and HTTP transports', async () => {
     const { client, runner } = await connect()
@@ -139,7 +139,7 @@ describe('one execution contract', () => {
       expect.arrayContaining(['runtime_doctor', 'target_probe', 'inspect_trajectories', 'auto_ontology']),
     )
     expect(catalog._meta?.['agents-shell/catalog']).toMatchObject({
-      version: '0.4.0',
+      version: '0.6.0',
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const handler = createAgentsShellRequestHandler(runner.config, runner)

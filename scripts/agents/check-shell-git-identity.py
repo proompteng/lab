@@ -84,7 +84,6 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
             for original, replacement in (
                 ("/tmp/git-home", str(root / "init-home")),
                 ("/tmp/git-credentials", str(root / "unused-credentials")),
-                ("/workspace/.agents-shell", str(root / "workspace-state")),
             ):
                 script = script.replace(original, replacement)
             return script
@@ -95,6 +94,7 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
             isolate_paths(bootstrap["args"][0]),
             env={
                 **environment,
+                "AGENTS_SHELL_WORKSPACE_ROOT": str(root),
                 "GIT_REPOSITORY": str(seed),
                 "GIT_BRANCH": "main",
                 "GIT_TARGET_PATH": str(checkout),
@@ -120,6 +120,7 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
             isolate_paths(Path(entrypoint_path).read_text()),
             env={
                 **environment,
+                "AGENTS_SHELL_CHECKOUT_PATH": str(checkout),
                 "PATH": f"{bin_path}:{environment['PATH']}",
             },
         )

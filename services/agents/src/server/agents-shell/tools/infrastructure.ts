@@ -4,7 +4,7 @@ import * as Schema from 'effect/Schema'
 import { normalizeCliArgs } from '../cli-policy'
 import { READ_SCOPES, openReadOnlyAnnotations } from '../constants'
 import { agentsShellErrorFromUnknown } from '../errors'
-import { type EffectTool, toolSecurityMeta } from '../mcp-adapter'
+import type { EffectTool } from '../mcp-adapter'
 import { jsonTextResult } from '../results'
 import { CliInputSchema, CommandResultSchema } from '../schemas'
 
@@ -71,7 +71,6 @@ export const createInfrastructureTools = (): EffectTool[] => [
     outputSchema: CommandResultSchema,
     annotations: openReadOnlyAnnotations,
     scopes: READ_SCOPES,
-    ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (args: typeof InspectionInputSchema.Type, { runner, auth }) =>
       Effect.tryPromise({
         try: async () => {

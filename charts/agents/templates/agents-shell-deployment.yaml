@@ -1,8 +1,33 @@
 {{- if .Values.agentsShell.enabled -}}
 {{- $namespace := .Values.namespaceOverride | default .Release.Namespace -}}
 {{- $image := .Values.agentsShell.image | default dict -}}
-{{- $workspaceBootstrap := .Values.agentsShell.workspace.bootstrap | default dict -}}
-{{- $workspaceVolumeMode := .Values.agentsShell.workspace.volumeMode | default "persistentVolumeClaim" -}}
+{{- $workspace := .Values.agentsShell.workspace -}}
+{{- $workspaceBootstrap := $workspace.bootstrap -}}
+{{- $workspaceVolumeMode := $workspace.volumeMode -}}
+{{- $env := .Values.agentsShell.env -}}
+{{- $workspaceEnv := dict
+  "AGENTS_SHELL_WORKSPACE_ROOT" $workspace.root
+  "AGENTS_SHELL_REPOSITORY" (required "agentsShell.workspace.repository is required" $workspace.repository)
+  "AGENTS_SHELL_ORIGIN" (required "agentsShell.workspace.origin is required" $workspace.origin)
+  "AGENTS_SHELL_CHECKOUT_PATH" (required "agentsShell.workspace.checkoutPath is required" $workspace.checkoutPath)
+  "AGENTS_SHELL_REPO_BASE_BRANCH" (required "agentsShell.workspace.baseBranch is required" $workspace.baseBranch)
+  "HOME" (printf "%s/.agents-shell/home" $workspace.root) -}}
+{{- if or (not (isAbs $workspace.root)) (eq $workspace.root "/") (ne (clean $workspace.root) $workspace.root)
+          (not (hasPrefix (printf "%s/" $workspace.root) $workspace.checkoutPath)) (ne (clean $workspace.checkoutPath) $workspace.checkoutPath) -}}
+{{- fail "agentsShell.workspace.checkoutPath must be a normalized path inside the absolute workspace root" -}}
+{{- end -}}
+{{- if and (eq $workspaceVolumeMode "emptyDir") (not $workspaceBootstrap.enabled) -}}
+{{- fail "agentsShell.workspace.bootstrap.enabled must be true with emptyDir" -}}
+{{- end -}}
+{{- range $key := list "AGENTS_SHELL_RESOURCE" "AGENTS_SHELL_OAUTH_ISSUER" -}}
+{{- $_ := required (printf "agentsShell.env.vars.%s is required" $key) (get $env.vars $key) -}}
+{{- end -}}
+{{- range $key := keys $workspaceEnv -}}
+{{- if hasKey $env.vars $key }}{{ fail (printf "set %s through agentsShell.workspace" $key) }}{{ end -}}
+{{- end -}}
+{{- range concat $env.secrets $env.config $env.extra -}}
+{{- if hasKey $workspaceEnv .name }}{{ fail (printf "set %s through agentsShell.workspace" .name) }}{{ end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,6 +58,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "agents.agentsShellServiceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.agentsShell.serviceAccount.automountServiceAccountToken }}
       {{- if $image.pullSecrets }}
       imagePullSecrets:
         {{- range $image.pullSecrets }}
@@ -67,15 +93,17 @@ spec:
           {{- end }}
           env:
             - name: GIT_REPOSITORY
-              value: {{ required "agentsShell.workspace.bootstrap.repository is required when bootstrap is enabled" $workspaceBootstrap.repository | quote }}
+              value: {{ $workspace.origin | quote }}
             - name: GIT_BRANCH
-              value: {{ default "main" $workspaceBootstrap.branch | quote }}
+              value: {{ $workspace.baseBranch | quote }}
             - name: GIT_TARGET_PATH
-              value: {{ required "agentsShell.workspace.bootstrap.targetPath is required when bootstrap is enabled" $workspaceBootstrap.targetPath | quote }}
+              value: {{ $workspace.checkoutPath | quote }}
+            - name: AGENTS_SHELL_WORKSPACE_ROOT
+              value: {{ $workspace.root | quote }}
             - name: AGENTS_SHELL_GIT_USER_NAME
-              value: {{ .Values.agentsShell.env.vars.AGENTS_SHELL_GIT_USER_NAME | default "Greg Konush" | quote }}
+              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_NAME | default "" | quote }}
             - name: AGENTS_SHELL_GIT_USER_EMAIL
-              value: {{ .Values.agentsShell.env.vars.AGENTS_SHELL_GIT_USER_EMAIL | default "12027037+gregkonush@users.noreply.github.com" | quote }}
+              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_EMAIL | default "" | quote }}
             - name: GIT_DEPTH
               {{- if hasKey $workspaceBootstrap "depth" }}
               value: {{ $workspaceBootstrap.depth | quote }}
@@ -99,7 +127,17 @@ spec:
               set -euo pipefail
 
               export HOME=/tmp/git-home
-              mkdir -p "${HOME}" "$(dirname "${GIT_TARGET_PATH}")" /workspace/.agents-shell
+              mkdir -p "${HOME}"
+              git check-ref-format --branch "${GIT_BRANCH}" >/dev/null
+              python3 - "${AGENTS_SHELL_WORKSPACE_ROOT}" "${GIT_TARGET_PATH}" <<'PY'
+              import sys
+              from pathlib import Path
+              root, target = map(Path, sys.argv[1:])
+              relative = target.relative_to(root)
+              if relative.parts[0] in (".agents-shell", "worktrees") or target.resolve() != root.resolve() / relative:
+                  sys.exit("checkout must use a dedicated directory inside the workspace")
+              PY
+              mkdir -p "$(dirname "${GIT_TARGET_PATH}")"
 
               if [[ -n "${GIT_TOKEN:-}" ]]; then
                 umask 077
@@ -107,60 +145,38 @@ spec:
                 git config --global credential.helper 'store --file=/tmp/git-credentials'
               fi
 
-              fetch_args=()
-              clone_args=()
+              set --
               if [[ "${GIT_DEPTH}" != "0" ]]; then
-                fetch_args=(--depth="${GIT_DEPTH}")
-                clone_args=(--depth="${GIT_DEPTH}")
+                set -- --depth="${GIT_DEPTH}"
               fi
-
-              clone_checkout() {
-                rm -rf "${GIT_TARGET_PATH}"
-                git clone "${clone_args[@]}" --branch="${GIT_BRANCH}" "${GIT_REPOSITORY}" "${GIT_TARGET_PATH}"
-              }
-
-              preserve_checkout() {
-                local reason="$1"
-                local backup_root="/workspace/.agents-shell/checkouts"
-                local backup_path="${backup_root}/$(basename "${GIT_TARGET_PATH}")-$(date -u +%Y%m%dT%H%M%SZ)"
-
-                mkdir -p "${backup_root}"
-                if [[ -e "${backup_path}" ]]; then
-                  backup_path="${backup_path}-${RANDOM}"
-                fi
-
-                echo "preserving existing workspace checkout at ${backup_path}: ${reason}" >&2
-                mv "${GIT_TARGET_PATH}" "${backup_path}"
-              }
 
               if [[ -d "${GIT_TARGET_PATH}/.git" ]]; then
-                git -C "${GIT_TARGET_PATH}" remote set-url origin "${GIT_REPOSITORY}"
-                if [[ "${GIT_DEPTH}" == "0" ]] && [[ "$(git -C "${GIT_TARGET_PATH}" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]]; then
-                  git -C "${GIT_TARGET_PATH}" fetch --unshallow origin "${GIT_BRANCH}" || git -C "${GIT_TARGET_PATH}" fetch origin "${GIT_BRANCH}"
-                else
-                  git -C "${GIT_TARGET_PATH}" fetch "${fetch_args[@]}" origin "${GIT_BRANCH}"
+                if [[ "$(git -C "${GIT_TARGET_PATH}" remote get-url --all origin)" != "${GIT_REPOSITORY}" ||
+                      "$(git -C "${GIT_TARGET_PATH}" remote get-url --push --all origin)" != "${GIT_REPOSITORY}" ]]; then
+                  echo "existing checkout origin does not match the configured repository" >&2
+                  exit 1
                 fi
-                if timeout 60s git -C "${GIT_TARGET_PATH}" diff --quiet && timeout 60s git -C "${GIT_TARGET_PATH}" diff --cached --quiet; then
-                  git -C "${GIT_TARGET_PATH}" checkout -B "${GIT_BRANCH}" FETCH_HEAD
-                  git -C "${GIT_TARGET_PATH}" reset --hard FETCH_HEAD
+                if [[ "${GIT_DEPTH}" == "0" && "$(git -C "${GIT_TARGET_PATH}" rev-parse --is-shallow-repository)" == "true" ]]; then
+                  git -C "${GIT_TARGET_PATH}" fetch --unshallow origin "${GIT_BRANCH}"
                 else
-                  preserve_checkout "local changes or git dirty-check timeout"
-                  clone_checkout
+                  git -C "${GIT_TARGET_PATH}" fetch "$@" origin "${GIT_BRANCH}"
                 fi
-              elif [[ -e "${GIT_TARGET_PATH}" && -n "$(find "${GIT_TARGET_PATH}" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-                preserve_checkout "target exists and is not an empty git checkout"
-                clone_checkout
+                changes="$(timeout 60s git -C "${GIT_TARGET_PATH}" status --porcelain)"
+                if [[ -z "${changes}" && "$(git -C "${GIT_TARGET_PATH}" branch --show-current)" == "${GIT_BRANCH}" ]]; then
+                  git -C "${GIT_TARGET_PATH}" merge --ff-only FETCH_HEAD
+                else
+                  echo "leaving dirty or non-base checkout intact" >&2
+                fi
               else
-                clone_checkout
+                git clone "$@" --branch="${GIT_BRANCH}" -- "${GIT_REPOSITORY}" "${GIT_TARGET_PATH}"
               fi
 
-              git -C "${GIT_TARGET_PATH}" remote set-url origin "${GIT_REPOSITORY}"
               git -C "${GIT_TARGET_PATH}" config user.name "${AGENTS_SHELL_GIT_USER_NAME}"
               git -C "${GIT_TARGET_PATH}" config user.email "${AGENTS_SHELL_GIT_USER_EMAIL}"
               rm -f /tmp/git-credentials
           volumeMounts:
             - name: workspace
-              mountPath: /workspace
+              mountPath: {{ $workspace.root | quote }}
       {{- end }}
       containers:
         - name: agents-shell
@@ -175,7 +191,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- range $name, $value := .Values.agentsShell.env.vars }}
+            {{- range $name, $value := merge $workspaceEnv $env.vars }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
@@ -225,7 +241,7 @@ spec:
             {{- toYaml .Values.agentsShell.resources | nindent 12 }}
           volumeMounts:
             - name: workspace
-              mountPath: /workspace
+              mountPath: {{ $workspace.root | quote }}
       volumes:
         - name: workspace
           {{- if eq $workspaceVolumeMode "emptyDir" }}

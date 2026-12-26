@@ -255,6 +255,7 @@ jobs:
           bun services/relay/generate.ts --check
           bun run --cwd services/agents tsc
           bun run --cwd services/agents test
+          (cd services/agents && bun test src/server/agents-shell-mcp.test.ts -t 'serves MCP through Bun.serve')
           bun run --cwd services/memories test
 
   static:
