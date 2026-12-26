@@ -147,32 +147,33 @@ type Mode = 'bars' | 'quotes' | 'long-only'
 type Schedule = 'off' | 'fixed' | 'rolling' | 'one-per-window' | 'first' | 'strong' | 'morning' | 'afternoon'
 const noonMinute = 150
 
+const validQuote = ([event, ingest, bid, ask, bidSize, askSize]: QuoteRow[3], end: number, deadline: number) =>
+  end <= event && event <= ingest && ingest <= deadline && bid > 0 && ask >= bid && bidSize > 0 && askSize > 0
+
 const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode: Mode) => {
   const { side, symbol, reference } = signal
   const long = side === 'LONG'
-  if (mode === 'bars') {
-    const next = plan.tape.get(symbol)?.get(minute + 2)
-    if (next === undefined || next.volume === 0) return 'missing-open'
-    return { price: next.open, limit: next.open, unwind: next.open, entryMinute: minute + 2, depth: Infinity }
-  }
-  if (!long && mode === 'long-only') return 'short-unverified'
-  const row = plan.book.get(minute + '/' + symbol)
   const end = plan.at(minute + 1)
-  const last = plan.tape.get(symbol)?.get(minute)
-  const anchorAt = Math.max(end + 2000, end + protocol.decisionDelaySeconds * 1000)
-  if (last === undefined || last.ingested > anchorAt) return 'late-bar'
-  if (row === undefined) return 'missing-quote'
-  const valid = ([event, ingest, bid, ask, bidSize, askSize]: QuoteRow[3], deadline: number) =>
-    end <= event && event <= ingest && ingest <= deadline && bid > 0 && ask >= bid && bidSize > 0 && askSize > 0
-  if (!valid(row[3], anchorAt)) return 'late-quote'
-  const bid = Result.getOrThrow(priceNumberToMicros(row[3][2], 'bid', 'DOWN'))
-  const ask = Result.getOrThrow(priceNumberToMicros(row[3][3], 'ask', 'UP'))
-  if ((ask - bid) * 20000n > 5n * (ask + bid)) return 'wide-quote'
-  const anchor = long ? ask : bid
+  const anchorAt = end + Math.max(2000, protocol.decisionDelaySeconds * 1000)
+  let anchor = usdToMicros(reference)
+  let quote: QuoteRow | null = null
+  if (mode !== 'bars') {
+    if (!long && mode === 'long-only') return 'short-unverified'
+    const last = plan.tape.get(symbol)?.get(minute)
+    if (last === undefined || last.ingested > anchorAt) return 'late-bar'
+    const row = plan.book.get(minute + '/' + symbol)
+    if (row === undefined) return 'missing-quote'
+    if (!validQuote(row[3], end, anchorAt)) return 'late-quote'
+    const bid = Result.getOrThrow(priceNumberToMicros(row[3][2], 'bid', 'DOWN'))
+    const ask = Result.getOrThrow(priceNumberToMicros(row[3][3], 'ask', 'UP'))
+    if ((ask - bid) * 20000n > 5n * (ask + bid)) return 'wide-quote'
+    anchor = long ? ask : bid
+    quote = row
+  }
   const offset = BigInt(v59XenonTradeAnchoredEntryPolicy.maximumEntryLimitOffsetBps)
   const limit = long
-    ? quantizeInstrumentPriceMicros(symbol, (ask * (10000n + offset)) / 10000n, 'DOWN')
-    : quantizeInstrumentPriceMicros(symbol, (bid * (10000n - offset) + 9999n) / 10000n, 'UP')
+    ? quantizeInstrumentPriceMicros(symbol, (anchor * (10000n + offset)) / 10000n, 'DOWN')
+    : quantizeInstrumentPriceMicros(symbol, (anchor * (10000n - offset) + 9999n) / 10000n, 'UP')
   const stop = usdToMicros(signal.stop)
   const target = usdToMicros(signal.target)
   const minimum = BigInt(v59XenonTradeAnchoredEntryPolicy.minimumEffectiveStopDistanceBps)
@@ -191,16 +192,30 @@ const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode:
     }).admitted
   )
     return 'adverse-grace'
-  if (!valid(row[4], end + 3000) || row[4][0] <= anchorAt) return 'missing-execution-quote'
-  const price = long ? row[4][3] : row[4][2]
-  const limitUsd = Number(limit) / 1e6
-  if (long ? price > limitUsd : price < limitUsd) return 'missed-limit'
+  const pendingPrice = Math.max(reference, Number(anchor) / 1e6, Number(limit) / 1e6)
+  return { limit: Number(limit) / 1e6, pendingPrice, quote, anchorAt }
+}
+
+type Entry = Exclude<ReturnType<typeof entry>, string>
+
+const cross = (plan: Plan, signal: Signal, minute: number, { limit, quote, anchorAt }: Entry) => {
+  const long = signal.side === 'LONG'
+  if (quote === null) {
+    const next = plan.tape.get(signal.symbol)?.get(minute + 2)
+    if (next === undefined || next.volume === 0) return 'missing-open'
+    if (long ? next.open > limit : next.open < limit) return 'missed-limit'
+    return { price: next.open, unwind: next.open, entryMinute: minute + 2, depth: Infinity }
+  }
+  const end = plan.at(minute + 1)
+  const execution = quote[4]
+  if (!validQuote(execution, end, end + 3000) || execution[0] <= anchorAt) return 'missing-execution-quote'
+  const price = long ? execution[3] : execution[2]
+  if (long ? price > limit : price < limit) return 'missed-limit'
   return {
     price,
-    limit: limitUsd,
-    unwind: long ? row[4][2] : row[4][3],
+    unwind: long ? execution[2] : execution[3],
     entryMinute: minute + 1,
-    depth: Math.floor(long ? row[4][5] : row[4][4]),
+    depth: Math.floor(long ? execution[5] : execution[4]),
   }
 }
 
@@ -281,8 +296,13 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
         skip('grace-leg-exited')
         break
       }
+      // Freeze the full submission batch before any next-open or execution quote is visible.
+      const pending = []
+      let cash = buyingPower
+      let riskLeft = availableRisk
+      const reserved = new Map(clusters)
       for (const signal of signals) {
-        const { symbol, side, stop, stopLimit, notionalUsd } = signal
+        const { symbol, side, stopLimit, notionalUsd } = signal
         const long = side === 'LONG'
         if (filled.has(symbol)) continue
         if (stoppedSides.has(symbol + side)) {
@@ -290,31 +310,22 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           continue
         }
         const cluster = portfolioRiskClusterForSymbol(symbol) + side
-        const count = clusters.get(cluster) ?? 0
+        const count = reserved.get(cluster) ?? 0
         if (count >= risk.maxSameDirectionPerCluster) {
           skip('cluster')
           continue
         }
-        const fill = entry(plan, signal, minute, origin, mode)
-        if (typeof fill === 'string') {
-          skip(fill)
+        const order = entry(plan, signal, minute, origin, mode)
+        if (typeof order === 'string') {
+          skip(order)
           continue
         }
-        const { price, limit, entryMinute, depth } = fill
-        if (
-          (long ? price - stop : stop - price) * 10000 <
-            v59XenonTradeAnchoredEntryPolicy.minimumEffectiveStopDistanceBps * price ||
-          (long ? price >= signal.target : price <= signal.target)
-        ) {
-          skip('invalid-bracket')
-          continue
-        }
-        const collateral = limit * (long ? 1 : portfolioShortCollateralBps / 10000)
+        const { limit, pendingPrice } = order
+        const collateral = pendingPrice * (long ? 1 : portfolioShortCollateralBps / 10000)
         const requested = Math.floor(
-          Math.min(notionalUsd / limit, buyingPower / collateral, availableRisk / Math.abs(limit - stopLimit)),
+          Math.min(notionalUsd / pendingPrice, cash / collateral, riskLeft / Math.abs(limit - stopLimit)),
         )
-        const shares = Math.min(requested, depth)
-        if (shares < 1) {
+        if (requested < 1) {
           skip('funding')
           continue
         }
@@ -325,7 +336,7 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
             symbol,
             side,
             plannedQuantityAtoms: BigInt(requested) * quantityScale,
-            plannedNotionalMicros: usdToMicros(requested * limit),
+            plannedNotionalMicros: usdToMicros(requested * pendingPrice),
             prior1mVolumeShares: BigInt(Math.floor(plan.tape.get(symbol)!.get(minute)!.volume)),
             displayedBidQuantityAtoms: BigInt(Math.floor(plan.book.get(minute + '/' + symbol)![3][4])) * quantityScale,
             tightFreshQuoteConfirmed: true,
@@ -335,6 +346,43 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           skip('short-liquidity')
           continue
         }
+        pending.push({ signal, order, requested, cluster })
+        cash -= requested * collateral
+        riskLeft -= requested * Math.abs(limit - stopLimit)
+        reserved.set(cluster, count + 1)
+        if (mode !== 'bars' || schedule === 'one-per-window') break
+      }
+      for (const { signal, order, requested, cluster } of pending) {
+        const { symbol, side, stop, stopLimit } = signal
+        const long = side === 'LONG'
+        const { limit } = order
+        const fill = cross(plan, signal, minute, order)
+        if (typeof fill === 'string') {
+          skip(fill)
+          continue
+        }
+        const { price, entryMinute, depth } = fill
+        const shares = Math.min(requested, depth)
+        if (shares < 1) {
+          skip('zero-depth')
+          continue
+        }
+        if (
+          (long ? price - stop : stop - price) * 10000 <
+            v59XenonTradeAnchoredEntryPolicy.minimumEffectiveStopDistanceBps * price ||
+          (long ? price >= signal.target : price <= signal.target)
+        ) {
+          // An order that crossed outside its usable bracket cannot be treated as a free rejection.
+          skip('unpriced')
+          incomplete = true
+          break
+        }
+        const funded = shares * price * (long ? 1 : portfolioShortCollateralBps / 10000)
+        if (funded > buyingPower) {
+          skip('insufficient-collateral')
+          incomplete = true
+          break
+        }
         const exit = mark(plan, signal, entryMinute, fill.unwind, mode)
         if (exit === null) {
           skip('unpriced')
@@ -343,8 +391,8 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
         }
         if (exit.stopped) stoppedSides.add(symbol + side)
         filled.add(symbol)
-        clusters.set(cluster, count + 1)
-        buyingPower -= shares * collateral
+        clusters.set(cluster, (clusters.get(cluster) ?? 0) + 1)
+        buyingPower -= funded
         availableRisk -= shares * Math.abs(limit - stopLimit)
         lastExit = Math.max(lastExit, exit.exitMinute)
         firstExit = Math.min(firstExit, exit.exitMinute)
@@ -369,9 +417,8 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           gross: pnl,
           atr10Bps: signal.atr10Bps,
         })
-        if (mode !== 'bars' || schedule === 'one-per-window') break
       }
-      if (incomplete || filled.size === signals.length || (schedule === 'one-per-window' && filled.size > 0)) break
+      if (incomplete || filled.size === signals.length || (schedule === 'one-per-window' && pending.length > 0)) break
     }
     if (incomplete) break
   }
