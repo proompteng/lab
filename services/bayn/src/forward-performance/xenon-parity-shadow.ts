@@ -10,6 +10,11 @@ import {
 } from '../jev/exit-economics'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
+import {
+  defaultV59RollingOpportunityGatePolicy,
+  evaluateV59RollingOpportunityGate,
+  type V59RollingOpportunityGatePolicy,
+} from '../jev/v59-rolling-opportunity-gate'
 import { quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
@@ -650,6 +655,13 @@ interface TrajectoryParams {
   readonly admitEnterOrder?: (order: XenonPlannedEnterOrder, signalMinute: number) => AdmissionDecision
   readonly causalNextOpenMaxHold?: boolean
   readonly winnerHoldExtension?: boolean
+  readonly rollingOpportunityGatePolicy?: V59RollingOpportunityGatePolicy
+}
+
+interface RollingGateTrajectoryStats {
+  readonly blockedWindows: number
+  readonly blockedCandidates: number
+  readonly blockedByReason: Readonly<Record<string, number>>
 }
 
 interface TrajectoryResult {
@@ -657,6 +669,7 @@ interface TrajectoryResult {
   readonly coverageGaps: readonly string[]
   readonly netPnlMicros: bigint
   readonly extendedLegCount: number
+  readonly rollingGateStats?: RollingGateTrajectoryStats
 }
 
 const validateParityInputs = (
@@ -687,12 +700,17 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     admitEnterOrder,
     causalNextOpenMaxHold = false,
     winnerHoldExtension = false,
+    rollingOpportunityGatePolicy,
   } = params
   const useCausalNextOpenMaxHold = causalNextOpenMaxHold || winnerHoldExtension
   const policy = defaultXenonIntradayCorePolicy
   const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
   const p2LatestEntryExclusive = flattenMinute - rollingXenonSchedule.minimumMinutesBeforeFlatten
+  let completedP2Baskets = 0
+  let blockedWindows = 0
+  let blockedCandidates = 0
+  const blockedByReason = new Map<string, number>()
 
   const planner = new XenonIntradayCorePlanner(policy)
   planner.importHistory(input.priorHistory)
@@ -991,7 +1009,29 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       ...(val150 === undefined ? {} : { val150 }),
     })
 
-    for (const order of orders) {
+    let effectiveOrders = orders
+    if (isRollingMinute && rollingOpportunityGatePolicy !== undefined) {
+      const p2EnterOrders = orders.filter(
+        (order): order is XenonPlannedEnterOrder => order.action === 'ENTER' && order.tag.startsWith('P2_MID'),
+      )
+      if (p2EnterOrders.length > 0 && openPositions.size === 0 && pendingEntries.length === 0) {
+        const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
+        const gateDecision = evaluateV59RollingOpportunityGate(
+          { completedP2Baskets, rqBps, benchmarkAtr10Bps: rqBenchmarkAtr10Bps },
+          rollingOpportunityGatePolicy,
+        )
+        if (!gateDecision.admitted) {
+          blockedWindows += 1
+          blockedCandidates += p2EnterOrders.length
+          const reasonKey = gateDecision.reason ?? 'UNKNOWN'
+          blockedByReason.set(reasonKey, (blockedByReason.get(reasonKey) ?? 0) + 1)
+          effectiveOrders = orders.filter((order) => !(order.action === 'ENTER' && order.tag.startsWith('P2_MID')))
+        }
+      }
+    }
+
+    let enteredP2ThisMinute = false
+    for (const order of effectiveOrders) {
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
         if (active === undefined || active.pendingMaxHoldExit) continue
@@ -1070,6 +1110,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
               entryMinute: decision.entryMinute,
               signalPriceMicros,
             })
+            if (order.tag.startsWith('P2_MID')) enteredP2ThisMinute = true
           }
           continue
         }
@@ -1108,6 +1149,10 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         pendingMaxHoldExit: false,
         pendingExitBenchmarkMicros: null,
       })
+      if (order.tag.startsWith('P2_MID')) enteredP2ThisMinute = true
+    }
+    if (enteredP2ThisMinute) {
+      completedP2Baskets += 1
     }
   }
 
@@ -1140,6 +1185,17 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     coverageGaps: [...new Set(coverageGaps)].sort(),
     netPnlMicros,
     extendedLegCount,
+    ...(rollingOpportunityGatePolicy !== undefined
+      ? {
+          rollingGateStats: {
+            blockedWindows,
+            blockedCandidates,
+            blockedByReason: Object.fromEntries(
+              [...blockedByReason.entries()].toSorted(([a], [b]) => compareCodePoint(a, b)),
+            ),
+          },
+        }
+      : {}),
   })
 }
 
@@ -1660,7 +1716,17 @@ export const compareXenonSchedules = (input: XenonParityInput) =>
       rollingEntries: true,
       sessionDateForRegulatoryFees,
     })
+    const gatedRollingPath = yield* runXenonCausalTrajectory({
+      input,
+      symbols,
+      equityUsd,
+      feeBpsPerSide,
+      rollingEntries: true,
+      sessionDateForRegulatoryFees,
+      rollingOpportunityGatePolicy: defaultV59RollingOpportunityGatePolicy,
+    })
     const incomplete = rollingPath.coverageGaps.length > 0
+    const gatedIncomplete = gatedRollingPath.coverageGaps.length > 0
     const rolling = {
       variant: 'rolling' as const,
       grantsLiveCapitalAuthority: false as const,
@@ -1674,11 +1740,42 @@ export const compareXenonSchedules = (input: XenonParityInput) =>
       theoreticalLegCount: rollingPath.legs.length,
       theoreticalNetPnlMicros: incomplete ? null : rollingPath.netPnlMicros.toString(),
     }
+    const gatedRolling = {
+      variant: 'gated_rolling' as const,
+      grantsLiveCapitalAuthority: false as const,
+      policy: defaultV59RollingOpportunityGatePolicy,
+      status: gatedIncomplete
+        ? ('INCOMPLETE' as const)
+        : gatedRollingPath.legs.length === 0
+          ? ('NO_FILLS' as const)
+          : ('MEASURED' as const),
+      coverageGaps: gatedRollingPath.coverageGaps,
+      theoreticalLegs: gatedRollingPath.legs,
+      theoreticalLegCount: gatedRollingPath.legs.length,
+      theoreticalNetPnlMicros: gatedIncomplete ? null : gatedRollingPath.netPnlMicros.toString(),
+      blockedWindows: gatedRollingPath.rollingGateStats?.blockedWindows ?? 0,
+      blockedCandidates: gatedRollingPath.rollingGateStats?.blockedCandidates ?? 0,
+      blockedByReason: gatedRollingPath.rollingGateStats?.blockedByReason ?? {},
+    }
+    const scheduledIncomplete = scheduledMarket.coverageGaps.length > 0
     const netDeltaMicros =
-      scheduledMarket.coverageGaps.length > 0 || incomplete
+      scheduledIncomplete || incomplete ? null : (rollingPath.netPnlMicros - scheduledMarket.netPnlMicros).toString()
+    const gatedRollingVsRollingDeltaMicros =
+      gatedIncomplete || incomplete ? null : (gatedRollingPath.netPnlMicros - rollingPath.netPnlMicros).toString()
+    const gatedRollingVsScheduledDeltaMicros =
+      gatedIncomplete || scheduledIncomplete
         ? null
-        : (rollingPath.netPnlMicros - scheduledMarket.netPnlMicros).toString()
-    return { scheduled, comparison: { rolling, netDeltaMicros } }
+        : (gatedRollingPath.netPnlMicros - scheduledMarket.netPnlMicros).toString()
+    return {
+      scheduled,
+      comparison: {
+        rolling,
+        netDeltaMicros,
+        gatedRolling,
+        gatedRollingVsRollingDeltaMicros,
+        gatedRollingVsScheduledDeltaMicros,
+      },
+    }
   })
 
 export type XenonScheduleComparison = Result.Result.Success<ReturnType<typeof compareXenonSchedules>>['comparison']
