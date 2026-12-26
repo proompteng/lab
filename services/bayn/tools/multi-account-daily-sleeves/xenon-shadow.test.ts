@@ -469,6 +469,19 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(result.scorecard.blockingReasons.join(' ')).toContain('Unverified decisions: 1')
       expect(result.scorecard.registeredSessions).toBe(0)
       expect(result.xenonShadowDay?.parity.status).toBe('ok')
+      const measured = result.xenonShadowDay!.parity
+      if (measured.status !== 'ok') throw new Error('Missing parity')
+      expect(measured.challenger.protocolSchemaVersion).toBe('bayn.jev.protocol.v58')
+      if (strategyProtocol === morning) expect(measured.scheduleComparison).toBeNull()
+      else {
+        expect(measured.scheduleComparison?.rolling.variant).toBe('rolling')
+        expect(measured.scheduleComparison?.netDeltaMicros).toEqual(
+          (
+            BigInt(measured.scheduleComparison!.rolling.theoreticalNetPnlMicros!) -
+            BigInt(measured.parity.theoreticalNetPnlMicros)
+          ).toString(),
+        )
+      }
     }
   })
 
