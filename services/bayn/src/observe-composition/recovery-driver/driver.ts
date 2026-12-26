@@ -3,7 +3,12 @@ import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
 import type { AutonomousCycleStartupInput } from '../../app'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
-import { CycleDecisionBuildError, CycleRunnerError, type CycleRunContext } from '../../cycle/runner/model'
+import {
+  CycleDecisionBuildError,
+  CycleRunnerError,
+  type CycleRunContext,
+  type CycleRunResult,
+} from '../../cycle/runner/model'
 import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { AuthorityGenerationStore } from '../../db/execution-store/contract'
 import { recover as recoverMutation } from '../../execution/coordinator'
@@ -264,7 +269,10 @@ export const makeRecoveryFirstCycleDriverEffect = (
           )
           return {
             result: deferPostMutationReconciliation(result),
-            nextDelayMs: recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
+            nextDelayMs:
+              result.brokerRefreshRequired === false
+                ? Math.max(1, Math.min(input.reconciliationIntervalMs, result.delayMs))
+                : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
         return { result }
@@ -371,7 +379,13 @@ export const makeRecoveryFirstCycleDriverEffect = (
         }).pipe(Effect.result)
         if (Result.isFailure(confirmation)) return yield* observeCycleFailure(confirmation.failure)
         if (confirmation.success.delayMs > 0) {
-          const result = deferPostMutationReconciliation(pending)
+          const result: CycleRunResult = {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            waitReason: 'MUTATION_RECOVERY_BACKOFF',
+            observedAt: pending.observedAt,
+            cycle: pending.cycle,
+          }
           const observation = yield* observeMutationPass(startup, {
             outcome: 'SUCCEEDED',
             observedAt: yield* currentUtcInstant,
@@ -432,6 +446,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
             DecisionReadinessReason.ArchiveWatermark,
             DecisionReadinessReason.LookbackWarmup,
             DecisionReadinessReason.SignalWindowObserved,
+            DecisionReadinessReason.DecisionPending,
           ].includes(result.readiness.reason) &&
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&

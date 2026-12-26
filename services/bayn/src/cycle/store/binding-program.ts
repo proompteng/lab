@@ -39,18 +39,38 @@ export const makeCycleBindingPrograms = (
         reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
           ? 'simulated_snapshot_references'
           : 'streaming_snapshot_references'
-      const inserted = yield* sql<{ snapshot_id: string }>`
-        INSERT INTO ${sql(table)} (
-          snapshot_id, schema_version, content_hash, observed_at, manifest
-        ) VALUES (
-          ${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
-          ${manifest.observedAt}::timestamptz, ${sql.json(manifest)}
+      const [match] = yield* sql<{ inserted: boolean; matches: boolean }>`
+        WITH candidate AS MATERIALIZED (
+          SELECT ${sql.json(manifest)}::jsonb AS manifest
+        ), inserted AS (
+          INSERT INTO ${sql(table)} (
+            snapshot_id, schema_version, content_hash, observed_at, manifest
+          )
+          SELECT
+            ${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
+            ${manifest.observedAt}::timestamptz, candidate.manifest
+          FROM candidate
+          ON CONFLICT (snapshot_id) DO NOTHING
+          RETURNING snapshot_id
         )
-        ON CONFLICT (snapshot_id) DO NOTHING
-        RETURNING snapshot_id
+        SELECT
+          EXISTS (SELECT 1 FROM inserted WHERE snapshot_id = ${manifest.snapshotId}) AS inserted,
+          EXISTS (
+            SELECT 1
+            FROM ${sql(table)} AS reference
+            CROSS JOIN candidate
+            WHERE reference.snapshot_id = ${manifest.snapshotId}
+              AND reference.schema_version = ${reference.schemaVersion}
+              AND reference.content_hash = ${manifest.contentHash}
+              AND reference.observed_at = ${manifest.observedAt}::timestamptz
+              AND reference.manifest = candidate.manifest
+          ) AS matches
       `
-      if (inserted.length === 1 && inserted[0]?.snapshot_id === manifest.snapshotId) return
-      const [match] = yield* sql<{ matches: boolean }>`
+      if (match?.inserted === true || match?.matches === true) return
+      // Under READ COMMITTED, ON CONFLICT DO NOTHING can wait for a concurrent insert to commit
+      // and return no row while the sibling SELECT still sees the pre-commit statement snapshot.
+      // Re-check with a fresh statement snapshot before rejecting as divergent.
+      const [recheck] = yield* sql<{ matches: boolean }>`
         SELECT EXISTS (
           SELECT 1
           FROM ${sql(table)} AS reference
@@ -58,10 +78,10 @@ export const makeCycleBindingPrograms = (
             AND reference.schema_version = ${reference.schemaVersion}
             AND reference.content_hash = ${manifest.contentHash}
             AND reference.observed_at = ${manifest.observedAt}::timestamptz
-            AND reference.manifest = ${sql.json(manifest)}
+            AND reference.manifest = ${sql.json(manifest)}::jsonb
         ) AS matches
       `
-      if (match?.matches !== true) {
+      if (recheck?.matches !== true) {
         return yield* failCycleStore(
           'bind-decision',
           'conflict',
