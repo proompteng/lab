@@ -15,7 +15,9 @@ from bayn_research.jev.jev_metalabel_calibration import MinuteBar
 from bayn_research.jev.rolling_xenon_economics import (
     ARM_NAMES,
     CURRENT_EQUITY_USD,
+    DEC24_SAME_WINDOW_GROSS_LOSS_USD,
     DEFAULT_EQUITY_USD,
+    GRACE_MINUTES_V59,
     HFT_ANCHOR_DELAY_MS,
     JOINT_OMISSION_CELLS,
     JOINT_OMISSION_CONTROLS,
@@ -799,35 +801,38 @@ def test_late_execution_delay_preserves_exit_clock_and_zero_lookahead() -> None:
     for arm in ("A2_ROLLING_CURRENT", "A0_RETIRE_OFF"):
         for inc_w1b in (True, False):
             for delay_m in (0, 1):
-                rb = replay_arm_1m(
-                    sessions,
-                    arm,
-                    include_opening=True,
-                    include_w1b=inc_w1b,
-                    single_order_per_decision=True,
-                    entry_delay_minutes=delay_m,
-                    equity_usd=CURRENT_EQUITY_USD,
-                )
-                rm = replay_arm_1m(
-                    mutated,
-                    arm,
-                    include_opening=True,
-                    include_w1b=inc_w1b,
-                    single_order_per_decision=True,
-                    entry_delay_minutes=delay_m,
-                    equity_usd=CURRENT_EQUITY_USD,
-                )
-                eb = [
-                    (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
-                    for t in rb.trades
-                    if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
-                ]
-                em = [
-                    (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
-                    for t in rm.trades
-                    if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
-                ]
-                assert eb == em, f"Lookahead detected: arm={arm} w1b={inc_w1b} delay={delay_m}"
+                for g_min in (0, GRACE_MINUTES_V59):
+                    rb = replay_arm_1m(
+                        sessions,
+                        arm,
+                        include_opening=True,
+                        include_w1b=inc_w1b,
+                        single_order_per_decision=True,
+                        grace_minutes=g_min,
+                        entry_delay_minutes=delay_m,
+                        equity_usd=CURRENT_EQUITY_USD,
+                    )
+                    rm = replay_arm_1m(
+                        mutated,
+                        arm,
+                        include_opening=True,
+                        include_w1b=inc_w1b,
+                        single_order_per_decision=True,
+                        grace_minutes=g_min,
+                        entry_delay_minutes=delay_m,
+                        equity_usd=CURRENT_EQUITY_USD,
+                    )
+                    eb = [
+                        (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
+                        for t in rb.trades
+                        if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
+                    ]
+                    em = [
+                        (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
+                        for t in rm.trades
+                        if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
+                    ]
+                    assert eb == em, f"Lookahead detected: arm={arm} w1b={inc_w1b} delay={delay_m} grace={g_min}"
 
     # HFT 60s latency fills at entry_minute == sig_minute + 2 with zero pre-fill stop lookahead.
     s1 = _make_synthetic_sessions(n_days=1)
@@ -949,6 +954,10 @@ def test_joint_omission_controls_survival_and_determinism() -> None:
     }
     fake_panel = {
         "regimes": {
+            "v59_seq_grace_delay_0m": fake_reg,
+            "v59_seq_grace_delay_1m": fake_reg,
+            "v59_seq_grace_hft_20s": fake_reg,
+            "v59_seq_grace_hft_45s": fake_reg,
             "single_delay_0m": fake_reg,
             "single_delay_1m": fake_reg,
             "single_hft_20s": fake_reg,
@@ -965,8 +974,135 @@ def test_joint_omission_controls_survival_and_determinism() -> None:
             "CHRON_TEST_HFT_5S_2026",
         )
     }
+    assert "v59_seq_grace_delay_0m" in p1["regimes"]
+    assert set(p1["losoExcludingSymbolV59SeqGrace"].keys()) == {"NVDA", "SMH", "INTC", "AVGO", "QQQ"}
     surv = evaluate_joint_omission_survival(fake_panels)
     assert surv["survivingStandalonePolicies"] == []
     assert surv["verdict"] == "NO_POLICY_SURVIVES"
+    assert "actualBehaviorV59SeqGrace" in surv
+    assert "singleOrderControlProxy" in surv
     for cell in JOINT_OMISSION_CELLS:
         assert surv["perPolicyGates"][cell]["zero_incomplete_sessions"] is False
+
+
+def test_v59_sequential_grace_three_leg_rolling_overlap_and_anti_chase() -> None:
+    """Actual v59 graceMinutes=2 admits 3 overlapping Rolling legs across m=45,46,47, distinct from single-order."""
+    sessions = _make_synthetic_sessions(n_days=1)
+    sess = sessions[0]
+
+    # Validation guards.
+    with pytest.raises(ValueError, match="grace_minutes"):
+        replay_arm_1m(sessions, "A0_RETIRE_OFF", single_order_per_decision=True, grace_minutes=-1)
+    with pytest.raises(ValueError, match="grace_anti_chase_max_drift_bps"):
+        replay_arm_1m(
+            sessions,
+            "A0_RETIRE_OFF",
+            single_order_per_decision=True,
+            grace_minutes=2,
+            grace_anti_chase_max_drift_bps=-1.0,
+        )
+    with pytest.raises(ValueError, match="requires single_order_per_decision=True"):
+        replay_arm_1m(sessions, "A0_RETIRE_OFF", single_order_per_decision=False, grace_minutes=2)
+
+    # Craft a clean session with strong positive QQQ 30m move at m=45 and a controlled adverse drop after m=48.
+    def _build_session(*, jump_m46_sym: str | None = None, shock_after_fill: bool = False) -> list[XenonSessionData]:
+        bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
+        for si, sym in enumerate(XENON_CANDIDATE_SYMBOLS):
+            base = 100.0 + si * 5.0
+            bmap: dict[int, MinuteBar] = {}
+            for m in range(390):
+                if m <= 15:
+                    px = base
+                elif m <= 45:
+                    # Strong +60bp QQQ climb from m=15..45 triggers LONG Rolling basket (NVDA, INTC, QQQ).
+                    px = base * (1.0 + 0.0002 * (m - 15))
+                elif m in (46, 47) and sym == jump_m46_sym:
+                    # +40bp adverse drift vs m=45 close trips the 25bp grace anti-chase cap across m=46,47.
+                    px = base * 1.006 * 1.004
+                elif shock_after_fill and m == 100:
+                    # -100bp drop across all 3 overlapping legs (~-$900 combined gross loss < -$567.89).
+                    px = base * 1.006 * 0.990
+                elif shock_after_fill and m > 100:
+                    px = base * 1.006 * 0.990
+                else:
+                    px = base * 1.006
+                bmap[m] = MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, volume=50_000.0, vwap=px)
+            bars_by_sym[sym] = bmap
+        return [XenonSessionData(date=sess.date, total_minutes=390, bars_by_sym=bars_by_sym)]
+
+    clean = _build_session()
+    grace_out = replay_arm_1m(
+        clean,
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=GRACE_MINUTES_V59,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    proxy_out = replay_arm_1m(
+        clean,
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=0,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+
+    m45_grace = [t for t in grace_out.trades if t.originating_minute == 45 and t.sleeve == "P2_ROLLING"]
+    assert len(m45_grace) == 3
+    assert sorted(t.signal_minute for t in m45_grace) == [45, 46, 47]
+    assert sorted(t.entry_minute for t in m45_grace) == [46, 47, 48]
+    assert all(t.exit_minute <= 195 for t in m45_grace)
+    assert grace_out.max_coexisting_positions == 3
+    assert grace_out.rolling_three_leg_windows >= 1
+    assert grace_out.rolling_multi_leg_windows >= 1
+
+    # Single-order proxy MUST stay strictly 1 leg per window.
+    assert proxy_out.rolling_max_window_legs == 1
+    assert proxy_out.rolling_multi_leg_windows == 0
+    assert proxy_out.rolling_three_leg_windows == 0
+
+    # Adverse 40bp drift at m=46 trips 25bp grace anti-chase cap on the 2nd leg (INTC).
+    second_sym = sorted(m45_grace, key=lambda x: x.signal_minute)[1].symbol
+    chased = _build_session(jump_m46_sym=second_sym)
+    chase_out = replay_arm_1m(
+        chased,
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=GRACE_MINUTES_V59,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    assert chase_out.rejections.get("grace-anti-chase", 0) >= 1
+    assert chase_out.rolling_grace_anti_chase_rejections >= 1
+    assert not any(t.symbol == second_sym and t.originating_minute == 45 for t in chase_out.trades)
+
+    # Combined 3-leg adverse shock crosses Dec 24 -$567.89 same-window threshold.
+    shocked = _build_session(shock_after_fill=True)
+    shock_out = replay_arm_1m(
+        shocked,
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=GRACE_MINUTES_V59,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    assert shock_out.rolling_worst_window_gross_usd <= DEC24_SAME_WINDOW_GROSS_LOSS_USD
+    assert shock_out.rolling_windows_le_dec24_loss >= 1
+
+    # Opening F3 under graceMinutes=2 must fill 1 hedged pair (m=1,2) and NOT start pair 2 on lastTick (m=3).
+    f3_sess = _make_slot_reuse_session()
+    f3_out = replay_arm_1m(
+        f3_sess,
+        "A0_RETIRE_OFF",
+        include_opening=True,
+        include_w1b=False,
+        single_order_per_decision=True,
+        grace_minutes=GRACE_MINUTES_V59,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    f3_trades = [t for t in f3_out.trades if t.tag.startswith("F3_W1A_")]
+    assert len(f3_trades) == 2
+    assert {t.side for t in f3_trades} == {"LONG", "SHORT"}
+    assert sorted(t.signal_minute for t in f3_trades) == [1, 2]
+    assert all(t.originating_minute == 1 for t in f3_trades)
