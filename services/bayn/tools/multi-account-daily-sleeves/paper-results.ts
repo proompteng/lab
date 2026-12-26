@@ -199,11 +199,17 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         analyzedSession,
         episodes,
         options?.xenonMarket ?? (defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<unknown>),
+        daily.strategyProtocol,
       )
     : null
   const shadowChallengers = [
     ...(receipts.shadowChallengers ?? []),
-    ...(xenonParity?.status === 'ok' ? [xenonParity.challenger] : []),
+    ...(xenonParity?.status === 'ok'
+      ? [
+          xenonParity.challenger,
+          ...(xenonParity.v59ApprovedChallenger !== undefined ? [xenonParity.v59ApprovedChallenger] : []),
+        ]
+      : []),
   ]
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
