@@ -479,7 +479,6 @@ spec:
           - nix/images/jangar.nix
           - nix/images/openai-codex-cli.nix
           - argocd/applications/jangar
-          - argocd/bootstrap/jangar
     - image:
         repoURL: registry.ide-newton.ts.net/lab/jangar
         imageSelectionStrategy: NewestBuild
@@ -773,7 +772,6 @@ spec:
           - third_party/buzz
           - .github/workflows/buzz-relay-build-push.yml
           - argocd/applications/buzz
-          - argocd/bootstrap/buzz
     - image:
         repoURL: registry.ide-newton.ts.net/lab/buzz
         imageSelectionStrategy: NewestBuild

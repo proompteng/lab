@@ -729,7 +729,6 @@ test('Jangar CI selects runtime and dependency changes without taking Agents or 
     'packages/temporal-bun-sdk/src/index.ts',
     'packages/design/package.json',
     'argocd/applications/jangar/deployment.yaml',
-    'argocd/bootstrap/jangar/kustomization.yaml',
     '.github/workflows/jangar-ci.yml',
   ]) {
     expect(selectAffectedInputs([...unrelated, file], configured, lock, lock).jangar, file).toBe(true)
