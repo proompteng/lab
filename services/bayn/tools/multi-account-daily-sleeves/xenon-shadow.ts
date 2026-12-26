@@ -19,6 +19,8 @@ import {
 } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   simulateXenonParityShadow,
+  compareXenonSchedules,
+  type XenonScheduleComparison,
   xenonParityToShadowChallengerReceipt,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
@@ -36,7 +38,7 @@ import type {
   analyzeProfitability,
   ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, rollingXenonProgram, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 type AnalyzedAuditSession = ReturnType<typeof analyzeProfitability>['sessions'][number]
 import {
@@ -103,6 +105,7 @@ export const xenonShadowCompoundingConfig: ShadowAdvisorConfig = {
 export type XenonParityMeasurement =
   | {
       readonly status: 'ok'
+      readonly scheduleComparison: XenonScheduleComparison | null
       readonly parity: XenonParityShadowReceipt
       readonly challenger: XenonShadowChallengerReceipt
     }
@@ -388,6 +391,7 @@ export const measureXenonParity = <E, R>(
   session: AuditSession,
   analyzed: AnalyzedAuditSession,
   episodes: readonly ClosedEpisode[],
+  strategyProtocol: string | null | undefined,
   readers: XenonParityMarketReaders<E, R> = defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<
     E,
     R
@@ -416,7 +420,7 @@ export const measureXenonParity = <E, R>(
     for (const [symbol, series] of Object.entries(barsResult.success)) {
       if (series !== undefined) minuteBarsBySymbol[symbol] = series
     }
-    const parityResult = simulateXenonParityShadow({
+    const input = {
       sessionDate: session.date,
       totalMinutes: day.minutes,
       openingEquityMicros: session.openingEquityMicros,
@@ -426,17 +430,22 @@ export const measureXenonParity = <E, R>(
       feeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
       liveLegs: extractXenonLiveLegs(analyzed, episodes),
       liveSkips: extractXenonLiveSkips(analyzed),
-    })
-    if (Result.isFailure(parityResult)) {
+    }
+    const parityResult =
+      rollingXenonProgram(strategyProtocol ?? null) === undefined
+        ? Result.map(simulateXenonParityShadow(input), (scheduled) => ({ scheduled, comparison: null }))
+        : compareXenonSchedules(input)
+    if (parityResult._tag === 'Failure') {
       return { status: 'unavailable' as const, reason: parityResult.failure.message }
     }
-    const challengerResult = xenonParityToShadowChallengerReceipt(parityResult.success)
+    const challengerResult = xenonParityToShadowChallengerReceipt(parityResult.success.scheduled)
     if (Result.isFailure(challengerResult)) {
       return { status: 'unavailable' as const, reason: challengerResult.failure.message }
     }
     return {
       status: 'ok' as const,
-      parity: parityResult.success,
+      parity: parityResult.success.scheduled,
+      scheduleComparison: parityResult.success.comparison,
       challenger: challengerResult.success,
     }
   })

@@ -39,14 +39,67 @@ type OpeningLegResult =
       readonly gapFills: readonly [FeeInput, FeeInput] | null
     }
 
+const isValidBar = (bar: OpeningBar): boolean =>
+  Number.isFinite(bar.open) &&
+  Number.isFinite(bar.high) &&
+  Number.isFinite(bar.low) &&
+  Number.isFinite(bar.close) &&
+  Number.isFinite(bar.volume) &&
+  bar.volume > 0 &&
+  bar.low > 0 &&
+  bar.low <= Math.min(bar.open, bar.close) &&
+  bar.high >= Math.max(bar.open, bar.close)
+
+const indexBars = (symbol: string, bars: readonly OpeningBar[]) => {
+  const minutes = new Map<number, OpeningBar | null>()
+  for (const bar of bars) {
+    if (bar.symbol === symbol) minutes.set(bar.minute, minutes.has(bar.minute) ? null : bar)
+  }
+  return minutes
+}
+
+type ExcursionOutcome = 'FAVORABLE_FIRST' | 'STOP_FIRST' | 'AMBIGUOUS' | 'NEITHER' | 'UNOBSERVED'
+
+// This measures the chart question on a fixed window, even for rejected legs.
+// The emerald reference is independent of the broker's take-profit order.
+export function openingExcursion30m(
+  order: XenonPlannedEnterOrder,
+  favorablePrice: number,
+  bars: readonly OpeningBar[],
+): ExcursionOutcome {
+  const minutes = indexBars(order.symbol, bars)
+  const stop = Number(order.bracketMicros.stopPriceMicros) / 1e6
+  const long = order.side === 'LONG'
+  if (
+    !Number.isFinite(stop) ||
+    stop <= 0 ||
+    !Number.isFinite(favorablePrice) ||
+    favorablePrice <= 0 ||
+    (long ? favorablePrice <= stop : favorablePrice >= stop)
+  )
+    return 'UNOBSERVED'
+  for (let i = firstFullMinuteAfterDecision; i < firstFullMinuteAfterDecision + 30; i++) {
+    const bar = minutes.get(i)
+    if (bar === undefined || bar === null || !isValidBar(bar)) return 'UNOBSERVED'
+    if (long ? bar.open >= favorablePrice : bar.open <= favorablePrice) return 'FAVORABLE_FIRST'
+    if (long ? bar.open <= stop : bar.open >= stop) return 'STOP_FIRST'
+    const favorable = long ? bar.high >= favorablePrice : bar.low <= favorablePrice
+    const stopped = long ? bar.low <= stop : bar.high >= stop
+    if (favorable && stopped) return 'AMBIGUOUS'
+    if (favorable) return 'FAVORABLE_FIRST'
+    if (stopped) return 'STOP_FIRST'
+  }
+  return 'NEITHER'
+}
+
 const evaluateOpeningLeg = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[]): OpeningLegResult => {
   const entryMinute = firstFullMinuteAfterDecision
   const { symbol, bracketMicros } = order
-  const minutes = new Map(bars.filter((bar) => bar.symbol === symbol).map((bar) => [bar.minute, bar]))
-  const entry = minutes.get(entryMinute)?.open
-  if (entry === undefined || !(entry > 0)) {
-    return { ok: false, reason: 'MISSING_ENTRY_BAR', gapFills: null }
-  }
+  const minutes = indexBars(symbol, bars)
+  const first = minutes.get(entryMinute)
+  if (first === undefined) return { ok: false, reason: 'MISSING_ENTRY_BAR', gapFills: null }
+  if (first === null || !isValidBar(first)) return { ok: false, reason: 'INVALID_BAR', gapFills: null }
+  const entry = first.open
   const long = order.side === 'LONG'
   const stop = Number(bracketMicros.stopPriceMicros) / 1e6
   const limit = Number(bracketMicros.stopLimitPriceMicros) / 1e6
@@ -63,12 +116,7 @@ const evaluateOpeningLeg = (order: XenonPlannedEnterOrder, bars: readonly Openin
   for (let minute = entryMinute; minute <= horizon; minute++) {
     const bar = minutes.get(minute)
     if (bar === undefined) return { ok: false, reason: 'MISSING_BAR', gapFills: null }
-    if (!(bar.volume > 0 && bar.low > 0 && Number.isFinite(bar.high))) {
-      return { ok: false, reason: 'INVALID_BAR', gapFills: null }
-    }
-    if (!(bar.low <= Math.min(bar.open, bar.close) && bar.high >= Math.max(bar.open, bar.close))) {
-      return { ok: false, reason: 'INVALID_BAR', gapFills: null }
-    }
+    if (bar === null || !isValidBar(bar)) return { ok: false, reason: 'INVALID_BAR', gapFills: null }
     const stopped = long ? bar.low <= stop : bar.high >= stop
     if (!stopped && minute < horizon) continue
     if (stopped && (long ? bar.open < limit : bar.open > limit)) {
@@ -280,16 +328,16 @@ export function openingBasketStress(
   if (orders.length === 0) return null
   const fills: FeeInput[] = []
   const directional: FeeInput[] = []
-  let plannedNetUsd = 0
+  let filledNetUsd = 0
   let directionalNetUsd = 0
   for (const order of orders) {
-    const leg = openingLeg(order, bars)
-    if (leg === null) return null
-    const signed = order.side === 'LONG' ? order.notionalUsd : -order.notionalUsd
-    plannedNetUsd += signed
-    fills.push(...leg)
+    const leg = evaluateOpeningLeg(order, bars)
+    if (!leg.ok) return null
+    const signed = order.side === 'LONG' ? leg.entryUsd : -leg.entryUsd
+    filledNetUsd += signed
+    fills.push(...leg.fills)
     if (order.tag !== 'F1_MEGA_HEDGE') {
-      directional.push(...leg)
+      directional.push(...leg.fills)
       directionalNetUsd += signed
     }
   }
@@ -300,7 +348,7 @@ export function openingBasketStress(
         ? null
         : {
             netExposureBeforeUsd: Math.abs(directionalNetUsd),
-            netExposureAfterUsd: Math.abs(plannedNetUsd),
+            netExposureAfterUsd: Math.abs(filledNetUsd),
             directionalOnlyMarkUsd: afterCosts(directional, sessionDate, 3),
           },
   }
