@@ -21,6 +21,7 @@ from bayn_research.jev.compound_stack_w2 import (
     evaluate_flow_exhaustion_gate,
     filter_v54_proposals,
     load_1m_quote_spreads,
+    load_jev_request_counts_by_date,
     load_sip_1m_bars,
     passes_v54_structural,
     precompute_causal_breadth,
@@ -1072,3 +1073,147 @@ def test_load_1m_quote_spreads_and_sip_1m_bars(tmp_path: Path) -> None:
     r_wide = replay_compound_portfolio({day: [p_wide]}, [day], bars, lambda *_: 1.0, cfg, entry_gate_fn=spread_gate)
     assert r_tight.replay.trade_count == 1
     assert r_wide.replay.trade_count == 0
+
+
+def test_request_cost_requires_explicit_counts_and_distinguishes_unknown_from_zero() -> None:
+    active_day = "2026-11-10"
+    idle_day = "2026-11-11"
+    p_long = _proposal(
+        proposal_id="lg", session_date=active_day, direction=1, entry_proxy=100.0, stop_price=99.0, target_price=101.0
+    )
+    bars = {("NVDA", active_day): _flat_bars(100.0)}
+    cfg_cost = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        max_symbol_usd_override=36_000.0,
+        request_cost_usd=0.001,
+    )
+    cfg_zero_cost = replace(cfg_cost, request_cost_usd=0.0)
+
+    # Disabled request cost allows absent request_counts_by_date.
+    r_disabled = replay_compound_portfolio(
+        {active_day: [p_long]}, [active_day, idle_day], bars, lambda *_: 1.0, cfg_zero_cost
+    )
+    assert r_disabled.replay.idle_days == 1
+
+    # Positive request_cost_usd fails closed on None, empty dict, missing idle key, or explicit None.
+    with pytest.raises(ValueError, match="request_counts_by_date is required"):
+        replay_compound_portfolio({active_day: [p_long]}, [active_day, idle_day], bars, lambda *_: 1.0, cfg_cost)
+    with pytest.raises(ValueError, match=active_day):
+        replay_compound_portfolio(
+            {active_day: [p_long]}, [active_day, idle_day], bars, lambda *_: 1.0, cfg_cost, request_counts_by_date={}
+        )
+    with pytest.raises(ValueError, match=idle_day):
+        replay_compound_portfolio(
+            {active_day: [p_long]},
+            [active_day, idle_day],
+            bars,
+            lambda *_: 1.0,
+            cfg_cost,
+            request_counts_by_date={active_day: 100},
+        )
+    with pytest.raises(ValueError, match=idle_day):
+        replay_compound_portfolio(
+            {active_day: [p_long]},
+            [active_day, idle_day],
+            bars,
+            lambda *_: 1.0,
+            cfg_cost,
+            request_counts_by_date={active_day: 100, idle_day: None},
+        )
+
+    # Negative, bool, and non-int counts fail closed.
+    for bad_count in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="non-negative int"):
+            replay_compound_portfolio(
+                {active_day: [p_long]},
+                [active_day, idle_day],
+                bars,
+                lambda *_: 1.0,
+                cfg_cost,
+                request_counts_by_date={active_day: bad_count, idle_day: 0},  # type: ignore[dict-item]
+            )
+
+    # Certified zero on idle day succeeds cleanly with $0.00 request charge; active day charged $0.10.
+    r_cert_zero = replay_compound_portfolio(
+        {active_day: [p_long]},
+        [active_day, idle_day],
+        bars,
+        lambda *_: 1.0,
+        cfg_cost,
+        request_counts_by_date={active_day: 100, idle_day: 0},
+    )
+    assert r_cert_zero.replay.daily_pnl[idle_day] == pytest.approx(0.0)
+    assert r_cert_zero.replay.idle_days == 1
+    assert r_disabled.replay.total_pnl_usd - r_cert_zero.replay.total_pnl_usd == pytest.approx(0.10, abs=1e-6)
+
+    # Positive requests on idle day deduct expense while keeping idle_days == 1.
+    r_idle_req = replay_compound_portfolio(
+        {active_day: [p_long]},
+        [active_day, idle_day],
+        bars,
+        lambda *_: 1.0,
+        cfg_cost,
+        request_counts_by_date={active_day: 100, idle_day: 50},
+    )
+    assert r_idle_req.replay.daily_pnl[idle_day] == pytest.approx(-0.05)
+    assert r_idle_req.replay.idle_days == 1
+    assert r_disabled.replay.total_pnl_usd - r_idle_req.replay.total_pnl_usd == pytest.approx(0.15, abs=1e-6)
+
+    # Non-finite float knobs must fail closed in CompoundReplayConfig.
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="borrow and request costs"):
+            CompoundReplayConfig(borrow_bps_per_short_entry=bad_float)
+        with pytest.raises(ValueError, match="borrow and request costs"):
+            CompoundReplayConfig(request_cost_usd=bad_float)
+        with pytest.raises(ValueError, match="max_symbol_usd_override"):
+            CompoundReplayConfig(max_symbol_usd_override=bad_float)
+        with pytest.raises(ValueError, match="early_inflection_setup_noul_ceiling"):
+            CompoundReplayConfig(early_inflection_setup_noul_ceiling=bad_float)
+
+
+def test_load_jev_request_counts_by_date_unique_and_calendar_semantics(tmp_path: Path) -> None:
+    receipts_path = tmp_path / "jev_completed_receipts.tsv.gz"
+    two_props = json.dumps([{"proposalId": "p1"}, {"proposalId": "p2"}])
+    with gzip.open(receipts_path, "wt", encoding="utf-8") as fh:
+        fh.write("request_id\tsymbol\tobserved_at\tjev_status\tjev_completed_at\tproposals_json\n")
+        # Multi-proposal receipt on EST day 2026-11-10 -> counts as 1 unique request_id.
+        fh.write(f"req-1\tNVDA\t2026-11-10T14:44:00Z\tRECEIVED\t2026-11-10T14:44:10Z\t{two_props}\n")
+        # Duplicate request_id row on same date -> still 1.
+        fh.write(f"req-1\tNVDA\t2026-11-10T14:44:00Z\tRECEIVED\t2026-11-10T14:44:10Z\t{two_props}\n")
+        # Second unique request_id on same date -> total 2.
+        fh.write("req-2\tAMD\t2026-11-10T15:00:00Z\tRECEIVED\t2026-11-10T15:00:05Z\t[]\n")
+        # UTC date rollover: 2026-11-11T00:30:00Z is 2026-11-10 19:30 EST -> belongs to 2026-11-10!
+        fh.write("req-3\tAAPL\t2026-11-11T00:30:00Z\tRECEIVED\t2026-11-11T00:30:02Z\t[]\n")
+        # FAILED and NOT_DISPATCHED (empty jev_completed_at) -> excluded by default, use observed_at when requested.
+        fh.write("req-fail\tNVDA\t2026-11-10T16:00:00Z\tFAILED\t\t[]\n")
+        fh.write("req-nd\tNVDA\t2026-11-10T16:05:00Z\tNOT_DISPATCHED\t\t[]\n")
+        # Crypto excluded by default.
+        fh.write("req-btc\tBTC/USD\t2026-11-10T16:10:00Z\tRECEIVED\t2026-11-10T16:10:01Z\t[]\n")
+        # Unconditional META < 2022-06-09 mask; 2022-06-09 is EDT.
+        fh.write("req-meta-masked\tMETA\t2022-06-08T14:30:00Z\tRECEIVED\t2022-06-08T14:30:01Z\t[]\n")
+        fh.write("req-meta-ok\tMETA\t2022-06-09T14:30:00Z\tRECEIVED\t2022-06-09T14:30:01Z\t[]\n")
+        # Symbol outside filter excluded when symbols provided.
+        fh.write("req-spy\tSPY\t2026-11-10T16:15:00Z\tRECEIVED\t2026-11-10T16:15:01Z\t[]\n")
+
+    counts_default = load_jev_request_counts_by_date(receipts_path, symbols=V54_CANDIDATE_SYMBOLS)
+    assert counts_default == {"2022-06-09": 1, "2026-11-10": 3}
+    # Unobserved date must remain absent (unknown), never zero-filled.
+    assert "2026-11-11" not in counts_default
+
+    counts_with_failed = load_jev_request_counts_by_date(
+        receipts_path,
+        symbols=V54_CANDIDATE_SYMBOLS,
+        statuses=frozenset({"RECEIVED", "FAILED", "NOT_DISPATCHED"}),
+        min_date="2026-11-10",
+        max_date="2026-11-10",
+    )
+    assert counts_with_failed == {"2026-11-10": 5}
+
+    counts_with_crypto = load_jev_request_counts_by_date(
+        receipts_path,
+        exclude_crypto=False,
+        min_date="2026-11-10",
+        max_date="2026-11-10",
+    )
+    assert counts_with_crypto == {"2026-11-10": 5}

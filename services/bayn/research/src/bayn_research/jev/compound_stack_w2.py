@@ -243,6 +243,93 @@ def load_sip_1m_bars(
     return dict(bars)
 
 
+def load_jev_request_counts_by_date(
+    path: Path,
+    *,
+    symbols: frozenset[str] | None = None,
+    statuses: frozenset[str] = frozenset({"RECEIVED"}),
+    exclude_crypto: bool = True,
+    min_date: str | None = None,
+    max_date: str | None = None,
+) -> dict[str, int]:
+    """Load unique ``request_id`` counts per NY session date from Jev receipts TSV[.gz].
+
+    Preserves ``load_jev_receipts`` calendar semantics (uses ``jev_completed_at`` when present,
+    falling back to ``observed_at`` for non-``RECEIVED`` statuses when explicitly requested),
+    enforces unconditional ``META < 2022-06-09`` masking, deduplicates by ``request_id`` per date
+    so multi-proposal receipts are counted once, and never zero-fills unobserved dates.
+    """
+    seen: dict[str, set[str]] = defaultdict(set)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            sym = (row.get("symbol") or "").strip()
+            if not sym:
+                continue
+            if exclude_crypto and "/" in sym:
+                continue
+            if symbols is not None and sym not in symbols:
+                continue
+            status = (row.get("jev_status") or "").strip()
+            if status not in statuses:
+                continue
+            request_id = (row.get("request_id") or "").strip()
+            if not request_id:
+                continue
+            ts_raw = (row.get("jev_completed_at") or "").strip() or (row.get("observed_at") or "").strip()
+            if not ts_raw:
+                continue
+            try:
+                dt_ny = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(NY_TZ)
+            except ValueError:
+                continue
+            session_date = dt_ny.date().isoformat()
+            if is_symbol_masked(sym, session_date):
+                continue
+            if min_date is not None and session_date < min_date:
+                continue
+            if max_date is not None and session_date > max_date:
+                continue
+            seen[session_date].add(request_id)
+    return {d: len(rids) for d, rids in sorted(seen.items())}
+
+
+def _resolve_request_counts_by_date(
+    eval_dates: Sequence[str],
+    request_counts_by_date: Mapping[str, int | None] | None,
+    request_cost_usd: float,
+) -> dict[str, int] | None:
+    """Validate explicit unique request counts when ``request_cost_usd > 0.0``.
+
+    Distinguishes unknown (absent key or ``None``) from certified zero (explicit ``0``).
+    """
+    if request_cost_usd == 0.0:
+        return None
+    if request_counts_by_date is None:
+        raise ValueError(
+            "request_counts_by_date is required when request_cost_usd > 0.0; "
+            "absent request counts are unknown, not zero"
+        )
+    resolved: dict[str, int] = {}
+    missing_dates: list[str] = []
+    for d in eval_dates:
+        if d not in request_counts_by_date or request_counts_by_date[d] is None:
+            missing_dates.append(d)
+            continue
+        cnt = request_counts_by_date[d]
+        if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+            raise ValueError(f"request_counts_by_date[{d!r}] must be a non-negative int, got {cnt!r}")
+        resolved[d] = cnt
+    if missing_dates:
+        uniq_missing = list(dict.fromkeys(missing_dates))
+        raise ValueError(
+            f"request_counts_by_date missing explicit count for eval date(s) {uniq_missing}; "
+            "unknown request counts cannot default to zero (pass 0 only for certified zero-request sessions)"
+        )
+    return resolved
+
+
 def _quantize_penny(price: float, direction: Literal["DOWN", "UP"], tick: float = 0.01) -> float:
     scaled = price / tick
     # Guard against binary floating-point artifacts on exact tick multiples.
@@ -740,12 +827,20 @@ class CompoundReplayConfig:
         if not (0.0 < self.max_participation_rate <= 1.0):
             raise ValueError("max_participation_rate must lie in (0, 1]")
         if self.early_inflection_setup_noul_ceiling is not None and not (
-            0.0 < self.early_inflection_setup_noul_ceiling <= 1.0
+            math.isfinite(self.early_inflection_setup_noul_ceiling)
+            and 0.0 < self.early_inflection_setup_noul_ceiling <= 1.0
         ):
             raise ValueError("early_inflection_setup_noul_ceiling must lie in (0, 1]")
-        if self.borrow_bps_per_short_entry < 0.0 or self.request_cost_usd < 0.0:
+        if (
+            not math.isfinite(self.borrow_bps_per_short_entry)
+            or not math.isfinite(self.request_cost_usd)
+            or self.borrow_bps_per_short_entry < 0.0
+            or self.request_cost_usd < 0.0
+        ):
             raise ValueError("borrow and request costs must be non-negative")
-        if self.max_symbol_usd_override is not None and self.max_symbol_usd_override <= 0.0:
+        if self.max_symbol_usd_override is not None and (
+            not math.isfinite(self.max_symbol_usd_override) or self.max_symbol_usd_override <= 0.0
+        ):
             raise ValueError("max_symbol_usd_override must be positive when set")
 
 
@@ -1217,12 +1312,15 @@ def replay_compound_portfolio(
     only_direction: int | None = None,
     session_close_minutes_by_date: Mapping[str, int] | None = None,
     outcome_cache: _OutcomeCache | None = None,
-    request_counts_by_date: Mapping[str, int] | None = None,
+    request_counts_by_date: Mapping[str, int | None] | None = None,
 ) -> CompoundReplayResult:
     """Replay on a fixed tape. Entry gates see the proposal before ranking.
     The short liquidity gate sees the funded whole-share order before submission.
     Cache reuse requires the same market data and breadth snapshots.
+    When ``cfg.request_cost_usd > 0.0``, every date in ``eval_dates`` must have an
+    explicit non-negative int in ``request_counts_by_date`` (unknown/absent raises).
     """
+    resolved_request_counts = _resolve_request_counts_by_date(eval_dates, request_counts_by_date, cfg.request_cost_usd)
     daily_pnl: dict[str, float] = {}
     day_trade_counts: dict[str, int] = dict.fromkeys(eval_dates, 0)
     all_trades: list[SimulatedTrade] = []
@@ -1660,7 +1758,9 @@ def replay_compound_portfolio(
                         notional_usd=pos.trade.notional_usd,
                     )
                 )
-        req_cost = (request_counts_by_date.get(session_date, 0) if request_counts_by_date else 0) * cfg.request_cost_usd
+        req_cost = (
+            resolved_request_counts[session_date] * cfg.request_cost_usd if resolved_request_counts is not None else 0.0
+        )
         daily_pnl[session_date] = day_net - req_cost
 
     vals = np.array([daily_pnl[d] for d in eval_dates], dtype=float)
