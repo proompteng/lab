@@ -23,8 +23,100 @@ export type OpeningUnpricedReason =
   | 'INVALID_BAR'
   | 'STOP_LIMIT_GAP_THROUGH'
 
+export type OpeningLegExecutionStatus = 'FILLED' | 'PARTIALLY_FILLED' | 'UNFILLED' | 'ABORTED' | 'REJECTED'
+
+export type OpeningLegExitReason =
+  | 'PROTECTIVE_STOP'
+  | 'XENON_UNMATCHED_OPENING'
+  | 'W1A_REBALANCE_MARK'
+  | 'MAXIMUM_HOLD'
+  | 'EXPLICIT_EXIT'
+
+export type OpeningBasketExecutionState =
+  | 'NO_FILLS'
+  | 'HEDGED_COMPLETE'
+  | 'PARTIALLY_HEDGED'
+  | 'ABORTED_HEDGE_UNWOUND'
+  | 'STRANDED_UNHEDGED'
+
+export interface OpeningOrderExecution {
+  readonly symbol: string
+  readonly status: OpeningLegExecutionStatus
+  readonly fillMinute?: number
+  readonly fillPriceUsd?: number
+  readonly filledQuantityAtoms?: string
+  readonly exitMinute?: number
+  readonly exitPriceUsd?: number
+  readonly reason?: string
+}
+
+export interface OpeningExecutionOptions {
+  readonly unmatchedPolicy?: 'XENON_UNMATCHED_OPENING' | 'STRANDED_MAX_HOLD'
+  readonly unwindMinute?: number
+  readonly sessionLastMinute?: number
+  readonly executionCostBps?: 0 | 3 | 6
+}
+
+export interface OpeningLegExecutionDetail {
+  readonly symbol: string
+  readonly side: XenonPlannedEnterOrder['side']
+  readonly tag: XenonPlannedEnterOrder['tag']
+  readonly status: 'FILLED' | 'PARTIALLY_FILLED'
+  readonly fillMinute: number
+  readonly entryPriceUsd: number | null
+  readonly filledShares: number | null
+  readonly plannedShares: number | null
+  readonly fillRatio: number | null
+  readonly entryUsd: number | null
+  readonly exitMinute: number | null
+  readonly exitPriceUsd: number | null
+  readonly exitReason: OpeningLegExitReason | null
+  readonly stopped: boolean | null
+  readonly netUsd: number | null
+  readonly netBps: number | null
+  readonly unpricedReason: OpeningUnpricedReason | null
+  readonly gapOpenMarkUsd: number | null
+}
+
+export interface OpeningUnfilledLeg {
+  readonly symbol: string
+  readonly side: XenonPlannedEnterOrder['side']
+  readonly tag: XenonPlannedEnterOrder['tag']
+  readonly status: 'UNFILLED' | 'ABORTED' | 'REJECTED'
+  readonly reason: string | null
+}
+
+export interface OpeningExecutionOutcomeReport {
+  readonly executionState: OpeningBasketExecutionState
+  readonly unhedged: boolean
+  readonly unmatchedPolicy: 'XENON_UNMATCHED_OPENING' | 'STRANDED_MAX_HOLD'
+  readonly unwindMinute: number
+  readonly netUsd: number | null
+  readonly sixBpsNetUsd: number | null
+  readonly resumedTaf2027NetUsd: number | null
+  readonly gapThroughOpenMarkUsd: number | null
+  readonly plannedNotionalUsd: number
+  readonly filledGrossNotionalUsd: number
+  readonly filledNetExposureUsd: number
+  readonly hedgeCoverageRatio: number | null
+  readonly filledLegs: readonly OpeningLegExecutionDetail[]
+  readonly unfilledLegs: readonly OpeningUnfilledLeg[]
+  readonly simultaneousBenchmarkNetUsd: number | null
+  readonly executionDriftUsd: number | null
+}
+
 const firstFullMinuteAfterDecision = 3
+const defaultUnwindMinute = 5
 const resumedTafFeeDate = '2027-01-04'
+
+interface OpeningLegEvalConfig {
+  readonly entryMinute?: number
+  readonly entryPriceUsd?: number
+  readonly filledQuantityAtoms?: string
+  readonly horizonMinute?: number
+  readonly exitPriceOverrideUsd?: number
+  readonly normalExitReason?: OpeningLegExitReason
+}
 
 type OpeningLegResult =
   | {
@@ -32,62 +124,157 @@ type OpeningLegResult =
       readonly fills: readonly [FeeInput, FeeInput]
       readonly entryUsd: number
       readonly stopped: boolean
+      readonly entryMinute: number
+      readonly entryPriceUsd: number
+      readonly exitMinute: number
+      readonly exitPriceUsd: number
+      readonly exitReason: OpeningLegExitReason
+      readonly filledShares: number
+      readonly plannedShares: number
     }
   | {
       readonly ok: false
       readonly reason: OpeningUnpricedReason
       readonly gapFills: readonly [FeeInput, FeeInput] | null
+      readonly entryMinute: number
+      readonly entryPriceUsd: number | null
+      readonly exitMinute: number | null
+      readonly exitPriceUsd: number | null
+      readonly filledShares: number | null
+      readonly plannedShares: number | null
     }
 
-const evaluateOpeningLeg = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[]): OpeningLegResult => {
-  const entryMinute = firstFullMinuteAfterDecision
-  const { symbol, bracketMicros } = order
-  const minutes = new Map(bars.filter((bar) => bar.symbol === symbol).map((bar) => [bar.minute, bar]))
-  const entry = minutes.get(entryMinute)?.open
-  if (entry === undefined || !(entry > 0)) {
-    return { ok: false, reason: 'MISSING_ENTRY_BAR', gapFills: null }
+const isValidBar = (bar: OpeningBar): boolean =>
+  Number.isFinite(bar.open) &&
+  Number.isFinite(bar.high) &&
+  Number.isFinite(bar.low) &&
+  Number.isFinite(bar.close) &&
+  Number.isFinite(bar.volume) &&
+  bar.volume > 0 &&
+  bar.low > 0 &&
+  bar.low <= Math.min(bar.open, bar.close) &&
+  bar.high >= Math.max(bar.open, bar.close)
+
+const buildSymbolMinuteMap = (symbol: string, bars: readonly OpeningBar[]) => {
+  const minutes = new Map<number, OpeningBar>()
+  const duplicateMinutes = new Set<number>()
+  for (const bar of bars) {
+    if (bar.symbol !== symbol) continue
+    if (minutes.has(bar.minute)) {
+      duplicateMinutes.add(bar.minute)
+    } else {
+      minutes.set(bar.minute, bar)
+    }
   }
+  return { minutes, duplicateMinutes }
+}
+
+const evaluateOpeningLeg = (
+  order: XenonPlannedEnterOrder,
+  bars: readonly OpeningBar[],
+  config?: OpeningLegEvalConfig,
+): OpeningLegResult => {
+  const entryMinute = config?.entryMinute ?? firstFullMinuteAfterDecision
+  const { symbol, bracketMicros } = order
+  const { minutes, duplicateMinutes } = buildSymbolMinuteMap(symbol, bars)
+  const fail = (
+    reason: OpeningUnpricedReason,
+    extra?: {
+      readonly gapFills?: readonly [FeeInput, FeeInput] | null
+      readonly entryPriceUsd?: number | null
+      readonly exitMinute?: number | null
+      readonly exitPriceUsd?: number | null
+      readonly filledShares?: number | null
+      readonly plannedShares?: number | null
+    },
+  ): OpeningLegResult => ({
+    ok: false,
+    reason,
+    gapFills: extra?.gapFills ?? null,
+    entryMinute,
+    entryPriceUsd: extra?.entryPriceUsd ?? null,
+    exitMinute: extra?.exitMinute ?? null,
+    exitPriceUsd: extra?.exitPriceUsd ?? null,
+    filledShares: extra?.filledShares ?? null,
+    plannedShares: extra?.plannedShares ?? null,
+  })
+  if (duplicateMinutes.has(entryMinute)) return fail('INVALID_BAR')
+  const entryBar = minutes.get(entryMinute)
+  if (entryBar === undefined) return fail('MISSING_ENTRY_BAR')
+  if (!isValidBar(entryBar)) return fail('INVALID_BAR')
+  const entry = config?.entryPriceUsd ?? entryBar.open
+  if (!(Number.isFinite(entry) && entry > 0)) return fail('INVALID_BAR')
   const long = order.side === 'LONG'
   const stop = Number(bracketMicros.stopPriceMicros) / 1e6
   const limit = Number(bracketMicros.stopLimitPriceMicros) / 1e6
-  const shares = Math.floor(order.notionalUsd / entry)
+  const plannedShares = Math.floor(order.notionalUsd / entry)
+  const shares =
+    config?.filledQuantityAtoms !== undefined
+      ? Number(BigInt(config.filledQuantityAtoms) / quantityScale)
+      : plannedShares
   if (shares < 1 || (long ? entry <= stop : entry >= stop)) {
-    return { ok: false, reason: 'ENTRY_PAST_STOP', gapFills: null }
+    return fail('ENTRY_PAST_STOP', { entryPriceUsd: entry, filledShares: shares, plannedShares })
   }
   const quantityAtoms = BigInt(shares) * quantityScale
   const toFills = (exit: number): readonly [FeeInput, FeeInput] => [
     { symbol, side: 'buy', quantityAtoms, notionalMicros: usdToMicros((long ? entry : exit) * shares) },
     { symbol, side: 'sell', quantityAtoms, notionalMicros: usdToMicros((long ? exit : entry) * shares) },
   ]
-  const horizon = order.tag.startsWith('F3_W1A_') ? 29 : entryMinute + order.maxHoldMinutes - 1
+  const horizon =
+    config?.horizonMinute ?? (order.tag.startsWith('F3_W1A_') ? 29 : entryMinute + order.maxHoldMinutes - 1)
+  if (horizon < entryMinute) return fail('MISSING_BAR', { entryPriceUsd: entry, filledShares: shares, plannedShares })
   for (let minute = entryMinute; minute <= horizon; minute++) {
-    const bar = minutes.get(minute)
-    if (bar === undefined) return { ok: false, reason: 'MISSING_BAR', gapFills: null }
-    if (!(bar.volume > 0 && bar.low > 0 && Number.isFinite(bar.high))) {
-      return { ok: false, reason: 'INVALID_BAR', gapFills: null }
+    if (duplicateMinutes.has(minute)) {
+      return fail('INVALID_BAR', { entryPriceUsd: entry, filledShares: shares, plannedShares })
     }
-    if (!(bar.low <= Math.min(bar.open, bar.close) && bar.high >= Math.max(bar.open, bar.close))) {
-      return { ok: false, reason: 'INVALID_BAR', gapFills: null }
+    const bar = minutes.get(minute)
+    if (bar === undefined) {
+      return fail('MISSING_BAR', { entryPriceUsd: entry, filledShares: shares, plannedShares })
+    }
+    if (!isValidBar(bar)) {
+      return fail('INVALID_BAR', { entryPriceUsd: entry, filledShares: shares, plannedShares })
     }
     const stopped = long ? bar.low <= stop : bar.high >= stop
     if (!stopped && minute < horizon) continue
     if (stopped && (long ? bar.open < limit : bar.open > limit)) {
-      return {
-        ok: false,
-        reason: 'STOP_LIMIT_GAP_THROUGH',
+      return fail('STOP_LIMIT_GAP_THROUGH', {
         gapFills: Number.isFinite(bar.open) && bar.open > 0 ? toFills(bar.open) : null,
-      }
+        entryPriceUsd: entry,
+        exitMinute: minute,
+        exitPriceUsd: bar.open,
+        filledShares: shares,
+        plannedShares,
+      })
     }
-    const exit = stopped ? (long ? Math.min(stop, bar.open) : Math.max(stop, bar.open)) : bar.close
+    const explicitExit = !stopped && minute === horizon && config?.exitPriceOverrideUsd !== undefined
+    const exit = stopped
+      ? long
+        ? Math.min(stop, bar.open)
+        : Math.max(stop, bar.open)
+      : explicitExit
+        ? config.exitPriceOverrideUsd!
+        : bar.close
+    const exitReason: OpeningLegExitReason = stopped
+      ? 'PROTECTIVE_STOP'
+      : explicitExit
+        ? 'EXPLICIT_EXIT'
+        : (config?.normalExitReason ?? (order.tag.startsWith('F3_W1A_') ? 'W1A_REBALANCE_MARK' : 'MAXIMUM_HOLD'))
     const fills = toFills(exit)
     return {
       ok: true,
       fills,
       entryUsd: Number(fills[order.side === 'LONG' ? 0 : 1].notionalMicros) / 1e6,
       stopped,
+      entryMinute,
+      entryPriceUsd: entry,
+      exitMinute: minute,
+      exitPriceUsd: exit,
+      exitReason,
+      filledShares: shares,
+      plannedShares,
     }
   }
-  return { ok: false, reason: 'MISSING_BAR', gapFills: null }
+  return fail('MISSING_BAR', { entryPriceUsd: entry, filledShares: shares, plannedShares })
 }
 
 const openingLeg = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[]) => {
@@ -95,7 +282,7 @@ const openingLeg = (order: XenonPlannedEnterOrder, bars: readonly OpeningBar[]) 
   return result.ok ? result.fills : null
 }
 
-const afterCosts = (fills: readonly FeeInput[], sessionDate: string, costBps: 3 | 6) => {
+const afterCosts = (fills: readonly FeeInput[], sessionDate: string, costBps: 0 | 3 | 6) => {
   const fees = Result.getOrThrow(
     calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, sessionDate),
   )
@@ -283,13 +470,13 @@ export function openingBasketStress(
   let plannedNetUsd = 0
   let directionalNetUsd = 0
   for (const order of orders) {
-    const leg = openingLeg(order, bars)
-    if (leg === null) return null
-    const signed = order.side === 'LONG' ? order.notionalUsd : -order.notionalUsd
+    const leg = evaluateOpeningLeg(order, bars)
+    if (!leg.ok) return null
+    const signed = order.side === 'LONG' ? leg.entryUsd : -leg.entryUsd
     plannedNetUsd += signed
-    fills.push(...leg)
+    fills.push(...leg.fills)
     if (order.tag !== 'F1_MEGA_HEDGE') {
-      directional.push(...leg)
+      directional.push(...leg.fills)
       directionalNetUsd += signed
     }
   }
@@ -303,5 +490,351 @@ export function openingBasketStress(
             netExposureAfterUsd: Math.abs(plannedNetUsd),
             directionalOnlyMarkUsd: afterCosts(directional, sessionDate, 3),
           },
+  }
+}
+
+const parsePositiveWholeShareAtoms = (raw: string, label: string): bigint => {
+  if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`Invalid filledQuantityAtoms for ${label}`)
+  const atoms = BigInt(raw)
+  if (atoms % quantityScale !== 0n) throw new Error(`Fractional filledQuantityAtoms not supported for ${label}`)
+  return atoms
+}
+
+const isFilledStatus = (status: OpeningLegExecutionStatus): status is 'FILLED' | 'PARTIALLY_FILLED' =>
+  status === 'FILLED' || status === 'PARTIALLY_FILLED'
+
+export function reconstructOpeningExecutionOutcome({
+  orders,
+  executions,
+  bars,
+  sessionDate,
+  options,
+}: {
+  readonly orders: readonly XenonPlannedEnterOrder[]
+  readonly executions: readonly OpeningOrderExecution[]
+  readonly bars: readonly OpeningBar[]
+  readonly sessionDate: string
+  readonly options?: OpeningExecutionOptions
+}): OpeningExecutionOutcomeReport {
+  const unmatchedPolicy = options?.unmatchedPolicy ?? 'XENON_UNMATCHED_OPENING'
+  const unwindMinute = options?.unwindMinute ?? defaultUnwindMinute
+  const sessionLastMinute = options?.sessionLastMinute
+  const executionCostBps = options?.executionCostBps ?? 3
+
+  if (!Number.isInteger(unwindMinute) || unwindMinute < 2) {
+    throw new Error('unwindMinute must be an integer >= 2')
+  }
+  if (sessionLastMinute !== undefined && (!Number.isInteger(sessionLastMinute) || sessionLastMinute < 2)) {
+    throw new Error('sessionLastMinute must be an integer >= 2')
+  }
+
+  const orderBySymbol = new Map<string, XenonPlannedEnterOrder>()
+  for (const order of orders) {
+    if (orderBySymbol.has(order.symbol)) throw new Error(`Duplicate order symbol ${order.symbol}`)
+    orderBySymbol.set(order.symbol, order)
+  }
+
+  const execBySymbol = new Map<string, OpeningOrderExecution>()
+  for (const execution of executions) {
+    if (!orderBySymbol.has(execution.symbol)) throw new Error(`Unknown execution symbol ${execution.symbol}`)
+    if (execBySymbol.has(execution.symbol)) throw new Error(`Duplicate execution symbol ${execution.symbol}`)
+    if (isFilledStatus(execution.status)) {
+      if (execution.fillMinute === undefined || !Number.isInteger(execution.fillMinute) || execution.fillMinute < 2) {
+        throw new Error(`Filled execution for ${execution.symbol} requires integer fillMinute >= 2`)
+      }
+      if (
+        execution.fillPriceUsd !== undefined &&
+        !(Number.isFinite(execution.fillPriceUsd) && execution.fillPriceUsd > 0)
+      ) {
+        throw new Error(`Invalid fillPriceUsd for ${execution.symbol}`)
+      }
+      if (execution.filledQuantityAtoms !== undefined) {
+        parsePositiveWholeShareAtoms(execution.filledQuantityAtoms, execution.symbol)
+      }
+      if (
+        execution.exitMinute !== undefined &&
+        (!Number.isInteger(execution.exitMinute) || execution.exitMinute < execution.fillMinute)
+      ) {
+        throw new Error(`Invalid exitMinute for ${execution.symbol}`)
+      }
+      if (
+        execution.exitPriceUsd !== undefined &&
+        !(Number.isFinite(execution.exitPriceUsd) && execution.exitPriceUsd > 0)
+      ) {
+        throw new Error(`Invalid exitPriceUsd for ${execution.symbol}`)
+      }
+      if (execution.exitPriceUsd !== undefined && execution.exitMinute === undefined) {
+        throw new Error(`exitPriceUsd requires exitMinute for ${execution.symbol}`)
+      }
+      if (sessionLastMinute !== undefined && execution.fillMinute > sessionLastMinute) {
+        throw new Error(`fillMinute exceeds sessionLastMinute for ${execution.symbol}`)
+      }
+    } else {
+      if (execution.fillMinute !== undefined) {
+        throw new Error(`Unfilled execution for ${execution.symbol} must not set fillMinute`)
+      }
+      if (execution.filledQuantityAtoms !== undefined && execution.filledQuantityAtoms !== '0') {
+        throw new Error(`Unfilled execution for ${execution.symbol} must not have non-zero filledQuantityAtoms`)
+      }
+      if (execution.exitMinute !== undefined || execution.exitPriceUsd !== undefined) {
+        throw new Error(`Unfilled execution for ${execution.symbol} must not set exit fields`)
+      }
+    }
+    execBySymbol.set(execution.symbol, execution)
+  }
+
+  const plannedNotionalUsd = orders.reduce((sum, o) => sum + o.notionalUsd, 0)
+  const simultaneousBenchmarkNetUsd = openingBasketReport(orders, bars, sessionDate).netUsd
+
+  const filledEntries: Array<{
+    readonly order: XenonPlannedEnterOrder
+    readonly execution: OpeningOrderExecution & {
+      readonly status: 'FILLED' | 'PARTIALLY_FILLED'
+      readonly fillMinute: number
+    }
+  }> = []
+  const unfilledLegs: OpeningUnfilledLeg[] = []
+
+  for (const order of orders) {
+    const exec = execBySymbol.get(order.symbol)
+    if (exec === undefined) {
+      unfilledLegs.push({
+        symbol: order.symbol,
+        side: order.side,
+        tag: order.tag,
+        status: 'UNFILLED',
+        reason: null,
+      })
+      continue
+    }
+    if (isFilledStatus(exec.status)) {
+      filledEntries.push({
+        order,
+        execution: exec as OpeningOrderExecution & {
+          readonly status: 'FILLED' | 'PARTIALLY_FILLED'
+          readonly fillMinute: number
+        },
+      })
+    } else {
+      unfilledLegs.push({
+        symbol: order.symbol,
+        side: order.side,
+        tag: order.tag,
+        status: exec.status,
+        reason: exec.reason ?? null,
+      })
+    }
+  }
+
+  if (filledEntries.length === 0) {
+    return {
+      executionState: 'NO_FILLS',
+      unhedged: false,
+      unmatchedPolicy,
+      unwindMinute,
+      netUsd: 0,
+      sixBpsNetUsd: 0,
+      resumedTaf2027NetUsd: 0,
+      gapThroughOpenMarkUsd: null,
+      plannedNotionalUsd,
+      filledGrossNotionalUsd: 0,
+      filledNetExposureUsd: 0,
+      hedgeCoverageRatio: null,
+      filledLegs: [],
+      unfilledLegs,
+      simultaneousBenchmarkNetUsd,
+      executionDriftUsd: simultaneousBenchmarkNetUsd === null ? null : -simultaneousBenchmarkNetUsd,
+    }
+  }
+
+  const isF1 = orders.some((o) => o.tag.startsWith('F1_'))
+  const filledHedge = filledEntries.find((e) => e.order.tag === 'F1_MEGA_HEDGE')
+  const filledLongCount = filledEntries.filter((e) => e.order.side === 'LONG').length
+  const filledShortCount = filledEntries.filter((e) => e.order.side === 'SHORT').length
+  const isHedged = isF1
+    ? filledHedge !== undefined &&
+      filledEntries.some((e) => e.order.tag !== 'F1_MEGA_HEDGE' && e.order.side !== filledHedge.order.side)
+    : filledLongCount > 0 && filledShortCount > 0
+  const unhedged = !isHedged
+  const isF3W1a = orders.some((o) => o.tag.startsWith('F3_W1A_'))
+
+  const filledLegs: OpeningLegExecutionDetail[] = []
+  const allFills: FeeInput[] = []
+  const allGapFills: FeeInput[] = []
+  let allPriced = true
+  let allMissingGapOnly = true
+  let anyGapThrough = false
+  let anyPartialFill = false
+  let filledGrossNotionalUsd = 0
+  let filledLongNotionalUsd = 0
+  let filledShortNotionalUsd = 0
+
+  for (const { order, execution } of filledEntries) {
+    const { fillMinute } = execution
+    let horizonMinute: number
+    let normalExitReason: OpeningLegExitReason
+    if (execution.exitMinute !== undefined) {
+      horizonMinute =
+        sessionLastMinute === undefined ? execution.exitMinute : Math.min(execution.exitMinute, sessionLastMinute)
+      normalExitReason = 'EXPLICIT_EXIT'
+    } else if (unhedged && unmatchedPolicy === 'XENON_UNMATCHED_OPENING') {
+      const targetUnwind = Math.max(fillMinute, unwindMinute)
+      horizonMinute = sessionLastMinute === undefined ? targetUnwind : Math.min(targetUnwind, sessionLastMinute)
+      normalExitReason = 'XENON_UNMATCHED_OPENING'
+    } else if (!unhedged && isF3W1a && (filledLongCount >= 2 || filledShortCount >= 2)) {
+      const targetRebalance = Math.max(fillMinute, 29)
+      horizonMinute = sessionLastMinute === undefined ? targetRebalance : Math.min(targetRebalance, sessionLastMinute)
+      normalExitReason = 'W1A_REBALANCE_MARK'
+    } else {
+      const maxHoldEnd = fillMinute + order.maxHoldMinutes - 1
+      horizonMinute = sessionLastMinute === undefined ? maxHoldEnd : Math.min(maxHoldEnd, sessionLastMinute)
+      normalExitReason = 'MAXIMUM_HOLD'
+    }
+
+    const useExplicitExitPrice =
+      execution.exitPriceUsd !== undefined &&
+      execution.exitMinute !== undefined &&
+      execution.exitMinute <= horizonMinute
+    const evalResult = evaluateOpeningLeg(order, bars, {
+      entryMinute: fillMinute,
+      horizonMinute,
+      normalExitReason,
+      ...(execution.fillPriceUsd === undefined ? {} : { entryPriceUsd: execution.fillPriceUsd }),
+      ...(execution.filledQuantityAtoms === undefined ? {} : { filledQuantityAtoms: execution.filledQuantityAtoms }),
+      ...(useExplicitExitPrice && execution.exitPriceUsd !== undefined
+        ? { exitPriceOverrideUsd: execution.exitPriceUsd }
+        : {}),
+    })
+
+    if (
+      execution.status === 'PARTIALLY_FILLED' &&
+      evalResult.filledShares !== null &&
+      evalResult.plannedShares !== null &&
+      evalResult.plannedShares > 0 &&
+      evalResult.filledShares >= evalResult.plannedShares
+    ) {
+      throw new Error(`PARTIALLY_FILLED execution for ${order.symbol} must have filledShares < plannedShares`)
+    }
+
+    const isLegPartial =
+      execution.status === 'PARTIALLY_FILLED' ||
+      (evalResult.filledShares !== null &&
+        evalResult.plannedShares !== null &&
+        evalResult.plannedShares > 0 &&
+        evalResult.filledShares < evalResult.plannedShares)
+    if (isLegPartial) anyPartialFill = true
+
+    const legEntryUsd = evalResult.ok
+      ? evalResult.entryUsd
+      : evalResult.entryPriceUsd !== null && evalResult.filledShares !== null && evalResult.filledShares > 0
+        ? evalResult.entryPriceUsd * evalResult.filledShares
+        : null
+    if (legEntryUsd !== null) {
+      filledGrossNotionalUsd += legEntryUsd
+      if (order.side === 'LONG') filledLongNotionalUsd += legEntryUsd
+      else filledShortNotionalUsd += legEntryUsd
+    }
+
+    const fillRatio =
+      evalResult.filledShares !== null && evalResult.plannedShares !== null && evalResult.plannedShares > 0
+        ? evalResult.filledShares / evalResult.plannedShares
+        : null
+
+    if (evalResult.ok) {
+      const legNetUsd = afterCosts(evalResult.fills, sessionDate, executionCostBps)
+      allFills.push(...evalResult.fills)
+      allGapFills.push(...evalResult.fills)
+      filledLegs.push({
+        symbol: order.symbol,
+        side: order.side,
+        tag: order.tag,
+        status: execution.status,
+        fillMinute: evalResult.entryMinute,
+        entryPriceUsd: evalResult.entryPriceUsd,
+        filledShares: evalResult.filledShares,
+        plannedShares: evalResult.plannedShares,
+        fillRatio,
+        entryUsd: evalResult.entryUsd,
+        exitMinute: evalResult.exitMinute,
+        exitPriceUsd: evalResult.exitPriceUsd,
+        exitReason: evalResult.exitReason,
+        stopped: evalResult.stopped,
+        netUsd: legNetUsd,
+        netBps: (legNetUsd * 10_000) / evalResult.entryUsd,
+        unpricedReason: null,
+        gapOpenMarkUsd: null,
+      })
+    } else {
+      allPriced = false
+      if (evalResult.reason === 'STOP_LIMIT_GAP_THROUGH') {
+        anyGapThrough = true
+        if (evalResult.gapFills !== null) allGapFills.push(...evalResult.gapFills)
+        else allMissingGapOnly = false
+      } else {
+        allMissingGapOnly = false
+      }
+      filledLegs.push({
+        symbol: order.symbol,
+        side: order.side,
+        tag: order.tag,
+        status: execution.status,
+        fillMinute: evalResult.entryMinute,
+        entryPriceUsd: evalResult.entryPriceUsd,
+        filledShares: evalResult.filledShares,
+        plannedShares: evalResult.plannedShares,
+        fillRatio,
+        entryUsd: legEntryUsd,
+        exitMinute: evalResult.exitMinute,
+        exitPriceUsd: evalResult.exitPriceUsd,
+        exitReason: null,
+        stopped: evalResult.reason === 'STOP_LIMIT_GAP_THROUGH' ? true : null,
+        netUsd: null,
+        netBps: null,
+        unpricedReason: evalResult.reason,
+        gapOpenMarkUsd:
+          evalResult.gapFills === null ? null : afterCosts(evalResult.gapFills, sessionDate, executionCostBps),
+      })
+    }
+  }
+
+  const executionState: OpeningBasketExecutionState = unhedged
+    ? unmatchedPolicy === 'XENON_UNMATCHED_OPENING'
+      ? 'ABORTED_HEDGE_UNWOUND'
+      : 'STRANDED_UNHEDGED'
+    : anyPartialFill
+      ? 'PARTIALLY_HEDGED'
+      : 'HEDGED_COMPLETE'
+
+  const maxSide = Math.max(filledLongNotionalUsd, filledShortNotionalUsd)
+  const minSide = Math.min(filledLongNotionalUsd, filledShortNotionalUsd)
+  const hedgeCoverageRatio = maxSide > 0 ? minSide / maxSide : null
+  const filledNetExposureUsd = Math.abs(filledLongNotionalUsd - filledShortNotionalUsd)
+
+  const netUsd = allPriced ? afterCosts(allFills, sessionDate, executionCostBps) : null
+  const sixBpsNetUsd = allPriced ? afterCosts(allFills, sessionDate, 6) : null
+  const resumedTaf2027NetUsd = allPriced ? afterCosts(allFills, resumedTafFeeDate, executionCostBps) : null
+  const gapThroughOpenMarkUsd =
+    !allPriced && anyGapThrough && allMissingGapOnly && allGapFills.length === filledEntries.length * 2
+      ? afterCosts(allGapFills, sessionDate, executionCostBps)
+      : null
+
+  return {
+    executionState,
+    unhedged,
+    unmatchedPolicy,
+    unwindMinute,
+    netUsd,
+    sixBpsNetUsd,
+    resumedTaf2027NetUsd,
+    gapThroughOpenMarkUsd,
+    plannedNotionalUsd,
+    filledGrossNotionalUsd,
+    filledNetExposureUsd,
+    hedgeCoverageRatio,
+    filledLegs,
+    unfilledLegs,
+    simultaneousBenchmarkNetUsd,
+    executionDriftUsd:
+      netUsd !== null && simultaneousBenchmarkNetUsd !== null ? netUsd - simultaneousBenchmarkNetUsd : null,
   }
 }
