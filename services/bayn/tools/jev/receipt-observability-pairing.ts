@@ -1,6 +1,14 @@
 import { Result, Schema } from 'effect'
 
+import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
+import {
+  jevBehaviorHash,
+  jevDocumentsByVersion,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
+} from '@/src/jev/protocol'
 import {
   morningV59EquityPolicyHash,
   retainedRollingV59EquityPolicyHash,
@@ -33,12 +41,21 @@ export type V59AdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
 export type ReceiptObservabilityRecordKind = 'EVALUATION_REQUEST' | 'CYCLE_WITHOUT_REQUEST'
 
+export type InferenceUsability = 'USABLE' | 'MISSING_RECEIPT' | 'INFERENCE_UNAVAILABLE'
+
+export type DecisionBindingStatus = 'BOUND' | 'UNBOUND_BATCH' | 'INVALID_DECISION_WINDOW'
+
 export type JevApprovalStatus =
   | 'APPROVED'
   | 'VETOED'
   | 'MISSING_RECEIPT'
   | 'INFERENCE_UNAVAILABLE'
+  | 'MISSING_DECISION'
+  | 'DECISION_UNAVAILABLE'
+  | 'UNBOUND_TO_DECISION'
+  | 'OUTSIDE_VALIDITY_WINDOW'
   | 'EXCLUDED_PRE_INFERENCE'
+  | 'DETERMINISTIC_NO_INFERENCE'
   | 'LEGACY_UNSCORED'
 
 export type DecisionSelectionStatus =
@@ -46,6 +63,8 @@ export type DecisionSelectionStatus =
   | 'REJECTED_UNSUPPORTED'
   | 'REJECTED_NO_FUNDED'
   | 'DEFERRED_OR_UNSELECTED'
+  | 'UNBOUND_BATCH'
+  | 'INVALID_DECISION_WINDOW'
   | 'MISSING_DECISION'
   | 'DECISION_UNAVAILABLE'
 
@@ -65,6 +84,8 @@ export type PairingOutcome =
   | 'MISSING_RECEIPT'
   | 'INFERENCE_UNAVAILABLE'
   | 'EXCLUDED_PRE_INFERENCE'
+  | 'UNBOUND_SNAPSHOT'
+  | 'INVALID_DECISION_WINDOW'
   | 'VETOED_JEV'
   | 'VETOED_BASKET_OR_POLICY'
   | 'REJECTED_UNFUNDED'
@@ -73,6 +94,10 @@ export type PairingOutcome =
   | 'APPROVED_FILLED'
   | 'APPROVED_UNFILLED'
   | 'APPROVED_EXECUTION_UNAVAILABLE'
+  | 'DETERMINISTIC_FILLED'
+  | 'DETERMINISTIC_UNFILLED'
+  | 'DETERMINISTIC_NOT_PLANNED'
+  | 'DETERMINISTIC_EXECUTION_UNAVAILABLE'
   | 'PROPOSED_DECISION_UNAVAILABLE'
 
 export interface CycleContextInput {
@@ -98,6 +123,10 @@ export interface BatchContextInput {
   readonly expiresAt?: string | null | undefined
   readonly completedAt?: string | null | undefined
   readonly resultHash?: string | null | undefined
+  readonly candidateStatus?: string | null | undefined
+  readonly candidateResolutionStatus?: string | null | undefined
+  readonly candidateResolutionReceiptHash?: string | null | undefined
+  readonly candidateReceiptHash?: string | null | undefined
 }
 
 export interface DecisionContextInput {
@@ -107,10 +136,16 @@ export interface DecisionContextInput {
   readonly recordedAt?: string | null | undefined
   readonly observedAt?: string | null | undefined
   readonly decidedAt?: string | null | undefined
+  readonly snapshotId?: string | null | undefined
+  readonly authorityGenerationHash?: string | null | undefined
+  readonly protocolSchemaVersion?: string | null | undefined
+  readonly equityPolicyHash?: string | null | undefined
   readonly selectedSymbols?: readonly string[] | null | undefined
   readonly entryPlanRejections?: Readonly<Record<string, string>> | null | undefined
   readonly targetWeights?: Readonly<Record<string, number>> | null | undefined
   readonly exitPolicyPlans?: Readonly<Record<string, unknown>> | null | undefined
+  readonly orderedIntentIds?: readonly string[] | null | undefined
+  readonly batchRequestIds?: readonly string[] | null | undefined
   readonly targetPlanStatus?: string | null | undefined
   readonly targetPlanReason?: string | null | undefined
   readonly batchId?: string | null | undefined
@@ -122,6 +157,7 @@ export interface DecisionContextInput {
 export interface ExecutionContextInput {
   readonly entryIntentId?: string | null | undefined
   readonly entryIntentDecisionHash?: string | null | undefined
+  readonly entryIntentSymbol?: string | null | undefined
   readonly entryIntentSide?: string | null | undefined
   readonly entryIntentState?: string | null | undefined
   readonly entryIntentTerminalOutcome?: string | null | undefined
@@ -247,13 +283,13 @@ export const PRIVATE_ID_KEY_NAMES: ReadonlySet<string> = new Set([
   'equityShortEligibility',
 ])
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const asNonEmptyString = (value: unknown): string | null =>
+export const asNonEmptyString = (value: unknown): string | null =>
   typeof value === 'string' && value.length > 0 ? value : null
 
-const asFiniteNumber = (value: unknown): number | null => {
+export const asFiniteNumber = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
   if (typeof value === 'string' && value.trim() !== '') {
     const parsed = Number(value)
@@ -262,13 +298,23 @@ const asFiniteNumber = (value: unknown): number | null => {
   return null
 }
 
-const asBigIntString = (value: unknown): string | null =>
+export const asBigIntString = (value: unknown): string | null =>
   typeof value === 'string' && /^-?(?:0|[1-9][0-9]*)$/.test(value) ? value : null
 
 const asOrderTag = (value: unknown): XenonOrderTag | null => {
   if (typeof value !== 'string') return null
   return (V59_XENON_ORDER_TAGS as readonly string[]).includes(value) ? (value as XenonOrderTag) : null
 }
+
+export const expectedOrderSideForCandidate = (side: 'LONG' | 'SHORT' | null | undefined): 'BUY' | 'SELL' | null =>
+  side === 'LONG' ? 'BUY' : side === 'SHORT' ? 'SELL' : null
+
+export const expectedOrderSideForTargetWeight = (weight: number | null | undefined): 'BUY' | 'SELL' | null =>
+  weight === null || weight === undefined || !Number.isFinite(weight) || weight === 0
+    ? null
+    : weight > 0
+      ? 'BUY'
+      : 'SELL'
 
 export const computeAccountBindingHash = (accountId: string): string | null => {
   if (accountId.length === 0) return null
@@ -327,6 +373,61 @@ export const resolveV59AdmissionMode = (
   return usesXenonVetoes(identity) ? 'VETO_ONLY' : 'CONVICTION'
 }
 
+interface CanonicalProtocolEntry {
+  readonly protocolSchemaVersion: string
+  readonly equityPolicyHash: string | null
+}
+
+const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtocolEntry> => {
+  const map = new Map<string, CanonicalProtocolEntry>()
+  const documents = [
+    ...Object.values(jevDocumentsByVersion),
+    retainedMorningV59Document,
+    retainedRollingV59Document,
+    retainedVetoV59Document,
+  ]
+  for (const doc of documents) {
+    const paramHash = canonicalHashV1Result(doc)
+    if (Result.isFailure(paramHash)) continue
+    const protocolHash = makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: paramHash.success,
+      parameterSchemaVersion: doc.schemaVersion,
+    })
+    if (Result.isFailure(protocolHash)) continue
+    const equityPolicyHash =
+      'equityPolicyHash' in doc && typeof doc.equityPolicyHash === 'string' ? doc.equityPolicyHash : null
+    map.set(protocolHash.success, { protocolSchemaVersion: doc.schemaVersion, equityPolicyHash })
+  }
+  return map
+})()
+
+export const resolveProtocolIdentity = (input: {
+  readonly protocolSchemaVersion?: string | null | undefined
+  readonly equityPolicyHash?: string | null | undefined
+  readonly strategyProtocolHash?: string | null | undefined
+}): {
+  readonly protocolSchemaVersion: string | null
+  readonly equityPolicyHash: string | null
+  readonly v59PolicyProfile: V59PolicyProfile | null
+  readonly v59AdmissionMode: V59AdmissionMode | null
+} => {
+  const lookup =
+    input.strategyProtocolHash != null ? protocolIdentityByStrategyHash.get(input.strategyProtocolHash) : undefined
+  const protocolSchemaVersion = asNonEmptyString(input.protocolSchemaVersion) ?? lookup?.protocolSchemaVersion ?? null
+  const explicitEquityHash = asNonEmptyString(input.equityPolicyHash)
+  const equityPolicyHash =
+    explicitEquityHash ??
+    (lookup !== undefined && lookup.protocolSchemaVersion === protocolSchemaVersion ? lookup.equityPolicyHash : null)
+  return {
+    protocolSchemaVersion,
+    equityPolicyHash,
+    v59PolicyProfile: classifyV59PolicyProfile(protocolSchemaVersion, equityPolicyHash),
+    v59AdmissionMode: resolveV59AdmissionMode(protocolSchemaVersion, equityPolicyHash),
+  }
+}
+
 const emptyCandidateAttribution: V59CandidateAttribution = {
   tag: null,
   side: null,
@@ -367,39 +468,27 @@ export const extractV59CandidateAttribution = (
   if (rawCandidate === null && jevStateCandidate === null && chartAssetKey === null) return emptyCandidateAttribution
 
   const decoded = rawCandidate !== null ? decodeXenonCandidate(rawCandidate) : null
+  const valid = decoded !== null && Result.isSuccess(decoded) ? decoded.success : null
   const featureInputs =
     rawCandidate !== null && isRecord(rawCandidate['featureInputs']) ? rawCandidate['featureInputs'] : null
 
-  const tag: XenonOrderTag | null =
-    decoded !== null && Result.isSuccess(decoded)
-      ? decoded.success.tag
-      : asOrderTag(rawCandidate?.['tag'] ?? featureInputs?.['tag'])
+  const tag: XenonOrderTag | null = valid?.tag ?? asOrderTag(rawCandidate?.['tag'] ?? featureInputs?.['tag'])
   const rawSide =
-    decoded !== null && Result.isSuccess(decoded)
-      ? decoded.success.side
-      : asNonEmptyString(rawCandidate?.['side'] ?? featureInputs?.['side'] ?? jevStateCandidate?.['direction'])
+    valid?.side ??
+    asNonEmptyString(rawCandidate?.['side'] ?? featureInputs?.['side'] ?? jevStateCandidate?.['direction'])
   const side: 'LONG' | 'SHORT' | null = rawSide === 'LONG' || rawSide === 'SHORT' ? rawSide : null
 
   const semanticsResult = tag !== null ? mapXenonTagToSemantics(tag) : null
   const semantics = semanticsResult !== null && Result.isSuccess(semanticsResult) ? semanticsResult.success : null
 
-  const originatingMinute =
-    decoded !== null && Result.isSuccess(decoded)
-      ? decoded.success.originatingMinute
-      : asFiniteNumber(rawCandidate?.['originatingMinute'])
-  const signalMinute =
-    decoded !== null && Result.isSuccess(decoded)
-      ? decoded.success.signalMinute
-      : asFiniteNumber(rawCandidate?.['signalMinute'])
+  const originatingMinute = valid?.originatingMinute ?? asFiniteNumber(rawCandidate?.['originatingMinute'])
+  const signalMinute = valid?.signalMinute ?? asFiniteNumber(rawCandidate?.['signalMinute'])
   const isGraceContinuation =
     originatingMinute !== null && signalMinute !== null ? signalMinute > originatingMinute : null
 
   const rawOpeningHistory =
-    decoded !== null && Result.isSuccess(decoded)
-      ? decoded.success.openingHistory
-      : Array.isArray(rawCandidate?.['openingHistory'])
-        ? rawCandidate['openingHistory']
-        : undefined
+    valid?.openingHistory ??
+    (Array.isArray(rawCandidate?.['openingHistory']) ? rawCandidate['openingHistory'] : undefined)
 
   return {
     tag,
@@ -416,40 +505,194 @@ export const extractV59CandidateAttribution = (
     originatingMinute,
     signalMinute,
     isGraceContinuation,
-    entryPriceMicros:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.entryPriceMicros
-        : asBigIntString(rawCandidate?.['entryPriceMicros']),
-    stopPriceMicros:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.stopPriceMicros
-        : asBigIntString(rawCandidate?.['stopPriceMicros']),
-    stopBps:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.stopBps
-        : asFiniteNumber(rawCandidate?.['stopBps'] ?? featureInputs?.['stopBps']),
-    rawSignalValue:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.featureInputs.rawSignalValue
-        : asFiniteNumber(featureInputs?.['rawSignalValue']),
-    atr10Bps:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.featureInputs.atr10Bps
-        : asFiniteNumber(featureInputs?.['atr10Bps']),
-    spreadBps:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.featureInputs.spreadBps
-        : asFiniteNumber(featureInputs?.['spreadBps']),
+    entryPriceMicros: valid?.entryPriceMicros ?? asBigIntString(rawCandidate?.['entryPriceMicros']),
+    stopPriceMicros: valid?.stopPriceMicros ?? asBigIntString(rawCandidate?.['stopPriceMicros']),
+    stopBps: valid?.stopBps ?? asFiniteNumber(rawCandidate?.['stopBps'] ?? featureInputs?.['stopBps']),
+    rawSignalValue: valid?.featureInputs.rawSignalValue ?? asFiniteNumber(featureInputs?.['rawSignalValue']),
+    atr10Bps: valid?.featureInputs.atr10Bps ?? asFiniteNumber(featureInputs?.['atr10Bps']),
+    spreadBps: valid?.featureInputs.spreadBps ?? asFiniteNumber(featureInputs?.['spreadBps']),
     wideRecovered:
-      decoded !== null && Result.isSuccess(decoded)
-        ? decoded.success.featureInputs.wideRecovered
-        : typeof featureInputs?.['wideRecovered'] === 'boolean'
-          ? featureInputs['wideRecovered']
-          : null,
+      valid?.featureInputs.wideRecovered ??
+      (typeof featureInputs?.['wideRecovered'] === 'boolean' ? featureInputs['wideRecovered'] : null),
     hasOpeningHistory: rawCandidate === null ? null : rawOpeningHistory !== undefined,
     openingHistoryBarCount: rawOpeningHistory === undefined ? null : rawOpeningHistory.length,
     chartAssetKey,
   }
+}
+
+const isClockOrdered = (
+  startAt: string | null | undefined,
+  endAt: string | null | undefined,
+  strict = false,
+): boolean => {
+  if (startAt == null || endAt == null) return true
+  const startMs = parseUtcMillis(startAt)
+  const endMs = parseUtcMillis(endAt)
+  if (startMs === undefined || endMs === undefined) return false
+  return strict ? startMs < endMs : startMs <= endMs
+}
+
+/** Enforces src/jev/evidence.ts, src/jev/resolution.ts, and src/jev/batch.ts usability rules. */
+export const assessInferenceUsability = (input: {
+  readonly requestId: string
+  readonly observedAt: string | null
+  readonly requestExpiresAt: string | null
+  readonly hasReceiptPayload: boolean
+  readonly receiptRequestId: string | null
+  readonly receiptHash: string | null
+  readonly receiptOutcomeStatus: string | null
+  readonly dispositionStatus: string | null
+  readonly jevStatus: string | null
+  readonly receiptStartedAt: string | null
+  readonly receiptCompletedAt: string | null
+  readonly completionCompletedAt: string | null
+  readonly handoffRecordedAt: string | null
+  readonly jevStartedAt: string | null
+  readonly jevCompletedAt: string | null
+  readonly resolution: ResolutionContextInput | undefined
+  readonly batch: BatchContextInput | undefined
+}): InferenceUsability => {
+  if (!input.hasReceiptPayload) return 'MISSING_RECEIPT'
+  if (
+    input.receiptOutcomeStatus !== 'COMPLETED' ||
+    input.dispositionStatus !== 'READY' ||
+    input.jevStatus !== 'RECEIVED'
+  ) {
+    return 'INFERENCE_UNAVAILABLE'
+  }
+  if (input.receiptRequestId !== null && input.requestId !== '' && input.receiptRequestId !== input.requestId) {
+    return 'INFERENCE_UNAVAILABLE'
+  }
+  if (
+    !isClockOrdered(input.observedAt, input.receiptStartedAt) ||
+    !isClockOrdered(input.receiptStartedAt, input.receiptCompletedAt) ||
+    !isClockOrdered(input.jevStartedAt, input.jevCompletedAt) ||
+    !isClockOrdered(input.completionCompletedAt, input.receiptCompletedAt) ||
+    !isClockOrdered(input.receiptStartedAt, input.handoffRecordedAt) ||
+    !isClockOrdered(input.receiptCompletedAt, input.requestExpiresAt, true)
+  ) {
+    return 'INFERENCE_UNAVAILABLE'
+  }
+  if (input.resolution !== undefined) {
+    if (input.resolution.status !== 'RECORDED') return 'INFERENCE_UNAVAILABLE'
+    if (
+      input.resolution.receiptHash != null &&
+      input.receiptHash !== null &&
+      input.resolution.receiptHash !== input.receiptHash
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+  }
+  if (input.batch !== undefined) {
+    if (input.batch.candidateStatus != null && input.batch.candidateStatus !== 'RESOLVED') {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (input.batch.candidateResolutionStatus != null && input.batch.candidateResolutionStatus !== 'RECORDED') {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (
+      input.batch.candidateReceiptHash != null &&
+      input.receiptHash !== null &&
+      input.batch.candidateReceiptHash !== input.receiptHash
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (
+      input.batch.candidateResolutionReceiptHash != null &&
+      input.receiptHash !== null &&
+      input.batch.candidateResolutionReceiptHash !== input.receiptHash
+    ) {
+      return 'INFERENCE_UNAVAILABLE'
+    }
+    if (input.batch.completedAt != null) {
+      if (
+        !isClockOrdered(input.observedAt, input.batch.completedAt) ||
+        !isClockOrdered(input.receiptCompletedAt, input.batch.completedAt) ||
+        !isClockOrdered(input.batch.completedAt, input.batch.expiresAt, true)
+      ) {
+        return 'INFERENCE_UNAVAILABLE'
+      }
+    }
+  }
+  return 'USABLE'
+}
+
+/** Enforces src/jev/batch.ts subject, batch, and [completedAt, expiresAt) validity window rules. */
+export const assessDecisionBinding = (input: {
+  readonly requestId: string
+  readonly snapshotId: string | null
+  readonly authorityGenerationHash: string | null
+  readonly observedAt: string | null
+  readonly requestExpiresAt: string | null
+  readonly receiptCompletedAt: string | null
+  readonly jevCompletedAt: string | null
+  readonly batch: BatchContextInput | undefined
+  readonly decision: DecisionContextInput
+}): DecisionBindingStatus => {
+  const { batch, decision } = input
+  if (decision.batchId != null || batch?.batchId != null) {
+    if (decision.batchId == null || batch?.batchId == null || batch.batchId !== decision.batchId) {
+      return 'UNBOUND_BATCH'
+    }
+  }
+  if (
+    decision.batchResultHash != null &&
+    (batch?.resultHash == null || batch.resultHash !== decision.batchResultHash)
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (decision.snapshotId != null && (input.snapshotId === null || input.snapshotId !== decision.snapshotId)) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    decision.authorityGenerationHash != null &&
+    (input.authorityGenerationHash === null || input.authorityGenerationHash !== decision.authorityGenerationHash)
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    decision.observedAt != null &&
+    input.observedAt !== null &&
+    input.observedAt !== '' &&
+    input.observedAt !== decision.observedAt
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+  if (
+    decision.batchRequestIds != null &&
+    (input.requestId === '' || !decision.batchRequestIds.includes(input.requestId))
+  ) {
+    return 'UNBOUND_BATCH'
+  }
+
+  const decidedAtMs = decision.decidedAt != null ? parseUtcMillis(decision.decidedAt) : undefined
+  if (decidedAtMs === undefined) return 'INVALID_DECISION_WINDOW'
+
+  const effectiveBatchCompletedAt = batch?.completedAt ?? decision.batchCompletedAt ?? null
+  if (batch?.batchId != null || decision.batchId != null) {
+    if (effectiveBatchCompletedAt === null || parseUtcMillis(effectiveBatchCompletedAt) === undefined) {
+      return 'INVALID_DECISION_WINDOW'
+    }
+  }
+
+  if (
+    !isClockOrdered(input.observedAt, decision.decidedAt) ||
+    !isClockOrdered(input.receiptCompletedAt, decision.decidedAt) ||
+    !isClockOrdered(input.jevCompletedAt, decision.decidedAt) ||
+    !isClockOrdered(effectiveBatchCompletedAt, decision.decidedAt)
+  ) {
+    return 'INVALID_DECISION_WINDOW'
+  }
+
+  for (const expiresAt of [input.requestExpiresAt, batch?.expiresAt ?? null, decision.batchExpiresAt ?? null]) {
+    if (expiresAt === null) continue
+    const expiresAtMs = parseUtcMillis(expiresAt)
+    if (expiresAtMs === undefined || decidedAtMs >= expiresAtMs) {
+      return 'INVALID_DECISION_WINDOW'
+    }
+  }
+
+  return 'BOUND'
 }
 
 const decodeV59JevRequest = Schema.decodeUnknownResult(V59XenonJevRequestSchema, strictParseOptions)
@@ -458,10 +701,7 @@ export const evaluateV59FilterAttribution = (input: {
   readonly admissionMode: V59AdmissionMode
   readonly symbol: string
   readonly candidate: V59CandidateAttribution
-  readonly hasReceiptPayload: boolean
-  readonly receiptOutcomeStatus: string | null
-  readonly dispositionStatus: string | null
-  readonly jevStatus: string | null
+  readonly inferenceUsability: InferenceUsability
   readonly jevRequest: Record<string, unknown> | null
   readonly jevResponse: unknown
 }): V59FilterAttribution => {
@@ -483,14 +723,8 @@ export const evaluateV59FilterAttribution = (input: {
     compositeQualityMicros: null,
   })
 
-  if (!input.hasReceiptPayload) return unavailable('MISSING_RECEIPT', null, null)
-  if (
-    input.receiptOutcomeStatus !== 'COMPLETED' ||
-    input.dispositionStatus !== 'READY' ||
-    input.jevStatus !== 'RECEIVED'
-  ) {
-    return unavailable('INFERENCE_UNAVAILABLE', null, null)
-  }
+  if (input.inferenceUsability === 'MISSING_RECEIPT') return unavailable('MISSING_RECEIPT', null, null)
+  if (input.inferenceUsability === 'INFERENCE_UNAVAILABLE') return unavailable('INFERENCE_UNAVAILABLE', null, null)
   if (input.candidate.tag === null || input.candidate.side === null || input.symbol.length === 0) {
     return unavailable('INVALID_CANDIDATE', false, 'FAIL_CLOSED_API_ERROR')
   }
@@ -543,12 +777,118 @@ const computeFillVwapPriceAtoms = (
   return (sum / qty).toString()
 }
 
+const emptyExecutionFields = (executionOutcome: ExecutionOutcome) => ({
+  entryIntentId: null as string | null,
+  entryIntentState: null as string | null,
+  entryIntentTerminalOutcome: null as string | null,
+  entryPlannedQuantityAtoms: null as string | null,
+  entryFilledQuantityAtoms: null as string | null,
+  entryFillCount: null as number | null,
+  entryFillVwapPriceAtoms: null as string | null,
+  firstFillAt: null as string | null,
+  lastFillAt: null as string | null,
+  executionOutcome,
+})
+
+const classifyExecutionOutcome = (exec: ExecutionContextInput | undefined) => {
+  if (exec === undefined) return emptyExecutionFields('EXECUTION_UNAVAILABLE')
+  const entryIntentId = exec.entryIntentId ?? null
+  if (entryIntentId === null) return emptyExecutionFields('NO_INTENT')
+
+  const entryPlannedQuantityAtoms = exec.entryPlannedQuantityAtoms ?? null
+  const entryFilledQuantityAtoms = exec.entryFilledQuantityAtoms ?? null
+  const entryFillCount = exec.entryFillCount ?? null
+  const plannedQty =
+    entryPlannedQuantityAtoms !== null && asBigIntString(entryPlannedQuantityAtoms) !== null
+      ? BigInt(entryPlannedQuantityAtoms)
+      : 0n
+  const filledQty =
+    entryFilledQuantityAtoms !== null && asBigIntString(entryFilledQuantityAtoms) !== null
+      ? BigInt(entryFilledQuantityAtoms)
+      : 0n
+  const outcome = exec.entryIntentTerminalOutcome ?? null
+
+  let executionOutcome: ExecutionOutcome
+  if (filledQty > 0n || (entryFillCount !== null && entryFillCount > 0)) {
+    executionOutcome = plannedQty > 0n && filledQty < plannedQty && outcome !== 'FILLED' ? 'PARTIALLY_FILLED' : 'FILLED'
+  } else if (outcome === 'CANCELED') {
+    executionOutcome = 'UNFILLED_CANCELED'
+  } else if (outcome === 'EXPIRED') {
+    executionOutcome = 'UNFILLED_EXPIRED'
+  } else if (outcome === 'REJECTED') {
+    executionOutcome = 'UNFILLED_REJECTED'
+  } else if (outcome === 'BLOCKED') {
+    executionOutcome = 'UNFILLED_BLOCKED'
+  } else {
+    executionOutcome = 'PENDING_OR_OPEN'
+  }
+
+  return {
+    entryIntentId,
+    entryIntentState: exec.entryIntentState ?? null,
+    entryIntentTerminalOutcome: outcome,
+    entryPlannedQuantityAtoms,
+    entryFilledQuantityAtoms,
+    entryFillCount,
+    entryFillVwapPriceAtoms: computeFillVwapPriceAtoms(
+      entryFilledQuantityAtoms,
+      exec.entryFillNotionalQtyPriceSum ?? null,
+      exec.entryFillVwapPriceAtoms ?? null,
+    ),
+    firstFillAt: exec.firstFillAt ?? null,
+    lastFillAt: exec.lastFillAt ?? null,
+    executionOutcome,
+  }
+}
+
+const isValidEntryExecution = (input: {
+  readonly exec: ExecutionContextInput
+  readonly symbol: string
+  readonly strategyDecisionHash: string | null
+  readonly expectedEntrySide: 'BUY' | 'SELL' | null
+  readonly orderedIntentIds: readonly string[] | null | undefined
+}): boolean => {
+  const { exec } = input
+  if (exec.entryIntentId == null) return true
+  if (input.strategyDecisionHash === null || exec.entryIntentDecisionHash !== input.strategyDecisionHash) return false
+  if (exec.entryIntentSymbol != null && exec.entryIntentSymbol !== input.symbol) return false
+  if (input.expectedEntrySide !== null && exec.entryIntentSide !== input.expectedEntrySide) return false
+  if (input.orderedIntentIds != null && !input.orderedIntentIds.includes(exec.entryIntentId)) return false
+  return true
+}
+
+const pairSelectedOutcome = (
+  executionOutcome: ExecutionOutcome,
+  prefix: 'APPROVED' | 'DETERMINISTIC',
+): PairingOutcome => {
+  if (executionOutcome === 'FILLED' || executionOutcome === 'PARTIALLY_FILLED') return `${prefix}_FILLED`
+  if (
+    executionOutcome === 'UNFILLED_CANCELED' ||
+    executionOutcome === 'UNFILLED_EXPIRED' ||
+    executionOutcome === 'UNFILLED_REJECTED' ||
+    executionOutcome === 'UNFILLED_BLOCKED' ||
+    executionOutcome === 'PENDING_OR_OPEN'
+  ) {
+    return `${prefix}_UNFILLED`
+  }
+  if (executionOutcome === 'NO_INTENT') return `${prefix}_NOT_PLANNED`
+  return `${prefix}_EXECUTION_UNAVAILABLE`
+}
+
 export const derivePairedDecisionAndExecution = (input: {
+  readonly requestId?: string | null | undefined
+  readonly snapshotId?: string | null | undefined
+  readonly authorityGenerationHash?: string | null | undefined
+  readonly observedAt?: string | null | undefined
+  readonly requestExpiresAt?: string | null | undefined
+  readonly receiptCompletedAt?: string | null | undefined
+  readonly jevCompletedAt?: string | null | undefined
   readonly symbol: string
   readonly recordKind: ReceiptObservabilityRecordKind
-  readonly hasReceiptPayload: boolean
-  readonly jevStatus: string | null
+  readonly inferenceUsability: InferenceUsability
+  readonly v59CandidateSide?: 'LONG' | 'SHORT' | null | undefined
   readonly v59Filter: V59FilterAttribution | null
+  readonly batch?: BatchContextInput | undefined
   readonly cycle: CycleContextInput | undefined
   readonly decision: DecisionContextInput | undefined
   readonly execution: ExecutionContextInput | undefined
@@ -556,43 +896,210 @@ export const derivePairedDecisionAndExecution = (input: {
   const cycleState = input.cycle?.state ?? null
   const cycleTerminalReason = input.cycle?.terminalReason ?? null
   const cycleDecisionHash = input.cycle?.decisionHash ?? null
-  const decisionHash = input.decision?.decisionHash ?? cycleDecisionHash
-  const strategyDecisionHash = input.decision?.strategyDecisionHash ?? null
-  const decisionSchemaVersion = input.decision?.schemaVersion ?? null
-  const decisionRecordedAt = input.decision?.recordedAt ?? null
-  const decidedAt = input.decision?.decidedAt ?? null
-  const targetPlanStatus = input.decision?.targetPlanStatus ?? null
-  const targetPlanReason = input.decision?.targetPlanReason ?? null
-  const proposalId = extractProposalIdForSymbol(input.decision, input.symbol)
+  const baseDecisionHash = input.decision?.decisionHash ?? cycleDecisionHash
+  const baseStrategyDecisionHash = input.decision?.strategyDecisionHash ?? null
+  const decisionPresent: boolean | null =
+    input.decision !== undefined
+      ? baseDecisionHash !== null && baseStrategyDecisionHash !== null
+      : input.cycle !== undefined
+        ? cycleDecisionHash !== null
+        : null
 
-  const hasDecisionContext = input.decision !== undefined
-  const decisionPresent: boolean | null = hasDecisionContext
-    ? decisionHash !== null && strategyDecisionHash !== null
-    : input.cycle !== undefined
-      ? cycleDecisionHash !== null
+  const candidateOrderSide = expectedOrderSideForCandidate(input.v59CandidateSide)
+  const targetWeight =
+    input.symbol.length > 0 && input.decision?.targetWeights != null
+      ? input.decision.targetWeights[input.symbol]
+      : undefined
+  const targetWeightOrderSide = expectedOrderSideForTargetWeight(targetWeight)
+  const sideMismatch =
+    candidateOrderSide !== null && targetWeightOrderSide !== null && candidateOrderSide !== targetWeightOrderSide
+  const expectedEntrySide = candidateOrderSide ?? targetWeightOrderSide
+
+  // Base inference approval status before decision/window checks.
+  const baseInferenceStatus = ((): JevApprovalStatus => {
+    if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') return 'EXCLUDED_PRE_INFERENCE'
+    if (input.inferenceUsability === 'MISSING_RECEIPT') return 'MISSING_RECEIPT'
+    if (input.inferenceUsability === 'INFERENCE_UNAVAILABLE') return 'INFERENCE_UNAVAILABLE'
+    if (input.v59Filter !== null) return input.v59Filter.admitted === true ? 'APPROVED' : 'VETOED'
+    return 'LEGACY_UNSCORED'
+  })()
+
+  // Handle CYCLE_WITHOUT_REQUEST separately (including v58 deterministic selections).
+  if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') {
+    const selectedSymbols = input.decision?.selectedSymbols ?? null
+    const isDeterministicSelection =
+      decisionPresent === true &&
+      input.symbol.length > 0 &&
+      selectedSymbols !== null &&
+      selectedSymbols.includes(input.symbol)
+
+    if (isDeterministicSelection) {
+      const execValid =
+        input.execution !== undefined &&
+        isValidEntryExecution({
+          exec: input.execution,
+          symbol: input.symbol,
+          strategyDecisionHash: baseStrategyDecisionHash,
+          expectedEntrySide,
+          orderedIntentIds: input.decision?.orderedIntentIds,
+        })
+      const execFields = classifyExecutionOutcome(execValid ? input.execution : undefined)
+      return {
+        cycleState,
+        cycleTerminalReason,
+        decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+        decisionHash: baseDecisionHash,
+        strategyDecisionHash: baseStrategyDecisionHash,
+        decisionRecordedAt: input.decision?.recordedAt ?? null,
+        decidedAt: input.decision?.decidedAt ?? null,
+        decisionPresent,
+        decisionSelected: true,
+        decisionRejectionReason: null,
+        decisionSelectionStatus: 'SELECTED',
+        targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+        targetPlanReason: input.decision?.targetPlanReason ?? null,
+        proposalId: extractProposalIdForSymbol(input.decision, input.symbol),
+        ...execFields,
+        jevApprovalStatus: 'DETERMINISTIC_NO_INFERENCE',
+        pairingOutcome: pairSelectedOutcome(execFields.executionOutcome, 'DETERMINISTIC'),
+      }
+    }
+
+    const jevApprovalStatus: JevApprovalStatus =
+      decisionPresent === false
+        ? 'MISSING_DECISION'
+        : decisionPresent === null
+          ? 'DECISION_UNAVAILABLE'
+          : 'EXCLUDED_PRE_INFERENCE'
+    const pairingOutcome: PairingOutcome =
+      decisionPresent === false
+        ? 'MISSING_DECISION'
+        : decisionPresent === null
+          ? 'PROPOSED_DECISION_UNAVAILABLE'
+          : 'EXCLUDED_PRE_INFERENCE'
+    return {
+      cycleState,
+      cycleTerminalReason,
+      decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+      decisionHash: baseDecisionHash,
+      strategyDecisionHash: baseStrategyDecisionHash,
+      decisionRecordedAt: input.decision?.recordedAt ?? null,
+      decidedAt: input.decision?.decidedAt ?? null,
+      decisionPresent,
+      decisionSelected: decisionPresent === true ? false : null,
+      decisionRejectionReason: null,
+      decisionSelectionStatus:
+        decisionPresent === false
+          ? 'MISSING_DECISION'
+          : decisionPresent === null
+            ? 'DECISION_UNAVAILABLE'
+            : 'DEFERRED_OR_UNSELECTED',
+      targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+      targetPlanReason: input.decision?.targetPlanReason ?? null,
+      proposalId: null,
+      ...emptyExecutionFields(input.execution === undefined ? 'EXECUTION_UNAVAILABLE' : 'NO_INTENT'),
+      jevApprovalStatus,
+      pairingOutcome,
+    }
+  }
+
+  // EVALUATION_REQUEST path: enforce binding & validity window when decision is present.
+  const binding: DecisionBindingStatus | null =
+    decisionPresent === true && input.decision !== undefined
+      ? assessDecisionBinding({
+          requestId: input.requestId ?? '',
+          snapshotId: input.snapshotId ?? null,
+          authorityGenerationHash: input.authorityGenerationHash ?? null,
+          observedAt: input.observedAt ?? null,
+          requestExpiresAt: input.requestExpiresAt ?? null,
+          receiptCompletedAt: input.receiptCompletedAt ?? null,
+          jevCompletedAt: input.jevCompletedAt ?? null,
+          batch: input.batch,
+          decision: input.decision,
+        })
       : null
+
+  if (binding === 'UNBOUND_BATCH') {
+    const jevApprovalStatus: JevApprovalStatus =
+      baseInferenceStatus === 'APPROVED' ? 'UNBOUND_TO_DECISION' : baseInferenceStatus
+    const pairingOutcome: PairingOutcome =
+      baseInferenceStatus === 'MISSING_RECEIPT' || baseInferenceStatus === 'INFERENCE_UNAVAILABLE'
+        ? baseInferenceStatus
+        : baseInferenceStatus === 'VETOED'
+          ? 'VETOED_JEV'
+          : 'UNBOUND_SNAPSHOT'
+    return {
+      cycleState,
+      cycleTerminalReason,
+      decisionSchemaVersion: null,
+      decisionHash: null,
+      strategyDecisionHash: null,
+      decisionRecordedAt: null,
+      decidedAt: null,
+      decisionPresent,
+      decisionSelected: false,
+      decisionRejectionReason: null,
+      decisionSelectionStatus: 'UNBOUND_BATCH',
+      targetPlanStatus: null,
+      targetPlanReason: null,
+      proposalId: null,
+      ...emptyExecutionFields(
+        baseInferenceStatus === 'INFERENCE_UNAVAILABLE' || baseInferenceStatus === 'MISSING_RECEIPT'
+          ? 'EXECUTION_UNAVAILABLE'
+          : 'NO_INTENT',
+      ),
+      jevApprovalStatus,
+      pairingOutcome,
+    }
+  }
+
+  if (binding === 'INVALID_DECISION_WINDOW') {
+    const jevApprovalStatus: JevApprovalStatus =
+      baseInferenceStatus === 'APPROVED' ? 'OUTSIDE_VALIDITY_WINDOW' : baseInferenceStatus
+    const pairingOutcome: PairingOutcome =
+      baseInferenceStatus === 'MISSING_RECEIPT' || baseInferenceStatus === 'INFERENCE_UNAVAILABLE'
+        ? baseInferenceStatus
+        : baseInferenceStatus === 'VETOED'
+          ? 'VETOED_JEV'
+          : 'INVALID_DECISION_WINDOW'
+    return {
+      cycleState,
+      cycleTerminalReason,
+      decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+      decisionHash: baseDecisionHash,
+      strategyDecisionHash: baseStrategyDecisionHash,
+      decisionRecordedAt: input.decision?.recordedAt ?? null,
+      decidedAt: input.decision?.decidedAt ?? null,
+      decisionPresent,
+      decisionSelected: false,
+      decisionRejectionReason: null,
+      decisionSelectionStatus: 'INVALID_DECISION_WINDOW',
+      targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+      targetPlanReason: input.decision?.targetPlanReason ?? null,
+      proposalId: null,
+      ...emptyExecutionFields('EXECUTION_UNAVAILABLE'),
+      jevApprovalStatus,
+      pairingOutcome,
+    }
+  }
 
   const selectedSymbols = input.decision?.selectedSymbols ?? null
   const rejections = input.decision?.entryPlanRejections ?? null
   const decisionSelected: boolean | null =
-    input.recordKind === 'CYCLE_WITHOUT_REQUEST'
-      ? decisionPresent === true
-        ? false
-        : null
-      : decisionPresent === true && selectedSymbols !== null
-        ? selectedSymbols.includes(input.symbol)
-        : null
+    decisionPresent === true && selectedSymbols !== null
+      ? !sideMismatch && selectedSymbols.includes(input.symbol)
+      : null
   const rawRejectionReason =
     decisionPresent === true && rejections !== null && Object.hasOwn(rejections, input.symbol)
       ? asNonEmptyString(rejections[input.symbol])
       : null
-  // Live retainedVetoV59 edge case (2026-12-23 fd9981b9...): selectedSymbols takes precedence over provisional rejections.
+  // Live retainedVetoV59 edge case (2026-12-23): selectedSymbols takes precedence over provisional rejections.
   const decisionRejectionReason: string | null = decisionSelected === true ? null : rawRejectionReason
 
   let decisionSelectionStatus: DecisionSelectionStatus
   if (decisionPresent === false) {
     decisionSelectionStatus = 'MISSING_DECISION'
-  } else if (decisionPresent === null || (input.recordKind === 'EVALUATION_REQUEST' && decisionSelected === null)) {
+  } else if (decisionPresent === null || decisionSelected === null) {
     decisionSelectionStatus = 'DECISION_UNAVAILABLE'
   } else if (decisionSelected === true) {
     decisionSelectionStatus = 'SELECTED'
@@ -604,90 +1111,42 @@ export const derivePairedDecisionAndExecution = (input: {
     decisionSelectionStatus = 'DEFERRED_OR_UNSELECTED'
   }
 
-  // Isolate entry intent: never misattribute a closure/exit intent whose decisionHash differs from strategyDecisionHash.
-  const rawExecution = input.execution
-  const isMismatchedIntent =
-    rawExecution !== undefined &&
-    rawExecution.entryIntentId !== null &&
-    rawExecution.entryIntentId !== undefined &&
-    rawExecution.entryIntentDecisionHash !== null &&
-    rawExecution.entryIntentDecisionHash !== undefined &&
-    strategyDecisionHash !== null &&
-    rawExecution.entryIntentDecisionHash !== strategyDecisionHash
-
-  const effectiveExec = isMismatchedIntent ? undefined : rawExecution
-  const entryIntentId = effectiveExec?.entryIntentId ?? null
-  const entryIntentState = effectiveExec?.entryIntentState ?? null
-  const entryIntentTerminalOutcome = effectiveExec?.entryIntentTerminalOutcome ?? null
-  const entryPlannedQuantityAtoms = effectiveExec?.entryPlannedQuantityAtoms ?? null
-  const entryFilledQuantityAtoms = effectiveExec?.entryFilledQuantityAtoms ?? null
-  const entryFillCount = effectiveExec?.entryFillCount ?? null
-  const entryFillVwapPriceAtoms = computeFillVwapPriceAtoms(
-    entryFilledQuantityAtoms,
-    effectiveExec?.entryFillNotionalQtyPriceSum ?? null,
-    effectiveExec?.entryFillVwapPriceAtoms ?? null,
-  )
-  const firstFillAt = effectiveExec?.firstFillAt ?? null
-  const lastFillAt = effectiveExec?.lastFillAt ?? null
-
-  let executionOutcome: ExecutionOutcome
-  if (effectiveExec === undefined) {
-    executionOutcome = 'EXECUTION_UNAVAILABLE'
-  } else if (entryIntentId === null) {
-    executionOutcome = 'NO_INTENT'
+  // Only attach execution when inference is usable and this exact candidate was selected by the bound decision.
+  const canAttachExecution =
+    decisionSelected === true && (baseInferenceStatus === 'APPROVED' || baseInferenceStatus === 'LEGACY_UNSCORED')
+  let execFields: ReturnType<typeof classifyExecutionOutcome>
+  if (!canAttachExecution) {
+    execFields = emptyExecutionFields(
+      decisionPresent === false ||
+        input.execution === undefined ||
+        baseInferenceStatus === 'INFERENCE_UNAVAILABLE' ||
+        baseInferenceStatus === 'MISSING_RECEIPT'
+        ? 'EXECUTION_UNAVAILABLE'
+        : 'NO_INTENT',
+    )
   } else {
-    const plannedQty =
-      entryPlannedQuantityAtoms !== null && asBigIntString(entryPlannedQuantityAtoms) !== null
-        ? BigInt(entryPlannedQuantityAtoms)
-        : 0n
-    const filledQty =
-      entryFilledQuantityAtoms !== null && asBigIntString(entryFilledQuantityAtoms) !== null
-        ? BigInt(entryFilledQuantityAtoms)
-        : 0n
-    if (filledQty > 0n || (entryFillCount !== null && entryFillCount > 0)) {
-      if (plannedQty > 0n && filledQty < plannedQty && entryIntentTerminalOutcome !== 'FILLED') {
-        executionOutcome = 'PARTIALLY_FILLED'
-      } else {
-        executionOutcome = 'FILLED'
-      }
-    } else if (entryIntentTerminalOutcome === 'CANCELED') {
-      executionOutcome = 'UNFILLED_CANCELED'
-    } else if (entryIntentTerminalOutcome === 'EXPIRED') {
-      executionOutcome = 'UNFILLED_EXPIRED'
-    } else if (entryIntentTerminalOutcome === 'REJECTED') {
-      executionOutcome = 'UNFILLED_REJECTED'
-    } else if (entryIntentTerminalOutcome === 'BLOCKED') {
-      executionOutcome = 'UNFILLED_BLOCKED'
-    } else {
-      executionOutcome = 'PENDING_OR_OPEN'
-    }
+    const execValid =
+      input.execution !== undefined &&
+      isValidEntryExecution({
+        exec: input.execution,
+        symbol: input.symbol,
+        strategyDecisionHash: baseStrategyDecisionHash,
+        expectedEntrySide,
+        orderedIntentIds: input.decision?.orderedIntentIds,
+      })
+    execFields = classifyExecutionOutcome(execValid ? input.execution : undefined)
   }
 
-  let jevApprovalStatus: JevApprovalStatus
-  if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') {
-    jevApprovalStatus = 'EXCLUDED_PRE_INFERENCE'
-  } else if (input.v59Filter !== null) {
-    if (input.v59Filter.status === 'MISSING_RECEIPT') {
-      jevApprovalStatus = 'MISSING_RECEIPT'
-    } else if (input.v59Filter.status === 'INFERENCE_UNAVAILABLE') {
-      jevApprovalStatus = 'INFERENCE_UNAVAILABLE'
-    } else if (input.v59Filter.admitted === true) {
-      jevApprovalStatus = 'APPROVED'
-    } else {
-      jevApprovalStatus = 'VETOED'
-    }
-  } else if (!input.hasReceiptPayload) {
-    jevApprovalStatus = 'MISSING_RECEIPT'
-  } else if (input.jevStatus !== 'RECEIVED') {
-    jevApprovalStatus = 'INFERENCE_UNAVAILABLE'
-  } else {
-    jevApprovalStatus = 'LEGACY_UNSCORED'
-  }
+  // Never emit APPROVED when the decision is missing or unavailable.
+  const jevApprovalStatus: JevApprovalStatus =
+    baseInferenceStatus === 'APPROVED' && decisionPresent === false
+      ? 'MISSING_DECISION'
+      : baseInferenceStatus === 'APPROVED' && decisionPresent === null
+        ? 'DECISION_UNAVAILABLE'
+        : baseInferenceStatus
 
   let pairingOutcome: PairingOutcome
-  if (input.recordKind === 'CYCLE_WITHOUT_REQUEST') {
-    pairingOutcome = decisionPresent === false ? 'MISSING_DECISION' : 'EXCLUDED_PRE_INFERENCE'
-  } else if (jevApprovalStatus === 'MISSING_RECEIPT') {
+  if (jevApprovalStatus === 'MISSING_RECEIPT') {
     pairingOutcome = 'MISSING_RECEIPT'
   } else if (jevApprovalStatus === 'INFERENCE_UNAVAILABLE') {
     pairingOutcome = 'INFERENCE_UNAVAILABLE'
@@ -703,47 +1162,26 @@ export const derivePairedDecisionAndExecution = (input: {
     pairingOutcome = jevApprovalStatus === 'APPROVED' ? 'APPROVED_DEFERRED_OTHER_LEG' : 'PROPOSED_DECISION_UNAVAILABLE'
   } else if (decisionSelectionStatus === 'DECISION_UNAVAILABLE') {
     pairingOutcome = 'PROPOSED_DECISION_UNAVAILABLE'
-  } else if (executionOutcome === 'FILLED' || executionOutcome === 'PARTIALLY_FILLED') {
-    pairingOutcome = 'APPROVED_FILLED'
-  } else if (
-    executionOutcome === 'UNFILLED_CANCELED' ||
-    executionOutcome === 'UNFILLED_EXPIRED' ||
-    executionOutcome === 'UNFILLED_REJECTED' ||
-    executionOutcome === 'UNFILLED_BLOCKED' ||
-    executionOutcome === 'PENDING_OR_OPEN'
-  ) {
-    pairingOutcome = 'APPROVED_UNFILLED'
-  } else if (executionOutcome === 'NO_INTENT') {
-    pairingOutcome = 'APPROVED_NOT_PLANNED'
   } else {
-    pairingOutcome = 'APPROVED_EXECUTION_UNAVAILABLE'
+    pairingOutcome = pairSelectedOutcome(execFields.executionOutcome, 'APPROVED')
   }
 
   return {
     cycleState,
     cycleTerminalReason,
-    decisionSchemaVersion,
-    decisionHash,
-    strategyDecisionHash,
-    decisionRecordedAt,
-    decidedAt,
+    decisionSchemaVersion: input.decision?.schemaVersion ?? null,
+    decisionHash: baseDecisionHash,
+    strategyDecisionHash: baseStrategyDecisionHash,
+    decisionRecordedAt: input.decision?.recordedAt ?? null,
+    decidedAt: input.decision?.decidedAt ?? null,
     decisionPresent,
     decisionSelected,
     decisionRejectionReason,
     decisionSelectionStatus,
-    targetPlanStatus,
-    targetPlanReason,
-    proposalId,
-    entryIntentId,
-    entryIntentState,
-    entryIntentTerminalOutcome,
-    entryPlannedQuantityAtoms,
-    entryFilledQuantityAtoms,
-    entryFillCount,
-    entryFillVwapPriceAtoms,
-    firstFillAt,
-    lastFillAt,
-    executionOutcome,
+    targetPlanStatus: input.decision?.targetPlanStatus ?? null,
+    targetPlanReason: input.decision?.targetPlanReason ?? null,
+    proposalId: decisionSelected === true ? extractProposalIdForSymbol(input.decision, input.symbol) : null,
+    ...execFields,
     jevApprovalStatus,
     pairingOutcome,
   }
@@ -801,7 +1239,12 @@ export const summarizeJevReceiptObservabilityCoverage = (
       else if (row.decisionPresent === false) cyclesWithMissingDecision.add(row.cycleId)
     }
     if (row.decisionPresent === null) unknownDecisionCount += 1
-    if (row.pairingOutcome === 'APPROVED_EXECUTION_UNAVAILABLE') unknownExecutionForSelectedCount += 1
+    if (
+      row.pairingOutcome === 'APPROVED_EXECUTION_UNAVAILABLE' ||
+      row.pairingOutcome === 'DETERMINISTIC_EXECUTION_UNAVAILABLE'
+    ) {
+      unknownExecutionForSelectedCount += 1
+    }
   }
 
   for (const cycleId of cyclesWithRequests) cyclesWithoutRequests.delete(cycleId)

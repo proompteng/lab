@@ -4,30 +4,36 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Data, Effect, FileSystem, Layer, Logger, Result, Schema, Stdio, Stream } from 'effect'
 
-import { researchReaderConfig } from '@/src/db/research-reader-config'
 import { PostgresClientLive } from '@/src/db/postgres-client'
+import { researchReaderConfig } from '@/src/db/research-reader-config'
 import { CompositeGateEvidence } from '@/src/jev/composite-scoring'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import {
-  classifyV59PolicyProfile,
+  asBigIntString,
+  asFiniteNumber,
+  asNonEmptyString,
+  assessInferenceUsability,
   computeAccountBindingHash,
   computeNonNegativeLagMs,
   derivePairedDecisionAndExecution,
   evaluateV59FilterAttribution,
+  expectedOrderSideForCandidate,
+  expectedOrderSideForTargetWeight,
   extractV59CandidateAttribution,
-  resolveV59AdmissionMode,
+  isRecord,
+  resolveProtocolIdentity,
   sanitizeExportRecord,
   summarizeJevReceiptObservabilityCoverage,
   type BatchContextInput,
   type CycleContextInput,
   type DecisionContextInput,
+  type DecisionSelectionStatus,
   type ExecutionContextInput,
   type ExecutionOutcome,
   type JevApprovalStatus,
   type JevReceiptObservabilityCoverage,
   type PairingOutcome,
-  type DecisionSelectionStatus,
   type ReceiptObservabilityRecordKind,
   type ResolutionContextInput,
   type V59AdmissionMode,
@@ -36,33 +42,7 @@ import {
   type V59PolicyProfile,
 } from '@/tools/jev/receipt-observability-pairing'
 
-export {
-  classifyV59PolicyProfile,
-  computeAccountBindingHash,
-  computeNonNegativeLagMs,
-  derivePairedDecisionAndExecution,
-  evaluateV59FilterAttribution,
-  extractV59CandidateAttribution,
-  PRIVATE_ID_KEY_NAMES,
-  resolveV59AdmissionMode,
-  sanitizeExportValue,
-  summarizeJevReceiptObservabilityCoverage,
-  type BatchContextInput,
-  type CycleContextInput,
-  type DecisionContextInput,
-  type DecisionSelectionStatus,
-  type ExecutionContextInput,
-  type ExecutionOutcome,
-  type JevApprovalStatus,
-  type JevReceiptObservabilityCoverage,
-  type PairingOutcome,
-  type ReceiptObservabilityRecordKind,
-  type ResolutionContextInput,
-  type V59AdmissionMode,
-  type V59CandidateAttribution,
-  type V59FilterAttribution,
-  type V59PolicyProfile,
-} from '@/tools/jev/receipt-observability-pairing'
+export { computeAccountBindingHash }
 
 export const jevReceiptObservabilitySchemaVersion = 'bayn.jev-receipt-observability.v2' as const
 export const jevReceiptObservabilityExportSchemaVersion = 'bayn.jev-receipt-observability-export.v2' as const
@@ -175,6 +155,8 @@ export const observabilityTsvColumns = [
   'execution_outcome',
   'pairing_outcome',
 ] as const
+
+type ObservabilityTsvColumn = (typeof observabilityTsvColumns)[number]
 
 export class ReceiptObservabilityError extends Data.TaggedError('ReceiptObservabilityError')<{
   readonly message: string
@@ -336,25 +318,6 @@ export interface ExtractJevReceiptObservabilityInput {
   readonly execution?: ExecutionContextInput | undefined
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asString = (value: unknown): string | null => (typeof value === 'string' && value.length > 0 ? value : null)
-
-const asFiniteNumber = (value: unknown): number | null => {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
-}
-
-const asBigIntString = (value: unknown): string | null => {
-  if (typeof value === 'string' && /^-?(?:0|[1-9][0-9]*)$/.test(value)) return value
-  return null
-}
-
 const asStringArray = (value: unknown): readonly string[] | null =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : null
 
@@ -510,10 +473,10 @@ export const extractJevReceiptObservabilityRow = (
   const req = input.requestPayload
   const rec = input.receiptPayload
   const hasReceiptPayload = rec !== null
-  const requestId = asString(req['requestId']) ?? ''
-  const cycleId = asString(req['cycleId']) ?? input.cycle?.cycleId ?? ''
-  const symbol = asString(req['symbol']) ?? ''
-  const observedAt = asString(req['observedAt']) ?? input.decision?.observedAt ?? ''
+  const requestId = asNonEmptyString(req['requestId']) ?? ''
+  const cycleId = asNonEmptyString(req['cycleId']) ?? input.cycle?.cycleId ?? ''
+  const symbol = asNonEmptyString(req['symbol']) ?? ''
+  const observedAt = asNonEmptyString(req['observedAt']) ?? ''
 
   const innerReq = isRecord(req['request']) ? req['request'] : null
   const funding = innerReq !== null && isRecord(innerReq['funding']) ? innerReq['funding'] : null
@@ -534,20 +497,23 @@ export const extractJevReceiptObservabilityRow = (
   const bidMicros = funding !== null ? asBigIntString(funding['bidMicros']) : null
   const askMicros = funding !== null ? asBigIntString(funding['askMicros']) : null
   const capitalMicros = funding !== null ? asBigIntString(funding['capitalMicros']) : null
-  const protocolSchemaVersion = protocol !== null ? asString(protocol['schemaVersion']) : null
-  const equityPolicyHash = protocol !== null ? asString(protocol['equityPolicyHash']) : null
-  const authorityGenerationHash = asString(req['authorityGenerationHash'])
-  const snapshotId = asString(req['snapshotId'])
-  const batchId = input.batch?.batchId ?? input.decision?.batchId ?? null
   const strategyProtocolHash = input.cycle?.strategyProtocolHash ?? null
+  const protocolIdentity = resolveProtocolIdentity({
+    protocolSchemaVersion: protocol !== null ? asNonEmptyString(protocol['schemaVersion']) : null,
+    equityPolicyHash: protocol !== null ? asNonEmptyString(protocol['equityPolicyHash']) : null,
+    strategyProtocolHash,
+  })
+  const authorityGenerationHash = asNonEmptyString(req['authorityGenerationHash'])
+  const snapshotId = asNonEmptyString(req['snapshotId'])
+  const batchId = input.batch?.batchId ?? null
   const sessionDate = input.cycle?.sessionDate ?? (observedAt.length >= 10 ? observedAt.slice(0, 10) : null)
 
   const outcome = rec !== null && isRecord(rec['outcome']) ? rec['outcome'] : null
-  const receiptOutcomeStatus = outcome !== null ? asString(outcome['status']) : null
+  const receiptOutcomeStatus = outcome !== null ? asNonEmptyString(outcome['status']) : null
   const completion = outcome !== null && isRecord(outcome['completion']) ? outcome['completion'] : null
   const handoff = completion !== null && isRecord(completion['handoff']) ? completion['handoff'] : null
-  const handoffSchemaVersion = handoff !== null ? asString(handoff['schemaVersion']) : null
-  const handoffRecordedAt = handoff !== null ? asString(handoff['recordedAt']) : null
+  const handoffSchemaVersion = handoff !== null ? asNonEmptyString(handoff['schemaVersion']) : null
+  const handoffRecordedAt = handoff !== null ? asNonEmptyString(handoff['recordedAt']) : null
   const disposition = handoff !== null && isRecord(handoff['disposition']) ? handoff['disposition'] : null
   const evaluation = disposition !== null && isRecord(disposition['evaluation']) ? disposition['evaluation'] : null
   const jev = completion !== null && isRecord(completion['jev']) ? completion['jev'] : null
@@ -555,23 +521,22 @@ export const extractJevReceiptObservabilityRow = (
   const response = inference !== null && isRecord(inference['response']) ? inference['response'] : null
   const jevRequest = disposition !== null && isRecord(disposition['jevRequest']) ? disposition['jevRequest'] : null
 
-  const dispositionStatus = disposition !== null ? asString(disposition['status']) : null
-  const jevStatus = jev !== null ? asString(jev['status']) : null
-  const jevModel = response !== null ? asString(response['model']) : null
-  const jevStartedAt =
-    (inference !== null ? asString(inference['startedAt']) : null) ?? (rec !== null ? asString(rec['startedAt']) : null)
+  const dispositionStatus = disposition !== null ? asNonEmptyString(disposition['status']) : null
+  const jevStatus = jev !== null ? asNonEmptyString(jev['status']) : null
+  const jevModel = response !== null ? asNonEmptyString(response['model']) : null
+  const receiptStartedAt = rec !== null ? asNonEmptyString(rec['startedAt']) : null
+  const jevStartedAt = (inference !== null ? asNonEmptyString(inference['startedAt']) : null) ?? receiptStartedAt
+  const completionCompletedAt = completion !== null ? asNonEmptyString(completion['completedAt']) : null
   const jevCompletedAt =
-    (inference !== null ? asString(inference['completedAt']) : null) ??
-    (completion !== null ? asString(completion['completedAt']) : null) ??
-    (rec !== null ? asString(rec['completedAt']) : null)
-  const receiptCompletedAt =
-    (rec !== null ? asString(rec['completedAt']) : null) ??
-    (completion !== null ? asString(completion['completedAt']) : null)
-  const receiptHash = input.receiptHash ?? (rec !== null ? asString(rec['receiptHash']) : null)
-  const batchCompletedAt = input.batch?.completedAt ?? input.decision?.batchCompletedAt ?? null
-  const batchResultHash = input.batch?.resultHash ?? input.decision?.batchResultHash ?? null
-  const requestExpiresAt =
-    asString(req['expiresAt']) ?? input.batch?.expiresAt ?? input.decision?.batchExpiresAt ?? null
+    (inference !== null ? asNonEmptyString(inference['completedAt']) : null) ??
+    completionCompletedAt ??
+    (rec !== null ? asNonEmptyString(rec['completedAt']) : null)
+  const receiptCompletedAt = (rec !== null ? asNonEmptyString(rec['completedAt']) : null) ?? completionCompletedAt
+  const receiptRequestId = rec !== null ? asNonEmptyString(rec['requestId']) : null
+  const receiptHash = input.receiptHash ?? (rec !== null ? asNonEmptyString(rec['receiptHash']) : null)
+  const batchCompletedAt = input.batch?.completedAt ?? null
+  const batchResultHash = input.batch?.resultHash ?? null
+  const requestExpiresAt = asNonEmptyString(req['expiresAt']) ?? input.batch?.expiresAt ?? null
   const evidenceAvailableAt = batchCompletedAt ?? receiptCompletedAt ?? jevCompletedAt ?? handoffRecordedAt ?? null
 
   const jevAnswers = response !== null && isRecord(response['answers']) ? sanitizeExportRecord(response['answers']) : {}
@@ -592,9 +557,9 @@ export const extractJevReceiptObservabilityRow = (
   const displayedAskShares = obsAskSize !== null && obsAskSize >= 0 ? obsAskSize : null
   const quoteAgeMs = quoteState !== null ? asFiniteNumber(quoteState['ageMs']) : null
   const quoteFeed =
-    (tradeAnchored !== null ? asString(tradeAnchored['feed']) : null) ??
-    (sessionState !== null ? asString(sessionState['feed']) : null) ??
-    (causalQuote !== null ? asString(causalQuote.feed) : null)
+    (tradeAnchored !== null ? asNonEmptyString(tradeAnchored['feed']) : null) ??
+    (sessionState !== null ? asNonEmptyString(sessionState['feed']) : null) ??
+    (causalQuote !== null ? asNonEmptyString(causalQuote.feed) : null)
   const tradeAnchoredPriceMicros = freshTrade !== null ? asBigIntString(freshTrade['priceMicros']) : null
 
   const compositeDecoded =
@@ -605,16 +570,16 @@ export const extractJevReceiptObservabilityRow = (
   const proposalGateEvidence: ProposalGateEvidenceRow[] = []
   if (compositeEvidence !== null) {
     for (const proposal of proposals) {
-      const proposalId = asString(proposal['proposalId'])
+      const proposalId = asNonEmptyString(proposal['proposalId'])
       if (proposalId === null) continue
       const gate = compositeEvidence.proposals[proposalId]
       if (gate === undefined) continue
       const source = isRecord(proposal['source']) ? proposal['source'] : null
-      const rawSide = asString(proposal['positionSide'])
+      const rawSide = asNonEmptyString(proposal['positionSide'])
       const positionSide = rawSide === 'SHORT' ? 'SHORT' : rawSide === 'LONG' ? 'LONG' : 'LONG'
       proposalGateEvidence.push({
         proposalId,
-        setup: source !== null ? asString(source['setup']) : null,
+        setup: source !== null ? asNonEmptyString(source['setup']) : null,
         positionSide,
         stopBeyondStructure: gate.stopBeyondStructure,
         stopTouchedSinceStructure: gate.stopTouchedSinceStructure,
@@ -623,35 +588,63 @@ export const extractJevReceiptObservabilityRow = (
     }
   }
 
-  const v59PolicyProfile = classifyV59PolicyProfile(protocolSchemaVersion, equityPolicyHash)
-  const v59AdmissionMode = resolveV59AdmissionMode(protocolSchemaVersion, equityPolicyHash)
-  const isV59 = v59AdmissionMode !== null
-  const v59Candidate = isV59 ? extractV59CandidateAttribution(req, jevRequest) : null
+  const inferenceUsability = assessInferenceUsability({
+    requestId,
+    observedAt: observedAt === '' ? null : observedAt,
+    requestExpiresAt,
+    hasReceiptPayload,
+    receiptRequestId,
+    receiptHash,
+    receiptOutcomeStatus,
+    dispositionStatus,
+    jevStatus,
+    receiptStartedAt,
+    receiptCompletedAt,
+    completionCompletedAt,
+    handoffRecordedAt,
+    jevStartedAt,
+    jevCompletedAt,
+    resolution: input.resolution,
+    batch: input.batch,
+  })
+
+  const v59Candidate =
+    protocolIdentity.v59AdmissionMode !== null ? extractV59CandidateAttribution(req, jevRequest) : null
   const v59Filter =
-    isV59 && v59Candidate !== null
+    protocolIdentity.v59AdmissionMode !== null && v59Candidate !== null
       ? evaluateV59FilterAttribution({
-          admissionMode: v59AdmissionMode,
+          admissionMode: protocolIdentity.v59AdmissionMode,
           symbol,
           candidate: v59Candidate,
-          hasReceiptPayload,
-          receiptOutcomeStatus,
-          dispositionStatus,
-          jevStatus,
+          inferenceUsability,
           jevRequest,
           jevResponse: response,
         })
       : null
 
   const paired = derivePairedDecisionAndExecution({
+    requestId,
+    snapshotId,
+    authorityGenerationHash,
+    observedAt: observedAt === '' ? null : observedAt,
+    requestExpiresAt,
+    receiptCompletedAt,
+    jevCompletedAt,
     symbol,
     recordKind: 'EVALUATION_REQUEST',
-    hasReceiptPayload,
-    jevStatus,
+    inferenceUsability,
+    v59CandidateSide: v59Candidate?.side ?? null,
     v59Filter,
+    batch: input.batch,
     cycle: input.cycle,
     decision: input.decision,
     execution: input.execution,
   })
+
+  const decisionLagMs =
+    paired.decisionSelectionStatus === 'INVALID_DECISION_WINDOW' || paired.decisionSelectionStatus === 'UNBOUND_BATCH'
+      ? null
+      : computeNonNegativeLagMs(observedAt, paired.decidedAt)
 
   return {
     schemaVersion: jevReceiptObservabilitySchemaVersion,
@@ -670,7 +663,7 @@ export const extractJevReceiptObservabilityRow = (
     jevCompletedAt,
     jevAnswers,
     proposals,
-    protocolSchemaVersion,
+    protocolSchemaVersion: protocolIdentity.protocolSchemaVersion,
     spreadBps: computeSpreadBps(bidMicros, askMicros),
     displayedBidQuantityAtoms,
     displayedBidShares,
@@ -688,9 +681,9 @@ export const extractJevReceiptObservabilityRow = (
       proposalGateEvidence.length === 0
         ? null
         : proposalGateEvidence.some((entry) => entry.deterministicTargetObstruction === 'PRESENT'),
-    macroLongRegime: macroLong !== null ? asString(macroLong['regime']) : null,
+    macroLongRegime: macroLong !== null ? asNonEmptyString(macroLong['regime']) : null,
     macroLongMultiplierBps: macroLong !== null ? asFiniteNumber(macroLong['multiplierBps']) : null,
-    macroShortRegime: macroShort !== null ? asString(macroShort['regime']) : null,
+    macroShortRegime: macroShort !== null ? asNonEmptyString(macroShort['regime']) : null,
     macroShortMultiplierBps: macroShort !== null ? asFiniteNumber(macroShort['multiplierBps']) : null,
     preMarket: summarizePreMarketBars(
       input.preMarketBars,
@@ -704,9 +697,9 @@ export const extractJevReceiptObservabilityRow = (
     snapshotId,
     batchId,
     strategyProtocolHash,
-    equityPolicyHash,
-    v59PolicyProfile,
-    v59AdmissionMode,
+    equityPolicyHash: protocolIdentity.equityPolicyHash,
+    v59PolicyProfile: protocolIdentity.v59PolicyProfile,
+    v59AdmissionMode: protocolIdentity.v59AdmissionMode,
     handoffSchemaVersion,
     receiptHash,
     hasReceiptPayload,
@@ -723,7 +716,7 @@ export const extractJevReceiptObservabilityRow = (
     decisionRecordedAt: paired.decisionRecordedAt,
     inferenceLatencyMs: computeNonNegativeLagMs(jevStartedAt, jevCompletedAt),
     availabilityLagMs: computeNonNegativeLagMs(observedAt, evidenceAvailableAt),
-    decisionLagMs: computeNonNegativeLagMs(observedAt, paired.decidedAt),
+    decisionLagMs,
     v59Candidate,
     v59Filter,
     jevApprovalStatus: paired.jevApprovalStatus,
@@ -753,17 +746,22 @@ export const extractJevReceiptObservabilityRow = (
   }
 }
 
-export const extractCycleWithoutRequestRow = (input: {
+const buildCycleWithoutRequestRow = (input: {
   readonly cycle: CycleContextInput
   readonly decision?: DecisionContextInput | undefined
   readonly execution?: ExecutionContextInput | undefined
+  readonly symbol: string
 }): JevReceiptObservabilityRow => {
   const observedAt = input.decision?.observedAt ?? input.cycle.createdAt ?? ''
+  const protocolIdentity = resolveProtocolIdentity({
+    protocolSchemaVersion: input.decision?.protocolSchemaVersion ?? null,
+    equityPolicyHash: input.decision?.equityPolicyHash ?? null,
+    strategyProtocolHash: input.cycle.strategyProtocolHash ?? null,
+  })
   const paired = derivePairedDecisionAndExecution({
-    symbol: '',
+    symbol: input.symbol,
     recordKind: 'CYCLE_WITHOUT_REQUEST',
-    hasReceiptPayload: false,
-    jevStatus: null,
+    inferenceUsability: 'MISSING_RECEIPT',
     v59Filter: null,
     cycle: input.cycle,
     decision: input.decision,
@@ -774,7 +772,7 @@ export const extractCycleWithoutRequestRow = (input: {
     recordKind: 'CYCLE_WITHOUT_REQUEST',
     requestId: '',
     cycleId: input.cycle.cycleId,
-    symbol: '',
+    symbol: input.symbol,
     observedAt,
     bidMicros: null,
     askMicros: null,
@@ -786,7 +784,7 @@ export const extractCycleWithoutRequestRow = (input: {
     jevCompletedAt: null,
     jevAnswers: {},
     proposals: [],
-    protocolSchemaVersion: null,
+    protocolSchemaVersion: protocolIdentity.protocolSchemaVersion,
     spreadBps: null,
     displayedBidQuantityAtoms: null,
     displayedBidShares: null,
@@ -805,13 +803,13 @@ export const extractCycleWithoutRequestRow = (input: {
     macroShortMultiplierBps: null,
     preMarket: emptyPreMarket,
     sessionDate: input.cycle.sessionDate ?? (observedAt.length >= 10 ? observedAt.slice(0, 10) : null),
-    authorityGenerationHash: null,
-    snapshotId: null,
+    authorityGenerationHash: input.decision?.authorityGenerationHash ?? null,
+    snapshotId: input.decision?.snapshotId ?? null,
     batchId: input.decision?.batchId ?? null,
     strategyProtocolHash: input.cycle.strategyProtocolHash ?? null,
-    equityPolicyHash: null,
-    v59PolicyProfile: null,
-    v59AdmissionMode: null,
+    equityPolicyHash: protocolIdentity.equityPolicyHash,
+    v59PolicyProfile: protocolIdentity.v59PolicyProfile,
+    v59AdmissionMode: protocolIdentity.v59AdmissionMode,
     handoffSchemaVersion: null,
     receiptHash: null,
     hasReceiptPayload: false,
@@ -858,6 +856,44 @@ export const extractCycleWithoutRequestRow = (input: {
   }
 }
 
+export const extractCycleWithoutRequestRows = (input: {
+  readonly cycle: CycleContextInput
+  readonly decision?: DecisionContextInput | undefined
+  readonly execution?: ExecutionContextInput | undefined
+  readonly resolveExecution?: ((symbol: string) => ExecutionContextInput | undefined) | undefined
+}): readonly JevReceiptObservabilityRow[] => {
+  const decisionPresent =
+    input.decision !== undefined
+      ? (input.decision.decisionHash ?? input.cycle.decisionHash ?? null) !== null &&
+        (input.decision.strategyDecisionHash ?? null) !== null
+      : false
+  const selectedSymbols = decisionPresent ? (input.decision?.selectedSymbols ?? []) : []
+  if (selectedSymbols.length > 0) {
+    return selectedSymbols.map((symbol) =>
+      buildCycleWithoutRequestRow({
+        cycle: input.cycle,
+        decision: input.decision,
+        execution: input.resolveExecution !== undefined ? input.resolveExecution(symbol) : input.execution,
+        symbol,
+      }),
+    )
+  }
+  return [
+    buildCycleWithoutRequestRow({
+      cycle: input.cycle,
+      decision: input.decision,
+      execution: input.execution,
+      symbol: '',
+    }),
+  ]
+}
+
+export const extractCycleWithoutRequestRow = (input: {
+  readonly cycle: CycleContextInput
+  readonly decision?: DecisionContextInput | undefined
+  readonly execution?: ExecutionContextInput | undefined
+}): JevReceiptObservabilityRow => extractCycleWithoutRequestRows(input)[0]!
+
 export const buildJevReceiptObservabilityExport = (input: {
   readonly source: JevReceiptObservabilityCoverage['source']
   readonly sessionDate: string | null
@@ -877,117 +913,117 @@ const escapeTsvCell = (value: string | number | boolean | null): string => {
   return String(value).replaceAll('\t', ' ').replaceAll('\r', ' ').replaceAll('\n', ' ')
 }
 
+const tsvColumnGetters: Readonly<
+  Record<ObservabilityTsvColumn, (row: JevReceiptObservabilityRow) => string | number | boolean | null>
+> = {
+  request_id: (row) => row.requestId,
+  cycle_id: (row) => row.cycleId,
+  symbol: (row) => row.symbol,
+  observed_at: (row) => row.observedAt,
+  bid_micros: (row) => row.bidMicros,
+  ask_micros: (row) => row.askMicros,
+  capital_micros: (row) => row.capitalMicros,
+  disposition_status: (row) => row.dispositionStatus,
+  jev_status: (row) => row.jevStatus,
+  jev_model: (row) => row.jevModel,
+  jev_started_at: (row) => row.jevStartedAt,
+  jev_completed_at: (row) => row.jevCompletedAt,
+  jev_answers_json: (row) => JSON.stringify(row.jevAnswers),
+  proposals_json: (row) => JSON.stringify(row.proposals),
+  protocol_version: (row) => row.protocolSchemaVersion,
+  spread_bps: (row) => row.spreadBps,
+  displayed_bid_quantity_atoms: (row) => row.displayedBidQuantityAtoms,
+  displayed_bid_shares: (row) => row.displayedBidShares,
+  displayed_ask_shares: (row) => row.displayedAskShares,
+  quote_age_ms: (row) => row.quoteAgeMs,
+  quote_feed: (row) => row.quoteFeed,
+  trade_anchored_price_micros: (row) => row.tradeAnchoredPriceMicros,
+  composite_evidence_version: (row) => row.compositeEvidenceVersion,
+  proposal_gate_evidence_json: (row) => JSON.stringify(row.proposalGateEvidence),
+  all_stops_beyond_structure: (row) => row.allProposalsStopBeyondStructure,
+  any_stop_touched_since_structure: (row) => row.anyProposalStopTouchedSinceStructure,
+  any_target_obstructed: (row) => row.anyProposalDeterministicTargetObstructed,
+  macro_long_regime: (row) => row.macroLongRegime,
+  macro_long_multiplier_bps: (row) => row.macroLongMultiplierBps,
+  macro_short_regime: (row) => row.macroShortRegime,
+  macro_short_multiplier_bps: (row) => row.macroShortMultiplierBps,
+  premarket_feed: (row) => row.preMarket.feed,
+  premarket_bar_count: (row) => row.preMarket.barCount,
+  premarket_range_bps: (row) => row.preMarket.rangeBps,
+  premarket_volume: (row) => row.preMarket.volume,
+  premarket_gap_bps: (row) => row.preMarket.gapFromPriorCloseBps,
+  record_kind: (row) => row.recordKind,
+  session_date: (row) => row.sessionDate,
+  authority_generation_hash: (row) => row.authorityGenerationHash,
+  snapshot_id: (row) => row.snapshotId,
+  batch_id: (row) => row.batchId,
+  strategy_protocol_hash: (row) => row.strategyProtocolHash,
+  equity_policy_hash: (row) => row.equityPolicyHash,
+  v59_policy_profile: (row) => row.v59PolicyProfile,
+  v59_admission_mode: (row) => row.v59AdmissionMode,
+  handoff_schema_version: (row) => row.handoffSchemaVersion,
+  receipt_hash: (row) => row.receiptHash,
+  request_expires_at: (row) => row.requestExpiresAt,
+  handoff_recorded_at: (row) => row.handoffRecordedAt,
+  receipt_completed_at: (row) => row.receiptCompletedAt,
+  resolution_status: (row) => row.resolutionStatus,
+  resolution_abandoned_at: (row) => row.resolutionAbandonedAt,
+  batch_completed_at: (row) => row.batchCompletedAt,
+  evidence_available_at: (row) => row.evidenceAvailableAt,
+  decided_at: (row) => row.decidedAt,
+  decision_recorded_at: (row) => row.decisionRecordedAt,
+  inference_latency_ms: (row) => row.inferenceLatencyMs,
+  availability_lag_ms: (row) => row.availabilityLagMs,
+  decision_lag_ms: (row) => row.decisionLagMs,
+  v59_tag: (row) => row.v59Candidate?.tag ?? null,
+  v59_side: (row) => row.v59Candidate?.side ?? null,
+  v59_sleeve_family: (row) => row.v59Candidate?.sleeveFamily ?? null,
+  v59_basket_role: (row) => row.v59Candidate?.basketRole ?? null,
+  v59_session_window: (row) => row.v59Candidate?.sessionWindow ?? null,
+  v59_originating_minute: (row) => row.v59Candidate?.originatingMinute ?? null,
+  v59_signal_minute: (row) => row.v59Candidate?.signalMinute ?? null,
+  v59_is_grace_continuation: (row) => row.v59Candidate?.isGraceContinuation ?? null,
+  v59_entry_price_micros: (row) => row.v59Candidate?.entryPriceMicros ?? null,
+  v59_stop_price_micros: (row) => row.v59Candidate?.stopPriceMicros ?? null,
+  v59_stop_bps: (row) => row.v59Candidate?.stopBps ?? null,
+  v59_has_opening_history: (row) => row.v59Candidate?.hasOpeningHistory ?? null,
+  v59_filter_status: (row) => row.v59Filter?.status ?? null,
+  v59_filter_admitted: (row) => row.v59Filter?.admitted ?? null,
+  v59_filter_rejection_reason: (row) => row.v59Filter?.rejectionReason ?? null,
+  v59_filter_tier: (row) => row.v59Filter?.tier ?? null,
+  v59_catalyst_band: (row) => row.v59Filter?.catalystBand ?? null,
+  v59_excursion_band: (row) => row.v59Filter?.excursionBand ?? null,
+  v59_red_flag_band: (row) => row.v59Filter?.redFlagBand ?? null,
+  v59_composite_quality_micros: (row) => row.v59Filter?.compositeQualityMicros ?? null,
+  jev_approval_status: (row) => row.jevApprovalStatus,
+  cycle_state: (row) => row.cycleState,
+  cycle_terminal_reason: (row) => row.cycleTerminalReason,
+  decision_schema_version: (row) => row.decisionSchemaVersion,
+  decision_hash: (row) => row.decisionHash,
+  strategy_decision_hash: (row) => row.strategyDecisionHash,
+  decision_present: (row) => row.decisionPresent,
+  decision_selected: (row) => row.decisionSelected,
+  decision_rejection_reason: (row) => row.decisionRejectionReason,
+  decision_selection_status: (row) => row.decisionSelectionStatus,
+  target_plan_status: (row) => row.targetPlanStatus,
+  proposal_id: (row) => row.proposalId,
+  entry_intent_id: (row) => row.entryIntentId,
+  entry_intent_state: (row) => row.entryIntentState,
+  entry_intent_terminal_outcome: (row) => row.entryIntentTerminalOutcome,
+  entry_planned_quantity_atoms: (row) => row.entryPlannedQuantityAtoms,
+  entry_filled_quantity_atoms: (row) => row.entryFilledQuantityAtoms,
+  entry_fill_count: (row) => row.entryFillCount,
+  entry_fill_vwap_price_atoms: (row) => row.entryFillVwapPriceAtoms,
+  first_fill_at: (row) => row.firstFillAt,
+  last_fill_at: (row) => row.lastFillAt,
+  execution_outcome: (row) => row.executionOutcome,
+  pairing_outcome: (row) => row.pairingOutcome,
+}
+
 export const renderJevReceiptObservabilityTsv = (rows: readonly JevReceiptObservabilityRow[]): string => {
   const lines = [observabilityTsvColumns.join('\t')]
   for (const row of rows) {
-    lines.push(
-      [
-        row.requestId,
-        row.cycleId,
-        row.symbol,
-        row.observedAt,
-        row.bidMicros,
-        row.askMicros,
-        row.capitalMicros,
-        row.dispositionStatus,
-        row.jevStatus,
-        row.jevModel,
-        row.jevStartedAt,
-        row.jevCompletedAt,
-        JSON.stringify(row.jevAnswers),
-        JSON.stringify(row.proposals),
-        row.protocolSchemaVersion,
-        row.spreadBps,
-        row.displayedBidQuantityAtoms,
-        row.displayedBidShares,
-        row.displayedAskShares,
-        row.quoteAgeMs,
-        row.quoteFeed,
-        row.tradeAnchoredPriceMicros,
-        row.compositeEvidenceVersion,
-        JSON.stringify(row.proposalGateEvidence),
-        row.allProposalsStopBeyondStructure,
-        row.anyProposalStopTouchedSinceStructure,
-        row.anyProposalDeterministicTargetObstructed,
-        row.macroLongRegime,
-        row.macroLongMultiplierBps,
-        row.macroShortRegime,
-        row.macroShortMultiplierBps,
-        row.preMarket.feed,
-        row.preMarket.barCount,
-        row.preMarket.rangeBps,
-        row.preMarket.volume,
-        row.preMarket.gapFromPriorCloseBps,
-        row.recordKind,
-        row.sessionDate,
-        row.authorityGenerationHash,
-        row.snapshotId,
-        row.batchId,
-        row.strategyProtocolHash,
-        row.equityPolicyHash,
-        row.v59PolicyProfile,
-        row.v59AdmissionMode,
-        row.handoffSchemaVersion,
-        row.receiptHash,
-        row.requestExpiresAt,
-        row.handoffRecordedAt,
-        row.receiptCompletedAt,
-        row.resolutionStatus,
-        row.resolutionAbandonedAt,
-        row.batchCompletedAt,
-        row.evidenceAvailableAt,
-        row.decidedAt,
-        row.decisionRecordedAt,
-        row.inferenceLatencyMs,
-        row.availabilityLagMs,
-        row.decisionLagMs,
-        row.v59Candidate?.tag ?? null,
-        row.v59Candidate?.side ?? null,
-        row.v59Candidate?.sleeveFamily ?? null,
-        row.v59Candidate?.basketRole ?? null,
-        row.v59Candidate?.sessionWindow ?? null,
-        row.v59Candidate?.originatingMinute ?? null,
-        row.v59Candidate?.signalMinute ?? null,
-        row.v59Candidate?.isGraceContinuation ?? null,
-        row.v59Candidate?.entryPriceMicros ?? null,
-        row.v59Candidate?.stopPriceMicros ?? null,
-        row.v59Candidate?.stopBps ?? null,
-        row.v59Candidate?.hasOpeningHistory ?? null,
-        row.v59Filter?.status ?? null,
-        row.v59Filter?.admitted ?? null,
-        row.v59Filter?.rejectionReason ?? null,
-        row.v59Filter?.tier ?? null,
-        row.v59Filter?.catalystBand ?? null,
-        row.v59Filter?.excursionBand ?? null,
-        row.v59Filter?.redFlagBand ?? null,
-        row.v59Filter?.compositeQualityMicros ?? null,
-        row.jevApprovalStatus,
-        row.cycleState,
-        row.cycleTerminalReason,
-        row.decisionSchemaVersion,
-        row.decisionHash,
-        row.strategyDecisionHash,
-        row.decisionPresent,
-        row.decisionSelected,
-        row.decisionRejectionReason,
-        row.decisionSelectionStatus,
-        row.targetPlanStatus,
-        row.proposalId,
-        row.entryIntentId,
-        row.entryIntentState,
-        row.entryIntentTerminalOutcome,
-        row.entryPlannedQuantityAtoms,
-        row.entryFilledQuantityAtoms,
-        row.entryFillCount,
-        row.entryFillVwapPriceAtoms,
-        row.firstFillAt,
-        row.lastFillAt,
-        row.executionOutcome,
-        row.pairingOutcome,
-      ]
-        .map(escapeTsvCell)
-        .join('\t'),
-    )
+    lines.push(observabilityTsvColumns.map((column) => escapeTsvCell(tsvColumnGetters[column](row))).join('\t'))
   }
   return lines.join('\n')
 }
@@ -1012,11 +1048,16 @@ const DbReceiptRowSchema = Schema.Struct({
   receiptHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
   resolutionStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
   resolutionHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  resolutionReceiptHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
   resolutionAbandonedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   batchId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   batchExpiresAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   batchCompletedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   batchResultHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  batchCandidateStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  batchCandidateResolutionStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  batchCandidateResolutionReceiptHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  batchCandidateReceiptHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
   observationQuotes: Schema.NullOr(Schema.Array(Schema.Unknown)),
   preMarketBars: Schema.NullOr(Schema.Array(Schema.Unknown)),
 })
@@ -1036,10 +1077,16 @@ const DbCycleDecisionRowSchema = Schema.Struct({
   decisionRecordedAt: Schema.NullOr(Schema.String),
   observedAt: Schema.NullOr(Schema.String),
   decidedAt: Schema.NullOr(Schema.String),
+  snapshotId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  authorityGenerationHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  protocolSchemaVersion: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  equityPolicyHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
   selectedSymbols: Schema.NullOr(Schema.Unknown),
   entryPlanRejections: Schema.NullOr(Schema.Unknown),
   targetWeights: Schema.NullOr(Schema.Unknown),
   exitPolicyPlans: Schema.NullOr(Schema.Unknown),
+  orderedIntentIds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  batchRequestIds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   targetPlanStatus: Schema.NullOr(Schema.String),
   targetPlanReason: Schema.NullOr(Schema.String),
   batchId: Schema.NullOr(Schema.String),
@@ -1066,6 +1113,42 @@ const DbIntentExecutionRowSchema = Schema.Struct({
   lastFillAt: Schema.NullOr(Schema.String),
 })
 
+type DbIntentExecutionRow = typeof DbIntentExecutionRowSchema.Type
+
+const selectEntryExecution = (
+  candidates: readonly DbIntentExecutionRow[] | undefined,
+  opts: {
+    readonly symbol: string
+    readonly expectedSide: 'BUY' | 'SELL' | null
+    readonly orderedIntentIds: readonly string[] | null | undefined
+  },
+): ExecutionContextInput => {
+  if (candidates === undefined || opts.symbol.length === 0) return {}
+  const match = candidates.find(
+    (row) =>
+      row.symbol === opts.symbol &&
+      (opts.orderedIntentIds == null || opts.orderedIntentIds.includes(row.intentId)) &&
+      (opts.expectedSide === null || row.side === opts.expectedSide),
+  )
+  if (match === undefined) return {}
+  return {
+    entryIntentId: match.intentId,
+    entryIntentDecisionHash: match.decisionHash,
+    entryIntentSymbol: match.symbol,
+    entryIntentSide: match.side,
+    entryIntentState: match.state,
+    entryIntentTerminalOutcome: match.terminalOutcome,
+    entryIntentCreatedAt: match.createdAt,
+    entryIntentUpdatedAt: match.updatedAt,
+    entryPlannedQuantityAtoms: match.plannedQuantityAtoms,
+    entryFillCount: match.fillCount,
+    entryFilledQuantityAtoms: match.filledQuantityAtoms,
+    entryFillNotionalQtyPriceSum: match.fillNotionalQtyPriceSum,
+    firstFillAt: match.firstFillAt,
+    lastFillAt: match.lastFillAt,
+  }
+}
+
 export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accountId: string, sessionDate: string) =>
   sql.withTransaction(
     Effect.gen(function* () {
@@ -1079,11 +1162,16 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           rec.receipt_hash AS "receiptHash",
           res.payload->>'status' AS "resolutionStatus",
           res.resolution_hash AS "resolutionHash",
+          res.payload->>'receiptHash' AS "resolutionReceiptHash",
           res.payload->>'abandonedAt' AS "resolutionAbandonedAt",
           bp.batch_id AS "batchId",
           bp.payload->>'expiresAt' AS "batchExpiresAt",
           br.payload->>'completedAt' AS "batchCompletedAt",
           br.result_hash AS "batchResultHash",
+          brc."batchCandidateStatus",
+          brc."batchCandidateResolutionStatus",
+          brc."batchCandidateResolutionReceiptHash",
+          brc."batchCandidateReceiptHash",
           (
             SELECT jsonb_agg(q)
             FROM intraday_candidate_observations obs
@@ -1129,7 +1217,25 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           ON bp.cycle_id = req.cycle_id
           AND bp.authority_generation_hash = req.authority_generation_hash
           AND bp.snapshot_id = req.snapshot_id
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(COALESCE(bp.payload->'candidates', '[]'::jsonb)) AS cand
+            WHERE cand->>'status' = 'REQUESTED'
+              AND cand->>'symbol' = req.symbol
+              AND cand->'request'->>'requestId' = req.request_id
+          )
         LEFT JOIN jev_batch_results br ON br.batch_id = bp.batch_id
+        LEFT JOIN LATERAL (
+          SELECT
+            cand->>'status' AS "batchCandidateStatus",
+            cand->'resolution'->>'status' AS "batchCandidateResolutionStatus",
+            cand->'resolution'->>'receiptHash' AS "batchCandidateResolutionReceiptHash",
+            cand->'receipt'->>'receiptHash' AS "batchCandidateReceiptHash"
+          FROM jsonb_array_elements(COALESCE(br.payload->'candidates', '[]'::jsonb)) AS cand
+          WHERE cand->>'symbol' = req.symbol
+            AND (cand->>'requestId' = req.request_id OR cand->>'status' = 'EXCLUDED')
+          LIMIT 1
+        ) brc ON br.batch_id IS NOT NULL
         WHERE c.account_id = ${accountId}
           AND c.execution_session_date = ${sessionDate}::date
           AND c.strategy_name = 'jev'
@@ -1152,6 +1258,10 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           to_char(dec.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "decisionRecordedAt",
           dec.document #>> '{strategyDecision,observedAt}' AS "observedAt",
           dec.document #>> '{strategyDecision,decidedAt}' AS "decidedAt",
+          dec.document #>> '{strategyDecision,snapshotId}' AS "snapshotId",
+          dec.document #>> '{strategyDecision,evidence,batchPlan,authorityGenerationHash}' AS "authorityGenerationHash",
+          dec.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolSchemaVersion",
+          dec.document #>> '{strategyDecision,evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash",
           dec.document #> '{strategyDecision,selectedSymbols}' AS "selectedSymbols",
           dec.document #> '{strategyDecision,entryPlanRejections}' AS "entryPlanRejections",
           dec.document #> '{strategyDecision,targetWeights}' AS "targetWeights",
@@ -1162,6 +1272,12 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
             )
             FROM jsonb_each(COALESCE(dec.document #> '{strategyDecision,exitPolicy,plans}', '{}'::jsonb)) AS entry
           ) AS "exitPolicyPlans",
+          dec.document #> '{orderedIntentIds}' AS "orderedIntentIds",
+          (
+            SELECT jsonb_agg(cand->'request'->>'requestId')
+            FROM jsonb_array_elements(COALESCE(dec.document #> '{strategyDecision,evidence,batchPlan,candidates}', '[]'::jsonb)) AS cand
+            WHERE cand->>'status' = 'REQUESTED'
+          ) AS "batchRequestIds",
           dec.document #>> '{targetPlan,status}' AS "targetPlanStatus",
           dec.document #>> '{targetPlan,reason}' AS "targetPlanReason",
           dec.document #>> '{strategyDecision,evidence,batchPlan,batchId}' AS "batchId",
@@ -1195,9 +1311,18 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           to_char(MIN(be.occurred_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "firstFillAt",
           to_char(MAX(be.occurred_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "lastFillAt"
         FROM autonomous_cycles c
-        JOIN intents i ON i.cycle_id = c.cycle_id
-        LEFT JOIN fills f ON f.intent_id = i.intent_id
-        LEFT JOIN broker_events be ON be.event_id = f.event_id
+        JOIN intents i
+          ON i.cycle_id = c.cycle_id
+          AND i.account_id = c.account_id
+        LEFT JOIN fills f
+          ON f.intent_id = i.intent_id
+          AND f.account_id = i.account_id
+          AND f.symbol = i.symbol
+          AND f.side = i.side
+          AND f.client_order_id = i.client_order_id
+        LEFT JOIN broker_events be
+          ON be.event_id = f.event_id
+          AND be.account_id = f.account_id
         WHERE c.account_id = ${accountId}
           AND c.execution_session_date = ${sessionDate}::date
           AND c.strategy_name = 'jev'
@@ -1235,10 +1360,16 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           recordedAt: row.decisionRecordedAt,
           observedAt: row.observedAt,
           decidedAt: row.decidedAt,
+          snapshotId: row.snapshotId ?? null,
+          authorityGenerationHash: row.authorityGenerationHash ?? null,
+          protocolSchemaVersion: row.protocolSchemaVersion ?? null,
+          equityPolicyHash: row.equityPolicyHash ?? null,
           selectedSymbols: asStringArray(row.selectedSymbols),
           entryPlanRejections: asStringRecord(row.entryPlanRejections),
           targetWeights: asNumberRecord(row.targetWeights),
           exitPolicyPlans: isRecord(row.exitPolicyPlans) ? row.exitPolicyPlans : null,
+          orderedIntentIds: asStringArray(row.orderedIntentIds),
+          batchRequestIds: asStringArray(row.batchRequestIds),
           targetPlanStatus: row.targetPlanStatus,
           targetPlanReason: row.targetPlanReason,
           batchId: row.batchId,
@@ -1248,40 +1379,37 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         })
       }
 
-      const executionByKey = new Map<string, ExecutionContextInput>()
+      const intentsByCycleAndDecision = new Map<string, DbIntentExecutionRow[]>()
       for (const row of intentExecutionRows) {
-        const key = `${row.cycleId}\u0000${row.decisionHash}\u0000${row.symbol}`
-        if (!executionByKey.has(key)) {
-          executionByKey.set(key, {
-            entryIntentId: row.intentId,
-            entryIntentDecisionHash: row.decisionHash,
-            entryIntentSide: row.side,
-            entryIntentState: row.state,
-            entryIntentTerminalOutcome: row.terminalOutcome,
-            entryIntentCreatedAt: row.createdAt,
-            entryIntentUpdatedAt: row.updatedAt,
-            entryPlannedQuantityAtoms: row.plannedQuantityAtoms,
-            entryFillCount: row.fillCount,
-            entryFilledQuantityAtoms: row.filledQuantityAtoms,
-            entryFillNotionalQtyPriceSum: row.fillNotionalQtyPriceSum,
-            firstFillAt: row.firstFillAt,
-            lastFillAt: row.lastFillAt,
-          })
+        const key = `${row.cycleId}\u0000${row.decisionHash}`
+        const existing = intentsByCycleAndDecision.get(key)
+        if (existing === undefined) {
+          intentsByCycleAndDecision.set(key, [row])
+        } else {
+          existing.push(row)
         }
       }
 
       const seenRequestCycles = new Set<string>()
       const requestRows: JevReceiptObservabilityRow[] = rawRows.map((row) => {
         const requestPayload = isRecord(row.requestPayload) ? row.requestPayload : {}
-        const cycleId = asString(requestPayload['cycleId']) ?? ''
-        const symbol = asString(requestPayload['symbol']) ?? ''
+        const cycleId = asNonEmptyString(requestPayload['cycleId']) ?? ''
+        const symbol = asNonEmptyString(requestPayload['symbol']) ?? ''
         if (cycleId.length > 0) seenRequestCycles.add(cycleId)
         const cycle = cycleById.get(cycleId)
         const decision = decisionByCycleId.get(cycleId)
         const strategyDecisionHash = decision?.strategyDecisionHash ?? null
+        const candidateSide = extractV59CandidateAttribution(requestPayload, null).side
+        const expectedSide =
+          expectedOrderSideForCandidate(candidateSide) ??
+          expectedOrderSideForTargetWeight(decision?.targetWeights?.[symbol])
         const matchedExecution =
           cycleId.length > 0 && strategyDecisionHash !== null && symbol.length > 0
-            ? (executionByKey.get(`${cycleId}\u0000${strategyDecisionHash}\u0000${symbol}`) ?? {})
+            ? selectEntryExecution(intentsByCycleAndDecision.get(`${cycleId}\u0000${strategyDecisionHash}`), {
+                symbol,
+                expectedSide,
+                orderedIntentIds: decision?.orderedIntentIds,
+              })
             : {}
         return extractJevReceiptObservabilityRow({
           requestPayload,
@@ -1290,6 +1418,7 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           resolution: {
             status: row.resolutionStatus ?? null,
             resolutionHash: row.resolutionHash ?? null,
+            receiptHash: row.resolutionReceiptHash ?? null,
             abandonedAt: row.resolutionAbandonedAt ?? null,
           },
           batch: {
@@ -1297,6 +1426,10 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
             expiresAt: row.batchExpiresAt ?? null,
             completedAt: row.batchCompletedAt ?? null,
             resultHash: row.batchResultHash ?? null,
+            candidateStatus: row.batchCandidateStatus ?? null,
+            candidateResolutionStatus: row.batchCandidateResolutionStatus ?? null,
+            candidateResolutionReceiptHash: row.batchCandidateResolutionReceiptHash ?? null,
+            candidateReceiptHash: row.batchCandidateReceiptHash ?? null,
           },
           cycle,
           decision,
@@ -1318,21 +1451,30 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         const cycle = cycleById.get(row.cycleId)
         if (cycle === undefined) continue
         const decision = decisionByCycleId.get(row.cycleId)
+        const strategyDecisionHash = decision?.strategyDecisionHash ?? null
+        const cycleIntents =
+          strategyDecisionHash !== null
+            ? intentsByCycleAndDecision.get(`${row.cycleId}\u0000${strategyDecisionHash}`)
+            : undefined
         noRequestCycleRows.push(
-          extractCycleWithoutRequestRow({
+          ...extractCycleWithoutRequestRows({
             cycle,
             decision,
-            execution: {},
+            resolveExecution: (symbol) =>
+              selectEntryExecution(cycleIntents, {
+                symbol,
+                expectedSide: expectedOrderSideForTargetWeight(decision?.targetWeights?.[symbol]),
+                orderedIntentIds: decision?.orderedIntentIds,
+              }),
           }),
         )
       }
 
-      const allRows = [...requestRows, ...noRequestCycleRows]
       return buildJevReceiptObservabilityExport({
         source: 'POSTGRES_REPEATABLE_READ',
         sessionDate,
         accountBindingHash: computeAccountBindingHash(accountId),
-        rows: allRows,
+        rows: [...requestRows, ...noRequestCycleRows],
       })
     }),
   )
@@ -1352,79 +1494,90 @@ const FixtureSchema = Schema.Struct({
 
 const parseCycleContext = (value: unknown): CycleContextInput | undefined => {
   if (!isRecord(value)) return undefined
-  const cycleId = asString(value['cycleId'])
+  const cycleId = asNonEmptyString(value['cycleId'])
   if (cycleId === null) return undefined
   return {
     cycleId,
-    sessionDate: asString(value['sessionDate']),
-    strategyProtocolHash: asString(value['strategyProtocolHash']),
-    state: asString(value['state']),
-    terminalReason: asString(value['terminalReason']),
-    decisionHash: asString(value['decisionHash']),
-    createdAt: asString(value['createdAt']),
-    terminalAt: asString(value['terminalAt']),
+    sessionDate: asNonEmptyString(value['sessionDate']),
+    strategyProtocolHash: asNonEmptyString(value['strategyProtocolHash']),
+    state: asNonEmptyString(value['state']),
+    terminalReason: asNonEmptyString(value['terminalReason']),
+    decisionHash: asNonEmptyString(value['decisionHash']),
+    createdAt: asNonEmptyString(value['createdAt']),
+    terminalAt: asNonEmptyString(value['terminalAt']),
   }
 }
 
 const parseResolutionContext = (value: unknown): ResolutionContextInput | undefined => {
   if (!isRecord(value)) return undefined
   return {
-    status: asString(value['status']),
-    resolutionHash: asString(value['resolutionHash']),
-    receiptHash: asString(value['receiptHash']),
-    abandonedAt: asString(value['abandonedAt']),
+    status: asNonEmptyString(value['status']),
+    resolutionHash: asNonEmptyString(value['resolutionHash']),
+    receiptHash: asNonEmptyString(value['receiptHash']),
+    abandonedAt: asNonEmptyString(value['abandonedAt']),
   }
 }
 
 const parseBatchContext = (value: unknown): BatchContextInput | undefined => {
   if (!isRecord(value)) return undefined
   return {
-    batchId: asString(value['batchId']),
-    expiresAt: asString(value['expiresAt']),
-    completedAt: asString(value['completedAt']),
-    resultHash: asString(value['resultHash']),
+    batchId: asNonEmptyString(value['batchId']),
+    expiresAt: asNonEmptyString(value['expiresAt']),
+    completedAt: asNonEmptyString(value['completedAt']),
+    resultHash: asNonEmptyString(value['resultHash']),
+    candidateStatus: asNonEmptyString(value['candidateStatus']),
+    candidateResolutionStatus: asNonEmptyString(value['candidateResolutionStatus']),
+    candidateResolutionReceiptHash: asNonEmptyString(value['candidateResolutionReceiptHash']),
+    candidateReceiptHash: asNonEmptyString(value['candidateReceiptHash']),
   }
 }
 
 const parseDecisionContext = (value: unknown): DecisionContextInput | undefined => {
   if (!isRecord(value)) return undefined
   return {
-    schemaVersion: asString(value['schemaVersion']),
-    decisionHash: asString(value['decisionHash']),
-    strategyDecisionHash: asString(value['strategyDecisionHash']),
-    recordedAt: asString(value['recordedAt']),
-    observedAt: asString(value['observedAt']),
-    decidedAt: asString(value['decidedAt']),
+    schemaVersion: asNonEmptyString(value['schemaVersion']),
+    decisionHash: asNonEmptyString(value['decisionHash']),
+    strategyDecisionHash: asNonEmptyString(value['strategyDecisionHash']),
+    recordedAt: asNonEmptyString(value['recordedAt']),
+    observedAt: asNonEmptyString(value['observedAt']),
+    decidedAt: asNonEmptyString(value['decidedAt']),
+    snapshotId: asNonEmptyString(value['snapshotId']),
+    authorityGenerationHash: asNonEmptyString(value['authorityGenerationHash']),
+    protocolSchemaVersion: asNonEmptyString(value['protocolSchemaVersion']),
+    equityPolicyHash: asNonEmptyString(value['equityPolicyHash']),
     selectedSymbols: asStringArray(value['selectedSymbols']),
     entryPlanRejections: asStringRecord(value['entryPlanRejections']),
     targetWeights: asNumberRecord(value['targetWeights']),
     exitPolicyPlans: isRecord(value['exitPolicyPlans']) ? value['exitPolicyPlans'] : null,
-    targetPlanStatus: asString(value['targetPlanStatus']),
-    targetPlanReason: asString(value['targetPlanReason']),
-    batchId: asString(value['batchId']),
-    batchExpiresAt: asString(value['batchExpiresAt']),
-    batchCompletedAt: asString(value['batchCompletedAt']),
-    batchResultHash: asString(value['batchResultHash']),
+    orderedIntentIds: asStringArray(value['orderedIntentIds']),
+    batchRequestIds: asStringArray(value['batchRequestIds']),
+    targetPlanStatus: asNonEmptyString(value['targetPlanStatus']),
+    targetPlanReason: asNonEmptyString(value['targetPlanReason']),
+    batchId: asNonEmptyString(value['batchId']),
+    batchExpiresAt: asNonEmptyString(value['batchExpiresAt']),
+    batchCompletedAt: asNonEmptyString(value['batchCompletedAt']),
+    batchResultHash: asNonEmptyString(value['batchResultHash']),
   }
 }
 
 const parseExecutionContext = (value: unknown): ExecutionContextInput | undefined => {
   if (!isRecord(value)) return undefined
   return {
-    entryIntentId: asString(value['entryIntentId']),
-    entryIntentDecisionHash: asString(value['entryIntentDecisionHash']),
-    entryIntentSide: asString(value['entryIntentSide']),
-    entryIntentState: asString(value['entryIntentState']),
-    entryIntentTerminalOutcome: asString(value['entryIntentTerminalOutcome']),
-    entryIntentCreatedAt: asString(value['entryIntentCreatedAt']),
-    entryIntentUpdatedAt: asString(value['entryIntentUpdatedAt']),
+    entryIntentId: asNonEmptyString(value['entryIntentId']),
+    entryIntentDecisionHash: asNonEmptyString(value['entryIntentDecisionHash']),
+    entryIntentSymbol: asNonEmptyString(value['entryIntentSymbol']),
+    entryIntentSide: asNonEmptyString(value['entryIntentSide']),
+    entryIntentState: asNonEmptyString(value['entryIntentState']),
+    entryIntentTerminalOutcome: asNonEmptyString(value['entryIntentTerminalOutcome']),
+    entryIntentCreatedAt: asNonEmptyString(value['entryIntentCreatedAt']),
+    entryIntentUpdatedAt: asNonEmptyString(value['entryIntentUpdatedAt']),
     entryPlannedQuantityAtoms: asBigIntString(value['entryPlannedQuantityAtoms']),
     entryFillCount: asFiniteNumber(value['entryFillCount']),
     entryFilledQuantityAtoms: asBigIntString(value['entryFilledQuantityAtoms']),
     entryFillNotionalQtyPriceSum: asBigIntString(value['entryFillNotionalQtyPriceSum']),
     entryFillVwapPriceAtoms: asBigIntString(value['entryFillVwapPriceAtoms']),
-    firstFillAt: asString(value['firstFillAt']),
-    lastFillAt: asString(value['lastFillAt']),
+    firstFillAt: asNonEmptyString(value['firstFillAt']),
+    lastFillAt: asNonEmptyString(value['lastFillAt']),
   }
 }
 
@@ -1466,12 +1619,12 @@ export const runJevReceiptObservabilityExport = (argv: readonly string[]) =>
         .map((entry) => {
           const reqPayload = entry['requestPayload'] as Record<string, unknown>
           const cycle = parseCycleContext(entry['cycle'])
-          const reqCycleId = asString(reqPayload['cycleId']) ?? cycle?.cycleId ?? ''
+          const reqCycleId = asNonEmptyString(reqPayload['cycleId']) ?? cycle?.cycleId ?? ''
           if (reqCycleId.length > 0) seenCycles.add(reqCycleId)
           return extractJevReceiptObservabilityRow({
             requestPayload: reqPayload,
             receiptPayload: isRecord(entry['receiptPayload']) ? entry['receiptPayload'] : null,
-            receiptHash: asString(entry['receiptHash']),
+            receiptHash: asNonEmptyString(entry['receiptHash']),
             cycle,
             resolution: parseResolutionContext(entry['resolution']),
             batch: parseBatchContext(entry['batch']),
@@ -1490,7 +1643,7 @@ export const runJevReceiptObservabilityExport = (argv: readonly string[]) =>
                 ) as PreMarketBarInput[])
               : undefined,
             priorRegularCloseMicros: asBigIntString(entry['priorRegularCloseMicros']),
-            regularOpenAt: asString(entry['regularOpenAt']),
+            regularOpenAt: asNonEmptyString(entry['regularOpenAt']),
           })
         })
       const cycleRows: JevReceiptObservabilityRow[] = []
@@ -1499,7 +1652,7 @@ export const runJevReceiptObservabilityExport = (argv: readonly string[]) =>
         const cycle = parseCycleContext(entry['cycle'] ?? entry)
         if (cycle === undefined || seenCycles.has(cycle.cycleId)) continue
         cycleRows.push(
-          extractCycleWithoutRequestRow({
+          ...extractCycleWithoutRequestRows({
             cycle,
             decision: parseDecisionContext(entry['decision']),
             execution: parseExecutionContext(entry['execution']),
