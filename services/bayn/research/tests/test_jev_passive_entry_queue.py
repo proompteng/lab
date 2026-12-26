@@ -22,6 +22,7 @@ from bayn_research.jev.passive_entry_queue import (
     QuoteBar,
     TradeBar,
     _evaluate_verdict,
+    _session_open_epoch_ms,
     _simulate_1m_exit,
     compute_arrival_bucket_ms,
     evaluate_adverse_selection_cohort,
@@ -1712,3 +1713,413 @@ def test_evaluate_adverse_selection_cohort_forwards_entry_guards() -> None:
     assert m_off.filled_count == 2
     assert m_on.filled_count == 0
     assert m_on.unfilled_count == 2
+
+
+def test_entry_guards_apply_to_slippage_adjusted_execution_price_and_escalation() -> None:
+    arr_ms = BASE_MS
+    # Exact Codex repro: proxy $100, ask $100.09, 10bp drift cap, $100.10 target, 2bp slip -> px $100.110018.
+    q_edge = {arr_ms: _qb(arr_ms, 100.07, 100.09, bsz=1000, asz=1000)}
+    cfg_1shot = PassiveEntryConfig(
+        mode="IOC_1SHOT_TOUCH",
+        extra_aggressive_slip_bps=2.0,
+        max_entry_drift_bps=10.0,
+        reject_entry_past_target=True,
+    )
+    r_drift = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_edge, {}, cfg_1shot, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_drift.filled_shares == 0
+    assert r_drift.arrival_rejected_reason == "ARRIVAL_DRIFT_EXCEEDS_CAP"
+
+    cfg_1shot_tgt = replace(cfg_1shot, max_entry_drift_bps=25.0)
+    r_tgt = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_edge, {}, cfg_1shot_tgt, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_tgt.filled_shares == 0
+    assert r_tgt.arrival_rejected_reason == "ARRIVAL_PAST_TARGET"
+
+    # IOC_MULTISLICE_12B NOWTQ: arrival and follow-up slice reject slippage-pushed breaches.
+    cfg_nowtq = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B",
+        extra_aggressive_slip_bps=2.0,
+        wait_for_tight_quote=False,
+        max_entry_drift_bps=10.0,
+        reject_entry_past_target=True,
+    )
+    r_nowtq_arr = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_edge, {}, cfg_nowtq, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_nowtq_arr.filled_shares == 0
+    assert r_nowtq_arr.arrival_rejected_reason == "ARRIVAL_DRIFT_EXCEEDS_CAP"
+
+    q_follow = {
+        arr_ms: _qb(arr_ms, 99.98, 100.00, bsz=40, asz=40),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.07, 100.09, bsz=100, asz=100),  # slipped 100.110018 -> skip
+        arr_ms + 10_000: _qb(arr_ms + 10_000, 100.03, 100.05, bsz=100, asz=100),  # slipped 100.07001 -> fill
+    }
+    r_nowtq_fol = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_follow, {}, cfg_nowtq, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_nowtq_fol.filled_shares == 100
+    assert r_nowtq_fol.last_fill_ms == arr_ms + 15_000
+
+    # IOC_MULTISLICE_12B WTQ: treats slipped-breach arrival as invalid and waits for compliant quote.
+    q_wtq = {
+        arr_ms: _qb(arr_ms, 100.07, 100.09, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.03, 100.05, bsz=1000, asz=1000),
+    }
+    cfg_wtq = replace(cfg_nowtq, wait_for_tight_quote=True)
+    r_wtq = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_wtq, {}, cfg_wtq, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_wtq.filled_shares == 100
+    assert r_wtq.first_fill_ms == arr_ms + 10_000
+    assert r_wtq.avg_fill_price == pytest.approx(100.05 * 1.0002)
+
+    # HYBRID_IOC1_PASS_MID: IOC1 leg blocked by slipped ask, passive mid ($100.07) still fills cleanly.
+    q_hyb = {
+        arr_ms: _qb(arr_ms, 100.05, 100.09, bsz=1000, asz=1000),
+        arr_ms + 5_000: _qb(arr_ms + 5_000, 100.05, 100.09, bsz=1000, asz=1000),
+    }
+    t_hyb = {arr_ms + 5_000: _tb(arr_ms + 5_000, 100.06, 100.07, 100.05, 100.06, 1000)}
+    cfg_hyb = PassiveEntryConfig(
+        mode="HYBRID_IOC1_PASS_MID",
+        wait_secs=10,
+        extra_aggressive_slip_bps=2.0,
+        max_entry_drift_bps=10.0,
+        reject_entry_past_target=True,
+    )
+    r_hyb = simulate_entry_execution(
+        1, 100, 99.0, arr_ms, q_hyb, t_hyb, cfg_hyb, entry_proxy_usd=100.0, target_price_usd=100.10
+    )
+    assert r_hyb.ioc_shares == 0
+    assert r_hyb.passive_shares == 100
+    assert r_hyb.avg_fill_price == pytest.approx(100.07)
+
+    # Escalation guards reject both raw-touch breaches (0bp) and slipped breaches (2bp).
+    for mode, slip, esc_bid, esc_ask in (
+        ("PASSIVE_JOIN_ESC_IOC", 0.0, 100.09, 100.11),
+        ("PASSIVE_JOIN_ESC_IOC", 2.0, 100.07, 100.09),
+        ("HYBRID_IOC1_PASS_MID_ESC", 0.0, 100.09, 100.11),
+        ("HYBRID_IOC1_PASS_MID_ESC", 2.0, 100.07, 100.09),
+    ):
+        q_esc = {
+            arr_ms: _qb(arr_ms, 99.98, 100.00, bsz=1000, asz=30),
+            arr_ms + 5_000: _qb(arr_ms + 5_000, 99.98, 100.00, bsz=1000, asz=30),
+            arr_ms + 10_000: _qb(arr_ms + 10_000, esc_bid, esc_ask, bsz=1000, asz=1000),
+        }
+        cfg_esc = PassiveEntryConfig(
+            mode=mode,
+            wait_secs=10,
+            extra_aggressive_slip_bps=slip,
+            max_entry_drift_bps=10.0,
+            reject_entry_past_target=True,
+        )
+        r_esc = simulate_entry_execution(
+            1, 100, 99.0, arr_ms, q_esc, {}, cfg_esc, entry_proxy_usd=100.0, target_price_usd=100.10
+        )
+        assert r_esc.escalated_shares == 0
+        assert r_esc.ioc_shares == (30 if mode.startswith("HYBRID") else 0)
+
+    # Short mirror: proxy $100, bid $99.91, 2bp slip -> px $99.890018 breaches 10bp drift & $99.90 target.
+    q_short = {arr_ms: _qb(arr_ms, 99.91, 99.93, bsz=1000, asz=1000)}
+    for mode, wtq in (("IOC_1SHOT_TOUCH", False), ("IOC_MULTISLICE_12B", False), ("IOC_MULTISLICE_12B", True)):
+        cfg_s = PassiveEntryConfig(
+            mode=mode,
+            extra_aggressive_slip_bps=2.0,
+            wait_for_tight_quote=wtq,
+            max_entry_drift_bps=10.0,
+            reject_entry_past_target=True,
+        )
+        r_s = simulate_entry_execution(
+            -1, 100, 101.0, arr_ms, q_short, {}, cfg_s, entry_proxy_usd=100.0, target_price_usd=99.90
+        )
+        assert r_s.filled_shares == 0
+
+    # Portfolio replay & cohort evaluator agree under nonzero slippage (incl. WTQ arrival trade-stop check).
+    p_edge = _prop("edge", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=100.10)
+    bars = {("NVDA", TEST_DATE): _bars_from(30, 385, 100.0)}
+    m_edge = evaluate_adverse_selection_cohort(
+        "edge",
+        [(TEST_DATE, p_edge, BASE_MS - 1_000)],
+        {("NVDA", TEST_DATE): q_edge},
+        {},
+        bars,
+        {TEST_DATE: 390},
+        cfg_wtq,
+    )
+    assert m_edge.filled_count == 0
+    t_stop_arr = {("NVDA", TEST_DATE): {arr_ms: _tb(arr_ms, 99.50, 100.00, 98.50, 99.50, 500)}}
+    s_wtq_stop = replay_passive_queue_portfolio(
+        "wtq_slip_stop",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p_edge, 1.0)]},
+        {("NVDA", TEST_DATE): q_wtq},
+        t_stop_arr,
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg_wtq,
+        PortfolioEnvelopeConfig(use_breadth_flip_exit=False),
+    )
+    assert s_wtq_stop.fill_attempts == 0
+    assert s_wtq_stop.filled_orders == 0
+
+
+def test_allow_intraday_profit_reuse_false_excludes_individual_gains_after_losses() -> None:
+    eq0 = 100_000.0
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    env_reuse = _UnboundCapTestEnv(
+        starting_equity_usd=eq0,
+        use_breadth_flip_exit=False,
+        target_extension_multiplier=1.0,
+        hard_halt_drawdown_bps=5000.0,
+        allow_intraday_profit_reuse=True,
+        _max_open_risk_bps=5000.0,
+        _risk_budget_bps=2500.0,
+    )
+    env_noreuse = replace(env_reuse, allow_intraday_profit_reuse=False)
+
+    def _run_seq(order: tuple[str, str], env: PortfolioEnvelopeConfig) -> int:
+        sym_a, sym_b, sym_c = "AAPL", "MSFT", "NVDA"
+        t1_ev, t2_ev, t3_ev = BASE_MS - 1_000, BASE_MS + 180_000 - 1_000, BASE_MS + 360_000 - 1_000
+        quotes = {
+            (sym_a, TEST_DATE): {BASE_MS: _qb(BASE_MS, 99.98, 100.00, bsz=10_000, asz=10_000)},
+            (sym_b, TEST_DATE): {BASE_MS + 180_000: _qb(BASE_MS + 180_000, 99.98, 100.00, bsz=10_000, asz=10_000)},
+            (sym_c, TEST_DATE): {BASE_MS + 360_000: _qb(BASE_MS + 360_000, 99.98, 100.00, bsz=10_000, asz=10_000)},
+        }
+
+        def _mk_bars(kind: str, trig_min: int) -> dict[int, MinuteBar]:
+            b = _bars_from(30, 385, 100.0)
+            if kind == "loss":
+                b[trig_min] = MinuteBar(100.0, 100.0, 89.0, 90.0, 10_000.0, 95.0)
+            else:
+                b[trig_min] = MinuteBar(100.0, 205.0, 100.0, 202.0, 10_000.0, 190.0)
+            return b
+
+        p1 = replace(
+            _prop("P1", symbol=sym_a, direction=1, entry_px=100.0, stop_px=90.0, target_px=200.0, entry_min=31),
+            cluster="C1",
+            prior_bar_volume=100_000.0,
+        )
+        p2 = replace(
+            _prop("P2", symbol=sym_b, direction=1, entry_px=100.0, stop_px=90.0, target_px=200.0, entry_min=34),
+            cluster="C2",
+            prior_bar_volume=100_000.0,
+        )
+        p3 = replace(
+            _prop("P3", symbol=sym_c, direction=1, entry_px=100.0, stop_px=90.0, target_px=150.0, entry_min=37),
+            cluster="C3",
+            prior_bar_volume=100_000.0,
+        )
+        bars = {
+            (sym_a, TEST_DATE): _mk_bars(order[0], 31),
+            (sym_b, TEST_DATE): _mk_bars(order[1], 34),
+            (sym_c, TEST_DATE): _bars_from(30, 385, 100.0),
+        }
+        s = replay_passive_queue_portfolio(
+            f"seq_{order[0]}_{order[1]}_{env.allow_intraday_profit_reuse}",
+            [TEST_DATE],
+            {TEST_DATE: [(t1_ev, p1, 0.04), (t2_ev, p2, 0.04), (t3_ev, p3, 1.0)]},
+            quotes,
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg,
+            env,
+        )
+        assert s.filled_orders == 3
+        return s.filled_shares_total - 200
+
+    # Loss (-$1,000) then Gain (+$10,000): reuse spends ~$108,999 (1089 sh); no-reuse stays at ~$98,999 (989 sh).
+    assert _run_seq(("loss", "win"), env_reuse) == 1089
+    assert _run_seq(("loss", "win"), env_noreuse) == 989
+    # Gain (+$10,000) then Loss (-$1,000): no-reuse STILL stays shrunk at 989 sh despite net positive realized P&L.
+    assert _run_seq(("win", "loss"), env_reuse) == 1089
+    assert _run_seq(("win", "loss"), env_noreuse) == 989
+
+
+def test_request_cost_accounted_once_across_all_session_outcomes_and_rejects_nonfinite() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", max_entry_drift_bps=bad)
+        with pytest.raises(ValueError, match="finite"):
+            PortfolioEnvelopeConfig(request_cost_usd=bad)
+        with pytest.raises(ValueError, match="finite"):
+            PortfolioEnvelopeConfig(borrow_bps_per_short_entry=bad)
+        with pytest.raises(ValueError, match="finite"):
+            simulate_entry_execution(
+                1,
+                100,
+                99.0,
+                BASE_MS,
+                {BASE_MS: _qb(BASE_MS, 99.98, 100.00)},
+                {},
+                PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+                max_entry_drift_bps=bad,
+            )
+        with pytest.raises(ValueError, match="finite"):
+            replay_passive_queue_portfolio(
+                "bad_drift",
+                [TEST_DATE],
+                {},
+                {},
+                {},
+                {},
+                {},
+                None,
+                PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+                PortfolioEnvelopeConfig(),
+                max_entry_drift_bps=bad,
+            )
+
+    dates = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"]
+    ms_by_d = {d: _session_open_epoch_ms(d) + 30 * 60_000 for d in dates}
+    counts = {d: (i + 1) * 10 for i, d in enumerate(dates)}
+    # d0: active trade; d1: idle; d2: side-filter idle (verified via side_filter=-1 below);
+    # d3: halted; d4: all rejected (missing quotes).
+    p_d0 = _prop("d0", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
+    p_d2 = _prop("d2", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
+    p_d3_halt = replace(
+        _prop("d3h", symbol="AAPL", direction=1, entry_px=100.0, stop_px=90.0, target_px=150.0, entry_min=31),
+        prior_bar_volume=100_000.0,
+    )
+    p_d3_after = _prop("d3a", symbol="MSFT", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0, entry_min=34)
+    p_d4_miss = _prop("d4m", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
+    admitted = {
+        dates[0]: [(ms_by_d[dates[0]] - 1_000, p_d0, 1.0)],
+        dates[1]: [],
+        dates[2]: [(ms_by_d[dates[2]] - 1_000, p_d2, 1.0)],
+        dates[3]: [
+            (ms_by_d[dates[3]] - 1_000, p_d3_halt, 1.0),
+            (ms_by_d[dates[3]] + 180_000 - 1_000, p_d3_after, 1.0),
+        ],
+        dates[4]: [(ms_by_d[dates[4]] - 1_000, p_d4_miss, 1.0)],
+    }
+    quotes = {
+        ("AAPL", dates[0]): {ms_by_d[dates[0]]: _qb(ms_by_d[dates[0]], 99.98, 100.00, bsz=10_000, asz=10_000)},
+        ("AAPL", dates[3]): {ms_by_d[dates[3]]: _qb(ms_by_d[dates[3]], 99.98, 100.00, bsz=10_000, asz=10_000)},
+        ("MSFT", dates[3]): {
+            ms_by_d[dates[3]] + 180_000: _qb(ms_by_d[dates[3]] + 180_000, 99.98, 100.00, bsz=10_000, asz=10_000)
+        },
+    }
+    bars = {
+        ("AAPL", dates[0]): _bars_from(30, 385, 100.0),
+        ("AAPL", dates[3]): {**_bars_from(30, 385, 100.0), 31: MinuteBar(100.0, 100.0, 89.0, 90.0, 10_000.0, 95.0)},
+        ("MSFT", dates[3]): _bars_from(30, 385, 100.0),
+    }
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0)
+    env_free = PortfolioEnvelopeConfig(
+        starting_equity_usd=100_000.0,
+        use_breadth_flip_exit=False,
+        hard_halt_drawdown_bps=50.0,
+        request_cost_usd=0.0,
+    )
+    env_paid = replace(env_free, request_cost_usd=0.01)
+    s_free = replay_passive_queue_portfolio(
+        "free", dates, admitted, quotes, {}, bars, dict.fromkeys(dates, 390), None, cfg, env_free
+    )
+    s_paid = replay_passive_queue_portfolio(
+        "paid",
+        dates,
+        admitted,
+        quotes,
+        {},
+        bars,
+        dict.fromkeys(dates, 390),
+        None,
+        cfg,
+        env_paid,
+        request_counts_by_date=counts,
+    )
+    assert s_free.n_trades == 2
+    assert s_paid.n_trades == 2
+    assert s_paid.n_idle_dates == 1
+    for d, p_f, p_p in zip(dates, s_free.daily_pnls, s_paid.daily_pnls, strict=True):
+        assert p_f - p_p == pytest.approx(counts[d] * 0.01, abs=1e-6)
+
+    s_paid_sf = replay_passive_queue_portfolio(
+        "paid_sf",
+        dates,
+        admitted,
+        quotes,
+        {},
+        bars,
+        dict.fromkeys(dates, 390),
+        None,
+        cfg,
+        env_paid,
+        side_filter=-1,
+        request_counts_by_date=counts,
+    )
+    assert s_paid_sf.n_idle_dates == len(dates)
+    assert s_paid_sf.daily_pnls == pytest.approx([-counts[d] * 0.01 for d in dates], abs=1e-6)
+
+
+def test_wtq_competing_order_portfolio_causality_is_non_vacuous() -> None:
+    arr0 = BASE_MS
+    # Order 1 (NVDA): wide arrival quote at arr0 so WTQ keeps waiting through arr0+65s.
+    p0 = replace(_prop("p0", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=102.0), cluster="C1")
+    # Real competing Order 2 (MSFT): valid tight quote arriving INSIDE p0's waiting window.
+    comp_p = replace(_prop("comp", symbol="MSFT", entry_px=100.0, stop_px=99.0, target_px=102.0), cluster="C2")
+    # Order 3 (AAPL): arrives strictly AFTER p0's working_end_ms (arr0 + 65s).
+    after_p = replace(_prop("after", symbol="AAPL", entry_px=100.0, stop_px=99.0, target_px=102.0), cluster="C3")
+    ev0 = arr0 - 1_000
+    ev_comp = arr0 + 6_000  # arr=arr0+10s, obs=arr0+15s (inside p0's window)
+    ev_after = arr0 + 66_000  # arr=arr0+70s, obs=arr0+75s (after p0's deadline arr0+65s)
+
+    base_quotes = {
+        ("NVDA", TEST_DATE): {
+            arr0: _qb(arr0, 99.50, 100.50, bsz=1000, asz=1000),  # wide (100bp)
+            arr0 + 15_000: _qb(arr0 + 15_000, 99.98, 100.00, bsz=1000, asz=1000),  # recovers in World A
+        },
+        ("MSFT", TEST_DATE): {arr0 + 10_000: _qb(arr0 + 10_000, 99.98, 100.00, bsz=1000, asz=1000)},
+        ("AAPL", TEST_DATE): {arr0 + 70_000: _qb(arr0 + 70_000, 99.98, 100.00, bsz=1000, asz=1000)},
+    }
+    mut_quotes = {
+        **base_quotes,
+        # World B: destroy NVDA quotes >= arr0+5s so p0 never fills.
+        ("NVDA", TEST_DATE): {arr0: _qb(arr0, 99.50, 100.50, bsz=1000, asz=1000)},
+    }
+    bars = {
+        ("NVDA", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("AAPL", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", wait_for_tight_quote=True)
+    env = PortfolioEnvelopeConfig(max_concurrent_positions=1, use_breadth_flip_exit=False)
+
+    # 1) Non-vacuous check: comp_p fills when run alone.
+    solo = replay_passive_queue_portfolio(
+        "solo",
+        [TEST_DATE],
+        {TEST_DATE: [(ev_comp, comp_p, 1.0)]},
+        base_quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env,
+    )
+    assert solo.filled_orders == 1
+
+    # 2) Competing order is blocked in BOTH World A (p0 fills later) and World B (p0 never fills).
+    pair = {TEST_DATE: [(ev0, p0, 1.0), (ev_comp, comp_p, 1.0)]}
+    s_a = replay_passive_queue_portfolio(
+        "world_a", [TEST_DATE], pair, base_quotes, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    s_b = replay_passive_queue_portfolio(
+        "world_b", [TEST_DATE], pair, mut_quotes, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    assert s_a.fill_attempts == 1 and s_a.filled_orders == 1
+    assert s_b.fill_attempts == 1 and s_b.filled_orders == 0
+
+    # 3) Order arriving strictly after p0's working_end_ms DOES fill in World B.
+    triple = {TEST_DATE: [(ev0, p0, 1.0), (ev_comp, comp_p, 1.0), (ev_after, after_p, 1.0)]}
+    s_after = replay_passive_queue_portfolio(
+        "world_b_after", [TEST_DATE], triple, mut_quotes, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    assert s_after.fill_attempts == 2
+    assert s_after.filled_orders == 1
