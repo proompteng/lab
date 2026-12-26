@@ -54,7 +54,7 @@ const makeSnapshotReferenceSqlMock = (onQuery: (queryText: string) => ReadonlyAr
   return { sql, executed }
 }
 
-test('persistIntradaySnapshotReference skips conflict verification SELECT when INSERT RETURNING returns the snapshot_id', async () => {
+test('persistIntradaySnapshotReference inserts and verifies conflict in a single CTE round-trip', async () => {
   const fixture = await Effect.runPromise(decisionConstructionFixture)
   const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
   const ref = snapshotRefFixture(document.bindings.snapshotId)
@@ -69,8 +69,7 @@ test('persistIntradaySnapshotReference skips conflict verification SELECT when I
         },
       ]
     }
-    if (queryText.includes('INSERT INTO')) return [{ snapshot_id: ref.manifest.snapshotId }]
-    if (queryText.includes('SELECT EXISTS')) throw new Error('Unexpected conflict verification SELECT')
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matches: true }]
     return [{ cycle_id: document.bindings.cycleId }]
   })
   const cycle = fixture.input.cycle
@@ -91,17 +90,16 @@ test('persistIntradaySnapshotReference skips conflict verification SELECT when I
     }),
   )
   expect(receipt.changed).toBe(true)
+  expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
   expect(executed.filter((q) => q.includes('INSERT INTO'))).toHaveLength(2)
-  expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(0)
 })
 
-test('persistIntradaySnapshotReference falls back to SELECT EXISTS on conflict and rejects divergent manifests', async () => {
+test('persistIntradaySnapshotReference rejects divergent manifests on conflict in the same CTE round-trip', async () => {
   const fixture = await Effect.runPromise(decisionConstructionFixture)
   const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
   const ref = snapshotRefFixture(document.bindings.snapshotId)
   const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
-    if (queryText.includes('INSERT INTO')) return []
-    if (queryText.includes('SELECT EXISTS')) return [{ matches: false }]
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matches: false }]
     return []
   })
   const cycle = fixture.input.cycle
@@ -127,5 +125,5 @@ test('persistIntradaySnapshotReference falls back to SELECT EXISTS on conflict a
   if (Result.isFailure(result)) {
     expect(result.failure.failure).toBe('conflict')
   }
-  expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(1)
+  expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
 })

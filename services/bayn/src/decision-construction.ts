@@ -2,7 +2,12 @@ import { types } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
-import { isOwnedJevEntryTarget, type JevEntryTarget } from './jev/decision'
+import {
+  compactOwnedEntryTargetForWorker,
+  isOwnedJevEntryTarget,
+  type JevEntryTarget,
+  type OwnedEntryTargetCanonical,
+} from './jev/decision'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -36,6 +41,7 @@ export type DecisionConstructionJob = {
   readonly id: number
   readonly request: DecisionConstructionRequest
   readonly ownedEntryTarget?: boolean
+  readonly ownedEntryTargetCanonical?: OwnedEntryTargetCanonical
 }
 export type DecisionConstructionReply = {
   readonly id: number
@@ -67,6 +73,20 @@ const prepareWorkerJob = (
   )
     return { job: { id, request } }
   const compiledDecision = descriptor.value
+  if (request._tag === 'Execution' && request.input.decisionMarketDataRows === undefined) {
+    const compacted = compactOwnedEntryTargetForWorker(compiledDecision)
+    if (compacted !== undefined) {
+      return {
+        job: {
+          id,
+          request: { _tag: 'Execution', input: { ...request.input, compiledDecision: compacted.compactTarget } },
+          ownedEntryTarget: true,
+          ownedEntryTargetCanonical: compacted.canonical,
+        },
+        ownedTarget: compiledDecision,
+      }
+    }
+  }
   const safeRequest: DecisionConstructionRequest =
     request._tag === 'Observe'
       ? { _tag: 'Observe', input: { ...request.input, compiledDecision } }

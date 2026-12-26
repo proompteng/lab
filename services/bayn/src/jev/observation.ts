@@ -341,6 +341,9 @@ const verifiedRestoredObservationSlot = createInternalSlot<VerifiedJevObservatio
 export const isVerifiedRestoredJevObservation = (value: unknown): value is typeof JevObservationSchema.Type =>
   isFrozenEvidence(value) && verifiedRestoredObservationSlot.has(value)
 
+export const verifiedObservationSnapshot = (observation: unknown): StrategyMarketSnapshot | undefined =>
+  isFrozenEvidence(observation) ? verifiedRestoredObservationSlot.get(observation)?.snapshot : undefined
+
 export const reproduceJevCandidateObservation = (
   input: unknown,
 ): Result.Result<VerifiedJevObservation, JevContractError> => {

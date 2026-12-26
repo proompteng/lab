@@ -2,15 +2,16 @@ import type { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 
 import { operationalError } from '../errors'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import {
   decodeJevEvaluationReceipt,
   decodeJevEvaluationRequest,
   JevOutcome,
+  type JevEvaluationReceipt,
   type JevEvaluationRequest,
 } from '../jev/evidence'
 import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
-import { decodeJevResolution, type JevEvaluationEvidence } from '../jev/resolution'
+import { decodeJevResolution, type JevEvaluationEvidence, type JevResolution } from '../jev/resolution'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
 import { ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
@@ -24,9 +25,23 @@ const StoredRow = Schema.Struct({
 })
 const ObservationRow = Schema.Struct({
   content_hash: Sha256Schema,
-  payload: Schema.Unknown,
+  payload: Schema.NullOr(Schema.Unknown),
+  observation_pg_sha256: Sha256Schema,
+  seal_verified: Schema.Boolean,
   matching_request_ids: Schema.Array(Sha256Schema),
 })
+
+export interface VerifiedJevEvaluationExpectation {
+  readonly request: JevEvaluationRequest
+  readonly receipt: JevEvaluationReceipt | null
+  readonly resolution: JevResolution
+}
+
+export interface ReadJevEvaluationEvidenceOptions {
+  readonly expectedByRequestId?: ReadonlyMap<string, VerifiedJevEvaluationExpectation>
+  readonly verifiedObservationSeals?: ReadonlyMap<string, string>
+  readonly onObservationSealVerified?: (contentHash: string, pgSha256Hex: string) => void
+}
 
 const jevEvaluationReadError = (cause: unknown) =>
   operationalError({
@@ -36,7 +51,11 @@ const jevEvaluationReadError = (cause: unknown) =>
     cause,
   })
 
-export const requireJevCandidateObservations = (sql: PgClient.PgClient, requests: readonly JevEvaluationRequest[]) =>
+export const requireJevCandidateObservations = (
+  sql: PgClient.PgClient,
+  requests: readonly JevEvaluationRequest[],
+  options?: Pick<ReadJevEvaluationEvidenceOptions, 'verifiedObservationSeals' | 'onObservationSealVerified'>,
+) =>
   Effect.gen(function* () {
     if (requests.length === 0) return []
     const requested = requests.map((request) => ({
@@ -58,6 +77,11 @@ export const requireJevCandidateObservations = (sql: PgClient.PgClient, requests
           AND observation.observed_at = ${request.observedAt}::timestamptz`,
       ),
     )
+    const sealEntries =
+      options?.verifiedObservationSeals === undefined ? [] : [...options.verifiedObservationSeals.entries()]
+    const useSingleSeal = sealEntries.length === 1
+    const singleSealHash = useSingleSeal ? sealEntries[0]![0] : null
+    const singleSealDigest = useSingleSeal ? sealEntries[0]![1] : null
     // Parse shared source metadata once instead of detoasting its JSON for every candidate.
     const rows = yield* Schema.decodeUnknownEffect(
       Schema.Array(ObservationRow),
@@ -95,15 +119,39 @@ export const requireJevCandidateObservations = (sql: PgClient.PgClient, requests
             )
           GROUP BY observation.content_hash
         )
-        SELECT observation.content_hash, observation.payload, matched.matching_request_ids
-        FROM matched JOIN intraday_candidate_observations AS observation USING (content_hash)
+        SELECT observation.content_hash,
+          CASE
+            WHEN ${singleSealHash}::text IS NOT NULL
+              AND observation.content_hash = ${singleSealHash}::text
+              AND digest.pg_sha256 = ${singleSealDigest}::text
+            THEN NULL
+            ELSE observation.payload
+          END AS payload,
+          digest.pg_sha256 AS observation_pg_sha256,
+          (
+            ${singleSealHash}::text IS NOT NULL
+            AND observation.content_hash = ${singleSealHash}::text
+            AND digest.pg_sha256 = ${singleSealDigest}::text
+          ) AS seal_verified,
+          matched.matching_request_ids
+        FROM matched
+        JOIN intraday_candidate_observations AS observation USING (content_hash)
+        CROSS JOIN LATERAL (
+          SELECT encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex') AS pg_sha256
+        ) AS digest
         ORDER BY observation.content_hash COLLATE "C"
       `,
     )
     const matched = new Set<string>()
     for (const row of rows) {
-      if ((yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash)
-        return yield* jevEvaluationReadError('Jev candidate observation content differs from its committed identity')
+      if (row.seal_verified && row.payload === null) {
+        if (options?.verifiedObservationSeals?.get(row.content_hash) !== row.observation_pg_sha256)
+          return yield* jevEvaluationReadError('Jev candidate observation seal differs from its committed identity')
+      } else {
+        if (row.payload === null || (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash)
+          return yield* jevEvaluationReadError('Jev candidate observation content differs from its committed identity')
+        options?.onObservationSealVerified?.(row.content_hash, row.observation_pg_sha256)
+      }
       for (const requestId of row.matching_request_ids) matched.add(requestId)
     }
     if (requests.some((request) => !matched.has(request.requestId)))
@@ -113,7 +161,11 @@ export const requireJevCandidateObservations = (sql: PgClient.PgClient, requests
     return rows
   }).pipe(withObservedStage('bayn.jev.observation-integrity', { dependency: 'postgresql' }))
 
-export const readJevEvaluationEvidence = (sql: PgClient.PgClient, input: readonly string[]) =>
+export const readJevEvaluationEvidence = (
+  sql: PgClient.PgClient,
+  input: readonly string[],
+  options?: ReadJevEvaluationEvidenceOptions,
+) =>
   Effect.gen(function* () {
     const requestIds = [
       ...new Set(yield* Schema.decodeUnknownEffect(Schema.Array(Sha256Schema), strictParseOptions)(input)),
@@ -135,32 +187,57 @@ export const readJevEvaluationEvidence = (sql: PgClient.PgClient, input: readonl
         WHERE request.request_id IN ${sql.in(requestIds)}
       `,
     )
-    const decoded = []
+    const decoded: {
+      readonly row: typeof StoredRow.Type
+      readonly request: JevEvaluationRequest
+      readonly expected: VerifiedJevEvaluationExpectation | undefined
+    }[] = []
     for (const row of rows) {
       // Reproduction is synchronous CPU work. Let other connections service their
       // sockets between candidates without changing any database/deadline budget.
       yield* Effect.yieldNow
-      const request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request))
-      if (request.requestId !== row.request_id)
-        return yield* jevEvaluationReadError('Stored Jev request identity differs')
-      decoded.push({ row, request })
+      const expected = options?.expectedByRequestId?.get(row.request_id)
+      let request: JevEvaluationRequest
+      if (expected !== undefined && expected.request.requestId === row.request_id) {
+        if (!canonicalJsonEqualV1(row.request, expected.request))
+          return yield* jevEvaluationReadError('Stored Jev request differs from its verified batch plan')
+        request = expected.request
+      } else {
+        request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request))
+        if (request.requestId !== row.request_id)
+          return yield* jevEvaluationReadError('Stored Jev request identity differs')
+      }
+      decoded.push({ row, request, expected })
     }
     const observations = yield* requireJevCandidateObservations(
       sql,
       decoded.map(({ request }) => request),
+      options,
     )
     observationHashes.push(...observations.map((observation) => observation.content_hash))
-    for (const { row, request } of decoded) {
+    for (const { row, request, expected } of decoded) {
       yield* Effect.yieldNow
-      const receipt =
-        row.receipt === null ? null : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt))
+      let receipt: JevEvaluationReceipt | null
+      if (expected !== undefined) {
+        if (
+          (row.receipt === null) !== (expected.receipt === null) ||
+          (row.receipt !== null && expected.receipt !== null && !canonicalJsonEqualV1(row.receipt, expected.receipt))
+        )
+          return yield* jevEvaluationReadError('Stored Jev receipt differs from its verified batch result')
+        receipt = expected.receipt
+      } else {
+        receipt =
+          row.receipt === null ? null : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt))
+      }
       if (receipt?.outcome.status === JevOutcome.Completed) {
         // Receipt decoding already reproduces its entire handoff. Require the independent stored
         // copy to contain exactly those verified bytes instead of reproducing the same source twice.
         if (
           row.handoff === null ||
-          (yield* Effect.fromResult(canonicalHashV1Result(row.handoff))) !==
-            (yield* Effect.fromResult(canonicalHashV1Result(receipt.outcome.completion.handoff)))
+          (expected !== undefined
+            ? !canonicalJsonEqualV1(row.handoff, receipt.outcome.completion.handoff)
+            : (yield* Effect.fromResult(canonicalHashV1Result(row.handoff))) !==
+              (yield* Effect.fromResult(canonicalHashV1Result(receipt.outcome.completion.handoff))))
         )
           return yield* jevEvaluationReadError('Entry receipt differs from its committed provider handoff')
       } else if (row.handoff !== null)
@@ -175,8 +252,17 @@ export const readJevEvaluationEvidence = (sql: PgClient.PgClient, input: readonl
             row.handoff,
           ),
         )
-      const resolution =
-        row.resolution === null ? null : yield* Effect.fromResult(decodeJevResolution(request, receipt, row.resolution))
+      let resolution: JevResolution | null
+      if (expected !== undefined) {
+        if (row.resolution === null || !canonicalJsonEqualV1(row.resolution, expected.resolution))
+          return yield* jevEvaluationReadError('Stored Jev resolution differs from its verified batch result')
+        resolution = expected.resolution
+      } else {
+        resolution =
+          row.resolution === null
+            ? null
+            : yield* Effect.fromResult(decodeJevResolution(request, receipt, row.resolution))
+      }
       if (receipt !== null && resolution === null)
         return yield* jevEvaluationReadError('A Jev receipt has no committed resolution')
       evidence.set(request.requestId, { request, receipt, resolution })

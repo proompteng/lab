@@ -39,26 +39,32 @@ export const makeCycleBindingPrograms = (
         reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
           ? 'simulated_snapshot_references'
           : 'streaming_snapshot_references'
-      const inserted = yield* sql<{ snapshot_id: string }>`
-        INSERT INTO ${sql(table)} (
-          snapshot_id, schema_version, content_hash, observed_at, manifest
-        ) VALUES (
-          ${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
-          ${manifest.observedAt}::timestamptz, ${sql.json(manifest)}
-        )
-        ON CONFLICT (snapshot_id) DO NOTHING
-        RETURNING snapshot_id
-      `
-      if (inserted.length === 1 && inserted[0]?.snapshot_id === manifest.snapshotId) return
       const [match] = yield* sql<{ matches: boolean }>`
-        SELECT EXISTS (
-          SELECT 1
-          FROM ${sql(table)} AS reference
-          WHERE reference.snapshot_id = ${manifest.snapshotId}
-            AND reference.schema_version = ${reference.schemaVersion}
-            AND reference.content_hash = ${manifest.contentHash}
-            AND reference.observed_at = ${manifest.observedAt}::timestamptz
-            AND reference.manifest = ${sql.json(manifest)}
+        WITH candidate AS MATERIALIZED (
+          SELECT ${sql.json(manifest)}::jsonb AS manifest
+        ), inserted AS (
+          INSERT INTO ${sql(table)} (
+            snapshot_id, schema_version, content_hash, observed_at, manifest
+          )
+          SELECT
+            ${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
+            ${manifest.observedAt}::timestamptz, candidate.manifest
+          FROM candidate
+          ON CONFLICT (snapshot_id) DO NOTHING
+          RETURNING snapshot_id
+        )
+        SELECT (
+          EXISTS (SELECT 1 FROM inserted WHERE snapshot_id = ${manifest.snapshotId})
+          OR EXISTS (
+            SELECT 1
+            FROM ${sql(table)} AS reference
+            CROSS JOIN candidate
+            WHERE reference.snapshot_id = ${manifest.snapshotId}
+              AND reference.schema_version = ${reference.schemaVersion}
+              AND reference.content_hash = ${manifest.contentHash}
+              AND reference.observed_at = ${manifest.observedAt}::timestamptz
+              AND reference.manifest = candidate.manifest
+          )
         ) AS matches
       `
       if (match?.matches !== true) {

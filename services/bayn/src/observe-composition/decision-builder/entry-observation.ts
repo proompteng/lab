@@ -440,15 +440,17 @@ export const compileObserveStrategyDecision = <R>(
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
     const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
-    const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
-    yield* Effect.fromResult(
-      decodeJevPortfolio({
-        purpose: JevPurpose.Entry,
-        brokerState: reconciliation.brokerState,
-        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
-        ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
-      }),
-    )
+    if (reconciliation !== initialFacts.reconciliation) {
+      const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
+      yield* Effect.fromResult(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          brokerState: reconciliation.brokerState,
+          ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+          ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
+        }),
+      )
+    }
     if (reconciliation.riskContext.unknownMutationCount !== 0)
       return yield* operationalError({
         component: 'strategy',

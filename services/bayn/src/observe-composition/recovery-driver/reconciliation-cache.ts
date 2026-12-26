@@ -21,6 +21,8 @@ import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } fro
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
+import { verifiedObservationSnapshot } from '../../jev/observation'
+import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
 import {
   decisionSourceRows,
   reconstructBoundIntradaySnapshot,
@@ -219,8 +221,21 @@ export const verifyDecisionBindingEvidence = (
       )
     inputs.push({ binding: pricing, rows: document.executionMarketDataRows })
   }
-  return Effect.forEach(inputs, ({ binding: source, rows }) => {
-    const snapshot = rows === undefined ? undefined : reconstructBoundIntradaySnapshot(source, rows)
+  const retainedDecisionSnapshot =
+    'strategyDecision' in document && isProtectedEntryTarget(document.strategyDecision)
+      ? verifiedObservationSnapshot(document.strategyDecision.evidence.observation)
+      : undefined
+  return Effect.forEach(inputs, ({ binding: source, rows }, index) => {
+    const snapshot =
+      index === 0 &&
+      retainedDecisionSnapshot !== undefined &&
+      retainedDecisionSnapshot.manifest.snapshotId === source.snapshotId &&
+      retainedDecisionSnapshot.manifest.contentHash === source.contentHash &&
+      retainedDecisionSnapshot.manifest.observedAt === source.observedAt
+        ? retainedDecisionSnapshot
+        : rows === undefined
+          ? undefined
+          : reconstructBoundIntradaySnapshot(source, rows)
     if (snapshot === undefined)
       return Effect.fail(
         new CycleDecisionBuildError({

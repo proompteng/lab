@@ -15,7 +15,9 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
+import { canonicalJsonBytesWithHashV1Result } from '../../hash'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
+import { isOwnedJevEntryTarget } from '../../jev/decision'
 import type {
   CycleDecisionDocument,
   ExecutionDecisionDocument,
@@ -73,11 +75,18 @@ export const prepareObservePlanner = <R>(
     hashObserveMaterial('risk-policy-hash', 'OBSERVE risk policy is not canonicalizable', input.policy),
     (policyHash) =>
       Result.flatMap(
-        hashObserveMaterial(
-          'compiled-decision-hash',
-          'current strategy decision is not canonicalizable',
-          compiled.decision,
-        ),
+        isOwnedJevEntryTarget(compiled.decision)
+          ? Result.map(
+              Result.mapError(canonicalJsonBytesWithHashV1Result(compiled.decision), (cause) =>
+                compositionFailure('compiled-decision-hash', 'current strategy decision is not canonicalizable', cause),
+              ),
+              ({ hash }) => hash,
+            )
+          : hashObserveMaterial(
+              'compiled-decision-hash',
+              'current strategy decision is not canonicalizable',
+              compiled.decision,
+            ),
         (decisionHash): Result.Result<ObservePlannerPreparation, ObserveDecisionCompositionFailure> => {
           if (!isQuoteBoundExecutionModel(input.executionModel)) {
             return Result.fail(compositionFailure('cycle-binding', 'intraday runtime requires quote-bound execution'))
