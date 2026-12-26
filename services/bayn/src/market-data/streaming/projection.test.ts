@@ -1035,11 +1035,37 @@ describe('verified streaming decision snapshot', () => {
     expect(afterRejection.latestQuotes['AAPL']?.eventAt).toBe('2026-09-11T14:00:02.000000000Z')
     expect(liquidationTradeAnchorsForSnapshot(afterRejection)).toBeUndefined()
 
-    // Future-available trade is skipped causally (falls back to earlier causal bucket if present).
-    const futureTrade = rawRecord('trades', 4, end + 6_000, { p: 135.0, s: 50 })
-    const withFuture = incorporateMarketRecord(state, futureTrade, universe, end + 6_000)
-    const causalSnapshot = Result.getOrThrow(constructStreamingSnapshot(cutFor(withFuture), liqQuery))
-    expect(liquidationTradeAnchorsForSnapshot(causalSnapshot)?.['AAPL']?.priceMicros).toBe(130_200_000n)
+    // Future-available trade in the same 5s bucket does not hide the earlier causal trade anchor.
+    const sameBucketFutureTrade = rawRecord('trades', 4, end + 3_500, { p: 135.0, s: 50 })
+    const withSameBucketFuture = incorporateMarketRecord(state, sameBucketFutureTrade, universe, end + 3_500)
+    const causalSnapshot = Result.getOrThrow(constructStreamingSnapshot(cutFor(withSameBucketFuture), liqQuery))
+    expect(liquidationTradeAnchorsForSnapshot(causalSnapshot)?.['AAPL']).toEqual({
+      priceMicros: 130_200_000n,
+      eventAt: '2026-09-11T14:00:01.500000000Z',
+      ingestedAt: '2026-09-11T14:00:01.500000000Z',
+    })
+    const causalCompacted = Result.getOrThrow(compactStreamingProjection(cutFor(withSameBucketFuture), liqQuery))
+    const causalFromCompacted = Result.getOrThrow(
+      constructStreamingSnapshot({ ...cutFor(withSameBucketFuture), projection: causalCompacted }, liqQuery),
+    )
+    expect(causalFromCompacted.trades).toHaveLength(0)
+    expect(liquidationTradeAnchorsForSnapshot(causalFromCompacted)?.['AAPL']?.priceMicros).toBe(130_200_000n)
+
+    // Evicted partition-qualified trade rejection watermark also suppresses the side-channel anchor.
+    let evictedTradeRejections = state
+    for (let index = 0; index < 257; index += 1) {
+      evictedTradeRejections = incorporateMarketRecord(
+        evictedTradeRejections,
+        { topic: universe.topics.trades, partition: 0, offset: String(2000 + index), value: '{' },
+        universe,
+        index === 0 ? end + 2500 : end + 4000,
+      )
+    }
+    const afterEvictedRejection = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(evictedTradeRejections), liqQuery),
+    )
+    expect(afterEvictedRejection.latestQuotes['AAPL']?.eventAt).toBe('2026-09-11T14:00:02.000000000Z')
+    expect(liquidationTradeAnchorsForSnapshot(afterEvictedRejection)).toBeUndefined()
   })
 
   test.each(['quotes', 'trades'] as const)(

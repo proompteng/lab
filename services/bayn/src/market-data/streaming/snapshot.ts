@@ -32,7 +32,13 @@ import type { NativeMarketFeature } from '../features/native-feature'
 import type { KafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
-import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
+import {
+  discardedRejectionsOverlap,
+  topicPartitionKey,
+  type StreamingProjection,
+  type ObservedMarketValue,
+} from './projection'
+import { priceNumberToMicros } from '../../strategy/execution-model/fixed-point'
 import { selectStreamingInputs } from './inputs'
 import {
   buildHftOfiGateCandidate,
@@ -158,14 +164,14 @@ export const replayWithTrailing5sTradeBuckets = (
 }
 
 const computeLiquidationTradeAnchors = (
-  state: Pick<StreamingProjection, 'hftOfi' | 'rejections' | 'discardedRejectionsThroughMs'>,
+  state: StreamingProjection,
   request: IntradaySnapshotQuery,
 ): Readonly<Record<string, CausalTradeAnchor>> | undefined => {
   if (request.purpose !== IntradaySnapshotPurpose.Liquidation) return undefined
   const rangeStartMs = Date.parse(request.rangeStartAt)
   const observedAtMs = Date.parse(request.observedAt)
   const tradeTopic = request.sourceTopics.trades
-  if ((state.discardedRejectionsThroughMs.get(tradeTopic) ?? Number.NEGATIVE_INFINITY) >= rangeStartMs) {
+  if (discardedRejectionsOverlap(state, rangeStartMs, tradeTopic)) {
     return undefined
   }
   const tradePrefix = `${tradeTopic}:`
@@ -178,9 +184,30 @@ const computeLiquidationTradeAnchors = (
   const targetSymbols = [...new Set(request.symbols ?? request.universe)].sort()
   if (targetSymbols.length === 0) return undefined
   const rangeStartNanos = intradayInstantNanos(request.rangeStartAt)
+  const observedAtNanos = intradayInstantNanos(request.observedAt)
   const anchorsBySymbol: Record<string, CausalTradeAnchor> = {}
   let hasAny = false
   for (const symbol of targetSymbols) {
+    const historyAnchor = state.tradeHistory
+      .get(symbol)
+      ?.findLast(
+        (entry) =>
+          entry.availableAtMs <= observedAtMs &&
+          intradayInstantNanos(entry.value.eventAt) <= observedAtNanos &&
+          intradayInstantNanos(entry.value.eventAt) >= rangeStartNanos,
+      )
+    if (historyAnchor !== undefined) {
+      const priceMicros = priceNumberToMicros(historyAnchor.value.price, `trade price for ${symbol}`, 'DOWN')
+      if (Result.isSuccess(priceMicros) && priceMicros.success > 0n) {
+        anchorsBySymbol[symbol] = Object.freeze({
+          priceMicros: priceMicros.success,
+          eventAt: historyAnchor.value.eventAt,
+          ingestedAt: historyAnchor.value.ingestedAt,
+        })
+        hasAny = true
+        continue
+      }
+    }
     const anchor = selectLatestCausalTradeAnchor(state.hftOfi, symbol, request.observedAt, observedAtMs)
     if (anchor !== undefined && intradayInstantNanos(anchor.eventAt) >= rangeStartNanos) {
       anchorsBySymbol[symbol] = Object.freeze(anchor)

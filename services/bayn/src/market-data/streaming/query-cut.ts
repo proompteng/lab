@@ -1,6 +1,12 @@
 import { Result } from 'effect'
 
-import type { IntradayQuote, IntradaySnapshotQuery, IntradayTrade } from '../intraday/model'
+import {
+  IntradaySnapshotPurpose,
+  type IntradayQuote,
+  type IntradaySnapshotQuery,
+  type IntradayTrade,
+} from '../intraday/model'
+import { intradayInstantNanos } from '../intraday/time'
 import type { KafkaProjectionCut } from './kafka'
 import { selectStreamingInputs } from './inputs'
 import type { ObservedBar, ObservedFeature, ObservedMarketValue } from './projection'
@@ -34,13 +40,34 @@ export const compactStreamingProjection = (cut: KafkaProjectionCut, query: Intra
     const trades = selected.entries.filter(
       (entry): entry is ObservedMarketValue<IntradayTrade> => 'price' in entry.value,
     )
+    const tradeHistory =
+      request.purpose === IntradaySnapshotPurpose.Liquidation
+        ? (() => {
+            const observedAtMs = Date.parse(request.observedAt)
+            const observedAtNanos = intradayInstantNanos(request.observedAt)
+            const rangeStartNanos = intradayInstantNanos(request.rangeStartAt)
+            const retained = new Map<string, readonly ObservedMarketValue<IntradayTrade>[]>()
+            for (const symbol of [...new Set(request.symbols ?? request.universe)].sort()) {
+              const latest = state.tradeHistory
+                .get(symbol)
+                ?.findLast(
+                  (entry) =>
+                    entry.availableAtMs <= observedAtMs &&
+                    intradayInstantNanos(entry.value.eventAt) <= observedAtNanos &&
+                    intradayInstantNanos(entry.value.eventAt) >= rangeStartNanos,
+                )
+              if (latest !== undefined) retained.set(symbol, [latest])
+            }
+            return retained
+          })()
+        : Map.groupBy(trades, (entry) => entry.value.symbol)
     return {
       ...state,
       bars: Map.groupBy(bars, (entry) => entry.value.symbol),
       quotes: new Map(quotes.map((entry) => [entry.value.symbol, entry])),
       trades: new Map(trades.map((entry) => [entry.value.symbol, entry])),
       quoteHistory: Map.groupBy(quotes, (entry) => entry.value.symbol),
-      tradeHistory: Map.groupBy(trades, (entry) => entry.value.symbol),
+      tradeHistory,
       features: selectedFeatures(state.features, selected.featureReceipts),
       technicalFeatures: selectedFeatures(state.technicalFeatures, selected.technical?.features ?? []),
       featureArrival: null,

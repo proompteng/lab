@@ -17,6 +17,7 @@ export {
   mutationBound,
   mutationDecisionInput,
   readUnfinishedMutationCycles,
+  readFreshBoundMutationDocument,
   recoverBoundExecutionContext,
   validateMutationExecutionProgram,
   withPassCycleDecisionDocumentRead,

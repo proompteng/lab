@@ -65,7 +65,7 @@ import {
   prepareClosingExecutionCycleDecision,
 } from './decision-builder'
 import { adverseClosingQuotePrices } from './intraday-market-data'
-import { withPassCycleDecisionDocumentRead } from './execution-cycle'
+import { readFreshBoundMutationDocument, withPassCycleDecisionDocumentRead } from './execution-cycle'
 import { advancePositionProtection } from './position-protection-interpreter'
 import { prepareObserveStartup } from './startup'
 
@@ -805,6 +805,9 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
           yield* cycleStore.bindDecision(aaplFixture.cycle.identity.cycleId, doc, doc.createdAt)
           yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
           expect(reads).toBe(2)
+          // Fresh read bypasses pass cache so live completion evidence is never stale.
+          yield* readFreshBoundMutationDocument(aaplFixture.cycle)
+          expect(reads).toBe(3)
         }),
       ).pipe(Effect.provideService(CycleStore, store)),
     )
@@ -814,7 +817,7 @@ describe('guarded forced-close wiring through prepareClosingExecutionCycleDecisi
         Effect.gen(function* () {
           const cycleStore = yield* CycleStore
           yield* cycleStore.readDecisionDocument(aaplFixture.cycle.identity.cycleId)
-          expect(reads).toBe(3)
+          expect(reads).toBe(4)
         }),
       ).pipe(Effect.provideService(CycleStore, store)),
     )

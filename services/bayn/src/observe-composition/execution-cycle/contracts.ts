@@ -4,11 +4,12 @@ import { makeStrategyProtocolHashResult } from '../../contracts'
 import { hasExpiredUnusedEntryAdmission } from '../../cycle/entry-admission'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunContext, CycleRunResult, CycleRunnerError } from '../../cycle/runner/model'
-import { CycleStore } from '../../cycle/store/model'
+import { CycleStore, type CycleStoreError, type CycleStoreShape } from '../../cycle/store/model'
 import type { ExecutionCycleClosure, ExecutionCycleClosureStoreShape } from '../../db/execution-cycle-closure'
 import { OperationalError, operationalError } from '../../errors'
 import { BrokerAccess } from '../../execution/authority'
 import { canonicalHashV1Result } from '../../hash'
+import { createInternalSlot } from '../../internal-brand'
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { executionCloseRecoveryExpiry } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -161,11 +162,14 @@ export const validateMutationExecutionProgram = (
     : Result.succeed(undefined)
 }
 
-export const readBoundMutationDocument = (
-  cycle: AutonomousCycle,
-): Effect.Effect<CycleDecisionDocument, CycleRunnerError, CycleStore> =>
-  CycleStore.pipe(
-    Effect.flatMap((store) => store.readDecisionDocument(cycle.identity.cycleId)),
+const rawReadDecisionDocumentSlot = createInternalSlot<CycleStoreShape['readDecisionDocument']>(
+  'bayn.cycleStore.rawReadDecisionDocument',
+)
+
+const unwrapBoundDocument = (
+  read: Effect.Effect<Option.Option<CycleDecisionDocument>, CycleStoreError>,
+): Effect.Effect<CycleDecisionDocument, CycleRunnerError> =>
+  read.pipe(
     Effect.mapError((cause) =>
       mutationRunnerError({ message: 'durable mutation-cycle shadow plan read failed', cause, failure: 'store' }),
     ),
@@ -184,17 +188,34 @@ export const readBoundMutationDocument = (
     ),
   )
 
+export const readBoundMutationDocument = (
+  cycle: AutonomousCycle,
+): Effect.Effect<CycleDecisionDocument, CycleRunnerError, CycleStore> =>
+  CycleStore.pipe(Effect.flatMap((store) => unwrapBoundDocument(store.readDecisionDocument(cycle.identity.cycleId))))
+
+/** Bypass the per-pass cache when checking live database-derived completion evidence. */
+export const readFreshBoundMutationDocument = (
+  cycle: AutonomousCycle,
+): Effect.Effect<CycleDecisionDocument, CycleRunnerError, CycleStore> =>
+  CycleStore.pipe(
+    Effect.flatMap((store) => {
+      const read = rawReadDecisionDocumentSlot.get(store) ?? store.readDecisionDocument
+      return unwrapBoundDocument(read(cycle.identity.cycleId))
+    }),
+  )
+
 /** Share immutable decision-document reads within a single bounded recovery pass only. */
 export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const store = yield* CycleStore
+    const rawRead = rawReadDecisionDocumentSlot.get(store) ?? store.readDecisionDocument
     const cached = new Map<string, CycleDecisionDocument>()
     const cachedStore: typeof store = {
       ...store,
       readDecisionDocument: (cycleId) => {
         const hit = cached.get(cycleId)
         if (hit !== undefined) return Effect.succeed(Option.some(hit))
-        return store.readDecisionDocument(cycleId).pipe(
+        return rawRead(cycleId).pipe(
           Effect.tap((result) =>
             Effect.sync(() => {
               if (Option.isSome(result)) {
@@ -213,6 +234,7 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
           ),
         ),
     }
+    rawReadDecisionDocumentSlot.attach(cachedStore, rawRead)
     return yield* effect.pipe(Effect.provideService(CycleStore, cachedStore))
   })
 

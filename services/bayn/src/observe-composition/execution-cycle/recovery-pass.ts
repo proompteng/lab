@@ -39,6 +39,7 @@ import {
   isPostMutationReconciliation,
   mutationBound,
   readBoundMutationDocument,
+  readFreshBoundMutationDocument,
   readUnfinishedMutationCycles,
   recoverBoundExecutionContext,
   withPassCycleDecisionDocumentRead,
@@ -173,7 +174,7 @@ const interpretBoundExecutionCycleOutcome = (
         : terminalizeBlockedExecutionCycle(cycle, outcome, input.authorityGenerationHash, input.blockedCycleIntentStore)
     case 'Complete':
       return Effect.gen(function* () {
-        const document = yield* readBoundMutationDocument(cycle)
+        const document = yield* readFreshBoundMutationDocument(cycle)
         const evidence = cycleDecisionStoreEvidence(document)
         if (document.contentHash !== cycle.bindings.decisionHash || evidence === undefined)
           return yield* mutationRunnerError({
