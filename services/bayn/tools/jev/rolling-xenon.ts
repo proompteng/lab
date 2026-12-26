@@ -17,6 +17,10 @@ import {
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
 } from '../../src/jev/v47-equity-policy'
+import {
+  defaultV59RollingOpportunityGatePolicy,
+  evaluateV59RollingOpportunityGate,
+} from '../../src/jev/v59-rolling-opportunity-gate'
 import { evaluateXenonGraceAntiChaseGuard } from '../../src/jev/xenon-orders'
 import { xenonEntryOrdersWithFeatures } from '../../src/jev/xenon-signals'
 import { quantityScale } from '../../src/quantity'
@@ -77,6 +81,11 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
     if (book.has(key)) throw new Error('Duplicate quotes for ' + key)
     book.set(key, row)
   }
+  const qqqRanges = xenonHistory
+    .slice(-policy.atrLookbackSessions)
+    .map((day) => day.symbols['QQQ']?.rangeBps)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v > 0)
+  const qqqAtr10Bps = qqqRanges.length > 0 ? qqqRanges.reduce((sum, value) => sum + value, 0) / qqqRanges.length : null
   const { firstMinute, intervalMinutes, minimumMinutesBeforeFlatten } = rollingXenonSchedule
   const windows = []
   for (let minute: number = firstMinute; minute < flatten - minimumMinutesBeforeFlatten; minute += intervalMinutes) {
@@ -98,7 +107,7 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
       }),
     )
     const signals = contexts.map(({ order, atr10Bps, rqBps, originatingBarCloseMicros }) => {
-      const { symbol, side, bracketMicros, notionalUsd, maxHoldMinutes } = order
+      const { symbol, side, tag, bracketMicros, notionalUsd, maxHoldMinutes } = order
       const bracket = planXenonProtectiveBracket({
         symbol,
         side,
@@ -115,6 +124,7 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
       return {
         symbol,
         side,
+        tag,
         atr10Bps,
         rqBps,
         notionalUsd,
@@ -128,6 +138,9 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         missing: minute + 1 - history.length,
       }
     })
+    const benchmarkSignal = signals.find((s) => s.tag === 'P2_MID_ETF') ?? signals[0]
+    const benchmarkAtr10Bps: number | null = benchmarkSignal?.atr10Bps ?? qqqAtr10Bps
+    const benchmarkRqBps: number | null = benchmarkSignal?.rqBps ?? null
     const countAt = (m: number) =>
       protocol.candidateSymbols.filter((symbol) => {
         const bar = tape.get(symbol)?.get(m)
@@ -135,7 +148,14 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
       }).length
     const present = countAt(minute)
     const lookbackPresent = countAt(minute - rollingXenonSchedule.lookbackMinutes)
-    windows.push({ minute, present, lookbackPresent, signals })
+    windows.push({
+      minute,
+      present,
+      lookbackPresent,
+      signals,
+      benchmarkAtr10Bps: benchmarkAtr10Bps as number | null,
+      benchmarkRqBps: benchmarkRqBps as number | null,
+    })
   }
   const phaseClose = Math.min(policy.p2MidExitMinute, flatten - 5)
   return { sessionDate, equity: Number(equityMicros) / 1e6, windows, tape, book, at, phaseClose }
@@ -144,7 +164,16 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
 type Plan = ReturnType<typeof planWindows>
 type Signal = Plan['windows'][number]['signals'][number]
 type Mode = 'bars' | 'quotes' | 'long-only'
-type Schedule = 'off' | 'fixed' | 'rolling' | 'one-per-window' | 'first' | 'strong' | 'morning' | 'afternoon'
+type Schedule =
+  | 'off'
+  | 'fixed'
+  | 'rolling'
+  | 'one-per-window'
+  | 'first'
+  | 'strong'
+  | 'gated-rolling'
+  | 'morning'
+  | 'afternoon'
 const noonMinute = 150
 
 const validQuote = ([event, ingest, bid, ask, bidSize, askSize]: QuoteRow[3], end: number, deadline: number) =>
@@ -256,9 +285,17 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
   let gross = 0
   let turnover = 0
   let eligible = 0
+  let completedP2Baskets = 0
   let incomplete = false
   let incompleteSignals = 0
-  for (const { minute: origin, present, lookbackPresent, signals: candidates } of plan.windows) {
+  for (const {
+    minute: origin,
+    present,
+    lookbackPresent,
+    signals: candidates,
+    benchmarkAtr10Bps,
+    benchmarkRqBps,
+  } of plan.windows) {
     if (schedule === 'off' || (schedule === 'fixed' && origin !== policy.p2MidEntryMinute)) continue
     if (schedule === 'first' && trades.length > 0) break
     if (schedule === 'morning' && origin >= noonMinute) break
@@ -276,6 +313,16 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
     if (candidates.length === 0) {
       skip('no-signal')
       continue
+    }
+    if (schedule === 'gated-rolling') {
+      const gateDecision = evaluateV59RollingOpportunityGate(
+        { completedP2Baskets, rqBps: benchmarkRqBps, benchmarkAtr10Bps },
+        defaultV59RollingOpportunityGatePolicy,
+      )
+      if (!gateDecision.admitted) {
+        skip('gate-' + (gateDecision.reason ?? 'unknown').toLowerCase())
+        continue
+      }
     }
     const signals =
       schedule === 'strong'
@@ -420,6 +467,7 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
       }
       if (incomplete || filled.size === signals.length || (schedule === 'one-per-window' && pending.length > 0)) break
     }
+    if (filled.size > 0) completedP2Baskets++
     if (incomplete) break
   }
   const fees =
@@ -480,6 +528,7 @@ export const createRollingXenonStudy = (mode: Mode, valuationDate?: Session['ses
       onePerWindow: run('one-per-window'),
       first: run('first'),
       strong: run('strong'),
+      gatedRolling: run('gated-rolling'),
       morning: run('morning'),
       afternoon: run('afternoon'),
       cost: selected === null ? null : { ...selected, schedule: 'cost' },

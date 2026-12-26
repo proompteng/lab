@@ -228,7 +228,16 @@ test('late entries face an immediate phase close, including spread and costs', (
   const q = [end + 900, end + 950, 103.3, 103.31, 10, 5] as const
   const plan = {
     ...planWindows(session, [[sessionDate, minute, symbol, q, [end + 2100, end + 2200, 103.3, 103.31, 10, 5]]]),
-    windows: [{ minute, present: 17, lookbackPresent: 17, signals }],
+    windows: [
+      {
+        minute,
+        present: 17,
+        lookbackPresent: 17,
+        signals,
+        benchmarkAtr10Bps: signals[0]?.atr10Bps ?? null,
+        benchmarkRqBps: signals[0]?.rqBps ?? null,
+      },
+    ],
   }
   const result = replayRollingXenon(plan, 'rolling', 'quotes')
   expect(result.trades).toHaveLength(1)
@@ -438,4 +447,44 @@ test('short funding reserves the higher planned price and fails closed if actual
   expect(result.trades.reduce((sum, t) => sum + 1.5 * 99.55 * t.requested, 0)).toBeLessThanOrEqual(93005.28)
   expect(result.netUsd).not.toBeNull()
   expect(replay(0.25)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { 'insufficient-collateral': 1 } })
+})
+
+test('gated-rolling skips weak signals, waits for a fill before capping, and blocks later windows after filling', () => {
+  const plan = planWindows(session)
+  const weakWindow = {
+    ...plan.windows[0]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 5,
+  }
+  const strongWindow = {
+    ...plan.windows[1]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 20,
+  }
+  const cappedWindow = {
+    ...plan.windows[13]!,
+    benchmarkAtr10Bps: 200,
+    benchmarkRqBps: 20,
+  }
+  const result = replayRollingXenon(
+    { ...plan, windows: [weakWindow, strongWindow, cappedWindow] },
+    'gated-rolling',
+    'bars',
+  )
+  expect(result.trades.map((t) => t.minute)).toEqual([strongWindow.minute, strongWindow.minute, strongWindow.minute])
+  expect(result.skips['gate-weak_vol_normalized_signal']).toBe(1)
+  expect(result.skips['gate-p2_session_cap_reached']).toBe(1)
+
+  // Missing entry bars on the first strong window do NOT consume the 1-basket session cap
+  const missingOpen = planWindows({ ...session, bars: session.bars.filter((b) => b.minute !== 62) })
+  const w1 = { ...missingOpen.windows[1]!, benchmarkAtr10Bps: 200, benchmarkRqBps: 20 }
+  const w2 = { ...missingOpen.windows[2]!, benchmarkAtr10Bps: 200, benchmarkRqBps: 20 }
+  const retried = replayRollingXenon({ ...missingOpen, windows: [w1, w2] }, 'gated-rolling', 'bars')
+  expect(retried.trades.map((t) => t.minute)).toEqual([w2.minute, w2.minute, w2.minute])
+  expect(retried.netUsd).toBeNull()
+
+  // Study output includes gatedRolling alongside existing schedules
+  const study = createRollingXenonStudy('bars')(plan)
+  expect(study.runs.gatedRolling.schedule).toBe('gated-rolling')
+  expect(study.runs.gatedRolling.trades.every((t) => t.minute === study.runs.gatedRolling.trades[0]?.minute)).toBe(true)
 })

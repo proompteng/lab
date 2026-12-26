@@ -23,6 +23,7 @@ import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { v52CandidateSymbols } from './v47-equity-policy'
+import { evaluateV59RollingOpportunityGate, type V59RollingOpportunityGatePolicy } from './v59-rolling-opportunity-gate'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
@@ -62,6 +63,10 @@ export type XenonGraceMinutes = 0 | 2
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
+  readonly rollingOpportunityGate?: {
+    readonly completedP2Baskets: number
+    readonly policy?: V59RollingOpportunityGatePolicy
+  }
 }
 
 export interface XenonCandidateFeatureContext {
@@ -260,6 +265,30 @@ const evaluateXenonPlan = (
       val150,
       rollingEntry,
     })
+    if (
+      rollingEntry &&
+      options?.rollingOpportunityGate !== undefined &&
+      positions.length === 0 &&
+      xenonFilledSymbols.length === 0 &&
+      fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_MID'))
+    ) {
+      const { rqBps, atr10Bps } = planner.exportSignalMetrics()
+      const benchmarkSymbol =
+        fullOriginatingOrders.find((order) => order.action === 'ENTER' && order.tag === 'P2_MID_ETF')?.symbol ?? 'QQQ'
+      const benchmarkIdx = symbolIndexByName.get(benchmarkSymbol)
+      const benchmarkAtr10Bps = benchmarkIdx === undefined ? null : (atr10Bps[benchmarkIdx] ?? null)
+      const gateDecision = evaluateV59RollingOpportunityGate(
+        {
+          completedP2Baskets: options.rollingOpportunityGate.completedP2Baskets,
+          rqBps,
+          benchmarkAtr10Bps,
+        },
+        options.rollingOpportunityGate.policy,
+      )
+      if (!gateDecision.admitted) {
+        fullOriginatingOrders = []
+      }
+    }
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
   } else {
     const opening = {
