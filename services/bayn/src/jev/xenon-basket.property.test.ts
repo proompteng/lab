@@ -229,6 +229,69 @@ describe('v59 Xenon basket, grace, and rolling-schedule properties', () => {
     )
   })
 
+  test('property: applyV59BasketHedgePolicy enforces SINGLE_LEG_PER_WINDOW invariants for P2_MID baskets', () => {
+    const p2Symbols = ['NVDA', 'SMH', 'QQQ'] as const
+    checkProperty(
+      'xenon-basket-p2-single-leg-concentration',
+      fc.property(
+        fc.array(fc.constantFrom<'ADMIT' | 'REJECT' | 'MISSING'>('ADMIT', 'REJECT', 'MISSING'), {
+          minLength: 3,
+          maxLength: 3,
+        }),
+        fc.array(fc.boolean(), { minLength: 3, maxLength: 3 }),
+        (states, filledFlags) => {
+          const orders = [
+            makeOrder('NVDA', 'LONG', 'P2_MID_SEMI', 26_000),
+            makeOrder('SMH', 'LONG', 'P2_MID_SEMI', 26_000),
+            makeOrder('QQQ', 'LONG', 'P2_MID_ETF', 32_000),
+          ]
+          const decisionsBySymbol: Record<string, ReturnType<typeof makeFilterDecision>> = {}
+          const reconciledFills = new Set<string>()
+          p2Symbols.forEach((sym, idx) => {
+            if (filledFlags[idx]) reconciledFills.add(sym)
+            if (states[idx] === 'ADMIT') decisionsBySymbol[sym] = makeFilterDecision(true)
+            else if (states[idx] === 'REJECT') decisionsBySymbol[sym] = makeFilterDecision(false)
+          })
+          const result = applyV59BasketHedgePolicy({
+            orders,
+            decisionsBySymbol,
+            reconciledFills,
+            p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+          })
+          const admittedSet = new Set(result.admittedOrders.map((o) => o.symbol))
+          // Every filled leg is preserved fail-closed
+          for (const sym of reconciledFills) {
+            expect(admittedSet.has(sym)).toBe(true)
+          }
+          // Never admit a rejected or missing unfilled leg
+          p2Symbols.forEach((sym, idx) => {
+            if (!reconciledFills.has(sym) && states[idx] !== 'ADMIT') {
+              expect(admittedSet.has(sym)).toBe(false)
+            }
+          })
+          if (reconciledFills.size > 0) {
+            expect(admittedSet).toEqual(reconciledFills)
+            p2Symbols.forEach((sym, idx) => {
+              if (!reconciledFills.has(sym) && states[idx] === 'ADMIT') {
+                expect(result.droppedReasons[sym]).toBe('VETO_UNHEDGED_P2_CONCENTRATION')
+              }
+            })
+          } else {
+            const firstAdmitted = p2Symbols.find((_, idx) => states[idx] === 'ADMIT')
+            expect(result.admittedOrders.map((o) => o.symbol)).toEqual(
+              firstAdmitted === undefined ? [] : [firstAdmitted],
+            )
+            p2Symbols.forEach((sym, idx) => {
+              if (states[idx] === 'ADMIT' && sym !== firstAdmitted) {
+                expect(result.droppedReasons[sym]).toBe('VETO_UNHEDGED_P2_CONCENTRATION')
+              }
+            })
+          }
+        },
+      ),
+    )
+  })
+
   test('property: isRollingXenonMinute honors flatten margin across all regular and early-close session lengths', () => {
     checkProperty(
       'xenon-rolling-minute-flatten-margin',
