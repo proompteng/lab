@@ -22,6 +22,7 @@ from bayn_research.jev.compound_stack_w2 import (
     compute_adaptive_stop_collar_bps,
     evaluate_flow_exhaustion_gate,
     filter_v54_proposals,
+    make_binary_approval_multiplier,
     passes_v54_structural,
     precompute_causal_breadth,
     replay_compound_portfolio,
@@ -962,3 +963,77 @@ def test_audit_trade_quote_depth_execution_strict_00_and_zero_depth_controls() -
     assert res_tt_ok.status == "FILLED"
     assert res_tt_ok.exit_price_usd == pytest.approx(101.00)
     assert res_tt_ok.exit_bucket_ms == ex_ms + 5_000
+
+
+def test_binary_approval_multiplier_uniform_sizing_and_negative_controls() -> None:
+    # 1) Invalid approved_multiplier fails closed immediately.
+    for bad in (0.0, -0.5, math.nan, math.inf):
+        with pytest.raises(ValueError, match="approved_multiplier"):
+            make_binary_approval_multiplier({}, approved_multiplier=bad)
+
+    # 2) Build a 2-DOF cal_only model where p ~ sigmoid(0.0) = 0.50 on mean features.
+    # For stop=50bp, cost_ref=4bp -> cost_r=0.08.
+    # eff_rr = min(2.0, raw_rr * 1.5):
+    # - raw_rr=0.50 -> eff_rr=0.75 -> ev_r = 0.5*0.75 - 0.5 - 0.08 = -0.205 (vetoed)
+    # - raw_rr=0.80 -> eff_rr=1.20 -> ev_r = 0.5*1.20 - 0.5 - 0.08 = +0.020 (continuous mult ~0.06 < 1.0)
+    # - raw_rr=1.50 -> eff_rr=2.00 -> ev_r = 0.5*2.00 - 0.5 - 0.08 = +0.420 (continuous mult ~1.26 > 1.0)
+    model = FittedMetaLabelModel(
+        feature_set="cal_only",
+        means=(0.0, 0.75),
+        stds=(1.0, 1.0),
+        weights=(0.0, 0.0),
+        intercept=0.0,
+        target_extension_multiplier=1.5,
+        rr_cap=2.0,
+        cost_ref_bps=4.0,
+        min_stop_bps=15.0,
+        ev_scale=3.0,
+        max_multiplier=1.5,
+        train_sessions=10,
+        train_examples=100,
+    )
+    d = "2026-11-10"
+    m_unit = make_binary_approval_multiplier({d: model})
+    m_scaled = make_binary_approval_multiplier({d: model}, approved_multiplier=0.32)
+
+    p_neg = _proposal(proposal_id="neg", symbol="AAPL", stop_price=99.50, target_price=100.25)
+    p_mod = _proposal(proposal_id="mod", symbol="AMD", stop_price=99.50, target_price=100.40)
+    p_hi = _proposal(proposal_id="hi", symbol="NVDA", stop_price=99.50, target_price=100.75)
+
+    # Confirm continuous EV sizing throttles p_mod below 1.0 and boosts p_hi above 1.0.
+    assert model.score_multiplier(p_neg).ev_r <= 0.0
+    assert 0.0 < model.score_multiplier(p_mod).multiplier < 1.0
+    assert model.score_multiplier(p_hi).multiplier > 1.0
+
+    # Missing session_date fails closed.
+    assert m_unit("2026-11-11", p_hi) == 0.0
+
+    # Binary gate vetoes negative-EV and applies uniform weight to both positive-EV proposals.
+    assert m_unit(d, p_neg) == 0.0
+    assert m_unit(d, p_mod) == pytest.approx(1.0)
+    assert m_unit(d, p_hi) == pytest.approx(1.0)
+    assert m_scaled(d, p_neg) == 0.0
+    assert m_scaled(d, p_mod) == pytest.approx(0.32)
+    assert m_scaled(d, p_hi) == pytest.approx(0.32)
+
+    # End-to-end replay: only positive-EV proposals execute, both with uniform multiplier=1.0.
+    bars = {
+        ("AAPL", d): _flat_bars(100.0, volume=100_000.0),
+        ("AMD", d): _flat_bars(100.0, volume=100_000.0),
+        ("NVDA", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_concurrent_positions=4,
+        max_gross_weight=2.5,
+        max_net_weight=2.5,
+        max_position_weight=1.0,
+        buying_power_multiplier=4.0,
+    )
+    res = replay_compound_portfolio({d: [p_neg, p_mod, p_hi]}, [d], bars, m_unit, cfg)
+    assert {t.symbol for t in res.replay.trades} == {"AMD", "NVDA"}
+    assert all(t.multiplier == pytest.approx(1.0) for t in res.replay.trades)
+    assert res.replay.skip_counts.get("META_VETO") == 1

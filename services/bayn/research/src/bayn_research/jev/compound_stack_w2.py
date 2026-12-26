@@ -1708,6 +1708,32 @@ def _make_model_multiplier(
     return _fn
 
 
+def make_binary_approval_multiplier(
+    models_by_date: Mapping[str, FittedMetaLabelModel],
+    *,
+    approved_multiplier: float = 1.0,
+) -> Callable[[str, JevProposalRecord], float]:
+    """Use calibrated Jev EV strictly as a binary approval gate (no continuous throttling).
+
+    Returns ``approved_multiplier`` iff ``model`` exists for ``session_date`` and
+    ``model.score_multiplier(proposal)`` produces strictly positive ``ev_r`` and
+    ``multiplier``; otherwise fails closed with ``0.0``.
+    """
+    if not math.isfinite(approved_multiplier) or approved_multiplier <= 0.0:
+        raise ValueError(f"approved_multiplier must be finite and positive, got {approved_multiplier!r}")
+
+    def _fn(session_date: str, proposal: JevProposalRecord) -> float:
+        model = models_by_date.get(session_date)
+        if model is None:
+            return 0.0
+        dec = model.score_multiplier(proposal)
+        if dec.ev_r > 0.0 and dec.multiplier > 0.0:
+            return approved_multiplier
+        return 0.0
+
+    return _fn
+
+
 def _regime_split(daily_pnl: Mapping[str, float]) -> dict[str, dict[str, float | int]]:
     chop = [v for k, v in daily_pnl.items() if k < CHOP_BULL_SPLIT_DATE]
     bull = [v for k, v in daily_pnl.items() if k >= CHOP_BULL_SPLIT_DATE]
