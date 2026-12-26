@@ -45,7 +45,6 @@ import {
 } from '../jev/exit'
 import { jevPricingQuery } from '../jev/runtime'
 import { jevPendingEntryBoundaryCrossed } from '../jev/entry-invalidation'
-import { isJevProtocolV59 } from '../jev/protocol-features'
 import {
   isProtectedEntryTarget,
   protectedEntryBuyPriceCeilings,
@@ -73,16 +72,11 @@ import {
   expiredExecutionPlanTerminalReason,
   mutationRecoveryIsDue,
   executionCycleHasFilledIntent,
-  executionPendingEntryExpiresAt,
   executionSubmitExpiresAt,
   type ExecutionCycleIntentTerminalEvidence,
   type PreparedMutationCycleStep,
 } from './mutation-decisions'
 import { mutationRunnerError } from './mutation-interpreter'
-
-const isV59ProtectedEntryDocument = (document: ExecutionDecisionDocument): boolean =>
-  isProtectedEntryTarget(document.strategyDecision) &&
-  isJevProtocolV59(document.strategyDecision.evidence.observation.protocol)
 
 export type MutationPreparationFacts = {
   readonly snapshot: {
@@ -474,7 +468,6 @@ export const prepareExpiredEntryCancellation = (
   observedAt: string,
   maximumBrokerStateAgeMs: number,
   authorityVersion: number,
-  policyLimits?: Pick<Policy, 'decisionTtlMs' | 'maxIntentAgeMs'>,
 ): Effect.Effect<
   PreparedExpiredEntryRecoveryStep | undefined,
   CycleRunnerError,
@@ -492,7 +485,6 @@ export const prepareExpiredEntryCancellation = (
     if (input.authorityGenerationHash !== document.bindings.authorityGenerationHash) return undefined
     const cutoff = yield* Effect.fromResult(boundExecutionSubmissionCutoff(input, cycle, document))
     const preparedIntents = yield* readPreparedExecutionIntents(document)
-    const isV59ProtectedEntry = isV59ProtectedEntryDocument(document)
     let backoffWait: PreparedExpiredEntryRecoveryStep | undefined
     for (const prepared of preparedIntents) {
       const stored = prepared.stored
@@ -500,18 +492,7 @@ export const prepareExpiredEntryCancellation = (
         stored === undefined ||
         (stored.intent.side !== OrderSide.Buy && stored.intent.protection?._tag !== 'EquityShortBracket') ||
         stored.intent.state === IntentState.Terminal ||
-        observedAt <
-          executionPendingEntryExpiresAt({
-            submissionCutoffAt: cutoff,
-            documentExpiresAt: document.expiresAt,
-            riskDecisionExpiresAt: prepared.riskBinding.evaluation.decision.expiresAt,
-            riskDecisionDecidedAt: prepared.riskBinding.evaluation.decision.decidedAt,
-            intentCreatedAt: stored.intent.createdAt,
-            intentTimeInForce: stored.intent.timeInForce,
-            ...(prepared.latestSubmit === undefined ? {} : { latestSubmit: prepared.latestSubmit }),
-            ...(policyLimits === undefined ? {} : policyLimits),
-            isV59ProtectedEntry,
-          })
+        observedAt < executionSubmitExpiresAt(cutoff, prepared.riskBinding.evaluation.decision.expiresAt)
       )
         continue
       const commit = yield* Effect.fromResult(
@@ -995,21 +976,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               symbolHasOpenPosition(record.intent.symbol) || BigInt(observation.order.filledQuantityAtoms) > 0n
             const entryBasketFailed =
               entryHasTerminalUnsuccessfulIntent || (mutationPhase === 'ENTRY' && unsuccessfulIntentFound)
-            const pendingEntryExpiresAt =
-              mutationPhase === 'ENTRY'
-                ? executionPendingEntryExpiresAt({
-                    submissionCutoffAt,
-                    documentExpiresAt: document.expiresAt,
-                    riskDecisionExpiresAt: prepared.riskBinding.evaluation.decision.expiresAt,
-                    riskDecisionDecidedAt: prepared.riskBinding.evaluation.decision.decidedAt,
-                    intentCreatedAt: record.intent.createdAt,
-                    intentTimeInForce: record.intent.timeInForce,
-                    ...(latest === undefined ? {} : { latestSubmit: latest }),
-                    decisionTtlMs: policy.decisionTtlMs,
-                    maxIntentAgeMs: policy.maxIntentAgeMs,
-                    isV59ProtectedEntry: isV59ProtectedEntryDocument(document),
-                  })
-                : executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt)
             const immediateCancel =
               drainOpenOrders ||
               (profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt) ||
@@ -1017,7 +983,9 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               (mutationPhase === 'ENTRY' &&
                 (record.intent.side === OrderSide.Buy || record.intent.protection?._tag === 'EquityShortBracket') &&
                 partialFillObserved) ||
-              (allowSubmit && facts.evaluatedAt >= pendingEntryExpiresAt)
+              (allowSubmit &&
+                facts.evaluatedAt >=
+                  executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt))
             if (immediateCancel) {
               return {
                 _tag: 'Execute',
@@ -1058,7 +1026,10 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 jevBrokerEvidenceFreshUntilMs(state),
                 ...brokerTimes.map((at) => Date.parse(at) + policy.maxBrokerStateAgeMs),
               )
-              const expiresAt = pendingEntryExpiresAt
+              const expiresAt = executionSubmitExpiresAt(
+                submissionCutoffAt,
+                prepared.riskBinding.evaluation.decision.expiresAt,
+              )
               if (allowSubmit && observedAt >= expiresAt)
                 return { _tag: 'Execute', action: 'CANCEL', intentId: prepared.intent.intentId, observedAt }
               const budgetMs = Math.max(

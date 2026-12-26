@@ -216,7 +216,6 @@ export const recoverExpiredEntryBeforeReconciliation = (
       yield* currentUtcInstant,
       policy.maxBrokerStateAgeMs,
       authority.version,
-      { decisionTtlMs: policy.decisionTtlMs, maxIntentAgeMs: policy.maxIntentAgeMs },
     )
     // Optional containment cannot replace ordinary reconciliation while a lookup is backed off.
     if (step === undefined || step._tag === 'Wait') return undefined
