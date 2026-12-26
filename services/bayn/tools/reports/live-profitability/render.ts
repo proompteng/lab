@@ -208,6 +208,27 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               ]
             })()
           : []),
+        ...(session.evidenceDriftShadow !== undefined
+          ? (() => {
+              const drift = session.evidenceDriftShadow
+              const kinds = Object.entries(drift.rejectedByKind)
+                .map(([k, v]) => `${k}=${v}`)
+                .join(', ')
+              const warnings = [
+                ...(drift.unevaluatedEligibleEntries > 0
+                  ? [`unevaluated eligible: ${drift.unevaluatedEligibleEntries}`]
+                  : []),
+                ...(drift.unattributedRejectedFilledEntries > 0
+                  ? [`unattributed rejected filled: ${drift.unattributedRejectedFilledEntries}`]
+                  : []),
+                ...(drift.missingAnchorEntries > 0 ? [`missing anchors: ${drift.missingAnchorEntries}`] : []),
+              ]
+              const rate = drift.matchRate === null ? '—' : pct(drift.matchRate)
+              return [
+                `- **Evidence drift shadow (${drift.basis}, ${drift.candidateId ?? 'MIXED'}):** match ${drift.evaluatedEntries}/${drift.eligibleEntries} (${rate}); ${drift.admittedEntries} admitted (${drift.admittedUnfilledEntries} unfilled) / ${drift.rejectedEntries} rejected (${drift.rejectedFilledEntries} filled, ${drift.rejectedUnfilledEntries} unfilled${kinds === '' ? '' : `; ${kinds}`}${drift.rejectedSymbols.length === 0 ? '' : `; symbols: ${drift.rejectedSymbols.join(', ')}`}); actual gross $${money(drift.actualGrossRealizedMicros)}, rejected fills gross $${money(drift.rejectedActualGrossRealizedMicros)}, matched counterfactual gross $${money(drift.matchedCounterfactualGrossRealizedMicros)} (delta $${money(drift.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(drift.matchedCounterfactualDirectFeesSavedMicros)}, unallocated posted fees $${money(drift.unallocatedSessionPostedFeesMicros)})${warnings.length === 0 ? '' : `; ${warnings.join(', ')}`}.`,
+              ]
+            })()
+          : []),
       ]
     }),
     ...(sessions.length === 0 ? ['', 'No sessions in the selected evidence.'] : []),

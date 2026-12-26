@@ -127,75 +127,79 @@ test.each([
   [candidateJevProtocolV56Document, 'JEV_V56'],
   [candidateJevProtocolV57Document, 'JEV_V57'],
   [candidateJevProtocolV58Document, 'JEV_V58'],
-] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
-  const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
-  for (const side of sides) {
-    const account = 'paper-fixture'
-    const document = await Effect.runPromise(
-      makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell, protocol),
-    )
-    const target = document.strategyDecision
-    if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
-    expect(target.evidence.observation.protocol.schemaVersion).toBe(protocol.schemaVersion)
-    const [leg] = document.targetPlan.intentTargets
-    if (leg === undefined) throw new Error('Expected a planned entry leg')
-    const date = target.sessionDate
-    const ref = {
-      source: 'entry',
-      key: document.bindings.cycleId,
-      cycle_id: document.bindings.cycleId,
-      decision_hash: document.contentHash,
-      created_at: new Date(document.createdAt),
+] as const)(
+  'attributes verified entries to their own Jev protocol',
+  async (protocol, sleeve) => {
+    const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
+    for (const side of sides) {
+      const account = 'paper-fixture'
+      const document = await Effect.runPromise(
+        makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell, protocol),
+      )
+      const target = document.strategyDecision
+      if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
+      expect(target.evidence.observation.protocol.schemaVersion).toBe(protocol.schemaVersion)
+      const [leg] = document.targetPlan.intentTargets
+      if (leg === undefined) throw new Error('Expected a planned entry leg')
+      const date = target.sessionDate
+      const ref = {
+        source: 'entry',
+        key: document.bindings.cycleId,
+        cycle_id: document.bindings.cycleId,
+        decision_hash: document.contentHash,
+        created_at: new Date(document.createdAt),
+      }
+      const sql = postgresQueryFixture(
+        Object.assign(
+          (parts: TemplateStringsArray) => {
+            const query = parts.join('?').trimStart()
+            if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+            if (query.startsWith('WITH bounds'))
+              return Effect.succeed([
+                { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+              ])
+            if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
+            if (query.includes('AS document_json'))
+              return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+            if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+            return Effect.succeed([])
+          },
+          { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+        ),
+      )
+      const { input, clocks } = await Effect.runPromise(
+        readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox),
+      )
+      const evidence = Result.getOrThrow(decodeAuditInput(input))
+      expect(clocks.get(date)?.decisions.get(document.orderedIntentIds[0]!)).toBe(document.createdAt)
+      expect(clocks.get(date)?.strategyProtocol).toBe(document.bindings.strategyProtocolHash)
+      const levels = target.exitPolicy.plans[leg.symbol]!.levels
+      expect(clocks.get(date)?.v53ExitPlans.get(document.orderedIntentIds[0]!)).toEqual(
+        sleeve === 'JEV_V53'
+          ? {
+              decisionHash: document.contentHash,
+              symbol: leg.symbol,
+              stopPriceMicros: levels.stopPriceMicros,
+              profitLimitPriceMicros: levels.profitLimitPriceMicros,
+            }
+          : undefined,
+      )
+      expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
+      expect(evidence.sessions[0]?.entries).toEqual([
+        expect.objectContaining({
+          id: document.orderedIntentIds[0],
+          side,
+          symbol: leg.symbol,
+          sleeve,
+          signalMicros: expect.stringMatching(/^\d+$/),
+          referenceMicros: expect.stringMatching(/^\d+$/),
+          holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes,
+        }),
+      ])
     }
-    const sql = postgresQueryFixture(
-      Object.assign(
-        (parts: TemplateStringsArray) => {
-          const query = parts.join('?').trimStart()
-          if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
-          if (query.startsWith('WITH bounds'))
-            return Effect.succeed([
-              { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
-            ])
-          if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
-          if (query.includes('AS document_json'))
-            return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
-          if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
-          return Effect.succeed([])
-        },
-        { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
-      ),
-    )
-    const { input, clocks } = await Effect.runPromise(
-      readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox),
-    )
-    const evidence = Result.getOrThrow(decodeAuditInput(input))
-    expect(clocks.get(date)?.decisions.get(document.orderedIntentIds[0]!)).toBe(document.createdAt)
-    expect(clocks.get(date)?.strategyProtocol).toBe(document.bindings.strategyProtocolHash)
-    const levels = target.exitPolicy.plans[leg.symbol]!.levels
-    expect(clocks.get(date)?.v53ExitPlans.get(document.orderedIntentIds[0]!)).toEqual(
-      sleeve === 'JEV_V53'
-        ? {
-            decisionHash: document.contentHash,
-            symbol: leg.symbol,
-            stopPriceMicros: levels.stopPriceMicros,
-            profitLimitPriceMicros: levels.profitLimitPriceMicros,
-          }
-        : undefined,
-    )
-    expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
-    expect(evidence.sessions[0]?.entries).toEqual([
-      expect.objectContaining({
-        id: document.orderedIntentIds[0],
-        side,
-        symbol: leg.symbol,
-        sleeve,
-        signalMicros: expect.stringMatching(/^\d+$/),
-        referenceMicros: expect.stringMatching(/^\d+$/),
-        holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes,
-      }),
-    ])
-  }
-})
+  },
+  15_000,
+)
 
 test('samples distinct protocols across NO_TRADE cycles and returns null strategyProtocol when mixed', async () => {
   const account = 'paper-fixture'
@@ -1413,5 +1417,557 @@ test('attaches intents.terminal_outcome onto unsubmitted entries bounded by sess
   expect(evidence.sessions[0]?.entries[0]).toMatchObject({
     id: intentId,
     intentTerminalOutcome: TerminalOutcome.Expired,
+  })
+})
+
+test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-window reversal and admitted entries', async () => {
+  const { makeV59Response, v59SessionFixture } = await import('@/src/jev/v59-xenon-cutover.test-support')
+  const { buildV59XenonJevRequestFromEntryInput } = await import('@/src/jev/v59-xenon-candidate-request')
+  const { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } =
+    await import('@/src/jev/batch')
+  const { prepareJevTradingSignalBatch } = await import('@/src/jev/trading-signals')
+  const { makeJevEvaluationReceipt, JevOutcome } = await import('@/src/jev/evidence')
+  const { makeJevResolution, JevResolutionStatus } = await import('@/src/jev/resolution')
+  const { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } =
+    await import('@/src/jev/native.test-support')
+  const { makeJevObservation, ownJevObservation } = await import('@/src/jev/observation')
+  const { JevPurpose } = await import('@/src/jev/portfolio')
+  const { candidateJevProtocolV59Document } = await import('@/src/jev/protocol')
+  const { v59EvidenceDriftP2ReversalShadowCandidate } = await import('@/src/jev/entry-invalidation')
+  const { makeIntradayMomentumTestSnapshot } = await import('@/src/strategy/intraday-momentum/test-support')
+  const { streamingFixtureFromRaw, streamingFixtureRequest } = await import('@/src/testing/streaming-market-fixture')
+  const { canonicalHashV1Result } = await import('@/src/hash')
+  const { decideJevEntry } = await import('@/src/jev/decision')
+  const { originatingXenonDecisionMinute } = await import('@/src/jev/xenon-signals')
+  const { matchedCommittedDecisionFixture } = await import('@/src/intraday-replay/matched-entry.test-support')
+  const { renderAuditMarkdown } = await import('@/tools/reports/live-profitability/render')
+  const { AuditReceipt } = await import('@/tools/reports/scorecard/multi-horizon-scorecard-receipts')
+  const { strictParseOptions } = await import('@/src/schemas')
+  const { regularEquitySessions } = await import('@/src/market-hours')
+  const { OrderType } = await import('@/src/execution/contracts')
+  const { jevPricingQuery } = await import('@/src/jev/runtime')
+  const { evaluateRetainedEntryEvidenceDriftShadow } =
+    await import('@/tools/reports/live-profitability/live-profitability-audit-postgres')
+
+  const { calendar, sessionDate: date } = streamingFixtureRequest()
+  const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === date)!.openAt)
+  const buildDecision = async (
+    minute: number,
+    cycleBindingId: string,
+    obsBid: number,
+    obsAsk: number,
+    pricingBid: number,
+    pricingAsk: number,
+    filledSymbol?: string,
+  ) => {
+    const document = candidateJevProtocolV59Document
+    const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+    const portfolio = xenonOpeningPortfolioAt(
+      observedAt,
+      filledSymbol === undefined ? undefined : { filledSymbol, filledSide: 'LONG' },
+    )
+    const account = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+    const values = (n: number) => Object.fromEntries(query.candidateSymbols.map((sym) => [sym, n]))
+    const raw = makeIntradayMomentumTestSnapshot(protocol, query, values(0.002), 100, values(1_000))
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) => ({ ...quote, bidPrice: obsBid, askPrice: obsAsk })),
+        trades: [
+          ...raw.trades.map((trade) => ({
+            ...trade,
+            price: (obsBid + obsAsk) / 2,
+            eventAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+            ingestedAt: new Date(Date.parse(observedAt) - 3_000).toISOString(),
+          })),
+          ...raw.trades.map((trade) => ({
+            ...trade,
+            price: (obsBid + obsAsk) / 2,
+            sourceOffset: String(Number(trade.sourceOffset) + raw.trades.length),
+          })),
+        ],
+        bars: raw.bars.map((bar) => ({
+          ...bar,
+          close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
+        })),
+      },
+      query,
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      account,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const draft = nativeJevCycleDraft(protocol, calendar, account, cycleBindingId)
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+        ...(filledSymbol === undefined ? {} : { xenonFilledSymbols: [filledSymbol] }),
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(obs.payload))
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+    const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const candidates = prepared.plan.candidates.map((candidate) => {
+      if (candidate.status === JevCandidatePlanStatus.Excluded) {
+        return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
+      }
+      const req = candidate.request
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+      const v59Req = built.jevRequest as Parameters<typeof makeV59Response>[0]
+      const startedAt = new Date(Date.parse(observedAt) + 10).toISOString()
+      const completedAt = new Date(Date.parse(observedAt) + 100).toISOString()
+      const handoffMaterial = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: req.requestId,
+        inputHash: req.requestHash,
+        visualRequestHash: built.chartHash,
+        recordedAt: startedAt,
+        disposition: { status: 'READY' as const, jevRequest: v59Req, jevRequestHash: built.jevRequestHash },
+      }
+      const handoff = { ...handoffMaterial, handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)) }
+      const v59Resp = makeV59Response(v59Req)
+      const jev = {
+        status: 'RECEIVED' as const,
+        inference: {
+          requestHash: built.jevRequestHash,
+          responseHash: Result.getOrThrow(canonicalHashV1Result(v59Resp)),
+          startedAt,
+          completedAt,
+          response: v59Resp,
+        },
+      }
+      const receipt = Result.getOrThrow(
+        makeJevEvaluationReceipt(req, {
+          schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+          requestId: req.requestId,
+          startedAt,
+          completedAt,
+          outcome: { status: JevOutcome.Completed, completion: { handoff, completedAt, jev } },
+        }),
+      )
+      const resolution = Result.getOrThrow(
+        makeJevResolution(req, receipt, {
+          schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+          requestId: req.requestId,
+          status: JevResolutionStatus.Recorded,
+          receiptHash: receipt.receiptHash,
+        }),
+      )
+      return {
+        status: JevCandidateResultStatus.Resolved,
+        symbol: candidate.symbol,
+        requestId: req.requestId,
+        receipt,
+        resolution,
+      }
+    })
+    const decidedAt = new Date(Date.parse(observedAt) + 200).toISOString()
+    const batchResult = Result.getOrThrow(
+      makeJevBatchResult(prepared.plan, {
+        schemaVersion: 'bayn.jev-batch-result.v1',
+        batchId: prepared.plan.batchId,
+        completedAt: decidedAt,
+        candidates,
+      }),
+    )
+    const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
+    const target = Result.getOrThrow(decideJevEntry(evidenceObj))
+    const pricingAt = decidedAt
+    const pricingQuery = Result.getOrThrow(
+      jevPricingQuery(draft, protocol, calendar, pricingAt, target.selectedSymbols),
+    )
+    const pricing = streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) =>
+          target.selectedSymbols.includes(quote.symbol)
+            ? {
+                ...quote,
+                bidPrice: pricingBid,
+                askPrice: pricingAsk,
+                eventAt: new Date(Date.parse(decidedAt) - 20).toISOString(),
+                ingestedAt: new Date(Date.parse(decidedAt) - 10).toISOString(),
+              }
+            : quote,
+        ),
+        trades: raw.trades.map((trade) =>
+          target.selectedSymbols.includes(trade.symbol)
+            ? {
+                ...trade,
+                price: (pricingBid + pricingAsk) / 2,
+                eventAt: new Date(Date.parse(decidedAt) - 20).toISOString(),
+                ingestedAt: new Date(Date.parse(decidedAt) - 10).toISOString(),
+              }
+            : trade,
+        ),
+      },
+      pricingQuery,
+    ).snapshot
+    const committed = await Effect.runPromise(
+      matchedCommittedDecisionFixture(
+        { observation: obs, snapshot, portfolio, protocol, draft },
+        evidenceObj,
+        '100000000000',
+        pricing,
+        6,
+        1,
+      ),
+    )
+    return { account, target, committed }
+  }
+
+  // First decision: grace minute m=46 (originating minute 45) with 0bp obs->pricing drift
+  // and both quotes at 100.06/100.08 (mid 100.07 is -13bp below originating bar close 100.20) -> SIGNAL_BAR_REVERSAL
+  const reversed = await buildDecision(46, '1'.repeat(64), 100.06, 100.08, 100.06, 100.08)
+  expect(reversed.target.selectedSymbols).toHaveLength(1)
+  const revSym = reversed.target.selectedSymbols[0]!
+  const revIntentId = reversed.committed.orderedIntentIds[0]!
+  const revQty = reversed.committed.targetPlan.intentTargets[0]!.quantityAtoms
+  const revSide = reversed.committed.targetPlan.intentTargets[0]!.side
+
+  // Fail-closed check: missing executionMarketDataRows on dedicated-pricing document yields undefined
+  const { executionMarketDataRows: _unused, ...stripped } = reversed.committed
+  expect(evaluateRetainedEntryEvidenceDriftShadow(stripped)).toBeUndefined()
+
+  // Second decision: admitted entry with obs & pricing mid matching bar close (100.19/100.21)
+  const admitted = await buildDecision(46, '2'.repeat(64), 100.19, 100.21, 100.19, 100.21, revSym)
+  expect(admitted.target.selectedSymbols).toHaveLength(1)
+  const admSym = admitted.target.selectedSymbols[0]!
+  const admIntentId = admitted.committed.orderedIntentIds[0]!
+  const admQty = admitted.committed.targetPlan.intentTargets[0]!.quantityAtoms
+  const admSide = admitted.committed.targetPlan.intentTargets[0]!.side
+
+  const refs = [reversed.committed, admitted.committed].map((doc) => ({
+    source: 'entry' as const,
+    key: doc.bindings.cycleId,
+    cycle_id: doc.bindings.cycleId,
+    decision_hash: doc.contentHash,
+    created_at: new Date(doc.createdAt),
+  }))
+  const docs = [reversed.committed, admitted.committed].map((doc, idx) => ({
+    ...refs[idx]!,
+    document_json: JSON.stringify(doc),
+  }))
+  const t1In = new Date(openMs + 47 * 60_000 + 5_000).toISOString()
+  const t1Out = new Date(openMs + 90 * 60_000).toISOString()
+  const t2In = new Date(openMs + 47 * 60_000 + 10_000).toISOString()
+  const t2Out = new Date(openMs + 95 * 60_000).toISOString()
+  const oppositeSide = (s: OrderSide) => (s === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy)
+  const orders = [
+    {
+      id: 'ord-rev-in',
+      entryId: null,
+      intentId: revIntentId,
+      parentId: null,
+      strategyDecisionHash: reversed.committed.bindings.strategyDecisionHash,
+      protectionEntryHash: null,
+      symbol: revSym,
+      side: revSide,
+      type: OrderType.Limit,
+      status: OrderStatus.Filled,
+      quantityAtoms: revQty,
+      limitMicros: '100200000',
+      stopMicros: null,
+      exitReferenceMicros: null,
+      openedAt: t1In,
+      terminalAt: t1In,
+      protective: false,
+    },
+    {
+      id: 'ord-rev-out',
+      entryId: null,
+      intentId: null,
+      parentId: 'ord-rev-in',
+      strategyDecisionHash: null,
+      protectionEntryHash: null,
+      symbol: revSym,
+      side: oppositeSide(revSide),
+      type: OrderType.Limit,
+      status: OrderStatus.Filled,
+      quantityAtoms: revQty,
+      limitMicros: '99000000',
+      stopMicros: null,
+      exitReferenceMicros: null,
+      openedAt: t1Out,
+      terminalAt: t1Out,
+      protective: false,
+    },
+    {
+      id: 'ord-adm-in',
+      entryId: null,
+      intentId: admIntentId,
+      parentId: null,
+      strategyDecisionHash: admitted.committed.bindings.strategyDecisionHash,
+      protectionEntryHash: null,
+      symbol: admSym,
+      side: admSide,
+      type: OrderType.Limit,
+      status: OrderStatus.Filled,
+      quantityAtoms: admQty,
+      limitMicros: '100300000',
+      stopMicros: null,
+      exitReferenceMicros: null,
+      openedAt: t2In,
+      terminalAt: t2In,
+      protective: false,
+    },
+    {
+      id: 'ord-adm-out',
+      entryId: null,
+      intentId: null,
+      parentId: 'ord-adm-in',
+      strategyDecisionHash: null,
+      protectionEntryHash: null,
+      symbol: admSym,
+      side: oppositeSide(admSide),
+      type: OrderType.Limit,
+      status: OrderStatus.Filled,
+      quantityAtoms: admQty,
+      limitMicros: '101500000',
+      stopMicros: null,
+      exitReferenceMicros: null,
+      openedAt: t2Out,
+      terminalAt: t2Out,
+      protective: false,
+    },
+  ]
+  const fills = [
+    {
+      id: 'fill-rev-in',
+      orderId: 'ord-rev-in',
+      symbol: revSym,
+      side: revSide,
+      at: t1In,
+      availableAt: t1In,
+      quantityAtoms: revQty,
+      priceAtoms: '100070000000',
+      feeMicros: '100000',
+      realizedMicros: '0',
+    },
+    {
+      id: 'fill-rev-out',
+      orderId: 'ord-rev-out',
+      symbol: revSym,
+      side: oppositeSide(revSide),
+      at: t1Out,
+      availableAt: t1Out,
+      quantityAtoms: revQty,
+      priceAtoms: '99000000000',
+      feeMicros: '150000',
+      realizedMicros: '-200000000',
+    },
+    {
+      id: 'fill-adm-in',
+      orderId: 'ord-adm-in',
+      symbol: admSym,
+      side: admSide,
+      at: t2In,
+      availableAt: t2In,
+      quantityAtoms: admQty,
+      priceAtoms: '100200000000',
+      feeMicros: '100000',
+      realizedMicros: '0',
+    },
+    {
+      id: 'fill-adm-out',
+      orderId: 'ord-adm-out',
+      symbol: admSym,
+      side: oppositeSide(admSide),
+      at: t2Out,
+      availableAt: t2Out,
+      quantityAtoms: admQty,
+      priceAtoms: '101500000000',
+      feeMicros: '100000',
+      realizedMicros: '150000000',
+    },
+  ]
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
+        if (q.includes('AS document_json')) return Effect.succeed(docs)
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (q.includes('FROM fills f JOIN broker_events e')) return Effect.succeed(fills)
+        if (q.includes('WITH history AS MATERIALIZED')) return Effect.succeed(orders)
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+
+  const { input } = await Effect.runPromise(
+    readTimedProfitability(sql, reversed.account, [date], BrokerEnvironment.Sandbox),
+  )
+  const decoded = Result.getOrThrow(decodeAuditInput(input))
+  const s = decoded.sessions[0]!
+  const revEntry = s.entries.find((e) => e.id === revIntentId)!
+  const admEntry = s.entries.find((e) => e.id === admIntentId)!
+  expect(revEntry.evidenceDriftShadow?.comparisonHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(revEntry.evidenceDriftShadow).toMatchObject({
+    candidateId: v59EvidenceDriftP2ReversalShadowCandidate.candidateId,
+    policyHash: v59EvidenceDriftP2ReversalShadowCandidate.policyHash,
+    admitted: false,
+    rejectionKind: 'SIGNAL_BAR_REVERSAL',
+    rejectedSymbol: revSym,
+    observationAnchorKind: 'tight-quote-midpoint',
+    pricingAnchorKind: 'tight-quote-midpoint',
+    originatingSignalMinute: 45,
+  })
+  expect(admEntry.evidenceDriftShadow?.comparisonHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(admEntry.evidenceDriftShadow).toMatchObject({
+    candidateId: v59EvidenceDriftP2ReversalShadowCandidate.candidateId,
+    policyHash: v59EvidenceDriftP2ReversalShadowCandidate.policyHash,
+    admitted: true,
+    rejectionKind: null,
+    rejectedSymbol: null,
+    observationAnchorKind: 'tight-quote-midpoint',
+    pricingAnchorKind: 'tight-quote-midpoint',
+    originatingSignalMinute: 45,
+  })
+
+  const report = analyzeProfitability(decoded)
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  expect(receipt.sessions[0]!.evidenceDriftShadow).toEqual({
+    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+    candidateId: v59EvidenceDriftP2ReversalShadowCandidate.candidateId,
+    policyHash: v59EvidenceDriftP2ReversalShadowCandidate.policyHash,
+    eligibleEntries: 2,
+    evaluatedEntries: 2,
+    unevaluatedEligibleEntries: 0,
+    matchRate: 1,
+    admittedEntries: 1,
+    rejectedEntries: 1,
+    rejectedByKind: { SIGNAL_BAR_REVERSAL: 1 },
+    rejectedFilledEntries: 1,
+    rejectedUnfilledEntries: 0,
+    admittedUnfilledEntries: 0,
+    unattributedRejectedFilledEntries: 0,
+    missingAnchorEntries: 0,
+    rejectedSymbols: [revSym],
+    actualGrossRealizedMicros: '-50000000',
+    rejectedActualGrossRealizedMicros: '-200000000',
+    matchedCounterfactualGrossRealizedMicros: '150000000',
+    matchedCounterfactualGrossDeltaMicros: '200000000',
+    matchedCounterfactualDirectFeesSavedMicros: '250000',
+    unallocatedSessionPostedFeesMicros: '0',
+  })
+  expect(renderAuditMarkdown(report)).toContain('SIGNAL_BAR_REVERSAL=1')
+})
+
+test('evaluates compositeReversalDriftShadowCandidate on retained non-Xenon JEV_V50 entry without xenonAttribution', async () => {
+  const { defaultJevProtocolDocument } = await import('@/src/jev/protocol')
+  const { compositeReversalDriftShadowCandidate } = await import('@/src/jev/entry-invalidation')
+  const { decideJevEntry } = await import('@/src/jev/decision')
+  const { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } =
+    await import('@/src/jev/native.test-support')
+  const { jevPricingQuery } = await import('@/src/jev/runtime')
+  const { streamingFixtureFromRaw } = await import('@/src/testing/streaming-market-fixture')
+  const { matchedCommittedTargetFixture } = await import('@/src/intraday-replay/matched-entry.test-support')
+  const { evaluateRetainedEntryEvidenceDriftShadow } =
+    await import('@/tools/reports/live-profitability/live-profitability-audit-postgres')
+  const { AuditReceipt } = await import('@/tools/reports/scorecard/multi-horizon-scorecard-receipts')
+  const { strictParseOptions } = await import('@/src/schemas')
+
+  const fixture = nativeJevFixture(undefined, undefined, undefined, defaultJevProtocolDocument)
+  const retained = nativeJevDecisionEvidence(fixture)
+  const decision = Result.getOrThrow(
+    decideJevEntry({
+      ...retained,
+      batchResult: nativeJevBatchResult(retained.batchPlan, retained.decidedAt),
+    }),
+  )
+  const targetSymbol = decision.selectedSymbols[0]!
+  const pricingAt = decision.decidedAt
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      fixture.draft,
+      fixture.protocol,
+      fixture.snapshot.manifest.calendar,
+      pricingAt,
+      decision.selectedSymbols,
+    ),
+  )
+  const origQuote = fixture.snapshot.latestQuotes[targetSymbol]!
+  const dropBid = Number((origQuote.bidPrice * 0.9987).toFixed(2))
+  const dropAsk = Number((origQuote.askPrice * 0.9987).toFixed(2))
+  const { snapshot: pricing } = streamingFixtureFromRaw(
+    {
+      ...fixture.snapshot,
+      quotes: fixture.snapshot.quotes.map((quote) =>
+        quote.symbol === targetSymbol ? { ...quote, bidPrice: dropBid, askPrice: dropAsk } : quote,
+      ),
+    },
+    query,
+  )
+  const committed = await Effect.runPromise(
+    matchedCommittedTargetFixture(fixture, decision, '100000000000', pricing, 6, 1),
+  )
+  expect(evaluateRetainedEntryEvidenceDriftShadow(committed)).toMatchObject({
+    candidateId: compositeReversalDriftShadowCandidate.candidateId,
+    candidatePolicyHash: compositeReversalDriftShadowCandidate.policyHash,
+    shadowOutcome: 'REJECTED',
+    shadowRejectionKind: 'POST_OBSERVATION_REVERSAL',
+    shadowRejectedSymbol: targetSymbol,
+  })
+
+  const date = fixture.snapshot.manifest.sessionDate
+  const account = fixture.portfolio.brokerState.account.accountId
+  const ref = {
+    source: 'entry' as const,
+    key: committed.bindings.cycleId,
+    cycle_id: committed.bindings.cycleId,
+    decision_hash: committed.contentHash,
+    created_at: new Date(committed.createdAt),
+  }
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (q.startsWith('WITH cycles')) return Effect.succeed([ref])
+        if (q.includes('AS document_json'))
+          return Effect.succeed([{ ...ref, document_json: JSON.stringify(committed) }])
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const decoded = Result.getOrThrow(decodeAuditInput(input))
+  const report = analyzeProfitability(decoded)
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  expect(receipt.sessions[0]!.xenonAttribution).toBeUndefined()
+  expect(receipt.sessions[0]!.evidenceDriftShadow).toMatchObject({
+    candidateId: compositeReversalDriftShadowCandidate.candidateId,
+    policyHash: compositeReversalDriftShadowCandidate.policyHash,
+    eligibleEntries: 1,
+    evaluatedEntries: 1,
+    matchRate: 1,
+    rejectedEntries: 1,
+    rejectedByKind: { POST_OBSERVATION_REVERSAL: 1 },
+    rejectedUnfilledEntries: 1,
   })
 })

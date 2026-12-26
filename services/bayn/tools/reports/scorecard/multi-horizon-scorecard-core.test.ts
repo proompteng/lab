@@ -1273,6 +1273,41 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
     p2SingleLegShadowSelected: true,
     p2SingleLegShadowPolicyHash: 'a'.repeat(64),
     p2SingleLegShadowRevisitedFilledWindow: false,
+    evidenceDriftShadow: {
+      candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+      policyHash: 'b'.repeat(64),
+      comparisonHash: 'c'.repeat(64),
+      admitted: true,
+      rejectionKind: null,
+      rejectedSymbol: null,
+      observationAnchorKind: 'tight-quote-midpoint',
+      pricingAnchorKind: 'tight-quote-midpoint',
+      originatingSignalMinute: null,
+    },
+  }
+  audit.sessions[0]!.evidenceDriftShadow = {
+    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+    candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+    policyHash: 'b'.repeat(64),
+    eligibleEntries: 1,
+    evaluatedEntries: 1,
+    unevaluatedEligibleEntries: 0,
+    matchRate: 1,
+    admittedEntries: 1,
+    rejectedEntries: 0,
+    rejectedByKind: {},
+    rejectedFilledEntries: 0,
+    rejectedUnfilledEntries: 0,
+    admittedUnfilledEntries: 0,
+    unattributedRejectedFilledEntries: 0,
+    missingAnchorEntries: 0,
+    rejectedSymbols: [],
+    actualGrossRealizedMicros: '14180000',
+    rejectedActualGrossRealizedMicros: '0',
+    matchedCounterfactualGrossRealizedMicros: '14180000',
+    matchedCounterfactualGrossDeltaMicros: '0',
+    matchedCounterfactualDirectFeesSavedMicros: '0',
+    unallocatedSessionPostedFeesMicros: '0',
   }
   audit.sessions[0]!.xenonAttribution = {
     byPhase: {
@@ -1494,6 +1529,7 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
   expect(decodedReceipt.sessions[0]!.xenonAttribution?.realizedPairShadow?.basis).toBe(
     'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
   )
+  expect(decodedReceipt.sessions[0]!.evidenceDriftShadow?.basis).toBe('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY')
   const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }, { ...jevScope, strategyProtocol: v59Protocol }))
   expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
   expect(card.intraday.slippage).toEqual({
