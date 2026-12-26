@@ -18,6 +18,7 @@ from bayn_research.jev.passive_entry_queue import (
     QuoteBar,
     TradeBar,
     _evaluate_verdict,
+    _simulate_1m_exit,
     compute_arrival_bucket_ms,
     evaluate_adverse_selection_cohort,
     replay_passive_queue_portfolio,
@@ -29,10 +30,22 @@ TEST_DATE = "2026-11-18"
 # 2026-11-18 is EST (UTC-5); 09:30 ET == 14:30 UTC; 10:00 ET == 15:00 UTC (minute 30).
 
 
-def _qb(ms: int, bid: float, ask: float, bsz: int = 200, asz: int = 200, ofi: int = 0) -> QuoteBar:
+def _qb(
+    ms: int,
+    bid: float,
+    ask: float,
+    bsz: int = 200,
+    asz: int = 200,
+    ofi: int = 0,
+    *,
+    first_bid: float | None = None,
+    first_ask: float | None = None,
+) -> QuoteBar:
+    fb = bid if first_bid is None else first_bid
+    fa = ask if first_ask is None else first_ask
     mid = 0.5 * (bid + ask)
     sp = (ask - bid) / mid * 10_000.0 if mid > 0 else 0.0
-    return QuoteBar(ms, bid, ask, bid, ask, bsz, asz, sp, ofi)
+    return QuoteBar(ms, fb, fa, bid, ask, bsz, asz, sp, ofi)
 
 
 def _tb(
@@ -102,26 +115,31 @@ def _bars_from(start_min: int, end_min: int, px: float) -> dict[int, MinuteBar]:
 
 def test_fifo_queue_depletion_and_strict_trade_through() -> None:
     cfg = PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=15, max_bucket_participation=0.5)
+    # Arrival quote at BASE_MS closes at BASE_MS + 5_000; passive order rests on subsequent buckets.
     quotes = {
         BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=300, asz=200),
         BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.04, bsz=300, asz=200),
         BASE_MS + 10_000: _qb(BASE_MS + 10_000, 100.00, 100.04, bsz=300, asz=200),
+        BASE_MS + 15_000: _qb(BASE_MS + 15_000, 100.00, 100.04, bsz=300, asz=200),
     }
-    # Bucket 0 touches 100.00 with 200 downtick (< 300 queue ahead) -> 0 fill.
-    # Bucket 1 touches 100.00 with 250 downtick -> cum 450 > 300 -> 150 excess, cap floor(400*0.5)=200 -> fills 150.
+    # Same-bucket arrival trade is IGNORED; k=0 (BASE_MS + 5_000) touches with 200 (< 300 ahead) -> 0 fill.
+    # k=1 (BASE_MS + 10_000) touches with 250 -> cum 450 > 300 -> 150 excess, cap floor(400*0.5)=200 -> fills 150.
     trades = {
-        BASE_MS: _tb(BASE_MS, 100.02, 100.02, 100.00, 100.00, 300, up=100, dn=200),
-        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.01, 100.02, 100.00, 100.00, 400, up=150, dn=250),
+        BASE_MS: _tb(BASE_MS, 100.02, 100.02, 99.00, 99.00, 10_000, up=0, dn=10_000),
+        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.02, 100.02, 100.00, 100.00, 300, up=100, dn=200),
+        BASE_MS + 10_000: _tb(BASE_MS + 10_000, 100.01, 100.02, 100.00, 100.00, 400, up=150, dn=250),
     }
     res = simulate_entry_execution(1, 200, 99.50, BASE_MS, quotes, trades, cfg)
     assert res.filled_shares == 150
     assert res.lost_shares == 50
     assert res.avg_fill_price == pytest.approx(100.00)
     assert res.price_improvement_vs_touch_bps == pytest.approx((100.04 - 100.00) / 100.04 * 10_000.0)
+    assert res.first_fill_ms == BASE_MS + 15_000
+    assert res.last_fill_ms == BASE_MS + 15_000
 
-    # Strict trade-through fills immediately up to bucket participation cap regardless of Q_ahead.
+    # Strict trade-through fills immediately on subsequent bucket up to participation cap regardless of Q_ahead.
     trades_through = {
-        BASE_MS: _tb(BASE_MS, 100.01, 100.02, 99.99, 99.99, 300, up=0, dn=50),
+        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.01, 100.02, 99.99, 99.99, 300, up=0, dn=50),
     }
     res_thr = simulate_entry_execution(1, 200, 99.50, BASE_MS, quotes, trades_through, cfg)
     assert res_thr.filled_shares == 150  # floor(300 * 0.5)
@@ -130,16 +148,22 @@ def test_fifo_queue_depletion_and_strict_trade_through() -> None:
 
 def test_penny_improve_inside_spread_and_one_cent_fallback() -> None:
     cfg = PassiveEntryConfig(mode="PASSIVE_PENNY_IMPROVE", wait_secs=10, max_bucket_participation=1.0)
-    # 4-cent spread -> posts at 100.01 with 0 queue ahead.
-    q_wide = {BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=500, asz=500)}
-    t_wide = {BASE_MS: _tb(BASE_MS, 100.02, 100.02, 100.01, 100.01, 100, up=0, dn=100)}
+    # 4-cent spread -> posts at 100.01 with 0 queue ahead; fills on subsequent bucket BASE_MS + 5_000.
+    q_wide = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=500, asz=500),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.04, bsz=500, asz=500),
+    }
+    t_wide = {BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.02, 100.02, 100.01, 100.01, 100, up=0, dn=100)}
     r_wide = simulate_entry_execution(1, 100, 99.50, BASE_MS, q_wide, t_wide, cfg)
     assert r_wide.filled_shares == 100
     assert r_wide.avg_fill_price == pytest.approx(100.01)
 
     # 1-cent spread -> falls back to join-touch at 100.00 behind 500 queue ahead -> 0 fill on 100 vol.
-    q_tight = {BASE_MS: _qb(BASE_MS, 100.00, 100.01, bsz=500, asz=500)}
-    t_tight = {BASE_MS: _tb(BASE_MS, 100.01, 100.01, 100.00, 100.00, 100, up=0, dn=100)}
+    q_tight = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.01, bsz=500, asz=500),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.01, bsz=500, asz=500),
+    }
+    t_tight = {BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.01, 100.01, 100.00, 100.00, 100, up=0, dn=100)}
     r_tight = simulate_entry_execution(1, 100, 99.50, BASE_MS, q_tight, t_tight, cfg)
     assert r_tight.filled_shares == 0
 
@@ -147,11 +171,11 @@ def test_penny_improve_inside_spread_and_one_cent_fallback() -> None:
 def test_regression_naive_optimistic_vs_honest_disappeared_quote_and_queue() -> None:
     quotes = {
         BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=1000, asz=1000),
-        # Bucket 1 quote completely disappears!
+        # Bucket BASE_MS + 5_000 quote completely disappears!
     }
     trades = {
-        BASE_MS: _tb(BASE_MS, 100.02, 100.02, 100.00, 100.01, 50, up=0, dn=50),
-        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.01, 100.02, 100.00, 100.00, 2000, up=0, dn=2000),
+        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.02, 100.02, 100.00, 100.01, 50, up=0, dn=50),
+        BASE_MS + 10_000: _tb(BASE_MS + 10_000, 100.01, 100.02, 100.00, 100.00, 2000, up=0, dn=2000),
     }
     opt = simulate_entry_execution(
         1, 200, 99.50, BASE_MS, quotes, trades, PassiveEntryConfig(mode="OPTIMISTIC_TOUCH_NO_QUEUE", wait_secs=15)
@@ -166,12 +190,15 @@ def test_regression_naive_optimistic_vs_honest_disappeared_quote_and_queue() -> 
 
 
 def test_stop_invalidation_while_resting_cancels_before_fill() -> None:
+    # Arrival quote holds above stop; k=0 (BASE_MS + 5_000) breaches stop at bucket close with NO trade.
+    # k=1 (BASE_MS + 10_000) crashes through bid -> must NOT fill because order was canceled at k=0 close.
     quotes = {
         BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=100, asz=100),
-        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.45, 99.55, bsz=100, asz=100),  # breaches stop 99.50
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.45, 99.55, bsz=100, asz=100),
+        BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.40, 99.50, bsz=100, asz=100),
     }
     trades = {
-        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 99.50, 99.50, 99.40, 99.45, 5000, up=0, dn=5000),
+        BASE_MS + 10_000: _tb(BASE_MS + 10_000, 99.50, 99.50, 99.40, 99.45, 5000, up=0, dn=5000),
     }
     res = simulate_entry_execution(
         1, 100, 99.50, BASE_MS, quotes, trades, PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=15)
@@ -185,25 +212,27 @@ def test_strict_causality_future_perturbation_and_ofi_cancel_isolation() -> None
     quotes = {
         BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=10, asz=100, ofi=100),
         BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.04, bsz=10, asz=100, ofi=-9999),
+        BASE_MS + 10_000: _qb(BASE_MS + 10_000, 100.00, 100.04, bsz=10, asz=100, ofi=100),
     }
     trades = {
-        BASE_MS: _tb(BASE_MS, 100.02, 100.02, 100.01, 100.02, 100, up=50, dn=50),
         BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.01, 100.02, 100.00, 100.00, 500, up=0, dn=500),
     }
     base_res = simulate_entry_execution(1, 100, 99.50, BASE_MS, quotes, trades, cfg)
-    # Current bucket (k=1) adverse OFI must NOT cancel k=1; only k-1 (completed prior bucket) is checked.
+    # Adverse OFI in k=0 (BASE_MS + 5_000) must NOT prevent fill occurring inside k=0 before bucket close.
     assert base_res.ofi_canceled is False
     assert base_res.filled_shares == 100
 
-    # Mutating buckets strictly AFTER wait window (BASE_MS + 10_000) yields bit-exact identical fill.
-    q_mut = {**quotes, BASE_MS + 10_000: _qb(BASE_MS + 10_000, 1.0, 2.0, ofi=-999_999)}
-    t_mut = {**trades, BASE_MS + 10_000: _tb(BASE_MS + 10_000, 1.0, 999.0, 0.01, 500.0, 999_999, 999_999, 999_999)}
+    # Mutating buckets strictly AFTER wait window (BASE_MS + 15_000) yields bit-exact identical fill.
+    q_mut = {**quotes, BASE_MS + 15_000: _qb(BASE_MS + 15_000, 1.0, 2.0, ofi=-999_999)}
+    t_mut = {**trades, BASE_MS + 15_000: _tb(BASE_MS + 15_000, 1.0, 999.0, 0.01, 500.0, 999_999, 999_999, 999_999)}
     assert simulate_entry_execution(1, 100, 99.50, BASE_MS, q_mut, t_mut, cfg) == base_res
 
-    # Making the COMPLETED prior bucket (BASE_MS) adverse DOES cancel k=1 before fill.
-    q_prior_adv = {**quotes, BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=10, asz=100, ofi=-500)}
-    t_prior_adv = {**trades, BASE_MS: _tb(BASE_MS, 100.02, 100.02, 100.01, 100.02, 100, up=10, dn=90)}
-    adv_res = simulate_entry_execution(1, 100, 99.50, BASE_MS, q_prior_adv, t_prior_adv, cfg)
+    # Making k=0 close adverse with no fill in k=0 DOES cancel before k=1 fill.
+    t_k1_fill = {
+        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.02, 100.02, 100.01, 100.02, 100, up=10, dn=90),
+        BASE_MS + 10_000: _tb(BASE_MS + 10_000, 100.01, 100.02, 100.00, 100.00, 500, up=0, dn=500),
+    }
+    adv_res = simulate_entry_execution(1, 100, 99.50, BASE_MS, quotes, t_k1_fill, cfg)
     assert adv_res.ofi_canceled is True
     assert adv_res.filled_shares == 0
 
@@ -211,18 +240,24 @@ def test_strict_causality_future_perturbation_and_ofi_cancel_isolation() -> None
 def test_adverse_selection_decomposition_and_no_promotion_verdict() -> None:
     # Winner runs away (unfilled); loser drops through resting bid (filled).
     arr_ms = compute_arrival_bucket_ms(BASE_MS - 1_000)
-    p_win = _prop("win", symbol="NVDA", entry_px=100.00, stop_px=99.50, target_px=101.00, entry_min=31)
-    p_lose = _prop("lose", symbol="AAPL", entry_px=100.00, stop_px=99.50, target_px=101.00, entry_min=31)
+    p_win = _prop("win", symbol="NVDA", entry_px=100.00, stop_px=99.50, target_px=101.00, entry_min=31, rank=0.9)
+    p_lose = _prop("lose", symbol="AAPL", entry_px=100.00, stop_px=99.50, target_px=101.00, entry_min=31, rank=0.8)
 
     quotes = {
-        ("NVDA", TEST_DATE): {arr_ms: _qb(arr_ms, 100.00, 100.02, 50, 200)},
-        ("AAPL", TEST_DATE): {arr_ms: _qb(arr_ms, 100.00, 100.02, 50, 200)},
+        ("NVDA", TEST_DATE): {
+            arr_ms: _qb(arr_ms, 100.00, 100.02, 50, 200),
+            arr_ms + 5_000: _qb(arr_ms + 5_000, 100.00, 100.02, 50, 200),
+        },
+        ("AAPL", TEST_DATE): {
+            arr_ms: _qb(arr_ms, 100.00, 100.02, 50, 200),
+            arr_ms + 5_000: _qb(arr_ms + 5_000, 100.00, 100.02, 50, 200),
+        },
     }
     trades = {
-        ("NVDA", TEST_DATE): {arr_ms: _tb(arr_ms, 100.05, 100.30, 100.04, 100.25, 500, 500, 0)},  # runs away
-        ("AAPL", TEST_DATE): {arr_ms: _tb(arr_ms, 100.00, 100.01, 99.95, 99.96, 500, 0, 500)},  # fills through bid
+        ("NVDA", TEST_DATE): {arr_ms + 5_000: _tb(arr_ms + 5_000, 100.05, 100.30, 100.04, 100.25, 500, 500, 0)},
+        ("AAPL", TEST_DATE): {arr_ms + 5_000: _tb(arr_ms + 5_000, 100.00, 100.01, 99.95, 99.96, 500, 0, 500)},
     }
-    # NVDA hits 1.5x extended target (101.50); AAPL hits stop (99.50).
+    # NVDA strictly trades through 1.5x extended target (101.50); AAPL hits stop (99.50).
     nvda_bars = _bars_from(30, 385, 100.50)
     nvda_bars[35] = MinuteBar(100.80, 101.60, 100.70, 101.55, 10_000.0, 101.20)
     aapl_bars = _bars_from(30, 385, 99.80)
@@ -244,10 +279,10 @@ def test_adverse_selection_decomposition_and_no_promotion_verdict() -> None:
     assert metrics.missed_winner_cost_bps is not None and metrics.missed_winner_cost_bps > 0.0
     assert (metrics.unconditional_passive_bps or 0.0) < (metrics.aggressive_touch_mean_bps or 0.0)
 
-    # Verify verdict helper returns NO_PROMOTION when passive lags IOC_MULTISLICE_3B.
+    # Verify verdict helper returns NO_PROMOTION when passive lags IOC_MULTISLICE_12B.
     dates = [TEST_DATE, "2026-11-19"]  # second date is idle zero-receipt day!
     admitted = {TEST_DATE: [(BASE_MS - 1_000, p_win, 1.0), (BASE_MS - 1_000, p_lose, 1.0)]}
-    env = PortfolioEnvelopeConfig()
+    env = PortfolioEnvelopeConfig(envelope="v7_2_5x_capped")
     ioc1 = replay_passive_queue_portfolio(
         "IOC_1SHOT_TOUCH",
         dates,
@@ -272,6 +307,18 @@ def test_adverse_selection_decomposition_and_no_promotion_verdict() -> None:
         PassiveEntryConfig(mode="IOC_MULTISLICE_3B"),
         env,
     )
+    ioc12 = replay_passive_queue_portfolio(
+        "IOC_MULTISLICE_12B",
+        dates,
+        admitted,
+        quotes,
+        trades,
+        rth_bars,
+        {TEST_DATE: 390, "2026-11-19": 390},
+        None,
+        PassiveEntryConfig(mode="IOC_MULTISLICE_12B"),
+        env,
+    )
     join = replay_passive_queue_portfolio(
         "PASSIVE_JOIN_FIFO",
         dates,
@@ -285,9 +332,14 @@ def test_adverse_selection_decomposition_and_no_promotion_verdict() -> None:
         env,
     )
     assert ioc1.n_dates == 2 and ioc1.n_idle_dates == 1
-    assert join.mean_daily_usd < ioc3.mean_daily_usd
+    assert join.mean_daily_usd < ioc12.mean_daily_usd
     verdict, _reasons = _evaluate_verdict(
-        {"IOC_1SHOT_TOUCH": ioc1, "IOC_MULTISLICE_3B": ioc3, "PASSIVE_JOIN_FIFO": join},
+        {
+            "IOC_1SHOT_TOUCH": ioc1,
+            "IOC_MULTISLICE_3B": ioc3,
+            "IOC_MULTISLICE_12B": ioc12,
+            "PASSIVE_JOIN_FIFO": join,
+        },
         {},
     )
     assert verdict == "NO_PROMOTION"
@@ -295,16 +347,21 @@ def test_adverse_selection_decomposition_and_no_promotion_verdict() -> None:
 
 def test_no_candidate2_fallback_and_queue_monotonicity_and_fees() -> None:
     arr_ms = compute_arrival_bucket_ms(BASE_MS - 1_000)
-    # Only 1 concurrent slot; candidate 1 commits passively and fails to fill -> candidate 2 must NOT take its slot.
     p1 = _prop("c1", symbol="NVDA", rank=0.9)
     p2 = _prop("c2", symbol="AAPL", rank=0.8)
     quotes = {
-        ("NVDA", TEST_DATE): {arr_ms: _qb(arr_ms, 100.00, 100.04, 1000, 100)},
-        ("AAPL", TEST_DATE): {arr_ms: _qb(arr_ms, 100.00, 100.04, 10, 100)},
+        ("NVDA", TEST_DATE): {
+            arr_ms: _qb(arr_ms, 100.00, 100.04, 1000, 100),
+            arr_ms + 5_000: _qb(arr_ms + 5_000, 100.00, 100.04, 1000, 100),
+        },
+        ("AAPL", TEST_DATE): {
+            arr_ms: _qb(arr_ms, 100.00, 100.04, 10, 100),
+            arr_ms + 5_000: _qb(arr_ms + 5_000, 100.00, 100.04, 10, 100),
+        },
     }
     trades = {
-        ("NVDA", TEST_DATE): {arr_ms: _tb(arr_ms, 100.02, 100.02, 100.00, 100.01, 100, 0, 100)},  # fails queue
-        ("AAPL", TEST_DATE): {arr_ms: _tb(arr_ms, 100.02, 100.02, 99.98, 99.99, 500, 0, 500)},
+        ("NVDA", TEST_DATE): {arr_ms + 5_000: _tb(arr_ms + 5_000, 100.02, 100.02, 100.00, 100.01, 100, 0, 100)},
+        ("AAPL", TEST_DATE): {arr_ms + 5_000: _tb(arr_ms + 5_000, 100.02, 100.02, 99.98, 99.99, 500, 0, 500)},
     }
     bars = {
         ("NVDA", TEST_DATE): _bars_from(30, 385, 100.05),
@@ -334,29 +391,11 @@ def test_no_candidate2_fallback_and_queue_monotonicity_and_fees() -> None:
     expected_fee = 100_000.0 * (0.206 / 10_000.0) + 1_000 * 0.000003 * 2.0
     assert math.isclose(fee, expected_fee, rel_tol=1e-9)
 
-    # Verify IncompleteExit raises strictly when no exit bars exist.
-    empty_bars: dict[tuple[str, str], dict[int, MinuteBar]] = {
-        ("AAPL", TEST_DATE): {30: MinuteBar(100.0, 100.0, 100.0, 100.0, 100.0, 100.0)}
-    }
-    with pytest.raises(IncompleteExitError):
-        replay_passive_queue_portfolio(
-            "inc",
-            [TEST_DATE],
-            {TEST_DATE: [(BASE_MS - 1_000, p2, 1.0)]},
-            quotes,
-            trades,
-            empty_bars,
-            {TEST_DATE: 390},
-            None,
-            PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
-            env,
-        )
-
-    # Confirm NVDA candidate #1 at same timestamp gets 0 fill; AAPL candidate #2 only runs in separate slot logic.
-    s_nvda = replay_passive_queue_portfolio(
-        "only_nvda",
+    # Confirm NVDA candidate #1 at same timestamp holds slot; AAPL candidate #2 does NOT enter.
+    s_both = replay_passive_queue_portfolio(
+        "both",
         [TEST_DATE],
-        {TEST_DATE: [(BASE_MS - 1_000, p1, 1.0)]},
+        {TEST_DATE: [(BASE_MS - 1_000, p1, 1.0), (BASE_MS - 1_000, p2, 1.0)]},
         quotes,
         trades,
         bars,
@@ -365,8 +404,8 @@ def test_no_candidate2_fallback_and_queue_monotonicity_and_fees() -> None:
         PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=5),
         env,
     )
-    assert s_nvda.filled_orders == 0
-    assert s_nvda.fill_attempts == 1
+    assert s_both.filled_orders == 0
+    assert s_both.fill_attempts == 1
 
 
 def test_short_collateral_and_v7_envelope_headroom() -> None:
@@ -405,3 +444,252 @@ def test_short_collateral_and_v7_envelope_headroom() -> None:
     # Conservative 150% short collateral caps notional at $93,005.28 / 1.5 = $62,003 -> 620 shares; V7 allows much more.
     assert s_cons.filled_shares_total == 620
     assert s_v7.filled_shares_total > s_cons.filled_shares_total
+
+
+def test_regression_future_nonfill_cannot_open_earlier_slot() -> None:
+    # Reproduces independent probe #1: delay=0 and delay=15000 with NVDA resting 60s and future print at +50s.
+    bars_flat = _bars_from(30, 385, 100.00)
+    ev0 = BASE_MS - 1_000
+    arr0 = compute_arrival_bucket_ms(ev0)
+    nvda_q = {arr0 + k * 5_000: _qb(arr0 + k * 5_000, 100.00, 100.04, 1000, 1000) for k in range(14)}
+
+    for delay in (0, 15_000):
+        aapl_ev = ev0 + delay
+        aapl_arr = compute_arrival_bucket_ms(aapl_ev)
+        aapl_q = {aapl_arr: _qb(aapl_arr, 100.00, 100.04, 1000, 1000)}
+        results = {}
+        for changed in (False, True):
+            nvda_t = {arr0 + 55_000: _tb(arr0 + 55_000, 100.00, 100.00, 99.95, 99.95, 1000, 0, 1000)} if changed else {}
+            s = replay_passive_queue_portfolio(
+                f"p1_{delay}_{changed}",
+                [TEST_DATE],
+                {
+                    TEST_DATE: [
+                        (ev0, _prop("n", symbol="NVDA", rank=0.9), 1.0),
+                        (aapl_ev, _prop("a", symbol="AAPL", rank=0.8), 1.0),
+                    ]
+                },
+                {("NVDA", TEST_DATE): nvda_q, ("AAPL", TEST_DATE): aapl_q},
+                {("NVDA", TEST_DATE): nvda_t, ("AAPL", TEST_DATE): {}},
+                {("NVDA", TEST_DATE): bars_flat, ("AAPL", TEST_DATE): bars_flat},
+                {TEST_DATE: 390},
+                None,
+                PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=60),
+                PortfolioEnvelopeConfig(max_concurrent_positions=1),
+            )
+            results[changed] = s
+        # Future nonfill MUST NOT free earlier slot for AAPL.
+        assert results[False].fill_attempts == 1
+        assert results[False].filled_orders == 0
+        assert results[True].fill_attempts == 1
+        assert results[True].filled_orders == 1
+
+    # Also verify working order reserves funding/gross/worst-case net when max_concurrent_positions=2.
+    aapl_ev2 = ev0 + 15_000
+    aapl_arr2 = compute_arrival_bucket_ms(aapl_ev2)
+    s_cap = replay_passive_queue_portfolio(
+        "res_funding",
+        [TEST_DATE],
+        {
+            TEST_DATE: [
+                (ev0, _prop("n", symbol="NVDA", stop_px=99.80, prior_vol=100_000.0, rank=0.9), 1.0),
+                (aapl_ev2, _prop("a", symbol="AAPL", stop_px=99.80, prior_vol=100_000.0, rank=0.8), 1.0),
+            ]
+        },
+        {("NVDA", TEST_DATE): nvda_q, ("AAPL", TEST_DATE): {aapl_arr2: _qb(aapl_arr2, 100.00, 100.04, 1000, 1000)}},
+        {("NVDA", TEST_DATE): {}, ("AAPL", TEST_DATE): {}},
+        {("NVDA", TEST_DATE): bars_flat, ("AAPL", TEST_DATE): bars_flat},
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=60),
+        PortfolioEnvelopeConfig(max_concurrent_positions=2),
+    )
+    # NVDA reserves full $93,005.28 cash (net_room=max_net=eq0), leaving $0 for AAPL while working.
+    assert s_cap.fill_attempts == 1
+
+
+def test_regression_paired_bucket_close_price_size_and_subsequent_prints() -> None:
+    # Reproduces independent probe #2: first_ask=100.01, last_ask=101.01, last_ask_size=500.
+    q1 = {BASE_MS: _qb(BASE_MS, 100.00, 100.01, bsz=500, asz=1, first_bid=100.00, first_ask=100.01)}
+    r1 = simulate_entry_execution(1, 500, 99.5, BASE_MS, q1, {}, PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"))
+    assert r1.avg_fill_price == pytest.approx(100.01)
+    assert r1.filled_shares == 1
+    assert r1.last_fill_ms - BASE_MS == 5_000
+
+    q2 = {BASE_MS: _qb(BASE_MS, 100.00, 101.01, bsz=500, asz=500, first_bid=100.00, first_ask=100.01)}
+    r2 = simulate_entry_execution(
+        1, 500, 99.5, BASE_MS, q2, {}, PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", max_spread_bps=200.0)
+    )
+    assert r2.avg_fill_price == pytest.approx(101.01)
+    assert r2.filled_shares == 500
+    assert r2.last_fill_ms - BASE_MS == 5_000
+
+    # Passive order must ignore trades occurring inside arrival bucket [BASE_MS, BASE_MS + 5_000).
+    q_pass = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=10, asz=100),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.04, bsz=10, asz=100),
+    }
+    t_same_only = {BASE_MS: _tb(BASE_MS, 100.00, 100.01, 99.90, 99.95, 1000, 0, 1000)}
+    r_pass = simulate_entry_execution(
+        1, 100, 99.5, BASE_MS, q_pass, t_same_only, PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=5)
+    )
+    assert r_pass.filled_shares == 0
+
+
+def test_regression_one_tick_midpoint_respects_fifo_queue() -> None:
+    # Reproduces independent probe #3: 1-tick spread 100.00 x 100.01 with 1000 ahead and 100 traded at 100.00.
+    q1t = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.01, bsz=1000, asz=10),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.01, bsz=1000, asz=10),
+    }
+    t1t = {BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.00, 100.01, 100.00, 100.00, 100, 0, 100)}
+    for mode in ("PASSIVE_JOIN_FIFO", "PASSIVE_MID_STRICT", "PASSIVE_RETRACE_5BP"):
+        r = simulate_entry_execution(1, 100, 99.5, BASE_MS, q1t, t1t, PassiveEntryConfig(mode=mode, wait_secs=5))
+        assert r.filled_shares == 0, f"{mode} must respect 1-tick FIFO queue"
+    rh = simulate_entry_execution(
+        1, 100, 99.5, BASE_MS, q1t, t1t, PassiveEntryConfig(mode="HYBRID_IOC1_PASS_MID", wait_secs=5)
+    )
+    assert rh.ioc_shares == 10
+    assert rh.passive_shares == 0
+
+    # On a 4-cent spread 100.00 x 100.04, midpoint 100.02 IS strictly inside spread (0 ahead) -> fills 25.
+    q4t = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.04, bsz=1000, asz=1000),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.04, bsz=1000, asz=1000),
+    }
+    t4t = {BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.02, 100.03, 100.02, 100.02, 100, 0, 100)}
+    rm = simulate_entry_execution(
+        1, 100, 99.5, BASE_MS, q4t, t4t, PassiveEntryConfig(mode="PASSIVE_MID_STRICT", wait_secs=5)
+    )
+    assert rm.filled_shares == 25
+    assert rm.avg_fill_price == pytest.approx(100.02)
+
+
+def test_regression_missing_and_unpriced_exits_never_silently_omitted() -> None:
+    # Reproduces independent probe #4: missing symbol and unpriced exit must raise or increment incomplete_exits.
+    q = {("NVDA", TEST_DATE): {BASE_MS: _qb(BASE_MS, 100.00, 100.04, 500, 500)}}
+    admitted = {TEST_DATE: [(BASE_MS - 1_000, _prop("n", symbol="NVDA"), 1.0)]}
+
+    with pytest.raises(IncompleteExitError):
+        replay_passive_queue_portfolio(
+            "missing_raise",
+            [TEST_DATE],
+            admitted,
+            q,
+            {},
+            {},
+            {TEST_DATE: 390},
+            None,
+            PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+            PortfolioEnvelopeConfig(incomplete_exit_policy="raise"),
+        )
+
+    s_missing_mark = replay_passive_queue_portfolio(
+        "missing_mark",
+        [TEST_DATE],
+        admitted,
+        q,
+        {},
+        {},
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+        PortfolioEnvelopeConfig(incomplete_exit_policy="mark_incomplete"),
+    )
+    assert s_missing_mark.fill_attempts == 1
+    assert s_missing_mark.filled_orders == 0
+    assert s_missing_mark.incomplete_exits == 1
+
+    unpriced_bars = {("NVDA", TEST_DATE): {30: MinuteBar(100.0, 100.0, 100.0, 100.0, 100.0, 100.0)}}
+    s_unpriced = replay_passive_queue_portfolio(
+        "unpriced_mark",
+        [TEST_DATE],
+        admitted,
+        q,
+        {},
+        unpriced_bars,
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+        PortfolioEnvelopeConfig(incomplete_exit_policy="mark_incomplete"),
+    )
+    assert s_unpriced.fill_attempts == 1
+    assert s_unpriced.filled_orders == 0
+    assert s_unpriced.incomplete_exits == 1
+
+
+def test_regression_target_exit_applies_slippage_and_rejects_one_share_touch() -> None:
+    # Reproduces independent probe #5: 1-share touch at 101.5 does NOT trigger TARGET under strict through.
+    p = _prop("n", symbol="NVDA", entry_px=100.0, stop_px=99.5, target_px=101.0)
+    one_sh_bars = {
+        31: MinuteBar(100.0, 101.5, 100.0, 101.5, 1.0, 101.5),
+        32: MinuteBar(101.0, 101.0, 101.0, 101.0, 1000.0, 101.0),
+        385: MinuteBar(101.0, 101.0, 101.0, 101.0, 1000.0, 101.0),
+    }
+    strict_ex = _simulate_1m_exit(
+        p,
+        100.0,
+        BASE_MS,
+        one_sh_bars,
+        TEST_DATE,
+        390,
+        PortfolioEnvelopeConfig(target_require_strict_through=True),
+        2.0,
+        None,
+        position_shares=100,
+    )
+    assert strict_ex[3] == "TIME"
+
+    # Touch-only sensitivity MUST still apply exit_slip_bps to TARGET fills.
+    touch_env = PortfolioEnvelopeConfig(target_require_strict_through=False)
+    for slip in (0.0, 2.0, 10.0):
+        ex = _simulate_1m_exit(p, 100.0, BASE_MS, one_sh_bars, TEST_DATE, 390, touch_env, slip, None)
+        assert ex[3] == "TARGET"
+        assert ex[0] == pytest.approx(101.5 * (1.0 - slip / 10_000.0))
+
+    # Strict trade-through with sufficient volume triggers TARGET and applies exit_slip_bps.
+    through_bars = {
+        31: MinuteBar(100.0, 101.55, 100.0, 101.52, 1000.0, 101.40),
+        385: MinuteBar(101.0, 101.0, 101.0, 101.0, 1000.0, 101.0),
+    }
+    for slip in (0.0, 2.0, 10.0):
+        ex = _simulate_1m_exit(
+            p,
+            100.0,
+            BASE_MS,
+            through_bars,
+            TEST_DATE,
+            390,
+            PortfolioEnvelopeConfig(target_require_strict_through=True, exit_bar_participation_cap=0.25),
+            slip,
+            None,
+            position_shares=100,
+        )
+        assert ex[3] == "TARGET"
+        assert ex[0] == pytest.approx(101.5 * (1.0 - slip / 10_000.0))
+
+
+def test_multislice_ioc_aborts_on_stop_breach_and_no_intrabucket_stop_lookahead() -> None:
+    # IOC_MULTISLICE_12B must abort slicing immediately when a slice's bucket-close quote breaches stop.
+    q_ioc = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.04, 100, 100),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.45, 99.50, 100, 100),  # breaches stop 99.50
+        BASE_MS + 10_000: _qb(BASE_MS + 10_000, 100.00, 100.04, 500, 500),
+    }
+    r_ioc = simulate_entry_execution(1, 500, 99.50, BASE_MS, q_ioc, {}, PassiveEntryConfig(mode="IOC_MULTISLICE_12B"))
+    assert r_ioc.filled_shares == 100
+    assert r_ioc.stop_invalidated_while_waiting is True
+
+    # Resting passive bid MUST get filled during a crash bucket rather than escaping via end-of-bucket lookahead.
+    q_crash = {
+        BASE_MS: _qb(BASE_MS, 100.00, 100.04, 50, 100),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.20, 99.30, 50, 100),  # closes below stop 99.50
+    }
+    t_crash = {
+        BASE_MS + 5_000: _tb(BASE_MS + 5_000, 100.00, 100.01, 99.20, 99.25, 1000, 0, 1000),
+    }
+    r_crash = simulate_entry_execution(
+        1, 100, 99.50, BASE_MS, q_crash, t_crash, PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=10)
+    )
+    assert r_crash.filled_shares == 100
+    assert r_crash.avg_fill_price == pytest.approx(100.00)
