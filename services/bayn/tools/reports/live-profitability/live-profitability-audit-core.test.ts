@@ -1910,4 +1910,255 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   expect(md).toContain('17 unique (17 raw), 17 usable / 0 unusable')
   expect(md).toContain('counterfactual CONVICTION: 3 admitted / 14 rejected')
   expect(md).toContain('symbol/tag/phase rows exclude unallocated posted/pending fees')
+  expect('p2SingleLegShadow' in s.xenonAttribution!).toBe(false)
+})
+
+test('fails closed on matched P2 single-leg shadow economics when a dropped filled entry stays open', () => {
+  const openShadowSession: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    entries: [
+      {
+        id: 'e-smh-open',
+        sleeve: 'JEV_V59',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '250000000',
+        referenceMicros: '250000000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: '2026-12-24T15:16:00.000Z',
+        decidedAt: '2026-12-24T15:16:02.000Z',
+        p2SingleLegShadowSelected: false,
+        p2SingleLegShadowPolicyHash: 'a'.repeat(64),
+        p2SingleLegShadowRevisitedFilledWindow: true,
+      },
+    ],
+    orders: [
+      order({
+        id: 'o-smh-in',
+        entryId: 'e-smh-open',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '250500000',
+        openedAt: '2026-12-24T15:16:05.000Z',
+        terminalAt: '2026-12-24T15:16:05.000Z',
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-smh-in',
+        orderId: 'o-smh-in',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:16:05.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '250000000000',
+        feeMicros: '100000',
+        realizedMicros: '0',
+      }),
+    ],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    market: { bars: [], quotes: [] },
+  }
+  const audit = analyzeProfitability(wrap(openShadowSession))
+  expect(audit.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toEqual({
+    basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+    policyHash: 'a'.repeat(64),
+    evaluatedEntries: 1,
+    unevaluatedV59Entries: 0,
+    retainedEntries: 0,
+    droppedEntries: 1,
+    revisitedFilledWindowDroppedEntries: 1,
+    revisitedFilledWindowEvaluations: 0,
+    droppedFilledEntries: 1,
+    unattributedDroppedFilledEntries: 1,
+    droppedSymbols: ['SMH'],
+    actualGrossRealizedMicros: '0',
+    droppedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+})
+
+test('fails closed on matched P2 single-leg shadow economics when v59 entries are unevaluated or decisions unverified', () => {
+  const closedShadowBase: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    entries: [
+      {
+        id: 'e-smh-closed',
+        sleeve: 'JEV_V59',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '250000000',
+        referenceMicros: '250000000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: '2026-12-24T15:16:00.000Z',
+        decidedAt: '2026-12-24T15:16:02.000Z',
+        p2SingleLegShadowSelected: false,
+        p2SingleLegShadowPolicyHash: 'a'.repeat(64),
+        p2SingleLegShadowRevisitedFilledWindow: true,
+      },
+    ],
+    orders: [
+      order({
+        id: 'o-smh-in',
+        entryId: 'e-smh-closed',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '250500000',
+        openedAt: '2026-12-24T15:16:05.000Z',
+        terminalAt: '2026-12-24T15:16:05.000Z',
+      }),
+      order({
+        id: 'o-smh-out',
+        entryId: null,
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        limitMicros: '248000000',
+        openedAt: '2026-12-24T16:00:00.000Z',
+        terminalAt: '2026-12-24T16:00:00.000Z',
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-smh-in',
+        orderId: 'o-smh-in',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:16:05.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '250000000000',
+        feeMicros: '100000',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-smh-out',
+        orderId: 'o-smh-out',
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        at: '2026-12-24T16:00:00.000Z',
+        quantityAtoms: atoms(10),
+        priceAtoms: '248000000000',
+        feeMicros: '100000',
+        realizedMicros: '-20000000',
+      }),
+    ],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    market: { bars: [], quotes: [] },
+  }
+
+  const withUnevaluated = analyzeProfitability(
+    wrap({
+      ...closedShadowBase,
+      entries: [
+        ...closedShadowBase.entries,
+        {
+          id: 'e-qqq-uneval',
+          sleeve: 'JEV_V59',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(5),
+          signalMicros: '500000000',
+          referenceMicros: '500000000',
+          holdMinutes: 149,
+          xenonTag: 'P2_MID_ETF',
+        },
+      ],
+    }),
+  )
+  expect(withUnevaluated.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toMatchObject({
+    unevaluatedV59Entries: 1,
+    droppedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+
+  const withUnverified = analyzeProfitability(
+    wrap({
+      ...closedShadowBase,
+      unverifiedDecisions: 1,
+    }),
+  )
+  expect(withUnverified.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toMatchObject({
+    unevaluatedV59Entries: 0,
+    droppedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+})
+
+test('preserves policyHash on NO_TRADE shadow evaluations and deduplicates same-window revisits order-independently', () => {
+  const hash = 'a'.repeat(64)
+  const evalBefore = {
+    id: 'ev-before',
+    cycleId: 'c1',
+    decisionHash: 'd1',
+    decisionStatus: 'NO_TRADE' as const,
+    symbol: 'SMH',
+    side: OrderSide.Buy,
+    xenonTag: 'P2_MID_SEMI' as const,
+    admissionMode: 'VETO_ONLY' as const,
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted: false,
+    convictionReason: 'BOTH_CORE_UNCERTAIN',
+    basketDroppedReason: null,
+    barCloseAt: '2026-12-24T15:16:00.000Z',
+    decidedAt: '2026-12-24T15:16:02.000Z',
+    requestHash: 'r'.repeat(64),
+    p2SingleLegShadowSelected: false,
+    p2SingleLegShadowPolicyHash: hash,
+    p2SingleLegShadowRevisitedFilledWindow: false,
+  }
+  const evalRevisit = {
+    ...evalBefore,
+    id: 'ev-revisit',
+    cycleId: 'c2',
+    decisionHash: 'd2',
+    decidedAt: '2026-12-24T15:16:10.000Z',
+    p2SingleLegShadowRevisitedFilledWindow: true,
+  }
+  const baseIdle: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    entries: [],
+    orders: [],
+    fills: [],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    market: { bars: [], quotes: [] },
+  }
+  const forward = analyzeProfitability(wrap({ ...baseIdle, jevEvaluations: [evalBefore, evalRevisit] })).sessions[0]!
+    .xenonAttribution?.p2SingleLegShadow
+  const reversed = analyzeProfitability(wrap({ ...baseIdle, jevEvaluations: [evalRevisit, evalBefore] })).sessions[0]!
+    .xenonAttribution?.p2SingleLegShadow
+  expect(forward).toMatchObject({
+    policyHash: hash,
+    evaluatedEntries: 0,
+    revisitedFilledWindowEvaluations: 1,
+  })
+  expect(reversed).toEqual(forward)
 })
