@@ -69,7 +69,7 @@ test('persistIntradaySnapshotReference inserts and verifies conflict in a single
         },
       ]
     }
-    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matches: true }]
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: true }]
     return [{ cycle_id: document.bindings.cycleId }]
   })
   const cycle = fixture.input.cycle
@@ -91,15 +91,58 @@ test('persistIntradaySnapshotReference inserts and verifies conflict in a single
   )
   expect(receipt.changed).toBe(true)
   expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
+  expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(0)
   expect(executed.filter((q) => q.includes('INSERT INTO'))).toHaveLength(2)
 })
 
-test('persistIntradaySnapshotReference rejects divergent manifests on conflict in the same CTE round-trip', async () => {
+test('persistIntradaySnapshotReference rechecks concurrent conflicts with a fresh statement snapshot', async () => {
   const fixture = await Effect.runPromise(decisionConstructionFixture)
   const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
   const ref = snapshotRefFixture(document.bindings.snapshotId)
   const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
-    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matches: false }]
+    if (queryText.includes('INSERT INTO autonomous_cycle_shadow_decisions')) {
+      return [
+        {
+          decision_hash: document.contentHash,
+          tuple_version: '1:1:(0,1):1:0',
+          document_digest: 'c'.repeat(64),
+          document_bytes: 1234,
+        },
+      ]
+    }
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: false }]
+    if (queryText.includes('SELECT EXISTS')) return [{ matches: true }]
+    return [{ cycle_id: document.bindings.cycleId }]
+  })
+  const cycle = fixture.input.cycle
+  const programs = makeCycleBindingPrograms(
+    sql,
+    {
+      decisionEvidenceMismatch: () => Effect.succeed(null),
+      retainDecisionInput: () => Effect.void,
+    } as unknown as CycleQueries,
+    {
+      readLocked: () => Effect.succeed(cycle),
+      requireApplied: () => Effect.void,
+    } as unknown as CycleMutationPrimitives,
+  )
+  const receipt = await Effect.runPromise(
+    programs.bindDecision(document.bindings.cycleId, document, document.createdAt, {
+      streamingSnapshotReferences: [ref],
+    }),
+  )
+  expect(receipt.changed).toBe(true)
+  expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
+  expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(1)
+})
+
+test('persistIntradaySnapshotReference rejects divergent manifests after fresh statement snapshot recheck', async () => {
+  const fixture = await Effect.runPromise(decisionConstructionFixture)
+  const document = Result.getOrThrow(decodeCycleDecisionDocument(fixture.expected))
+  const ref = snapshotRefFixture(document.bindings.snapshotId)
+  const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
+    if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ inserted: false, matches: false }]
+    if (queryText.includes('SELECT EXISTS')) return [{ matches: false }]
     return []
   })
   const cycle = fixture.input.cycle
@@ -126,4 +169,5 @@ test('persistIntradaySnapshotReference rejects divergent manifests on conflict i
     expect(result.failure.failure).toBe('conflict')
   }
   expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
+  expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(1)
 })
