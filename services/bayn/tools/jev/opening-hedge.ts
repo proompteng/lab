@@ -84,7 +84,12 @@ export const replayOpeningHedge = (input: unknown) => {
     missing,
     selected:
       first === undefined ? null : { symbol: first.symbol, maximumQuantityAtoms: first.exitPlan.maximumQuantityAtoms },
-    rejections: decision?.entryPlanRejections ?? null,
+    rejections:
+      decision === null
+        ? null
+        : Object.fromEntries(
+            Object.entries(decision.entryPlanRejections).filter(([symbol]) => !Object.hasOwn(report.rejected, symbol)),
+          ),
     realizedCostUsd: null,
   }
 }

@@ -603,6 +603,7 @@
           "type": "object",
           "properties": {
             "create": { "type": "boolean" },
+            "automountServiceAccountToken": { "type": "boolean" },
             "name": { "type": "string" },
             "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
           },
@@ -632,6 +633,11 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
+            "root": { "type": "string" },
+            "repository": { "type": "string" },
+            "origin": { "type": "string" },
+            "checkoutPath": { "type": "string" },
+            "baseBranch": { "type": "string" },
             "volumeMode": {
               "type": "string",
               "enum": ["persistentVolumeClaim", "emptyDir"],
@@ -648,9 +654,6 @@
               "type": "object",
               "properties": {
                 "enabled": { "type": "boolean" },
-                "repository": { "type": "string" },
-                "branch": { "type": "string" },
-                "targetPath": { "type": "string" },
                 "depth": { "type": "integer", "minimum": 0 },
                 "tokenSecret": {
                   "type": "object",
