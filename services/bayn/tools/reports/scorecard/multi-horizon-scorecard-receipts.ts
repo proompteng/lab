@@ -12,7 +12,9 @@ import {
 } from '@/src/schemas'
 import {
   AuditEntrySleeve,
+  EntryEvidenceDriftShadowSchema,
   EntrySkipReasonSchema,
+  EvidenceDriftShadowCandidateIdSchema,
   XenonEntryTagSchema,
 } from '@/tools/reports/live-profitability/evidence'
 
@@ -266,6 +268,30 @@ const XenonRealizedPairShadowSummary = Schema.Struct({
   incrementalGrossDeltaMicros: XenonRealizedPairDeltas,
   incrementalModeledSessionNetDeltaMicros: XenonRealizedPairDeltas,
 })
+const EvidenceDriftShadowSummary = Schema.Struct({
+  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
+  candidateId: Schema.NullOr(EvidenceDriftShadowCandidateIdSchema),
+  policyHash: Schema.NullOr(Id),
+  eligibleEntries: Count,
+  evaluatedEntries: Count,
+  unevaluatedEligibleEntries: Count,
+  matchRate: Schema.NullOr(Finite),
+  admittedEntries: Count,
+  rejectedEntries: Count,
+  rejectedByKind: Schema.Record(StrictNonEmptyStringSchema, Count),
+  rejectedFilledEntries: Count,
+  rejectedUnfilledEntries: Count,
+  admittedUnfilledEntries: Count,
+  unattributedRejectedFilledEntries: Count,
+  missingAnchorEntries: Count,
+  rejectedSymbols: symbols,
+  actualGrossRealizedMicros: money,
+  rejectedActualGrossRealizedMicros: money,
+  matchedCounterfactualGrossRealizedMicros: money,
+  matchedCounterfactualGrossDeltaMicros: money,
+  matchedCounterfactualDirectFeesSavedMicros: Schema.NullOr(UnsignedMicros),
+  unallocatedSessionPostedFeesMicros: Micros,
+})
 const XenonAttributionSummary = Schema.Struct({
   byPhase: Schema.Struct({
     openingBasket: XenonOpeningPhaseSummary,
@@ -329,6 +355,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Bool),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
+  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
@@ -407,6 +434,7 @@ const AuditSession = Schema.Struct({
   skipAttribution: Schema.optionalKey(SkipAttribution),
   executionLatency: Schema.optionalKey(ExecutionLatencySummary),
   xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
+  evidenceDriftShadow: Schema.optionalKey(EvidenceDriftShadowSummary),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,
