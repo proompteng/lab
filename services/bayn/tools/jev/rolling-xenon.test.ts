@@ -530,4 +530,34 @@ test('gated-rolling skips weak signals, waits for a fill before capping, and blo
   const firstLowWindow = lowRangeSemiOnly.windows[0]!
   expect(firstLowWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
   expect(firstLowWindow.benchmarkAtr10Bps).toBe(240)
+
+  // When IWM leads historical dollar volume and tight equity omits the ETF leg, planWindows preserves IWM's ATR10 (400 bps)
+  const iwmTopSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          {
+            ...stats,
+            rangeBps: symbol === 'QQQ' ? 200 : 400,
+            volume: symbol === 'IWM' ? 50_000 : symbol === 'QQQ' ? 10_000 : 5_000,
+          },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'IWM' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstIwmWindow = iwmTopSemiOnly.windows[0]!
+  expect(firstIwmWindow.signals.length).toBeGreaterThan(0)
+  expect(firstIwmWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstIwmWindow.benchmarkAtr10Bps).toBe(400)
+  expect(replayRollingXenon({ ...iwmTopSemiOnly, windows: [firstIwmWindow] }, 'gated-rolling', 'bars')).toMatchObject({
+    trades: [],
+    skips: { 'gate-weak_vol_normalized_signal': 1 },
+  })
 })

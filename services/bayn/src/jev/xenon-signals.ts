@@ -149,6 +149,8 @@ const evaluateXenonPlan = (
     readonly orders: readonly XenonPlannedOrder[]
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
+    readonly rqBps: number | null
+    readonly rqBenchmarkAtr10Bps: number | null
   },
   JevContractError
 > => {
@@ -166,7 +168,14 @@ const evaluateXenonPlan = (
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
   const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
-  if (originatingMinute === null) return Result.succeed({ orders: [], fullOriginatingOrders: [], featureContexts: [] })
+  if (originatingMinute === null)
+    return Result.succeed({
+      orders: [],
+      fullOriginatingOrders: [],
+      featureContexts: [],
+      rqBps: null,
+      rqBenchmarkAtr10Bps: null,
+    })
   if (portfolio === undefined) return invalid('Xenon requires a reconciled broker state')
   const equityUsd = Number(portfolio.brokerState.account.equityMicros) / 1_000_000
   if (!Number.isFinite(equityUsd) || equityUsd <= 0) return invalid('Invalid Xenon account equity')
@@ -272,16 +281,12 @@ const evaluateXenonPlan = (
       xenonFilledSymbols.length === 0 &&
       fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_MID'))
     ) {
-      const { rqBps, atr10Bps } = planner.exportSignalMetrics()
-      const benchmarkSymbol =
-        fullOriginatingOrders.find((order) => order.action === 'ENTER' && order.tag === 'P2_MID_ETF')?.symbol ?? 'QQQ'
-      const benchmarkIdx = symbolIndexByName.get(benchmarkSymbol)
-      const benchmarkAtr10Bps = benchmarkIdx === undefined ? null : (atr10Bps[benchmarkIdx] ?? null)
+      const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
       const gateDecision = evaluateV59RollingOpportunityGate(
         {
           completedP2Baskets: options.rollingOpportunityGate.completedP2Baskets,
           rqBps,
-          benchmarkAtr10Bps,
+          benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
         },
         options.rollingOpportunityGate.policy,
       )
@@ -375,9 +380,10 @@ const evaluateXenonPlan = (
     }
   }
 
+  const signalMetrics = planner.exportSignalMetrics()
   const featureContexts: XenonCandidateFeatureContext[] = []
   if (orders.some((order) => order.action === 'ENTER')) {
-    const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = planner.exportSignalMetrics()
+    const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = signalMetrics
     for (const order of orders) {
       if (order.action !== 'ENTER') continue
       const symbolIndex = symbolIndexByName.get(order.symbol)
@@ -408,7 +414,13 @@ const evaluateXenonPlan = (
     }
   }
 
-  return Result.succeed({ orders, fullOriginatingOrders, featureContexts })
+  return Result.succeed({
+    orders,
+    fullOriginatingOrders,
+    featureContexts,
+    rqBps: signalMetrics.rqBps,
+    rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
+  })
 }
 
 export const evaluateXenonPlanWithFullBasket = (
@@ -419,6 +431,8 @@ export const evaluateXenonPlanWithFullBasket = (
     readonly orders: readonly XenonPlannedOrder[]
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
+    readonly rqBps: number | null
+    readonly rqBenchmarkAtr10Bps: number | null
   },
   JevContractError
 > => evaluateXenonPlan(observation, options)

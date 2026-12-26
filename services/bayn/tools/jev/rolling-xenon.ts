@@ -22,7 +22,7 @@ import {
   evaluateV59RollingOpportunityGate,
 } from '../../src/jev/v59-rolling-opportunity-gate'
 import { evaluateXenonGraceAntiChaseGuard } from '../../src/jev/xenon-orders'
-import { xenonEntryOrdersWithFeatures } from '../../src/jev/xenon-signals'
+import { evaluateXenonPlanWithFullBasket } from '../../src/jev/xenon-signals'
 import { quantityScale } from '../../src/quantity'
 import { calculateSessionFees, type FeeInput } from '../../src/strategy/execution-model/fees'
 import { priceNumberToMicros } from '../../src/strategy/execution-model/fixed-point'
@@ -81,20 +81,6 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
     if (book.has(key)) throw new Error('Duplicate quotes for ' + key)
     book.set(key, row)
   }
-  // Match XenonIntradayCorePlanner.atr10Bps() median + >20 bps / 240 bps fallback semantics.
-  const qqqRanges = xenonHistory
-    .slice(-policy.atrLookbackSessions)
-    .map((day) => day.symbols['QQQ']?.rangeBps)
-    .filter((v): v is number => v !== undefined && Number.isFinite(v))
-    .toSorted((a, b) => a - b)
-  const qqqMid = Math.floor(qqqRanges.length / 2)
-  const qqqMedian =
-    qqqRanges.length === 0
-      ? Number.NaN
-      : qqqRanges.length % 2 === 1
-        ? (qqqRanges[qqqMid] ?? Number.NaN)
-        : ((qqqRanges[qqqMid - 1] ?? Number.NaN) + (qqqRanges[qqqMid] ?? Number.NaN)) / 2
-  const qqqAtr10Bps: number | null = Number.isFinite(qqqMedian) && qqqMedian > 20 ? qqqMedian : 240
   const { firstMinute, intervalMinutes, minimumMinutesBeforeFlatten } = rollingXenonSchedule
   const windows = []
   for (let minute: number = firstMinute; minute < flatten - minimumMinutesBeforeFlatten; minute += intervalMinutes) {
@@ -107,14 +93,15 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
       rangeStartAt: today.regularOpenAt,
       rangeEndAt: new Date(end).toISOString(),
     }
-    const contexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures({
+    const evaluated = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket({
         protocol,
         snapshot: { manifest, bars: available },
         xenonHistory,
         portfolio: { brokerState: { account: { equityMicros }, positions: [] } },
       }),
     )
+    const contexts = evaluated.featureContexts
     const signals = contexts.map(({ order, atr10Bps, rqBps, originatingBarCloseMicros }) => {
       const { symbol, side, tag, bracketMicros, notionalUsd, maxHoldMinutes } = order
       const bracket = planXenonProtectiveBracket({
@@ -147,9 +134,8 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
         missing: minute + 1 - history.length,
       }
     })
-    const benchmarkEtfSignal = signals.find((s) => s.tag === 'P2_MID_ETF')
-    const benchmarkAtr10Bps: number | null = benchmarkEtfSignal?.atr10Bps ?? qqqAtr10Bps
-    const benchmarkRqBps: number | null = benchmarkEtfSignal?.rqBps ?? signals[0]?.rqBps ?? null
+    const benchmarkAtr10Bps: number | null = evaluated.rqBenchmarkAtr10Bps
+    const benchmarkRqBps: number | null = evaluated.rqBps
     const countAt = (m: number) =>
       protocol.candidateSymbols.filter((symbol) => {
         const bar = tape.get(symbol)?.get(m)

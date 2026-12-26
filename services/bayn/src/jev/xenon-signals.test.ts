@@ -554,5 +554,45 @@ describe('v58 Xenon completed-minute signals', () => {
         }),
       ),
     ).toEqual(Result.getOrThrow(xenonEntryOrders(fixture(180, true))))
+
+    // When IWM is the top ETF by historical dollar volume and tight equity omits the ETF leg,
+    // the gate still uses IWM's ATR10 (400 bps -> 20 bps threshold), not QQQ's (200 bps -> 10 bps).
+    const iwmTopSemiOnlyObs = {
+      protocol: candidateJevProtocolV59Document,
+      xenonHistory: priorDates.map((date) => ({
+        sessionDate: date,
+        symbols: Object.fromEntries(
+          v52CandidateSymbols.map((symbol) => [
+            symbol,
+            {
+              close: 100,
+              rangeBps: symbol === 'QQQ' ? 200 : 400,
+              volume: symbol === 'IWM' ? 50_000 : symbol === 'QQQ' ? 10_000 : 5_000,
+            },
+          ]),
+        ),
+      })),
+      portfolio: { brokerState: { account: { equityMicros: '20000000000' }, positions: [] } },
+      snapshot: {
+        manifest: { calendar, sessionDate, rangeStartAt: open, rangeEndAt: at(46) },
+        bars: v52CandidateSymbols.flatMap((symbol) =>
+          [0, 1, 15, 29, 45, 46].map((index) => {
+            const close = index >= 45 && symbol === 'IWM' ? 100.15 : index >= 45 ? 100.5 : 100
+            return { symbol, final: true, eventAt: at(index), open: 100, close, volume: 500 }
+          }),
+        ),
+      },
+    }
+    const iwmBaseline = Result.getOrThrow(xenonEntryOrdersWithFeatures(iwmTopSemiOnlyObs, { graceMinutes: 2 }))
+    expect(iwmBaseline.length).toBeGreaterThan(0)
+    expect(iwmBaseline.some((c) => c.order.tag === 'P2_MID_ETF')).toBe(false)
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(iwmTopSemiOnlyObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 0 },
+        }),
+      ),
+    ).toEqual([])
   })
 })

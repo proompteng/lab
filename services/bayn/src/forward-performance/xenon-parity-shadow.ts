@@ -707,7 +707,6 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
   const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
   const p2LatestEntryExclusive = flattenMinute - rollingXenonSchedule.minimumMinutesBeforeFlatten
-  const symbolIndexMap = new Map(symbols.map((meta, index) => [meta.symbol, index]))
   let completedP2Baskets = 0
   let blockedWindows = 0
   let blockedCandidates = 0
@@ -1016,12 +1015,9 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         (order): order is XenonPlannedEnterOrder => order.action === 'ENTER' && order.tag.startsWith('P2_MID'),
       )
       if (p2EnterOrders.length > 0 && openPositions.size === 0 && pendingEntries.length === 0) {
-        const { rqBps, atr10Bps } = planner.exportSignalMetrics()
-        const benchmarkSymbol = p2EnterOrders.find((order) => order.tag === 'P2_MID_ETF')?.symbol ?? 'QQQ'
-        const benchmarkIdx = symbolIndexMap.get(benchmarkSymbol)
-        const benchmarkAtr10Bps = benchmarkIdx === undefined ? null : (atr10Bps[benchmarkIdx] ?? null)
+        const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
         const gateDecision = evaluateV59RollingOpportunityGate(
-          { completedP2Baskets, rqBps, benchmarkAtr10Bps },
+          { completedP2Baskets, rqBps, benchmarkAtr10Bps: rqBenchmarkAtr10Bps },
           rollingOpportunityGatePolicy,
         )
         if (!gateDecision.admitted) {
