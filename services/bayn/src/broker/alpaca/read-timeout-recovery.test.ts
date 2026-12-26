@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
+import { Readable } from 'node:stream'
 import { NodeHttpClient } from '@effect/platform-node'
+import type * as Undici from '@effect/platform-node/Undici'
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Logger, Option, Redacted, Result } from 'effect'
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
@@ -14,8 +16,9 @@ import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../connection'
 import { BrokerEnvironment, BrokerProvider } from '../identity'
 import { makePassMarketCalendarRead, withPassMarketCalendarRead } from './calendar-cache'
 import { BrokerReadErrorKind } from './failures'
-import { make } from './http'
-import { BrokerRead } from './model'
+import { alpacaHttpLayer, make } from './http'
+import { BrokerRead, OrderCollection, SortDirection } from './model'
+import { orderResponse } from './order-response.fixture'
 import { makeBrokerObservationBudget } from './poll-budget'
 
 const connection = Result.getOrThrow(
@@ -293,6 +296,63 @@ const makeScriptedClient = (attempts: readonly AttemptSpec[]) => {
   })
   return { client, stats, events: events as readonly string[] }
 }
+
+const historyQuery = {
+  status: OrderCollection.All,
+  direction: SortDirection.Descending,
+  limit: 500,
+  until: '2026-12-18T15:00:03.631Z',
+}
+
+test('a slow nested history retry can finish inside the original three-attempt header budget', async () => {
+  const { client, stats } = makeScriptedClient([
+    stall(),
+    resp({ afterMs: 9_999, body: JSON.stringify([orderResponse]), headers: { 'x-request-id': 'slow-page' } }),
+  ])
+  await run(
+    Effect.gen(function* () {
+      const budget = yield* makeBrokerObservationBudget
+      yield* budget.beginCapture
+      const startedAt = yield* Clock.currentTimeMillis
+      const broker = yield* make(connection).pipe(Effect.provideService(HttpClient.HttpClient, budget.decorate(client)))
+      const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(5_000)
+      expect(stats).toMatchObject({ calls: 2, canceled: 1, maxInFlight: 1 })
+      yield* TestClock.adjust(5_000)
+      expect(stats.calls).toBe(2)
+      yield* TestClock.adjust(4_999)
+      const result = yield* Fiber.join(pending)
+      expect(result.evidence.requestId).toBe('slow-page')
+      expect(result.value.map((order) => order.brokerOrderId)).toEqual([orderResponse.id])
+      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_200)
+    }),
+    client,
+  )
+})
+
+test.each([
+  ['history', historyQuery, 30_000, 15_000, 2, BrokerReadErrorKind.Transport],
+  ['short read', historyQuery, 12_000, 12_000, 2, BrokerReadErrorKind.Timeout],
+  ['open orders', { status: OrderCollection.Open, limit: 500 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
+  ['health probe', { status: OrderCollection.All, limit: 1 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
+] as const)(
+  'bounds %s attempts and cancels the stalled transport at its deadline',
+  async (_name, query, timeoutMs, deadline, calls, kind) => {
+    const { client, stats } = makeScriptedClient([stall()])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make({ ...connection, operationTimeoutMs: timeoutMs })
+        const pending = yield* broker.orders(query).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(deadline - 1)
+        expect(stats).toMatchObject({ calls, canceled: calls - 1, inFlight: 1 })
+        yield* TestClock.adjust(1)
+        expect(yield* Fiber.join(pending)).toMatchObject({ operation: 'orders', kind, retryable: true })
+        expect(stats).toMatchObject({ calls, canceled: calls, inFlight: 0 })
+      }),
+      client,
+    )
+  },
+)
 
 interface CalendarRunOpts {
   readonly retryAttempts?: number
@@ -858,4 +918,281 @@ describe('market-calendar single-stall header recovery', () => {
       },
     )
   }, 15_000)
+
+  const fakeDispatcher = (
+    respond: () => Promise<{
+      readonly statusCode: number
+      readonly headers: Record<string, string>
+      readonly body: string
+    }>,
+  ): Undici.Dispatcher =>
+    ({
+      request: async () => {
+        const res = await respond()
+        const raw = Buffer.from(res.body, 'utf8')
+        return {
+          statusCode: res.statusCode,
+          headers: res.headers,
+          body: Object.assign(Readable.from([raw]), {
+            json: async () => JSON.parse(res.body) as unknown,
+            text: async () => res.body,
+            arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+            dump: async () => {},
+          }),
+        }
+      },
+      close: async () => {},
+      destroy: async () => {},
+    }) as unknown as Undici.Dispatcher
+
+  test('retryingRead fails over to isolated pool on non-timeout ECONNRESET transport reset', async () => {
+    const usedPools: string[] = []
+    let primaryCalls = 0
+    let isolatedCalls = 0
+    const primaryDispatcher = fakeDispatcher(async () => {
+      primaryCalls += 1
+      throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })
+    })
+    const isolatedDispatcher = fakeDispatcher(async () => {
+      isolatedCalls += 1
+      return {
+        statusCode: 200,
+        headers: { 'x-request-id': 'isolated-econnreset-ok', 'content-type': 'application/json' },
+        body: '{"fractional_trading":true,"no_shorting":false}',
+      }
+    })
+    let created = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 2 })
+          const result = yield* broker.accountConfiguration
+          expect(result.evidence.requestId).toBe('isolated-econnreset-ok')
+          expect(created).toBe(2)
+          expect(usedPools).toEqual(['primary', 'isolated'])
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 2 },
+              {
+                create: () => {
+                  created += 1
+                  usedPools.push(created === 1 ? 'primary' : 'isolated')
+                  return created === 1 ? primaryDispatcher : isolatedDispatcher
+                },
+                destroy: async () => {},
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+    expect(primaryCalls).toBe(1)
+    expect(isolatedCalls).toBe(1)
+  })
+
+  test('alpacaHttpLayer recreates a poisoned isolated retry pool after it stalls or resets instead of pinning retries to a dead pool', async () => {
+    let primaryCalls = 0
+    let poisonedCalls = 0
+    let freshCalls = 0
+    const primaryDispatcher = fakeDispatcher(async () => {
+      primaryCalls += 1
+      throw Object.assign(new Error('primary reset'), { code: 'ECONNRESET' })
+    })
+    const poisonedIsolatedDispatcher = fakeDispatcher(async () => {
+      poisonedCalls += 1
+      throw Object.assign(new Error('isolated pool poisoned'), { code: 'ECONNRESET' })
+    })
+    const freshIsolatedDispatcher = fakeDispatcher(async () => {
+      freshCalls += 1
+      return {
+        statusCode: 200,
+        headers: { 'x-request-id': 'fresh-isolated-ok', 'content-type': 'application/json' },
+        body: '{"fractional_trading":true,"no_shorting":false}',
+      }
+    })
+
+    let created = 0
+    let destroyed = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 1 })
+          // Read 1: primary fails with ECONNRESET -> isolated pool #1 fails with ECONNRESET (marking it poisoned!).
+          const first = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(first)).toBe(true)
+          expect(created).toBe(2)
+          // Read 2: primary fails with ECONNRESET -> must destroy poisoned isolated pool #1 and create fresh pool #2!
+          const second = yield* broker.accountConfiguration
+          expect(second.evidence.requestId).toBe('fresh-isolated-ok')
+          expect(created).toBe(3)
+          expect(destroyed).toBe(1)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 1 },
+              {
+                create: () => {
+                  created += 1
+                  if (created === 1) return primaryDispatcher
+                  if (created === 2) return poisonedIsolatedDispatcher
+                  return freshIsolatedDispatcher
+                },
+                destroy: async () => {
+                  destroyed += 1
+                },
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+    expect(destroyed).toBe(3)
+    expect(primaryCalls).toBe(2)
+    expect(poisonedCalls).toBe(1)
+    expect(freshCalls).toBe(1)
+  })
+
+  test('alpacaHttpLayer acquires a replacement isolated pool immediately even when stale pool destroy hangs forever', async () => {
+    const primaryDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('primary reset'), { code: 'ECONNRESET' })
+    })
+    const hungIsolatedDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('isolated pool stalled'), { code: 'ECONNRESET' })
+    })
+    const freshIsolatedDispatcher = fakeDispatcher(async () => ({
+      statusCode: 200,
+      headers: { 'x-request-id': 'replacement-past-hung-destroy', 'content-type': 'application/json' },
+      body: '{"fractional_trading":true,"no_shorting":false}',
+    }))
+
+    let created = 0
+    let hungDestroyCalls = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 1 })
+          const first = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(first)).toBe(true)
+          const second = yield* broker.accountConfiguration
+          expect(second.evidence.requestId).toBe('replacement-past-hung-destroy')
+          expect(created).toBe(3)
+          expect(hungDestroyCalls).toBe(1)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 1 },
+              {
+                create: () => {
+                  created += 1
+                  if (created === 1) return primaryDispatcher
+                  if (created === 2) return hungIsolatedDispatcher
+                  return freshIsolatedDispatcher
+                },
+                destroy: async (dispatcher) => {
+                  if (dispatcher === hungIsolatedDispatcher) {
+                    hungDestroyCalls += 1
+                    await new Promise<void>(() => {})
+                  }
+                },
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+  })
+
+  test('alpacaHttpLayer disposes a stale isolated pool even when replacement acquisition fails', async () => {
+    const primaryDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('primary reset'), { code: 'ECONNRESET' })
+    })
+    const poisonedIsolatedDispatcher = fakeDispatcher(async () => {
+      throw Object.assign(new Error('isolated pool stalled'), { code: 'ECONNRESET' })
+    })
+
+    let created = 0
+    let staleDestroyed = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make({ ...connection, retryAttempts: 1 })
+          const first = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(first)).toBe(true)
+          const second = yield* broker.accountConfiguration.pipe(Effect.result)
+          expect(Result.isFailure(second)).toBe(true)
+          for (let i = 0; i < 5; i++) yield* Effect.yieldNow
+          expect(staleDestroyed).toBe(1)
+        }).pipe(
+          Effect.provide(
+            alpacaHttpLayer(
+              { ...connection, retryAttempts: 1 },
+              {
+                create: () => {
+                  created += 1
+                  if (created === 1) return primaryDispatcher
+                  if (created === 2) return poisonedIsolatedDispatcher
+                  throw new Error('replacement pool creation failed')
+                },
+                destroy: async (dispatcher) => {
+                  if (dispatcher === poisonedIsolatedDispatcher) staleDestroyed += 1
+                },
+              },
+            ),
+          ),
+          Effect.provide(Logger.layer([])),
+        ),
+      ),
+    )
+    expect(staleDestroyed).toBe(1)
+  })
+
+  test('executeMarketCalendarHeaders retries a fast client TransportError(TimeoutError) when budget remains even below split threshold', async () => {
+    let calls = 0
+    const client = HttpClient.make((request) => {
+      calls += 1
+      if (calls === 1) {
+        return Effect.sleep(200).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  cause: new Cause.TimeoutError('fast connect timeout'),
+                }),
+              }),
+            ),
+          ),
+        )
+      }
+      return Effect.sleep(100).pipe(
+        Effect.as(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(calendarBody, {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-request-id': 'calendar-after-fast-timeout' },
+            }),
+          ),
+        ),
+      )
+    })
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(calendarStartMs)
+        // operationTimeoutMs = 4_000 is below 2500 + 2000 split reserve, yet 3800ms of budget remains after 200ms!
+        const broker = yield* make({ ...connection, operationTimeoutMs: 4_000, retryAttempts: 2 })
+        const pending = yield* broker.marketCalendar(calendarQuery).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(200)
+        yield* TestClock.adjust(100)
+        const result = yield* Fiber.join(pending)
+        expect(calls).toBe(2)
+        expect(result.evidence.requestId).toBe('calendar-after-fast-timeout')
+      }),
+      client,
+    )
+  })
 })

@@ -4,7 +4,7 @@ import { TestClock } from 'effect/testing'
 
 import { MarketChangeReason, type MarketChangedWakeup } from '../../execution/events'
 import { KafkaMarketFailure } from './kafka'
-import { makeMarketHints } from './readiness'
+import { makeMarketHints, marketHintSupersededControlMaxRetries } from './readiness'
 
 const revision = 'a'.repeat(40)
 const producerId = '96d77600-414a-4211-9342-f3a986254fbc'
@@ -116,4 +116,113 @@ test('interruption cancels an unacknowledged hint without fabricating acceptance
     ),
   )
   expect(finalized).toBe(1)
+})
+
+test.each([MarketChangeReason.Startup, MarketChangeReason.Recovery, MarketChangeReason.Ready] as const)(
+  'Data bursts never downgrade a queued %s control hint',
+  async (controlReason) => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const hints = yield* makeMarketHints(revision, producerId)
+          const began = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const secondDelivered = yield* Deferred.make<void>()
+          const delivered: MarketChangedWakeup[] = []
+          yield* hints
+            .serve((event) =>
+              Effect.gen(function* () {
+                delivered.push(event)
+                if (delivered.length === 1) {
+                  yield* Deferred.succeed(began, undefined)
+                  yield* Deferred.await(release)
+                } else {
+                  yield* Deferred.succeed(secondDelivered, undefined)
+                }
+              }),
+            )
+            .pipe(Effect.forkScoped)
+
+          yield* hints.changed(MarketChangeReason.Data)
+          yield* Deferred.await(began)
+          yield* hints.changed(controlReason)
+          for (let i = 0; i < 10; i += 1) yield* hints.changed(MarketChangeReason.Data)
+          yield* Deferred.succeed(release, undefined)
+          yield* Deferred.await(secondDelivered)
+          expect(delivered.map((event) => event.reason)).toEqual([MarketChangeReason.Data, controlReason])
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  },
+)
+
+test('a stale popped Data retry is interrupted immediately when a newer hint arrives', async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hints = yield* makeMarketHints(revision, producerId)
+        const firstFailed = yield* Deferred.make<void>()
+        const recovered = yield* Deferred.make<void>()
+        const attempted: Array<{ sequence: number; reason: MarketChangeReason }> = []
+        yield* hints
+          .serve((event) =>
+            Effect.gen(function* () {
+              attempted.push({ sequence: event.sequence, reason: event.reason })
+              if (event.reason === MarketChangeReason.Data) {
+                yield* Deferred.succeed(firstFailed, undefined)
+                return yield* new KafkaMarketFailure({ operation: 'read', message: 'temporary failure' })
+              }
+              yield* Deferred.succeed(recovered, undefined)
+            }),
+          )
+          .pipe(Effect.forkScoped)
+
+        yield* hints.changed(MarketChangeReason.Data)
+        yield* Deferred.await(firstFailed)
+        // Yield once so serve() enters its retry wait, then enqueue Recovery without advancing TestClock.
+        yield* Effect.yieldNow
+        yield* hints.changed(MarketChangeReason.Recovery)
+        yield* Deferred.await(recovered)
+        expect(attempted).toEqual([
+          { sequence: 1, reason: MarketChangeReason.Data },
+          { sequence: 2, reason: MarketChangeReason.Recovery },
+        ])
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
+})
+
+test('a superseded Control hint stops retrying after its bounded retry cap and advances to the newer hint', async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hints = yield* makeMarketHints(revision, producerId)
+        const firstAttempted = yield* Deferred.make<void>()
+        const deliveredRecovery = yield* Deferred.make<void>()
+        const attempts: MarketChangeReason[] = []
+        yield* hints
+          .serve((event) =>
+            Effect.gen(function* () {
+              attempts.push(event.reason)
+              if (event.reason === MarketChangeReason.Startup) {
+                yield* Deferred.succeed(firstAttempted, undefined)
+                return yield* new KafkaMarketFailure({ operation: 'read', message: 'startup stuck failing' })
+              }
+              yield* Deferred.succeed(deliveredRecovery, undefined)
+            }),
+          )
+          .pipe(Effect.forkScoped)
+
+        yield* hints.changed(MarketChangeReason.Startup)
+        yield* Deferred.await(firstAttempted)
+        yield* hints.changed(MarketChangeReason.Recovery)
+        yield* TestClock.adjust('10 minutes')
+        yield* Deferred.await(deliveredRecovery)
+        expect(attempts.filter((reason) => reason === MarketChangeReason.Startup)).toHaveLength(
+          marketHintSupersededControlMaxRetries + 1,
+        )
+        expect(attempts.at(-1)).toBe(MarketChangeReason.Recovery)
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
 })

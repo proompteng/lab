@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { z } from 'zod'
 
 import { type KubernetesClient, RESOURCE_MAP } from '../server/kube-types'
-import type { McpRunIdentity } from '../server/mcp-run-identity'
+import type { ColabIdentity } from './identity'
 import { recordColabRuntimeReaped } from '../server/metrics'
 import { asString, readNested } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS } from './config'
@@ -106,15 +106,19 @@ export async function expireBaynColabLeases(
 export const createColabRuntimeReaper = (upstream: ColabUpstream, kube: Pick<KubernetesClient, 'get'>) => {
   // Gateway RBAC permits individual GETs, not listing all AgentRuns. An unknown
   // prefix after restart must wait for a verified request or the age limit.
-  const owners = new Map<string, { identity: McpRunIdentity; seenAt: number }>()
+  const owners = new Map<string, { identity: ColabIdentity; seenAt: number }>()
   const firstSeen = new Map<string, number>()
   const checkOwner = async (prefix: string): Promise<OwnerReason> => {
     const owner = owners.get(prefix)
     if (!owner) return null
-    const { namespace, agentRun, agentRunUid } = owner.identity
+    const identity = owner.identity
+    const pod = 'podUid' in identity
+    const kind = pod ? 'pod' : RESOURCE_MAP.AgentRun
+    const name = pod ? identity.podName : identity.agentRun
+    const expectedUid = pod ? identity.podUid : identity.agentRunUid
     const deadline = AbortSignal.timeout(COLAB_DISCOVERY_TIMEOUT_MS)
     const run = await Promise.race([
-      kube.get(RESOURCE_MAP.AgentRun, agentRun, namespace),
+      kube.get(kind, name, identity.namespace),
       once(deadline, 'abort').then(() => {
         throw deadline.reason
       }),
@@ -122,12 +126,13 @@ export const createColabRuntimeReaper = (upstream: ColabUpstream, kube: Pick<Kub
     if (run === null) return 'owner_missing'
     const uid = asString(readNested(run, ['metadata', 'uid']))
     if (!uid) throw new Error('AgentRun UID is unavailable.')
-    if (uid !== agentRunUid) return 'owner_missing'
+    if (uid !== expectedUid) return 'owner_missing'
     const phase = readNested(run, ['status', 'phase'])
+    if (pod && readNested(run, ['metadata', 'deletionTimestamp'])) return 'owner_terminal'
     return phase === 'Succeeded' || phase === 'Failed' || phase === 'Cancelled' ? 'owner_terminal' : null
   }
   return {
-    rememberOwner: (identity: McpRunIdentity, seenAt = Date.now()) => {
+    rememberOwner: (identity: ColabIdentity, seenAt = Date.now()) => {
       owners.set(ownerPrefix(colabCaller(identity)), { identity, seenAt })
     },
     sweep: (signal: AbortSignal, now = Date.now()) => {

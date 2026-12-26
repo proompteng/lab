@@ -146,6 +146,13 @@ def build_client_doc(spec: dict, secret: str | None) -> dict:
         "use.refresh.tokens": "true",
         "oauth2.device.authorization.grant.enabled": "true" if device_auth_enabled else "false",
     }
+    for spec_key, attr_key in (
+        ("accessTokenLifespan", "access.token.lifespan"),
+        ("clientSessionIdleTimeout", "client.session.idle.timeout"),
+        ("clientSessionMaxLifespan", "client.session.max.lifespan"),
+    ):
+        if spec_key in spec and spec[spec_key] is not None:
+            attributes[attr_key] = str(spec[spec_key])
     post_logout_uris = spec.get("postLogoutRedirectUris")
     if post_logout_uris:
         attributes["post.logout.redirect.uris"] = "##".join(post_logout_uris)
@@ -160,15 +167,263 @@ def build_client_doc(spec: dict, secret: str | None) -> dict:
         "directAccessGrantsEnabled": False,
         "implicitFlowEnabled": False,
         "serviceAccountsEnabled": False,
-        "fullScopeAllowed": True,
+        "fullScopeAllowed": bool(spec.get("fullScopeAllowed", True)),
         "consentRequired": False,
         "redirectUris": spec.get("redirectUris", []),
         "webOrigins": spec.get("webOrigins", []),
         "attributes": attributes,
     }
     if not public_client:
+        doc["clientAuthenticatorType"] = "client-secret"
         doc["secret"] = secret
     return doc
+
+
+def build_audience_mapper(name: str, resource_url: str) -> dict:
+    return {
+        "name": f"{name}-audience",
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-audience-mapper",
+        "consentRequired": False,
+        "config": {
+            "included.custom.audience": resource_url,
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false",
+            "introspection.token.claim": "true",
+            "lightweight.claim": "false",
+        },
+    }
+
+
+def reconcile_protocol_mapper(request, mapper_url: str, token: str, wanted: dict) -> None:
+    existing_mappers = request("GET", mapper_url, token)
+    by_name = {m["name"]: m for m in existing_mappers}
+    if wanted["name"] in by_name:
+        current_mapper = dict(by_name[wanted["name"]])
+        current_mapper["protocol"] = wanted["protocol"]
+        current_mapper["protocolMapper"] = wanted["protocolMapper"]
+        current_mapper["consentRequired"] = wanted["consentRequired"]
+        current_mapper["config"] = wanted["config"]
+        mapper_id = urllib.parse.quote(current_mapper["id"], safe="")
+        request("PUT", mapper_url + f"/{mapper_id}", token, current_mapper, expected=(204,))
+    else:
+        request("POST", mapper_url, token, wanted, expected=(201,))
+
+
+def build_cimd_profile_and_policy(cimd_config: dict, resource_urls: list[str]) -> tuple[dict, dict]:
+    profile_name = cimd_config["profileName"]
+    policy_name = cimd_config["policyName"]
+    trusted_domains = list(cimd_config.get("trustedDomains", []))
+    redirect_domains = list(cimd_config.get("redirectDomains", []))
+    metadata_uri_domains = list(dict.fromkeys([*trusted_domains, *redirect_domains]))
+    profile = {
+        "name": profile_name,
+        "description": "Allow OAuth 2.1 CIMD clients from trusted MCP domains with mandatory PKCE S256 and RFC 8707 resource indicators.",
+        "executors": [
+            {
+                "executor": "client-id-metadata-document",
+                "configuration": {
+                    "cimd-allow-http-scheme": False,
+                    "cimd-allow-permitted-domains": metadata_uri_domains,
+                    "cimd-restrict-same-domain": False,
+                    "only-allow-confidential-client": False,
+                    "cimd-resource-indicator-allow-list": resource_urls,
+                },
+            },
+            {
+                "executor": "pkce-enforcer",
+                "configuration": {
+                    "auto-configure": True,
+                },
+            },
+        ],
+    }
+    policy = {
+        "name": policy_name,
+        "description": "Apply platform MCP CIMD profile to HTTPS URL client_ids from trusted MCP domains.",
+        "enabled": True,
+        "conditions": [
+            {
+                "condition": "client-id-uri",
+                "configuration": {
+                    "client-id-uri-scheme": ["https"],
+                    "client-id-uri-allow-permitted-domains": trusted_domains,
+                },
+            },
+        ],
+        "profiles": [profile_name],
+    }
+    return profile, policy
+
+
+def reconcile_mcp_resources_and_cimd(request, realm_path: str, token: str, mcp_config: dict) -> dict[str, str]:
+    """Reconcile MCP resource scopes, audience mappers, and the realm-wide CIMD client policy."""
+    client_scopes_path = realm_path + "/client-scopes"
+    existing_scopes = request("GET", client_scopes_path, token)
+    scope_ids = {scope["name"]: scope["id"] for scope in existing_scopes}
+
+    resource_urls: list[str] = []
+    for resource in mcp_config.get("resources", []):
+        resource_name = resource["name"]
+        resource_url = resource["resourceUrl"]
+        resource_urls.append(resource_url)
+        audience_mapper = build_audience_mapper(resource_name, resource_url)
+        for scope_name in resource.get("scopes", []):
+            scope_id = scope_ids.get(scope_name)
+            scope_doc = {
+                "name": scope_name,
+                "protocol": "openid-connect",
+                "attributes": {
+                    "include.in.token.scope": "true",
+                    "display.on.consent.screen": "false",
+                },
+            }
+            if scope_id is None:
+                request("POST", client_scopes_path, token, scope_doc, expected=(201, 204))
+                existing_scopes = request("GET", client_scopes_path, token)
+                scope_ids = {scope["name"]: scope["id"] for scope in existing_scopes}
+                scope_id = scope_ids.get(scope_name)
+                if scope_id is None:
+                    raise RuntimeError(f"Failed to resolve created client scope {scope_name}")
+            else:
+                encoded_id = urllib.parse.quote(scope_id, safe="")
+                current_scope = request("GET", f"{client_scopes_path}/{encoded_id}", token)
+                attrs = dict(current_scope.get("attributes") or {})
+                attrs["include.in.token.scope"] = "true"
+                current_scope["attributes"] = attrs
+                request("PUT", f"{client_scopes_path}/{encoded_id}", token, current_scope, expected=(204,))
+
+            encoded_id = urllib.parse.quote(scope_id, safe="")
+            reconcile_protocol_mapper(
+                request,
+                f"{client_scopes_path}/{encoded_id}/protocol-mappers/models",
+                token,
+                audience_mapper,
+            )
+            request(
+                "PUT",
+                f"{realm_path}/default-optional-client-scopes/{encoded_id}",
+                token,
+                expected=(204, 409),
+            )
+
+    cimd_config = mcp_config.get("cimd") or {}
+    if cimd_config and cimd_config.get("trustedDomains"):
+        cimd_profile, cimd_policy = build_cimd_profile_and_policy(cimd_config, resource_urls)
+        profiles_path = f"{realm_path}/client-policies/profiles"
+        policies_path = f"{realm_path}/client-policies/policies"
+        for attempt in range(30):
+            try:
+                existing_profiles = request("GET", profiles_path, token) or {}
+                profiles_list = [
+                    p for p in existing_profiles.get("profiles", []) if p.get("name") != cimd_profile["name"]
+                ]
+                profiles_list.append(cimd_profile)
+                request("PUT", profiles_path, token, {"profiles": profiles_list}, expected=(204,))
+
+                existing_policies = request("GET", policies_path, token) or {}
+                policies_list = [
+                    p for p in existing_policies.get("policies", []) if p.get("name") != cimd_policy["name"]
+                ]
+                policies_list.append(cimd_policy)
+                request("PUT", policies_path, token, {"policies": policies_list}, expected=(204,))
+                break
+            except RuntimeError:
+                if attempt == 29:
+                    raise
+                time.sleep(3)
+
+    return scope_ids
+
+
+def reconcile_client_scopes(
+    request, client_url: str, token: str, scope_ids: dict[str, str], default_scopes: list[str], optional_scopes: list[str]
+) -> None:
+    for scope_name in default_scopes:
+        scope_id = scope_ids.get(scope_name)
+        if scope_id is None:
+            raise RuntimeError(f"Unknown default client scope {scope_name}")
+        encoded = urllib.parse.quote(scope_id, safe="")
+        request("DELETE", f"{client_url}/optional-client-scopes/{encoded}", token, expected=(204, 404))
+        request("PUT", f"{client_url}/default-client-scopes/{encoded}", token, expected=(204, 409))
+    for scope_name in optional_scopes:
+        scope_id = scope_ids.get(scope_name)
+        if scope_id is None:
+            raise RuntimeError(f"Unknown optional client scope {scope_name}")
+        encoded = urllib.parse.quote(scope_id, safe="")
+        request("DELETE", f"{client_url}/default-client-scopes/{encoded}", token, expected=(204, 404))
+        request("PUT", f"{client_url}/optional-client-scopes/{encoded}", token, expected=(204, 409))
+
+
+def ensure_offline_access_roles(request, realm_path: str, token: str, usernames: list[str]) -> None:
+    if not usernames:
+        return
+    offline_role = request("GET", f"{realm_path}/roles/offline_access", token, expected=(200, 404))
+    if offline_role is None:
+        raise RuntimeError(f"Keycloak realm {realm_path} is missing built-in offline_access role")
+    for username in usernames:
+        query = urllib.parse.urlencode({"username": username, "exact": "true"})
+        for user in request("GET", f"{realm_path}/users?{query}", token):
+            encoded_uid = urllib.parse.quote(user["id"], safe="")
+            assigned = request("GET", f"{realm_path}/users/{encoded_uid}/role-mappings/realm", token)
+            if not any(role.get("name") == "offline_access" for role in assigned):
+                request(
+                    "POST",
+                    f"{realm_path}/users/{encoded_uid}/role-mappings/realm",
+                    token,
+                    [{"id": offline_role["id"], "name": offline_role["name"]}],
+                    expected=(204,),
+                )
+
+
+def retire_legacy_master_mcp(request, token: str, retire_config: dict) -> None:
+    """Remove legacy master-realm agents-shell OAuth artifacts once MCP auth lives in platform."""
+    if not retire_config:
+        return
+    master_path = f"/admin/realms/{MASTER_REALM_NAME}"
+
+    policy_names = set(retire_config.get("clientPolicies", []))
+    if policy_names:
+        policies_path = f"{master_path}/client-policies/policies"
+        existing_policies = request("GET", policies_path, token) or {}
+        current_policies = existing_policies.get("policies", [])
+        filtered_policies = [p for p in current_policies if p.get("name") not in policy_names]
+        if len(filtered_policies) != len(current_policies):
+            request("PUT", policies_path, token, {"policies": filtered_policies}, expected=(204,))
+
+    profile_names = set(retire_config.get("clientProfiles", []))
+    if profile_names:
+        profiles_path = f"{master_path}/client-policies/profiles"
+        existing_profiles = request("GET", profiles_path, token) or {}
+        current_profiles = existing_profiles.get("profiles", [])
+        filtered_profiles = [p for p in current_profiles if p.get("name") not in profile_names]
+        if len(filtered_profiles) != len(current_profiles):
+            request("PUT", profiles_path, token, {"profiles": filtered_profiles}, expected=(204,))
+
+    for client_id in retire_config.get("clients", []):
+        query = urllib.parse.urlencode({"clientId": client_id})
+        for client in request("GET", f"{master_path}/clients?{query}", token):
+            if client.get("clientId") == client_id:
+                encoded_id = urllib.parse.quote(client["id"], safe="")
+                request("DELETE", f"{master_path}/clients/{encoded_id}", token, expected=(204, 404))
+
+    scope_names = set(retire_config.get("scopes", []))
+    if scope_names:
+        scopes = request("GET", f"{master_path}/client-scopes", token)
+        for scope in scopes:
+            if scope.get("name") in scope_names:
+                encoded_id = urllib.parse.quote(scope["id"], safe="")
+                request("DELETE", f"{master_path}/default-optional-client-scopes/{encoded_id}", token, expected=(204, 404))
+                request("DELETE", f"{master_path}/default-default-client-scopes/{encoded_id}", token, expected=(204, 404))
+                request("DELETE", f"{master_path}/client-scopes/{encoded_id}", token, expected=(204, 404))
+
+    for username in retire_config.get("users", []):
+        query = urllib.parse.urlencode({"username": username, "exact": "true"})
+        for user in request("GET", f"{master_path}/users?{query}", token):
+            if user.get("username") == username:
+                encoded_uid = urllib.parse.quote(user["id"], safe="")
+                request("DELETE", f"{master_path}/users/{encoded_uid}", token, expected=(204, 404))
 
 
 def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
@@ -685,7 +940,7 @@ def bootstrap() -> None:
                 status = response.status
                 payload = response.read(2_097_153)
         except urllib.error.HTTPError as error:
-            if error.code == 404 and 404 in expected:
+            if error.code in expected:
                 return None
             # Responses can contain credentials or identity data. Never print raw payloads.
             raise RuntimeError(
@@ -939,7 +1194,12 @@ def bootstrap() -> None:
                     expected=(204,),
                 )
 
-    # Reconcile all OIDC clients, secrets, and groups/roles protocol mappers.
+    # Reconcile MCP resource scopes, audience mappers, and realm-wide CIMD policy.
+    mcp_config = config.get("mcp") or {}
+    scope_ids = reconcile_mcp_resources_and_cimd(request, realm_path, token, mcp_config)
+    ensure_offline_access_roles(request, realm_path, token, mcp_config.get("offlineAccessUsers", []))
+
+    # Reconcile all OIDC clients, secrets, scopes, and groups/roles protocol mappers.
     desired_mappers = build_protocol_mappers()
     for client_spec in config["clients"]:
         public_client = bool(client_spec.get("publicClient", False))
@@ -970,26 +1230,28 @@ def bootstrap() -> None:
                     f"Client secret reconciliation failed for {client_spec['clientId']}"
                 )
 
+        default_scopes = client_spec.get("defaultClientScopes")
+        optional_scopes = client_spec.get("optionalClientScopes")
+        if default_scopes is not None or optional_scopes is not None:
+            reconcile_client_scopes(
+                request,
+                client_url,
+                token,
+                scope_ids,
+                default_scopes or [],
+                optional_scopes or [],
+            )
+
         mapper_url = client_url + "/protocol-mappers/models"
-        existing_mappers = request("GET", mapper_url, token)
-        by_name = {m["name"]: m for m in existing_mappers}
         for wanted in desired_mappers:
-            if wanted["name"] in by_name:
-                current_mapper = dict(by_name[wanted["name"]])
-                current_mapper["protocol"] = wanted["protocol"]
-                current_mapper["protocolMapper"] = wanted["protocolMapper"]
-                current_mapper["consentRequired"] = wanted["consentRequired"]
-                current_mapper["config"] = wanted["config"]
-                mapper_id = urllib.parse.quote(current_mapper["id"], safe="")
-                request("PUT", mapper_url + f"/{mapper_id}", token, current_mapper, expected=(204,))
-            else:
-                request("POST", mapper_url, token, wanted, expected=(201,))
+            reconcile_protocol_mapper(request, mapper_url, token, wanted)
 
     reconcile_master_admin_broker(request, realm_path, token, desired_mappers, user_id)
+    retire_legacy_master_mcp(request, token, mcp_config.get("retireMaster") or {})
 
     print(
-        f"Reconciled Keycloak {REALM_NAME} realm, master admin SSO broker, WebAuthn/Passkey policies, "
-        f"user {PRIMARY_USER['username']}, and {len(config['clients'])} OIDC clients"
+        f"Reconciled Keycloak {REALM_NAME} realm, master admin SSO broker, MCP CIMD + RFC 8707 scopes, "
+        f"WebAuthn/Passkey policies, user {PRIMARY_USER['username']}, and {len(config['clients'])} OIDC clients"
     )
 
 

@@ -10,7 +10,6 @@ import { Effect, Result, Schema } from 'effect'
 
 import { sha256 } from '@/src/hash'
 import { IsoDateSchema } from '@/src/schemas'
-import { universe as macroUniverse } from '@/src/strategy/macro-etf-core/policy'
 import {
   BaselineSeries,
   CANONICAL_DEV_CUTOFF,
@@ -23,6 +22,7 @@ import {
   type CalendarRow,
   type DailyBarRow,
   type DevCubeInputDataset,
+  type IntradayBarRow,
 } from '@/tools/research/dev-cube/schema'
 import { computeDevBaselineReturns } from '@/tools/research/dev-cube/baselines'
 import { exportDevCube, prepareDevCubeExport } from '@/tools/research/dev-cube/write'
@@ -94,8 +94,8 @@ const fixtureDataset = (): DevCubeInputDataset => ({
     },
   ],
   baselineReturns: [
-    { date: '2023-12-28', B0: 0.0012, F4: 0.0005, O1: 0.0008 },
-    { date: '2023-12-29', B0: -0.0004, F4: -0.0011, O1: -0.0006 },
+    { date: '2023-12-28', B0: 0.0012 },
+    { date: '2023-12-29', B0: -0.0004 },
   ],
 })
 
@@ -168,7 +168,7 @@ test('fail-closed guard rejects any holdout row BEFORE creating or writing --out
       },
       {
         ...base,
-        baselineReturns: [...(base.baselineReturns ?? []), { date: '2024-01-02', B0: 0.001, F4: 0.002, O1: -0.001 }],
+        baselineReturns: [...(base.baselineReturns ?? []), { date: '2024-01-02', B0: 0.001 }],
       },
     ]
 
@@ -221,7 +221,7 @@ test('exports deterministic gzipped JSONL and CSV dev cubes with verified SHA-25
       expect(manifestA.excludedHoldoutStart).toBe(EXCLUDED_HOLDOUT_START)
       expect(manifestA.sourceCommit).toBe(sampleCommit)
       expect(manifestA.hasBaselines).toBe(true)
-      expect(manifestA.baselineSeries).toEqual([BaselineSeries.B0, BaselineSeries.F4, BaselineSeries.O1])
+      expect(manifestA.baselineSeries).toEqual([BaselineSeries.B0])
       expect(manifestA.symbols).toEqual(['QQQ', 'SPY'])
       expect(manifestA.rowCount).toBe(2 + 4 + 1 + 2)
       expect(manifestA.files.length).toBe(4)
@@ -357,10 +357,12 @@ test('records hasBaselines=false when absent and fails closed when requireBaseli
   }
 })
 
-const makeSyntheticFullUniverseDevSplit = (sessions: number, shockStart?: number) => {
+const makeSyntheticIntradayDevSplit = (sessions: number, shockStart?: number) => {
   const decodeIsoDate = Schema.decodeUnknownSync(IsoDateSchema)
   const calendar: CalendarRow[] = []
   const dailyBars: DailyBarRow[] = []
+  const intradayBars: IntradayBarRow[] = []
+  const symbols = ['QQQ', 'SMH'] as const
   const cur = new Date('2016-01-04T00:00:00Z')
   while (calendar.length < sessions) {
     const day = cur.getUTCDay()
@@ -371,39 +373,58 @@ const makeSyntheticFullUniverseDevSplit = (sessions: number, shockStart?: number
     cur.setUTCDate(cur.getUTCDate() + 1)
   }
 
-  const prices = new Map<string, number>(macroUniverse.map((sym, idx) => [sym, 50 + idx * 3]))
+  const prices = new Map<string, number>([
+    ['QQQ', 100],
+    ['SMH', 80],
+  ])
   for (const [t, session] of calendar.entries()) {
-    for (const [idx, symbol] of macroUniverse.entries()) {
+    for (const [idx, symbol] of symbols.entries()) {
       const prev = prices.get(symbol) ?? 100
-      const baseDrift = 0.0003 + ((idx % 7) - 3) * 0.00015
-      const wave = 0.004 * Math.sin((t + 1) * (0.11 + idx * 0.017))
-      const shock = shockStart !== undefined && t >= shockStart ? 0.03 * (idx % 2 === 0 ? 1 : -1) : 0
-      const open = Number((prev * (1 + 0.3 * wave)).toFixed(4))
-      const close = Number(Math.max(1, prev * (1 + baseDrift + wave + shock)).toFixed(4))
-      const high = Number((Math.max(open, close) * 1.003).toFixed(4))
-      const low = Number((Math.min(open, close) * 0.997).toFixed(4))
-      const vwap = Number(((open + close) / 2).toFixed(4))
-      prices.set(symbol, close)
+      const baseDrift = 0.0003 + idx * 0.0002
+      const shock = shockStart !== undefined && t >= shockStart ? 0.04 * (idx % 2 === 0 ? 1 : -1) : 0
+      const open = Number((prev * (1 + shock)).toFixed(4))
+      let slotPrice = open
+      for (let slot = 0; slot < 78; slot++) {
+        const move = (0.0015 + (slot === 10 && t % 2 === 0 ? 0.008 : 0)) * Math.sin((t + 1) * 0.3 + slot * 0.25 + idx)
+        const sOpen = slotPrice
+        const sClose = Number(Math.max(1, sOpen * (1 + move + baseDrift / 78)).toFixed(4))
+        const sHigh = Number((Math.max(sOpen, sClose) * 1.001).toFixed(4))
+        const sLow = Number((Math.min(sOpen, sClose) * 0.999).toFixed(4))
+        const sVwap = Number(((sOpen + sClose) / 2).toFixed(4))
+        intradayBars.push({
+          date: session.date,
+          symbol,
+          slot,
+          open: sOpen,
+          high: sHigh,
+          low: sLow,
+          close: sClose,
+          volume: 100_000,
+          vwap: sVwap,
+        })
+        slotPrice = sClose
+      }
+      prices.set(symbol, slotPrice)
       dailyBars.push({
         date: session.date,
         symbol,
         open,
-        high,
-        low,
-        close,
+        high: Number((Math.max(open, slotPrice) * 1.002).toFixed(4)),
+        low: Number((Math.min(open, slotPrice) * 0.998).toFixed(4)),
+        close: slotPrice,
         volume: 1_000_000,
-        vwap,
+        vwap: Number(((open + slotPrice) / 2).toFixed(4)),
       })
     }
   }
-  return { calendar, dailyBars }
+  return { calendar, dailyBars, intradayBars }
 }
 
-test('computeDevBaselineReturns derives causal F4 and O1 dev baselines strictly <= devCutoff', async () => {
+test('computeDevBaselineReturns derives causal B0 dev baselines strictly <= devCutoff', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'bayn-dev-cube-causal-base-'))
   try {
-    const baseData = makeSyntheticFullUniverseDevSplit(160)
-    const shockedData = makeSyntheticFullUniverseDevSplit(160, 130)
+    const baseData = makeSyntheticIntradayDevSplit(25)
+    const shockedData = makeSyntheticIntradayDevSplit(25, 18)
 
     const baseResult = computeDevBaselineReturns(baseData)
     const shockedResult = computeDevBaselineReturns(shockedData)
@@ -413,26 +434,22 @@ test('computeDevBaselineReturns derives causal F4 and O1 dev baselines strictly 
 
     const baseRows = baseResult.success
     const shockedRows = shockedResult.success
-    expect(baseRows.length).toBe(160)
+    expect(baseRows.length).toBe(25)
     expect(baseRows.every((row) => row.date <= CANONICAL_DEV_CUTOFF)).toBe(true)
-    // Daily-only frames produce causal F4 and O1 without fabricating intraday B0.
-    expect(baseRows.every((row) => row.B0 === undefined && Number.isFinite(row.F4) && Number.isFinite(row.O1))).toBe(
-      true,
-    )
-    // Verify strict causality: future shocks from day 130 onward do not alter prior baseline returns.
-    expect(baseRows.slice(0, 130)).toEqual(shockedRows.slice(0, 130))
-    expect(baseRows.slice(130)).not.toEqual(shockedRows.slice(130))
+    expect(baseRows.slice(14).every((row) => typeof row.B0 === 'number' && Number.isFinite(row.B0))).toBe(true)
+    // Verify strict causality: future shocks from day 18 onward do not alter prior baseline returns.
+    expect(baseRows.slice(0, 18)).toEqual(shockedRows.slice(0, 18))
 
-    // Export cube with computed baselines and verify MANIFEST.json metadata & file contents.
+    const populated = baseRows.filter((row) => row.B0 !== undefined)
     const outDir = join(scratch, 'cube')
     const manifest = await Effect.runPromise(
       exportDevCube(
-        { ...baseData, baselineReturns: baseRows },
+        { ...baseData, baselineReturns: populated },
         { outDir, sourceCommit: sampleCommit, requireBaselines: true },
       ),
     )
     expect(manifest.hasBaselines).toBe(true)
-    expect(manifest.baselineSeries).toEqual([BaselineSeries.F4, BaselineSeries.O1])
+    expect(manifest.baselineSeries).toEqual([BaselineSeries.B0])
     const baselineFile = manifest.files.find((f) => f.kind === 'baseline_returns')
     expect(baselineFile).toBeDefined()
     if (baselineFile !== undefined) {
@@ -440,7 +457,7 @@ test('computeDevBaselineReturns derives causal F4 and O1 dev baselines strictly 
         .toString('utf8')
         .trim()
       const firstRow = JSON.parse(text.split('\n')[0] ?? '{}') as Record<string, unknown>
-      expect(Object.keys(firstRow)).toEqual(['date', 'F4', 'O1'])
+      expect(Object.keys(firstRow)).toEqual(['date', 'B0'])
     }
   } finally {
     await rm(scratch, { recursive: true, force: true })

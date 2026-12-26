@@ -7,6 +7,7 @@ import { ceilDiv, ensureUnsigned, fail, scaledNumber, type ExecutionResult } fro
 import { quantityScale } from '../../quantity'
 import { BPS, MICROS } from './model'
 import { IsoDateSchema, UtcInstantSchema } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 
 export interface FeeInput {
   readonly symbol: string
@@ -33,7 +34,6 @@ const roundedFee = (numerator: bigint, denominator: bigint, increment: bigint): 
         Result.map((quotient) => quotient * increment),
       )
 
-const feeDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 const isIsoDate = Schema.is(IsoDateSchema)
 const isUtcInstant = Schema.is(UtcInstantSchema)
 
@@ -44,7 +44,7 @@ export const equityFeeScheduleAt = (
   if (model.fees.scheduleVersion === 'alpaca-brokerage-2026-07-01') return Result.succeed(model.fees)
   const parsed = Date.parse(at)
   if (!isIsoDate(at) && !isUtcInstant(at)) return fail({ _tag: 'UnsupportedEquityFeeDate', at })
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(at) ? at : feeDate.format(parsed)
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(at) ? at : newYorkDateFromEpochMillis(parsed)
   // SEC 34-94644, SEC 34-96724 and FINRA SR-FINRA-2020-032. Industry-member CAT billing began in 2024.
   if (date >= '2023-01-01' && date < '2024-01-01')
     return Result.succeed({

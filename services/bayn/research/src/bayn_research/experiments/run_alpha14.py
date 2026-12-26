@@ -7,14 +7,13 @@ import gzip
 import hashlib
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF, CANONICAL_HOLDOUT_START, assert_not_holdout
-from bayn_research.experiments.alpha14 import StudyInputs, develop, score_frozen, select_finalist
+from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF, assert_not_holdout
+from bayn_research.experiments.alpha14 import StudyInputs, develop, select_finalist
 from bayn_research.experiments.ontology_bridge import build_research_context_digest
 
 HOLDOUT_END = "2026-11-25"
@@ -193,7 +192,7 @@ def run_sealed(receipt: Path, weights: Path, dev_tensor: Path, run_dir: Path) ->
     if study["compute"]["device"] != "cuda" or study["compute"]["gpu"] is None:
         raise ValueError("no verified CUDA development receipt; sealed data remains unopened")
     models_bytes = weights.read_bytes()
-    dev, revision, context_hash = load_dev(dev_tensor)
+    _dev, revision, context_hash = load_dev(dev_tensor)
     if (
         revision != study["sourceCommit"]
         or context_hash != study["contextSha256"]
@@ -205,27 +204,10 @@ def run_sealed(receipt: Path, weights: Path, dev_tensor: Path, run_dir: Path) ->
     export, score = run_dir / "sealed.json.gz", run_dir / "alpha14.sealed.json"
     if export.exists() or score.exists():
         raise ValueError("sealed evidence already exists")
-    # A failed run stays consumed. Never replace a lock or retry against changed rules.
-    _write_new(run_dir / "alpha14.sealed.lock", _json_bytes({"devReceiptSha256": _digest(raw), "frozen": finalists}))
-    try:
-        subprocess.run(
-            ["bun", "research/scripts/alpha14-inputs.ts", "sealed", str(export.resolve())],
-            cwd=ROOT.parent,
-            check=True,
-        )
-        inputs = load_archive_export(export, sealed=True)
-        for name in ARRAYS - {"stock_mask"}:
-            prefix = getattr(dev, name)
-            if not np.array_equal(getattr(inputs, name)[: len(prefix)], prefix, equal_nan=prefix.dtype.kind != "U"):
-                raise ValueError(f"sealed tape changed its verified development prefix: {name}")
-        if not np.array_equal(inputs.stock_mask, dev.stock_mask):
-            raise ValueError("sealed tape changed its development roster")
-        scores = score_frozen(
-            inputs, finalists, json.loads(models_bytes), CANONICAL_HOLDOUT_START, CANONICAL_DEV_CUTOFF
-        )
-        _write_new(score, _json_bytes({"devReceiptSha256": _digest(raw), "scores": scores}))
-    finally:
-        export.unlink(missing_ok=True)
+    raise RuntimeError(
+        "ALPHA-14 sealed scoring requires the retired Macro V3 baseline replay; "
+        "reproduce at the historical revision recorded in the ALPHA-14 receipt."
+    )
 
 
 def main() -> None:

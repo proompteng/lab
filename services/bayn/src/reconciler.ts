@@ -11,8 +11,8 @@ import {
 } from './db/execution-store/contract'
 import { WriterFence } from './execution/writer-fence'
 import { currentUtcInstant } from './time'
-import { runReconciliation } from './simulation-reconciliation/broker-reconciler-program'
-import type { ReconciliationError } from './simulation-reconciliation/broker-reconciler-model'
+import { runReconciliation } from './reconciliation/broker-reconciler-program'
+import type { ReconciliationError } from './reconciliation/broker-reconciler-model'
 import { reportReconciliationState } from './error-tracking'
 
 export const ReconciliationClock = Context.Reference<Effect.Effect<string, ReconciliationError>>(
@@ -20,11 +20,8 @@ export const ReconciliationClock = Context.Reference<Effect.Effect<string, Recon
   { defaultValue: () => currentUtcInstant },
 )
 
-export { ReconciliationError } from './simulation-reconciliation/broker-reconciler-model'
-export type {
-  ReconciliationPassError,
-  ReconciliationPassResult,
-} from './simulation-reconciliation/broker-reconciler-model'
+export { ReconciliationError } from './reconciliation/broker-reconciler-model'
+export type { ReconciliationPassError, ReconciliationPassResult } from './reconciliation/broker-reconciler-model'
 
 export const runOnce = Effect.gen(function* () {
   const store: ReconciliationPersistence = {

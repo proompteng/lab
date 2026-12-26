@@ -16,6 +16,7 @@ import { canonicalHashV1Result, sha256 } from '../../hash'
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol } from '../../strategy'
 import { makeStrategyProtocolHashResult } from '../../contracts'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
+import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const broker = (accountId: string) =>
@@ -37,8 +38,7 @@ integration('Configured broker account against migrated PostgreSQL', () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* PgMigrator.run({ loader: migrationLoader, table: 'schema_migrations' })
 
         const from = broker('departing-paper')

@@ -60,6 +60,7 @@ describe('Bayn cycle operations alert contract', () => {
       'BaynExecutionWorkerUnavailable',
       'BaynExecutionWorkerReplicaTargetMissed',
       'BaynExecutionControllerOverdue',
+      'BaynPremarketReplayMissing',
       'BaynExecutionWindowUnready',
       'BaynInputWindowUnavailable',
       'BaynExecutionDecisionLagging',
@@ -77,6 +78,7 @@ describe('Bayn cycle operations alert contract', () => {
         .filter(
           (rule) =>
             ![
+              'BaynPremarketReplayMissing',
               'BaynInputWindowUnavailable',
               'BaynBrokerSourceProjectionFallbackHigh',
               'BaynBrokerSourceProjectionLatencyHigh',
@@ -232,6 +234,8 @@ describe('Bayn cycle operations alert contract', () => {
       /source_labels = \["__meta_kubernetes_pod_container_name"\]\s+regex\s+=\s+"([^"]+)"/s.exec(alloy)?.[1]
     if (baynContainerKeepRule === undefined) throw new Error('Bayn container log keep rule is missing')
     const retainedBaynContainer = new RegExp(`^(?:${baynContainerKeepRule})$`)
+    const rehearsal = YAML.parse(readRepoFile('argocd/applications/bayn/jev-rehearsal.yaml'))
+    expect(rehearsal.spec.jobTemplate.spec.template.spec.containers[0].name).toMatch(retainedBaynContainer)
     expect(
       ['bayn', 'execution-controller', 'activate', 'postgres', 'vllm', 'provision-model'].filter((container) =>
         retainedBaynContainer.test(container),

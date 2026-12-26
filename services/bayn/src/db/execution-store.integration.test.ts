@@ -74,8 +74,8 @@ import {
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import type { Observed, StableBrokerSnapshot } from '../simulation-reconciliation/broker-reconciler-model'
-import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-reconciler-model'
+import { persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,
@@ -101,6 +101,7 @@ import {
   readFeeAccruals,
   postFeeAccruals,
 } from './fee-accruals'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -2326,12 +2327,9 @@ describePostgres('PostgreSQL execution persistence', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         if (historical || overreleased) {
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < (overreleased ? 106 : 105)))),
-            table: 'schema_migrations',
-          }).pipe(Effect.provide(NodeServices.layer))
+          yield* resetAndMigratePostgresSchemaWhere((id) => id < (overreleased ? 106 : 105)).pipe(
+            Effect.provide(NodeServices.layer),
+          )
           // Retain the historical fee migration while using the current cash and account writers.
           yield* sql.withTransaction(cashSettlementMigration)
           yield* sql`ALTER TABLE account_snapshots

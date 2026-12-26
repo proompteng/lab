@@ -6,23 +6,25 @@ NetworkPolicy enforcement probe. Hermes and OpenClaw must never use the Discord 
 
 ## Release and supply chain
 
-- Hermes Agent release: `v2026.9.24` (Hermes `0.21.5`), upstream commit
-  `f97608f178d1ffeca59860195ab7da295f7c8e5f`.
-- Upstream multi-architecture index: `sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7`.
-- Upstream amd64 manifest: `sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283`.
-- Upstream amd64 SLSA provenance manifest: `sha256:c9d52f53bd421aedcd1bc78acbaa2e1c60580d259259e9ee5bd6713a2acb094c`.
-  Its subject is the exact amd64 manifest and its BuildKit provenance records GitHub Actions run `35985600604` and source
-  revision `f97608f178d1ffeca59860195ab7da295f7c8e5f`.
-- Mirrored amd64 manifest: `registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283`.
+- Hermes Agent release: `v1.0.6` (Hermes `1.0.6`), upstream commit
+  `bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`.
+- Upstream multi-architecture index: `sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b`.
+- Upstream amd64 manifest: `sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80`.
+- Upstream arm64 manifest: `sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba`.
+- Upstream amd64 embedded provenance layer: `sha256:335f3a2a65fa826aa340cfe1ad023898c2a2a902a8de2cffefd0cbf365236a66`.
+  Its `/etc/hermes/image-provenance.json` and `/opt/hermes/install-stamp.json` record CI build `baseVersion` `1.0.6`,
+  `dirty: false`, and source revision `bfc3c81caa2837c53baa6930c3c9a458b1c0acc0` (upstream `v1.0.x` images no longer publish
+  a Docker Hub SLSA attestation manifest).
+- Mirrored amd64 manifest: `registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80`.
 - Squid egress proxy: `docker.io/ubuntu/squid:6.6-24.04_edge` pinned by digest in `egress-proxy.yaml`.
 - Lab toolchain: the dedicated multi-architecture Nix OCI image is pinned by index digest in the Kargo-managed StatefulSet reference;
   it is restricted to Node `24.11.1`, Bun/Bunx `1.4.2`, Go `1.25.5`, Helm `3.19.1`, Kustomize `5.8.0`, kubeconform `0.7.0`,
   ShellCheck `0.11.0`, jq `1.8.1`, and yq `4.49.2`.
 
 The pinned upstream release is mirrored by the dispatchable `hermes-agent-mirror` workflow. That workflow runs only from
-`main`, verifies the complete upstream index, amd64/arm64 platforms, attached SLSA manifest, matching amd64 subject, and
-the fetched in-toto predicate/source revision before copying the immutable index to
-`registry.ide-newton.ts.net/lab/hermes-agent:v2026.9.24-amd64`. The toolchain workflow waits for the private immutable agent manifest before publishing a
+`main`, verifies the complete upstream index, amd64/arm64 platform digests, and the embedded amd64 provenance layer
+(`/etc/hermes/image-provenance.json` and `/opt/hermes/install-stamp.json`) before copying the immutable index to
+`registry.ide-newton.ts.net/lab/hermes-agent:v1.0.6-amd64`. The toolchain workflow waits for the private immutable agent manifest before publishing a
 Kargo-eligible image. The workflow never writes a Kargo tag or the Kargo-managed toolchain digest.
 
 All runtime image references are immutable digests. Relevant merges to `main` build the Hermes toolchain image. After
@@ -67,7 +69,7 @@ validating a rollout.
   `83d5c2ccad5498f58bf6368acb1ab32588cf43ab3a4b1c301bf36328b1c8bd60`, caches the verified archive, and recreates the
   `tuslagch` Git identity, GitHub CLI authentication, and `gh auth git-credential` helper on every start. Bootstrap fails
   closed unless `gh api user` returns `tuslagch` and repository permission is `ADMIN`.
-- The gateway process keeps the upstream `/usr/local/bin/node` `v26.5.1` ahead of the Lab toolchain so Hermes runs with its
+- The gateway process keeps the upstream `/usr/local/bin/node` `v26.12.1` ahead of the Lab toolchain so Hermes runs with its
   release-pinned Node major. The immutable `/etc/profile.d/hermes-tools.sh` deliberately restores `/opt/tools`,
   `/opt/lab-toolchain/bin`, and the pinned Hermes paths after Debian's login profile resets `PATH`; Hermes explicitly
   sources it while capturing each terminal session, so model-authored terminals retain repository-pinned Node `24.11.1`
@@ -76,7 +78,7 @@ validating a rollout.
 - The API is available through the cluster-local Service and the private tailnet URL
   `https://hermes.ide-newton.ts.net`; both require bearer authentication for model requests and detailed health.
 - Native Exa-backed `web_search` and `web_extract` are enabled for CLI, authenticated API, and Discord sessions. The
-  native web tools are the sole Exa integration. The toolchain OCI image carries `exa-py` `2.10.2` from a
+  native web tools are the sole Exa integration. The toolchain OCI image carries `exa-py` `2.26.0` from a
   SHA-256-pinned wheel. A read-only `/opt/lab-toolchain/python` mount and `PYTHONPATH` supply it to bootstrap, gateway,
   and dashboard. Bootstrap verifies its import and version; runtime lazy package installation remains disabled. Session search and skills are available on all three surfaces. The
   bundled `security-guidance` plugin warns about risky file writes. Delegation, agent scheduling, Kanban dispatch, custom

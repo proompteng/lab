@@ -1,5 +1,7 @@
 import { Schema } from 'effect'
 
+import { InstrumentSymbolSchema } from './instruments'
+
 export const strictParseOptions = { onExcessProperty: 'error' } as const
 
 const daysInMonth = (year: number, month: number): number => {
@@ -136,7 +138,7 @@ export const ImageRepositorySchema = Schema.String.check(Schema.isPattern(/^[a-z
 export const SourceRevisionSchema = Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/))
 export const GitSourceRevisionSchema = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/))
 export const UniverseIdSchema = Schema.Literal('cross-asset-taa-v1')
-export { InstrumentSymbolSchema as SymbolSchema } from './instruments'
+export { InstrumentSymbolSchema as SymbolSchema }
 // The upstream Signal row contract historically accepts one fewer trailing character than Bayn's domain contract.
 export const SignalRowSymbolSchema = Schema.String.check(Schema.isPattern(/^[A-Z][A-Z0-9.-]{0,14}$/))
 export const PositiveIntegerSchema = Schema.Int.check(Schema.isGreaterThan(0))
@@ -148,3 +150,53 @@ export const DigitsSchema = Schema.String.check(Schema.isPattern(/^\d+$/))
 export const UnsignedMicrosSchema = Schema.String.check(Schema.isPattern(/^(?:0|[1-9][0-9]*)$/))
 export const PositiveMicrosSchema = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
 export const SignedMicrosSchema = Schema.String.check(Schema.isPattern(/^-?\d+$/))
+
+const CanonicalSignedIntegerSchema = Schema.String.check(Schema.isPattern(/^(?:0|-?[1-9][0-9]*)$/))
+
+/**
+ * Opt-in branded domain primitives built with Effect v4 `Schema.brand(...)`.
+ * Existing unbranded string schemas (including `IsoDate`) stay compatible with
+ * existing contracts and fixtures; domain boundaries can adopt these nominal
+ * types incrementally via their decoders and guards.
+ */
+export const SymbolIdSchema = InstrumentSymbolSchema.pipe(Schema.brand('SymbolId'))
+export type SymbolId = typeof SymbolIdSchema.Type
+
+export const AccountIdSchema = StrictNonEmptyStringSchema.pipe(Schema.brand('AccountId'))
+export type AccountId = typeof AccountIdSchema.Type
+
+export const CycleIdSchema = Sha256Schema.pipe(Schema.brand('CycleId'))
+export type CycleId = typeof CycleIdSchema.Type
+
+export const Sha256HexSchema = Sha256Schema.pipe(Schema.brand('Sha256Hex'))
+export type Sha256Hex = typeof Sha256HexSchema.Type
+
+export const UtcInstantBrandSchema = UtcInstantSchema.pipe(Schema.brand('UtcInstant'))
+export type UtcInstant = typeof UtcInstantBrandSchema.Type
+
+export const IsoDateBrandSchema = IsoDateSchema.pipe(Schema.brand('IsoDate'))
+export type IsoDateBrand = typeof IsoDateBrandSchema.Type
+
+export const MicrosStringSchema = CanonicalSignedIntegerSchema.pipe(Schema.brand('MicrosString'))
+export type MicrosString = typeof MicrosStringSchema.Type
+
+export const AtomsStringSchema = CanonicalSignedIntegerSchema.pipe(Schema.brand('AtomsString'))
+export type AtomsString = typeof AtomsStringSchema.Type
+
+export const decodeSymbolId = Schema.decodeUnknownResult(SymbolIdSchema, strictParseOptions)
+export const decodeAccountId = Schema.decodeUnknownResult(AccountIdSchema, strictParseOptions)
+export const decodeCycleId = Schema.decodeUnknownResult(CycleIdSchema, strictParseOptions)
+export const decodeSha256Hex = Schema.decodeUnknownResult(Sha256HexSchema, strictParseOptions)
+export const decodeUtcInstant = Schema.decodeUnknownResult(UtcInstantBrandSchema, strictParseOptions)
+export const decodeIsoDateBrand = Schema.decodeUnknownResult(IsoDateBrandSchema, strictParseOptions)
+export const decodeMicrosString = Schema.decodeUnknownResult(MicrosStringSchema, strictParseOptions)
+export const decodeAtomsString = Schema.decodeUnknownResult(AtomsStringSchema, strictParseOptions)
+
+export const isSymbolId = Schema.is(SymbolIdSchema)
+export const isAccountId = Schema.is(AccountIdSchema)
+export const isCycleId = Schema.is(CycleIdSchema)
+export const isSha256Hex = Schema.is(Sha256HexSchema)
+export const isUtcInstantBrand = Schema.is(UtcInstantBrandSchema)
+export const isIsoDateBrand = Schema.is(IsoDateBrandSchema)
+export const isMicrosString = Schema.is(MicrosStringSchema)
+export const isAtomsString = Schema.is(AtomsStringSchema)

@@ -34,8 +34,6 @@ export enum CubeFileKind {
 
 export enum BaselineSeries {
   B0 = 'B0',
-  F4 = 'F4',
-  O1 = 'O1',
 }
 
 export enum CubeExportErrorReason {
@@ -91,8 +89,6 @@ const IntradayBarRowSchema = Schema.Struct({
 const BaselineReturnRowSchema = Schema.Struct({
   date: IsoDateSchema,
   B0: Schema.optionalKey(Schema.Finite),
-  F4: Schema.optionalKey(Schema.Finite),
-  O1: Schema.optionalKey(Schema.Finite),
 })
 
 const CalendarRowSchema = Schema.Struct({

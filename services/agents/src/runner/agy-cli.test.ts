@@ -3306,5 +3306,117 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-c
       expect((await readFile(invocationsPath2, 'utf8')).trim().split('\n')).toHaveLength(2)
       expect((await store2.load(fence2))?.checkpoint.status).toBe('completed')
     })
+
+    it('continues steering turn 2 cleanly after turn 1 exits 0/SUCCESS even if transcript retains a stale RUNNING background tool', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-continuity-steer-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const home = join(dir, 'home')
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const invocationsPath = join(dir, 'invocations.jsonl')
+      const fakeAgyPath = join(dir, 'fake-agy-continuity-steer')
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Open PR and wait' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { appendFileSync, readFileSync } from 'node:fs'
+const countPath = ${JSON.stringify(invocationsPath)}
+appendFileSync(countPath, '1\\n')
+const n = readFileSync(countPath, 'utf8').trim().split('\\n').length
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-continuity' }))
+if (n === 1) {
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-continuity',
+      step_index: 458,
+      step_type: 'tool',
+      state: 'ACTIVE',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'gh pr checks' } },
+    },
+  }))
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-continuity',
+      step_index: 458,
+      step_type: 'tool',
+      state: 'DONE',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', exit_code: 0, output: 'ok' },
+    },
+  }))
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-continuity', status: 'SUCCESS', response: 'Opened PR' } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-continuity', status: 'SUCCESS', response: 'Applied steer' } }))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+      const store = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-continuity', workspaceUid: 'ws-continuity', attemptGeneration: 1 }
+      const directiveId = '00000000-0000-4000-8000-000000000578'
+      const queue = [
+        {
+          id: directiveId,
+          seq: 1,
+          mode: 'steer' as const,
+          message: 'Follow up on bootstrap retries',
+          sender: 'oidc:greg',
+          createdAt: new Date().toISOString(),
+          status: 'queued' as const,
+        },
+      ]
+      let prePollDone = false
+      const exitCode = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        },
+        { binaryPath: fakeAgyPath, model: 'gemini-4-neon', adcAuth: false },
+        {
+          recovery: { checkpointStore: store, fence },
+          inspectNativeSession: async ({ conversationId }) => ({
+            provider: 'agy-cli',
+            available: true,
+            conversationId,
+            sessionExists: true,
+            threadStatus: 'active',
+            waitingOnApproval: false,
+            waitingOnUserInput: false,
+            lastTurn: {
+              status: 'in_progress',
+              hasAssistantResponse: false,
+              toolCalls: [
+                { toolCallId: 'step-458', toolName: 'run_command', kind: 'commandExecution', status: 'in_progress' },
+              ],
+            },
+            unresolvedToolCallIds: ['step-458'],
+            observedOperationCorrelationIds: [],
+          }),
+          steeringPollIntervalMs: 5000,
+          steeringTransport: {
+            list: async (after) => {
+              if (!prePollDone) {
+                prePollDone = true
+                return []
+              }
+              return queue.filter((d) => d.seq > after)
+            },
+            ack: async (id, ack) => Object.assign(queue.find((d) => d.id === id)!, ack),
+          },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: home },
+        },
+      )
+      expect(exitCode).toBe(0)
+      expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(2)
+      expect(queue[0]).toMatchObject({ status: 'applied' })
+      expect((await store.load(fence))?.checkpoint.status).toBe('completed')
+    })
   })
 })

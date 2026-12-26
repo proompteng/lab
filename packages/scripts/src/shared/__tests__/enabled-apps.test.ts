@@ -481,7 +481,7 @@ describe('enabled app inventory', () => {
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
     expect(argoCdReadme).toContain('first normal Kargo promotion')
     expect(argoCdKustomization).not.toContain('argocd-image-updater')
-    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:1.2.5')
+    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:v2.0.1')
     expect(argoCdApplicationSetCrdOverlay).toContain(
       'argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false',
     )
@@ -524,10 +524,10 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the enabled service image upgrade wave', () => {
-    expect(featureFlagsKustomization).toContain('version: 2.14.2')
-    expect(featureFlagsKustomization).toContain('newTag: v2.14.2')
+    expect(featureFlagsKustomization).toContain('version: 2.14.3')
+    expect(featureFlagsKustomization).toContain('newTag: v2.14.3')
     expect(featureFlagsKustomization).toContain(
-      'digest: sha256:121830e237c3a0d2b875f73905944d6ff301fdd7881c5abdec5f24f5549537e8',
+      'digest: sha256:bb5979c890d57695423d794cf62947173c087408827baf839f3c9ad7804ede56',
     )
     expect(cloudflaredDeployment).toContain(
       'cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254',
@@ -561,14 +561,14 @@ describe('enabled app inventory', () => {
 
   it('pins the Temporal upgrade wave to immutable multi-architecture images', () => {
     expect(temporalKustomization.helmCharts?.find((chart) => chart.name === 'temporal')).toMatchObject({
-      version: '1.9.0',
+      version: '1.10.0',
     })
     expect(temporalKustomization.images).toEqual([
       {
         name: 'temporal-worker-runtime',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.3',
-        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
+        newTag: '1.33.0',
+        digest: 'sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518',
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
@@ -578,20 +578,20 @@ describe('enabled app inventory', () => {
       {
         name: 'mirror.gcr.io/temporalio/server',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.3',
-        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
+        newTag: '1.33.0',
+        digest: 'sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518',
       },
       {
         name: 'mirror.gcr.io/temporalio/admin-tools',
         newName: 'mirror.gcr.io/temporalio/admin-tools',
-        newTag: '1.32.3',
-        digest: 'sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5',
+        newTag: '1.33.0',
+        digest: 'sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f',
       },
       {
         name: 'mirror.gcr.io/temporalio/ui',
         newName: 'mirror.gcr.io/temporalio/ui',
-        newTag: '2.60.1',
-        digest: 'sha256:f062bec6eee6cda24a485ebeb36ae89f0927370f92b4c9df84b3c15be9fc338e',
+        newTag: '2.61.0',
+        digest: 'sha256:182cf87609221e4629beb63e81642c04933b4527681f2ac0a669188e4cd2901a',
       },
     ])
   })
@@ -658,26 +658,26 @@ describe('enabled app inventory', () => {
     const vllm = flamingoDeployment.spec?.template?.spec?.containers?.find((container) => container.name === 'vllm')
 
     expect(vllm?.image).toBe(
-      'vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1',
+      'vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56',
     )
   })
 
   it('pins Keycloak to the immutable multi-architecture security release', () => {
     expect(keycloakManifest).toContain(
-      'quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3',
+      'quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165',
     )
   })
 
   it('pins Coder to the immutable multi-architecture stable release', () => {
     expect(coderChart).toMatchObject({
-      appVersion: '2.39.5',
-      version: '2.39.5',
+      appVersion: '2.40.2',
+      version: '2.40.2',
     })
-    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.39.5')
+    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.40.2')
     expect(coderValues.coder?.coder).toMatchObject({
       replicaCount: 1,
       image: {
-        tag: 'v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d',
+        tag: 'v2.40.2@sha256:16a783a01a206a836e1fce306786b49f54c75b772aeb0fe98cc95853d033fdb5',
       },
     })
   })
@@ -864,7 +864,7 @@ describe('enabled app inventory', () => {
       class: 'vendor-manifest',
       hasHelmChart: false,
       repoImages: [
-        'registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283',
+        'registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80',
       ],
     })
     expect(entry('hermes').deferredReason).toContain('NousResearch/hermes-agent')

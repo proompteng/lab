@@ -41,7 +41,7 @@ const entry = (id: string, side: OrderSide, qty: number): AuditEntry => ({
   id,
   side,
   symbol: 'AAPL',
-  sleeve: 'JEV_V49',
+  sleeve: 'JEV_V50',
   quantityAtoms: String(qty * 1e9),
   signalMicros: null,
   referenceMicros: null,
@@ -116,6 +116,20 @@ test('uses verified flat-to-flat ownership, both partial exits and fees without 
   expect(measureReentries('paper', session, episodes, { ...clocks, nextOpen: null })).toBeNull()
   expect(measureReentries('paper', session, episodes, { ...clocks, strategyProtocol: null })).toBeNull()
   expect(measureReentries('paper', session, episodes, { ...clocks, available: new Map() })).toBeNull()
+})
+test('uses a new v50 reentry track and rejects v49 observations and protocol bindings', () => {
+  expect(reentryPolicy.sleeve).toBe('JEV_V50')
+  expect(reentryPolicy.strategyProtocol).toBe('3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a')
+  const previous = '25b8842766f47968a77b9780804f9510c7c7ff6d68fde885d990a862806897cd'
+  expect(measureReentries('paper', session, episodes, { ...clocks, strategyProtocol: previous })).toBeNull()
+  expect(
+    measureReentries(
+      'paper',
+      { ...session, entries: entries.map((entry) => ({ ...entry, sleeve: 'JEV_V49' })) },
+      episodes,
+      clocks,
+    ),
+  ).toBeNull()
 })
 test('a receipt at or after the decision cannot supply the label even when the fill itself is earlier', () => {
   for (const recorded of [at(6), at(7)]) {
