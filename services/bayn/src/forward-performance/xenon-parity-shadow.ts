@@ -250,6 +250,7 @@ export interface XenonParityShadowReceipt {
   readonly contentHash: string
 }
 
+export const xenonV59CausalControlChallengerId = 'xenon-v59-jev-approved-causal-control' as const
 export const xenonV59WinnerHoldChallengerId = 'xenon-v59-jev-winner-hold-shadow' as const
 
 export interface XenonShadowChallengerReceipt {
@@ -259,6 +260,7 @@ export interface XenonShadowChallengerReceipt {
   readonly challengerId:
     | 'xenon-v2d-theoretical-parity'
     | 'xenon-v59-jev-approved-parity'
+    | 'xenon-v59-jev-approved-causal-control'
     | 'xenon-v59-jev-winner-hold-shadow'
   readonly strategyName: 'xenon-intraday-core'
   readonly protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
@@ -349,6 +351,8 @@ interface ActiveSimPosition {
   readonly stopPriceMicros: bigint
   readonly exitDeadlineMinute: number
   readonly winnerExtended: boolean
+  readonly pendingMaxHoldExit: boolean
+  readonly pendingExitBenchmarkMicros: bigint | null
 }
 
 interface PendingSimEntry {
@@ -644,6 +648,7 @@ interface TrajectoryParams {
   readonly rollingEntries: boolean
   readonly sessionDateForRegulatoryFees: string | null
   readonly admitEnterOrder?: (order: XenonPlannedEnterOrder, signalMinute: number) => AdmissionDecision
+  readonly causalNextOpenMaxHold?: boolean
   readonly winnerHoldExtension?: boolean
 }
 
@@ -680,8 +685,10 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     rollingEntries,
     sessionDateForRegulatoryFees,
     admitEnterOrder,
+    causalNextOpenMaxHold = false,
     winnerHoldExtension = false,
   } = params
+  const useCausalNextOpenMaxHold = causalNextOpenMaxHold || winnerHoldExtension
   const policy = defaultXenonIntradayCorePolicy
   const flattenMinute = input.totalMinutes - policy.hardFlatBeforeCloseMinutes
   const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
@@ -767,6 +774,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
           exitDeadlineMinute: Math.min(flattenMinute, pending.signalMinute + pending.order.maxHoldMinutes),
           winnerExtended: false,
+          pendingMaxHoldExit: false,
+          pendingExitBenchmarkMicros: null,
         })
       }
       pendingEntries.length = 0
@@ -779,6 +788,9 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const bar = barAt(symbol, m)
       if (bar === null) {
         coverageGaps.push(`MISSING_ACTIVE_BAR:${symbol}:m${m}`)
+        if (pos.pendingMaxHoldExit && m < flattenMinute) {
+          coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
+        }
         if (m >= flattenMinute) {
           const fallbackClose = lastKnownClose.get(symbol)
           if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
@@ -803,6 +815,30 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
       const isLong = pos.order.side === 'LONG'
       const stopMicros = pos.stopPriceMicros
+      if (pos.pendingMaxHoldExit) {
+        if (!finitePositive(bar.open)) {
+          coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
+          continue
+        }
+        // Only an opening gap can precede a scheduled next-open exit; never inspect bar.low/high/close.
+        const barOpenMicros = toMicros(bar.open)
+        const openingGapStopHit = isLong ? barOpenMicros <= stopMicros : barOpenMicros >= stopMicros
+        const exitBenchmark = openingGapStopHit ? stopMicros : (pos.pendingExitBenchmarkMicros ?? barOpenMicros)
+        const closed = closeSimPosition(
+          pos,
+          m,
+          barOpenMicros,
+          exitBenchmark,
+          openingGapStopHit ? 'STOP' : 'MAX_HOLD',
+          input.slippageBps,
+          feeBpsPerSide,
+          sessionDateForRegulatoryFees,
+        )
+        if (Result.isFailure(closed)) return Result.fail(closed.failure)
+        theoreticalLegs.push(closed.success)
+        openPositions.delete(symbol)
+        continue
+      }
       const barLowMicros = toMicros(bar.low)
       const barHighMicros = toMicros(bar.high)
       const stopHit = isLong ? barLowMicros <= stopMicros : barHighMicros >= stopMicros
@@ -848,20 +884,22 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         continue
       }
       if (m >= pos.exitDeadlineMinute) {
-        if (winnerHoldExtension && !pos.winnerExtended && isXenonDirectionalWinnerHoldTag(pos.order.tag)) {
-          // Decide on the prior completed bar close (t = m) so a non-extended MAX_HOLD exit at bar[m].close
-          // (t = m + 1) is always priced strictly after the decision and matches the control mark.
-          const decisionMinute = m - 1
-          const decisionBar = decisionMinute >= pos.entryMinute ? barAt(symbol, decisionMinute) : null
-          if (decisionBar === null || !finitePositive(decisionBar.close)) {
-            coverageGaps.push(`MISSING_WINNER_HOLD_DECISION_BAR:${symbol}:m${decisionMinute}`)
-          } else {
+        if (useCausalNextOpenMaxHold) {
+          if (!finitePositive(bar.close)) {
+            coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
+            if (winnerHoldExtension && !pos.winnerExtended && isXenonDirectionalWinnerHoldTag(pos.order.tag)) {
+              coverageGaps.push(`MISSING_WINNER_HOLD_DECISION_BAR:${symbol}:m${m}`)
+            }
+            continue
+          }
+          const closeMicros = toMicros(bar.close)
+          if (winnerHoldExtension && !pos.winnerExtended && isXenonDirectionalWinnerHoldTag(pos.order.tag)) {
             const decision = evaluateXenonWinnerHoldExtension({
               tag: pos.order.tag,
               side: pos.order.side,
               entryPriceMicros: pos.entryPriceMicros,
-              completedBarCloseMicros: toMicros(decisionBar.close),
-              currentMinute: decisionMinute,
+              completedBarCloseMicros: closeMicros,
+              currentMinute: m,
               flattenMinute,
               alreadyExtended: pos.winnerExtended,
             })
@@ -875,6 +913,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
               continue
             }
           }
+          // Causal exit: decide on completed bar[m].close, execute strictly on bar[m+1].open (opening-gap check only).
+          openPositions.set(symbol, {
+            ...pos,
+            pendingMaxHoldExit: true,
+            pendingExitBenchmarkMicros: closeMicros,
+          })
+          continue
         }
         if (!finitePositive(bar.close)) {
           coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
@@ -949,7 +994,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     for (const order of orders) {
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
-        if (active === undefined) continue
+        if (active === undefined || active.pendingMaxHoldExit) continue
         const nextBar = m + 1 < input.totalMinutes ? barAt(order.symbol, m + 1) : null
         const currBar = barAt(order.symbol, m)
         if (winnerHoldExtension && order.tag === 'P2_EXIT') {
@@ -1060,6 +1105,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         stopPriceMicros: order.bracketMicros.stopPriceMicros,
         exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
         winnerExtended: false,
+        pendingMaxHoldExit: false,
+        pendingExitBenchmarkMicros: null,
       })
     }
   }
@@ -1800,16 +1847,19 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
 
 export interface XenonV59WinnerHoldShadowResult {
   readonly challenger: XenonShadowChallengerReceipt
+  readonly matchedControlChallenger: XenonShadowChallengerReceipt
   readonly policyHash: string
   readonly extendedLegCount: number
   readonly legs: readonly XenonTheoreticalLeg[]
+  readonly matchedControlLegs: readonly XenonTheoreticalLeg[]
   readonly coverageGaps: readonly string[]
   readonly controlNetPnlMicros: string | null
   readonly candidateNetPnlMicros: string | null
   readonly netDeltaMicros: string | null
 }
 
-const buildWinnerHoldChallengerReceipt = (input: {
+const buildV59ShadowChallengerReceipt = (input: {
+  readonly challengerId: typeof xenonV59CausalControlChallengerId | typeof xenonV59WinnerHoldChallengerId
   readonly sessionDate: string
   readonly status: XenonShadowChallengerReceipt['status']
   readonly legs: readonly XenonTheoreticalLeg[]
@@ -1830,7 +1880,7 @@ const buildWinnerHoldChallengerReceipt = (input: {
     schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
-    challengerId: xenonV59WinnerHoldChallengerId,
+    challengerId: input.challengerId,
     strategyName: 'xenon-intraday-core' as const,
     protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
     sessionDate: input.sessionDate,
@@ -1853,10 +1903,52 @@ const buildWinnerHoldChallengerReceipt = (input: {
   }
   const hashed = canonicalHashV1Result(material)
   if (Result.isFailure(hashed)) {
-    return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 winner-hold challenger receipt' })
+    return Result.fail({ _tag: 'XenonParityError', message: `Failed to hash ${input.challengerId} challenger receipt` })
   }
   return Result.succeed({ ...material, contentHash: hashed.success })
 }
+
+const makeV59AdmitEnterOrder =
+  (
+    evaluationsByKey: ReadonlyMap<string, readonly TimedJevEvaluation[]>,
+    sim1CandidateKeys: ReadonlySet<string>,
+    flattenMinute: number,
+    consumedEvalIds: Set<string>,
+    gaps: string[],
+  ) =>
+  (order: XenonPlannedEnterOrder, signalMinute: number): AdmissionDecision => {
+    const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
+    const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
+    const terminal = matchJevEvaluations(
+      evaluationsByKey,
+      order.symbol,
+      order.side,
+      order.tag,
+      signalMinute,
+      consumedEvalIds,
+      gaps,
+    )
+    if (terminal === null) {
+      if (!isSim1Candidate) {
+        gaps.push(`GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`)
+      }
+      return { admit: false }
+    }
+    if (!terminal.ev.usable) {
+      if (!isSim1Candidate) {
+        gaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
+      }
+      return { admit: false }
+    }
+    if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
+    // The opening print of m+1 coincides with the signal bar close. Even 1 ms later needs a new mark.
+    const entryMinute = Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS)
+    if (entryMinute >= flattenMinute) {
+      gaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
+      return { admit: false }
+    }
+    return { admit: true, entryMinute }
+  }
 
 export const simulateXenonV59WinnerHoldShadow = (
   input: XenonParityInput,
@@ -1868,7 +1960,18 @@ export const simulateXenonV59WinnerHoldShadow = (
     const approval = controlReceipt.v59ApprovalParity
     if (controlReceipt.protocolSchemaVersion !== 'bayn.jev.protocol.v59' || approval === null) {
       const coverageGaps = ['WINNER_HOLD_REQUIRES_V59'] as const
-      const challenger = yield* buildWinnerHoldChallengerReceipt({
+      const matchedControlChallenger = yield* buildV59ShadowChallengerReceipt({
+        challengerId: xenonV59CausalControlChallengerId,
+        sessionDate: input.sessionDate,
+        status: 'INCOMPLETE',
+        legs: [],
+        grossPnlMicros: null,
+        feesMicros: '0',
+        netPnlMicros: null,
+        tradedNotionalMicros: '0',
+      })
+      const challenger = yield* buildV59ShadowChallengerReceipt({
+        challengerId: xenonV59WinnerHoldChallengerId,
         sessionDate: input.sessionDate,
         status: 'INCOMPLETE',
         legs: [],
@@ -1879,9 +1982,11 @@ export const simulateXenonV59WinnerHoldShadow = (
       })
       return {
         challenger,
+        matchedControlChallenger,
         policyHash: xenonDirectionalWinnerHoldPolicyHash,
         extendedLegCount: 0,
         legs: [],
+        matchedControlLegs: [],
         coverageGaps,
         controlNetPnlMicros: null,
         candidateNetPnlMicros: null,
@@ -1899,12 +2004,12 @@ export const simulateXenonV59WinnerHoldShadow = (
     const sessionOpenMs = Number.isFinite(parsedOpenMs) ? parsedOpenMs : null
     const flattenMinute = input.totalMinutes - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
 
-    const winnerGatedGaps: string[] = []
+    const timingGaps: string[] = []
     const evaluationsByKey = new Map<string, TimedJevEvaluation[]>()
     for (const ev of input.jevEvaluations ?? []) {
       const resolved = resolveEvaluationTiming(ev, input.totalMinutes, sessionOpenMs)
       if (!resolved.ok) {
-        winnerGatedGaps.push(resolved.gap)
+        timingGaps.push(resolved.gap)
         continue
       }
       const entry: TimedJevEvaluation = { ev, timing: resolved.timing }
@@ -1914,10 +2019,32 @@ export const simulateXenonV59WinnerHoldShadow = (
       else list.push(entry)
     }
 
-    const winnerConsumedEvalIds = new Set<string>()
     const sim1CandidateKeys = new Set(
       controlReceipt.theoreticalLegs.map((leg) => `${legKey(leg.symbol, leg.side, leg.tag)}|${leg.signalMinute}`),
     )
+    const controlGatedGaps: string[] = [...timingGaps]
+    const controlConsumedEvalIds = new Set<string>()
+    const matchedControlSim = yield* runXenonCausalTrajectory({
+      input,
+      symbols,
+      equityUsd,
+      feeBpsPerSide,
+      rollingEntries,
+      sessionDateForRegulatoryFees,
+      causalNextOpenMaxHold: true,
+      winnerHoldExtension: false,
+      admitEnterOrder: makeV59AdmitEnterOrder(
+        evaluationsByKey,
+        sim1CandidateKeys,
+        flattenMinute,
+        controlConsumedEvalIds,
+        controlGatedGaps,
+      ),
+    })
+    controlGatedGaps.push(...matchedControlSim.coverageGaps)
+
+    const winnerGatedGaps: string[] = [...timingGaps]
+    const winnerConsumedEvalIds = new Set<string>()
     const winnerSim = yield* runXenonCausalTrajectory({
       input,
       symbols,
@@ -1925,52 +2052,31 @@ export const simulateXenonV59WinnerHoldShadow = (
       feeBpsPerSide,
       rollingEntries,
       sessionDateForRegulatoryFees,
+      causalNextOpenMaxHold: true,
       winnerHoldExtension: true,
-      admitEnterOrder: (order, signalMinute) => {
-        const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
-        const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
-        const terminal = matchJevEvaluations(
-          evaluationsByKey,
-          order.symbol,
-          order.side,
-          order.tag,
-          signalMinute,
-          winnerConsumedEvalIds,
-          winnerGatedGaps,
-        )
-        if (terminal === null) {
-          if (!isSim1Candidate) {
-            winnerGatedGaps.push(
-              `GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`,
-            )
-          }
-          return { admit: false }
-        }
-        if (!terminal.ev.usable) {
-          if (!isSim1Candidate) {
-            winnerGatedGaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
-          }
-          return { admit: false }
-        }
-        if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
-        // The opening print of m+1 coincides with the signal bar close. Even 1 ms later needs a new mark.
-        const entryMinute = Math.ceil(terminal.timing.decisionOffsetMs / MINUTE_MS)
-        if (entryMinute >= flattenMinute) {
-          winnerGatedGaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
-          return { admit: false }
-        }
-        return { admit: true, entryMinute }
-      },
+      admitEnterOrder: makeV59AdmitEnterOrder(
+        evaluationsByKey,
+        sim1CandidateKeys,
+        flattenMinute,
+        winnerConsumedEvalIds,
+        winnerGatedGaps,
+      ),
     })
     winnerGatedGaps.push(...winnerSim.coverageGaps)
-    const dedupedWinnerGaps = [...new Set(winnerGatedGaps)].sort()
 
+    const dedupedGaps = [...new Set([...controlGatedGaps, ...winnerGatedGaps])].sort()
     const incomplete =
       controlReceipt.status === 'INCOMPLETE' ||
       approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
       approval.preFilterBlockedCount > 0 ||
       approval.v59GatedCoverageGaps.length > 0 ||
-      dedupedWinnerGaps.length > 0
+      dedupedGaps.length > 0
+
+    const controlLegs = matchedControlSim.legs
+    const controlGross = controlLegs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
+    const controlFees = controlLegs.reduce((sum, leg) => sum + BigInt(leg.feesMicros), 0n)
+    const controlNet = matchedControlSim.netPnlMicros
+    const controlNotional = controlLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
 
     const legs = winnerSim.legs
     const gross = legs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
@@ -1979,7 +2085,18 @@ export const simulateXenonV59WinnerHoldShadow = (
     const notional = legs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
 
     if (incomplete) {
-      const challenger = yield* buildWinnerHoldChallengerReceipt({
+      const matchedControlChallenger = yield* buildV59ShadowChallengerReceipt({
+        challengerId: xenonV59CausalControlChallengerId,
+        sessionDate: input.sessionDate,
+        status: 'INCOMPLETE',
+        legs: controlLegs,
+        grossPnlMicros: null,
+        feesMicros: controlFees.toString(),
+        netPnlMicros: null,
+        tradedNotionalMicros: controlNotional.toString(),
+      })
+      const challenger = yield* buildV59ShadowChallengerReceipt({
+        challengerId: xenonV59WinnerHoldChallengerId,
         sessionDate: input.sessionDate,
         status: 'INCOMPLETE',
         legs,
@@ -1990,19 +2107,33 @@ export const simulateXenonV59WinnerHoldShadow = (
       })
       return {
         challenger,
+        matchedControlChallenger,
         policyHash: xenonDirectionalWinnerHoldPolicyHash,
         extendedLegCount: winnerSim.extendedLegCount,
         legs,
-        coverageGaps: dedupedWinnerGaps,
+        matchedControlLegs: controlLegs,
+        coverageGaps: dedupedGaps,
         controlNetPnlMicros: null,
         candidateNetPnlMicros: null,
         netDeltaMicros: null,
       }
     }
 
-    const controlNet = BigInt(approval.v59GatedTrajectoryNetPnlMicros)
+    const matchedControlStatus: XenonShadowChallengerReceipt['status'] =
+      controlLegs.length === 0 ? 'NO_FILLS' : 'MEASURED'
+    const matchedControlChallenger = yield* buildV59ShadowChallengerReceipt({
+      challengerId: xenonV59CausalControlChallengerId,
+      sessionDate: input.sessionDate,
+      status: matchedControlStatus,
+      legs: controlLegs,
+      grossPnlMicros: controlGross.toString(),
+      feesMicros: controlFees.toString(),
+      netPnlMicros: controlNet.toString(),
+      tradedNotionalMicros: controlNotional.toString(),
+    })
     const status: XenonShadowChallengerReceipt['status'] = legs.length === 0 ? 'NO_FILLS' : 'MEASURED'
-    const challenger = yield* buildWinnerHoldChallengerReceipt({
+    const challenger = yield* buildV59ShadowChallengerReceipt({
+      challengerId: xenonV59WinnerHoldChallengerId,
       sessionDate: input.sessionDate,
       status,
       legs,
@@ -2013,10 +2144,12 @@ export const simulateXenonV59WinnerHoldShadow = (
     })
     return {
       challenger,
+      matchedControlChallenger,
       policyHash: xenonDirectionalWinnerHoldPolicyHash,
       extendedLegCount: winnerSim.extendedLegCount,
       legs,
-      coverageGaps: dedupedWinnerGaps,
+      matchedControlLegs: controlLegs,
+      coverageGaps: dedupedGaps,
       controlNetPnlMicros: controlNet.toString(),
       candidateNetPnlMicros: net.toString(),
       netDeltaMicros: (net - controlNet).toString(),

@@ -24,6 +24,7 @@ import {
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
+  xenonV59CausalControlChallengerId,
   xenonV59WinnerHoldChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
@@ -66,7 +67,7 @@ export const XENON_PARITY_FEE_BPS_PER_SIDE = 0
 export const xenonLiveSleeveId = 'xenon-v2d-live' as const
 export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
 export const xenonV59ApprovedChallengerId = 'xenon-v59-jev-approved-parity' as const
-export { xenonV59WinnerHoldChallengerId }
+export { xenonV59CausalControlChallengerId, xenonV59WinnerHoldChallengerId }
 
 const policyRule = {
   version: 'bayn.xenon.shadow.v2',
@@ -122,6 +123,7 @@ export type XenonParityMeasurement =
       readonly parity: XenonParityShadowReceipt
       readonly challenger: XenonShadowChallengerReceipt
       readonly v59ApprovedChallenger?: XenonShadowChallengerReceipt
+      readonly v59CausalControlChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
@@ -546,6 +548,7 @@ export const measureXenonParity = <E, R>(
         parity: parityResult.success,
         challenger: challengerResult.success,
         v59ApprovedChallenger: v59ChallengerResult.success,
+        v59CausalControlChallenger: winnerHoldResult.success.matchedControlChallenger,
         v59WinnerHoldChallenger: winnerHoldResult.success.challenger,
       }
     }
@@ -641,6 +644,7 @@ export const learnXenonShadow = (
     ...(day.parity.status === 'ok'
       ? [
           day.parity.v59ApprovedChallenger ?? day.parity.challenger,
+          ...(day.parity.v59CausalControlChallenger !== undefined ? [day.parity.v59CausalControlChallenger] : []),
           ...(day.parity.v59WinnerHoldChallenger !== undefined ? [day.parity.v59WinnerHoldChallenger] : []),
         ]
       : []),
