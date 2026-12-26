@@ -2,6 +2,7 @@ import type { PgClient } from '@effect/sql-pg'
 import { Effect, Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
+import { OrderSide } from '@/src/execution/contracts'
 import { reproduceJevCandidateObservation } from '@/src/jev/observation'
 import {
   estimateRollingXenonEdge,
@@ -44,7 +45,7 @@ interface Candidate {
   pricedAt: string | null
   maximumQuoteAgeMs: number | null
   quote: Quote | undefined
-  quantityAtoms: bigint
+  quantityAtoms: bigint | null
 }
 
 const isFreshCausalQuote = (
@@ -77,6 +78,7 @@ const isFreshCausalQuote = (
 }
 
 const roundTripFeeBps = ({ symbol, quantityAtoms }: Candidate, mid: number, date: string) => {
+  if (quantityAtoms === null) return null
   const notionalMicros = (BigInt(Math.round(mid * 1_000_000)) * quantityAtoms) / quantityScale
   const fills = (['buy', 'sell'] as const).map((side) => ({ symbol, side, quantityAtoms, notionalMicros }))
   const fees = calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, date)
@@ -105,10 +107,11 @@ export const rollingXenonQuoteCosts = (leg: Candidate, date: string) => {
     !Number.isFinite(decidedAtMs) ||
     !Number.isFinite(pricedAtMs) ||
     !Number.isFinite(signalEndMs) ||
-    pricedAtMs < decidedAtMs ||
+    compareIntradayInstants(pricedAt, decidedAt) < 0 ||
     signalEndMs > decidedAtMs ||
     !Number.isFinite(signalClose) ||
     signalClose <= 0 ||
+    quantityAtoms === null ||
     quantityAtoms <= 0n ||
     !isFreshCausalQuote(quote, pricedAt, maximumQuoteAgeMs, utcInstantFromEpochMillis(signalEndMs))
   )
@@ -180,11 +183,10 @@ const selected = (
       : undefined
   const signalEndMs =
     Date.parse(observation.snapshot.manifest.rangeEndAt) - (context.signalMinute - context.originatingMinute) * minuteMs
-  const plannedIntent = decision.targetPlan.intentTargets.find((targetRow) => targetRow.symbol === symbol)
-  const quantityAtoms =
-    plannedIntent !== undefined && BigInt(plannedIntent.quantityAtoms) > 0n
-      ? BigInt(plannedIntent.quantityAtoms)
-      : BigInt(exit.maximumQuantityAtoms)
+  const side = context.order.side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
+  const planned = decision.targetPlan.intentTargets.filter((row) => row.symbol === symbol && row.side === side)
+  const quantity = planned.length === 1 ? planned[0]?.quantityAtoms : undefined
+  const quantityAtoms = quantity !== undefined && BigInt(quantity) > 0n ? BigInt(quantity) : null
   return {
     symbol,
     side: context.order.side,
@@ -267,11 +269,9 @@ export const scoreRollingXenonSelection = (
   const quoteCosts = rollingXenonQuoteCosts(leg, date)
   // Avoid underestimating round-trip spread from tight-entry selection bias without discounting wide entry quotes.
   const spreadBps =
-    quoteCosts.entrySpreadBps === null
+    quoteCosts.entrySpreadBps === null || exitSpreadBps === null
       ? null
-      : exitSpreadBps !== null
-        ? 0.5 * quoteCosts.entrySpreadBps + Math.max(0.5 * quoteCosts.entrySpreadBps, 0.5 * exitSpreadBps)
-        : quoteCosts.entrySpreadBps
+      : (quoteCosts.entrySpreadBps + Math.max(quoteCosts.entrySpreadBps, exitSpreadBps)) / 2
   const costs = {
     grossEdgeBps,
     uncertaintyBps,

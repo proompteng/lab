@@ -143,6 +143,7 @@ test('partial displayed depth fails closed while preserving measured L1 costs an
     sessionDate: '2026-08-' + String(i + 1).padStart(2, '0'),
     grossBps: 20,
     feeBps: 1,
+    exitSpreadBps: 1,
   }))
   const shallowLong = { ...leg, quantityAtoms: 250_000_000_000n }
   const shallowPositive = scoreRollingXenonSelection(shallowLong, date, 'hash', history)
@@ -190,6 +191,7 @@ test('insufficient, incomplete or future history never produces an admission', (
     sessionDate: '2026-08-' + String(i + 1).padStart(2, '0'),
     grossBps: 20,
     feeBps: 1,
+    exitSpreadBps: 1,
   }))
   expect(scoreRollingXenonSelection(leg, date, 'hash', history)).toMatchObject({
     status: 'ADMIT',
@@ -206,7 +208,7 @@ test('insufficient, incomplete or future history never produces an admission', (
   ).toMatchObject({
     sampleSize: 19,
     status: 'INSUFFICIENT_EVIDENCE',
-    missing: ['grossEdgeBps', 'uncertaintyBps'],
+    missing: ['grossEdgeBps', 'uncertaintyBps', 'spreadBps'],
   })
 })
 
@@ -216,6 +218,7 @@ test('keeps the most recent 20 complete prior sessions when a recent mark is mis
     sessionDate: '2026-08-' + String(i + 1).padStart(2, '0'),
     grossBps: i === 0 ? -1000 : 20,
     feeBps: 1,
+    exitSpreadBps: 1,
   }))
   const complete = sessions.filter((row) => row.sessionDate !== '2026-08-20')
   const current = { sessionDate: date, symbol: 'SPY', grossBps: -1000, feeBps: 1 }
@@ -283,4 +286,35 @@ test('binds each Rolling Xenon session to its actual strategy and never borrows 
   })
   for (const hash of [null, 'unknown', jevPrograms.JEV_V58.strategyProtocol])
     expect((await Effect.runPromise(readRollingXenonCostShadow(never, account, date, hash))).status).toBe('UNAVAILABLE')
+})
+
+test('distinguishes missing exit quotes from observed exits during warmup and scoring', () => {
+  const history = Array.from({ length: 20 }, (_, i) => ({
+    symbol: 'QQQ',
+    sessionDate: '2026-08-' + String(i + 1).padStart(2, '0'),
+    grossBps: 40,
+    feeBps: 1,
+    exitSpreadBps: 2,
+  }))
+  const warm = scoreRollingXenonSelection(leg, date, 'warm', history.slice(0, 19))
+  expect(warm.exitSpreadSampleSize).toBe(19)
+  expect(warm.status).toBe('INSUFFICIENT_EVIDENCE')
+  const missing = scoreRollingXenonSelection(
+    leg,
+    date,
+    'missing',
+    history.map((row) => ({ ...row, exitSpreadBps: null })),
+  )
+  expect(missing.status).toBe('INSUFFICIENT_EVIDENCE')
+  expect(missing.exitSpreadSampleSize).toBe(0)
+  expect(missing.costs.spreadBps).toBeNull()
+  expect(missing.costs.entrySpreadBps).toBeCloseTo(2)
+  expect(scoreRollingXenonSelection(leg, date, 'complete', history).status).toBe('ADMIT')
+})
+
+test('rejects pricing even one nanosecond before a decision and refuses missing planned quantity', () => {
+  expect(rollingXenonQuoteCosts({ ...leg, decidedAt: '2026-09-04T16:16:02.000000001Z' }, date)).toEqual(
+    unavailableCosts,
+  )
+  expect(rollingXenonQuoteCosts({ ...leg, quantityAtoms: null }, date)).toEqual(unavailableCosts)
 })

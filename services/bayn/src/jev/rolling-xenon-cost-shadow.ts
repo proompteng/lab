@@ -88,7 +88,7 @@ export const estimateRollingXenonEdge = (history: readonly RollingXenonSessionRe
       uncertaintyBps: null,
       feeBps: null,
       exitSpreadBps: null,
-      exitSpreadSampleSize: 0,
+      exitSpreadSampleSize,
     }
   const uncertaintyBps = 1.96 * Math.sqrt(m2 / (sampleSize - 1) / sampleSize)
   return {
