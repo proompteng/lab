@@ -16,11 +16,13 @@ from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord
 from bayn_research.jev.xenon_execution_parity import (
     V52_CANDIDATE_SYMBOLS,
     Bar1m,
+    ExecConfig,
     QuoteBucket5s,
     SessionData,
     TradeBucket5s,
     XenonPlannedOrder,
     plan_xenon_protective_bracket,
+    run_xenon_replay,
     usd_to_micros,
 )
 from bayn_research.jev.xenon_jev_filter_study import (
@@ -968,7 +970,7 @@ def test_basket_policy_panel_reexecutes_resized_hedge_leg() -> None:
     for sym, vol in (("AAPL", 1_000.0), ("NVDA", 10_000.0), ("INTC", 10_000.0), ("QQQ", 10_000.0)):
         sb: dict[int, Bar1m] = {}
         for m in range(390):
-            px = 100.0 if m <= 2 else (101.0 if sym == "NVDA" else 100.0)
+            px = 100.0 if m <= 3 else (101.0 if sym == "NVDA" else 100.0)
             sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, vol)
         bars[sym] = sb
     sess = SessionData(
@@ -1139,3 +1141,42 @@ def test_xenon_jev_filter_callers_invariant_to_future_buckets_and_fill_price() -
     )
     assert panel_b["filledOrders"] == panel_p["filledOrders"]
     assert panel_b["totalUsd"] == panel_p["totalUsd"]
+
+
+def test_theoretical_sizing_aligned_between_study_and_replay() -> None:
+    """Codex #3: generate_xenon_candidate_events sizes theoretical legs from decision-time ref_price."""
+
+    def _build(next_open_mult: float) -> list[SessionData]:
+        sessions: list[SessionData] = []
+        for d_idx in range(22):
+            date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-16"
+            bars: dict[str, dict[int, Bar1m]] = {}
+            for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+                base = 100.0 + s_idx * 2.0
+                sb: dict[int, Bar1m] = {}
+                for m in range(390):
+                    px = base * (1.0 + 0.005 * (d_idx if d_idx < 21 else 21) + 0.0002 * m)
+                    op = px * next_open_mult if (date_str == "2026-11-16" and m in (2, 30, 181)) else px
+                    sb[m] = Bar1m(op, max(op, px) * 1.001, min(op, px) * 0.999, px, 25_000.0)
+                bars[sym] = sb
+            sessions.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, {}, {}, {}, {}))
+        return sessions
+
+    s_gap = _build(1.01)
+    evs, dates = generate_xenon_candidate_events(
+        s_gap, start_date="2026-11-16", end_date="2026-11-16", hft_dates=frozenset()
+    )
+    assert len(evs) > 0
+    theo_cfg = ExecConfig(name="THEO", collar_mode="theoretical", grace_minutes=3)
+    rep = run_xenon_replay(s_gap[21:], theo_cfg, panel_name="SYNTH", warmup_sessions=s_gap[:21], use_5s_quotes=False)
+    ev_filled = sum(1 for e in evs if e.theo_filled)
+    ev_total = sum(e.theo_pnl_usd for e in evs if e.theo_filled)
+    assert ev_filled == rep.filled_orders
+    assert abs(ev_total - rep.headline_total_usd) < 0.05
+    # Verify decision-time sizing uses order.ref_price, not bars[m+1].open.
+    s_flat = _build(1.00)
+    rep_flat = run_xenon_replay(
+        s_flat[21:], theo_cfg, panel_name="SYNTH", warmup_sessions=s_flat[:21], use_5s_quotes=False
+    )
+    assert rep.filled_orders == rep_flat.filled_orders
+    assert len(dates) == 1

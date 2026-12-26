@@ -70,6 +70,7 @@ from bayn_research.jev.xenon_execution_parity import (
     MEGA_CAP_ADV_TIER_SYMBOLS,
     V52_CANDIDATE_SYMBOLS,
     ExecConfig,
+    LegExecutionResult,
     SessionData,
     XenonIntradayCorePlanner,
     XenonOpenPos,
@@ -1740,6 +1741,9 @@ def generate_xenon_candidate_events(
             )
             basket_id = f"{_sess.date}:m{m}"
             has_5s = _is_hft and bool(_sess.quotes_5s)
+            theo_cfg = ExecConfig(name="THEORETICAL_V2D", collar_mode="theoretical", grace_minutes=3)
+            pending_theo_legs: list[_PendingBasketLeg] = []
+            basket_theo_filled: list[XenonOpenPos] = []
             pending_bundle_legs: list[_PendingBasketLeg] = []
             basket_filled_pos: list[XenonOpenPos] = []
             for idx, order in enumerate(enters):
@@ -1751,31 +1755,70 @@ def generate_xenon_candidate_events(
                 stop_px = order.bracket.stop_price_micros / 1e6
                 stop_lim_px = order.bracket.stop_limit_price_micros / 1e6
 
-                # Theoretical v2d fill at m+1 open
-                t_bar = _sess.bars.get(order.symbol, {}).get(m + 1)
-                t_ent = t_bar.open if t_bar is not None else order.ref_price
-                t_sh = max(0, int(order.notional_usd // max(t_ent, 1e-6)))
-                t_ex, _, t_ex_m = _simulate_position_exit(
+                # Theoretical v2d fill at m+1 open, sized from decision-time reference via shared contract.
+                t_leg = _evaluate_leg_execution(
                     _sess,
-                    symbol=order.symbol,
-                    side=order.side,
-                    entry_minute=m + 1,
-                    entry_price=t_ent,
-                    stop_price=stop_px,
-                    stop_limit_price=stop_lim_px,
-                    safety_tp_price=None,
-                    max_hold_minutes=order.max_hold_minutes,
-                    exit_override_minute=exit_override,
+                    order,
+                    decision_minute=m,
+                    arrival_offset_s=0,
+                    config=theo_cfg,
+                    has_5s_quotes=False,
+                    open_positions=_open_pos_theo,
+                    pending_legs=pending_theo_legs,
+                    equity_usd=equity_usd,
                 )
-                t_pnl = _compute_net_pnl(
-                    side=order.side,
-                    shares=t_sh,
-                    entry_price=t_ent,
-                    exit_price=t_ex,
-                    cost_bps_per_side=HEADLINE_COST_BPS,
-                    session_date=_sess.date,
+                if t_leg.admitted and t_leg.entry_limit_price_micros is not None and t_leg.planned_shares > 0:
+                    pending_theo_legs.append(
+                        _PendingBasketLeg(
+                            symbol=order.symbol,
+                            side=order.side,
+                            planned_shares=t_leg.planned_shares,
+                            limit_price_usd=t_leg.entry_limit_price_micros / 1e6,
+                            filled=t_leg.filled,
+                            fill_price_usd=(
+                                t_leg.fill_price_micros / 1e6
+                                if (t_leg.filled and t_leg.fill_price_micros is not None)
+                                else None
+                            ),
+                            fill_time_s=t_leg.fill_time_s if t_leg.filled else None,
+                            expire_s=t_leg.expire_s,
+                            fill_bucket_duration_s=t_leg.fill_bucket_duration_s,
+                        )
+                    )
+                t_filled = bool(
+                    t_leg.admitted and t_leg.filled and t_leg.fill_price_micros is not None and t_leg.planned_shares > 0
                 )
-                t_ret_bps = (dsign * (t_ex / t_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS) if t_ent > 0 else 0.0
+                if t_filled and t_leg.fill_price_micros is not None:
+                    t_ent = t_leg.fill_price_micros / 1e6
+                    t_sh = t_leg.planned_shares
+                    t_ex, _, t_ex_m = _simulate_position_exit(
+                        _sess,
+                        symbol=order.symbol,
+                        side=order.side,
+                        entry_minute=t_leg.entry_minute,
+                        entry_price=t_ent,
+                        stop_price=stop_px,
+                        stop_limit_price=stop_lim_px,
+                        safety_tp_price=None,
+                        max_hold_minutes=order.max_hold_minutes,
+                        exit_override_minute=exit_override,
+                    )
+                    t_pnl = _compute_net_pnl(
+                        side=order.side,
+                        shares=t_sh,
+                        entry_price=t_ent,
+                        exit_price=t_ex,
+                        cost_bps_per_side=HEADLINE_COST_BPS,
+                        session_date=_sess.date,
+                    )
+                    t_ret_bps = (dsign * (t_ex / t_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS) if t_ent > 0 else 0.0
+                    basket_theo_filled.append(XenonOpenPos(order.symbol, order.side, t_sh, t_ent))
+                else:
+                    t_ent = 0.0
+                    t_sh = 0
+                    t_pnl = 0.0
+                    t_ret_bps = 0.0
+                    t_ex_m = m
 
                 # BUNDLE_L1_L2T10_L3_G2 execution (uses bundle_planned order when m=29 diverges)
                 b_order = order if bundle_by_sym is None else bundle_by_sym.get(order.symbol)
@@ -1789,8 +1832,6 @@ def generate_xenon_candidate_events(
                     b_stop_px = b_order.bracket.stop_price_micros / 1e6
                     b_stop_lim_px = b_order.bracket.stop_limit_price_micros / 1e6
                     arr_offset_s = 1 + idx * bundle_cfg.leg_latency_s
-                    at_s = (m + 1) * 60 + arr_offset_s
-                    causal_open = _causal_open_positions_at(_open_pos, pending_bundle_legs, at_s)
                     leg = _evaluate_leg_execution(
                         _sess,
                         b_order,
@@ -1798,15 +1839,11 @@ def generate_xenon_candidate_events(
                         arrival_offset_s=arr_offset_s,
                         config=bundle_cfg,
                         has_5s_quotes=has_5s,
-                        open_positions=causal_open,
+                        open_positions=_open_pos,
+                        pending_legs=pending_bundle_legs,
                         equity_usd=equity_usd,
                     )
                     if leg.admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
-                        expire_s = (
-                            leg.decision_time_s + 15
-                            if has_5s and bundle_cfg.collar_mode != "theoretical"
-                            else (leg.entry_minute + 1) * 60
-                        )
                         pending_bundle_legs.append(
                             _PendingBasketLeg(
                                 symbol=b_order.symbol,
@@ -1820,7 +1857,8 @@ def generate_xenon_candidate_events(
                                     else None
                                 ),
                                 fill_time_s=leg.fill_time_s if leg.filled else None,
-                                expire_s=expire_s,
+                                expire_s=leg.expire_s,
+                                fill_bucket_duration_s=leg.fill_bucket_duration_s,
                             )
                         )
                     if leg.admitted and leg.filled and leg.fill_price_micros is not None and leg.planned_shares > 0:
@@ -1904,11 +1942,11 @@ def generate_xenon_candidate_events(
                     )
                 )
                 if m == 1 and not planner.f1_fired:
-                    if t_sh > 0:
-                        _open_pos_theo.append(XenonOpenPos(order.symbol, order.side, t_sh, t_ent))
+                    if t_filled:
                         _m1_theo_meta[order.symbol] = (ev_idx, t_ent, t_sh, t_ex_m)
                     if b_filled:
                         _m1_bundle_meta[order.symbol] = (ev_idx, b_ent, b_allowed, b_ex_m)
+            _open_pos_theo.extend(basket_theo_filled)
             _open_pos.extend(basket_filled_pos)
 
         _, c1, v1, val1 = _build_minute_arrays(sess, 1)
@@ -2032,7 +2070,7 @@ def _evaluate_basket_policy_panel(
     sessions_by_date: Mapping[str, SessionData] | None = None,
     hft_dates: frozenset[str] = frozenset(),
     bundle_cfg: ExecConfig | None = None,
-    _exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] | None = None,
+    _exec_cache: dict[tuple[Any, ...], LegExecutionResult] | None = None,
     _exit_cache: dict[tuple[Any, ...], tuple[float, int]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a basket-hedge policy across events using a given boolean admission predicate."""
@@ -2116,22 +2154,7 @@ def _evaluate_basket_policy_panel(
                     else None
                 )
                 arr_offset_s = 1 + idx * cfg.leg_latency_s
-                at_s = (b_minute + 1) * 60 + arr_offset_s
-                causal_open = _causal_open_positions_at([p for p, _ in open_pos], pending_legs, at_s)
-                open_key = tuple((p.symbol, p.side, p.shares, round(p.mark_price, 6)) for p in causal_open)
-                ckey = (
-                    b_date,
-                    b_minute,
-                    idx,
-                    o.symbol,
-                    round(o.notional_usd, 2),
-                    o.stop_bps,
-                    o.side,
-                    round(equity_usd, 2),
-                    open_key,
-                )
-                cached_ex = exec_cache.get(ckey)
-                if cached_ex is None:
+                if cfg.ofi_mode != "off":
                     leg = _evaluate_leg_execution(
                         sess,
                         o,
@@ -2139,37 +2162,64 @@ def _evaluate_basket_policy_panel(
                         arrival_offset_s=arr_offset_s,
                         config=cfg,
                         has_5s_quotes=has_5s,
-                        open_positions=causal_open,
+                        open_positions=[p for p, _ in open_pos],
+                        pending_legs=pending_legs,
                         equity_usd=equity_usd,
                     )
-                    cached_ex = (
-                        leg.admitted,
-                        leg.filled,
-                        leg.fill_price_micros,
-                        leg.entry_minute,
-                        leg.planned_shares,
-                        leg.entry_limit_price_micros,
-                        leg.fill_time_s,
-                        leg.decision_time_s,
+                else:
+                    at_s = (
+                        (b_minute + 1) * 60 if cfg.collar_mode == "theoretical" else (b_minute + 1) * 60 + arr_offset_s
                     )
-                    exec_cache[ckey] = cached_ex
-                adm_l, filled_l, fill_px_m, ent_m, allowed, lim_px_m, fill_time_s, dec_time_s = cached_ex
-                if adm_l and lim_px_m is not None and allowed > 0:
-                    expire_s = dec_time_s + 15 if has_5s and cfg.collar_mode != "theoretical" else (ent_m + 1) * 60
+                    causal_open = _causal_open_positions_at([p for p, _ in open_pos], pending_legs, at_s)
+                    open_key = tuple((p.symbol, p.side, p.shares, round(p.mark_price, 6)) for p in causal_open)
+                    ckey = (
+                        b_date,
+                        b_minute,
+                        idx,
+                        o.symbol,
+                        round(o.notional_usd, 2),
+                        o.stop_bps,
+                        o.side,
+                        round(equity_usd, 2),
+                        open_key,
+                    )
+                    leg_cached = exec_cache.get(ckey)
+                    if leg_cached is None:
+                        leg_cached = _evaluate_leg_execution(
+                            sess,
+                            o,
+                            decision_minute=b_minute,
+                            arrival_offset_s=arr_offset_s,
+                            config=cfg,
+                            has_5s_quotes=has_5s,
+                            open_positions=causal_open,
+                            equity_usd=equity_usd,
+                        )
+                        exec_cache[ckey] = leg_cached
+                    leg = leg_cached
+                if leg.admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
                     pending_legs.append(
                         _PendingBasketLeg(
                             symbol=o.symbol,
                             side=o.side,
-                            planned_shares=allowed,
-                            limit_price_usd=lim_px_m / 1e6,
-                            filled=filled_l,
-                            fill_price_usd=(fill_px_m / 1e6) if (filled_l and fill_px_m is not None) else None,
-                            fill_time_s=fill_time_s if filled_l else None,
-                            expire_s=expire_s,
+                            planned_shares=leg.planned_shares,
+                            limit_price_usd=leg.entry_limit_price_micros / 1e6,
+                            filled=leg.filled,
+                            fill_price_usd=(
+                                leg.fill_price_micros / 1e6
+                                if (leg.filled and leg.fill_price_micros is not None)
+                                else None
+                            ),
+                            fill_time_s=leg.fill_time_s if leg.filled else None,
+                            expire_s=leg.expire_s,
+                            fill_bucket_duration_s=leg.fill_bucket_duration_s,
                         )
                     )
-                if not (adm_l and filled_l and fill_px_m is not None and allowed > 0):
+                if not (leg.admitted and leg.filled and leg.fill_price_micros is not None and leg.planned_shares > 0):
                     continue
+                fill_px_m = leg.fill_price_micros
+                ent_m = leg.entry_minute
+                allowed = leg.planned_shares
                 b_ent = fill_px_m / 1e6
                 xkey = (
                     b_date,
@@ -2354,7 +2404,7 @@ def _monte_carlo_hedge_sweep(
     """Deterministic counterfactual Monte Carlo veto sweep (NOT real Jev receipts)."""
     out: dict[str, Any] = {}
     bundle_cfg = _bundle_exec_config()
-    exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] = {}
+    exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
     exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
     for vr in veto_rates:
         label = f"veto_{round(vr * 100)}pct"
@@ -2693,7 +2743,7 @@ def run_full_study(
     # Basket-hedge policy comparison (re-executes admitted/resized baskets with BUNDLE_L1_L2T10_L3_G2):
     sessions_by_date = {s.date: s for s in iex_sessions}
     panel_cfg = _bundle_exec_config()
-    shared_exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] = {}
+    shared_exec_cache: dict[tuple[Any, ...], LegExecutionResult] = {}
     shared_exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
 
     # (1) Real matched receipts (pass-through when unmatched vs fail-closed when unmatched)

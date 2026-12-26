@@ -1911,6 +1911,13 @@ def _simulate_position_exit(
         max_exit_m = min(max_exit_m, exit_override_minute)
     last_close = entry_price
     exit_m = max_exit_m
+    already_stopped = (side == "LONG" and entry_price <= stop_price) or (side == "SHORT" and entry_price >= stop_price)
+    if already_stopped:
+        for m in range(entry_minute + 1, max_exit_m + 1):
+            bar = sb.get(m)
+            if bar is not None:
+                return bar.open, "STOP_BREACHED_AT_FILL", m
+        return entry_price, "STOP_BREACHED_AT_FILL", entry_minute
 
     for m in range(entry_minute + 1, max_exit_m + 1):
         bar = sb.get(m)
@@ -1993,6 +2000,8 @@ class LegExecutionResult:
     ofi_vetoed: bool
     ofi_deferred_s: int
     wide_iex_recovered: bool
+    fill_bucket_duration_s: int = 5
+    expire_s: int = 0
 
 
 @dataclass(frozen=True)
@@ -2005,6 +2014,7 @@ class _PendingBasketLeg:
     fill_price_usd: float | None
     fill_time_s: int | None
     expire_s: int
+    fill_bucket_duration_s: int = 5
 
 
 def _causal_open_positions_at(
@@ -2012,21 +2022,23 @@ def _causal_open_positions_at(
     pending_legs: Sequence[_PendingBasketLeg],
     at_s: int,
     *,
-    fill_bucket_duration_s: int = 5,
+    fill_bucket_duration_s: int | None = None,
 ) -> list[XenonOpenPos]:
     """Build the causal open-position view observable at decision time ``at_s``."""
     out = list(resolved_open_positions)
     for leg in pending_legs:
         if leg.planned_shares <= 0:
             continue
-        if (
-            leg.filled
-            and leg.fill_price_usd is not None
-            and leg.fill_time_s is not None
-            and leg.fill_time_s + fill_bucket_duration_s <= at_s
-        ):
+        dur_s = leg.fill_bucket_duration_s if fill_bucket_duration_s is None else fill_bucket_duration_s
+        fill_obs_s = (
+            leg.fill_time_s + dur_s
+            if (leg.filled and leg.fill_price_usd is not None and leg.fill_time_s is not None)
+            else None
+        )
+        if fill_obs_s is not None and fill_obs_s <= at_s:
+            assert leg.fill_price_usd is not None
             out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.fill_price_usd))
-        elif leg.expire_s > at_s:
+        elif at_s < leg.expire_s or (fill_obs_s is not None and at_s < fill_obs_s):
             out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.limit_price_usd))
     return out
 
@@ -2038,18 +2050,22 @@ def _simulate_limit_fill_5s(
     submit_s: int,
     limit_micros: int,
     horizon_s: int = 15,
+    bucket_duration_s: int = 5,
 ) -> tuple[bool, int | None, int | None]:
-    """Causal limit fill simulation over real 5s trades in [submit_s, submit_s + horizon_s)."""
+    """Causal limit fill over 5s trade buckets fully bounded in [submit_s, submit_s + horizon_s)."""
+    expire_s = submit_s + horizon_s
+    if horizon_s < bucket_duration_s:
+        return False, None, None
     for s in sorted(t_map):
         if s < submit_s:
             continue
-        if s >= submit_s + horizon_s:
+        if s + bucket_duration_s > expire_s:
             break
         tb = t_map[s]
-        if tb.trade_count <= 0:
+        if tb.trade_count <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
             continue
         if side == "LONG" and tb.low_micros <= limit_micros:
-            fill_m = min(limit_micros, tb.vwap_micros) if tb.vwap_micros <= limit_micros else limit_micros
+            fill_m = min(limit_micros, tb.vwap_micros) if 0 < tb.vwap_micros <= limit_micros else limit_micros
             return True, fill_m, s
         if side == "SHORT" and tb.high_micros >= limit_micros:
             fill_m = max(limit_micros, tb.vwap_micros) if tb.vwap_micros >= limit_micros else limit_micros
@@ -2058,21 +2074,44 @@ def _simulate_limit_fill_5s(
 
 
 def _simulate_limit_fill_1m(
-    bar: Bar1m | None,
+    bars: Mapping[int, Bar1m],
     *,
     side: Literal["LONG", "SHORT"],
+    submit_s: int,
+    expire_s: int,
     limit_micros: int,
-) -> tuple[bool, int | None]:
-    if bar is None:
-        return False, None
-    lo_m = usd_to_micros(bar.low)
-    hi_m = usd_to_micros(bar.high)
-    op_m = usd_to_micros(bar.open)
-    if side == "LONG" and lo_m <= limit_micros:
-        return True, min(limit_micros, op_m) if op_m <= limit_micros else limit_micros
-    if side == "SHORT" and hi_m >= limit_micros:
-        return True, max(limit_micros, op_m) if op_m >= limit_micros else limit_micros
-    return False, None
+    bar_duration_s: int = 60,
+) -> tuple[bool, int | None, int | None]:
+    """Causal limit fill over 1m bars fully bounded in [submit_s, expire_s)."""
+    if expire_s - submit_s < bar_duration_s:
+        return False, None, None
+    for m in sorted(bars):
+        bar_start_s = m * bar_duration_s
+        bar_end_s = bar_start_s + bar_duration_s
+        if bar_start_s < submit_s:
+            continue
+        if bar_end_s > expire_s:
+            break
+        bar = bars[m]
+        if not (
+            math.isfinite(bar.open)
+            and math.isfinite(bar.high)
+            and math.isfinite(bar.low)
+            and bar.open > 0.0
+            and bar.low > 0.0
+            and bar.high >= bar.low
+        ):
+            continue
+        lo_m = usd_to_micros(bar.low)
+        hi_m = usd_to_micros(bar.high)
+        op_m = usd_to_micros(bar.open)
+        if side == "LONG" and lo_m <= limit_micros:
+            fill_m = min(limit_micros, op_m) if op_m <= limit_micros else limit_micros
+            return True, fill_m, bar_start_s
+        if side == "SHORT" and hi_m >= limit_micros:
+            fill_m = max(limit_micros, op_m) if op_m >= limit_micros else limit_micros
+            return True, fill_m, bar_start_s
+    return False, None, None
 
 
 def _check_v56_headroom(
@@ -2144,7 +2183,7 @@ def _compute_intraday_book_peaks(
     stop_gaps: list[float] = []
     for iv in intervals:
         by_date[iv.date].append(iv)
-        if iv.exit_reason == "STOP_LIMIT":
+        if iv.exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL"):
             stop_gaps.append(iv.stop_gap_bps)
 
     peak_conc = 0
@@ -2358,6 +2397,7 @@ def _evaluate_leg_execution(
     config: ExecConfig,
     has_5s_quotes: bool,
     open_positions: Sequence[XenonOpenPos] = (),
+    pending_legs: Sequence[_PendingBasketLeg] = (),
     equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> LegExecutionResult:
     """Evaluate strictly causal admission, sizing, and post-submission fill for one leg."""
@@ -2371,6 +2411,10 @@ def _evaluate_leg_execution(
     orig_bar = session.bars.get(sym, {}).get(decision_minute)
     prior_1m_vol = round(orig_bar.volume) if orig_bar is not None and orig_bar.volume > 0 else 0
     t0_s = (decision_minute + 1) * 60
+    bucket_dur_s = 5 if has_5s_quotes else 60
+
+    def _open_at(decision_s: int) -> Sequence[XenonOpenPos]:
+        return _causal_open_positions_at(open_positions, pending_legs, decision_s) if pending_legs else open_positions
 
     def _reject(
         reason: str | None,
@@ -2384,6 +2428,7 @@ def _evaluate_leg_execution(
         ofi_vetoed: bool = False,
         ofi_deferred_s: int = 0,
         wide_iex_recovered: bool = False,
+        fill_bucket_duration_s: int = bucket_dur_s,
     ) -> LegExecutionResult:
         return LegExecutionResult(
             admitted=False,
@@ -2400,17 +2445,24 @@ def _evaluate_leg_execution(
             ofi_vetoed=ofi_vetoed,
             ofi_deferred_s=ofi_deferred_s,
             wide_iex_recovered=wide_iex_recovered,
+            fill_bucket_duration_s=fill_bucket_duration_s,
+            expire_s=decision_time_s,
         )
 
     if config.collar_mode == "theoretical":
         exec_m = decision_minute + 1
+        expire_s = (exec_m + 1) * 60
         req_shares = usd_to_micros(order.notional_usd) // orig_bar_close_m
         if req_shares <= 0:
             return _reject(
-                "ZERO_SHARES", decision_time_s=t0_s, entry_limit_price_micros=orig_bar_close_m, entry_minute=exec_m
+                "ZERO_SHARES",
+                decision_time_s=t0_s,
+                entry_limit_price_micros=orig_bar_close_m,
+                entry_minute=exec_m,
+                fill_bucket_duration_s=60,
             )
         planned_shares = _check_v56_headroom(
-            open_positions,
+            _open_at(t0_s),
             symbol=sym,
             side=side,
             entry_price=orig_bar_close_m / MICROS,
@@ -2424,6 +2476,7 @@ def _evaluate_leg_execution(
                 decision_time_s=t0_s,
                 entry_limit_price_micros=orig_bar_close_m,
                 entry_minute=exec_m,
+                fill_bucket_duration_s=60,
             )
         exec_bar = session.bars.get(sym, {}).get(exec_m)
         fill_px = usd_to_micros(exec_bar.open) if exec_bar is not None else orig_bar_close_m
@@ -2442,6 +2495,8 @@ def _evaluate_leg_execution(
             ofi_vetoed=False,
             ofi_deferred_s=0,
             wide_iex_recovered=False,
+            fill_bucket_duration_s=60,
+            expire_s=expire_s,
         )
 
     t_arr_s = t0_s + arrival_offset_s
@@ -2577,7 +2632,7 @@ def _evaluate_leg_execution(
                     ofi_deferred_s=ofi_deferred_s,
                 )
             planned_shares = _check_v56_headroom(
-                open_positions,
+                _open_at(t_submit_s),
                 symbol=sym,
                 side=side,
                 entry_price=limit_micros / MICROS,
@@ -2735,7 +2790,7 @@ def _evaluate_leg_execution(
                     ofi_deferred_s=ofi_deferred_s,
                 )
             planned_shares = _check_v56_headroom(
-                open_positions,
+                _open_at(t_submit_s),
                 symbol=sym,
                 side=side,
                 entry_price=limit_micros / MICROS,
@@ -2771,10 +2826,11 @@ def _evaluate_leg_execution(
                 ofi_deferred_s=ofi_deferred_s,
             )
 
+        expire_s = t_submit_s + 15
         filled, fill_px, fill_s = _simulate_limit_fill_5s(
             t_map, side=side, submit_s=t_submit_s, limit_micros=limit_micros, horizon_s=15
         )
-        entry_m = (fill_s // 60) if (filled and fill_s is not None) else (t_submit_s // 60)
+        entry_m = ((fill_s + 4) // 60) if (filled and fill_s is not None) else (t_submit_s // 60)
         return LegExecutionResult(
             admitted=True,
             filled=filled,
@@ -2790,12 +2846,23 @@ def _evaluate_leg_execution(
             ofi_vetoed=False,
             ofi_deferred_s=ofi_deferred_s,
             wide_iex_recovered=wide_recovered,
+            fill_bucket_duration_s=5,
+            expire_s=expire_s,
         )
 
     # 1m-bar fallback (for 83d IEX 1m and 709d 3-year SIP 1m structural panels)
-    entry_m = t_arr_s // 60
-    prev_bar = session.bars.get(sym, {}).get(max(decision_minute, entry_m - 1))
+    sym_bars = session.bars.get(sym, {})
+    last_completed_m = t_arr_s // 60 - 1
+    prev_bar: Bar1m | None = None
+    for cm in range(last_completed_m, decision_minute - 1, -1):
+        cand = sym_bars.get(cm)
+        if cand is not None:
+            prev_bar = cand
+            break
     prev_close_m = usd_to_micros(prev_bar.close) if prev_bar is not None else orig_bar_close_m
+    # Earliest fully post-submission 1m bar: exec_m * 60 >= t_arr_s (straddling bars are ambiguous/excluded).
+    exec_m = (t_arr_s + 59) // 60
+    expire_s = (exec_m + 1) * 60
     offset_bps = 5 if config.collar_mode in ("v58_bar5_drift5", "v57_trade5") else 10
     ref_m = orig_bar_close_m if config.collar_mode in ("v58_bar5_drift5", "bar10_drift10") else prev_close_m
     bracket = plan_xenon_protective_bracket(
@@ -2807,7 +2874,7 @@ def _evaluate_leg_execution(
         safety_take_profit_bps=DEFAULT_XENON_POLICY.safety_take_profit_bps,
     )
     if bracket is None:
-        return _reject("INVALID_BRACKET", decision_time_s=t_arr_s, entry_minute=entry_m)
+        return _reject("INVALID_BRACKET", decision_time_s=t_arr_s, entry_minute=exec_m)
     limit_micros = bracket.entry_limit_price_micros
     # Causal anti-chase guard on grace continuation using strictly completed prior bar close.
     if t_arr_s >= t0_s + 60 and abs(prev_close_m - orig_bar_close_m) * BPS > orig_bar_close_m * 25:
@@ -2815,15 +2882,15 @@ def _evaluate_leg_execution(
             "GRACE_ANTI_CHASE_DRIFT_25BP",
             decision_time_s=t_arr_s,
             entry_limit_price_micros=limit_micros,
-            entry_minute=entry_m,
+            entry_minute=exec_m,
         )
     req_shares = usd_to_micros(order.notional_usd) // limit_micros
     if req_shares <= 0:
         return _reject(
-            "ZERO_SHARES", decision_time_s=t_arr_s, entry_limit_price_micros=limit_micros, entry_minute=entry_m
+            "ZERO_SHARES", decision_time_s=t_arr_s, entry_limit_price_micros=limit_micros, entry_minute=exec_m
         )
     planned_shares = _check_v56_headroom(
-        open_positions,
+        _open_at(t_arr_s),
         symbol=sym,
         side=side,
         entry_price=limit_micros / MICROS,
@@ -2836,10 +2903,9 @@ def _evaluate_leg_execution(
             "PORTFOLIO_HEADROOM_CAP",
             decision_time_s=t_arr_s,
             entry_limit_price_micros=limit_micros,
-            entry_minute=entry_m,
+            entry_minute=exec_m,
         )
-    exec_bar = session.bars.get(sym, {}).get(entry_m)
-    if exec_bar is None:
+    if exec_m not in sym_bars:
         return LegExecutionResult(
             admitted=True,
             filled=False,
@@ -2849,14 +2915,18 @@ def _evaluate_leg_execution(
             planned_shares=planned_shares,
             fill_price_micros=None,
             fill_time_s=None,
-            entry_minute=entry_m,
+            entry_minute=exec_m,
             short_starved=False,
             dropped_minute_boundary=False,
             ofi_vetoed=False,
             ofi_deferred_s=0,
             wide_iex_recovered=False,
+            fill_bucket_duration_s=60,
+            expire_s=expire_s,
         )
-    filled, fill_px = _simulate_limit_fill_1m(exec_bar, side=side, limit_micros=limit_micros)
+    filled, fill_px, fill_s = _simulate_limit_fill_1m(
+        sym_bars, side=side, submit_s=t_arr_s, expire_s=expire_s, limit_micros=limit_micros
+    )
     return LegExecutionResult(
         admitted=True,
         filled=filled,
@@ -2865,13 +2935,15 @@ def _evaluate_leg_execution(
         entry_limit_price_micros=limit_micros,
         planned_shares=planned_shares,
         fill_price_micros=fill_px,
-        fill_time_s=entry_m * 60 if filled else None,
-        entry_minute=entry_m,
+        fill_time_s=fill_s,
+        entry_minute=(fill_s // 60) if (filled and fill_s is not None) else exec_m,
         short_starved=False,
         dropped_minute_boundary=False,
         ofi_vetoed=False,
         ofi_deferred_s=0,
         wide_iex_recovered=False,
+        fill_bucket_duration_s=60,
+        expire_s=expire_s,
     )
 
 
@@ -2974,12 +3046,11 @@ def run_xenon_replay(
             for leg_idx, order in enumerate(enters):
                 assert order.side is not None and order.bracket is not None
                 arr_offset_s = 1 + leg_idx * config.leg_latency_s
-                at_s = (m + 1) * 60 + arr_offset_s
                 # Compute theoretical full-fill reference PnL for missed-winner attribution.
                 theo_exec_m = m + 1
                 theo_bar = _sess.bars.get(order.symbol, {}).get(theo_exec_m)
                 theo_entry = theo_bar.open if theo_bar is not None else order.ref_price
-                theo_shares = max(0, int(order.notional_usd // max(theo_entry, 1e-6)))
+                theo_shares = usd_to_micros(order.notional_usd) // usd_to_micros(order.ref_price)
                 theo_exit_px, _, _ = _simulate_position_exit(
                     _sess,
                     symbol=order.symbol,
@@ -3007,7 +3078,6 @@ def run_xenon_replay(
                     for bps in COST_STRESS_TIERS_BPS
                 }
 
-                causal_open = _causal_open_positions_at(_open_positions, pending_basket_legs, at_s)
                 leg = _evaluate_leg_execution(
                     _sess,
                     order,
@@ -3015,7 +3085,8 @@ def run_xenon_replay(
                     arrival_offset_s=arr_offset_s,
                     config=config,
                     has_5s_quotes=has_5s,
-                    open_positions=causal_open,
+                    open_positions=_open_positions,
+                    pending_legs=pending_basket_legs,
                     equity_usd=DEFAULT_EQUITY_USD,
                 )
                 admitted = leg.admitted
@@ -3044,11 +3115,6 @@ def run_xenon_replay(
                 )
 
                 if admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
-                    expire_s = (
-                        leg.decision_time_s + 15
-                        if has_5s and config.collar_mode != "theoretical"
-                        else (entry_m + 1) * 60
-                    )
                     pending_basket_legs.append(
                         _PendingBasketLeg(
                             symbol=order.symbol,
@@ -3058,7 +3124,8 @@ def run_xenon_replay(
                             filled=filled,
                             fill_price_usd=(fill_px_m / MICROS) if (filled and fill_px_m is not None) else None,
                             fill_time_s=leg.fill_time_s if filled else None,
-                            expire_s=expire_s,
+                            expire_s=leg.expire_s,
+                            fill_bucket_duration_s=leg.fill_bucket_duration_s,
                         )
                     )
 
@@ -3091,7 +3158,7 @@ def run_xenon_replay(
                     stop_px_usd = order.bracket.stop_price_micros / MICROS
                     stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
                     stop_gap_bps = 0.0
-                    if exit_reason == "STOP_LIMIT" and stop_px_usd > 0.0:
+                    if exit_reason in ("STOP_LIMIT", "STOP_BREACHED_AT_FILL") and stop_px_usd > 0.0:
                         adv_gap = (stop_px_usd - exit_px_usd) if order.side == "LONG" else (exit_px_usd - stop_px_usd)
                         stop_gap_bps = max(0.0, adv_gap / stop_px_usd * 10_000.0)
                     iv_idx = len(filled_intervals)

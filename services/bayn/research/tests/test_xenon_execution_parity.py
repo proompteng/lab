@@ -31,7 +31,9 @@ from bayn_research.jev.xenon_execution_parity import (
     _causal_open_positions_at,
     _evaluate_leg_execution,
     _PendingBasketLeg,
+    _simulate_limit_fill_1m,
     _simulate_limit_fill_5s,
+    _simulate_position_exit,
     build_v59_blueprint,
     evaluate_atomic_bundle_gate,
     evaluate_hft_ofi_gate,
@@ -985,20 +987,46 @@ def test_future_bucket_perturbation_zero_flips_all_modes_and_callers() -> None:
                                 f"{collar_mode}/{ofi_mode}/{leg_lat}/{side}/leg{leg_idx}: {r0} vs {r1}"
                             )
 
-    # Check 1m fallback: perturbing bar >= entry_m must not alter admission, limit price, or planned shares.
+    # Check 1m fallback: perturbing bar >= exec_m (and straddling partial bar) must not alter decision.
     base_1m = {m: Bar1m(100.0, 100.2, 99.8, 100.0, 10_000.0) for m in range(10)}
-    mut_1m = dict(base_1m)
-    mut_1m[3] = Bar1m(115.0, 116.0, 114.0, 115.5, 99_999.0)
+    mut_m2_m3 = dict(base_1m)
+    mut_m2_m3[2] = Bar1m(115.0, 116.0, 114.0, 115.5, 99_999.0)
+    mut_m2_m3[3] = Bar1m(115.0, 116.0, 114.0, 115.5, 99_999.0)
+    mut_m3_only = dict(base_1m)
+    mut_m3_only[3] = Bar1m(115.0, 116.0, 114.0, 115.5, 99_999.0)
     s1m_base, ord_1m = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=base_1m)
-    s1m_mut, _ = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=mut_1m)
+    s1m_mut_m2_m3, _ = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=mut_m2_m3)
+    s1m_mut_m3, _ = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=mut_m3_only)
     cfg_g2 = ExecConfig(name="M1_G2", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
-    r1m_0 = _evaluate_leg_execution(
-        s1m_base, ord_1m, decision_minute=1, arrival_offset_s=61, config=cfg_g2, has_5s_quotes=False
+    for off in (1, 21, 41, 61):
+        # At off in (1, 21, 41), bar m=2 ([120, 180)) is incomplete; at off=61, bar m=2 IS completed.
+        s1m_mut = s1m_mut_m2_m3 if off < 60 else s1m_mut_m3
+        r1m_0 = _evaluate_leg_execution(
+            s1m_base, ord_1m, decision_minute=1, arrival_offset_s=off, config=cfg_g2, has_5s_quotes=False
+        )
+        r1m_1 = _evaluate_leg_execution(
+            s1m_mut, ord_1m, decision_minute=1, arrival_offset_s=off, config=cfg_g2, has_5s_quotes=False
+        )
+        assert _decision_sig(r1m_1) == _decision_sig(r1m_0)
+        if r1m_0.filled:
+            assert r1m_0.fill_time_s is not None
+            assert r1m_0.fill_time_s >= r1m_0.decision_time_s
+            assert r1m_0.fill_time_s + r1m_0.fill_bucket_duration_s <= r1m_0.expire_s
+    # Negative control: at off=61 (t_arr_s=181), completed bar m=2 MUST trigger GRACE_ANTI_CHASE_DRIFT_25BP.
+    r1m_nc = _evaluate_leg_execution(
+        s1m_mut_m2_m3, ord_1m, decision_minute=1, arrival_offset_s=61, config=cfg_g2, has_5s_quotes=False
     )
-    r1m_1 = _evaluate_leg_execution(
-        s1m_mut, ord_1m, decision_minute=1, arrival_offset_s=61, config=cfg_g2, has_5s_quotes=False
+    assert r1m_nc.admitted is False and r1m_nc.rejection_reason == "GRACE_ANTI_CHASE_DRIFT_25BP"
+
+    # Check theoretical mode: perturbing exec bar m+1 open must not alter admission, limit price, or planned shares.
+    cfg_theo = ExecConfig(name="THEO_P", short_gate="v57_liq_v2", collar_mode="theoretical", grace_minutes=3)
+    rt_0 = _evaluate_leg_execution(
+        s1m_base, ord_1m, decision_minute=1, arrival_offset_s=0, config=cfg_theo, has_5s_quotes=False
     )
-    assert _decision_sig(r1m_1) == _decision_sig(r1m_0)
+    rt_1 = _evaluate_leg_execution(
+        s1m_mut_m2_m3, ord_1m, decision_minute=1, arrival_offset_s=0, config=cfg_theo, has_5s_quotes=False
+    )
+    assert _decision_sig(rt_1) == _decision_sig(rt_0)
 
     # Multi-leg overlapping headroom at leg_latency_s=10: leg 0 expires at 136 (> leg 1 at 131),
     # so leg 1 sees leg 0 reserved at its decision-time limit price, NOT its post-submission fill price.
@@ -1155,7 +1183,7 @@ def test_causal_clock_drift_age_and_fill_equality_boundaries() -> None:
             )
             assert r_ov.admitted is False and r_ov.rejection_reason == "TRADE_ANCHORED_DRIFT"
 
-    # 5. Half-open fill window [submit_s, submit_s + horizon_s) and minute-crossing clock.
+    # 5. Fully bounded fill window [s, s + 5) subseteq [submit_s, submit_s + horizon_s) and minute-crossing clock.
     t_fill = {
         115: TradeBucket5s(115, 5, base_m, base_m, base_m - 500_000, base_m, 500, base_m, 250, 250),
         135: TradeBucket5s(135, 5, base_m, base_m, base_m - 500_000, base_m, 500, base_m, 250, 250),
@@ -1166,6 +1194,16 @@ def test_causal_clock_drift_age_and_fill_equality_boundaries() -> None:
         None,
     )
     assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=16) == (
+        False,
+        None,
+        None,
+    )
+    assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=19) == (
+        False,
+        None,
+        None,
+    )
+    assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=20) == (
         True,
         base_m,
         135,
@@ -1249,3 +1287,207 @@ def test_negative_controls_causal_drift_stale_quote_and_headroom() -> None:
     sess_d, _ = _make_single_order_session(quotes_5s=q_drifted, trades_5s=t_drifted)
     r_d = _evaluate_leg_execution(sess_d, order, decision_minute=1, arrival_offset_s=21, config=cfg, has_5s_quotes=True)
     assert r_d.admitted is False and r_d.rejection_reason == "TRADE_ANCHORED_DRIFT"
+
+
+def test_regression_1m_fallback_fully_bounded_fill_windows() -> None:
+    """Orders submitted at 121, 141, 161 must never fill on ambiguous bar m=2 ([120, 180))."""
+    cfg = ExecConfig(name="M1_BND", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    # Bar m=2 touches limit for both sides; bar m=3 does not touch limit.
+    for side in ("LONG", "SHORT"):
+        bars_only_m2 = {m: Bar1m(100.0, 100.01, 99.99, 100.0, 50_000.0) for m in range(10)}
+        if side == "LONG":
+            bars_only_m2[2] = Bar1m(100.0, 100.1, 99.0, 100.0, 50_000.0)
+            bars_only_m2[3] = Bar1m(105.0, 105.5, 104.5, 105.0, 50_000.0)
+        else:
+            bars_only_m2[2] = Bar1m(100.0, 101.0, 99.9, 100.0, 50_000.0)
+            bars_only_m2[3] = Bar1m(95.0, 95.5, 94.5, 95.0, 50_000.0)
+        sess_m2, order = _make_single_order_session(side=side, quotes_5s={}, trades_5s={}, bars_override=bars_only_m2)
+        for off in (1, 21, 41):
+            r = _evaluate_leg_execution(
+                sess_m2, order, decision_minute=1, arrival_offset_s=off, config=cfg, has_5s_quotes=False
+            )
+            assert r.admitted is True
+            assert r.filled is False
+            assert r.rejection_reason == "LIMIT_NOT_TOUCHED_1M"
+            assert r.fill_time_s is None
+            assert r.fill_bucket_duration_s == 60
+            assert r.expire_s == 240
+
+        # Exact boundary t_arr_s=120: bar m=2 ([120, 180)) is fully contained in [120, 180).
+        r_exact = _evaluate_leg_execution(
+            sess_m2, order, decision_minute=1, arrival_offset_s=0, config=cfg, has_5s_quotes=False
+        )
+        assert r_exact.admitted is True and r_exact.filled is True
+        assert r_exact.fill_time_s == 120 and r_exact.entry_minute == 2 and r_exact.expire_s == 180
+
+        # Bar m=3 touches limit while bar m=2 does not -> all three fill at t=180.
+        bars_m3 = {m: Bar1m(100.0, 100.01, 99.99, 100.0, 50_000.0) for m in range(10)}
+        if side == "LONG":
+            bars_m3[2] = Bar1m(105.0, 105.5, 104.5, 105.0, 50_000.0)
+            bars_m3[3] = Bar1m(100.0, 100.1, 99.0, 100.0, 50_000.0)
+        else:
+            bars_m3[2] = Bar1m(95.0, 95.5, 94.5, 95.0, 50_000.0)
+            bars_m3[3] = Bar1m(100.0, 101.0, 99.9, 100.0, 50_000.0)
+        sess_m3, _ = _make_single_order_session(side=side, quotes_5s={}, trades_5s={}, bars_override=bars_m3)
+        for off in (1, 21, 41):
+            r = _evaluate_leg_execution(
+                sess_m3, order, decision_minute=1, arrival_offset_s=off, config=cfg, has_5s_quotes=False
+            )
+            assert r.admitted is True and r.filled is True
+            assert r.fill_time_s == 180 and r.fill_time_s >= r.decision_time_s
+            assert r.fill_bucket_duration_s == 60 and r.expire_s == 240 and r.entry_minute == 3
+
+        # Direct _simulate_limit_fill_1m boundary checks.
+        lim_m = 100_000_000
+        assert _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=180, limit_micros=lim_m) == (
+            False,
+            None,
+            None,
+        )
+        assert _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=239, limit_micros=lim_m) == (
+            False,
+            None,
+            None,
+        )
+        f_ok, _, f_s = _simulate_limit_fill_1m(bars_m3, side=side, submit_s=121, expire_s=240, limit_micros=lim_m)
+        assert f_ok is True and f_s == 180
+
+    # Ambiguous / non-finite / inverted OHLC bars treated as unknown.
+    bad_bars = {
+        3: Bar1m(float("nan"), 101.0, 99.0, 100.0, 1000.0),
+        4: Bar1m(100.0, 99.0, 101.0, 100.0, 1000.0),
+        5: Bar1m(-1.0, 101.0, 99.0, 100.0, 1000.0),
+    }
+    assert _simulate_limit_fill_1m(bad_bars, side="LONG", submit_s=180, expire_s=360, limit_micros=100_000_000) == (
+        False,
+        None,
+        None,
+    )
+
+    # Multi-leg 1m basket headroom: leg 0 at 121 fills on bar 3 ([180, 240)) at $95;
+    # legs arriving at 141, 161, 181 must see leg 0 reserved at limit price $100.10 until t=240.
+    pending_1m = [
+        _PendingBasketLeg(
+            symbol="AMD",
+            side="LONG",
+            planned_shares=100,
+            limit_price_usd=100.10,
+            filled=True,
+            fill_price_usd=95.00,
+            fill_time_s=180,
+            expire_s=240,
+            fill_bucket_duration_s=60,
+        )
+    ]
+    for at_s in (141, 161, 181, 239):
+        view = _causal_open_positions_at([], pending_1m, at_s=at_s)
+        assert len(view) == 1 and view[0].mark_price == 100.10
+    view_240 = _causal_open_positions_at([], pending_1m, at_s=240)
+    assert len(view_240) == 1 and view_240[0].mark_price == 95.00
+
+
+def test_regression_5s_straddling_post_expiry_bucket_excluded() -> None:
+    """Order submitted at 121 expiring at 136 must NOT fill on [120, 125) or [135, 140)."""
+    base_m = 100_000_000
+    cfg = ExecConfig(name="S5_BND", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    for side in ("LONG", "SHORT"):
+        q_ok = {115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)}
+        no_touch_px = base_m + 500_000 if side == "LONG" else base_m - 500_000
+        touch_px = base_m - 500_000 if side == "LONG" else base_m + 500_000
+        t_straddle = {
+            115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+            120: TradeBucket5s(120, 5, touch_px, touch_px, touch_px, touch_px, 500, touch_px, 250, 250),
+            125: TradeBucket5s(125, 5, no_touch_px, no_touch_px, no_touch_px, no_touch_px, 500, no_touch_px, 250, 250),
+            130: TradeBucket5s(130, 5, no_touch_px, no_touch_px, no_touch_px, no_touch_px, 500, no_touch_px, 250, 250),
+            135: TradeBucket5s(135, 5, touch_px, touch_px, touch_px, touch_px, 500, touch_px, 250, 250),
+        }
+        sess, order = _make_single_order_session(side=side, quotes_5s=q_ok, trades_5s=t_straddle)
+        r = _evaluate_leg_execution(sess, order, decision_minute=1, arrival_offset_s=1, config=cfg, has_5s_quotes=True)
+        assert r.admitted is True and r.filled is False
+        assert r.rejection_reason == "LIMIT_NOT_TOUCHED_15S"
+        assert r.fill_time_s is None and r.expire_s == 136 and r.fill_bucket_duration_s == 5
+
+        # Touching inside fully bounded bucket [125, 130) or [130, 135) DOES fill.
+        for inner_s in (125, 130):
+            t_in = dict(t_straddle)
+            t_in[inner_s] = TradeBucket5s(inner_s, 5, touch_px, touch_px, touch_px, touch_px, 500, touch_px, 250, 250)
+            s_in, _ = _make_single_order_session(side=side, quotes_5s=q_ok, trades_5s=t_in)
+            r_in = _evaluate_leg_execution(
+                s_in, order, decision_minute=1, arrival_offset_s=1, config=cfg, has_5s_quotes=True
+            )
+            assert r_in.admitted is True and r_in.filled is True
+            assert r_in.fill_time_s == inner_s
+            assert r_in.decision_time_s <= r_in.fill_time_s
+            assert r_in.fill_time_s + r_in.fill_bucket_duration_s <= r_in.expire_s
+
+
+def test_reservation_retention_and_stop_breached_at_fill() -> None:
+    """Reservations never drop before final fill bucket completes; crossed-stop fills exit at observable open."""
+    # Codex #1: order submitted at 126, expire_s=141, fill in bucket [140, 145) observable at 145.
+    pending = [
+        _PendingBasketLeg(
+            symbol="NVDA",
+            side="LONG",
+            planned_shares=100,
+            limit_price_usd=100.10,
+            filled=True,
+            fill_price_usd=99.50,
+            fill_time_s=140,
+            expire_s=141,
+            fill_bucket_duration_s=5,
+        )
+    ]
+    for at_s in (130, 140, 141, 144):
+        view = _causal_open_positions_at([], pending, at_s=at_s)
+        assert len(view) == 1 and view[0].mark_price == 100.10, f"gap at {at_s}"
+    view_145 = _causal_open_positions_at([], pending, at_s=145)
+    assert len(view_145) == 1 and view_145[0].mark_price == 99.50
+
+    # Codex #1 (unfilled): reservation expires cleanly at expire_s.
+    unfilled = [
+        _PendingBasketLeg(
+            symbol="NVDA",
+            side="LONG",
+            planned_shares=100,
+            limit_price_usd=100.10,
+            filled=False,
+            fill_price_usd=None,
+            fill_time_s=None,
+            expire_s=141,
+            fill_bucket_duration_s=5,
+        )
+    ]
+    assert len(_causal_open_positions_at([], unfilled, at_s=140)) == 1
+    assert _causal_open_positions_at([], unfilled, at_s=141) == []
+
+    # Codex #2: LONG fill at $95 below $98.50/$98.30 stop exits at observable bar open ($95), never $98.30.
+    bars_low = {m: Bar1m(95.0, 95.1, 94.9, 95.0, 50_000.0) for m in range(10)}
+    sess_low = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_low}, {}, {}, {}, {})
+    ex_px_l, ex_r_l, ex_m_l = _simulate_position_exit(
+        sess_low,
+        symbol="NVDA",
+        side="LONG",
+        entry_minute=2,
+        entry_price=95.0,
+        stop_price=98.50,
+        stop_limit_price=98.30,
+        safety_tp_price=115.0,
+        max_hold_minutes=119,
+    )
+    assert ex_px_l == 95.0 and ex_r_l == "STOP_BREACHED_AT_FILL" and ex_m_l == 3
+
+    # Codex #2: SHORT fill at $105 above $101.50/$101.70 stop exits at observable bar open ($105), never $101.70.
+    bars_hi = {m: Bar1m(105.0, 105.1, 104.9, 105.0, 50_000.0) for m in range(10)}
+    sess_hi = SessionData("2026-11-20", 1_760_000_000, 390, {"NVDA": bars_hi}, {}, {}, {}, {})
+    ex_px_s, ex_r_s, ex_m_s = _simulate_position_exit(
+        sess_hi,
+        symbol="NVDA",
+        side="SHORT",
+        entry_minute=2,
+        entry_price=105.0,
+        stop_price=101.50,
+        stop_limit_price=101.70,
+        safety_tp_price=85.0,
+        max_hold_minutes=119,
+    )
+    assert ex_px_s == 105.0 and ex_r_s == "STOP_BREACHED_AT_FILL" and ex_m_s == 3
