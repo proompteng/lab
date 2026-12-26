@@ -66,6 +66,12 @@ so Better Auth's per-request API key updates release row locks without waiting f
 remains consistent, but a crash can lose recently acknowledged writes. Source catalogs and knowledge bundles can be
 re-synced; revisit this setting if acknowledged writes must survive a crash or if synchronous replication is introduced.
 
+## Offline-access OAuth tokens after browser session expiry
+
+In pinned Auto Ontology 1.4.0, `@better-auth/oauth-provider`'s `refresh_token` grant continues rotating 30-day refresh tokens and minting fresh 1-hour opaque access tokens after the original 7-day browser `session` expires, copying the expired `sessionId` onto the new access token. However, its opaque access-token validator (`oauth2/userinfo`, called by `auto-ontology-mcp` and `frontend/auth/resolve-user.ts`) rejects any token whose `sessionId` points to an expired or missing session (`401 invalid_token`), trapping `offline_access` MCP clients (such as OpenCode and Codex) in a permanent refresh/401 loop once their initial login session ages out.
+
+The `frontend` init container `patch-oauth-offline-access` runs `frontend-oauth-offline-access.mjs` against the pinned image's `.next/server/chunks` and mounts the patched chunks read-only so `offline_access`-scoped opaque access tokens clear an expired `sid` instead of failing validation (matching refresh-token introspection and back-channel logout's `offline_access` handling), while preserving session-expiry checks for non-`offline_access` tokens and explicit `revoked`/expiration checks for all tokens. Validate locally with `bun test argocd/applications/auto-ontology/frontend-oauth-offline-access.test.ts argocd/applications/auto-ontology/oauth-discovery.test.ts`. Remove the patch when upgrading to a frontend release whose OAuth provider handles `offline_access` session expiry upstream.
+
 ## Verify MCP OAuth discovery
 
 The MCP resource advertises the Better Auth issuer `https://auto-ontology.ide-newton.ts.net/api/auth`.

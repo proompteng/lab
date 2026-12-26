@@ -1,0 +1,576 @@
+import { Effect, Option, Result } from 'effect'
+
+import { BrokerRead } from '../../broker/alpaca/model'
+import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
+import { marketCalendarQueryFromSession } from '../../cycle/runner/calendar-decisions'
+import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
+import { OperationalError, operationalError } from '../../errors'
+import { Authority } from '../../execution/contracts'
+import {
+  bindCycleExecutionSession,
+  type ExecutionSessionBinding,
+  type ExecutionSessionBindingFailure,
+} from '../../execution-session'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
+import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
+import {
+  compileJevEntry,
+  JevAwaitingEvidence,
+  JevAwaitingFreshWindow,
+  jevObservationQuery,
+  jevPricingQuery,
+} from '../../jev/runtime'
+import type { IntradaySnapshotQuery } from '../../market-data/intraday/model'
+import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
+import { continuousMarketHours, type MarketHours } from '../../market-hours'
+import type { ReconciliationPassResult } from '../../reconciler'
+import { accountEntryProtectionReasons, type Policy } from '../../risk'
+import { reconciledStateHash } from '../../reconciliation/broker-model'
+import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
+import { protectedEntryExpiresAtMs } from '../../strategy/runtime-decision'
+import { accountTradingDate, currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
+import { CandidateObservationStore } from '../candidate-observation'
+import type { EntryObservation } from '../entry-observation'
+import { loadIntradaySnapshot } from '../intraday-market-data'
+import {
+  compositionFailure,
+  nativeJevProtocol,
+  ObserveDecisionAwaitingSignal,
+  reconciliationOperationalError,
+  type ClosePlanningState,
+  type CompiledObserveStrategyDecision,
+  type CycleCalendarQueryFailure,
+  type DecisionAuthorityRequirement,
+  type JevDecisionServices,
+  type ObserveAuthorityObservation,
+  type ObserveDecisionCompositionFailure,
+  type ObserveDecisionFacts,
+  type ObserveDecisionInput,
+  type ObserveDecisionReadPreparation,
+} from './contracts'
+
+export const prepareObserveDecisionReads = <R>(
+  input: ObserveDecisionInput<R>,
+): Result.Result<ObserveDecisionReadPreparation, CycleCalendarQueryFailure | ObserveDecisionCompositionFailure> => {
+  return Result.map(
+    marketCalendarQueryFromSession(input.cycle.identity.executionSessionDate),
+    (marketCalendarQuery) => ({
+      schemaVersion: 'bayn.observe-decision-read-preparation.v2' as const,
+      marketCalendarQuery,
+    }),
+  )
+}
+
+export const validateEntryDecisionContext = <R>(
+  input: ObserveDecisionInput<R>,
+  facts: Pick<ObserveDecisionFacts, 'reconciliation' | 'evaluatedAt'>,
+): Result.Result<void, ObserveDecisionCompositionFailure | ObserveDecisionAwaitingSignal> => {
+  if (
+    facts.reconciliation.riskContext.tradingDate !==
+    (input.cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+      ? accountTradingDate(facts.evaluatedAt)
+      : input.cycle.identity.executionSessionDate)
+  ) {
+    return Result.fail(
+      compositionFailure(
+        'cycle-binding',
+        'same-pass reconciliation risk context is not from the execution session date',
+      ),
+    )
+  }
+  if (Date.parse(facts.evaluatedAt) >= unusedEntryExpiresAt(input.cycle)) {
+    return Result.fail(
+      new ObserveDecisionAwaitingSignal({
+        message: 'Entry admission expired during reconciliation',
+        readiness: {
+          reason: DecisionReadinessReason.NoEligibleCandidate,
+          message: 'The unused entry lease has expired',
+        },
+        observedAt: facts.evaluatedAt,
+        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+      }),
+    )
+  }
+  return Result.succeed(undefined)
+}
+
+export const requireEntryTurnoverCapacity = <R>(
+  input: ObserveDecisionInput<R>,
+  facts: Pick<ObserveDecisionFacts, 'reconciliation' | 'evaluatedAt'>,
+  requiredAuthority: DecisionAuthorityRequirement,
+): Result.Result<void, ObserveDecisionAwaitingSignal> =>
+  requiredAuthority === Authority.Execution &&
+  input.policy.maxDailyTradedNotionalMicros !== null &&
+  BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros) >=
+    BigInt(input.policy.maxDailyTradedNotionalMicros)
+    ? Result.fail(
+        new ObserveDecisionAwaitingSignal({
+          message: 'The daily turnover budget is exhausted; new entries await fresh session capacity',
+          readiness: {
+            reason: DecisionReadinessReason.TurnoverBudgetExhausted,
+            message: 'The daily turnover budget is exhausted; new entries await fresh session capacity',
+          },
+          observedAt: facts.evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+        }),
+      )
+    : Result.succeed(undefined)
+
+export const requireDecisionAuthority = (
+  result: ReconciliationPassResult,
+  policy: Policy,
+  authorityGenerationHash: string,
+  required: DecisionAuthorityRequirement,
+): Result.Result<ObserveAuthorityObservation, ObserveDecisionCompositionFailure> => {
+  const authority = result.riskContext.authority
+  if (
+    authority === null ||
+    result.riskContext.authorityObservedAt === null ||
+    authority.generationHash !== authorityGenerationHash ||
+    authority.maximum !== required ||
+    authority.effective !== required ||
+    result.brokerState.account.accountId !== policy.accountId
+  ) {
+    return Result.fail(
+      compositionFailure(
+        'observe-authority',
+        `same-pass reconciliation did not return the configured ${required} authority`,
+      ),
+    )
+  }
+  return Result.succeed({ authority, observedAt: result.riskContext.authorityObservedAt })
+}
+
+export const requireMutationAuthorityGeneration = (
+  result: ClosePlanningState,
+  policy: Policy,
+  authorityGenerationHash: string,
+): Result.Result<ObserveAuthorityObservation, ObserveDecisionCompositionFailure> => {
+  const authority = result.riskContext.authority
+  if (
+    authority === null ||
+    result.riskContext.authorityObservedAt === null ||
+    authority.generationHash !== authorityGenerationHash ||
+    authority.maximum !== Authority.Execution ||
+    result.brokerState.account.accountId !== policy.accountId
+  ) {
+    return Result.fail(
+      compositionFailure(
+        'observe-authority',
+        'same-pass reconciliation did not return the configured execution authority generation',
+      ),
+    )
+  }
+  return Result.succeed({ authority, observedAt: result.riskContext.authorityObservedAt })
+}
+
+export const prepareExecutionSessionBinding = <R>(
+  input: ObserveDecisionInput<R>,
+  facts: ObserveDecisionFacts,
+): Result.Result<
+  ExecutionSessionBinding,
+  ExecutionSessionBindingFailure | ObserveDecisionCompositionFailure | ObserveDecisionAwaitingSignal
+> => {
+  const context = validateEntryDecisionContext(input, facts)
+  if (Result.isFailure(context)) return Result.fail(context.failure)
+  const stateHash = reconciledStateHash(facts.reconciliation.brokerState)
+  if (Result.isFailure(stateHash)) {
+    return Result.fail(
+      compositionFailure(
+        'reconciled-state-hash',
+        'same-pass reconciled broker state is not canonicalizable',
+        stateHash.failure,
+      ),
+    )
+  }
+  const common = {
+    cycle: input.cycle,
+    planningBrokerState: {
+      observedAt: facts.reconciliation.brokerState.reconciliation.reconciledAt,
+      contentHash: stateHash.success,
+    },
+    calendar: facts.calendar.value,
+    executionModel: input.executionModel,
+  }
+  return bindCycleExecutionSession({
+    ...common,
+    executionSessionDate: input.cycle.identity.executionSessionDate,
+  })
+}
+
+export const readObserveDecisionFacts = <R>(
+  input: ObserveDecisionInput<R>,
+  preparation: ObserveDecisionReadPreparation,
+  requiredAuthority: DecisionAuthorityRequirement,
+): Effect.Effect<
+  { readonly facts: ObserveDecisionFacts; readonly portfolio: JevPortfolio },
+  OperationalError | ObserveDecisionCompositionFailure | ObserveDecisionAwaitingSignal,
+  BrokerRead | R
+> =>
+  Effect.gen(function* () {
+    const checkedAt = yield* currentUtcInstant
+    const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
+    if (Date.parse(checkedAt) >= admissionExpiresAt) {
+      yield* Effect.logInfo('Entry admission expired before broker reconciliation; skipping pre-inference reads').pipe(
+        Effect.annotateLogs({
+          cycleId: input.cycle.identity.cycleId,
+          checkedAt,
+          admissionExpiresAt: utcInstantFromEpochMillis(admissionExpiresAt),
+        }),
+      )
+      return yield* new ObserveDecisionAwaitingSignal({
+        message: 'Entry admission expired before reconciliation',
+        readiness: {
+          reason: DecisionReadinessReason.NoEligibleCandidate,
+          message: 'The unused entry lease has expired',
+        },
+        observedAt: checkedAt,
+        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+      })
+    }
+    const reconciliation = yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError))
+    const evaluatedAt = yield* currentUtcInstant
+    yield* Effect.fromResult(
+      requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
+    )
+    yield* Effect.fromResult(validateEntryDecisionContext(input, { reconciliation, evaluatedAt }))
+    if (reconciliation.riskContext.unknownMutationCount !== 0)
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Unresolved broker mutations prevent Jev entry',
+      })
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
+    const stoppedSides = reconciliation.sessionStoppedSides ?? []
+    const portfolio = yield* Effect.fromResult(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: reconciliation.brokerState,
+        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+        ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'current-decision',
+          message: 'Native Jev decision could not be constructed',
+          cause,
+        }),
+      ),
+    )
+    if (requiredAuthority === Authority.Execution) {
+      const reasons = accountEntryProtectionReasons(
+        {
+          accountEquityMicros: BigInt(portfolio.brokerState.account.equityMicros),
+          dayStartEquityMicros: BigInt(reconciliation.riskContext.dayStartEquityMicros),
+          peakEquityMicros: BigInt(reconciliation.riskContext.peakEquityMicros),
+        },
+        input.policy,
+      )
+      if (reasons.length > 0) {
+        const message = `Existing account limits block new entries: ${reasons.join(', ')}`
+        return yield* new ObserveDecisionAwaitingSignal({
+          message,
+          readiness: { reason: DecisionReadinessReason.AccountProtection, message },
+          observedAt: evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+        })
+      }
+    }
+    yield* Effect.fromResult(requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt }, requiredAuthority))
+    const brokerRead = yield* BrokerRead
+    const readCalendar: Effect.Effect<{ readonly value: MarketHours }, OperationalError> =
+      input.cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+        ? Effect.succeed({ value: continuousMarketHours })
+        : brokerRead.marketCalendar(preparation.marketCalendarQuery).pipe(
+            Effect.mapError((cause) =>
+              operationalError({
+                component: 'market-data',
+                operation: 'market-calendar',
+                message: 'execution-session calendar read failed',
+                cause,
+              }),
+            ),
+          )
+    const calendar = yield* readCalendar
+    return {
+      facts: {
+        schemaVersion: 'bayn.observe-decision-facts.v2' as const,
+        calendar,
+        reconciliation,
+        evaluatedAt: yield* currentUtcInstant,
+      },
+      portfolio,
+    }
+  })
+
+const snapshotQueryReadiness = (query: IntradaySnapshotQuery) => ({
+  rangeStartAt: query.rangeStartAt,
+  rangeEndAt: query.rangeEndAt,
+  symbols: query.symbols ?? query.universe,
+})
+
+const classifyIntradayEntrySnapshotFailure = (
+  cause: OperationalError,
+  observedAt: string,
+  submissionCutoffAt: string,
+  query: IntradaySnapshotQuery,
+  cycleId: string,
+) =>
+  Effect.gen(function* () {
+    const snapshotFailure = cause.cause
+    if (!isIntradaySnapshotPending(snapshotFailure)) return cause
+    const previous = yield* (yield* CandidateObservationStore).latestJevWindowEnd({
+      cycleId,
+      purpose: JevPurpose.Entry,
+    })
+    return new ObserveDecisionAwaitingSignal({
+      message: snapshotFailure.message,
+      readiness: {
+        ...snapshotReadiness(snapshotFailure),
+        snapshotQuery: {
+          ...snapshotQueryReadiness(query),
+          ...(Option.isSome(previous) ? { previousWindowEndAt: previous.value } : {}),
+        },
+      },
+      observedAt,
+      submissionCutoffAt,
+    })
+  })
+
+export const compileObserveStrategyDecision = <R>(
+  input: ObserveDecisionInput<R>,
+  initialFacts: ObserveDecisionFacts,
+  executionSession: ExecutionSessionBinding,
+  requiredAuthority: DecisionAuthorityRequirement,
+  portfolio: JevPortfolio,
+  observeEntry: EntryObservation,
+): Effect.Effect<
+  { readonly compiled: CompiledObserveStrategyDecision; readonly facts: ObserveDecisionFacts },
+  OperationalError | ObserveDecisionAwaitingSignal | ObserveDecisionCompositionFailure,
+  JevDecisionServices | R
+> =>
+  Effect.gen(function* () {
+    const marketData = input.intradayMarketData
+    if (marketData === undefined)
+      return yield* operationalError({
+        component: 'market-data',
+        operation: 'current-decision',
+        message: 'Jev requires the native market-data reader',
+      })
+    const protocol = yield* Effect.fromResult(nativeJevProtocol(input.strategy))
+    const candidateQuery = yield* Effect.fromResult(
+      jevObservationQuery(
+        input.cycle,
+        protocol,
+        executionSession.calendar,
+        initialFacts.evaluatedAt,
+        JevPurpose.Entry,
+        undefined,
+        !isIntradayAlphaRuntime(input.strategy),
+      ),
+    )
+    const query = candidateQuery
+    const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
+    const observationInput = {
+      cycleId: input.cycle.identity.cycleId,
+      authorityGenerationHash: input.authorityGenerationHash,
+      protocol,
+      portfolio,
+    }
+    const loadSnapshot = (query: IntradaySnapshotQuery) =>
+      Effect.suspend(() => loadIntradaySnapshot(marketData, query)).pipe(
+        Effect.catch((cause) =>
+          classifyIntradayEntrySnapshotFailure(
+            cause,
+            initialFacts.evaluatedAt,
+            input.cycle.window.submissionCutoffAt,
+            query,
+            input.cycle.identity.cycleId,
+          ).pipe(Effect.flatMap(Effect.fail)),
+        ),
+      )
+    const { snapshot, decision } = yield* observeEntry({
+      strategy: input.strategy,
+      query,
+      observation: observationInput,
+      calendar: executionSession.calendar,
+      sessionDate: input.cycle.identity.executionSessionDate,
+      observedAt: initialFacts.evaluatedAt,
+      admissionExpiresAt,
+      ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
+      loadSnapshot,
+    })
+    const hasCoHeldPositions =
+      supportsConcurrentDisjointPositions(input.strategy) &&
+      portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
+    if (
+      decision.selectedSymbols.length === 0 &&
+      (hasCoHeldPositions ||
+        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
+    ) {
+      const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
+        ? undefined
+        : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
+      // signal window's inference interval; executionAdvanceDeadline already schedules the
+      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
+      const availableAt =
+        nextWindowDueMs !== undefined &&
+        nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
+        admissionExpiresAt > Date.parse(decision.decidedAt)
+          ? utcInstantFromEpochMillis(admissionExpiresAt)
+          : undefined
+      return yield* new JevAwaitingEvidence({
+        message: 'Jev entry remains armed for a qualifying fresh signal',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+        ...(availableAt === undefined ? {} : { availableAt }),
+        entryAbstention: decision,
+      })
+    }
+    const pricingReconciliation =
+      decision.selectedSymbols.length === 0 || input.reconcileForPricing === undefined
+        ? undefined
+        : yield* input
+            .reconcileForPricing(protocol.maximumQuoteAgeMs)
+            .pipe(Effect.mapError(reconciliationOperationalError))
+    const reconciliation =
+      pricingReconciliation?.reconciliation ??
+      (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
+    const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
+    yield* Effect.fromResult(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: reconciliation.brokerState,
+        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+        ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
+      }),
+    )
+    if (reconciliation.riskContext.unknownMutationCount !== 0)
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Broker mutations changed during Jev inference',
+      })
+    if (
+      concurrentEntry &&
+      decision.selectedSymbols.some((symbol) =>
+        reconciliation.brokerState.positions.some(
+          (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+        ),
+      )
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol position opened during Jev inference',
+      })
+    yield* Effect.fromResult(
+      requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
+    )
+    if (pricingReconciliation !== undefined && pricingReconciliation.freshUntil === undefined)
+      return yield* new JevAwaitingEvidence({
+        message: 'Jev entry awaits reconciliation covering the execution quote lifetime',
+        readiness: DecisionReadinessReason.InferenceUnavailable,
+      })
+    const pricingAt = yield* currentUtcInstant
+    yield* Effect.fromResult(
+      requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt: pricingAt }, requiredAuthority),
+    )
+    const sourceExpiresAt = protectedEntryExpiresAtMs(decision)
+    const brokerHeadroomExhaustedAt = (at: number) =>
+      pricingReconciliation?.freshUntil !== undefined &&
+      at + protocol.maximumQuoteAgeMs >= pricingReconciliation.freshUntil
+    if (
+      Date.parse(pricingAt) >= Math.min(sourceExpiresAt, admissionExpiresAt) ||
+      brokerHeadroomExhaustedAt(Date.parse(pricingAt))
+    )
+      return yield* new JevAwaitingEvidence({
+        message: 'Jev evidence or entry admission expired before fresh reconciliation and pricing completed',
+        readiness:
+          Date.parse(pricingAt) >= sourceExpiresAt &&
+          Date.parse(pricingAt) < admissionExpiresAt &&
+          !brokerHeadroomExhaustedAt(Date.parse(pricingAt))
+            ? DecisionReadinessReason.InferenceExpired
+            : DecisionReadinessReason.InferenceUnavailable,
+      })
+    const pricingQuery =
+      decision.selectedSymbols.length === 0
+        ? undefined
+        : yield* Effect.fromResult(
+            jevPricingQuery(input.cycle, protocol, executionSession.calendar, pricingAt, decision.selectedSymbols),
+          )
+    const pricingSnapshot =
+      pricingQuery === undefined
+        ? snapshot
+        : yield* loadIntradaySnapshot(marketData, pricingQuery).pipe(
+            Effect.catch((cause) =>
+              classifyIntradayEntrySnapshotFailure(
+                cause,
+                pricingAt,
+                input.cycle.window.submissionCutoffAt,
+                pricingQuery,
+                input.cycle.identity.cycleId,
+              ).pipe(Effect.flatMap(Effect.fail)),
+            ),
+          )
+    const evaluatedAt = yield* currentUtcInstant
+    if (Date.parse(evaluatedAt) >= Math.min(sourceExpiresAt, admissionExpiresAt))
+      return yield* new JevAwaitingEvidence({
+        message: 'Jev evidence or entry admission expired before fresh reconciliation and pricing completed',
+        readiness:
+          Date.parse(evaluatedAt) >= sourceExpiresAt &&
+          Date.parse(evaluatedAt) < admissionExpiresAt &&
+          !brokerHeadroomExhaustedAt(Date.parse(evaluatedAt))
+            ? DecisionReadinessReason.InferenceExpired
+            : DecisionReadinessReason.InferenceUnavailable,
+      })
+    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot))
+    return {
+      compiled: {
+        ...compiled,
+        decisionSnapshotBars: snapshot.bars,
+        signalDate: input.cycle.identity.executionSessionDate,
+      },
+      facts: { ...initialFacts, reconciliation, evaluatedAt },
+    }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof JevAwaitingFreshWindow
+        ? new ObserveDecisionAwaitingSignal({
+            message: cause.message,
+            observedAt: initialFacts.evaluatedAt,
+            submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+            readiness: {
+              reason: DecisionReadinessReason.SignalWindowObserved,
+              message: cause.message,
+              availableAt: cause.availableAt,
+            },
+          })
+        : cause instanceof JevAwaitingEvidence
+          ? new ObserveDecisionAwaitingSignal({
+              message: cause.message,
+              ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+              observedAt: initialFacts.evaluatedAt,
+              submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+              readiness: {
+                reason: cause.readiness,
+                message: cause.message,
+                ...(cause.availableAt === undefined ? {} : { availableAt: cause.availableAt }),
+              },
+            })
+          : cause instanceof OperationalError ||
+              cause instanceof ObserveDecisionAwaitingSignal ||
+              cause._tag === 'ObserveDecisionCompositionFailure'
+            ? cause
+            : operationalError({
+                component: 'strategy',
+                operation: 'current-decision',
+                message: 'Native Jev decision could not be constructed',
+                cause,
+              }),
+    ),
+  )

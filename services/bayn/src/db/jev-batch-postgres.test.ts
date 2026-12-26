@@ -319,8 +319,12 @@ test.each([
             }
             if (query.includes('SELECT payload FROM jev_staged_'))
               return TestClock.adjust('readDelayMs' in scenario ? scenario.readDelayMs : 0).pipe(Effect.as([]))
-            if (query.includes('INSERT INTO jev_staged_dispatch_claims'))
-              return Effect.succeed([{ claim_hash: parameters[2] }])
+            if (query.includes('INSERT INTO jev_staged_dispatch_claims')) {
+              const encoded = parameters[0]
+              if (typeof encoded !== 'string') throw new Error('Expected parameterized visual claims JSON')
+              const claims = JSON.parse(encoded) as { readonly request_id: string }[]
+              return Effect.succeed(claims.map(({ request_id }) => ({ request_id })))
+            }
             throw new Error(`Unexpected admission query: ${query}`)
           },
           get(target, property, receiver) {

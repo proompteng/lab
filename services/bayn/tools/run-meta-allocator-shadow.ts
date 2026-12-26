@@ -48,9 +48,9 @@ const demo: ShadowReplay = {
         maxWeightMicros: '250000',
       },
       {
-        sleeveId: 'Macro V3',
+        sleeveId: 'Intraday B1',
         manifestGen: 0,
-        ownedSymbols: ['TLT'],
+        ownedSymbols: ['SMH'],
         initialScoreMicros: '1000000',
         maxWeightMicros: '650000',
       },
@@ -66,12 +66,12 @@ const demo: ShadowReplay = {
   sessions: (
     ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06', '2026-11-09', '2026-11-10'] as const
   ).map((sessionDate, index): ShadowSession => {
-    const macroReturn = index >= 2 && index <= 4 ? '-40000' : '2500'
+    const b1Return = index >= 2 && index <= 4 ? '-40000' : '2500'
     return {
       sessionDate,
       actions:
         index === 0
-          ? ['B0', 'Macro V3'].flatMap((sleeveId) => [
+          ? ['B0', 'Intraday B1'].flatMap((sleeveId) => [
               { _tag: 'ApplyEvidence', sleeveId, evidenceGen: 0 },
               { _tag: 'QualifyPaper', sleeveId },
               { _tag: 'PromoteShadow', sleeveId, killEpoch: 0 },
@@ -85,9 +85,9 @@ const demo: ShadowReplay = {
       observations: [
         { sleeveId: 'B0', returnMicros: '6000', decayDiffMicros: '6000', manifestGen: 0, hasPendingExposure: false },
         {
-          sleeveId: 'Macro V3',
-          returnMicros: macroReturn,
-          decayDiffMicros: macroReturn,
+          sleeveId: 'Intraday B1',
+          returnMicros: b1Return,
+          decayDiffMicros: b1Return,
           manifestGen: 0,
           hasPendingExposure: false,
         },
@@ -122,13 +122,13 @@ const replay = (input: ShadowReplay, source: 'demo' | 'input') =>
       state = next
       snapshots.push(receipt)
       const b0 = session.observations.find(({ sleeveId }) => sleeveId === 'B0')
-      const macro = session.observations.find(({ sleeveId }) => sleeveId === 'Macro V3')
-      if (b0 === undefined || macro === undefined) {
+      const b1 = session.observations.find(({ sleeveId }) => sleeveId === 'Intraday B1')
+      if (b0 === undefined || b1 === undefined) {
         return yield* Result.fail(
-          new ShadowReplayError({ message: 'The static 50/50 baseline requires B0 and Macro V3' }),
+          new ShadowReplayError({ message: 'The static 50/50 baseline requires B0 and Intraday B1' }),
         )
       }
-      const gross = twiceScale + BigInt(b0.returnMicros) + BigInt(macro.returnMicros)
+      const gross = twiceScale + BigInt(b0.returnMicros) + BigInt(b1.returnMicros)
       static5050 =
         gross === 0n || static5050 === null
           ? null

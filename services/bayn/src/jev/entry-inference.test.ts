@@ -258,9 +258,14 @@ describe('claimed sequential entry inference', () => {
     const result = Result.getOrThrow(await run(claim, setup))
     const disposition = result.handoff.disposition
     expect(setup.events.filter((event) => event === 'visual')).toHaveLength(visualCalls)
-    if (disposition.status !== 'READY' && disposition.status !== 'NO_FUNDED_PROPOSALS')
+    if (
+      result.handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+      (result.handoff.disposition.status !== 'READY' && result.handoff.disposition.status !== 'NO_FUNDED_PROPOSALS')
+    )
       throw new Error('Expected completed chart assessment')
-    expect(disposition.evaluation.proposals.map((proposal) => proposal.source.setup)).toEqual([...setups])
+    expect(result.handoff.disposition.evaluation.proposals.map((proposal) => proposal.source.setup)).toEqual([
+      ...setups,
+    ])
     if (setups.length === 0) {
       expect(disposition.status).toBe('NO_FUNDED_PROPOSALS')
       expect(setup.events).not.toContain('jev')
@@ -509,7 +514,7 @@ describe('claimed sequential entry inference', () => {
     expect(setup.handoffs).toEqual([handoff])
     expect(Result.isSuccess(decodeEntryHandoff(claim, handoff))).toBe(true)
     expect(handoff.disposition.status).toBe('READY')
-    if (handoff.disposition.status === 'READY') {
+    if (handoff.schemaVersion === 'bayn.entry-handoff.v5' && handoff.disposition.status === 'READY') {
       expect(handoff.disposition.visual.response.usage.input_tokens).toBe(100)
       expect(handoff.disposition.evaluation.proposals.length).toBeGreaterThan(0)
     }

@@ -31,7 +31,7 @@ import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive, makeJevEvaluationStore } from './jev-evaluation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -111,9 +111,7 @@ describePostgres('PostgreSQL cohort receipt persistence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
+        yield* resetAndMigratePostgresSchema
         yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
           VALUES (${replayAccountId}, ${'d'.repeat(64)}, ${observedAt})`
         yield* (yield* CycleStore).acquire(fixture.draft, observedAt)

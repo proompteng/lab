@@ -36,7 +36,26 @@ test('the registered Kubernetes namespaces match the executor RBAC without grant
   )
   expect(development.spec.template.spec.serviceAccountName).toBe('opencode')
   expect(development.spec.template.spec.automountServiceAccountToken).toBe(false)
-  expect(development.spec.template.spec.volumes.some((volume: { projected?: unknown }) => volume.projected)).toBe(false)
+  const projectedVolumes = development.spec.template.spec.volumes.filter(
+    (volume: { projected?: unknown }) => volume.projected,
+  )
+  expect(projectedVolumes).toEqual([
+    {
+      name: 'agents-shell',
+      projected: {
+        defaultMode: 0o440,
+        sources: [
+          {
+            serviceAccountToken: {
+              audience: 'https://agents-shell.proompteng.ai/mcp',
+              expirationSeconds: 3600,
+              path: 'token',
+            },
+          },
+        ],
+      },
+    },
+  ])
   const research = manifests('argocd/applications/opencode/research.yaml').find(
     (resource) => resource.kind === 'Deployment',
   )

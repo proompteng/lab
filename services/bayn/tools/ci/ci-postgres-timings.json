@@ -52,7 +52,6 @@
     "src/db/streaming-snapshot.integration.test.ts": 23298,
     "src/db/visual-non-dispatch-migration.integration.test.ts": 9871,
     "src/execution/intents/blocked-cycle-postgres.integration.test.ts": 20844,
-    "src/execution/mutations/execution-build.integration.test.ts": 4611,
     "src/execution/mutations/expired-entry-cancellation.integration.test.ts": 6195,
     "src/execution/writer-fence.integration.test.ts": 4933,
     "src/forward-performance/postgres/alpha-decisions.integration.test.ts": 337,
@@ -76,7 +75,6 @@
     "src/system-assessment/alpha-observation-witness.integration.test.ts": 8364,
     "src/system-assessment/operational-source-cut.integration.test.ts": 8751,
     "src/system-assessment/postgres.integration.test.ts": 74803,
-    "tools/jev/calibration-inventory.integration.test.ts": 101608,
     "tools/ontology/auto-ontology-postgres.integration.test.ts": 2894,
     "tools/operations/postclose-controller-evidence/postgres.integration.test.ts": 2626
   }

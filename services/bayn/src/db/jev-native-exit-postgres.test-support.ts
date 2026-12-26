@@ -35,7 +35,7 @@ import { advancePositionProtection } from '../observe-composition/position-prote
 import { executionEvidenceContinuationDelayMs } from '../observe-composition/recovery-driver'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { ensureExecutionCycleClosure } from '../observe-composition/execution-cycle'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeExecutionCycleClosure, ExecutionCycleClosureStore } from './execution-cycle-closure'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'
@@ -76,6 +76,7 @@ export const nativeExitPersistence = async (
 ) => {
   const providerClock = await Effect.runPromise(Clock.clockWith(Effect.succeed))
   const short = entrySide === OrderSide.Sell
+  const timed = scenario === 'timed-recovery'
   const partialTarget = scenario.startsWith('protection-partial-target')
   const partialExit = partialTarget || scenario.startsWith('protection-partial-stop')
   const partialStop = partialExit && !partialTarget
@@ -232,9 +233,11 @@ export const nativeExitPersistence = async (
           entrySide === OrderSide.Sell ? 'EquityShortBracket' : 'Bracket',
         )
       }
+      const heldMinutes = timed ? 44.5 : 3
       const { managed, portfolio } = yield* seedManagedPosition({
         entryDocument: document,
-        observedAt: new Date(Date.parse(document.createdAt) + 3 * 60_000 + 2000).toISOString(),
+        heldMinutes,
+        observedAt: new Date(Date.parse(document.createdAt) + heldMinutes * 60_000 + 2000).toISOString(),
         ...(scenario.startsWith('protection-') ? { nativeProtection: 'strategy' as const, settleEntry: true } : {}),
         ...(partialExit || scenario === 'protection-native-tp-keeps-coverage' || scenario === 'protection-be30'
           ? { completeNativeEntry: true }
@@ -337,7 +340,9 @@ export const nativeExitPersistence = async (
       })
       if (management._tag !== 'Exit') throw new Error('Expected native Jev exit')
       const exitTarget = management.target
-      expect(exitTarget.reason).toBe(short ? JevExitReason.ProtectiveStop : JevExitReason.ProfitTarget)
+      expect(exitTarget.reason).toBe(
+        timed ? JevExitReason.MaximumHold : short ? JevExitReason.ProtectiveStop : JevExitReason.ProfitTarget,
+      )
       expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
       if (reconciliation.riskContext.authority === null) throw new Error('Expected execution authority')
       const closeFacts: ReconciliationPassResult = {
@@ -1319,7 +1324,7 @@ export const nativeExitPersistence = async (
         ).toEqual([{ stopped: true }])
         return
       }
-      if (scenario !== 'recovery') {
+      if (scenario !== 'recovery' && !timed) {
         if (scenario === 'expires-during-insert') {
           yield* sql`CREATE FUNCTION advance_test_exit_clock() RETURNS trigger LANGUAGE plpgsql AS $function$
           BEGIN

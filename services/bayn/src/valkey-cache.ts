@@ -137,9 +137,15 @@ export const makeValkeyCache = Effect.gen(function* () {
   })
   // Native close waits for replies; cache scope exit and cancellation must abort stalled sockets.
   yield* Effect.addFinalizer(() => destroy)
+  let wireInFlight = false
   const invoke = <A>(operation: CacheOperation, run: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({
-      try: run,
+      try: (signal) => {
+        wireInFlight = true
+        return run(signal).finally(() => {
+          wireInFlight = false
+        })
+      },
       catch: (cause) =>
         new ValkeyCacheError({
           operation,
@@ -164,7 +170,9 @@ export const makeValkeyCache = Effect.gen(function* () {
         }).pipe(
           withObservedStage('bayn.valkey.connect', { dependency: 'valkey', operation, diagnosticOnly: true }),
           Effect.andThen(run),
-          Effect.onInterrupt(() => destroy),
+          Effect.onInterrupt(() =>
+            Effect.suspend(() => (wireInFlight || deadlineCause?.() === undefined ? destroy : Effect.void)),
+          ),
           Effect.tapError(() => destroy),
         )
       }),
@@ -234,7 +242,7 @@ export const makeValkeyCache = Effect.gen(function* () {
             return Effect.fail(
               new ValkeyCacheError({ operation: 'get', message: 'Versioned reads require Valkey tracking' }),
             )
-          if (version === undefined || versions.get(key) !== version) return command('get', loadVersioned(key))
+          if (version === undefined) return command('get', loadVersioned(key))
           return command(
             'exists',
             Effect.gen(function* () {

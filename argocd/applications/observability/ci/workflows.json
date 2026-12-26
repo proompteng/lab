@@ -105,6 +105,10 @@
       "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "shadow-worker-tests",
+      "pattern": "^shadow-worker-tests(?: \\(.*\\))?$"
+    },
+    {
       "id": "formal-verification",
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },
@@ -151,6 +155,16 @@
     {
       "id": "required",
       "pattern": "^Bayn release gate(?: \\(.*\\))?$"
+    }
+  ],
+  "bayn-premarket.yml": [
+    {
+      "id": "preflight",
+      "pattern": "^preflight(?: \\(.*\\))?$"
+    },
+    {
+      "id": "replay",
+      "pattern": "^replay(?: \\(.*\\))?$"
     }
   ],
   "bumba-ci.yml": [

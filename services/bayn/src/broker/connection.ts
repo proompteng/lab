@@ -253,6 +253,7 @@ const probeTransitions = [
   { guard: 'unavailable', target: 'Unavailable' },
   { guard: 'identityDrift', target: 'AccountMismatch' },
   { guard: 'permissionDenied', target: 'PermissionDenied' },
+  { guard: 'cashFeesPending', target: 'CashFeesPending' },
   { target: 'Usable' },
 ] as const
 
@@ -264,6 +265,10 @@ export const brokerConnectionMachine = setup({
       event.observation._tag === 'Available' && event.observation.value.accountId !== event.expectedAccountId,
     permissionDenied: ({ event }) =>
       event.observation._tag === 'Available' && event.observation.value.permissionError !== null,
+    cashFeesPending: ({ event }) =>
+      event.observation._tag === 'Available' &&
+      event.observation.value.cashFeesPendingError !== null &&
+      event.observation.value.cashFeesPendingError !== undefined,
   },
 }).createMachine({
   id: 'brokerConnection',
@@ -274,6 +279,7 @@ export const brokerConnectionMachine = setup({
     Unavailable: { on: { PROBE: probeTransitions } },
     AccountMismatch: { on: { PROBE: probeTransitions } },
     PermissionDenied: { on: { PROBE: probeTransitions } },
+    CashFeesPending: { on: { PROBE: probeTransitions } },
   },
 })
 
@@ -294,7 +300,9 @@ export const projectBrokerConnection = (
             ? 'AccountMismatch'
             : current.readAvailable
               ? 'Usable'
-              : 'PermissionDenied',
+              : current.observationFailure === 'CASH_FEES_PENDING'
+                ? 'CashFeesPending'
+                : 'PermissionDenied',
   })
   const next = getNextSnapshot(brokerConnectionMachine, snapshot, {
     type: 'PROBE',
@@ -305,16 +313,25 @@ export const projectBrokerConnection = (
     ...broker,
     configured: true,
     accountId: observation._tag === 'Available' ? observation.value.accountId : null,
-    accountBound: next.matches('Usable') || next.matches('PermissionDenied'),
-    readAvailable: observation._tag === 'Available' && observation.value.permissionError === null,
+    accountBound: next.matches('Usable') || next.matches('PermissionDenied') || next.matches('CashFeesPending'),
+    readAvailable:
+      observation._tag === 'Available' &&
+      observation.value.permissionError === null &&
+      !next.matches('CashFeesPending'),
     checkedAt,
     error: next.matches('AccountMismatch')
       ? 'Alpaca account identity drift detected'
-      : observation._tag === 'Available'
-        ? observation.value.permissionError
-        : observation.error,
-    ...(observation._tag === 'Unavailable' && observation.observationFailure !== undefined
-      ? { observationFailure: observation.observationFailure }
-      : {}),
+      : next.matches('CashFeesPending')
+        ? observation._tag === 'Available'
+          ? (observation.value.cashFeesPendingError ?? 'Broker observation is awaiting cash fee settlement')
+          : observation.error
+        : observation._tag === 'Available'
+          ? observation.value.permissionError
+          : observation.error,
+    ...(next.matches('CashFeesPending')
+      ? { observationFailure: 'CASH_FEES_PENDING' as const }
+      : observation._tag === 'Unavailable' && observation.observationFailure !== undefined
+        ? { observationFailure: observation.observationFailure }
+        : {}),
   }
 }

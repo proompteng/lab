@@ -30,7 +30,7 @@ const agentsSafetySelector = {
 const retiredSafetyNamespace = 'bayn'
 const safetyNamespaces = [...trafficNeutralSafetyNamespaces, retiredSafetyNamespace]
 const enforcedNamespaces = ['hermes']
-const optionalReviewedNamespaces = ['glitchtip', 'jangar']
+const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch', 'traefik']
 const retiredSafetySelector = {
   'network-policy.proompteng.ai/retired-rollout-policy': retiredSafetyNamespace,
 }
@@ -50,6 +50,8 @@ export const productionPaths = {
   kargoSmokePolicies: 'argocd/applications/kargo/smoke-access.yaml',
   keycloakPolicies: 'argocd/applications/keycloak/network-policy.yaml',
   ofzPolicies: 'argocd/applications/ofz/control-plane/network-policy.yaml',
+  researchPolicies: 'argocd/applications/agents/openresearch/access/networkpolicy.yaml',
+  traefikPolicies: 'argocd/applications/traefik/openresearch.yaml',
   opencodePolicies: 'argocd/applications/opencode/networkpolicy.yaml',
   opencodeResearchPolicies: 'argocd/applications/opencode/research.yaml',
   paperlessPolicies: 'argocd/applications/paperless/network.yaml',
@@ -97,6 +99,7 @@ export const reviewedPolicySources = {
   observability: ['grafanaRehearsalPolicies'],
   ofz: ['ofzPolicies'],
   opencode: ['opencodePolicies', 'opencodeResearchPolicies', 'kargoSmokePolicies'],
+  openresearch: ['researchPolicies'],
   paperless: ['paperlessPolicies'],
   pelican: ['pelicanPolicies'],
   proompteng: ['proomptengPolicies', 'platformAdminPolicies', 'kargoSmokePolicies'],
@@ -110,12 +113,12 @@ export const reviewedPolicySources = {
     'cassandra509Policies',
     'elasticRehearsalPolicies',
   ],
+  traefik: ['traefikPolicies'],
 } as const
 
-// These namespaces combine policies rendered by a pinned Helm chart or owned by an external repository.
+// These namespaces combine policies rendered by a pinned Helm chart.
 const renderedPolicyHashes = {
   'rook-ceph': '72ec16072dbec52057f238d5cdb5b7639465636dbd575ee4dc5a924abdee9732',
-  stash: '3c37c453fa3602be001fc391ee78af346103d89841d21d42803b91c0605ac8c7',
 }
 
 export type ProductionPath = keyof typeof productionPaths
@@ -381,9 +384,11 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     `printf '%s\\n' ${requiredReviewedNamespaces}\n`,
     `${reviewedNamespaces.join('|')})`,
     'if [[ "$actual_reviewed_policy_hash" != "$expected_reviewed_policy_hash" ]]',
+    'network-policy\\.proompteng\\.ai/externally-managed',
   ])
   requireTerms(failures, productionPaths.coverageProbe, files.coverageProbe, [
     `printf '%s\\n' hermes ${requiredReviewedNamespaces}\n`,
+    'network-policy\\.proompteng\\.ai/externally-managed',
   ])
   for (const key of ['preflightHook', 'coverageProbe'] as const) {
     const script = files[key].replace(/^[ \t]+/gm, '')

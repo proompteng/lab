@@ -7,6 +7,7 @@ import { Sha256Schema, SignedMicrosSchema, UtcInstantSchema } from '../schemas'
 import { cashFlowTotals, type CashFlowEvidenceSchema } from './cash-flows'
 import type { AccountMarkSchema } from './valuation'
 import { cashSettlementMatches } from './cash-settlements'
+import { compareCodePoint } from '../compare'
 
 export const CashHistorySchema = Schema.Struct({
   sourceHash: Sha256Schema,
@@ -140,7 +141,7 @@ export const indexCashHistory = (history: CashHistory) => {
         uncertain: change.earliestAt < change.latestAt ? -1 : 0,
       },
     ])
-    .sort((a, b) => a.at.localeCompare(b.at))
+    .sort((a, b) => compareCodePoint(a.at, b.at))
   const totals: { at: string; amount: bigint; uncertain: number }[] = []
   let amount = 0n
   let uncertain = 0

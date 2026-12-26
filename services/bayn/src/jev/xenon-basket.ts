@@ -1,0 +1,166 @@
+import { Result } from 'effect'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import {
+  applyV59BasketHedgePolicy,
+  evaluateV59XenonJevFilter,
+  type V59XenonFilterDecision,
+  type V59XenonJevRequest,
+} from './v59-xenon-jev-questions'
+import type { entryCapacity } from './entry-capacity'
+import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } from './xenon-signals'
+import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
+import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+
+type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
+type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
+
+export const fundV59Order = (
+  observation: XenonFundingObservation,
+  capacity: Capacity,
+  order: XenonCandidateFeatureContext['order'],
+  ctx?: XenonCandidateFeatureContext,
+) => {
+  const cluster = portfolioRiskClusterForSymbol(order.symbol)
+  if (
+    cluster !== undefined &&
+    (capacity.heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >=
+      capacity.portfolioRiskPolicy.maxSameDirectionPerCluster
+  )
+    return Result.succeed(null)
+  const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
+  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+  return fundXenonEntry(observation, order, capacity.availableSharesFor, {
+    executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+    ...(ctx === undefined
+      ? {}
+      : {
+          minute: ctx.signalMinute,
+          originatingMinute: ctx.originatingMinute,
+          originatingBarCloseMicros: ctx.originatingBarCloseMicros,
+        }),
+    ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
+    ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy } : {}),
+  })
+}
+
+export const selectFundedXenonBasket = (
+  observation: XenonFundingObservation & { readonly xenonFilledSymbols?: readonly string[] },
+  capacity: Capacity,
+  plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
+  lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
+) =>
+  Result.gen(function* () {
+    const { equityMicros, heldSymbols } = capacity
+    const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
+    const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
+    const filledSet = new Set(observation.xenonFilledSymbols ?? [])
+    const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
+    for (const position of observation.portfolio?.brokerState.positions ?? []) {
+      const qty = BigInt(position.quantityAtoms)
+      if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
+    }
+    const reconciled = usesReconciledXenonBaskets(observation.protocol)
+    const admission = usesXenonVetoes(observation.protocol) ? 'VETO_ONLY' : 'CONVICTION'
+    const decisionsBySymbol: Record<string, BasketLegDecision> = {}
+    // A leg excluded by the planner before inference has no Jev verdict to reject.
+    const orders = reconciled
+      ? plan.fullOriginatingOrders.filter(({ symbol }) => filledSet.has(symbol) || contextBySymbol.has(symbol))
+      : plan.fullOriginatingOrders
+
+    for (const order of orders) {
+      if (order.action !== 'ENTER') continue
+      const { symbol, tag } = order
+      const held = heldDirectionBySymbol.get(symbol)
+      if (reconciled) {
+        // A broker position can only complete this basket with a matching fill from this window.
+        if (held !== undefined || filledSet.has(symbol)) {
+          if (held !== order.side || !filledSet.has(symbol)) return { entryPlanRejections, selected: [] }
+          continue
+        }
+      } else if (filledSet.has(symbol) || held === order.side) {
+        // Retained protocols ranked held legs as perfect scores.
+        decisionsBySymbol[symbol] = { admitted: true, rejectionReason: null, compositeQualityMicros: 1_000_000n }
+        continue
+      }
+      const inf = lookup(symbol)
+      if (inf === undefined) {
+        entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+        continue
+      }
+      const filterDecision = evaluateV59XenonJevFilter({
+        admission,
+        request: inf.request,
+        rawResponse: inf.rawResponse,
+        symbol,
+        tag,
+        side: order.side,
+      })
+      decisionsBySymbol[symbol] = filterDecision
+      if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+    }
+
+    const selectBasket = () =>
+      applyV59BasketHedgePolicy({
+        orders,
+        decisionsBySymbol,
+        mode: 'STRICT_HEDGE_PRESERVING',
+        equityMicros,
+        ...(reconciled ? { reconciledFills: filledSet } : {}),
+      })
+    const basket = selectBasket()
+    if (!reconciled) {
+      // Historical receipts recorded provisional exclusions before re-ranking unfunded legs.
+      for (const symbol of Object.keys(basket.droppedReasons)) {
+        entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
+    }
+
+    // Fixed-point funding validation: evaluate funding and cluster caps across every un-filled/un-held leg
+    // in the active basket and reapply STRICT_HEDGE_PRESERVING until every admitted leg (including any F3
+    // replacement leg or rescaled F1 hedge) is verified funded at its exact final notional.
+    const fundedBySymbol = new Map<string, { readonly notionalMicros: bigint; readonly funded: FundedXenonEntry }>()
+    let finalBasket = basket
+    for (let iteration = 0; iteration <= orders.length; iteration++) {
+      let changed = false
+      for (const order of finalBasket.admittedOrders) {
+        if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) continue
+        const prior = fundedBySymbol.get(order.symbol)
+        if (prior !== undefined && prior.notionalMicros === order.notionalMicros) continue
+        const ctx = contextBySymbol.get(order.symbol)
+        const funded = ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx)
+        if (funded === null) {
+          changed = true
+          fundedBySymbol.delete(order.symbol)
+          entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
+          delete decisionsBySymbol[order.symbol]
+        } else {
+          fundedBySymbol.set(order.symbol, { notionalMicros: order.notionalMicros, funded })
+        }
+      }
+      if (!changed) break
+      finalBasket = selectBasket()
+    }
+    for (const symbol of Object.keys(finalBasket.droppedReasons)) {
+      if (reconciled && !contextBySymbol.has(symbol)) continue
+      entryPlanRejections[symbol] ??= Object.hasOwn(basket.droppedReasons, symbol)
+        ? 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+        : 'NO_FUNDED_CANDIDATES'
+    }
+
+    for (const order of finalBasket.admittedOrders) {
+      if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
+      const verified = fundedBySymbol.get(order.symbol)
+      if (verified === undefined || verified.notionalMicros !== order.notionalMicros) continue
+      const { funded } = verified
+      return {
+        entryPlanRejections,
+        selected: [{ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan }],
+        ...(funded.shortLiquidityGateDecision === undefined
+          ? {}
+          : { shortLiquidityGateDecisions: [funded.shortLiquidityGateDecision] }),
+      }
+    }
+    return { entryPlanRejections, selected: [] }
+  })

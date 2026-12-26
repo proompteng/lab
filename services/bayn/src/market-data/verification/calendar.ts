@@ -15,6 +15,7 @@ import {
   validateBoundSessions,
   withoutSnapshot,
 } from './shared'
+import { compareCodePoint } from '../../compare'
 
 export interface VerifiedCalendar {
   readonly verifiedManifest: VerifiedManifest
@@ -80,7 +81,9 @@ export const verifyCalendar = (
     verifyManifest(manifests, request),
     Result.flatMap((verifiedManifest) => {
       const { finalizedSnapshot, manifest, universe } = verifiedManifest
-      const orderedSessions = [...sessions].sort((left, right) => left.session_date.localeCompare(right.session_date))
+      const orderedSessions = [...sessions].sort((left, right) =>
+        compareCodePoint(left.session_date, right.session_date),
+      )
       const duplicate = orderedSessions.find(
         (session, index) => index > 0 && orderedSessions[index - 1]?.session_date === session.session_date,
       )

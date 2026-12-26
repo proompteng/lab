@@ -17,7 +17,7 @@ import numpy as np
 
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.experiments.alpha30_filings import FEATURES, cache_filings, event_panel, load_filings
-from bayn_research.experiments.alpha30_panel import CUTOFF, SECTORS, STOCKS, Panel, load_panel
+from bayn_research.experiments.alpha30_panel import SECTORS, STOCKS, Panel, load_panel
 from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.kernels.xbrl_factor_ops import load_company_facts
 from bayn_research.playground.colab_runner import (
@@ -29,7 +29,7 @@ from bayn_research.playground.colab_runner import (
     Payload,
     run_workload_on_bridge,
 )
-from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import sha256_file
 
 EXPERIMENT = "ALPHA-30"
 SOURCE = Path(__file__).resolve().parents[1]
@@ -57,18 +57,11 @@ def universe() -> tuple[str, ...]:
 
 
 def daily_stocks(path: Path) -> tuple[str, np.ndarray, np.ndarray, np.ndarray]:
-    pack = open_pack(path, path.name)
-    if (
-        pack.manifest["kind"] != "archive"
-        or pack.manifest["max_date"] != CANONICAL_DEV_CUTOFF
-        or CUTOFF != CANONICAL_DEV_CUTOFF
-    ):
-        raise ValueError("ALPHA-30 requires the registered archive development pack")
-    data = load_daily(pack)
-    stocks = data["stock_mask"]
-    if tuple(data["equity_symbols"][stocks]) != universe():
-        raise ValueError("ALPHA-30 requires the exact 138-stock development roster")
-    return pack.sha256, data["equity_dates"], data["equity_bars"][:, stocks], data["baseline"]
+    del path
+    raise RuntimeError(
+        "ALPHA-30 daily_stocks requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def prepare(pack: Path, sector_path: Path, sec: Path, packet: Path) -> dict:

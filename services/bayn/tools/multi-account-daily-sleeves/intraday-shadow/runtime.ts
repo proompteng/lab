@@ -311,7 +311,7 @@ const consolidated = async (
             ctx.console.warn('Consolidated quote read rejected', at, symbol, error.reason, error.status)
             return null
           }
-          throw new Error('Consolidated quote read failed')
+          throw new Error('Consolidated quote read failed', { cause: error })
         }
       },
       { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },
@@ -361,7 +361,19 @@ export const shadowHandlers = (market: Market) => {
           }
           const key = resultKey(day.session)
           const warm = await ctx.get<Warm>('warm')
-          const recorded = await ctx.get<Journal>(key)
+          let recorded = await ctx.get<Journal>(key)
+          const pendingBeforeAudit = await ctx.get<Cut>('pending')
+          if (
+            pendingBeforeAudit !== null &&
+            recorded !== null &&
+            warm?.key === key &&
+            recorded.historyHash === warm.hash
+          ) {
+            stage = 'settlement'
+            recorded = await settle(ctx, market, signal, recorded, pendingBeforeAudit, closeTime(day))
+            ctx.set(key, recorded)
+            ctx.set('latest', day.session)
+          }
           const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
             const prices = await auditPrices(result, async (at, names) => {
@@ -406,12 +418,19 @@ export const shadowHandlers = (market: Market) => {
         const key = resultKey(day.session)
         const savedJournal = await ctx.get<Journal>(key)
         const warm = current === null && savedJournal === null ? await prepare(ctx, market, window, signal) : current
-        const journal = savedJournal ?? (await ctx.get<Journal>(key))
+        let journal = savedJournal ?? (await ctx.get<Journal>(key))
         if (warm?.key !== key || journal === null || journal.historyHash !== warm.hash) {
           // A retry cannot restore a different frozen history. Never overwrite its journal.
           ctx.set('fault', { at: now, stage: 'history' } satisfies Fault)
           await arm(ctx, closeTime(day))
           return
+        }
+        const pendingCut = await ctx.get<Cut>('pending')
+        if (pendingCut !== null) {
+          stage = 'settlement'
+          journal = await settle(ctx, market, signal, journal, pendingCut, closeTime(day))
+          ctx.set(key, journal)
+          ctx.set('latest', day.session)
         }
         const after = journal.cuts.at(-1)?.through ?? -1
         const through = cutAt(day, await ctx.date.now())
@@ -488,8 +507,10 @@ export const shadowHandlers = (market: Market) => {
           late: at > day.openMs + (through + 1) * minuteMs + 30_000,
         }
         stage = 'settlement'
-        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
+        // Persist the bar prefix before settlement so draining a deferred pending cut on a later tick
+        // always finds the matching bar prefix and never triggers RangeError('Broken shadow series').
         ctx.set('prefix', encoded)
+        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
         ctx.set(resultKey(day.session), result)
         ctx.set('latest', day.session)
         ctx.clear('fault')

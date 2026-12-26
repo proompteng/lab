@@ -5,7 +5,6 @@ configurations:
 resources:
 - glitchtip-dsn.yaml
 - codex-auth-externalsecret.yaml
-- postgres-upgrade-final-backup.yaml
 - cnpg-torghut-db-objectbucketclaim.yaml
 - ingressroute-flink-k8s-private.yaml
 - sealed-secrets.yaml
@@ -24,8 +23,8 @@ resources:
 - notebooks
 images:
 - name: registry.ide-newton.ts.net/lab/signal-publisher
-  digest: sha256:93d69a2375075d6b9f5df3c90af270da1a764fdb86e53054df59319513789a64
+  digest: sha256:3885fc0d37183f2e901fa50e16a09866a7c7bee07b4a6abb22d9b65d05d3f935
 - name: registry.ide-newton.ts.net/lab/torghut-ta
-  digest: sha256:b8a0f0a930698211f640a3706dcaeda0e4cf3f11aa545407bfdfcee0a9ca98ed
+  digest: sha256:86990f486183ced027381cc56c9d99fa5ba68278b53647df8bdb6e2ce31b4e8e
 - name: registry.ide-newton.ts.net/lab/torghut-ws
-  digest: sha256:993731eaa35ffc805aa51af580ba191a9cc3cd12d6ab1c90eb0d0c7577b3ced8
+  digest: sha256:3ddbfec9806f6b2a8ce8ad2bf24709b4a5c7081bc6732a8518a465a40afa6cd3

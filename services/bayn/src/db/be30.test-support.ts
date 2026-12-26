@@ -18,6 +18,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { sourceTimestamp } from '../broker/observations'
 import type { AutonomousCycle } from '../cycle/model'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
+import { v51Be30Config } from '../execution/be30'
 import { reconcileBe30 } from '../execution/be30-reconciliation'
 import { makeBrokerStateCache } from '../execution/broker-state-cache'
 import {
@@ -38,7 +39,7 @@ import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { advancePositionProtection } from '../observe-composition/position-protection-interpreter'
 import type { ReconciliationPassResult } from '../reconciler'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { readSystemExecutionOrders } from '../system-assessment/execution-capture'
 import { captureExecutionOrders } from '../system-assessment/execution-evidence'
 import { resolveExecutionOrderTerms } from '../system-assessment/execution-order-terms'
@@ -291,7 +292,7 @@ export const verifyBe30Dispatch = ({
       }),
     )
     let excursions = 0
-    const advance = (observed: ReconciliationPassResult) =>
+    const advance = (observed: ReconciliationPassResult, executionProgram = program) =>
       advancePositionProtection({
         input: {
           accountId,
@@ -322,7 +323,7 @@ export const verifyBe30Dispatch = ({
         protocol: fixture.protocol,
         policy,
         reconciliation: observed,
-        capability: { _tag: 'Mutation', executionProgram: program },
+        capability: { _tag: 'Mutation', executionProgram },
         closeDue: false,
         closeExpiresAt: cycle.window.executionCloseAt,
       })
@@ -352,6 +353,24 @@ export const verifyBe30Dispatch = ({
     }
     expect(patches).toHaveLength(0)
     expect(yield* bindings()).toBeUndefined()
+    for (const override of ['config', 'command']) {
+      const result = yield* Effect.result(
+        advance(facts, {
+          ...program,
+          ratchetProtectionStopOrder: (input) => {
+            if (!input.be30 || !program.ratchetProtectionStopOrder) throw new Error('Expected BE30 transmission')
+            return program.ratchetProtectionStopOrder(
+              override === 'config'
+                ? { ...input, config: v51Be30Config }
+                : { ...input, be30: { ...input.be30, limitSlippageBps: v51Be30Config.limitSlippageBps } },
+            )
+          },
+        }),
+      )
+      expect(result._tag).toBe('Failure')
+      expect(patches).toHaveLength(0)
+      expect(yield* bindings()).toBeUndefined()
+    }
     expect(yield* advance(facts)).toMatchObject({
       _tag: 'PostMutationReconciliation',
       logContext: { mutationAction: 'REPLACE_STOP' },

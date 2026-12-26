@@ -9,6 +9,7 @@ import { PostgresClientLive } from './postgres-client'
 import { PostgresMigrationsLive } from './postgres-migrations'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 const Rows = Schema.Tuple([Schema.Struct({ pid: Schema.Int })])
@@ -41,8 +42,7 @@ postgresTest(
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE TABLE migration_timeout_probe (statement_timeout text, application_name text)`
         yield* sql`
         CREATE FUNCTION delay_first_fixture_index() RETURNS event_trigger LANGUAGE plpgsql AS $body$

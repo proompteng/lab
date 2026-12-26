@@ -252,7 +252,7 @@ export const resolveReplicaAddresses = (
   replicaAddressBoundary(parseReplicaEndpoints(configuredAddresses)).pipe(
     Effect.flatMap((endpoints) =>
       Effect.forEach(endpoints, (endpoint) => resolveReplicaEndpoint(endpoint, resolveHostname), {
-        concurrency: 'unbounded',
+        concurrency: 8,
       }),
     ),
     Effect.flatMap((addresses) => replicaAddressBoundary(validateResolvedReplicaAddresses(addresses))),

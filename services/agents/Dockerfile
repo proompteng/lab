@@ -10,8 +10,6 @@ ARG NODE24_VERSION=24.11.1
 ARG KUBECTL_VERSION=1.34.3
 ARG NATSCLI_VERSION=v0.4.0
 ARG UV_VERSION=0.11.14
-ARG PSTACK_REPOSITORY=https://github.com/michael-denyer/pstack-claude.git
-ARG PSTACK_COMMIT=6d25df69f0baf6600807d82975d75139f3b1ab92
 
 FROM --platform=$BUILDPLATFORM ${BUN_BASE_IMAGE}:${BUN_VERSION} AS agents-build-tools
 ARG BUILDARCH
@@ -146,19 +144,13 @@ RUN set -eux; \
   nats --version
 
 FROM agents-tools AS pstack-bundle
-ARG PSTACK_REPOSITORY
-ARG PSTACK_COMMIT
-
+COPY services/agents/scripts/pstack /tmp/pstack
 RUN set -eux; \
-  install -d /opt/agents-shell/pstack-source; \
-  git -C /opt/agents-shell/pstack-source init -q; \
-  git -C /opt/agents-shell/pstack-source remote add origin "${PSTACK_REPOSITORY}"; \
-  git -C /opt/agents-shell/pstack-source fetch -q --depth=1 origin "${PSTACK_COMMIT}"; \
-  git -C /opt/agents-shell/pstack-source checkout -q --detach FETCH_HEAD; \
-  test "$(git -C /opt/agents-shell/pstack-source rev-parse HEAD)" = "${PSTACK_COMMIT}"; \
-  test -f /opt/agents-shell/pstack-source/plugins/pstack/skills/poteto-mode/SKILL.md; \
-  test -f /opt/agents-shell/pstack-source/plugins/pstack/skills/poteto-mode/references/codex-tools.md; \
-  test "$(find /opt/agents-shell/pstack-source/plugins/pstack/skills -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/SKILL.md' ';' -print | wc -l)" = 68
+  cd /tmp/pstack; \
+  curl -fsSL --retry 3 "$(jq -r .url source.json)" -o plugins.tar.gz; \
+  echo "$(jq -r .sha256 source.json)  plugins.tar.gz" | sha256sum -c -; \
+  tar -xzf plugins.tar.gz --strip-components=1 --wildcards '*/pstack/*'; \
+  python3 build.py pstack /opt/agents-shell/pstack
 
 FROM agents-build-tools AS agents-workspace-deps
 WORKDIR /app
@@ -325,7 +317,7 @@ FROM controller AS agents-shell
 ARG UV_VERSION
 ARG TARGETARCH
 
-COPY --from=pstack-bundle /opt/agents-shell/pstack-source/plugins/pstack /opt/agents-shell/pstack
+COPY --from=pstack-bundle /opt/agents-shell/pstack /opt/agents-shell/pstack
 
 RUN --mount=type=cache,sharing=locked,target=/var/cache/apt \
   --mount=type=cache,sharing=locked,target=/var/lib/apt/lists \
@@ -371,6 +363,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir "uv==${UV_VERS
 
 WORKDIR /app/services/agents
 RUN install -o root -g root -m 0755 ./scripts/apply_patch.py /usr/local/bin/apply_patch \
+  && install -o root -g root -m 0755 ./scripts/practice.py /usr/local/bin/pstack-eval \
   && chmod +x ./scripts/agents-shell-entrypoint.sh \
   && chmod +x ./scripts/install-agents-shell-pstack.sh \
   && mkdir -p /workspace /workspace/.agents-shell \
@@ -394,9 +387,6 @@ ENV AGENTS_SERVER_PROFILE=agents-shell \
   AGENTS_AGENT_COMMS_SUBSCRIBER_DISABLED=true \
   AGENTS_RUNTIME_SERVICE=agents-shell \
   AGENTS_SHELL_WORKSPACE_ROOT=/workspace \
-  AGENTS_SHELL_AUDIT_LOG_PATH=/workspace/.agents-shell/audit.jsonl \
-  AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai \
-  AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/master \
-  AGENTS_SHELL_ALLOWED_K8S_NAMESPACES=agents
+  AGENTS_SHELL_AUDIT_LOG_PATH=""
 
 CMD ["./scripts/agents-shell-entrypoint.sh"]

@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export HOME="${HOME:-/workspace/.agents-shell/home}"
-mkdir -p "${HOME}" /workspace/.agents-shell
+: "${AGENTS_SHELL_CHECKOUT_PATH:?set the absolute checkout path}"
+export HOME="${HOME:-${AGENTS_SHELL_WORKSPACE_ROOT:-/workspace}/.agents-shell/home}"
+mkdir -p "${HOME}"
 
-git config --global user.name "${AGENTS_SHELL_GIT_USER_NAME:-Greg Konush}"
-git config --global user.email "${AGENTS_SHELL_GIT_USER_EMAIL:-12027037+gregkonush@users.noreply.github.com}"
-git config --global --add safe.directory /workspace/lab
-git config --global init.defaultBranch main
+if [[ -n "${AGENTS_SHELL_GIT_USER_NAME:-}" && -z "${AGENTS_SHELL_GIT_USER_EMAIL:-}" ||
+      -z "${AGENTS_SHELL_GIT_USER_NAME:-}" && -n "${AGENTS_SHELL_GIT_USER_EMAIL:-}" ]]; then
+  echo "set both AGENTS_SHELL_GIT_USER_NAME and AGENTS_SHELL_GIT_USER_EMAIL or neither" >&2
+  exit 1
+fi
+git config --global user.useConfigOnly true
+git config --global user.name "${AGENTS_SHELL_GIT_USER_NAME:-}"
+git config --global user.email "${AGENTS_SHELL_GIT_USER_EMAIL:-}"
+git config --global --replace-all safe.directory "${AGENTS_SHELL_CHECKOUT_PATH}"
+git config --global init.defaultBranch "${AGENTS_SHELL_REPO_BASE_BRANCH:-main}"
 
 if [[ -n "${GITHUB_TOKEN:-}" && -z "${GH_TOKEN:-}" ]]; then
   export GH_TOKEN="${GITHUB_TOKEN}"
@@ -19,11 +26,18 @@ if [[ -n "${GH_TOKEN:-}" ]]; then
   gh auth setup-git --hostname github.com
 fi
 
-if [[ -z "${KUBECONFIG:-}" && ! -f "${HOME}/.kube/config" && -n "${KUBERNETES_SERVICE_HOST:-}" ]]; then
-  export KUBECONFIG=/tmp/agents-shell-kubeconfig
-  bun ./scripts/configure-agents-shell-kubeconfig.ts
+if [[ "${AGENTS_SHELL_INTEGRATIONS:-}" =~ (^|[[:space:],])kubernetes([[:space:],]|$) &&
+      -z "${KUBECONFIG:-}" && ! -f "${HOME}/.kube/config" && -n "${KUBERNETES_SERVICE_HOST:-}" ]]; then
+  # kubectl reads user.tokenFile. The server SDK must load the rotating mount
+  # through its in-cluster provider, so keep this file out of its environment.
+  export AGENTS_SHELL_CLI_KUBECONFIG=/tmp/agents-shell-kubeconfig
+  KUBECONFIG="$AGENTS_SHELL_CLI_KUBECONFIG" bun ./scripts/configure-agents-shell-kubeconfig.ts
 fi
 
 ./scripts/install-agents-shell-pstack.sh
+if [[ ! -e "$HOME/.agents/skills/orx" && ! -L "$HOME/.agents/skills/orx" ]]; then
+  mkdir -p "$HOME/.agents/skills"
+  ln -s /share/openresearch/orx "$HOME/.agents/skills/orx"
+fi
 
 exec bun src/server/agents-shell-mcp.ts

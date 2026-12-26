@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { InferenceRateCardSchema, type InferenceRateSchema, prepareInferenceRateCard } from '../inference-costs'
-import { jevModel, retainedJevModel } from '../jev/contract'
+import { jevModel, type JevRequest } from '../jev/contract'
 import { decisionsModel } from '../jev/decisions'
 
 type Rate = typeof InferenceRateSchema.Type
@@ -16,7 +16,7 @@ type ChartPrices = Pick<
 
 export const replayRateCardFixture = (
   tariff: { readonly jev: Prices | null; readonly chart: ChartPrices | null },
-  model: typeof jevModel | typeof retainedJevModel = jevModel,
+  model: JevRequest['model'] = jevModel,
 ) => {
   const card = Schema.decodeUnknownSync(InferenceRateCardSchema)({
     schemaVersion: 'bayn.inference-rate-card.v1',
