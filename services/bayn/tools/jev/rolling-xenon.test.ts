@@ -488,16 +488,16 @@ test('gated-rolling skips weak signals, waits for a fill before capping, and blo
   expect(study.runs.gatedRolling.schedule).toBe('gated-rolling')
   expect(study.runs.gatedRolling.trades.every((t) => t.minute === study.runs.gatedRolling.trades[0]?.minute)).toBe(true)
 
-  // When no ETF leg is emitted (e.g. tight equity budget), planWindows still uses QQQ benchmark ATR10, not a semi leg's ATR
+  // When no ETF leg is emitted (e.g. tight equity budget), planWindows uses QQQ median ATR10 (matching planner)
   const tightSemiOnly = planWindows({
     ...session,
     equityMicros: '20000000000',
-    xenonHistory: xenonHistory.map((day) => ({
+    xenonHistory: xenonHistory.map((day, i) => ({
       ...day,
       symbols: Object.fromEntries(
         Object.entries(day.symbols).map(([symbol, stats]) => [
           symbol,
-          { ...stats, rangeBps: symbol === 'QQQ' ? 200 : 400 },
+          { ...stats, rangeBps: symbol === 'QQQ' ? (i === 0 ? 1000 : 200) : 400 },
         ]),
       ),
     })),
@@ -509,4 +509,25 @@ test('gated-rolling skips weak signals, waits for a fill before capping, and blo
   expect(firstTightWindow.signals.length).toBeGreaterThan(0)
   expect(firstTightWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
   expect(firstTightWindow.benchmarkAtr10Bps).toBe(200)
+
+  // QQQ median <= 20 bps falls back to 240 bps, matching XenonIntradayCorePlanner.atr10Bps()
+  const lowRangeSemiOnly = planWindows({
+    ...session,
+    equityMicros: '20000000000',
+    xenonHistory: xenonHistory.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(
+        Object.entries(day.symbols).map(([symbol, stats]) => [
+          symbol,
+          { ...stats, rangeBps: symbol === 'QQQ' ? 15 : 400 },
+        ]),
+      ),
+    })),
+    bars: session.bars.map((b) =>
+      b.symbol === 'QQQ' && b.minute === 45 ? { ...b, open: 100.31, high: 100.31, low: 100.31, close: 100.31 } : b,
+    ),
+  })
+  const firstLowWindow = lowRangeSemiOnly.windows[0]!
+  expect(firstLowWindow.signals.some((s) => s.tag === 'P2_MID_ETF')).toBe(false)
+  expect(firstLowWindow.benchmarkAtr10Bps).toBe(240)
 })

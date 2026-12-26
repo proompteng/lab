@@ -81,11 +81,20 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
     if (book.has(key)) throw new Error('Duplicate quotes for ' + key)
     book.set(key, row)
   }
+  // Match XenonIntradayCorePlanner.atr10Bps() median + >20 bps / 240 bps fallback semantics.
   const qqqRanges = xenonHistory
     .slice(-policy.atrLookbackSessions)
     .map((day) => day.symbols['QQQ']?.rangeBps)
-    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v > 0)
-  const qqqAtr10Bps = qqqRanges.length > 0 ? qqqRanges.reduce((sum, value) => sum + value, 0) / qqqRanges.length : null
+    .filter((v): v is number => v !== undefined && Number.isFinite(v))
+    .toSorted((a, b) => a - b)
+  const qqqMid = Math.floor(qqqRanges.length / 2)
+  const qqqMedian =
+    qqqRanges.length === 0
+      ? Number.NaN
+      : qqqRanges.length % 2 === 1
+        ? (qqqRanges[qqqMid] ?? Number.NaN)
+        : ((qqqRanges[qqqMid - 1] ?? Number.NaN) + (qqqRanges[qqqMid] ?? Number.NaN)) / 2
+  const qqqAtr10Bps: number | null = Number.isFinite(qqqMedian) && qqqMedian > 20 ? qqqMedian : 240
   const { firstMinute, intervalMinutes, minimumMinutesBeforeFlatten } = rollingXenonSchedule
   const windows = []
   for (let minute: number = firstMinute; minute < flatten - minimumMinutesBeforeFlatten; minute += intervalMinutes) {
