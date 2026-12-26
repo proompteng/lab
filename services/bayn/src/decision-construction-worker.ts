@@ -2,7 +2,7 @@ import { parentPort } from 'node:worker_threads'
 import { NodeRuntime } from '@effect/platform-node'
 import { Cause, Effect, Layer, Logger, Match, Queue, Result } from 'effect'
 
-import { retainOwnedWorkerEntryTarget, retainOwnedWorkerEntryTargetWithCanonical } from './jev/decision'
+import { retainOwnedWorkerEntryTarget } from './jev/decision'
 import { constructExecutionDecision, constructObserveShadowDecision } from './shadow-decision'
 import { sampleRuntimeMemory } from './telemetry-memory'
 import type {
@@ -11,7 +11,6 @@ import type {
   DecisionConstructionRequest,
   DecisionConstructionResponse,
 } from './decision-construction'
-import type { OwnedEntryTargetCanonical } from './jev/decision'
 
 export const constructDecision = (request: DecisionConstructionRequest) =>
   Match.value(request).pipe(
@@ -42,15 +41,11 @@ export const constructDecision = (request: DecisionConstructionRequest) =>
 
 const withOwnedWorkerEntryTarget = (
   request: DecisionConstructionRequest,
-  canonical?: OwnedEntryTargetCanonical,
 ): {
   readonly request: DecisionConstructionRequest
   readonly ownedTarget?: ReturnType<typeof retainOwnedWorkerEntryTarget>
 } => {
-  const target =
-    canonical !== undefined
-      ? retainOwnedWorkerEntryTargetWithCanonical(request.input.compiledDecision, canonical)
-      : retainOwnedWorkerEntryTarget(request.input.compiledDecision)
+  const target = retainOwnedWorkerEntryTarget(request.input.compiledDecision)
   if (target === undefined) return { request }
   return {
     request:
@@ -80,11 +75,9 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request, ownedEntryTarget, ownedEntryTargetCanonical }) => {
+        Effect.flatMap(({ id, request, ownedEntryTarget }) => {
           const prepared =
-            ownedEntryTarget === true
-              ? withOwnedWorkerEntryTarget(request, ownedEntryTargetCanonical)
-              : { request, ownedTarget: undefined }
+            ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : { request, ownedTarget: undefined }
           return constructDecision(prepared.request).pipe(
             Effect.flatMap((response) =>
               sampleRuntimeMemory.pipe(

@@ -2,7 +2,7 @@ import { Cause, Effect, Exit, Ref, Result, Semaphore } from 'effect'
 
 import type { AutonomousCycleStartupInput } from '../../app'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
-import { CycleState, type AutonomousCycle } from '../../cycle/model'
+import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import { CycleDecisionBuildError, CycleRunnerError, type CycleRunContext } from '../../cycle/runner/model'
 import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { AuthorityGenerationStore } from '../../db/execution-store/contract'
@@ -417,10 +417,10 @@ export const makeRecoveryFirstCycleDriverEffect = (
       Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
       Effect.tap((advanced) => {
         const result = 'result' in advanced ? advanced.result : undefined
-        // Only an unbound source wait may reuse a flat, exact preflight after its next stream event.
-        // Every mutation, terminal/bound cycle, failure or other recovery path discards it.
-        if (
-          advanced.observation.result !== 'FAILURE' &&
+        // Only an unbound source wait or an unbound unused-entry expiry handoff may reuse a flat,
+        // exact preflight after its next wake. Every mutation, bound cycle, authority block, failure,
+        // or other recovery path discards it.
+        const retainUnboundSourceWait =
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
           result.readiness !== undefined &&
@@ -436,7 +436,14 @@ export const makeRecoveryFirstCycleDriverEffect = (
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined
-        )
+        const retainUnboundExpiredHandoff =
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'BLOCKED' &&
+          result.cycle.state === CycleState.Blocked &&
+          result.cycle.terminalReason === CycleTerminalReason.UnusedEntryExpired &&
+          result.cycle.bindings.snapshotId === undefined &&
+          result.cycle.bindings.decisionHash === undefined
+        if (advanced.observation.result !== 'FAILURE' && (retainUnboundSourceWait || retainUnboundExpiredHandoff))
           return Effect.void
         return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
       }),
