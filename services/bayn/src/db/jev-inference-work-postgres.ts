@@ -9,6 +9,8 @@ import { decodeJevBatchPlan, JevBatchPlanSchema, JevCandidatePlanStatus } from '
 import { makeClaimedJevSource } from '../jev/batch-evaluation'
 import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
 import { makeJevDispatch } from '../jev/evaluation'
+import { usesXenonJevSystemOneFilter } from '../jev/protocol-features'
+import { prewarmV59XenonChartBatch } from '../jev/v59-xenon-candidate-request'
 import {
   JevInferenceWorkStore,
   jevInferenceWorkChannel,
@@ -306,6 +308,42 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       if (row === undefined) return null
       if (!row.source_matches || row.source_seal === null)
         return yield* failure('Claimed inference differs from its admission source seal')
+      // Concurrently prewarm PNGs on libuv's zlib pool BEFORE synchronous plan decoding so both
+      // `decodeJevBatchPlan` and `makeJevDispatch` hit warm caches without serial main-thread stalls.
+      if (
+        typeof row.plan === 'object' &&
+        row.plan !== null &&
+        'candidates' in row.plan &&
+        Array.isArray(row.plan.candidates)
+      ) {
+        const v59Inputs: unknown[] = []
+        const legacySources: unknown[] = []
+        for (const candidate of row.plan.candidates) {
+          if (
+            typeof candidate !== 'object' ||
+            candidate === null ||
+            candidate.status !== JevCandidatePlanStatus.Requested ||
+            typeof candidate.request !== 'object' ||
+            candidate.request === null
+          )
+            continue
+          const input = (
+            candidate.request as { readonly request?: { readonly protocol?: unknown; readonly chartSource?: unknown } }
+          ).request
+          if (typeof input !== 'object' || input === null) continue
+          if (
+            typeof input.protocol === 'object' &&
+            input.protocol !== null &&
+            usesXenonJevSystemOneFilter(input.protocol as Parameters<typeof usesXenonJevSystemOneFilter>[0])
+          ) {
+            v59Inputs.push(input)
+          } else if (input.chartSource !== undefined) {
+            legacySources.push(input.chartSource)
+          }
+        }
+        if (v59Inputs.length > 0) yield* prewarmV59XenonChartBatch(v59Inputs)
+        if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
+      }
       const plan = yield* Effect.fromResult(decodeJevBatchPlan(row.plan))
       if (plan.batchId !== jobId) return yield* failure('Claimed inference differs from its immutable plan')
       const requests = plan.candidates.flatMap((candidate) =>
@@ -316,8 +354,6 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         new Set(row.dispatches.map(({ requestId }) => requestId)).size !== requests.length
       )
         return yield* failure('Claimed inference dispatches do not cover the admitted cohort')
-      if (requests.length > 0)
-        yield* prewarmNativeChartEvidenceBatch(requests.map((request) => request.request.chartSource))
       const retainedByRequestId = new Map(row.dispatches.map((entry) => [entry.requestId, entry]))
       const dispatches = yield* Effect.forEach(requests, (request) =>
         Effect.gen(function* () {
