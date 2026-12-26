@@ -7,7 +7,6 @@ import json
 import math
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -15,35 +14,26 @@ from bayn_research.jev.hft_ofi_microstructure import HftQuoteBucket5s, HftTradeB
 from bayn_research.jev.jev_metalabel_calibration import MinuteBar
 from bayn_research.jev.rolling_xenon_economics import (
     ARM_NAMES,
-    CURRENT_EQUITY_USD,
-    DEC24_SAME_WINDOW_GROSS_LOSS_USD,
     DEFAULT_EQUITY_USD,
-    GRACE_MINUTES_V59,
-    HFT_ANCHOR_DELAY_MS,
-    JOINT_OMISSION_CELLS,
-    JOINT_OMISSION_CONTROLS,
     PRODUCTION_VS_MODEL_CONTRAST,
     RollingXenonSessionReturn,
-    _run_joint_omission_regime,
     _select_hft_quote,
     _session_open_utc_ms,
     _try_hft_entry,
     calculate_historical_regulatory_fees,
     circular_block_bootstrap_ci,
     compute_dec23_and_jev_breakeven,
+    compute_rank_semis_leader_audit,
     compute_signal_ic,
     deflated_sharpe_ratio,
     estimate_rolling_xenon_edge,
     evaluate_challenger_gates,
-    evaluate_joint_omission_survival,
     evaluate_rolling_xenon_cost_shadow,
     is_rolling_xenon_minute,
     max_rolling_xenon_minute_exclusive,
     paired_block_sign_flip_p,
     replay_5m_standalone,
     replay_arm_1m,
-    replay_intraday_etf_benchmark,
-    summarize_joint_omission_panel,
     summarize_panel,
 )
 from bayn_research.jev.xenon_unseen_regime import (
@@ -627,579 +617,304 @@ def test_synthetic_panel_determinism_and_schema(tmp_path: Path) -> None:
     assert set(p1["losoExcludingSymbol"].keys()) == {"NVDA", "SMH", "INTC", "AVGO", "QQQ"}
 
 
-def _make_slot_reuse_session() -> list[XenonSessionData]:
-    """Synthetic session where F3_W1A stops out before m=45 so W1B blocks Rolling slot reuse."""
-    ds = "2026-03-02"
+def _make_m45_rolling_session(
+    ds: str,
+    *,
+    side: int = 1,
+    drop_minute_by_sym: dict[str, set[int]] | None = None,
+    stop_shock_m47: bool = False,
+    gap_stop_m46_sym: str | None = None,
+    flat_after_m45: bool = False,
+) -> XenonSessionData:
+    """Build a deterministic session triggering a clean Rolling basket at m=45."""
+    drops = drop_minute_by_sym or {}
     bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
     for si, sym in enumerate(XENON_CANDIDATE_SYMBOLS):
         base = 100.0 + si * 5.0
         bmap: dict[int, MinuteBar] = {}
         for m in range(390):
-            # Force strong cross-sectional dispersion through m=14 so F3_W1A fills cleanly without a m=2 cliff.
-            if m <= 14:
-                px = base * (1.0 + (0.015 if si % 2 == 0 else -0.015))
-                hi = px * 1.001
-                lo = px * 0.999
-                bmap[m] = MinuteBar(open=px, high=hi, low=lo, close=px, volume=50_000.0, vwap=px)
-            elif m == 15:
-                # Sharp drop stops out LONG F3_W1A (300bp stop) and leaves QQQ moving cleanly through m=45.
-                px = base * 0.95
-                bmap[m] = MinuteBar(open=base, high=base * 1.001, low=px * 0.995, close=px, volume=80_000.0, vwap=px)
-            elif 16 <= m <= 45:
-                # Steady upward drift after m=15 so QQQ 30m return (m=45 vs m=15) >> 3bp.
-                px = base * (0.95 + 0.0012 * (m - 15))
-                bmap[m] = MinuteBar(open=px, high=px * 1.001, low=px * 0.999, close=px, volume=50_000.0, vwap=px)
+            if m in drops.get(sym, ()):
+                continue
+            if m <= 15:
+                px = base
+            elif m <= 45:
+                px = base * (1.0 + side * 0.0002 * (m - 15))
+            elif m == 46 and sym == gap_stop_m46_sym:
+                px = base * (1.0 + side * 0.006) * (1.0 - side * 0.05)
+            elif m == 47 and stop_shock_m47:
+                op = base * (1.0 + side * 0.006)
+                ext = op * (1.0 - side * 0.025)
+                bmap[m] = MinuteBar(
+                    open=op,
+                    high=max(op, ext),
+                    low=min(op, ext),
+                    close=op,
+                    volume=50_000.0,
+                    vwap=op,
+                )
+                continue
+            elif m >= 48 and stop_shock_m47:
+                px = base * (1.0 + side * 0.012)
+            elif flat_after_m45:
+                px = base * (1.0 + side * 0.006)
             else:
-                # Mild drift after m=45 so W1B and Rolling stay active until their scheduled exits.
-                px = base * (0.986 + 0.00005 * (m - 45))
-                bmap[m] = MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, volume=50_000.0, vwap=px)
+                px = base * (1.0 + side * (0.006 + 0.00002 * (m - 45)))
+            bmap[m] = MinuteBar(open=px, high=px * 1.0004, low=px * 0.9996, close=px, volume=50_000.0, vwap=px)
         bars_by_sym[sym] = bmap
-    return [XenonSessionData(date=ds, total_minutes=390, bars_by_sym=bars_by_sym)]
+    return XenonSessionData(date=ds, total_minutes=390, bars_by_sym=bars_by_sym)
 
 
-def test_joint_omission_2x2_chronological_slot_reuse_and_non_additivity() -> None:
-    sessions = _make_slot_reuse_session()
-    reg = _run_joint_omission_regime(
-        sessions,
-        regime_name="single_delay_0m",
-        scored_dates=None,
-        equity_usd=CURRENT_EQUITY_USD,
-        single_order_per_decision=True,
-        entry_delay_minutes=0,
-        meta_list=XENON_SYMBOL_META,
-        q_panels=None,
-        t_panels=None,
-        hft_latency_ms=20_000,
+def test_missing_active_position_bar_masks_stop_marks_incomplete_and_excludes_pnl() -> None:
+    """Missing bar during an active position must mark session incomplete and exclude all PnL/trades."""
+    d1 = _make_m45_rolling_session("2026-03-02", side=1, stop_shock_m47=True)
+    d2 = _make_m45_rolling_session("2026-03-03", side=1)
+
+    # Control: intact m=47 triggers STOP loss on day 1.
+    ctrl = replay_arm_1m([d1, d2], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    d1_ctrl_trades = [t for t in ctrl.trades if t.session_date == d1.date and t.signal_minute == 45]
+    assert d1_ctrl_trades
+    assert all(t.exit_reason == "STOP" and t.exit_minute == 47 for t in d1_ctrl_trades)
+    held_sym = d1_ctrl_trades[0].symbol
+
+    # Delete m=47 for the held symbol: previously masked STOP until profitable m=195 TIME exit.
+    d1_gap = _make_m45_rolling_session(
+        "2026-03-02",
+        side=1,
+        stop_shock_m47=True,
+        drop_minute_by_sym={held_sym: {47}},
     )
-    cells = reg["cells"]
-    assert set(cells.keys()) == set(JOINT_OMISSION_CELLS)
-    assert set(reg["controls"].keys()) == set(JOINT_OMISSION_CONTROLS)
+    out = replay_arm_1m([d1_gap, d2], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    assert out.incomplete_sessions == (d1.date,)
+    assert out.complete_dates() == (d2.date,)
+    assert out.rejections.get("missing-active-position-bar", 0) >= 1
+    assert not any(t.session_date == d1.date for t in out.trades)
+    assert out.daily_gross[d1.date] == 0.0
+    assert out.daily_turnover[d1.date] == 0.0
+    assert out.daily_fees[d1.date] == 0.0
+    assert len(out.daily_net(3.0)) == 1
+    assert out.daily_net(3.0) == [out.daily_net_by_date(3.0)[d2.date]]
+    assert out.p2_session_returns is not None
+    assert d1.date not in out.p2_session_returns
+    assert d2.date in out.p2_session_returns
 
-    # J00 keeps W1B and Rolling: W1B fires at m=29 and blocks Rolling at m=45.
-    assert cells["J00_KEEP_ROLLING_KEEP_W1B"]["w1bEntries"] == 1
-    assert cells["J00_KEEP_ROLLING_KEEP_W1B"]["earlyRollingEntries"] == 0
-
-    # J01 omits W1B: slot is free after F3_W1A stops out at m=15, so Rolling enters early at m=45!
-    assert cells["J01_KEEP_ROLLING_OMIT_W1B"]["w1bEntries"] == 0
-    assert cells["J01_KEEP_ROLLING_OMIT_W1B"]["earlyRollingEntries"] >= 1
-    assert reg["slotReuseDiagnostics"]["extraEarlyRollingTradesOnW1bOmission"] >= 1
-    assert reg["slotReuseDiagnostics"]["extraEarlyRollingSessionsOnW1bOmission"] == 1
-
-    # J10 keeps W1B only; J11 omits both Rolling and W1B.
-    assert cells["J10_OMIT_ROLLING_KEEP_W1B"]["w1bEntries"] == 1
-    assert cells["J10_OMIT_ROLLING_KEEP_W1B"]["earlyRollingEntries"] == 0
-    assert cells["J11_OMIT_ROLLING_OMIT_W1B"]["w1bEntries"] == 0
-    assert cells["J11_OMIT_ROLLING_OMIT_W1B"]["earlyRollingEntries"] == 0
-
-    # Exact paired accounting identity: joint == sum_of_separate + interaction (and interaction != 0 due to slot reuse).
-    pc3 = reg["pairedContrasts"]["3bp"]
-    omit_r = pc3["omitRollingOnly"]["totalUsd"]
-    omit_w = pc3["omitW1bOnly"]["totalUsd"]
-    joint = pc3["jointOmission"]["totalUsd"]
-    sum_sep = pc3["sumOfSeparateOmissions"]["totalUsd"]
-    inter = pc3["interaction"]["totalUsd"]
-    assert math.isclose(sum_sep, omit_r + omit_w, abs_tol=0.02)
-    assert math.isclose(joint, sum_sep + inter, abs_tol=0.02)
-    assert abs(inter) > 1.0
-
-    # Strict one-admitted-order-per-decision invariant across all 4 cells.
-    for arm, inc_w1b in (
-        ("A2_ROLLING_CURRENT", True),
-        ("A2_ROLLING_CURRENT", False),
-        ("A0_RETIRE_OFF", True),
-        ("A0_RETIRE_OFF", False),
-    ):
-        out = replay_arm_1m(
-            sessions,
-            arm,
-            include_opening=True,
-            include_w1b=inc_w1b,
-            single_order_per_decision=True,
-            equity_usd=CURRENT_EQUITY_USD,
-        )
-        counts: dict[tuple[str, int], int] = {}
-        for t in out.trades:
-            k = (t.session_date, t.signal_minute)
-            counts[k] = counts.get(k, 0) + 1
-        assert all(v <= 1 for v in counts.values())
-
-
-def test_late_execution_delay_preserves_exit_clock_and_zero_lookahead() -> None:
-    sessions = _make_synthetic_sessions(n_days=26)
-
-    # Invalid negative delay / sub-anchor HFT latency must fail loudly.
-    with pytest.raises(ValueError, match="entry_delay_minutes"):
-        replay_arm_1m(sessions[:1], "A0_RETIRE_OFF", entry_delay_minutes=-1)
-    with pytest.raises(ValueError, match="hft_latency_ms"):
-        replay_arm_1m(sessions[:1], "A0_RETIRE_OFF", hft_latency_ms=HFT_ANCHOR_DELAY_MS - 1)
-
-    d0 = replay_arm_1m(
-        sessions,
-        "A2_ROLLING_CURRENT",
-        include_opening=True,
-        include_w1b=True,
-        single_order_per_decision=True,
-        entry_delay_minutes=0,
-        equity_usd=CURRENT_EQUITY_USD,
+    # summarize_panel excludes day 1 from costSurface, standaloneAfternoon, singleOrder, and LOSO.
+    # Drop m=47 across all symbols on day 1 so stacked (include_opening=True), single-order, and standalone hit it.
+    d1_all_gap = _make_m45_rolling_session(
+        "2026-03-02",
+        side=1,
+        stop_shock_m47=True,
+        drop_minute_by_sym={sym: {47} for sym in XENON_CANDIDATE_SYMBOLS},
     )
-    for delay_m in (1, 2):
-        dm = replay_arm_1m(
-            sessions,
-            "A2_ROLLING_CURRENT",
-            include_opening=True,
-            include_w1b=True,
-            single_order_per_decision=True,
-            entry_delay_minutes=delay_m,
-            equity_usd=CURRENT_EQUITY_USD,
-        )
-        assert dm.trades
-        for t in dm.trades:
-            assert t.entry_minute == t.signal_minute + 1 + delay_m
-            # Planned exit clock never shifts later than the un-delayed clock.
-            assert t.exit_minute <= (329 if t.sleeve == "P2_ROLLING" else 385)
-        d0_by_key = {(t.session_date, t.symbol, t.signal_minute): t for t in d0.trades if t.exit_reason == "TIME"}
-        for t in dm.trades:
-            if t.exit_reason == "TIME" and (t.session_date, t.symbol, t.signal_minute) in d0_by_key:
-                assert t.exit_minute == d0_by_key[(t.session_date, t.symbol, t.signal_minute)].exit_minute
+    a2_all_out = replay_arm_1m([d1_all_gap, d2], "A2_ROLLING_CURRENT", include_opening=True)
+    gap_panel = summarize_panel("GAP", [d1_all_gap, d2], run_loso=True)
+    a2_gap = gap_panel["arms"]["A2_ROLLING_CURRENT"]
+    assert a2_gap["completeSessions"] == 1
+    assert a2_gap["incompleteSessionsCount"] == 1
+    assert a2_gap["costSurface"]["3bp"]["netUsd"] == round(sum(a2_all_out.daily_net(3.0)), 2)
+    assert gap_panel["standaloneAfternoon"]["A2_ROLLING_CURRENT"]["completeSessions"] == 1
+    assert gap_panel["singleOrderPerDecisionComparison"]["A2_ROLLING_CURRENT"]["completeSessions"] == 1
+    assert gap_panel["losoExcludingSymbol"]["NVDA"]["completePairedSessions"] == 1
 
-    # Delay pushing entry past scheduled exit must reject with delayed-past-exit (no silent shift/fill).
-    late_rej = replay_arm_1m(
-        sessions[:2],
-        "A2_ROLLING_CURRENT",
-        include_opening=True,
-        include_w1b=True,
-        entry_delay_minutes=400,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    assert late_rej.trades == ()
-    assert late_rej.rejections.get("delayed-past-exit", 0) >= 1
+    # replay_5m_standalone excludes sessions with missing active 5m bar.
+    s5_gap_bars = {
+        sym: {m: b for m, b in bmap.items() if m % 5 == 0 and not (sym == held_sym and m == 50)}
+        for sym, bmap in d1.bars_by_sym.items()
+    }
+    s5_ok_bars = {sym: {m: b for m, b in bmap.items() if m % 5 == 0} for sym, bmap in d2.bars_by_sym.items()}
+    s5_gap = XenonSessionData(date=d1.date, total_minutes=390, bars_by_sym=s5_gap_bars)
+    s5_ok = XenonSessionData(date=d2.date, total_minutes=390, bars_by_sym=s5_ok_bars)
+    res5 = replay_5m_standalone([s5_gap, s5_ok], variant="rolling")
+    assert res5["incompleteSessions"] == [d1.date]
+    assert res5["completeSessions"] == 1
 
-    # Zero-lookahead under wild future bar mutation across all 4 cells at delay=0 and delay=1.
-    mut_day = 24
-    cut_minute = 180
-    cut_date = sessions[mut_day].date
-    mutated = copy.deepcopy(sessions)
-    for d_idx in range(mut_day, len(mutated)):
-        sess = mutated[d_idx]
-        new_syms: dict[str, dict[int, MinuteBar]] = {}
-        for sym, bmap in sess.bars_by_sym.items():
-            nb: dict[int, MinuteBar] = {}
-            for m, bar in bmap.items():
-                if d_idx > mut_day or m > cut_minute:
-                    nb[m] = MinuteBar(
-                        open=bar.open * 3.0,
-                        high=bar.high * 3.5,
-                        low=bar.low * 0.4,
-                        close=bar.close * 2.5,
-                        volume=bar.volume * 10.0,
-                        vwap=bar.vwap * 2.5,
-                    )
-                else:
-                    nb[m] = bar
-            new_syms[sym] = nb
-        mutated[d_idx] = XenonSessionData(date=sess.date, total_minutes=sess.total_minutes, bars_by_sym=new_syms)
+    # Negative control: missing bar when flat (m=10, include_opening=False) stays complete.
+    d1_flat_gap = _make_m45_rolling_session("2026-03-02", side=1, drop_minute_by_sym={"NVDA": {10}})
+    flat_out = replay_arm_1m([d1_flat_gap], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    assert flat_out.incomplete_sessions == ()
+    assert flat_out.rejections.get("missing-active-position-bar", 0) == 0
 
-    for arm in ("A2_ROLLING_CURRENT", "A0_RETIRE_OFF"):
-        for inc_w1b in (True, False):
-            for delay_m in (0, 1):
-                for g_min in (0, GRACE_MINUTES_V59):
-                    rb = replay_arm_1m(
-                        sessions,
-                        arm,
-                        include_opening=True,
-                        include_w1b=inc_w1b,
-                        single_order_per_decision=True,
-                        grace_minutes=g_min,
-                        entry_delay_minutes=delay_m,
-                        equity_usd=CURRENT_EQUITY_USD,
-                    )
-                    rm = replay_arm_1m(
-                        mutated,
-                        arm,
-                        include_opening=True,
-                        include_w1b=inc_w1b,
-                        single_order_per_decision=True,
-                        grace_minutes=g_min,
-                        entry_delay_minutes=delay_m,
-                        equity_usd=CURRENT_EQUITY_USD,
-                    )
-                    eb = [
-                        (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
-                        for t in rb.trades
-                        if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
-                    ]
-                    em = [
-                        (t.session_date, t.symbol, t.side, t.signal_minute, t.entry_minute, t.shares, t.entry_price)
-                        for t in rm.trades
-                        if t.session_date < cut_date or (t.session_date == cut_date and t.entry_minute <= cut_minute)
-                    ]
-                    assert eb == em, f"Lookahead detected: arm={arm} w1b={inc_w1b} delay={delay_m} grace={g_min}"
 
-    # HFT 60s latency fills at entry_minute == sig_minute + 2 with zero pre-fill stop lookahead.
-    s1 = _make_synthetic_sessions(n_days=1)
-    sess = s1[0]
-    ds = sess.date
+def test_hft_exit_zero_displayed_depth_fails_closed() -> None:
+    """HFT exits must reject zero displayed depth on the exit side instead of filling full shares."""
+    ds = "2026-12-01"
     open_ms = _session_open_utc_ms(ds)
-    q_panels: dict[tuple[str, str], dict[int, HftQuoteBucket5s]] = {}
-    t_panels: dict[tuple[str, str], dict[int, HftTradeBucket5s]] = {}
-    for sym in XENON_CANDIDATE_SYMBOLS:
-        for sm in range(44, 389):
-            cm = sess.bars_by_sym[sym][sm].close
-            dec_ms = open_ms + (sm + 1) * 60_000
-            for target_ms in (dec_ms + 2_000, dec_ms + 20_000, dec_ms + 60_000):
-                b_ms = (((target_ms) - 5_000) // 5_000) * 5_000
-                q_panels.setdefault((sym, ds), {})[b_ms] = HftQuoteBucket5s(
-                    symbol=sym,
-                    bucket_start_ms=b_ms,
-                    last_bid_micros=round(cm * 0.9999 * 1_000_000),
-                    last_ask_micros=round(cm * 1.0001 * 1_000_000),
-                    last_bid_size=500,
-                    last_ask_size=500,
-                    med_spread_bps=2.0,
-                    cks_ofi_shares=0,
-                    bucket_start_iso="",
-                    first_bid_micros=round(cm * 0.9999 * 1_000_000),
-                    first_ask_micros=round(cm * 1.0001 * 1_000_000),
-                )
-                t_panels.setdefault((sym, ds), {})[b_ms] = HftTradeBucket5s(
-                    symbol=sym,
-                    bucket_start_ms=b_ms,
-                    open_micros=round(cm * 1_000_000),
-                    high_micros=round(cm * 1.0001 * 1_000_000),
-                    low_micros=round(cm * 0.9999 * 1_000_000),
-                    close_micros=round(cm * 1_000_000),
-                    volume_shares=10_000,
-                    uptick_shares=5_000,
-                    downtick_shares=5_000,
-                    bucket_start_iso="",
-                )
-    h60 = replay_arm_1m(
-        s1,
+
+    def _build_hft(
+        sess: XenonSessionData,
+        *,
+        exit_bid_sz: int,
+        exit_ask_sz: int,
+    ) -> tuple[dict[tuple[str, str], dict[int, HftQuoteBucket5s]], dict[tuple[str, str], dict[int, HftTradeBucket5s]]]:
+        qp: dict[tuple[str, str], dict[int, HftQuoteBucket5s]] = {}
+        tp: dict[tuple[str, str], dict[int, HftTradeBucket5s]] = {}
+        for sym in XENON_CANDIDATE_SYMBOLS:
+            for sm in range(44, 389):
+                cm = sess.bars_by_sym[sym][sm].close
+                dec_ms = open_ms + (sm + 1) * 60_000
+                for off in (2_000, 20_000):
+                    b_ms = (((dec_ms + off) - 5_000) // 5_000) * 5_000
+                    bsz = exit_bid_sz if sm >= 190 else 500
+                    asz = exit_ask_sz if sm >= 190 else 500
+                    qp.setdefault((sym, ds), {})[b_ms] = HftQuoteBucket5s(
+                        symbol=sym,
+                        bucket_start_ms=b_ms,
+                        last_bid_micros=round(cm * 0.9999 * 1_000_000),
+                        last_ask_micros=round(cm * 1.0001 * 1_000_000),
+                        last_bid_size=bsz,
+                        last_ask_size=asz,
+                        med_spread_bps=2.0,
+                        cks_ofi_shares=0,
+                        bucket_start_iso="",
+                        first_bid_micros=round(cm * 0.9999 * 1_000_000),
+                        first_ask_micros=round(cm * 1.0001 * 1_000_000),
+                    )
+                    tp.setdefault((sym, ds), {})[b_ms] = HftTradeBucket5s(
+                        symbol=sym,
+                        bucket_start_ms=b_ms,
+                        open_micros=round(cm * 1_000_000),
+                        high_micros=round(cm * 1.0001 * 1_000_000),
+                        low_micros=round(cm * 0.9999 * 1_000_000),
+                        close_micros=round(cm * 1_000_000),
+                        volume_shares=10_000,
+                        uptick_shares=5_000,
+                        downtick_shares=5_000,
+                        bucket_start_iso="",
+                    )
+        return qp, tp
+
+    # LONG exit hits zero bid size -> fail closed.
+    s_long = _make_m45_rolling_session(ds, side=1, flat_after_m45=True)
+    qp_l0, tp_l0 = _build_hft(s_long, exit_bid_sz=0, exit_ask_sz=500)
+    out_l0 = replay_arm_1m(
+        [s_long],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        hft_latency_ms=60_000,
-        q_panels=q_panels,
-        t_panels=t_panels,
-        equity_usd=CURRENT_EQUITY_USD,
+        q_panels=qp_l0,
+        t_panels=tp_l0,
     )
-    assert h60.trades
-    assert all(t.entry_minute == t.signal_minute + 2 for t in h60.trades)
+    assert out_l0.hft_exit_quote_hits == 0
+    assert out_l0.hft_unpriced_exits >= 1
+    assert out_l0.rejections.get("hft-zero-exit-depth", 0) >= 1
+    assert out_l0.incomplete_sessions == (ds,)
+    assert out_l0.trades == ()
+    assert out_l0.daily_net(0.0) == []
 
-
-def test_joint_omission_controls_survival_and_determinism() -> None:
-    sessions = _make_synthetic_sessions(n_days=28)
-    p1 = summarize_joint_omission_panel("SYNTH_JOINT", sessions, equity_usd=CURRENT_EQUITY_USD, run_loso=True)
-    p2 = summarize_joint_omission_panel("SYNTH_JOINT", sessions, equity_usd=CURRENT_EQUITY_USD, run_loso=True)
-    assert json.dumps(p1, sort_keys=True) == json.dumps(p2, sort_keys=True)
-    assert set(p1["losoExcludingSymbolSingleOrder"].keys()) == {"NVDA", "SMH", "INTC", "AVGO", "QQQ"}
-
-    reg0 = p1["regimes"]["single_delay_0m"]
-    # Cash negative control is identically zero across all cost tiers.
-    cash = reg0["controls"]["CTRL_CASH_FLAT"]
-    assert cash["trades"] == 0
-    assert cash["turnoverUsd"] == 0.0
-    for tier in ("0bp", "2bp", "3bp", "5bp", "10bp"):
-        assert cash["costSurface"][tier]["netUsd"] == 0.0
-
-    # CTRL_W1B_ONLY trades strictly F3_W1B_ETF on the exact same sessions as J10.
-    j10 = replay_arm_1m(
-        sessions,
-        "A0_RETIRE_OFF",
-        include_opening=True,
-        include_w1b=True,
-        single_order_per_decision=True,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    w1b_only = replay_arm_1m(
-        sessions,
-        "A0_RETIRE_OFF",
-        include_opening=True,
-        include_w1b=True,
-        execute_opening_m1=False,
-        single_order_per_decision=True,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    assert all(t.tag == "F3_W1B_ETF" for t in w1b_only.trades)
-    assert {t.session_date for t in w1b_only.trades} == {t.session_date for t in j10.trades if t.tag == "F3_W1B_ETF"}
-
-    # CTRL_ROLLING_ONLY has zero OPENING trades.
-    roll_only = replay_arm_1m(
-        sessions,
-        "A2_ROLLING_CURRENT",
-        include_opening=False,
-        include_w1b=False,
-        single_order_per_decision=True,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    assert all(t.sleeve == "P2_ROLLING" for t in roll_only.trades)
-
-    # Passive intraday QQQ benchmark enters at 1 + delay, exits at flatten_m.
-    bh = replay_intraday_etf_benchmark(sessions, symbol="QQQ", equity_usd=CURRENT_EQUITY_USD, entry_delay_minutes=1)
-    assert len(bh.trades) == len(sessions)
-    assert all(t.entry_minute == 2 and t.exit_minute == 385 and t.symbol == "QQQ" for t in bh.trades)
-
-    # Survival gate fails closed when incomplete sessions > 0 or late/costed PnL <= 0.
-    fake_bad_cell = {
-        "incompleteSessionsCount": 1,
-        "costSurface": {
-            "0bp": {"netUsd": -10.0, "sharpe": -0.5, "exTop5Usd": -20.0},
-            "3bp": {"netUsd": -50.0, "sharpe": -1.0, "exTop5Usd": -60.0},
-            "5bp": {"netUsd": -80.0, "sharpe": -1.5, "exTop5Usd": -90.0},
-        },
-    }
-    fake_reg = {
-        "cells": {c: fake_bad_cell for c in JOINT_OMISSION_CELLS},
-        "controls": {"CTRL_BUY_HOLD_QQQ_INTRADAY": fake_bad_cell},
-        "pairedContrasts": {
-            "3bp": {
-                "cellVsCash": {c: {"ci95LowUsd": -5.0} for c in JOINT_OMISSION_CELLS},
-                "j11VsCash": {"ci95LowUsd": -5.0},
-            }
-        },
-    }
-    fake_panel = {
-        "regimes": {
-            "v59_seq_grace_delay_0m": fake_reg,
-            "v59_seq_grace_delay_1m": fake_reg,
-            "v59_seq_grace_hft_20s": fake_reg,
-            "v59_seq_grace_hft_45s": fake_reg,
-            "single_delay_0m": fake_reg,
-            "single_delay_1m": fake_reg,
-            "single_hft_20s": fake_reg,
-            "single_hft_45s": fake_reg,
-        }
-    }
-    fake_panels = {
-        name: fake_panel
-        for name in (
-            "DEV_SIP_1M_2024_2025",
-            "CHRON_TEST_SIP_1M_2026",
-            "PAIRED_SIP_1M_2024_2026",
-            "CHRON_TEST_IEX_1M_2026",
-            "CHRON_TEST_HFT_5S_2026",
-        )
-    }
-    assert "v59_seq_grace_delay_0m" in p1["regimes"]
-    assert set(p1["losoExcludingSymbolV59SeqGrace"].keys()) == {"NVDA", "SMH", "INTC", "AVGO", "QQQ"}
-    surv = evaluate_joint_omission_survival(fake_panels)
-    assert surv["survivingStandalonePolicies"] == []
-    assert surv["verdict"] == "NO_POLICY_SURVIVES"
-    assert "actualBehaviorV59SeqGrace" in surv
-    assert "singleOrderControlProxy" in surv
-    for cell in JOINT_OMISSION_CELLS:
-        assert surv["perPolicyGates"][cell]["zero_incomplete_sessions"] is False
-
-
-def test_v59_sequential_grace_three_leg_rolling_overlap_and_anti_chase() -> None:
-    """Actual v59 graceMinutes=2 admits 3 overlapping Rolling legs across m=45,46,47, distinct from single-order."""
-    sessions = _make_synthetic_sessions(n_days=1)
-    sess = sessions[0]
-
-    # Validation guards.
-    with pytest.raises(ValueError, match="grace_minutes"):
-        replay_arm_1m(sessions, "A0_RETIRE_OFF", single_order_per_decision=True, grace_minutes=-1)
-    with pytest.raises(ValueError, match="grace_anti_chase_max_drift_bps"):
-        replay_arm_1m(
-            sessions,
-            "A0_RETIRE_OFF",
-            single_order_per_decision=True,
-            grace_minutes=2,
-            grace_anti_chase_max_drift_bps=-1.0,
-        )
-    with pytest.raises(ValueError, match="requires single_order_per_decision=True"):
-        replay_arm_1m(sessions, "A0_RETIRE_OFF", single_order_per_decision=False, grace_minutes=2)
-
-    # Craft a clean session with strong positive QQQ 30m move at m=45 and a controlled adverse drop after m=48.
-    def _build_session(*, jump_m46_sym: str | None = None, shock_after_fill: bool = False) -> list[XenonSessionData]:
-        bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
-        for si, sym in enumerate(XENON_CANDIDATE_SYMBOLS):
-            base = 100.0 + si * 5.0
-            bmap: dict[int, MinuteBar] = {}
-            for m in range(390):
-                if m <= 15:
-                    px = base
-                elif m <= 45:
-                    # Strong +60bp QQQ climb from m=15..45 triggers LONG Rolling basket (NVDA, INTC, QQQ).
-                    px = base * (1.0 + 0.0002 * (m - 15))
-                elif m in (46, 47) and sym == jump_m46_sym:
-                    # +40bp adverse drift vs m=45 close trips the 25bp grace anti-chase cap across m=46,47.
-                    px = base * 1.006 * 1.004
-                elif shock_after_fill and m == 100:
-                    # -100bp drop across all 3 overlapping legs (~-$900 combined gross loss < -$567.89).
-                    px = base * 1.006 * 0.990
-                elif shock_after_fill and m > 100:
-                    px = base * 1.006 * 0.990
-                else:
-                    px = base * 1.006
-                bmap[m] = MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, volume=50_000.0, vwap=px)
-            bars_by_sym[sym] = bmap
-        return [XenonSessionData(date=sess.date, total_minutes=390, bars_by_sym=bars_by_sym)]
-
-    clean = _build_session()
-    grace_out = replay_arm_1m(
-        clean,
+    # SHORT exit hits zero ask size -> fail closed.
+    s_short = _make_m45_rolling_session(ds, side=-1, flat_after_m45=True)
+    qp_s0, tp_s0 = _build_hft(s_short, exit_bid_sz=500, exit_ask_sz=0)
+    out_s0 = replay_arm_1m(
+        [s_short],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=GRACE_MINUTES_V59,
-        equity_usd=CURRENT_EQUITY_USD,
+        q_panels=qp_s0,
+        t_panels=tp_s0,
     )
-    proxy_out = replay_arm_1m(
-        clean,
+    assert out_s0.hft_exit_quote_hits == 0
+    assert out_s0.hft_unpriced_exits >= 1
+    assert out_s0.rejections.get("hft-zero-exit-depth", 0) >= 1
+    assert out_s0.incomplete_sessions == (ds,)
+    assert out_s0.trades == ()
+    assert out_s0.daily_net(0.0) == []
+
+    # Negative control: positive exit depth fills cleanly.
+    qp_ok, tp_ok = _build_hft(s_long, exit_bid_sz=100, exit_ask_sz=100)
+    out_ok = replay_arm_1m(
+        [s_long],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=0,
-        equity_usd=CURRENT_EQUITY_USD,
+        q_panels=qp_ok,
+        t_panels=tp_ok,
     )
+    assert out_ok.incomplete_sessions == ()
+    assert out_ok.hft_exit_quote_hits >= 1
+    assert out_ok.hft_unpriced_exits == 0
+    assert len(out_ok.trades) >= 1
 
-    m45_grace = [t for t in grace_out.trades if t.originating_minute == 45 and t.sleeve == "P2_ROLLING"]
-    assert len(m45_grace) == 3
-    assert sorted(t.signal_minute for t in m45_grace) == [45, 46, 47]
-    assert sorted(t.entry_minute for t in m45_grace) == [46, 47, 48]
-    assert all(t.exit_minute <= 195 for t in m45_grace)
-    assert grace_out.max_coexisting_positions == 3
-    assert grace_out.rolling_three_leg_windows >= 1
-    assert grace_out.rolling_multi_leg_windows >= 1
 
-    # Single-order proxy MUST stay strictly 1 leg per window.
-    assert proxy_out.rolling_max_window_legs == 1
-    assert proxy_out.rolling_multi_leg_windows == 0
-    assert proxy_out.rolling_three_leg_windows == 0
-
-    # Adverse 40bp drift at m=46 trips 25bp grace anti-chase cap on the 2nd leg (INTC).
-    second_sym = sorted(m45_grace, key=lambda x: x.signal_minute)[1].symbol
-    chased = _build_session(jump_m46_sym=second_sym)
-    chase_out = replay_arm_1m(
-        chased,
-        "A2_ROLLING_CURRENT",
-        include_opening=False,
-        single_order_per_decision=True,
-        grace_minutes=GRACE_MINUTES_V59,
-        equity_usd=CURRENT_EQUITY_USD,
+def test_duplicate_and_out_of_order_session_dates_rejected() -> None:
+    """Duplicate, out-of-order, or invalid ISO session dates must fail loudly."""
+    s0, s1 = _make_synthetic_sessions(n_days=2)
+    s_bad = XenonSessionData(date="2026-13-40", total_minutes=390, bars_by_sym=s0.bars_by_sym)
+    bad_cases = (
+        ([s0, s0], "Duplicate session date"),
+        ([s0, s1, s0], "Duplicate session date"),
+        ([s1, s0], "Out-of-order session date"),
+        ([s_bad], "Invalid session date"),
     )
-    assert chase_out.rejections.get("grace-anti-chase", 0) >= 1
-    assert chase_out.rolling_grace_anti_chase_rejections >= 1
-    assert not any(t.symbol == second_sym and t.originating_minute == 45 for t in chase_out.trades)
-
-    # Combined 3-leg adverse shock crosses Dec 24 -$567.89 same-window threshold.
-    shocked = _build_session(shock_after_fill=True)
-    shock_out = replay_arm_1m(
-        shocked,
-        "A2_ROLLING_CURRENT",
-        include_opening=False,
-        single_order_per_decision=True,
-        grace_minutes=GRACE_MINUTES_V59,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    assert shock_out.rolling_worst_window_gross_usd <= DEC24_SAME_WINDOW_GROSS_LOSS_USD
-    assert shock_out.rolling_windows_le_dec24_loss >= 1
-
-    # Opening F3 under graceMinutes=2 must fill 1 hedged pair (m=1,2) and NOT start pair 2 on lastTick (m=3).
-    f3_sess = _make_slot_reuse_session()
-    f3_out = replay_arm_1m(
-        f3_sess,
-        "A0_RETIRE_OFF",
-        include_opening=True,
-        include_w1b=False,
-        single_order_per_decision=True,
-        grace_minutes=GRACE_MINUTES_V59,
-        equity_usd=CURRENT_EQUITY_USD,
-    )
-    f3_trades = [t for t in f3_out.trades if t.tag.startswith("F3_W1A_")]
-    assert len(f3_trades) == 2
-    assert {t.side for t in f3_trades} == {"LONG", "SHORT"}
-    assert sorted(t.signal_minute for t in f3_trades) == [1, 2]
-    assert all(t.originating_minute == 1 for t in f3_trades)
+    for bad_sessions, pattern in bad_cases:
+        with pytest.raises(ValueError, match=pattern):
+            replay_arm_1m(bad_sessions, "A2_ROLLING_CURRENT")
+        with pytest.raises(ValueError, match=pattern):
+            replay_5m_standalone(bad_sessions, variant="rolling")
+        with pytest.raises(ValueError, match=pattern):
+            compute_signal_ic(bad_sessions)
+        with pytest.raises(ValueError, match=pattern):
+            compute_rank_semis_leader_audit(bad_sessions)
 
 
 def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
     """In single_order_per_decision mode, a future miss on leg #1 must NOT fall back to leg #2 at m=45."""
     ds = "2026-03-03"
-
-    def _build_m45_session(
-        *,
-        drop_m46_sym: str | None = None,
-        gap_stop_m46_sym: str | None = None,
-    ) -> list[XenonSessionData]:
-        bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
-        for si, sym in enumerate(XENON_CANDIDATE_SYMBOLS):
-            base = 100.0 + si * 5.0
-            bmap: dict[int, MinuteBar] = {}
-            for m in range(390):
-                if m == 46 and sym == drop_m46_sym:
-                    continue
-                if m <= 15:
-                    px = base
-                elif m <= 45:
-                    px = base * (1.0 + 0.0002 * (m - 15))
-                elif m == 46 and sym == gap_stop_m46_sym:
-                    # Gap down 5% past 150bp LONG stop at m=46 open -> invalid-bracket.
-                    px = base * 1.006 * 0.95
-                else:
-                    px = base * 1.006
-                bmap[m] = MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, volume=50_000.0, vwap=px)
-            bars_by_sym[sym] = bmap
-        return [XenonSessionData(date=ds, total_minutes=390, bars_by_sym=bars_by_sym)]
-
+    base_sess = _make_m45_rolling_session(ds, side=1, flat_after_m45=True)
     base_out = replay_arm_1m(
-        _build_m45_session(),
+        [base_sess],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=0,
-        equity_usd=CURRENT_EQUITY_USD,
     )
     leg1_sym = next(t.symbol for t in base_out.trades if t.signal_minute == 45)
 
     # 1. 1m invalid-bracket on leg #1 at m=46 -> NO fallback to leg #2 at m=45.
+    brk_sess = _make_m45_rolling_session(ds, side=1, gap_stop_m46_sym=leg1_sym, flat_after_m45=True)
     out_brk = replay_arm_1m(
-        _build_m45_session(gap_stop_m46_sym=leg1_sym),
+        [brk_sess],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=0,
-        equity_usd=CURRENT_EQUITY_USD,
     )
     assert out_brk.rejections.get("invalid-bracket", 0) >= 1
     assert not any(t.signal_minute == 45 for t in out_brk.trades)
 
     # 2. 1m missing-next-open on leg #1 at m=46 -> NO fallback to leg #2 at m=45.
+    miss_sess = _make_m45_rolling_session(ds, side=1, drop_minute_by_sym={leg1_sym: {46}}, flat_after_m45=True)
     out_miss = replay_arm_1m(
-        _build_m45_session(drop_m46_sym=leg1_sym),
+        [miss_sess],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=0,
-        equity_usd=CURRENT_EQUITY_USD,
     )
     assert out_miss.rejections.get("missing-next-open", 0) >= 1
     assert not any(t.signal_minute == 45 for t in out_miss.trades)
 
-    # 3. HFT 5s future miss (missed-limit and zero-depth at +20s) after valid tight +2s anchor -> NO fallback at m=45.
-    sess_hft = _build_m45_session()
+    # 3. HFT 5s future miss (missed-limit and zero-depth at +20s) after valid +2s anchor -> NO fallback at m=45.
     open_ms = _session_open_utc_ms(ds)
 
-    def _build_hft_panels(*, miss_mode: str) -> tuple[dict[Any, Any], dict[Any, Any]]:
+    def _build_hft_panels(
+        *, miss_mode: str
+    ) -> tuple[dict[tuple[str, str], dict[int, HftQuoteBucket5s]], dict[tuple[str, str], dict[int, HftTradeBucket5s]]]:
         qp: dict[tuple[str, str], dict[int, HftQuoteBucket5s]] = {}
         tp: dict[tuple[str, str], dict[int, HftTradeBucket5s]] = {}
         for sym in XENON_CANDIDATE_SYMBOLS:
             for sm in range(45, 389):
-                cm = sess_hft[0].bars_by_sym[sym][sm].close
+                cm = base_sess.bars_by_sym[sym][sm].close
                 dec_ms = open_ms + (sm + 1) * 60_000
                 for off, is_exec in ((2_000, False), (20_000, True)):
                     b_ms = (((dec_ms + off) - 5_000) // 5_000) * 5_000
                     bid = cm * 0.9999
                     ask = cm * 1.0001
                     asz = 500
-                    if sm == 45 and is_exec and sym == leg1_sym:
-                        if miss_mode == "missed-limit":
-                            # Jump +30bp above the 10bp entry limit collar at +20s.
+                    if sm == 45 and sym == leg1_sym:
+                        if is_exec and miss_mode == "missed-limit":
                             bid = cm * 1.0029
                             ask = cm * 1.0031
-                        elif miss_mode == "zero-depth":
+                        elif is_exec and miss_mode == "zero-depth":
                             asz = 0
+                        elif (not is_exec) and miss_mode == "wide-anchor":
+                            bid = cm * 0.9990
+                            ask = cm * 1.0010
                     qp.setdefault((sym, ds), {})[b_ms] = HftQuoteBucket5s(
                         symbol=sym,
                         bucket_start_ms=b_ms,
@@ -1230,105 +945,83 @@ def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
     for mode, expected_rej in (("missed-limit", "hft-missed-limit"), ("zero-depth", "hft-zero-depth")):
         qp, tp = _build_hft_panels(miss_mode=mode)
         out_h = replay_arm_1m(
-            sess_hft,
+            [base_sess],
             "A2_ROLLING_CURRENT",
             include_opening=False,
             single_order_per_decision=True,
-            grace_minutes=0,
             q_panels=qp,
             t_panels=tp,
-            equity_usd=CURRENT_EQUITY_USD,
         )
         assert out_h.rejections.get(expected_rej, 0) >= 1
         assert not any(t.signal_minute == 45 for t in out_h.trades)
 
-    # 4. Under grace_minutes=2, a miss on leg #1 at m=45 still cannot fall back at m=45,
-    #    but the next causal tick m=46 retries the remaining basket leg cleanly.
-    qp_ml, tp_ml = _build_hft_panels(miss_mode="missed-limit")
-    out_g = replay_arm_1m(
-        sess_hft,
+    # Negative control: causal pre-submission wide spread at +2s anchor DOES evaluate leg #2 at m=45.
+    qp_wa, tp_wa = _build_hft_panels(miss_mode="wide-anchor")
+    out_wa = replay_arm_1m(
+        [base_sess],
         "A2_ROLLING_CURRENT",
         include_opening=False,
         single_order_per_decision=True,
-        grace_minutes=GRACE_MINUTES_V59,
-        q_panels=qp_ml,
-        t_panels=tp_ml,
-        equity_usd=CURRENT_EQUITY_USD,
+        q_panels=qp_wa,
+        t_panels=tp_wa,
     )
-    assert out_g.rejections.get("hft-missed-limit", 0) >= 1
-    assert not any(t.signal_minute == 45 for t in out_g.trades)
-    assert any(t.originating_minute == 45 and t.signal_minute == 46 for t in out_g.trades)
+    assert out_wa.rejections.get("hft-wide-spread", 0) >= 1
+    m45_wa = [t for t in out_wa.trades if t.signal_minute == 45]
+    assert len(m45_wa) == 1
+    assert m45_wa[0].symbol != leg1_sym
 
 
-def test_survival_symmetric_bootstrap_ci_and_non_j11_winner() -> None:
-    """All cells use real bootstrap ci95LowUsd vs cash, and non-J11 winners never report NO_POLICY_SURVIVES."""
+def test_incomplete_session_pairing_and_cscv_no_displacement() -> None:
+    """Incomplete day in A2 only must pair A2 vs A0, turnover ratio, and CSCV on common complete dates."""
+    base = _make_synthetic_sessions(n_days=26)
+    a0_base = replay_arm_1m(base, "A0_RETIRE_OFF", include_opening=True)
+    a2_base = replay_arm_1m(base, "A2_ROLLING_CURRENT", include_opening=True)
 
-    def _mk_cell(net3: float, net5: float = 50.0, net0: float = 150.0) -> dict[str, Any]:
-        return {
-            "incompleteSessionsCount": 0,
-            "costSurface": {
-                "0bp": {"netUsd": net0, "sharpe": 1.2, "exTop5Usd": 80.0},
-                "3bp": {"netUsd": net3, "sharpe": 1.0, "exTop5Usd": 50.0},
-                "5bp": {"netUsd": net5, "sharpe": 0.6, "exTop5Usd": 20.0},
-            },
-        }
+    # Pick a P2_ROLLING trade whose (date, symbol) is NOT held by A0 at an interior minute.
+    target = None
+    for t in a2_base.trades:
+        if t.sleeve != "P2_ROLLING" or t.exit_minute - t.entry_minute < 5:
+            continue
+        mid_m = t.entry_minute + 2
+        held_in_a0 = any(
+            a.session_date == t.session_date and a.symbol == t.symbol and a.entry_minute <= mid_m <= a.exit_minute
+            for a in a0_base.trades
+        )
+        if not held_in_a0:
+            target = (t.session_date, t.symbol, mid_m)
+            break
+    assert target is not None
+    gap_date, gap_sym, gap_min = target
 
-    def _mk_panels(*, j10_ci_low: float) -> dict[str, Any]:
-        cells = {
-            "J00_KEEP_ROLLING_KEEP_W1B": _mk_cell(10.0, net5=-10.0),
-            "J01_KEEP_ROLLING_OMIT_W1B": _mk_cell(20.0, net5=-5.0),
-            "J10_OMIT_ROLLING_KEEP_W1B": _mk_cell(200.0, net5=120.0, net0=250.0),
-            "J11_OMIT_ROLLING_OMIT_W1B": _mk_cell(50.0, net5=10.0, net0=90.0),
-        }
-        reg = {
-            "cells": cells,
-            "controls": {"CTRL_BUY_HOLD_QQQ_INTRADAY": _mk_cell(-50.0, net5=-100.0, net0=0.0)},
-            "pairedContrasts": {
-                "3bp": {
-                    "cellVsCash": {
-                        "J00_KEEP_ROLLING_KEEP_W1B": {"ci95LowUsd": -20.0},
-                        "J01_KEEP_ROLLING_OMIT_W1B": {"ci95LowUsd": -10.0},
-                        "J10_OMIT_ROLLING_KEEP_W1B": {"ci95LowUsd": j10_ci_low},
-                        "J11_OMIT_ROLLING_OMIT_W1B": {"ci95LowUsd": -5.0},
-                    },
-                    "j11VsCash": {"ci95LowUsd": -5.0},
-                }
-            },
-        }
-        panel = {
-            "regimes": {
-                "v59_seq_grace_delay_0m": reg,
-                "v59_seq_grace_delay_1m": reg,
-                "v59_seq_grace_hft_20s": reg,
-                "v59_seq_grace_hft_45s": reg,
-                "single_delay_0m": reg,
-                "single_delay_1m": reg,
-                "single_hft_20s": reg,
-                "single_hft_45s": reg,
+    mod: list[XenonSessionData] = []
+    for sess in base:
+        if sess.date == gap_date:
+            new_syms = {
+                s: ({m: b for m, b in bmap.items() if m != gap_min} if s == gap_sym else bmap)
+                for s, bmap in sess.bars_by_sym.items()
             }
-        }
-        return {
-            name: panel
-            for name in (
-                "DEV_SIP_1M_2024_2025",
-                "CHRON_TEST_SIP_1M_2026",
-                "PAIRED_SIP_1M_2024_2026",
-                "CHRON_TEST_IEX_1M_2026",
-                "CHRON_TEST_HFT_5S_2026",
-            )
-        }
+            mod.append(XenonSessionData(date=sess.date, total_minutes=sess.total_minutes, bars_by_sym=new_syms))
+        else:
+            mod.append(sess)
 
-    # Case A: J10 has positive net/sharpe/exTop5, but real bootstrap CI lower bound <= 0 -> MUST FAIL gate.
-    surv_a = evaluate_joint_omission_survival(_mk_panels(j10_ci_low=-1.0))
-    assert surv_a["perPolicyGates"]["J10_OMIT_ROLLING_KEEP_W1B"]["beats_cash_729_delay1_3bp_ci_low_gt_0"] is False
-    assert surv_a["survivingStandalonePolicies"] == []
-    assert surv_a["bestSurvivingPolicy"] is None
-    assert surv_a["verdict"] == "NO_POLICY_SURVIVES"
+    panel = summarize_panel("PAIRING_TEST", mod, run_loso=False)
+    a0_row = panel["arms"]["A0_RETIRE_OFF"]
+    a2_row = panel["arms"]["A2_ROLLING_CURRENT"]
+    assert a0_row["completeSessions"] == 26
+    assert a0_row["incompleteSessionsCount"] == 0
+    assert a2_row["completeSessions"] == 25
+    assert a2_row["incompleteSessionsCount"] == 1
+    assert a2_row["incompleteSessions"] == [gap_date]
+    assert a2_row["incrementalVsA0At3bp"]["completePairedSessions"] == 25
 
-    # Case B: J10 clears bootstrap CI lower bound > 0 -> report J10 as survivor & verdict, never NO_POLICY_SURVIVES.
-    surv_b = evaluate_joint_omission_survival(_mk_panels(j10_ci_low=5.0))
-    assert surv_b["perPolicyGates"]["J10_OMIT_ROLLING_KEEP_W1B"]["beats_cash_729_delay1_3bp_ci_low_gt_0"] is True
-    assert surv_b["survivingStandalonePolicies"] == ["J10_OMIT_ROLLING_KEEP_W1B"]
-    assert surv_b["bestSurvivingPolicy"] == "J10_OMIT_ROLLING_KEEP_W1B"
-    assert surv_b["verdict"] == "J10_OMIT_ROLLING_KEEP_W1B_SURVIVES_LATE_COSTED"
-    assert surv_b["singleOrderControlProxy"]["verdict"] == "J10_OMIT_ROLLING_KEEP_W1B_SURVIVES_LATE_COSTED"
+    # Exact paired turnover ratio on the 25 common complete dates.
+    a0_out = replay_arm_1m(mod, "A0_RETIRE_OFF", include_opening=True)
+    a2_out = replay_arm_1m(mod, "A2_ROLLING_CURRENT", include_opening=True)
+    paired_dates = [d for d in a0_out.dates if d != gap_date]
+    expected_ratio = sum(a2_out.daily_turnover[d] for d in paired_dates) / sum(
+        a0_out.daily_turnover[d] for d in paired_dates
+    )
+    assert math.isclose(a2_row["turnoverMultVsA0"], round(expected_ratio, 3), abs_tol=1e-9)
+
+    # CSCV PBO computes cleanly across common complete dates without length mismatch.
+    assert panel["cscvPbo"] is None or (0.0 <= float(panel["cscvPbo"]) <= 1.0)
