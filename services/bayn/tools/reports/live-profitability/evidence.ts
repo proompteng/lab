@@ -108,6 +108,9 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
+  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
+  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
+  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
 
 export const AuditEntrySleeve = Schema.Union([
@@ -127,6 +130,9 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
+  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
+  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,

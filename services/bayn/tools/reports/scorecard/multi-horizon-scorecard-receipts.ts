@@ -183,6 +183,24 @@ const XenonJevFilterSummary = Schema.Struct({
   basketDropped: Count,
   basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
 })
+const XenonP2SingleLegShadowSummary = Schema.Struct({
+  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
+  policyHash: Schema.NullOr(Id),
+  evaluatedEntries: Count,
+  unevaluatedV59Entries: Count,
+  retainedEntries: Count,
+  droppedEntries: Count,
+  revisitedFilledWindowDroppedEntries: Count,
+  revisitedFilledWindowEvaluations: Count,
+  droppedFilledEntries: Count,
+  unattributedDroppedFilledEntries: Count,
+  droppedSymbols: symbols,
+  actualGrossRealizedMicros: money,
+  droppedActualGrossRealizedMicros: money,
+  matchedCounterfactualGrossRealizedMicros: money,
+  matchedCounterfactualGrossDeltaMicros: money,
+  matchedCounterfactualDirectFeesSavedMicros: Schema.NullOr(UnsignedMicros),
+})
 const XenonAttributionSummary = Schema.Struct({
   byPhase: Schema.Struct({
     openingBasket: XenonOpeningPhaseSummary,
@@ -208,6 +226,7 @@ const XenonAttributionSummary = Schema.Struct({
     grossMinusModeled2027FeesMicros: money,
   }),
   jevFilter: Schema.NullOr(XenonJevFilterSummary),
+  p2SingleLegShadow: Schema.optionalKey(XenonP2SingleLegShadowSummary),
   cancellations: Schema.Struct({
     submittedEntryOrders: Count,
     filledEntryOrders: Count,
@@ -240,6 +259,9 @@ const Entry = Schema.Struct({
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   barCloseAt: Schema.optionalKey(At),
   decidedAt: Schema.optionalKey(At),
+  p2SingleLegShadowSelected: Schema.optionalKey(Bool),
+  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
+  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Bool),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,

@@ -1265,7 +1265,13 @@ test('scorecard attaches shadowComparison and renders Xenon diagnostics & challe
 test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => {
   const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
   const audit = report(calendar[0], '14180000', 'JEV_V59', 'NVDA', 119)
-  audit.sessions[0]!.entries[0] = { ...audit.sessions[0]!.entries[0]!, xenonTag: 'F1_DIR_SEMI' }
+  audit.sessions[0]!.entries[0] = {
+    ...audit.sessions[0]!.entries[0]!,
+    xenonTag: 'F1_DIR_SEMI',
+    p2SingleLegShadowSelected: true,
+    p2SingleLegShadowPolicyHash: 'a'.repeat(64),
+    p2SingleLegShadowRevisitedFilledWindow: false,
+  }
   audit.sessions[0]!.xenonAttribution = {
     byPhase: {
       openingBasket: {
@@ -1340,6 +1346,24 @@ test('reports JEV_V59 Xenon diagnostics and binds its own protocol hash', () => 
       counterfactualConvictionRejectionsByReason: { BOTH_CORE_UNCERTAIN: 2 },
       basketDropped: 0,
       basketDroppedByReason: {},
+    },
+    p2SingleLegShadow: {
+      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+      policyHash: 'a'.repeat(64),
+      evaluatedEntries: 1,
+      unevaluatedV59Entries: 0,
+      retainedEntries: 1,
+      droppedEntries: 0,
+      revisitedFilledWindowDroppedEntries: 0,
+      revisitedFilledWindowEvaluations: 0,
+      droppedFilledEntries: 0,
+      unattributedDroppedFilledEntries: 0,
+      droppedSymbols: [],
+      actualGrossRealizedMicros: '14180000',
+      droppedActualGrossRealizedMicros: '0',
+      matchedCounterfactualGrossRealizedMicros: '14180000',
+      matchedCounterfactualGrossDeltaMicros: '0',
+      matchedCounterfactualDirectFeesSavedMicros: '0',
     },
     cancellations: {
       submittedEntryOrders: 1,
