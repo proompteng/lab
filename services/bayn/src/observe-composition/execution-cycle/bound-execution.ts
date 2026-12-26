@@ -181,15 +181,23 @@ export const executePreparedMutationCycleStep = (
         `bound cycle ${cycle.identity.cycleId}: intent ${step.intentId} submit settled ${executed.settlement.outcome}`,
       )
     }
-    if (executed.mutationAdvanced)
+    if (executed.mutationAdvanced) {
+      const brokerRefreshRequired = !(
+        step.action === 'RECOVER_SUBMIT' &&
+        step.reconciledTerminalObservation === true &&
+        executed.operation === MutationOperation.Submit &&
+        executed.settlement.outcome === 'accepted'
+      )
       return {
         _tag: 'PostMutationReconciliation',
         cycle,
-        delayMs: mutationIntentReconciliationDelayMs(executed),
+        delayMs: brokerRefreshRequired ? mutationIntentReconciliationDelayMs(executed) : 1,
         logContext,
         observedAt: step.observedAt,
         cancellationConfirmationIntentId: step.action === 'CANCEL' ? step.intentId : undefined,
+        ...(brokerRefreshRequired ? {} : { brokerRefreshRequired: false as const }),
       }
+    }
     return { _tag: 'Wait' as const, observedAt: step.observedAt, waitReason: 'MUTATION_NOT_ADVANCED' }
   })
 

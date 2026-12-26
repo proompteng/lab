@@ -42,6 +42,49 @@ export const runBrokerObservationStore = <A, E, R>(
     ),
   )
 
+export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`COALESCE((
+  notification_fence_at IS NOT NULL
+  AND financial_reconciliation_fence_at = notification_fence_at
+  AND completed_at IS NOT NULL
+  AND mutation.operation = 'SUBMIT'
+  AND mutation.event_type = 'RECOVERY_FOUND'
+  AND mutation.broker_order_id IS NOT NULL
+  AND mutation.occurred_at > completed_at
+  AND intent.state = 'TERMINAL'
+  AND intent.terminal_outcome IN ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED')
+  AND EXISTS (
+    SELECT 1 FROM mutation_events AS prior
+    WHERE prior.intent_id = mutation.intent_id
+      AND prior.operation = 'SUBMIT'
+      AND prior.event_type = 'SUBMIT_ACCEPTED'
+      AND prior.broker_order_id = mutation.broker_order_id
+      AND prior.occurred_at < poll_started_at
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM orders AS observed_order
+    JOIN broker_events AS order_event ON order_event.event_id = observed_order.event_id
+    WHERE observed_order.account_id = intent.account_id
+      AND observed_order.broker_order_id = mutation.broker_order_id
+      AND observed_order.client_order_id = intent.client_order_id
+      AND observed_order.status = intent.terminal_outcome
+      AND order_event.observed_at <= completed_at
+      AND order_event.observed_at < mutation.occurred_at
+  )
+  AND (
+    intent.protection IS NULL
+    OR intent.protection->>'_tag' IN ('StopLimit', 'EquityShortStopLimit')
+    OR EXISTS (
+      SELECT 1
+      FROM orders AS child_order
+      JOIN broker_events AS child_event ON child_event.event_id = child_order.event_id
+      WHERE child_order.account_id = intent.account_id
+        AND child_order.parent_broker_order_id = mutation.broker_order_id
+        AND child_event.observed_at <= completed_at
+    )
+  )
+), false)`
+
 export const availableProjection = (ctx: BrokerObservationStoreContext, intentId: string | null) => {
   const { sql, accountId, sourceRevision } = ctx
   return sql`account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
@@ -50,6 +93,7 @@ export const availableProjection = (ctx: BrokerObservationStoreContext, intentId
           WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
             AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
               AND mutation.event_type = 'SUBMIT_STARTED')
+            AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
         )
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands

@@ -13,13 +13,15 @@ import {
   mutationOutcomeOperation,
   outcomeStoreOperation,
 } from '../decisions'
-import type {
-  MutationEvent,
-  MutationIntentWrite,
-  MutationOutcomeDefinition,
-  MutationOutcomeInput,
-  MutationStoreError,
-  OutcomeStoreOperation,
+import { IntentState } from '../../contracts'
+import {
+  MutationEventType,
+  type MutationEvent,
+  type MutationIntentWrite,
+  type MutationOutcomeDefinition,
+  type MutationOutcomeInput,
+  type MutationStoreError,
+  type OutcomeStoreOperation,
 } from '../model'
 import { decodeIntentIds, decodeOutcomeIntentSnapshot } from '../rows'
 import type { MutationEventPostgres } from './events'
@@ -92,7 +94,10 @@ export const makeMutationOutcomePostgres = (
       const previous = yield* events.readLatest(input.intentId, mutationOperation)
       const currentIntent = yield* readOutcomeIntentSnapshot(operation, input.intentId)
       const decision = yield* fromDecision(() => decideMutationOutcome(input, definition, previous, currentIntent))
-      if (order !== undefined) yield* retainMutationOrder(sql, fence, operation, input, order)
+      const retained =
+        order !== undefined
+          ? yield* retainMutationOrder(sql, fence, operation, input, order)
+          : { allDeduplicated: false }
       if (decision._tag === 'ReplayMutation') return decision.event
 
       if (decision.cancelFirst._tag === 'RequireNoDurableCancellation') {
@@ -101,6 +106,71 @@ export const makeMutationOutcomePostgres = (
       }
       yield* events.appendEvent(operation, decision.event, false, decision.executionBuildAttribution)
       for (const write of decision.intentWrites) yield* writeIntentState(operation, input, write)
+      if (decision.event.eventType === MutationEventType.RecoveryFound) {
+        const terminalOutcome =
+          decision.intentWrites.find((write) => write.to === IntentState.Terminal)?.terminalOutcome ?? null
+        const canPreserveBrokerObservation =
+          mutationOperation === MutationOperation.Submit &&
+          previous?.eventType === MutationEventType.SubmitAccepted &&
+          previous.brokerOrderId !== undefined &&
+          previous.brokerOrderId === decision.event.brokerOrderId &&
+          terminalOutcome !== null &&
+          retained.allDeduplicated
+        // Atomically invalidate the published cut inside the same writer-fenced transaction unless it is already
+        // financially reconciled with the exact terminal order (and any bracket children) and zero newer events.
+        yield* sql`
+          UPDATE broker_observations
+          SET generation = generation + 1, available = false
+          FROM intents AS intent
+          WHERE intent.intent_id = ${input.intentId}
+            AND broker_observations.account_id = intent.account_id
+            AND broker_observations.available
+            AND NOT COALESCE((
+              ${canPreserveBrokerObservation}
+              AND broker_observations.notification_fence_at IS NOT NULL
+              AND broker_observations.financial_reconciliation_fence_at = broker_observations.notification_fence_at
+              AND broker_observations.poll_started_at IS NOT NULL
+              AND broker_observations.completed_at IS NOT NULL
+              AND ${previous?.occurredAt ?? null}::timestamptz < broker_observations.poll_started_at
+              AND ${decision.event.occurredAt}::timestamptz > broker_observations.completed_at
+              AND EXISTS (
+                SELECT 1
+                FROM orders AS observed_order
+                JOIN broker_events AS order_event ON order_event.event_id = observed_order.event_id
+                WHERE observed_order.account_id = intent.account_id
+                  AND observed_order.broker_order_id = ${decision.event.brokerOrderId ?? null}::text
+                  AND observed_order.client_order_id = intent.client_order_id
+                  AND observed_order.status = ${terminalOutcome}::text
+                  AND order_event.observed_at <= broker_observations.completed_at
+                  AND order_event.observed_at < ${decision.event.occurredAt}::timestamptz
+              )
+              AND (
+                intent.protection IS NULL
+                OR intent.protection->>'_tag' IN ('StopLimit', 'EquityShortStopLimit')
+                OR EXISTS (
+                  SELECT 1
+                  FROM orders AS child_order
+                  JOIN broker_events AS child_event ON child_event.event_id = child_order.event_id
+                  WHERE child_order.account_id = intent.account_id
+                    AND child_order.parent_broker_order_id = ${decision.event.brokerOrderId ?? null}::text
+                    AND child_event.observed_at <= broker_observations.completed_at
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_events
+                WHERE account_id = intent.account_id AND observed_at > broker_observations.completed_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_source_events
+                WHERE account_id = intent.account_id AND recorded_at > broker_observations.notification_fence_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_activity_events
+                WHERE account_id = intent.account_id AND recorded_at > broker_observations.notification_fence_at
+              )
+            ), false)
+        `
+      }
       return decision.event
     })
   }

@@ -26,6 +26,7 @@ import {
   OrderStatus,
   OrderType as BrokerOrderType,
   TimeInForce as BrokerTimeInForce,
+  TradeActivityType,
   type BrokerReadShape,
   type Account,
   type Order,
@@ -2472,6 +2473,156 @@ describe('execution coordinator', () => {
       expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: operation === MutationOperation.Submit ? 2 : 1 })
     },
   )
+
+  test.each([
+    {
+      name: 'terminal SUBMIT_ACCEPTED recovery with versioned order preserves cached history',
+      initialStatus: OrderStatus.Filled,
+      recoveryStatus: OrderStatus.Filled,
+      includeUpdatedAt: true,
+      includeChildWithoutUpdatedAt: false,
+      preservesCache: true,
+    },
+    {
+      name: 'non-terminal SUBMIT_ACCEPTED recovery still invalidates cached history',
+      initialStatus: OrderStatus.Accepted,
+      recoveryStatus: OrderStatus.Accepted,
+      includeUpdatedAt: true,
+      includeChildWithoutUpdatedAt: false,
+      preservesCache: false,
+    },
+    {
+      name: 'terminal SUBMIT_ACCEPTED recovery missing updatedAt still invalidates cached history',
+      initialStatus: OrderStatus.Filled,
+      recoveryStatus: OrderStatus.Filled,
+      includeUpdatedAt: false,
+      preservesCache: false,
+    },
+  ])('$name', async ({ initialStatus, recoveryStatus, includeUpdatedAt, preservesCache }) => {
+    const initialTime = '1970-01-01T00:00:00.000Z'
+    const baseOrder = brokerOrder(recoveryStatus, initialTime)
+    const { updatedAt: _removedUpdatedAt, ...orderWithoutUpdatedAt } = baseOrder
+    const lookupOrder: Order = includeUpdatedAt ? baseOrder : orderWithoutUpdatedAt
+    const harness = makeHarness({ lookupOrder })
+    let invalidations = 0
+    let available = true
+    const observe = <A>(value: (at: string) => A) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => {
+          const at = utcInstantFromEpochMillis(now)
+          return { value: value(at), evidence: evidence(200, at) }
+        }),
+      )
+    const fresh: BrokerReadShape = {
+      ...harness.read,
+      orderByClientId: (clientOrderId) =>
+        harness.read.orderByClientId(clientOrderId).pipe(
+          Effect.map((result) => {
+            const { observedAt: _observedAt, ...material } = result.value
+            return {
+              ...result,
+              evidence: { ...result.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(material)) },
+            }
+          }),
+        ),
+      account: observe(
+        (observedAt): Account => ({
+          cryptoStatus: null,
+          cryptoFeeTier: null,
+          cashReportingQuantumMicros: '1' as const,
+          nonMarginableBuyingPowerMicros: null,
+          id: accountId,
+          status: AccountStatus.Active,
+          currency: 'USD',
+          cashMicros: '1000000000',
+          equityMicros: '1000000000',
+          lastEquityMicros: '1000000000',
+          buyingPowerMicros: '1000000000',
+          accountBlocked: false,
+          tradingBlocked: false,
+          tradeSuspendedByUser: false,
+          observedAt,
+        }),
+      ),
+      positions: observe(() => []),
+      accountConfiguration: observe((observedAt) => ({
+        schemaVersion: accountConfigurationObservationSchemaVersion,
+        source: accountConfigurationObservationSource,
+        requestHash: 'a'.repeat(64),
+        fractionalTrading: true,
+        normalizedResponseHash: 'b'.repeat(64),
+        observedAt,
+      })),
+      orders: () => observe(() => [brokerOrder(initialStatus, initialTime)]),
+      fillActivities: () =>
+        observe(() => ({
+          items:
+            initialStatus === OrderStatus.Filled
+              ? [
+                  {
+                    accountId,
+                    activityId: 'fill-1',
+                    cumulativeQuantityAtoms: intent.quantityAtoms,
+                    leavesQuantityAtoms: '0',
+                    priceAtoms: intent.limitPriceMicros + '000',
+                    quantityAtoms: intent.quantityAtoms,
+                    side: BrokerSide.Buy,
+                    symbol: intent.symbol,
+                    transactionTime: initialTime,
+                    brokerOrderId: orderId,
+                    type: TradeActivityType.Fill,
+                    orderStatus: OrderStatus.Filled,
+                  },
+                ]
+              : [],
+        })),
+      feeActivities: () => observe(() => ({ items: [] })),
+    }
+    await Effect.runPromise(
+      harness.provideRecovery(
+        Effect.gen(function* () {
+          const captureBrokerObservation = yield* makeBrokerObservationCapture()
+          const snapshot = yield* captureBrokerObservation(
+            fresh,
+            { generation: 1, startedAt: yield* currentUtcInstant },
+            30_000,
+          )
+          const observed = Effect.suspend(() =>
+            available ? Effect.succeed(snapshot) : Effect.fail(observationUnavailable('invalidated')),
+          )
+          const cached = yield* makeProjectedBrokerRead(fresh).pipe(
+            Effect.provideService(BrokerObservations, {
+              read: observed,
+              readForReconciliation: observed.pipe(
+                Effect.map((observation) => ({ observation, complete: Effect.void })),
+              ),
+              readState: observed,
+              readForSubmit: () => observed,
+              invalidate: Effect.sync(() => {
+                invalidations += 1
+                available = false
+              }),
+            }),
+          )
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, initialTime)
+          yield* harness.mutations.submitAccepted(
+            intentId,
+            requestHash,
+            brokerOrder(OrderStatus.Accepted, initialTime),
+            evidence(200, initialTime),
+          )
+          yield* TestClock.adjust(1_000)
+          const found = yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(BrokerRead, cached),
+          )
+          expect(found.eventType).toBe(MutationEventType.RecoveryFound)
+          expect(invalidations > 0).toBe(!preservesCache)
+          expect(Result.isSuccess(yield* Effect.result(cached.account))).toBe(preservesCache)
+        }).pipe(Effect.scoped),
+      ),
+    )
+  })
 
   test('recovers SUBMIT_UNKNOWN through verified read capability after mutation authority is removed', async () => {
     const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
