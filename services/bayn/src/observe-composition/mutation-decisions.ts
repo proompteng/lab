@@ -519,6 +519,7 @@ export type PreparedMutationCycleStep =
       readonly action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL'
       readonly intentId: string
       readonly observedAt: string
+      readonly reconciledTerminalObservation?: true
     }
   | {
       readonly _tag: 'Execute'

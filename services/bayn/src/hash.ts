@@ -996,6 +996,64 @@ export const canonicalJsonWithHashV1Result = (
   }
 }
 
+export const canonicalCollectionHashesV1Result = <T extends object>(
+  records: readonly T[],
+): Result.Result<
+  { readonly collectionHash: string; readonly itemHashes: ReadonlyMap<T, string> },
+  CanonicalHashFailure
+> => {
+  try {
+    const context = makeCanonicalContext()
+    const collectionHasher = hashStep(() => createHash('sha256'))
+    const itemHashes = new Map<T, string>()
+    const open = Buffer.from([BYTE_OPEN_BRACKET])
+    const comma = Buffer.from([BYTE_COMMA])
+    const close = Buffer.from([BYTE_CLOSE_BRACKET])
+    hashStep(() => collectionHasher.update(open))
+    for (let index = 0; index < records.length; index++) {
+      const record = records[index]!
+      if (index > 0) hashStep(() => collectionHasher.update(comma))
+      const evidenceFrozen = isFrozenEvidence(record)
+      const cachedBytes = evidenceFrozen ? frozenCanonicalBytes.get(record) : undefined
+      const cachedHash = evidenceFrozen ? frozenCanonicalHashes.get(record) : undefined
+      if (cachedBytes !== undefined && cachedHash !== undefined) {
+        hashStep(() => collectionHasher.update(cachedBytes))
+        itemHashes.set(record, cachedHash)
+        continue
+      }
+      const builder = makeUtf8BufferBuilder()
+      context.ancestors.clear()
+      context.path.length = 0
+      try {
+        serializeCanonicalValue(record, context, builder.writer)
+      } catch (cause) {
+        if (cause instanceof CanonicalJsonError && cause.failure.reason !== 'sha256-failed') {
+          throw new CanonicalJsonError({
+            ...cause.failure,
+            path: `$[${index}]${cause.failure.path.slice(1)}`,
+          })
+        }
+        throw cause
+      }
+      const bytes = builder.finish()
+      const digest = hashStep(() => sha256(bytes))
+      hashStep(() => collectionHasher.update(bytes))
+      itemHashes.set(record, digest)
+      if (evidenceFrozen) {
+        if (bytes.byteLength >= FROZEN_ARRAY_CACHE_MIN_BYTES) {
+          frozenCanonicalBytes.set(record, bytes)
+        }
+        frozenCanonicalHashes.set(record, digest)
+      }
+    }
+    hashStep(() => collectionHasher.update(close))
+    return Result.succeed({ collectionHash: hashStep(() => collectionHasher.digest('hex')), itemHashes })
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
+
 export const stableU128 = (...parts: readonly string[]): bigint => {
   const value = BigInt(`0x${sha256(parts.join('\u001f')).slice(0, 32)}`)
   return value === 0n ? 1n : value

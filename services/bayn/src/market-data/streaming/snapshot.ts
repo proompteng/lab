@@ -11,8 +11,14 @@ import { strictParseOptions } from '../../schemas'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
-import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../../hash'
-import { freezeEvidence } from '../../immutable-evidence'
+import {
+  canonicalCollectionHashesV1Result,
+  canonicalHashV1Result,
+  canonicalJsonEqualV1,
+  canonicalJsonV1Result,
+  sha256,
+} from '../../hash'
+import { freezeEvidence, isFrozenEvidence } from '../../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../../internal-brand'
 import type {
   IntradayMarketSnapshot,
@@ -213,28 +219,22 @@ const hashEncoded = (body: string) =>
       }),
   })
 
-const hashRecords = (records: readonly IntradayRecordIdentity[], encoded: Map<IntradayRecordIdentity, string>) =>
-  Result.gen(function* () {
-    const bodies: string[] = []
-    for (const [index, record] of records.entries()) {
-      const body = yield* canonicalJsonV1Result(record).pipe(
-        Result.mapError((cause) =>
-          failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
-        ),
-      )
-      encoded.set(record, body)
-      bodies.push(body)
-    }
-    return yield* hashEncoded(`[${bodies.join(',')}]`)
-  })
+const hashRecords = (records: readonly IntradayRecordIdentity[], hashes: Map<IntradayRecordIdentity, string>) =>
+  canonicalCollectionHashesV1Result(records).pipe(
+    Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    Result.map(({ collectionHash, itemHashes }) => {
+      for (const [record, digest] of itemHashes) hashes.set(record, digest)
+      return collectionHash
+    }),
+  )
 
 const recordReceipt = (
   entry: ObservedMarketValue<IntradayRecordIdentity>,
-  encoded: ReadonlyMap<IntradayRecordIdentity, string>,
+  hashes: ReadonlyMap<IntradayRecordIdentity, string>,
 ) => {
-  const body = encoded.get(entry.value)
+  const known = hashes.get(entry.value)
   return Result.map(
-    body === undefined ? hash(entry.value) : hashEncoded(body),
+    known === undefined ? hash(entry.value) : Result.succeed(known),
     (contentHash): StreamingRecordReceipt => ({
       sourceTopic: entry.value.sourceTopic,
       sourcePartition: entry.value.sourcePartition,
@@ -245,6 +245,9 @@ const recordReceipt = (
     }),
   )
 }
+
+const isolateRecord = <A extends IntradayRecordIdentity>(record: A): A =>
+  isFrozenEvidence(record) ? record : freezeEvidence({ ...record })
 
 const snapshotHashes = (material: object) =>
   Result.gen(function* () {
@@ -309,9 +312,9 @@ export const constructStreamingSnapshot = (
   Result.gen(function* () {
     const { request, sourceBootstrap, sourcePositions } = yield* prepareStreamingSnapshotCut(cut, query)
     const state = cut.projection
-    const snapshot = yield* constructSnapshotMaterial(state, request, sourcePositions, {
+    const snapshot = yield* constructSnapshotMaterial(state, request, structuredClone(sourcePositions), {
       schemaVersion: 'bayn.streaming-market-snapshot.v1',
-      streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: sourceBootstrap },
+      streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: structuredClone(sourceBootstrap) },
     })
     let hftOfiBuckets: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     if (
@@ -341,7 +344,7 @@ export const constructStreamingSnapshot = (
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
-      { ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const },
+      { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
       { hftOfiBuckets, trailing5sTradeBuckets },
     )
   })
@@ -453,23 +456,30 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     }
     const schemaVersion: P['schemaVersion'] = provenance.schemaVersion
     const streaming: P['streaming'] = provenance.streaming
-    // Reuse the collection's canonical row bytes for the per-delivery commitments in this cut.
-    const encodedRecords = new Map<IntradayRecordIdentity, string>()
+    // Reuse the collection's per-record digests for the delivery commitments in this cut.
+    const recordHashes = new Map<IntradayRecordIdentity, string>()
+    const isolatedBars = bars.map(isolateRecord)
+    const isolatedQuotes = quotes.map(isolateRecord)
+    const isolatedTrades = trades.map(isolateRecord)
+    const barHashSource = new Map<IntradayRecordIdentity, IntradayRecordIdentity>()
+    for (let i = 0; i < bars.length; i++) barHashSource.set(bars[i]!, isolatedBars[i]!)
+    for (let i = 0; i < quotes.length; i++) barHashSource.set(quotes[i]!, isolatedQuotes[i]!)
+    for (let i = 0; i < trades.length; i++) barHashSource.set(trades[i]!, isolatedTrades[i]!)
     const material = {
       schemaVersion,
       sessionDate: request.sessionDate,
-      calendar: request.calendar,
+      calendar: structuredClone(request.calendar),
       rangeStartAt: request.rangeStartAt,
       rangeEndAt: request.rangeEndAt,
       observedAt: request.observedAt,
       universeId: request.universeId,
       universeSymbolHash: request.universeSymbolHash,
-      universe: request.universe,
-      symbols,
+      universe: [...request.universe],
+      symbols: [...symbols],
       ...(request.candidateSymbols === undefined
         ? {}
         : {
-            candidateSymbols: request.candidateSymbols,
+            candidateSymbols: [...request.candidateSymbols],
             candidateExclusions: [...exclusions.values()].toSorted((a, b) => compareCodePoint(a.symbol, b.symbol)),
           }),
       ...(request.purpose === undefined ? {} : { purpose: request.purpose }),
@@ -488,19 +498,19 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       ...(request.benchmarkEvidencePolicy === undefined
         ? {}
         : { benchmarkEvidencePolicy: request.benchmarkEvidencePolicy }),
-      ...(request.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: request.benchmarkSymbols }),
-      barCount: bars.length,
-      quoteCount: quotes.length,
-      tradeCount: trades.length,
-      barsContentHash: yield* hashRecords(bars, encodedRecords),
-      quotesContentHash: yield* hashRecords(quotes, encodedRecords),
-      tradesContentHash: yield* hashRecords(trades, encodedRecords),
-      lineage: yield* lineageOf([...bars, ...quotes, ...trades].toSorted(compareRecords)),
+      ...(request.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: [...request.benchmarkSymbols] }),
+      barCount: isolatedBars.length,
+      quoteCount: isolatedQuotes.length,
+      tradeCount: isolatedTrades.length,
+      barsContentHash: yield* hashRecords(isolatedBars, recordHashes),
+      quotesContentHash: yield* hashRecords(isolatedQuotes, recordHashes),
+      tradesContentHash: yield* hashRecords(isolatedTrades, recordHashes),
+      lineage: yield* lineageOf([...isolatedBars, ...isolatedQuotes, ...isolatedTrades].toSorted(compareRecords)),
       streaming: {
         ...streaming,
         barPublicationPolicy: BarPublicationPolicy.ObservedHistory,
-        ...(technical === undefined ? {} : { technical }),
-        ...(webull === undefined ? {} : { webull }),
+        ...(technical === undefined ? {} : { technical: structuredClone(technical) }),
+        ...(webull === undefined ? {} : { webull: structuredClone(webull) }),
         ...(barPublications.length === 0
           ? {}
           : {
@@ -508,27 +518,36 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
                 barPublications
                   .toSorted((a, b) => a.sequence - b.sequence)
                   .map((entry) =>
-                    Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry, encodedRecords) }),
+                    Result.all({
+                      row: replayedBarRow(entry.value),
+                      receipt: recordReceipt(
+                        { ...entry, value: barHashSource.get(entry.value) ?? entry.value },
+                        recordHashes,
+                      ),
+                    }),
                   ),
               ),
             }),
         positions,
         sequence: state.sequence,
-        records: (yield* Result.all(entries.map((entry) => recordReceipt(entry, encodedRecords)))).toSorted(
-          (a, b) => a.sequence - b.sequence,
-        ),
-        features:
+        records: (yield* Result.all(
+          entries.map((entry) =>
+            recordReceipt({ ...entry, value: barHashSource.get(entry.value) ?? entry.value }, recordHashes),
+          ),
+        )).toSorted((a, b) => a.sequence - b.sequence),
+        features: structuredClone(
           request.candidateEvidencePolicy !== undefined
             ? featureReceipts
             : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol)),
+        ),
       },
     } as const
     const { contentHash, snapshotId } = yield* snapshotHashes(material)
     return Object.freeze({
-      bars: Object.freeze(bars),
-      quotes: Object.freeze(quotes),
-      trades: Object.freeze(trades),
-      latestQuotes: availability.latest,
+      bars: Object.freeze(isolatedBars),
+      quotes: Object.freeze(isolatedQuotes),
+      trades: Object.freeze(isolatedTrades),
+      latestQuotes: structuredClone(availability.latest),
       manifest: Object.freeze({ ...material, contentHash, snapshotId }),
     })
   })
@@ -574,11 +593,11 @@ export const constructSimulatedSnapshot = (
       .toSorted((a, b) => compareCodePoint(a.topic, b.topic) || a.partition - b.partition)
     const snapshot = yield* constructSnapshotMaterial(state, request, positions, {
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
-      streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...provenance },
+      streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
-      { ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const },
+      { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
       { trailing5sTradeBuckets },
     )
   })
