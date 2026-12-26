@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -21,6 +22,7 @@ from bayn_research.jev.passive_entry_queue import (
     _simulate_1m_exit,
     compute_arrival_bucket_ms,
     evaluate_adverse_selection_cohort,
+    evaluate_undisplaced_matched_comparison,
     replay_passive_queue_portfolio,
     simulate_entry_execution,
 )
@@ -761,3 +763,206 @@ def test_marked_incomplete_position_retains_slot() -> None:
     assert result.incomplete_exits == 1
     assert result.fill_attempts == 1
     assert result.n_trades == 0
+
+
+@pytest.mark.parametrize("mode", ["IOC_MULTISLICE_12B", "HYBRID_IOC1_PASS_MID_ESC", "IOC_1SHOT_TOUCH"])
+@pytest.mark.parametrize("direction", [1, -1])
+def test_first_fill_is_protected_before_the_next_minute(mode: str, direction: int) -> None:
+    key = ("NVDA", TEST_DATE)
+    long = direction == 1
+    p = _prop("p", direction=direction, stop_px=99.50 if long else 100.50, target_px=101 if long else 99)
+    quotes = {
+        BASE_MS: _qb(BASE_MS, 100.00 if long else 99.96, 100.04 if long else 100.00, 100, 100),
+        BASE_MS + 5000: _qb(BASE_MS + 5000, 99.45, 99.50) if long else _qb(BASE_MS + 5000, 100.50, 100.55),
+        BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.99, 100.01, 1000, 1000),
+    }
+    bars = _bars_from(31, 385, 102.0 if long else 98.0)
+    row = replay_passive_queue_portfolio(
+        "early_stop",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1, p, 1.0)]},
+        {key: quotes},
+        {},
+        {key: bars},
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode=mode, wait_secs=10),
+        PortfolioEnvelopeConfig(),
+    )
+    assert row.filled_shares_total == 100
+    assert row.total_net_pnl_usd < -55
+    matched = evaluate_undisplaced_matched_comparison(
+        "early_stop", [(TEST_DATE, p, BASE_MS - 1)], {key: quotes}, {}, {key: bars}, {TEST_DATE: 390}
+    )
+    assert next(r for r in matched if r["label"] == "IOC_MULTISLICE_12B")["totalNetUsd"] < -55
+
+
+def test_stop_print_prevents_resumed_ioc_slices_even_when_quote_recovered() -> None:
+    quotes = {BASE_MS + k * 5000: _qb(BASE_MS + k * 5000, 100.00, 100.04, 100, 100) for k in range(4)}
+    # A previous print in the arrival bucket preceded the first fill. The next one triggers the stop.
+    crash = _tb(BASE_MS, 100.00, 100.10, 99.25, 100.00, 500)
+    result = simulate_entry_execution(
+        1,
+        400,
+        99.50,
+        BASE_MS,
+        quotes,
+        {BASE_MS: crash, BASE_MS + 5000: replace(crash, bucket_start_ms=BASE_MS + 5000)},
+        PassiveEntryConfig(mode="IOC_MULTISLICE_12B"),
+    )
+    assert result.filled_shares == 100
+    assert result.working_end_ms == BASE_MS + 10_000
+    assert result.stop_invalidated_while_waiting
+
+
+@pytest.mark.parametrize("first_present", [True, False])
+def test_decisions_before_arrival_close_reserve_slots_without_the_future_quote(first_present: bool) -> None:
+    first, second = ("NVDA", TEST_DATE), ("AAPL", TEST_DATE)
+    q = _qb(BASE_MS, 99.99, 100.01)
+
+    def run(delay: int):
+        arr = compute_arrival_bucket_ms(BASE_MS - 1000 + delay)
+        return replay_passive_queue_portfolio(
+            "pending",
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1000, _prop("a"), 1.0), (BASE_MS - 1000 + delay, _prop("b", symbol="AAPL"), 1.0)]},
+            {first: {BASE_MS: q} if first_present else {}, second: {arr: _qb(arr, 99.99, 100.01)}},
+            {},
+            {first: _bars_from(31, 385, 100.0), second: _bars_from(31, 385, 100.0)},
+            {TEST_DATE: 390},
+            None,
+            PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+            PortfolioEnvelopeConfig(max_concurrent_positions=1),
+        )
+
+    # An unavailable quote can release the slot only once its absence is observed.
+    assert run(1).filled_orders == int(first_present)
+    assert run(5999).filled_orders == int(first_present)
+    assert run(6000).filled_orders == 1
+
+
+def test_strict_through_clears_old_fifo_ahead_for_later_touch() -> None:
+    quotes = {BASE_MS + k * 5000: _qb(BASE_MS + k * 5000, 100.0, 100.04, 1000, 100) for k in range(3)}
+    trades = {
+        BASE_MS + 5000: _tb(BASE_MS + 5000, 99.99, 99.99, 99.99, 99.99, 400, 0, 400),
+        BASE_MS + 10000: _tb(BASE_MS + 10000, 100.0, 100.0, 100.0, 100.0, 400, 0, 400),
+    }
+    cfg = PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=10)
+    assert simulate_entry_execution(1, 200, 99.50, BASE_MS, quotes, trades, cfg).filled_shares == 200
+    assert (
+        simulate_entry_execution(
+            1, 200, 99.50, BASE_MS, quotes, trades, replace(cfg, deplete_queue_on_trade_through=True)
+        ).filled_shares
+        == 0
+    )
+
+
+def test_unpriced_passive_exit_stays_filled_and_obeys_error_policy() -> None:
+    # The touch reference reaches its target in m=31. A passive fill in m=31 has no later bars.
+    key = ("NVDA", TEST_DATE)
+    quotes = {BASE_MS + k * 5000: _qb(BASE_MS + k * 5000, 100.0, 100.04) for k in range(14)}
+    at = BASE_MS + 60_000
+    trades = {at: _tb(at, 99.99, 99.99, 99.99, 99.99, 1000, 0, 1000)}
+    bars = {31: MinuteBar(100.0, 101.70, 99.80, 100.0, 5000.0, 100.0)}
+
+    def run(env: PortfolioEnvelopeConfig):
+        return evaluate_adverse_selection_cohort(
+            "missing",
+            [(TEST_DATE, _prop("p"), BASE_MS - 1)],
+            {key: quotes},
+            {key: trades},
+            {key: bars},
+            {TEST_DATE: 390},
+            PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO"),
+            env,
+        )
+
+    with pytest.raises(IncompleteExitError):
+        run(PortfolioEnvelopeConfig())
+    m = run(PortfolioEnvelopeConfig(incomplete_exit_policy="mark_incomplete"))
+    assert (m.filled_count, m.unfilled_count, m.incomplete_exits, m.fill_rate) == (1, 0, 1, 1.0)
+    assert m.unfilled_aggr_mean_bps is None and m.filled_passive_mean_bps is None
+    assert m.unconditional_passive_bps is None
+
+
+@pytest.mark.parametrize(("mode", "seconds"), [("IOC_MULTISLICE_3B", 15), ("IOC_MULTISLICE_12B", 60)])
+def test_matched_deadline_includes_last_observation_and_excludes_next(mode: str, seconds: int) -> None:
+    arrival_close = BASE_MS + 5000
+    deadline = arrival_close + seconds * 1000
+    quotes = {
+        BASE_MS: _qb(BASE_MS, 100.0, 100.04, 100, 1),
+        deadline - 5000: _qb(deadline - 5000, 100.0, 100.04, 100, 20),
+        deadline: _qb(deadline, 100.0, 100.04, 100, 1000),
+    }
+    cfg = PassiveEntryConfig(mode=mode)
+    result = simulate_entry_execution(1, 200, 99.5, BASE_MS, quotes, {}, cfg)
+    assert result.filled_shares == 21
+    assert result.working_end_ms == result.last_fill_ms == deadline
+    passive = simulate_entry_execution(
+        1,
+        200,
+        99.5,
+        BASE_MS,
+        quotes,
+        {},
+        PassiveEntryConfig(
+            mode="PASSIVE_JOIN_FIFO", wait_secs=seconds, require_live_quote_each_bucket=False, max_quote_age_ms=60_000
+        ),
+    )
+    assert passive.working_end_ms == deadline
+
+
+def test_resting_stop_bucket_protects_the_same_bucket_fill() -> None:
+    q = {BASE_MS: _qb(BASE_MS, 100.0, 100.04), BASE_MS + 5000: _qb(BASE_MS + 5000, 99.20, 99.24)}
+    t = {BASE_MS + 5000: _tb(BASE_MS + 5000, 100.0, 100.01, 99.20, 99.25, 400)}
+    cfg = PassiveEntryConfig(mode="PASSIVE_JOIN_ESC_IOC", wait_secs=5)
+    f = simulate_entry_execution(1, 500, 99.50, BASE_MS, q, t, cfg)
+    assert f.filled_shares == 100 and f.escalated_shares == 0
+    assert f.stop_invalidated_while_waiting and f.working_stop_price == 99.20
+    key = ("NVDA", TEST_DATE)
+    metrics = evaluate_adverse_selection_cohort(
+        "stop",
+        [(TEST_DATE, _prop("p"), BASE_MS - 1)],
+        {key: q},
+        {key: t},
+        {key: _bars_from(31, 385, 102.0)},
+        {TEST_DATE: 390},
+        cfg,
+    )
+    assert metrics.filled_count == 1 and metrics.incomplete_exits == 0
+    assert metrics.filled_passive_mean_bps is not None and metrics.filled_passive_mean_bps < -80
+
+
+def test_pending_order_reserves_collateral_before_quote_arrival() -> None:
+    # Two slots, but the first receipt reserves all funding until its missing quote is observed.
+    key = ("AAPL", TEST_DATE)
+    result = replay_passive_queue_portfolio(
+        "pending_cap",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1000, _prop("a"), 1.0), (BASE_MS - 999, _prop("b", symbol="AAPL"), 1.0)]},
+        {key: {BASE_MS: _qb(BASE_MS, 99.99, 100.01)}},
+        {},
+        {key: _bars_from(31, 385, 100.0)},
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+        PortfolioEnvelopeConfig(starting_equity_usd=50_000, max_concurrent_positions=2),
+    )
+    assert result.fill_attempts == result.filled_orders == 0
+
+
+def test_arrival_cannot_expand_receipt_quantity_after_favorable_price_move() -> None:
+    key = ("NVDA", TEST_DATE)
+    result = replay_passive_queue_portfolio(
+        "pending_qty",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1, _prop("a", stop_px=98.0), 1.0)]},
+        {key: {BASE_MS: _qb(BASE_MS, 98.99, 99.0, 1500, 1500)}},
+        {},
+        {key: _bars_from(31, 385, 100.0)},
+        {TEST_DATE: 390},
+        None,
+        PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
+        PortfolioEnvelopeConfig(starting_equity_usd=50_000),
+    )
+    assert result.filled_shares_total == 250

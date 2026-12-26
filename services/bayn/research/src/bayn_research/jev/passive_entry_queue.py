@@ -15,9 +15,12 @@ Core execution realism invariants:
   - Strict FIFO queue depletion: touch without trade-through depletes `Q_ahead` using opposing
     tick-signed volume (`downtick_vol` for BUY, `uptick_vol` for SELL); one-tick limits quantized onto
     the existing touch ALWAYS respect `same_displayed_size * queue_multiplier + extra_queue_shares`.
-  - Working-order reservations: committed entries hold slot, symbol, cluster, gross, conservative worst-case
-    directional net, risk, and funding reservations until `working_end_ms`, so future nonfills never open
-    earlier slots for candidate #2.
+  - Pending receipts reserve capacity before quote observation. At the close the order can shrink,
+    but never grow. Working orders then hold their reservations through cancellation or completion.
+  - Protection starts with the first fill. A breached stop closes the filled position and cancels
+    the unfilled balance before another aggressive slice. Minute OHLC is used only after partial bars.
+  - IOC and passive deadlines share an anchor at arrival observation. A 12-bucket IOC can execute
+    immediately and on each of the following 12 closes.
   - No silently omitted exits: missing symbol bars or unpriced exits always raise `IncompleteExitError`
     (or increment `incomplete_exits` under `incomplete_exit_policy="mark_incomplete"`).
   - Target exits apply `exit_slip_bps` and by default require strict trade-through with bar participation cap.
@@ -208,7 +211,17 @@ class PassiveEntryConfig:
     retrace_bps: float = 5.0
     tick_usd: float = TICK_USD
     deplete_queue_on_trade_through: bool = False
-    check_5s_intraminute_stop: bool = False
+
+    @property
+    def followup_ms(self) -> int:
+        """Time from the arrival quote observation to the final eligible bucket close."""
+        if self.mode == "IOC_1SHOT_TOUCH":
+            return 0
+        if self.mode == "IOC_MULTISLICE_12B":
+            return 12 * self.bucket_ms
+        if self.mode == "IOC_MULTISLICE_3B":
+            return self.multislice_buckets * self.bucket_ms
+        return (self.wait_secs * 1_000 // self.bucket_ms) * self.bucket_ms
 
     def __post_init__(self) -> None:
         if self.bucket_ms <= 0:
@@ -296,6 +309,7 @@ class PassiveFillResult:
     ofi_canceled: bool
     adverse_aborted: bool
     price_improvement_vs_touch_bps: float | None
+    working_stop_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -312,6 +326,7 @@ class AdverseSelectionMetrics:
     evaluated_count: int
     filled_count: int
     unfilled_count: int
+    incomplete_exits: int
     fill_rate: float
     quote_disappeared_during_wait: int
     aggressive_touch_mean_bps: float | None
@@ -551,6 +566,18 @@ def _stop_breached_by_quote(direction: int, qb: QuoteBar, stop_price_usd: float)
     return qb.last_ask >= stop_price_usd
 
 
+def _bucket_stop_price(direction: int, stop: float, quote: QuoteBar | None, trade: TradeBar | None) -> float | None:
+    """Conservative stop valuation on a completed bucket, including gaps through the stop."""
+    if quote is not None and quote.is_valid_last() and _stop_breached_by_quote(direction, quote, stop):
+        return quote.same_touch_price(direction)
+    if trade is not None and trade.volume > 0:
+        if direction == 1 and trade.low_px <= stop:
+            return min(stop, trade.open_px)
+        if direction == -1 and trade.high_px >= stop:
+            return max(stop, trade.open_px)
+    return None
+
+
 def simulate_entry_execution(
     direction: int,
     target_shares: int,
@@ -591,7 +618,7 @@ def simulate_entry_execution(
     touch_px = qa.touch_price(direction)
     mid_arr = qa.last_mid()
     entry_slip = cfg.extra_aggressive_slip_bps / BPS_SCALE
-    n_wait_buckets = (cfg.wait_secs * 1_000) // b_ms
+    deadline_ms = arr_close_ms + cfg.followup_ms
 
     ioc_sh = 0
     ioc_cost = 0.0
@@ -604,6 +631,7 @@ def simulate_entry_execution(
     working_end_ms = arr_close_ms
     quote_disappeared = False
     stop_invalidated = False
+    working_stop_price: float | None = None
     ofi_canceled = False
     adverse_aborted = False
 
@@ -624,11 +652,21 @@ def simulate_entry_execution(
             requested = min(requested, math.floor((reserved_risk_usd - used_risk + 1e-8) / distance))
         return max(0, requested)
 
+    def _stop_at_close(ms: int, quote: QuoteBar | None, trade: TradeBar | None) -> bool:
+        nonlocal working_stop_price, stop_invalidated, working_end_ms
+        price = _bucket_stop_price(direction, stop_price_usd, quote, trade)
+        if price is None:
+            return False
+        stop_invalidated = True
+        working_end_ms = ms + b_ms
+        if first_fill_ms is not None:
+            working_stop_price = price
+        return True
+
     def _run_passive_leg(
         rem_sh: int,
         lim_px: float,
         q_ahead_init: int,
-        start_ms: int,
         allow_esc: bool,
     ) -> int:
         nonlocal pass_sh, pass_cost, esc_sh, esc_cost, first_fill_ms, last_fill_ms, working_end_ms
@@ -636,22 +674,11 @@ def simulate_entry_execution(
         rem_q = max(0, q_ahead_init)
         cur = rem_sh
         last_valid_quote_ms = arr_ms
-        abort_ms = start_ms + n_wait_buckets * b_ms
+        abort_ms = deadline_ms
         working_end_ms = abort_ms
         is_optimistic = cfg.mode == "OPTIMISTIC_TOUCH_NO_QUEUE"
 
-        # Pre-check whether arrival close quote already breaches protective stop before resting.
-        if not is_optimistic and _stop_breached_by_quote(direction, qa, stop_price_usd):
-            stop_invalidated = True
-            working_end_ms = start_ms
-            return cur
-
-        for k in range(n_wait_buckets):
-            if cur <= 0:
-                working_end_ms = last_fill_ms
-                break
-            bms = start_ms + k * b_ms
-
+        for bms in range(arr_close_ms, deadline_ms, b_ms):
             # 1) Process trades arriving inside [bms, bms + b_ms) while the order is resting.
             tb = trade_series.get(bms)
             if tb is not None and tb.volume > 0:
@@ -670,7 +697,6 @@ def simulate_entry_execution(
                             first_fill_ms = bms + b_ms
                         last_fill_ms = bms + b_ms
                         working_end_ms = last_fill_ms
-                        break
                 else:
                     bcap = math.floor(tb.volume * cfg.max_bucket_participation)
                     if bcap > 0:
@@ -689,6 +715,7 @@ def simulate_entry_execution(
                                 else:
                                     rem_q -= tb.volume
                             else:
+                                rem_q = 0
                                 avail = bcap
                         elif touched:
                             opp_vol = tb.downtick_vol if direction == 1 else tb.uptick_vol
@@ -705,13 +732,16 @@ def simulate_entry_execution(
                             if first_fill_ms is None:
                                 first_fill_ms = bms + b_ms
                             last_fill_ms = bms + b_ms
-                            if cur <= 0:
-                                working_end_ms = last_fill_ms
-                                break
 
-            # 2) Strictly causal bucket-close checks at bms + b_ms govern survival for [bms + b_ms, ...).
-            if cur > 0 and not is_optimistic:
-                qb = quote_series.get(bms)
+            # A resting order can fill *inside* the stop bucket. Protect all filled
+            # shares at its close before any cancellation or escalation decision.
+            qb = quote_series.get(bms)
+            if _stop_at_close(bms, qb, tb):
+                return cur
+            if cur <= 0 or (is_optimistic and pass_sh):
+                working_end_ms = last_fill_ms
+                return cur
+            if not is_optimistic:
                 if cfg.enable_causal_ofi_cancel and qb is not None:
                     al_ofi = direction * qb.cks_ofi
                     al_imb = direction * ((tb.uptick_vol - tb.downtick_vol) if tb is not None else 0)
@@ -729,10 +759,6 @@ def simulate_entry_execution(
                         break
                 else:
                     last_valid_quote_ms = bms
-                    if _stop_breached_by_quote(direction, qb, stop_price_usd):
-                        stop_invalidated = True
-                        working_end_ms = bms + b_ms
-                        return cur
                     if cfg.adverse_abort_bps is not None:
                         adv_drift = direction * (qb.last_mid() - mid_arr) / mid_arr * BPS_SCALE
                         if adv_drift > cfg.adverse_abort_bps + 1e-12:
@@ -761,6 +787,8 @@ def simulate_entry_execution(
         return cur
 
     mode = cfg.mode
+    if _stop_at_close(arr_ms, qa, None):
+        return _empty_fill(target_shares, arr_close_ms, "STOP_BREACHED_AT_ARRIVAL")
     if mode == "IOC_1SHOT_TOUCH":
         px = touch_px * (1.0 + direction * entry_slip)
         ioc_sh = _affordable(min(target_shares, disp_sz), px)
@@ -769,19 +797,18 @@ def simulate_entry_execution(
         last_fill_ms = arr_close_ms
         working_end_ms = arr_close_ms
     elif mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B"):
-        n_slices = 12 if mode == "IOC_MULTISLICE_12B" else cfg.multislice_buckets
         rem = target_shares
-        for k in range(n_slices):
+        for bms in range(arr_ms, deadline_ms, b_ms):
             if rem <= 0:
                 break
-            bms = arr_ms + k * b_ms
             working_end_ms = bms + b_ms
             qb = quote_series.get(bms)
+            # The arrival bucket precedes the first IOC fill. On later buckets
+            # protect the existing position before submitting another slice.
+            if bms > arr_ms and _stop_at_close(bms, qb, trade_series.get(bms)):
+                break
             if qb is None or not qb.is_valid_last():
                 continue
-            if _stop_breached_by_quote(direction, qb, stop_price_usd):
-                stop_invalidated = True
-                break
             if qb.last_spread_bps() > cfg.max_spread_bps:
                 continue
             sz = qb.opp_displayed_size(direction)
@@ -805,10 +832,10 @@ def simulate_entry_execution(
         "OPTIMISTIC_TOUCH_NO_QUEUE",
     ):
         lim, q_ahead = _compute_passive_limit_and_queue(mode, direction, qa, cfg)
-        _run_passive_leg(target_shares, lim, q_ahead, arr_close_ms, allow_esc=False)
+        _run_passive_leg(target_shares, lim, q_ahead, allow_esc=False)
     elif mode == "PASSIVE_JOIN_ESC_IOC":
         lim, q_ahead = _compute_passive_limit_and_queue(mode, direction, qa, cfg)
-        _run_passive_leg(target_shares, lim, q_ahead, arr_close_ms, allow_esc=True)
+        _run_passive_leg(target_shares, lim, q_ahead, allow_esc=True)
     elif mode in (
         "HYBRID_IOC1_PASS_JOIN",
         "HYBRID_IOC1_PASS_PENNY",
@@ -824,7 +851,7 @@ def simulate_entry_execution(
         rem = target_shares - ioc_sh
         if rem > 0:
             lim, q_ahead = _compute_passive_limit_and_queue(mode, direction, qa, cfg)
-            _run_passive_leg(rem, lim, q_ahead, arr_close_ms, allow_esc=(mode == "HYBRID_IOC1_PASS_MID_ESC"))
+            _run_passive_leg(rem, lim, q_ahead, allow_esc=(mode == "HYBRID_IOC1_PASS_MID_ESC"))
     else:
         raise ValueError(f"Unsupported PassiveExecutionMode: {mode!r}")
 
@@ -854,6 +881,7 @@ def simulate_entry_execution(
         ofi_canceled=ofi_canceled,
         adverse_aborted=adverse_aborted,
         price_improvement_vs_touch_bps=pi_bps,
+        working_stop_price=working_stop_price,
     )
 
 
@@ -869,21 +897,31 @@ def _simulate_1m_exit(
     breadth_map: Mapping[tuple[str, int], BreadthSnapshot] | None,
     *,
     position_shares: int = 1,
-    trades_5s: Mapping[int, TradeBar] | None = None,
-    open_ms: int | None = None,
-    first_fill_ms: int | None = None,
-    check_5s_intraminute_stop: bool = False,
+    quotes: Mapping[int, QuoteBar] | None = None,
+    trades: Mapping[int, TradeBar] | None = None,
+    bucket_ms: int = DEFAULT_BUCKET_5S_MS,
+    fill: PassiveFillResult | None = None,
 ) -> tuple[float, int, bool, str]:
-    """Strictly causal 1m exit simulator supporting unchoked 1.5x session-hold and 45m BE20.
-
-    Never silently drops missing or unpriced exits: raises `IncompleteExitError` whenever
-    bars are absent, fill price is non-positive, or no exit bar executes before session end.
-    """
-    if bars is None or fill_px <= 0.0:
-        raise IncompleteExitError(
-            f"Missing bars or non-positive fill price for {proposal.symbol} on {session_date} (fill_px={fill_px})"
-        )
+    """Return exit price, observation time in epoch ms, stop flag and reason."""
+    if fill_px <= 0.0:
+        raise IncompleteExitError(f"Invalid fill price for {proposal.symbol} on {session_date}")
     d_sign = proposal.direction
+    exit_slip = exit_slip_bps / BPS_SCALE
+    if fill is not None and fill.working_stop_price is not None:
+        return fill.working_stop_price * (1.0 - d_sign * exit_slip), fill.working_end_ms, True, "STOP_WORKING"
+
+    # Entry execution monitored every bucket from the first fill through the
+    # final slice. Bridge the last partial minute before using complete OHLC.
+    open_ms = _session_open_epoch_ms(session_date)
+    start_m = max(math.ceil((last_fill_ms - open_ms) / 60_000), proposal.entry_minute)
+    for ms in range(last_fill_ms, open_ms + start_m * 60_000, bucket_ms):
+        price = _bucket_stop_price(
+            d_sign, proposal.stop_price_usd, quotes.get(ms) if quotes else None, trades.get(ms) if trades else None
+        )
+        if price is not None:
+            return price * (1.0 - d_sign * exit_slip), ms + bucket_ms, True, "STOP_INTRAMINUTE"
+    if not bars:
+        raise IncompleteExitError(f"Missing bars for {proposal.symbol} on {session_date}")
     tgt_dist = abs(proposal.target_price_usd - proposal.entry_proxy_usd) * env.target_extension_multiplier
     ext_tgt = _quantize_penny(
         proposal.entry_proxy_usd + d_sign * tgt_dist,
@@ -891,46 +929,27 @@ def _simulate_1m_exit(
         TICK_USD,
     )
 
-    dt_fill = datetime.fromtimestamp(last_fill_ms / 1_000.0, tz=UTC).astimezone(NY_TZ)
-    fill_min = (dt_fill.hour - 9) * 60 + (dt_fill.minute - 30)
-    start_m = max(fill_min + 1, proposal.entry_minute)
     flatten_m = min(env.flatten_minute, session_close_minute - 5)
     hold_45m_be20 = env.exit_horizon == "v53_45m_be20"
     end_m = min(start_m + env.be_max_holding_minutes, flatten_m) if hold_45m_be20 else flatten_m
-    exit_slip = exit_slip_bps / BPS_SCALE
-
-    if check_5s_intraminute_stop and trades_5s is not None and open_ms is not None and first_fill_ms is not None:
-        start_m_ms = open_ms + start_m * 60_000
-        for tms in sorted(trades_5s):
-            if tms < first_fill_ms or tms >= start_m_ms:
-                continue
-            tb = trades_5s[tms]
-            if tb.volume <= 0:
-                continue
-            if (d_sign == 1 and tb.low_px <= proposal.stop_price_usd) or (
-                d_sign == -1 and tb.high_px >= proposal.stop_price_usd
-            ):
-                px = proposal.stop_price_usd * (1.0 - d_sign * exit_slip)
-                stop_min = max(0, (tms - open_ms) // 60_000)
-                return px, stop_min, True, "STOP_5S"
-
     cur_stop = proposal.stop_price_usd
     ratcheted = False
     flip_due = False
 
     for m in range(start_m, end_m + 1):
         b = bars.get(m)
+        observed_ms = open_ms + (m + 1) * 60_000
         if b is None or b.volume <= 0.0:
             continue
         if (d_sign == 1 and b.open <= cur_stop) or (d_sign == -1 and b.open >= cur_stop):
             px = b.open * (1.0 - d_sign * exit_slip)
-            return px, m, True, ("BE_STOP_GAP" if ratcheted else "STOP_GAP")
+            return px, observed_ms, True, ("BE_STOP_GAP" if ratcheted else "STOP_GAP")
         if m == end_m or flip_due:
             px = b.open * (1.0 - d_sign * exit_slip)
-            return px, m, False, ("REGIME_FLIP" if flip_due and m < end_m else "TIME")
+            return px, observed_ms, False, ("REGIME_FLIP" if flip_due and m < end_m else "TIME")
         if (d_sign == 1 and b.low <= cur_stop) or (d_sign == -1 and b.high >= cur_stop):
             px = cur_stop * (1.0 - d_sign * exit_slip)
-            return px, m, True, ("BE_STOP" if ratcheted else "STOP")
+            return px, observed_ms, True, ("BE_STOP" if ratcheted else "STOP")
         if env.target_require_strict_through:
             hit_tgt = (
                 (d_sign == 1 and b.high > ext_tgt + 1e-9) or (d_sign == -1 and b.low < ext_tgt - 1e-9)
@@ -939,7 +958,7 @@ def _simulate_1m_exit(
             hit_tgt = (d_sign == 1 and b.high >= ext_tgt) or (d_sign == -1 and b.low <= ext_tgt)
         if hit_tgt:
             px = ext_tgt * (1.0 - d_sign * exit_slip)
-            return px, m, False, "TARGET"
+            return px, observed_ms, False, "TARGET"
         if hold_45m_be20 and not ratcheted:
             fav_bps = d_sign * ((b.high if d_sign == 1 else b.low) - fill_px) / fill_px * BPS_SCALE
             if fav_bps >= env.be_trigger_bps:
@@ -993,6 +1012,7 @@ def evaluate_adverse_selection_cohort(
     valid_arr = 0
     miss_arr = 0
     q_dis_wait = 0
+    nf = nu = incomplete = 0
 
     for session_date, p, ev_ms in items:
         arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
@@ -1020,6 +1040,12 @@ def evaluate_adverse_selection_cohort(
         bars = rth_bars.get((p.symbol, session_date))
         sess_close = close_minutes.get(session_date, 390)
         arr_close_ms = arr_ms + cfg.bucket_ms
+        fill = simulate_entry_execution(d_sign, probe_shares, p.stop_price_usd, arr_ms, q_d, t_d, cfg)
+        q_dis_wait += int(fill.quote_disappeared)
+        if fill.filled_shares > 0:
+            nf += 1
+        else:
+            nu += 1
         try:
             ex_t = _simulate_1m_exit(
                 p,
@@ -1032,6 +1058,9 @@ def evaluate_adverse_selection_cohort(
                 cfg.exit_slip_bps,
                 None,
                 position_shares=probe_shares,
+                quotes=q_d,
+                trades=t_d,
+                bucket_ms=cfg.bucket_ms,
             )
             ex_v = _simulate_1m_exit(
                 p,
@@ -1044,8 +1073,14 @@ def evaluate_adverse_selection_cohort(
                 cfg.exit_slip_bps,
                 None,
                 position_shares=probe_shares,
+                quotes=q_d,
+                trades=t_d,
+                bucket_ms=cfg.bucket_ms,
             )
         except IncompleteExitError:
+            if eff_env.incomplete_exit_policy == "raise":
+                raise
+            incomplete += 1
             continue
 
         aggr_t_ret = d_sign * (ex_t[0] - touch_px) / touch_px * BPS_SCALE
@@ -1064,9 +1099,6 @@ def evaluate_adverse_selection_cohort(
             if px is not None:
                 drifts[h].append(d_sign * (px - mid_arr) / mid_arr * BPS_SCALE)
 
-        fill = simulate_entry_execution(d_sign, probe_shares, p.stop_price_usd, arr_ms, q_d, t_d, cfg)
-        if fill.quote_disappeared:
-            q_dis_wait += 1
         if fill.filled_shares > 0 and fill.avg_fill_price is not None:
             try:
                 ex_p = _simulate_1m_exit(
@@ -1080,9 +1112,15 @@ def evaluate_adverse_selection_cohort(
                     cfg.exit_slip_bps,
                     None,
                     position_shares=fill.filled_shares,
+                    quotes=q_d,
+                    trades=t_d,
+                    bucket_ms=cfg.bucket_ms,
+                    fill=fill,
                 )
             except IncompleteExitError:
-                unfilled_aggr_rets.append(aggr_t_ret)
+                if eff_env.incomplete_exit_policy == "raise":
+                    raise
+                incomplete += 1
                 continue
             p_ret = d_sign * (ex_p[0] - fill.avg_fill_price) / fill.avg_fill_price * BPS_SCALE
             filled_pass_rets.append(p_ret)
@@ -1092,31 +1130,30 @@ def evaluate_adverse_selection_cohort(
         else:
             unfilled_aggr_rets.append(aggr_t_ret)
 
-    nf = len(filled_pass_rets)
-    nu = len(unfilled_aggr_rets)
     nt = nf + nu
     fill_rate = nf / nt if nt > 0 else 0.0
-    f_aggr = float(np.mean(filled_aggr_rets)) if nf > 0 else None
-    u_aggr = float(np.mean(unfilled_aggr_rets)) if nu > 0 else None
+    f_aggr = float(np.mean(filled_aggr_rets)) if filled_aggr_rets else None
+    u_aggr = float(np.mean(unfilled_aggr_rets)) if unfilled_aggr_rets else None
     adv_sel = (f_aggr - u_aggr) if (f_aggr is not None and u_aggr is not None) else None
     missed_cost = ((1.0 - fill_rate) * u_aggr) if u_aggr is not None else None
     return AdverseSelectionMetrics(
         cohort=cohort_name,
         mode=cfg.mode,
         resolution=resolution,
-        wait_secs=cfg.wait_secs,
+        wait_secs=cfg.followup_ms // 1_000,
         total_proposals=len(items),
         valid_arrival_quotes=valid_arr,
         quote_disappeared_arrival=miss_arr,
         evaluated_count=nt,
         filled_count=nf,
         unfilled_count=nu,
+        incomplete_exits=incomplete,
         fill_rate=fill_rate,
         quote_disappeared_during_wait=q_dis_wait,
         aggressive_touch_mean_bps=float(np.mean(aggr_t_rets)) if aggr_t_rets else None,
         aggressive_vwap_mean_bps=float(np.mean(aggr_v_rets)) if aggr_v_rets else None,
-        unconditional_passive_bps=(sum(filled_pass_rets) / nt) if nt > 0 else None,
-        filled_passive_mean_bps=float(np.mean(filled_pass_rets)) if nf > 0 else None,
+        unconditional_passive_bps=(sum(filled_pass_rets) / nt) if nt and not incomplete else None,
+        filled_passive_mean_bps=float(np.mean(filled_pass_rets)) if filled_pass_rets else None,
         filled_aggr_mean_bps=f_aggr,
         unfilled_aggr_mean_bps=u_aggr,
         adverse_selection_bps=adv_sel,
@@ -1312,60 +1349,68 @@ def replay_passive_queue_portfolio(
             if realized <= -halt_usd:
                 halted = True
 
-        for ev_ms, p, mult in day_candidates:
-            if mult <= 0.0:
+        # Quote observations precede decisions at the same millisecond. Before
+        # observation only the completed receipt may reserve capacity.
+        pending: dict[int, tuple[int, WorkingOrderReservation]] = {}
+        events: list[tuple[int, bool, int]] = []
+        for i, (ev_ms, _, mult) in enumerate(day_candidates):
+            if mult > 0:
+                arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
+                events.append((ev_ms, True, i))
+                events.append((arr_ms + cfg.bucket_ms, False, i))
+
+        for now_ms, is_decision, i in sorted(events):
+            ev_ms, p, mult = day_candidates[i]
+            _settle_up_to(now_ms)
+            prior = pending.pop(i, None)
+            if halted or (not is_decision and prior is None):
                 continue
-            _settle_up_to(ev_ms)
-            if halted:
+            reserved = [*working_orders, *(w for _, w in pending.values())]
+            if any(pos.symbol == p.symbol for pos in open_positions) or any(w.symbol == p.symbol for w in reserved):
                 continue
-            if any(pos.symbol == p.symbol for pos in open_positions) or any(
-                w.symbol == p.symbol for w in working_orders
-            ):
+            if now_ms < cooldown_until_ms.get(p.symbol, 0):
                 continue
-            if ev_ms < cooldown_until_ms.get(p.symbol, 0):
-                continue
-            if len(open_positions) + len(working_orders) >= env.max_concurrent_positions:
+            if len(open_positions) + len(reserved) >= env.max_concurrent_positions:
                 continue
             same_cluster = sum(
                 1 for pos in open_positions if pos.cluster == p.cluster and pos.direction == p.direction
-            ) + sum(1 for w in working_orders if w.cluster == p.cluster and w.direction == p.direction)
+            ) + sum(1 for w in reserved if w.cluster == p.cluster and w.direction == p.direction)
             if same_cluster >= env.max_same_dir_per_cluster:
                 continue
 
-            arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
-            q_d = quotes_by_sym_date.get((p.symbol, d), {})
-            t_d = trades_by_sym_date.get((p.symbol, d), {})
-            qa = q_d.get(arr_ms)
-            if qa is None or not qa.is_valid_last() or qa.last_spread_bps() > cfg.max_spread_bps:
-                continue
             d_sign = p.direction
-            if cfg.mode != "OPTIMISTIC_TOUCH_NO_QUEUE" and qa.opp_displayed_size(d_sign) <= 0:
-                continue
-
-            touch_px = qa.touch_price(d_sign)
+            if is_decision:
+                touch_px = p.entry_proxy_usd
+            else:
+                arr_ms = now_ms - cfg.bucket_ms
+                q_d = quotes_by_sym_date.get((p.symbol, d), {})
+                t_d = trades_by_sym_date.get((p.symbol, d), {})
+                qa = q_d.get(arr_ms)
+                if qa is None or not qa.is_valid_last() or qa.last_spread_bps() > cfg.max_spread_bps:
+                    continue
+                if cfg.mode != "OPTIMISTIC_TOUCH_NO_QUEUE" and qa.opp_displayed_size(d_sign) <= 0:
+                    continue
+                touch_px = qa.touch_price(d_sign)
             stop_dist = d_sign * (touch_px - p.stop_price_usd)
-            if stop_dist <= 0.0 or (stop_dist / touch_px * BPS_SCALE) < env.min_effective_stop_bps:
+            if touch_px <= 0.0 or stop_dist <= 0.0 or (stop_dist / touch_px * BPS_SCALE) < env.min_effective_stop_bps:
                 continue
 
-            cur_gross = sum(pos.notional_usd for pos in open_positions) + sum(
-                w.reserved_notional_usd for w in working_orders
-            )
+            cur_gross = sum(pos.notional_usd for pos in open_positions) + sum(w.reserved_notional_usd for w in reserved)
             cur_net = sum(pos.direction * pos.notional_usd for pos in open_positions)
             if d_sign == 1:
                 # Worst-case directional net: working longs consume room; working shorts do NOT free room.
-                net_bound = cur_net + sum(w.reserved_notional_usd for w in working_orders if w.direction == 1)
+                net_bound = cur_net + sum(w.reserved_notional_usd for w in reserved if w.direction == 1)
                 net_room = max(0.0, max_net - net_bound)
             else:
-                net_bound = cur_net - sum(w.reserved_notional_usd for w in working_orders if w.direction == -1)
+                net_bound = cur_net - sum(w.reserved_notional_usd for w in reserved if w.direction == -1)
                 net_room = max(0.0, max_net + net_bound)
-            cur_risk = sum(pos.risk_usd for pos in open_positions) + sum(w.reserved_risk_usd for w in working_orders)
+            cur_risk = sum(pos.risk_usd for pos in open_positions) + sum(w.reserved_risk_usd for w in reserved)
             gross_room = max(0.0, max_gross - cur_gross)
             risk_room = max(0.0, eq0 * (max_open_risk_bps / BPS_SCALE) - cur_risk)
             used_cap = sum(
                 pos.notional_usd * (1.0 if pos.direction == 1 else env.short_collateral_ratio) for pos in open_positions
             ) + sum(
-                w.reserved_notional_usd * (1.0 if w.direction == 1 else env.short_collateral_ratio)
-                for w in working_orders
+                w.reserved_notional_usd * (1.0 if w.direction == 1 else env.short_collateral_ratio) for w in reserved
             )
             cap_base = (eq0 + realized) * (bp_mult if bp_mult is not None else 1.0)
             fund_room = max(0.0, cap_base - used_cap) / (1.0 if d_sign == 1 else env.short_collateral_ratio)
@@ -1380,6 +1425,23 @@ def replay_passive_queue_portfolio(
             if tgt_sh <= 0:
                 continue
 
+            if is_decision:
+                arrival = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
+                pending[i] = (
+                    tgt_sh,
+                    WorkingOrderReservation(
+                        symbol=p.symbol,
+                        cluster=p.cluster,
+                        direction=d_sign,
+                        reserved_notional_usd=touch_px * tgt_sh,
+                        reserved_risk_usd=stop_dist * tgt_sh,
+                        working_end_ms=arrival + cfg.bucket_ms,
+                        filled_trade=None,
+                    ),
+                )
+                continue
+            assert prior is not None
+            tgt_sh = min(tgt_sh, prior[0])
             fill_attempts += 1
             tgt_sh_total += tgt_sh
             # A later slice can move against the stop or consume more short collateral.
@@ -1412,7 +1474,7 @@ def replay_passive_queue_portfolio(
                 avg_px = fill.avg_fill_price
                 bars = rth_bars.get((p.symbol, d))
                 try:
-                    exit_px, exit_m, is_stop, exit_reason = _simulate_1m_exit(
+                    exit_px, exit_ms, is_stop, exit_reason = _simulate_1m_exit(
                         p,
                         avg_px,
                         fill.last_fill_ms,
@@ -1423,10 +1485,10 @@ def replay_passive_queue_portfolio(
                         cfg.exit_slip_bps,
                         breadth_map,
                         position_shares=fill.filled_shares,
-                        trades_5s=t_d,
-                        open_ms=open_ms,
-                        first_fill_ms=fill.first_fill_ms,
-                        check_5s_intraminute_stop=cfg.check_5s_intraminute_stop,
+                        quotes=q_d,
+                        trades=t_d,
+                        bucket_ms=cfg.bucket_ms,
+                        fill=fill,
                     )
                 except IncompleteExitError:
                     incomplete_exits += 1
@@ -1473,7 +1535,7 @@ def replay_passive_queue_portfolio(
                         passive_shares=fill.passive_shares,
                         escalated_shares=fill.escalated_shares,
                         entry_ms=fill.first_fill_ms,
-                        exit_ms=open_ms + (exit_m + 1) * 60_000,
+                        exit_ms=exit_ms,
                         avg_entry_price=avg_px,
                         exit_price=exit_px,
                         arrival_touch_price=touch_px,
@@ -1555,7 +1617,7 @@ def replay_passive_queue_portfolio(
         exit_horizon=env.exit_horizon,
         extra_aggressive_slip_bps=cfg.extra_aggressive_slip_bps,
         exit_slip_bps=cfg.exit_slip_bps,
-        wait_secs=cfg.wait_secs,
+        wait_secs=cfg.followup_ms // 1_000,
         latency_ms=cfg.latency_ms,
         extra_queue_shares=cfg.extra_queue_shares,
         queue_multiplier=cfg.queue_multiplier,
@@ -1933,7 +1995,6 @@ def run_causality_and_negative_controls(
         ("base_strict_target", {}, {}),
         ("touch_target_with_slip", {}, {"target_require_strict_through": False}),
         ("deplete_queue_on_through", {"deplete_queue_on_trade_through": True}, {}),
-        ("check_5s_intramin_stop", {"check_5s_intraminute_stop": True}, {}),
         ("max_part_0_10", {"max_bucket_participation": 0.10}, {}),
         ("max_part_0_05", {"max_bucket_participation": 0.05}, {}),
         ("extra_q250_mult2", {"extra_queue_shares": 250, "queue_multiplier": 2.0}, {}),
@@ -1944,7 +2005,6 @@ def run_causality_and_negative_controls(
             "ALL_HARSH",
             {
                 "deplete_queue_on_trade_through": True,
-                "check_5s_intraminute_stop": True,
                 "max_bucket_participation": 0.10,
                 "extra_queue_shares": 100,
                 "queue_multiplier": 2.0,
@@ -2278,8 +2338,11 @@ def evaluate_undisplaced_matched_comparison(
             fill = simulate_entry_execution(p.direction, tgt_sh, p.stop_price_usd, arr_ms, qd, td, cfg)
             n_eval += 1
             if fill.filled_shares > 0 and fill.avg_fill_price is not None:
+                n_filled += 1
+                shfs.append(fill.filled_shares / tgt_sh)
+                pis.append(p.direction * (touch_px - fill.avg_fill_price) / touch_px * BPS_SCALE)
                 try:
-                    ex_px, _ex_m, _is_st, _ex_r = _simulate_1m_exit(
+                    ex_px, _ex_ms, _is_st, _ex_r = _simulate_1m_exit(
                         p,
                         fill.avg_fill_price,
                         fill.last_fill_ms,
@@ -2290,6 +2353,10 @@ def evaluate_undisplaced_matched_comparison(
                         exit_slip_bps,
                         None,
                         position_shares=fill.filled_shares,
+                        quotes=qd,
+                        trades=td,
+                        bucket_ms=cfg.bucket_ms,
+                        fill=fill,
                     )
                 except IncompleteExitError:
                     n_incomplete += 1
@@ -2301,10 +2368,7 @@ def evaluate_undisplaced_matched_comparison(
                     p.direction,
                     d,
                 )
-                n_filled += 1
                 pnls.append(p.direction * (ex_px - fill.avg_fill_price) * fill.filled_shares - fees)
-                shfs.append(fill.filled_shares / tgt_sh)
-                pis.append(p.direction * (touch_px - fill.avg_fill_price) / touch_px * BPS_SCALE)
             else:
                 pnls.append(0.0)
                 shfs.append(0.0)
@@ -2332,6 +2396,9 @@ def _summary_row_dict(s: PortfolioReplaySummary) -> dict[str, Any]:
 
 
 def _render_proof_text(report: Mapping[str, Any]) -> str:
+    def _bps(value: float | None) -> str:
+        return f"{value:+.2f}bp" if value is not None else "unavailable"
+
     lines: list[str] = [
         "=== BAYN JEV WAVE 2: REPAIRED PASSIVE/HYBRID ENTRY, FIFO QUEUE & ADVERSE-SELECTION PROOF (v2) ===",
         f"Verdict: {report['verdict']}",
@@ -2357,9 +2424,9 @@ def _render_proof_text(report: Mapping[str, Any]) -> str:
     for m_name, m in report["adverseSelection5s"]["v56_all_cuts"].items():
         lines.append(
             f"  {m_name:26s} | fill={m['fill_rate'] * 100:5.1f}% ({m['filled_count']}/{m['evaluated_count']}) "
-            f"| uncond={m['unconditional_passive_bps'] or 0:+6.2f}bp "
-            f"vs aggr={m['aggressive_touch_mean_bps'] or 0:+6.2f}bp "
-            f"| AdvSel={m['adverse_selection_bps'] or 0:+6.2f}bp "
+            f"| incomplete={m['incomplete_exits']} uncond={_bps(m['unconditional_passive_bps'])} "
+            f"vs aggr={_bps(m['aggressive_touch_mean_bps'])} "
+            f"| AdvSel={_bps(m['adverse_selection_bps'])} "
             f"(t={m['adverse_selection_welch_t'] or 0:+.2f}) "
             f"| PI_touch={m['price_improvement_vs_touch_bps'] or 0:+5.2f}bp "
             f"PI_vwap={m['price_improvement_vs_vwap_bps'] or 0:+5.2f}bp"
@@ -2410,9 +2477,9 @@ def _render_proof_text(report: Mapping[str, Any]) -> str:
         for m_name, m in data["modes"].items():
             lines.append(
                 f"    {m_name:24s} | fill={m['fill_rate'] * 100:5.1f}% "
-                f"| uncond={m['unconditional_passive_bps'] or 0:+6.2f}bp "
-                f"vs aggr={m['aggressive_touch_mean_bps'] or 0:+6.2f}bp "
-                f"| AdvSel={m['adverse_selection_bps'] or 0:+6.2f}bp"
+                f"| incomplete={m['incomplete_exits']} uncond={_bps(m['unconditional_passive_bps'])} "
+                f"vs aggr={_bps(m['aggressive_touch_mean_bps'])} "
+                f"| AdvSel={_bps(m['adverse_selection_bps'])}"
             )
 
     cc = report["causalityAndControls"]
