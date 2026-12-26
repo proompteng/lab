@@ -744,6 +744,8 @@ spec:
       value: ./out
     - name: imageRepo
       value: registry.ide-newton.ts.net/lab/arc-runner
+    - name: runnerImageRepo
+      value: ghcr.io/actions/actions-runner
   requestedFreight:
     - origin:
         kind: Warehouse
@@ -781,27 +783,27 @@ spec:
               - key: spec.sources.1.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.1.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.3.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.3.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.4.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.4.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.5.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.5.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.6.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.6.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
         - uses: git-commit
           as: commit
           config:
