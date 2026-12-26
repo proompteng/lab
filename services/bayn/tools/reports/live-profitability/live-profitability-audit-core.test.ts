@@ -12,7 +12,11 @@ import { join } from 'node:path'
 import { HttpClient } from 'effect/http'
 import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { AuditReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
+import { defaultSessionReentryPolicyHash } from '@/src/jev/session-reentry-policy'
+import { v59P2SingleLegSelectionPolicyHash } from '@/src/jev/v59-xenon-jev-questions'
+import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
 import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
@@ -2348,6 +2352,1545 @@ test('fails closed on matched P2 single-leg shadow economics when a closed dropp
   })
 })
 
+const makeV59PairSession = (overrides: Partial<Session> & { date: string; closeAt?: string }): Session => {
+  const { date, closeAt = `${date}T21:00:00.000Z`, ...rest } = overrides
+  return {
+    ...session,
+    date,
+    dayStartAt: `${date}T05:00:00.000Z`,
+    asOf: `${date}T23:55:00.000Z`,
+    calendar: { openAt: `${date}T14:30:00.000Z`, closeAt },
+    controller: [pass(`${date}T15:00:00.000Z`)],
+    openingPositions: [],
+    positionMarks: [],
+    reconciliation: {
+      at: `${date}T23:50:00.000Z`,
+      positionsAt: `${date}T23:49:00.000Z`,
+      exact: true,
+      coversActivity: true,
+      positionCount: 0,
+      positions: [],
+    },
+    entries: [],
+    orders: [],
+    fills: [],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    missingFillEvents: 0,
+    unverifiedDecisions: 0,
+    market: { bars: [], quotes: [] },
+    ...rest,
+  }
+}
+
+const makeV59Entry = (
+  overrides: Partial<Session['entries'][number]> & {
+    id: string
+    symbol: string
+    side: OrderSide
+    shares: number
+    xenonTag: NonNullable<Session['entries'][number]['xenonTag']>
+    decidedAt?: string
+    barCloseAt?: string
+    p2Selected?: boolean
+    p2Revisited?: boolean
+  },
+): Session['entries'][number] => {
+  const { id, symbol, side, shares, xenonTag, decidedAt, barCloseAt, p2Selected, p2Revisited, ...rest } = overrides
+  return {
+    id,
+    sleeve: 'JEV_V59',
+    symbol,
+    side,
+    quantityAtoms: atoms(shares),
+    signalMicros: '100000000',
+    referenceMicros: '100000000',
+    holdMinutes: xenonTag.startsWith('P2') ? 149 : xenonTag === 'F3_W1B_ETF' ? 90 : 119,
+    xenonTag,
+    ...(barCloseAt === undefined ? {} : { barCloseAt }),
+    ...(decidedAt === undefined ? {} : { decidedAt }),
+    ...(p2Selected === undefined
+      ? {}
+      : {
+          p2SingleLegShadowSelected: p2Selected,
+          p2SingleLegShadowPolicyHash: v59P2SingleLegSelectionPolicyHash,
+          p2SingleLegShadowRevisitedFilledWindow: p2Revisited ?? false,
+        }),
+    ...rest,
+  }
+}
+
+const fillAtoms = (shares: number, priceUsd: string) => ({
+  quantityAtoms: atoms(shares),
+  priceAtoms: BigInt(Math.round(Number(priceUsd) * 1_000_000)) * 1_000n + '',
+})
+
+test('reproduces exact Dec 23-24 v59 realized-fill 4-arm paired P2 + reentry attribution and decodes AuditReceipt', () => {
+  const d23 = '2026-12-23'
+  const d24 = '2026-12-24'
+  const p2 = (
+    id: string,
+    o: string,
+    sym: string,
+    side: OrderSide,
+    sh: number,
+    px: string,
+    atTs: string,
+    realized = '0',
+  ) =>
+    fill({
+      id,
+      orderId: o,
+      symbol: sym,
+      side,
+      at: atTs,
+      ...fillAtoms(sh, px),
+      feeMicros: '0',
+      realizedMicros: realized,
+    })
+
+  const s23 = makeV59PairSession({
+    date: d23,
+    postedFeeDebitMicros: '2390000',
+    entries: [
+      makeV59Entry({
+        id: 'e23-nflx',
+        symbol: 'NFLX',
+        side: OrderSide.Buy,
+        shares: 328,
+        xenonTag: 'F3_W1A_L',
+        barCloseAt: `${d23}T14:32:00.000Z`,
+        decidedAt: `${d23}T14:32:04.140Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-nvda-1',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: 154,
+        xenonTag: 'F3_W1A_L',
+        barCloseAt: `${d23}T14:33:00.000Z`,
+        decidedAt: `${d23}T14:33:03.840Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-qqq',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        shares: 64,
+        xenonTag: 'F3_W1B_ETF',
+        barCloseAt: `${d23}T15:00:00.000Z`,
+        decidedAt: `${d23}T15:00:06.517Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-nvda-2',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: 187,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d23}T16:32:00.000Z`,
+        decidedAt: `${d23}T16:32:53.163Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-nvda-3c',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: 182,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d23}T19:02:00.000Z`,
+        decidedAt: `${d23}T19:02:26.009Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-nvda-4e',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: 183,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d23}T19:03:00.000Z`,
+        decidedAt: `${d23}T19:03:24.221Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e23-nvda-5s',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        shares: 182,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d23}T19:31:00.000Z`,
+        decidedAt: `${d23}T19:31:07.127Z`,
+        p2Selected: true,
+      }),
+    ],
+    orders: [
+      order({
+        id: 'o23-nflx',
+        entryId: 'e23-nflx',
+        symbol: 'NFLX',
+        side: OrderSide.Buy,
+        status: OrderStatus.Canceled,
+        quantityAtoms: atoms(328),
+        limitMicros: '63850000',
+        openedAt: `${d23}T14:32:04.258Z`,
+        terminalAt: `${d23}T14:32:10.000Z`,
+      }),
+      order({
+        id: 'o23-nvda-1-in',
+        entryId: 'e23-nvda-1',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(154),
+        limitMicros: '134640000',
+        openedAt: `${d23}T14:33:03.967Z`,
+        terminalAt: `${d23}T14:33:28.082Z`,
+      }),
+      order({
+        id: 'o23-qqq-in',
+        entryId: 'e23-qqq',
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(64),
+        limitMicros: '672260000',
+        openedAt: `${d23}T15:00:06.641Z`,
+        terminalAt: `${d23}T15:00:19.214Z`,
+      }),
+      order({
+        id: 'o23-qqq-out',
+        entryId: null,
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(64),
+        limitMicros: '673710000',
+        openedAt: `${d23}T16:30:03.083Z`,
+        terminalAt: `${d23}T16:30:09.338Z`,
+      }),
+      order({
+        id: 'o23-nvda-1-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(154),
+        limitMicros: '135590000',
+        openedAt: `${d23}T16:32:12.397Z`,
+        terminalAt: `${d23}T16:32:17.928Z`,
+      }),
+      order({
+        id: 'o23-nvda-2-in',
+        entryId: 'e23-nvda-2',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(187),
+        limitMicros: '135960000',
+        openedAt: `${d23}T16:32:53.280Z`,
+        terminalAt: `${d23}T16:32:57.701Z`,
+      }),
+      order({
+        id: 'o23-nvda-2-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(187),
+        limitMicros: '138670000',
+        openedAt: `${d23}T19:01:38.287Z`,
+        terminalAt: `${d23}T19:01:45.087Z`,
+      }),
+      order({
+        id: 'o23-nvda-3c',
+        entryId: 'e23-nvda-3c',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        status: OrderStatus.Canceled,
+        quantityAtoms: atoms(182),
+        limitMicros: '139010000',
+        openedAt: `${d23}T19:02:26.169Z`,
+        terminalAt: `${d23}T19:02:30.000Z`,
+      }),
+      order({
+        id: 'o23-nvda-5s-in',
+        entryId: 'e23-nvda-5s',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(182),
+        limitMicros: '138640000',
+        openedAt: `${d23}T19:31:07.251Z`,
+        terminalAt: `${d23}T19:31:16.852Z`,
+      }),
+      order({
+        id: 'o23-nvda-5s-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(182),
+        limitMicros: '140150000',
+        openedAt: `${d23}T20:01:01.851Z`,
+        terminalAt: `${d23}T20:01:11.166Z`,
+      }),
+    ],
+    fills: [
+      p2('f01', 'o23-nvda-1-in', 'NVDA', OrderSide.Buy, 154, '134.37', `${d23}T14:33:28.082045000Z`),
+      p2('f02', 'o23-qqq-in', 'QQQ', OrderSide.Sell, 29, '672.55', `${d23}T15:00:16.114125000Z`),
+      p2('f03', 'o23-qqq-in', 'QQQ', OrderSide.Sell, 22, '672.65', `${d23}T15:00:17.345504000Z`),
+      p2('f04', 'o23-qqq-in', 'QQQ', OrderSide.Sell, 13, '672.60', `${d23}T15:00:19.214719000Z`),
+      p2('f05', 'o23-qqq-out', 'QQQ', OrderSide.Buy, 53, '672.00', `${d23}T16:30:07.955146000Z`, '31510000'),
+      p2('f06', 'o23-qqq-out', 'QQQ', OrderSide.Buy, 2, '672.03', `${d23}T16:30:08.784222000Z`, '1129000'),
+      p2('f07', 'o23-qqq-out', 'QQQ', OrderSide.Buy, 9, '672.03', `${d23}T16:30:09.338582000Z`, '5081000'),
+      p2('f08', 'o23-nvda-1-out', 'NVDA', OrderSide.Sell, 99, '135.92', `${d23}T16:32:17.351518000Z`, '153450000'),
+      p2('f09', 'o23-nvda-1-out', 'NVDA', OrderSide.Sell, 55, '135.92', `${d23}T16:32:17.928331000Z`, '85250000'),
+      p2('f10', 'o23-nvda-2-in', 'NVDA', OrderSide.Buy, 61, '135.90', `${d23}T16:32:57.025393000Z`),
+      p2('f11', 'o23-nvda-2-in', 'NVDA', OrderSide.Buy, 126, '135.90', `${d23}T16:32:57.701147000Z`),
+      p2('f12', 'o23-nvda-2-out', 'NVDA', OrderSide.Sell, 41, '139.02', `${d23}T19:01:42.846804000Z`, '127920000'),
+      p2('f13', 'o23-nvda-2-out', 'NVDA', OrderSide.Sell, 66, '139.02', `${d23}T19:01:43.278416000Z`, '205920000'),
+      p2('f14', 'o23-nvda-2-out', 'NVDA', OrderSide.Sell, 68, '139.02', `${d23}T19:01:43.898388000Z`, '212160000'),
+      p2('f15', 'o23-nvda-2-out', 'NVDA', OrderSide.Sell, 3, '139.02', `${d23}T19:01:44.705743000Z`, '9360000'),
+      p2('f16', 'o23-nvda-2-out', 'NVDA', OrderSide.Sell, 9, '139.02', `${d23}T19:01:45.087438000Z`, '28080000'),
+      p2('f17', 'o23-nvda-5s-in', 'NVDA', OrderSide.Sell, 182, '138.72', `${d23}T19:31:16.852620000Z`),
+      p2('f18', 'o23-nvda-5s-out', 'NVDA', OrderSide.Buy, 88, '139.76', `${d23}T20:01:10.363144000Z`, '-91520000'),
+      p2('f19', 'o23-nvda-5s-out', 'NVDA', OrderSide.Buy, 94, '139.75', `${d23}T20:01:11.166947000Z`, '-96820000'),
+    ],
+  })
+
+  const s24 = makeV59PairSession({
+    date: d24,
+    closeAt: `${d24}T18:00:00.000Z`,
+    postedFeeDebitMicros: '1730000',
+    entries: [
+      makeV59Entry({
+        id: 'e24-tsla-1',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        shares: 65,
+        xenonTag: 'F1_MEGA_HEDGE',
+        barCloseAt: `${d24}T14:32:00.000Z`,
+        decidedAt: `${d24}T14:32:04.028Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e24-tsla-2',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        shares: 45,
+        xenonTag: 'F1_MEGA_HEDGE',
+        barCloseAt: `${d24}T14:33:00.000Z`,
+        decidedAt: `${d24}T14:33:03.396Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e24-nvda',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        shares: 183,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d24}T15:16:00.000Z`,
+        decidedAt: `${d24}T15:16:04.008Z`,
+        p2Selected: true,
+      }),
+      makeV59Entry({
+        id: 'e24-smh',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        shares: 57,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: `${d24}T15:16:00.000Z`,
+        decidedAt: `${d24}T15:16:33.410Z`,
+        p2Selected: false,
+        p2Revisited: true,
+      }),
+      makeV59Entry({
+        id: 'e24-qqq',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        shares: 47,
+        xenonTag: 'P2_MID_ETF',
+        barCloseAt: `${d24}T15:17:00.000Z`,
+        decidedAt: `${d24}T15:17:13.312Z`,
+        p2Selected: false,
+        p2Revisited: true,
+      }),
+    ],
+    orders: [
+      order({
+        id: 'o24-tsla-1',
+        entryId: 'e24-tsla-1',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        status: OrderStatus.Canceled,
+        quantityAtoms: atoms(65),
+        limitMicros: '398260000',
+        openedAt: `${d24}T14:32:04.081Z`,
+        terminalAt: `${d24}T14:32:10.000Z`,
+      }),
+      order({
+        id: 'o24-tsla-2',
+        entryId: 'e24-tsla-2',
+        symbol: 'TSLA',
+        side: OrderSide.Sell,
+        status: OrderStatus.Canceled,
+        quantityAtoms: atoms(45),
+        limitMicros: '398210000',
+        openedAt: `${d24}T14:33:03.447Z`,
+        terminalAt: `${d24}T14:33:10.000Z`,
+      }),
+      order({
+        id: 'o24-nvda-in',
+        entryId: 'e24-nvda',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(183),
+        limitMicros: '142860000',
+        openedAt: `${d24}T15:16:04.061Z`,
+        terminalAt: `${d24}T15:16:06.393Z`,
+      }),
+      order({
+        id: 'o24-smh-in',
+        entryId: 'e24-smh',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(57),
+        limitMicros: '453710000',
+        openedAt: `${d24}T15:16:33.455Z`,
+        terminalAt: `${d24}T15:16:35.557Z`,
+      }),
+      order({
+        id: 'o24-qqq-in',
+        entryId: 'e24-qqq',
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(47),
+        limitMicros: '682770000',
+        openedAt: `${d24}T15:17:13.356Z`,
+        terminalAt: `${d24}T15:17:17.891Z`,
+      }),
+      order({
+        id: 'o24-nvda-out',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(183),
+        limitMicros: '141060000',
+        openedAt: `${d24}T17:44:44.419Z`,
+        terminalAt: `${d24}T17:44:47.046Z`,
+      }),
+      order({
+        id: 'o24-smh-out',
+        entryId: null,
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(57),
+        limitMicros: '448060000',
+        openedAt: `${d24}T17:45:59.453Z`,
+        terminalAt: `${d24}T17:46:03.723Z`,
+      }),
+      order({
+        id: 'o24-qqq-out',
+        entryId: null,
+        symbol: 'QQQ',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(47),
+        limitMicros: '678790000',
+        openedAt: `${d24}T17:46:55.718Z`,
+        terminalAt: `${d24}T17:46:58.864Z`,
+      }),
+    ],
+    fills: [
+      p2('f20', 'o24-nvda-in', 'NVDA', OrderSide.Buy, 183, '142.69', `${d24}T15:16:06.393192000Z`),
+      p2('f21', 'o24-smh-in', 'SMH', OrderSide.Buy, 57, '453.65', `${d24}T15:16:35.557155000Z`),
+      p2('f22', 'o24-qqq-in', 'QQQ', OrderSide.Buy, 35, '682.74', `${d24}T15:17:16.374989000Z`),
+      p2('f23', 'o24-qqq-in', 'QQQ', OrderSide.Buy, 11, '682.73', `${d24}T15:17:16.993831000Z`),
+      p2('f24', 'o24-qqq-in', 'QQQ', OrderSide.Buy, 1, '682.68', `${d24}T15:17:17.891397000Z`),
+      p2('f25', 'o24-nvda-out', 'NVDA', OrderSide.Sell, 183, '141.51', `${d24}T17:44:47.046798000Z`, '-215940000'),
+      p2('f26', 'o24-smh-out', 'SMH', OrderSide.Sell, 5, '449.28', `${d24}T17:46:03.153810000Z`, '-21850000'),
+      p2('f27', 'o24-smh-out', 'SMH', OrderSide.Sell, 52, '449.26', `${d24}T17:46:03.723876000Z`, '-228280000'),
+      p2('f28', 'o24-qqq-out', 'QQQ', OrderSide.Sell, 47, '680.57', `${d24}T17:46:58.864675000Z`, '-101820000'),
+    ],
+  })
+
+  const report = analyzeProfitability({ schemaVersion: 'bayn.live-profitability-evidence.v3', sessions: [s23, s24] })
+  const decoded = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const r23 = decoded.sessions[0]!.xenonAttribution!.realizedPairShadow!
+  const r24 = decoded.sessions[1]!.xenonAttribution!.realizedPairShadow!
+
+  expect(r23.reentryPolicyHash).toBe(defaultSessionReentryPolicyHash)
+  expect(r23.p2PolicyHash).toBe(v59P2SingleLegSelectionPolicyHash)
+  expect(r23.dominantWinner).toEqual({
+    entryId: 'e23-nvda-2',
+    symbol: 'NVDA',
+    grossRealizedMicros: '583440000',
+  })
+  expect(r23.overlap).toEqual({ entries: 0, filledEntries: 0, symbols: [], actualGrossRealizedMicros: '0' })
+  expect(r23.reentryRejectionByReason).toEqual({ MAX_SYMBOL_ROUND_TRIPS_REACHED: 3 })
+  expect(r23.reentryOnly).toMatchObject({
+    computable: true,
+    droppedEntries: 3,
+    droppedFilledEntries: 1,
+    droppedUnfilledEntries: 2,
+    droppedSymbols: ['NVDA'],
+    avoidedLossGrossMicros: '188340000',
+    foregoneGainGrossMicros: '0',
+    counterfactualGrossRealizedMicros: '859860000',
+    counterfactualGrossDeltaMicros: '188340000',
+    counterfactualModeledSessionFeesMicros: '1870000',
+    modeledSessionFeesSavedMicros: '520000',
+    counterfactualNetAfterModeledSessionFeesMicros: '857990000',
+    counterfactualNetHoldingPostedFeesMicros: '857470000',
+    counterfactualGrossExcludingDominantWinnerMicros: '276420000',
+  })
+  expect(r23.joint.counterfactualNetAfterModeledSessionFeesMicros).toBe('857990000')
+  expect(r23.incrementalModeledSessionNetDeltaMicros).toMatchObject({
+    p2OverControl: '0',
+    reentryOverControl: '188860000',
+    jointOverControl: '188860000',
+    jointOverP2: '188860000',
+    jointOverReentry: '0',
+  })
+
+  expect(r24.dominantWinner).toEqual({ entryId: null, symbol: null, grossRealizedMicros: null })
+  expect(r24.overlap).toEqual({ entries: 0, filledEntries: 0, symbols: [], actualGrossRealizedMicros: '0' })
+  expect(r24.p2Only).toMatchObject({
+    computable: true,
+    droppedEntries: 2,
+    droppedFilledEntries: 2,
+    droppedUnfilledEntries: 0,
+    droppedSymbols: ['QQQ', 'SMH'],
+    avoidedLossGrossMicros: '351950000',
+    foregoneGainGrossMicros: '0',
+    counterfactualGrossRealizedMicros: '-215940000',
+    counterfactualGrossDeltaMicros: '351950000',
+    counterfactualModeledSessionFeesMicros: '550000',
+    modeledSessionFeesSavedMicros: '1180000',
+    counterfactualNetAfterModeledSessionFeesMicros: '-216490000',
+    counterfactualNetHoldingPostedFeesMicros: '-217670000',
+    counterfactualGrossExcludingDominantWinnerMicros: '-215940000',
+  })
+  expect(r24.joint.counterfactualNetAfterModeledSessionFeesMicros).toBe('-216490000')
+  expect(r24.incrementalModeledSessionNetDeltaMicros).toMatchObject({
+    p2OverControl: '353130000',
+    reentryOverControl: '0',
+    jointOverControl: '353130000',
+    jointOverP2: '0',
+    jointOverReentry: '353130000',
+  })
+
+  const totalJointGrossExDom =
+    BigInt(r23.joint.counterfactualGrossExcludingDominantWinnerMicros!) +
+    BigInt(r24.joint.counterfactualGrossExcludingDominantWinnerMicros!)
+  expect(totalJointGrossExDom).toBe(60480000n)
+
+  const md = renderAuditMarkdown(report)
+  expect(md).toContain('Realized P2 + reentry pair shadow')
+  expect(md).toContain('| P2 single-leg |')
+  expect(md).toContain('| Reentry gate |')
+  expect(md).toContain('| Joint |')
+})
+
+test('handles early exit with canceled partial-fill remainder and feeds subsequent reentry gate', () => {
+  const day = '2026-12-23'
+  const audit = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 100,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:00:00.000Z`,
+            decidedAt: `${day}T15:00:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            shares: 60,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:20:00.000Z`,
+            decidedAt: `${day}T15:20:02.000Z`,
+            p2Selected: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            status: OrderStatus.Canceled,
+            quantityAtoms: atoms(100),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:00:03.000Z`,
+            terminalAt: `${day}T15:00:20.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            status: OrderStatus.Filled,
+            quantityAtoms: atoms(60),
+            limitMicros: '100500000',
+            openedAt: `${day}T15:10:00.000Z`,
+            terminalAt: `${day}T15:10:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            status: OrderStatus.Filled,
+            quantityAtoms: atoms(60),
+            limitMicros: '100500000',
+            openedAt: `${day}T15:20:03.000Z`,
+            terminalAt: `${day}T15:20:05.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            status: OrderStatus.Filled,
+            quantityAtoms: atoms(60),
+            limitMicros: '101500000',
+            openedAt: `${day}T15:30:00.000Z`,
+            terminalAt: `${day}T15:30:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:00:05.000Z`,
+            ...fillAtoms(60, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:10:02.000Z`,
+            ...fillAtoms(60, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '60000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:20:05.000Z`,
+            ...fillAtoms(60, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:02.000Z`,
+            ...fillAtoms(60, '102.00'),
+            feeMicros: '0',
+            realizedMicros: '-60000000',
+          }),
+        ],
+      }),
+    ),
+  )
+  const rp = audit.sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(rp.reentryRejectionByReason).toEqual({ OPPOSITE_SIDE_REENTRY_BLOCKED: 1 })
+  expect(rp.reentryOnly).toMatchObject({
+    computable: true,
+    droppedEntries: 1,
+    droppedFilledEntries: 1,
+    avoidedLossGrossMicros: '60000000',
+    counterfactualGrossRealizedMicros: '60000000',
+  })
+})
+
+test('fails closed on missing decidedAt, non-causal fill timestamp, and excludes non-prior close', () => {
+  const day = '2026-12-23'
+  // (a) Missing decidedAt
+  const missingDec = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            p2Selected: true,
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(missingDec.missingDecidedAtEntries).toBe(1)
+  expect(missingDec.reentryOnly.computable).toBe(false)
+  expect(missingDec.reentryOnly.counterfactualGrossRealizedMicros).toBeNull()
+  expect(missingDec.joint.computable).toBe(false)
+  expect(missingDec.joint.counterfactualGrossRealizedMicros).toBeNull()
+
+  // (b) Entry fill strictly before decidedAt
+  const nonCausal = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            decidedAt: `${day}T15:00:10.000Z`,
+            p2Selected: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:00:01.000Z`,
+            terminalAt: `${day}T15:00:05.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '99000000',
+            openedAt: `${day}T15:10:00.000Z`,
+            terminalAt: `${day}T15:10:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:00:05.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:10:02.000Z`,
+            ...fillAtoms(10, '99.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(nonCausal.nonCausalDecisionEntries).toBe(1)
+  expect(nonCausal.reentryOnly.computable).toBe(false)
+  expect(nonCausal.joint.computable).toBe(false)
+
+  // (c) Prior exit fill at exact decidedAt is NOT visible as prior close
+  const sameInstantClose = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            decidedAt: `${day}T15:00:00.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            decidedAt: `${day}T15:10:00.000Z`,
+            p2Selected: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:00:01.000Z`,
+            terminalAt: `${day}T15:00:02.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '99000000',
+            openedAt: `${day}T15:09:59.000Z`,
+            terminalAt: `${day}T15:10:00.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '99000000',
+            openedAt: `${day}T15:10:01.000Z`,
+            terminalAt: `${day}T15:10:02.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:20:00.000Z`,
+            terminalAt: `${day}T15:20:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:00:02.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:10:00.000Z`,
+            ...fillAtoms(10, '99.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:10:02.000Z`,
+            ...fillAtoms(10, '99.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:20:02.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(sameInstantClose.reentryOnly.droppedEntries).toBe(0)
+})
+
+test('counts P2/reentry overlap once in Joint and reports overlap dollars', () => {
+  const day = '2026-12-23'
+  const rp = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'F3_W1A_L',
+            barCloseAt: `${day}T14:32:00.000Z`,
+            decidedAt: `${day}T14:32:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:16:00.000Z`,
+            decidedAt: `${day}T15:16:02.000Z`,
+            p2Selected: false,
+            p2Revisited: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T14:32:03.000Z`,
+            terminalAt: `${day}T14:32:04.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '98000000',
+            openedAt: `${day}T14:50:00.000Z`,
+            terminalAt: `${day}T14:50:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '98000000',
+            openedAt: `${day}T15:16:03.000Z`,
+            terminalAt: `${day}T15:16:04.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '101000000',
+            openedAt: `${day}T15:30:00.000Z`,
+            terminalAt: `${day}T15:30:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T14:32:04.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T14:50:02.000Z`,
+            ...fillAtoms(10, '98.00'),
+            feeMicros: '0',
+            realizedMicros: '-20000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:16:04.000Z`,
+            ...fillAtoms(10, '98.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:02.000Z`,
+            ...fillAtoms(10, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '-30000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(rp.overlap).toEqual({
+    entries: 1,
+    filledEntries: 1,
+    symbols: ['NVDA'],
+    actualGrossRealizedMicros: '-30000000',
+  })
+  expect(rp.p2Only.avoidedLossGrossMicros).toBe('30000000')
+  expect(rp.reentryOnly.avoidedLossGrossMicros).toBe('30000000')
+  expect(rp.joint.avoidedLossGrossMicros).toBe('30000000')
+  expect(rp.joint.droppedEntries).toBe(1)
+  expect(rp.incrementalGrossDeltaMicros).toEqual({
+    p2OverControl: '30000000',
+    reentryOverControl: '30000000',
+    jointOverControl: '30000000',
+    jointOverP2: '0',
+    jointOverReentry: '0',
+  })
+})
+
+test('fails closed on prior-session carry-in and open residual position on dropped entry', () => {
+  const day = '2026-12-23'
+  const carry = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        openingPositions: [{ symbol: 'NVDA', quantityAtoms: atoms(10) }],
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            decidedAt: `${day}T15:00:00.000Z`,
+            p2Selected: true,
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(carry.priorSessionCarryPositions).toBe(1)
+  expect(carry.reentryOnly.computable).toBe(false)
+  expect(carry.joint.computable).toBe(false)
+
+  const residual = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            decidedAt: `${day}T15:00:00.000Z`,
+            p2Selected: false,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:00:01.000Z`,
+            terminalAt: `${day}T15:00:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:00:02.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(residual.residualOpenPositions).toBe(1)
+  expect(residual.p2Only.computable).toBe(false)
+  expect(residual.p2Only.unattributedDroppedFilledEntries).toBe(1)
+  expect(residual.joint.computable).toBe(false)
+})
+
+test('chains prevented reentries causally and fails closed on P2-window interaction in Joint', () => {
+  const day = '2026-12-23'
+  // Case A: Reentry unblocking — E1 (+win LONG), E2 (SHORT, dropped by reentry), E3 (LONG, admitted under chained counterfactual!)
+  const caseA = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'F3_W1A_L',
+            barCloseAt: `${day}T14:32:00.000Z`,
+            decidedAt: `${day}T14:32:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:00:00.000Z`,
+            decidedAt: `${day}T15:00:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e3',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:30:00.000Z`,
+            decidedAt: `${day}T15:30:02.000Z`,
+            p2Selected: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T14:32:03.000Z`,
+            terminalAt: `${day}T14:32:04.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '101000000',
+            openedAt: `${day}T14:45:00.000Z`,
+            terminalAt: `${day}T14:45:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '101000000',
+            openedAt: `${day}T15:00:03.000Z`,
+            terminalAt: `${day}T15:00:04.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '102000000',
+            openedAt: `${day}T15:15:00.000Z`,
+            terminalAt: `${day}T15:15:02.000Z`,
+          }),
+          order({
+            id: 'o3-in',
+            entryId: 'e3',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '102000000',
+            openedAt: `${day}T15:30:03.000Z`,
+            terminalAt: `${day}T15:30:04.000Z`,
+          }),
+          order({
+            id: 'o3-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '104000000',
+            openedAt: `${day}T15:45:00.000Z`,
+            terminalAt: `${day}T15:45:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T14:32:04.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T14:45:02.000Z`,
+            ...fillAtoms(10, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '10000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:00:04.000Z`,
+            ...fillAtoms(10, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:15:02.000Z`,
+            ...fillAtoms(10, '102.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+          fill({
+            id: 'f3-in',
+            orderId: 'o3-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:04.000Z`,
+            ...fillAtoms(10, '102.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f3-out',
+            orderId: 'o3-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:45:02.000Z`,
+            ...fillAtoms(10, '104.00'),
+            feeMicros: '0',
+            realizedMicros: '20000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(caseA.preventedReentryUnblockedEntries).toBe(1)
+  expect(caseA.reentryOnly.droppedEntries).toBe(1)
+  expect(caseA.reentryOnly.droppedActualGrossRealizedMicros).toBe('-10000000')
+  expect(caseA.reentryOnly.counterfactualGrossRealizedMicros).toBe('30000000')
+
+  // Case B: P2 drops E1 (loss), E2 is blocked in reentryOnly, but admitted in Joint
+  const caseB = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:00:00.000Z`,
+            decidedAt: `${day}T15:00:02.000Z`,
+            p2Selected: false,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:30:00.000Z`,
+            decidedAt: `${day}T15:30:02.000Z`,
+            p2Selected: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:00:03.000Z`,
+            terminalAt: `${day}T15:00:04.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '98000000',
+            openedAt: `${day}T15:15:00.000Z`,
+            terminalAt: `${day}T15:15:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '98000000',
+            openedAt: `${day}T15:30:03.000Z`,
+            terminalAt: `${day}T15:30:04.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '101000000',
+            openedAt: `${day}T15:45:00.000Z`,
+            terminalAt: `${day}T15:45:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:00:04.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:15:02.000Z`,
+            ...fillAtoms(10, '98.00'),
+            feeMicros: '0',
+            realizedMicros: '-20000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:04.000Z`,
+            ...fillAtoms(10, '98.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:45:02.000Z`,
+            ...fillAtoms(10, '101.00'),
+            feeMicros: '0',
+            realizedMicros: '30000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(caseB.reentryOnly.droppedEntries).toBe(1)
+  expect(caseB.reentryOnly.droppedSymbols).toEqual(['NVDA'])
+  expect(caseB.reentryOnly.counterfactualGrossRealizedMicros).toBe('-20000000')
+  expect(caseB.joint.droppedEntries).toBe(1)
+  expect(caseB.joint.counterfactualGrossRealizedMicros).toBe('30000000')
+
+  // Case C: Reentry drops filled P2 leg 1 in window W while P2 leg 2 in window W revisited that filled window
+  const caseC = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e0',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'F3_W1A_L',
+            barCloseAt: `${day}T14:32:00.000Z`,
+            decidedAt: `${day}T14:32:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:16:00.000Z`,
+            decidedAt: `${day}T15:16:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:16:00.000Z`,
+            decidedAt: `${day}T15:16:20.000Z`,
+            p2Selected: false,
+            p2Revisited: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o0-in',
+            entryId: 'e0',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T14:32:03.000Z`,
+            terminalAt: `${day}T14:32:04.000Z`,
+          }),
+          order({
+            id: 'o0-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '99000000',
+            openedAt: `${day}T14:50:00.000Z`,
+            terminalAt: `${day}T14:50:02.000Z`,
+          }),
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '99000000',
+            openedAt: `${day}T15:16:03.000Z`,
+            terminalAt: `${day}T15:16:04.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:30:00.000Z`,
+            terminalAt: `${day}T15:30:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '200000000',
+            openedAt: `${day}T15:16:21.000Z`,
+            terminalAt: `${day}T15:16:22.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'SMH',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '201000000',
+            openedAt: `${day}T15:30:00.000Z`,
+            terminalAt: `${day}T15:30:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f0-in',
+            orderId: 'o0-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T14:32:04.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f0-out',
+            orderId: 'o0-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T14:50:02.000Z`,
+            ...fillAtoms(10, '99.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T15:16:04.000Z`,
+            ...fillAtoms(10, '99.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:02.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            at: `${day}T15:16:22.000Z`,
+            ...fillAtoms(10, '200.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'SMH',
+            side: OrderSide.Buy,
+            at: `${day}T15:30:02.000Z`,
+            ...fillAtoms(10, '201.00'),
+            feeMicros: '0',
+            realizedMicros: '-10000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(caseC.p2ReentryWindowInteractionEntries).toBe(1)
+  expect(caseC.joint.computable).toBe(false)
+  expect(caseC.joint.counterfactualGrossRealizedMicros).toBeNull()
+})
+
 test('attributes unsubmitted expired JEV_V59 intents as PRE_SUBMIT WindowExpiry', () => {
   const day = '2026-12-23'
   const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
@@ -2405,4 +3948,535 @@ test('attributes unsubmitted expired JEV_V59 intents as PRE_SUBMIT WindowExpiry'
     }),
   ])
   expect(s.xenonAttribution?.byPhase.rolling.expiredZeroFillEntries).toBe(1)
+})
+
+test('realizedPairShadow separates avoided loss and foregone gain per closed position before netting', () => {
+  const day = '2026-12-24'
+  const rp = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e-nvda-keep',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:16:00.000Z`,
+            decidedAt: `${day}T15:16:02.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e-smh-loss',
+            symbol: 'SMH',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T15:16:00.000Z`,
+            decidedAt: `${day}T15:16:20.000Z`,
+            p2Selected: false,
+            p2Revisited: true,
+          }),
+          makeV59Entry({
+            id: 'e-qqq-win',
+            symbol: 'QQQ',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_ETF',
+            barCloseAt: `${day}T15:17:00.000Z`,
+            decidedAt: `${day}T15:17:02.000Z`,
+            p2Selected: false,
+            p2Revisited: true,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o-nvda-in',
+            entryId: 'e-nvda-keep',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '100000000',
+            openedAt: `${day}T15:16:03.000Z`,
+            terminalAt: `${day}T15:16:04.000Z`,
+          }),
+          order({
+            id: 'o-nvda-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '102000000',
+            openedAt: `${day}T16:00:00.000Z`,
+            terminalAt: `${day}T16:00:02.000Z`,
+          }),
+          order({
+            id: 'o-smh-in',
+            entryId: 'e-smh-loss',
+            symbol: 'SMH',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '200000000',
+            openedAt: `${day}T15:16:21.000Z`,
+            terminalAt: `${day}T15:16:22.000Z`,
+          }),
+          order({
+            id: 'o-smh-out',
+            entryId: null,
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '185000000',
+            openedAt: `${day}T16:00:00.000Z`,
+            terminalAt: `${day}T16:00:04.000Z`,
+          }),
+          order({
+            id: 'o-qqq-in',
+            entryId: 'e-qqq-win',
+            symbol: 'QQQ',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '500000000',
+            openedAt: `${day}T15:17:03.000Z`,
+            terminalAt: `${day}T15:17:04.000Z`,
+          }),
+          order({
+            id: 'o-qqq-out',
+            entryId: null,
+            symbol: 'QQQ',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '506000000',
+            openedAt: `${day}T16:00:00.000Z`,
+            terminalAt: `${day}T16:00:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f-nvda-in',
+            orderId: 'o-nvda-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T15:16:04.000Z`,
+            ...fillAtoms(10, '100.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f-nvda-out',
+            orderId: 'o-nvda-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T16:00:02.000Z`,
+            ...fillAtoms(10, '102.00'),
+            feeMicros: '0',
+            realizedMicros: '20000000',
+          }),
+          fill({
+            id: 'f-smh-in',
+            orderId: 'o-smh-in',
+            symbol: 'SMH',
+            side: OrderSide.Buy,
+            at: `${day}T15:16:22.000Z`,
+            ...fillAtoms(10, '200.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          // Two partial exits on the same SMH losing position: +$20 and -$120 = -$100 net closed loss.
+          fill({
+            id: 'f-smh-out-1',
+            orderId: 'o-smh-out',
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            at: `${day}T16:00:02.000Z`,
+            ...fillAtoms(4, '205.00'),
+            feeMicros: '0',
+            realizedMicros: '20000000',
+          }),
+          fill({
+            id: 'f-smh-out-2',
+            orderId: 'o-smh-out',
+            symbol: 'SMH',
+            side: OrderSide.Sell,
+            at: `${day}T16:00:04.000Z`,
+            ...fillAtoms(6, '180.00'),
+            feeMicros: '0',
+            realizedMicros: '-120000000',
+          }),
+          fill({
+            id: 'f-qqq-in',
+            orderId: 'o-qqq-in',
+            symbol: 'QQQ',
+            side: OrderSide.Buy,
+            at: `${day}T15:17:04.000Z`,
+            ...fillAtoms(10, '500.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f-qqq-out',
+            orderId: 'o-qqq-out',
+            symbol: 'QQQ',
+            side: OrderSide.Sell,
+            at: `${day}T16:00:02.000Z`,
+            ...fillAtoms(10, '506.00'),
+            feeMicros: '0',
+            realizedMicros: '60000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+  expect(rp.p2Only).toMatchObject({
+    computable: true,
+    droppedEntries: 2,
+    droppedFilledEntries: 2,
+    droppedActualGrossRealizedMicros: '-40000000',
+    avoidedLossGrossMicros: '100000000',
+    foregoneGainGrossMicros: '60000000',
+    counterfactualGrossDeltaMicros: '40000000',
+    counterfactualGrossRealizedMicros: '20000000',
+  })
+})
+
+test('realizedPairShadow matches P2 window timestamps by instant, grace window, and separates distinct windows', () => {
+  const day = '2026-12-24'
+  const runCase = (revisitBarCloseAt: string) =>
+    analyzeProfitability(
+      wrap(
+        makeV59PairSession({
+          date: day,
+          entries: [
+            makeV59Entry({
+              id: 'e0',
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              shares: 10,
+              xenonTag: 'F3_W1A_L',
+              barCloseAt: `${day}T14:32:00.000Z`,
+              decidedAt: `${day}T14:32:02.000Z`,
+              p2Selected: true,
+            }),
+            makeV59Entry({
+              id: 'e1',
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              shares: 10,
+              xenonTag: 'P2_MID_SEMI',
+              barCloseAt: `${day}T15:16:00.000Z`,
+              decidedAt: `${day}T15:16:02.000Z`,
+              p2Selected: true,
+            }),
+            makeV59Entry({
+              id: 'e2',
+              symbol: 'SMH',
+              side: OrderSide.Sell,
+              shares: 10,
+              xenonTag: 'P2_MID_SEMI',
+              barCloseAt: revisitBarCloseAt,
+              decidedAt: `${day}T15:31:02.000Z`,
+              p2Selected: false,
+              p2Revisited: true,
+            }),
+          ],
+          orders: [
+            order({
+              id: 'o0-in',
+              entryId: 'e0',
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              quantityAtoms: atoms(10),
+              limitMicros: '100000000',
+              openedAt: `${day}T14:32:03.000Z`,
+              terminalAt: `${day}T14:32:04.000Z`,
+            }),
+            order({
+              id: 'o0-out',
+              entryId: null,
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              quantityAtoms: atoms(10),
+              limitMicros: '99000000',
+              openedAt: `${day}T14:50:00.000Z`,
+              terminalAt: `${day}T14:50:02.000Z`,
+            }),
+            order({
+              id: 'o1-in',
+              entryId: 'e1',
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              quantityAtoms: atoms(10),
+              limitMicros: '99000000',
+              openedAt: `${day}T15:16:03.000Z`,
+              terminalAt: `${day}T15:16:04.000Z`,
+            }),
+            order({
+              id: 'o1-out',
+              entryId: null,
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              quantityAtoms: atoms(10),
+              limitMicros: '100000000',
+              openedAt: `${day}T15:30:00.000Z`,
+              terminalAt: `${day}T15:30:02.000Z`,
+            }),
+            order({
+              id: 'o2-in',
+              entryId: 'e2',
+              symbol: 'SMH',
+              side: OrderSide.Sell,
+              quantityAtoms: atoms(10),
+              limitMicros: '200000000',
+              openedAt: `${day}T15:31:03.000Z`,
+              terminalAt: `${day}T15:31:04.000Z`,
+            }),
+            order({
+              id: 'o2-out',
+              entryId: null,
+              symbol: 'SMH',
+              side: OrderSide.Buy,
+              quantityAtoms: atoms(10),
+              limitMicros: '201000000',
+              openedAt: `${day}T15:40:00.000Z`,
+              terminalAt: `${day}T15:40:02.000Z`,
+            }),
+          ],
+          fills: [
+            fill({
+              id: 'f0-in',
+              orderId: 'o0-in',
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              at: `${day}T14:32:04.000Z`,
+              ...fillAtoms(10, '100.00'),
+              feeMicros: '0',
+              realizedMicros: '0',
+            }),
+            fill({
+              id: 'f0-out',
+              orderId: 'o0-out',
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              at: `${day}T14:50:02.000Z`,
+              ...fillAtoms(10, '99.00'),
+              feeMicros: '0',
+              realizedMicros: '-10000000',
+            }),
+            fill({
+              id: 'f1-in',
+              orderId: 'o1-in',
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              at: `${day}T15:16:04.000Z`,
+              ...fillAtoms(10, '99.00'),
+              feeMicros: '0',
+              realizedMicros: '0',
+            }),
+            fill({
+              id: 'f1-out',
+              orderId: 'o1-out',
+              symbol: 'NVDA',
+              side: OrderSide.Buy,
+              at: `${day}T15:30:02.000Z`,
+              ...fillAtoms(10, '100.00'),
+              feeMicros: '0',
+              realizedMicros: '-10000000',
+            }),
+            fill({
+              id: 'f2-in',
+              orderId: 'o2-in',
+              symbol: 'SMH',
+              side: OrderSide.Sell,
+              at: `${day}T15:31:04.000Z`,
+              ...fillAtoms(10, '200.00'),
+              feeMicros: '0',
+              realizedMicros: '0',
+            }),
+            fill({
+              id: 'f2-out',
+              orderId: 'o2-out',
+              symbol: 'SMH',
+              side: OrderSide.Buy,
+              at: `${day}T15:40:02.000Z`,
+              ...fillAtoms(10, '201.00'),
+              feeMicros: '0',
+              realizedMicros: '-10000000',
+            }),
+          ],
+        }),
+      ),
+    ).sessions[0]!.xenonAttribution!.realizedPairShadow!
+
+  // Same instant with nanosecond encoding fails closed.
+  const sameInstant = runCase(`${day}T15:16:00.000000000Z`)
+  expect(sameInstant.p2ReentryWindowInteractionEntries).toBe(1)
+  expect(sameInstant.joint.computable).toBe(false)
+  expect(sameInstant.joint.counterfactualGrossRealizedMicros).toBeNull()
+
+  // Grace-minute revisit (+1m within the 2-minute grace window) fails closed.
+  const graceRevisit = runCase(`${day}T15:17:00.000Z`)
+  expect(graceRevisit.p2ReentryWindowInteractionEntries).toBe(1)
+  expect(graceRevisit.joint.computable).toBe(false)
+  expect(graceRevisit.joint.counterfactualGrossRealizedMicros).toBeNull()
+
+  // Distinct rolling P2 window (+15m later) does not falsely trigger interaction.
+  const distinctWindow = runCase(`${day}T15:31:00.000Z`)
+  expect(distinctWindow.p2ReentryWindowInteractionEntries).toBe(0)
+  expect(distinctWindow.joint.computable).toBe(true)
+})
+
+test('preserves PRE_SUBMIT WindowExpiry attribution alongside realizedPairShadow reentry drop', () => {
+  const day = '2026-12-23'
+  const s = analyzeProfitability(
+    wrap(
+      makeV59PairSession({
+        date: day,
+        entries: [
+          makeV59Entry({
+            id: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'F3_W1A_L',
+            barCloseAt: `${day}T14:33:00.000Z`,
+            decidedAt: `${day}T14:33:03.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T16:32:00.000Z`,
+            decidedAt: `${day}T16:32:53.000Z`,
+            p2Selected: true,
+          }),
+          makeV59Entry({
+            id: 'e3-expired',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            shares: 10,
+            xenonTag: 'P2_MID_SEMI',
+            barCloseAt: `${day}T19:03:00.000Z`,
+            decidedAt: `${day}T19:03:24.000Z`,
+            p2Selected: true,
+            intentTerminalOutcome: TerminalOutcome.Expired,
+          }),
+        ],
+        orders: [
+          order({
+            id: 'o1-in',
+            entryId: 'e1',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '134000000',
+            openedAt: `${day}T14:33:04.000Z`,
+            terminalAt: `${day}T14:33:05.000Z`,
+          }),
+          order({
+            id: 'o1-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '135000000',
+            openedAt: `${day}T16:32:00.000Z`,
+            terminalAt: `${day}T16:32:02.000Z`,
+          }),
+          order({
+            id: 'o2-in',
+            entryId: 'e2',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            quantityAtoms: atoms(10),
+            limitMicros: '136000000',
+            openedAt: `${day}T16:32:54.000Z`,
+            terminalAt: `${day}T16:32:55.000Z`,
+          }),
+          order({
+            id: 'o2-out',
+            entryId: null,
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            quantityAtoms: atoms(10),
+            limitMicros: '139000000',
+            openedAt: `${day}T19:01:00.000Z`,
+            terminalAt: `${day}T19:01:02.000Z`,
+          }),
+        ],
+        fills: [
+          fill({
+            id: 'f1-in',
+            orderId: 'o1-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T14:33:05.000Z`,
+            ...fillAtoms(10, '134.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f1-out',
+            orderId: 'o1-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T16:32:02.000Z`,
+            ...fillAtoms(10, '135.00'),
+            feeMicros: '0',
+            realizedMicros: '10000000',
+          }),
+          fill({
+            id: 'f2-in',
+            orderId: 'o2-in',
+            symbol: 'NVDA',
+            side: OrderSide.Buy,
+            at: `${day}T16:32:55.000Z`,
+            ...fillAtoms(10, '136.00'),
+            feeMicros: '0',
+            realizedMicros: '0',
+          }),
+          fill({
+            id: 'f2-out',
+            orderId: 'o2-out',
+            symbol: 'NVDA',
+            side: OrderSide.Sell,
+            at: `${day}T19:01:02.000Z`,
+            ...fillAtoms(10, '139.00'),
+            feeMicros: '0',
+            realizedMicros: '30000000',
+          }),
+        ],
+      }),
+    ),
+  ).sessions[0]!
+  expect(s.skipAttribution?.legs).toEqual([
+    expect.objectContaining({
+      id: 'e3-expired',
+      stage: 'PRE_SUBMIT',
+      reason: EntrySkipReason.WindowExpiry,
+    }),
+  ])
+  expect(s.xenonAttribution?.realizedPairShadow?.reentryRejectionByReason).toEqual({
+    MAX_SYMBOL_ROUND_TRIPS_REACHED: 1,
+  })
+  expect(s.xenonAttribution?.realizedPairShadow?.reentryOnly).toMatchObject({
+    computable: true,
+    droppedEntries: 1,
+    droppedFilledEntries: 0,
+    droppedUnfilledEntries: 1,
+  })
+  expect(
+    Result.isSuccess(
+      Schema.decodeUnknownResult(
+        AuditReceipt,
+        strictParseOptions,
+      )({
+        schemaVersion: 'bayn.live-profitability-audit.v4' as const,
+        sessions: [s],
+      }),
+    ),
+  ).toBe(true)
 })
