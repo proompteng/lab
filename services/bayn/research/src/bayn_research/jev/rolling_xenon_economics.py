@@ -36,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import numpy as np
 from scipy.stats import norm
@@ -349,17 +349,15 @@ def _validate_strictly_increasing_sessions(sessions: Sequence[XenonSessionData])
         prev_date = sess.date
 
 
-def _is_valid_minute_bar(b: MinuteBar | None) -> bool:
+def _is_valid_minute_bar(b: MinuteBar | None) -> TypeGuard[MinuteBar]:
     return (
         b is not None
         and math.isfinite(b.open)
         and math.isfinite(b.high)
         and math.isfinite(b.low)
         and math.isfinite(b.close)
-        and b.open > 0.0
-        and b.high > 0.0
-        and b.low > 0.0
-        and b.close > 0.0
+        and 0.0 < b.low <= min(b.open, b.close)
+        and max(b.open, b.close) <= b.high
     )
 
 
@@ -1026,6 +1024,8 @@ def replay_arm_1m(
     counterfactual_p2_returns: Mapping[str, RollingXenonSessionReturn] | None = None,
 ) -> ArmReplayOutput:
     """Strictly causal 1m replay (with optional 5s HFT quote-crossing) for one frozen arm."""
+    if not math.isfinite(equity_usd) or equity_usd <= 0:
+        raise ValueError("Replay equity must be finite and positive")
     _validate_strictly_increasing_sessions(sessions)
     if arm == "A3_ROLLING_COST_GATED" and counterfactual_p2_returns is None:
         cf_out = replay_arm_1m(
@@ -1204,7 +1204,7 @@ def replay_arm_1m(
                             ex_ms = open_ms + m * 60_000 + HFT_LATENCY_MS
                         eq = _select_hft_quote(q_panels.get((sym, sess.date)), ex_ms, max_stale_ms=30_000)
                         exit_depth = (eq.last_bid_size if side_s == 1 else eq.last_ask_size) if eq is not None else 0
-                        if eq is not None and exit_depth >= 1:
+                        if eq is not None and exit_depth >= pos["shares"]:
                             q_ex = (eq.last_bid_micros if side_s == 1 else eq.last_ask_micros) / 1_000_000.0
                             exit_px = q_ex
                             hft_exit_hits += 1
@@ -1212,7 +1212,10 @@ def replay_arm_1m(
                             hft_unpriced_exits += 1
                             session_incomplete = True
                             p2_complete = False
-                            rejections["hft-zero-exit-depth" if eq is not None else "hft-unpriced-exit"] += 1
+                            reason = "hft-unpriced-exit"
+                            if eq is not None:
+                                reason = "hft-zero-exit-depth" if exit_depth < 1 else "hft-insufficient-exit-depth"
+                            rejections[reason] += 1
                             del open_pos[sym]
                             continue
                     sh = int(pos["shares"])
@@ -1449,7 +1452,8 @@ def replay_arm_1m(
                     submitted_this_decision += 1
                     limit_px, requested = anchor_res
                     nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if nb is None or nb.open <= 0:
+                    if not _is_valid_minute_bar(nb):
+                        session_incomplete = True
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         rejections["missing-next-open"] += 1
@@ -1470,6 +1474,8 @@ def replay_arm_1m(
                     )
                     if isinstance(res, str):
                         rejections[res] += 1
+                        if res == "hft-missing-exec-quote":
+                            session_incomplete = True
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         continue
@@ -1483,7 +1489,8 @@ def replay_arm_1m(
                 else:
                     submitted_this_decision += 1
                     nb = sess.bars_by_sym.get(o.symbol, {}).get(m + 1)
-                    if nb is None or nb.open <= 0:
+                    if not _is_valid_minute_bar(nb):
+                        session_incomplete = True
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         if is_scored:
@@ -1604,6 +1611,8 @@ def replay_5m_standalone(
     equity_usd: float = DEFAULT_EQUITY_USD,
 ) -> dict[str, Any]:
     """Standalone afternoon sleeve replay on 2016-2023 5m SIP DEV panel."""
+    if not math.isfinite(equity_usd) or equity_usd <= 0:
+        raise ValueError("Replay equity must be finite and positive")
     _validate_strictly_increasing_sessions(sessions)
     pol = DEFAULT_XENON_V2D_POLICY
     planner = XenonIntradayCorePlanner(pol)
@@ -1723,7 +1732,8 @@ def replay_5m_standalone(
                                 if (sym, side) in stopped_sides:
                                     continue
                                 nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                if nb is None or nb.open <= 0:
+                                if not _is_valid_minute_bar(nb):
+                                    session_incomplete = True
                                     continue
                                 sh = int(cap // nb.open)
                                 if sh < 1:
@@ -1775,7 +1785,8 @@ def replay_5m_standalone(
                                     if n_u < 3_000.0:
                                         continue
                                     nb = sess.bars_by_sym.get(sym, {}).get(sig_end)
-                                    if nb is None or nb.open <= 0:
+                                    if not _is_valid_minute_bar(nb):
+                                        session_incomplete = True
                                         continue
                                     sh = int(n_u // nb.open)
                                     if sh < 1:
@@ -2414,10 +2425,10 @@ def summarize_panel(
                 "completePairedSessions": len(paired_loso),
                 "a0IncompleteSessionsCount": len(o0.incomplete_sessions),
                 "a2IncompleteSessionsCount": len(o2.incomplete_sessions),
-                "a2NetUsdAt3bp": round(sum(o2_net3.values()), 2),
-                "a0NetUsdAt3bp": round(sum(o0_net3.values()), 2),
+                "a2NetUsdAt3bp": round(sum(o2_net3[d] for d in paired_loso), 2),
+                "a0NetUsdAt3bp": round(sum(o0_net3[d] for d in paired_loso), 2),
                 "a2IncrementalUsdAt3bp": round(inc_tot, 2),
-                "a2GrossUsd": round(sum(o2.daily_gross[d] for d in o2.complete_dates()), 2),
+                "a2GrossUsd": round(sum(o2.daily_gross[d] for d in paired_loso), 2),
             }
 
     # Dec 23 power & Jev veto break-even using standalone A2 gross bps.

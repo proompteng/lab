@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -818,8 +819,20 @@ def test_hft_exit_zero_displayed_depth_fails_closed() -> None:
     assert out_s0.trades == ()
     assert out_s0.daily_net(0.0) == []
 
-    # Negative control: positive exit depth fills cleanly.
-    qp_ok, tp_ok = _build_hft(s_long, exit_bid_sz=100, exit_ask_sz=100)
+    qp_partial, tp_partial = _build_hft(s_long, exit_bid_sz=1, exit_ask_sz=500)
+    partial = replay_arm_1m(
+        [s_long],
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        q_panels=qp_partial,
+        t_panels=tp_partial,
+    )
+    assert partial.incomplete_sessions == (ds,)
+    assert partial.rejections["hft-insufficient-exit-depth"] >= 1
+    assert partial.daily_net(0.0) == []
+
+    qp_ok, tp_ok = _build_hft(s_long, exit_bid_sz=500, exit_ask_sz=500)
     out_ok = replay_arm_1m(
         [s_long],
         "A2_ROLLING_CURRENT",
@@ -887,7 +900,8 @@ def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
         single_order_per_decision=True,
     )
     assert out_miss.rejections.get("missing-next-open", 0) >= 1
-    assert not any(t.signal_minute == 45 for t in out_miss.trades)
+    assert out_miss.incomplete_sessions == (ds,)
+    assert not out_miss.trades
 
     # 3. HFT 5s future miss (missed-limit and zero-depth at +20s) after valid +2s anchor -> NO fallback at m=45.
     open_ms = _session_open_utc_ms(ds)
@@ -907,6 +921,8 @@ def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
                     ask = cm * 1.0001
                     asz = 500
                     if sm == 45 and sym == leg1_sym:
+                        if is_exec and miss_mode == "missing-quote":
+                            continue
                         if is_exec and miss_mode == "missed-limit":
                             bid = cm * 1.0029
                             ask = cm * 1.0031
@@ -954,6 +970,18 @@ def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
         )
         assert out_h.rejections.get(expected_rej, 0) >= 1
         assert not any(t.signal_minute == 45 for t in out_h.trades)
+
+    qp, tp = _build_hft_panels(miss_mode="missing-quote")
+    unresolved = replay_arm_1m(
+        [base_sess],
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        q_panels=qp,
+        t_panels=tp,
+    )
+    assert unresolved.rejections["hft-missing-exec-quote"] >= 1
+    assert unresolved.incomplete_sessions == (ds,)
 
     # Negative control: causal pre-submission wide spread at +2s anchor DOES evaluate leg #2 at m=45.
     qp_wa, tp_wa = _build_hft_panels(miss_mode="wide-anchor")
@@ -1025,3 +1053,30 @@ def test_incomplete_session_pairing_and_cscv_no_displacement() -> None:
 
     # CSCV PBO computes cleanly across common complete dates without length mismatch.
     assert panel["cscvPbo"] is None or (0.0 <= float(panel["cscvPbo"]) <= 1.0)
+
+
+@pytest.mark.parametrize("minute", [46, 47])
+def test_impossible_entry_or_active_prices_invalidate_session(minute: int) -> None:
+    day = _make_m45_rolling_session("2026-12-01", flat_after_m45=True)
+    bars = day.bars_by_sym["NVDA"]
+    bars[minute] = replace(bars[minute], open=math.nan) if minute == 46 else replace(bars[minute], high=0.5, low=1.0)
+    out = replay_arm_1m([day], "A2_ROLLING_CURRENT", include_opening=False, single_order_per_decision=True)
+    assert out.incomplete_sessions == (day.date,)
+    assert out.trades == ()
+
+
+def test_excluded_symbol_results_use_identical_dates() -> None:
+    days = _make_synthetic_sessions(n_days=6)
+    del days[0].bars_by_sym["INTC"][138]
+    row = summarize_panel("paired", days, run_loso=True)["losoExcludingSymbol"]["NVDA"]
+    assert row["completePairedSessions"] == 5
+    assert row["a0IncompleteSessionsCount"] == 0
+    assert row["a2NetUsdAt3bp"] - row["a0NetUsdAt3bp"] == pytest.approx(row["a2IncrementalUsdAt3bp"], abs=0.01)
+
+
+@pytest.mark.parametrize("equity", [0, -1, math.nan, math.inf])
+def test_invalid_replay_equity(equity: float) -> None:
+    with pytest.raises(ValueError, match="equity"):
+        replay_arm_1m([], "A2_ROLLING_CURRENT", equity_usd=equity)
+    with pytest.raises(ValueError, match="equity"):
+        replay_5m_standalone([], variant="rolling", equity_usd=equity)
