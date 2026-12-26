@@ -3,7 +3,11 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { SymbolSchema, strictParseOptions } from '../schemas'
+import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
 import {
+  ANNOTATED_CHART_HEIGHT,
+  ANNOTATED_CHART_WIDTH,
+  inspectIndexedPng,
   XENON_CHART_MAX_STOP_BPS,
   XENON_CHART_MIN_STOP_BPS,
   computeAnnotatedChartProjection,
@@ -70,8 +74,6 @@ import {
 import { maximumUnverifiedGap } from './xenon-history'
 import type { XenonCandidateFeatureContext } from './xenon-signals'
 
-const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
-
 export const V59_SHADOW_CONTEXT_STATE_SCHEMA_VERSION = 'bayn.xenon-jev-shadow-context-state.v1' as const
 export const V59_SHADOW_CONTEXT_POLICY_SCHEMA_VERSION = 'bayn.xenon-jev-shadow-context-policy.v1' as const
 
@@ -81,6 +83,8 @@ export const v59ShadowContextPolicy = Object.freeze({
   grantsLiveCapitalAuthority: false as const,
   model: V59_XENON_JEV_MODEL,
   baseV59PolicyHash: v59XenonJevPolicyHash,
+  excursionReference: 'LATEST_COMPLETED_CLOSE',
+  excursionHorizonMinutes: 30,
   excursionAtr10Multiple: 0.2,
   minExcursionBps: XENON_CHART_MIN_STOP_BPS,
   visibleWindowCalendarMinutes: 120,
@@ -97,7 +101,7 @@ if (Result.isFailure(computedShadowContextPolicyHash)) {
 export const v59ShadowContextPolicyHash: string = computedShadowContextPolicyHash.success
 
 export const V59_SHADOW_CHART_LEGEND = Object.freeze({
-  blue_dashed_line: 'proposed entry reference price',
+  blue_dashed_line: 'latest completed candle close',
   amber_solid_line: 'intraday session VWAP curve',
   crimson_dashed_line: 'symmetric volatility-scaled adverse excursion level',
   emerald_dashed_line: 'symmetric volatility-scaled favorable excursion level',
@@ -400,8 +404,14 @@ const decodeAndVerifyPngBase64 = (
     return invalid('v59 shadow chart asset must be valid base64-encoded PNG data')
   }
   const pngBytes = Buffer.from(pngBase64, 'base64')
-  if (pngBytes.byteLength < PNG_SIGNATURE.byteLength || !pngBytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    return invalid('v59 shadow chart asset bytes lack a valid PNG signature')
+  const decoded = inspectIndexedPng(pngBytes)
+  if (
+    Result.isFailure(decoded) ||
+    decoded.success.width !== ANNOTATED_CHART_WIDTH ||
+    decoded.success.height !== ANNOTATED_CHART_HEIGHT ||
+    decoded.success.chunkTypes.at(-1) !== 'IEND'
+  ) {
+    return invalid('v59 shadow chart asset must be a complete indexed candidate chart')
   }
   const pngHash = sha256(pngBytes)
   if (
@@ -555,14 +565,13 @@ export const buildV59ShadowQuestions = (
     [V59_XENON_QUESTION_NAMES.favorableExcursion]: {
       type: 'noul',
       instructions: {
-        question: `In ${chartRef}, is price likely to touch the emerald dashed line ahead of the crimson dashed line?`,
+        question: `From the latest close in ${chartRef}, is price likely to touch emerald ahead of crimson within the next thirty minutes?`,
         inspect: [chartRef, candRef],
         focus: `Judge whether visible ${dirPhrase} pressure favors hitting the emerald dashed line ahead of the crimson line.`,
       },
       criteria: {
         true: `Active ${dirPhrase} momentum with clean visual corridor favors reaching the emerald dashed line ahead of the crimson line`,
-        false:
-          'The crimson dashed line sits inside ordinary candle chop while heavy opposing bars block the emerald line',
+        false: 'Crimson is touched first or emerald stays untouched throughout the next thirty minutes',
       },
     },
     [V59_XENON_QUESTION_NAMES.exhaustionChase]: {
@@ -981,6 +990,7 @@ export interface V59ShadowContextDiagnostics {
   readonly side: XenonDirection
   readonly tag: XenonFeatureInputs['tag']
   readonly actualStopBps: number
+  readonly shadowReferencePrice: number
   readonly shadowExcursionBps: number
   readonly controlCandleHeightPx: number
   readonly shadowCandleHeightPx: number
@@ -1065,6 +1075,15 @@ export const buildV59ShadowCandidatePair = (
       })
     }
 
+    const completedMinute = (Date.parse(observation.snapshot.manifest.rangeEndAt) - openMs) / 60_000 - 1
+    const origin = barsByMinute.get(ctx.originatingMinute)
+    if (
+      ctx.signalMinute !== completedMinute ||
+      origin === undefined ||
+      usdToMicros(origin.close) !== ctx.originatingBarCloseMicros
+    ) {
+      return yield* invalid('v59 shadow context does not match the observed minute and originating price')
+    }
     const visibleWindow = yield* buildWallClockVisibleWindow({
       barsByMinute,
       signalMinute: ctx.signalMinute,
@@ -1130,21 +1149,23 @@ export const buildV59ShadowCandidatePair = (
 
     const features = controlContext.featureInputs
     const shadowExcursionBps = yield* computeVolatilityCalibratedExcursionBps(features.atr10Bps, features.stopBps)
+    // A grace-minute decision can already be outside the originating candle's entire corridor.
+    const shadowReferencePrice = visibleWindow.visibleBars.at(-1)!.close
     const shadowFavorablePrice = computeXenonBoundedExcursionPrice(
-      referencePrice,
+      shadowReferencePrice,
       controlContext.side,
       shadowExcursionBps,
       1,
     )
     const shadowAdversePrice = computeXenonBoundedExcursionPrice(
-      referencePrice,
+      shadowReferencePrice,
       controlContext.side === 'LONG' ? 'SHORT' : 'LONG',
       shadowExcursionBps,
       1,
     )
     const shadowBars = [...prior, ...visibleWindow.visibleBars]
     const rendered = yield* renderXenonCandidateChart(shadowBars, {
-      referencePrice,
+      referencePrice: shadowReferencePrice,
       ...(prior.length === 0 ? { vwapSeries: visibleWindow.visibleSessionVwap } : { sessionStartIndex: prior.length }),
       direction: controlContext.side,
       stopPrice: shadowAdversePrice,
@@ -1172,6 +1193,7 @@ export const buildV59ShadowCandidatePair = (
       side: features.side,
       tag: features.tag,
       actualStopBps: controlContext.stopBps,
+      shadowReferencePrice,
       shadowExcursionBps,
       controlCandleHeightPx: computeCandleHeightPx(controlProjection),
       shadowCandleHeightPx: computeCandleHeightPx(rendered.projection),
@@ -1183,7 +1205,7 @@ export const buildV59ShadowCandidatePair = (
       ),
       shadowCorridorOverlap: computeCorridorOverlapFraction(
         shadowBars,
-        referencePrice,
+        shadowReferencePrice,
         shadowFavorablePrice,
         controlContext.side,
       ),
