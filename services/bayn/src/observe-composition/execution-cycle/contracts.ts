@@ -251,7 +251,10 @@ export const closeWindowForCycle = (
 export const deferPostMutationReconciliation = (pending: PostMutationReconciliation): CycleRunResult => ({
   outcome: 'RECOVERED' as const,
   action: 'WAITING' as const,
-  waitReason: 'POST_MUTATION_RECONCILIATION',
+  waitReason:
+    pending.brokerRefreshRequired === false && pending.protectionReleaseCycleId === undefined
+      ? 'MUTATION_RECOVERY_BACKOFF'
+      : 'POST_MUTATION_RECONCILIATION',
   observedAt: pending.observedAt,
   cycle: pending.cycle,
   ...(pending.protectionReleaseCycleId === undefined

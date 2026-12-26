@@ -604,6 +604,9 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
           yield* TestClock.adjust(999)
           const early = yield* driver.advance
           expect(early.nextDelayMs).toBe(1)
+          expect(early.observation.result === 'SUCCESS' && early.observation.waitReason).toBe(
+            'MUTATION_RECOVERY_BACKOFF',
+          )
           expect(order).toEqual([])
           yield* TestClock.adjust(1)
           const result = yield* driver.advance
@@ -672,6 +675,63 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
     }
   },
 )
+
+test.each([
+  {
+    name: 'read-only terminal RECOVER_SUBMIT skips broker refresh while scheduling immediate local reconciliation',
+    brokerRefreshRequired: false as const,
+    delayMs: 1,
+    expectedWaitReason: 'MUTATION_RECOVERY_BACKOFF' as const,
+  },
+  {
+    name: 'ordinary post-mutation reconciliation retains POST_MUTATION_RECONCILIATION refresh and consistency delay',
+    brokerRefreshRequired: undefined,
+    delayMs: 1_000,
+    expectedWaitReason: 'POST_MUTATION_RECONCILIATION' as const,
+  },
+])('$name', async ({ brokerRefreshRequired, delayMs, expectedWaitReason }) => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const forbidden = () => Effect.die(new Error('reconciliation scheduling test must not call cycle builders'))
+  const pass = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+    Effect.succeed({
+      _tag: 'PostMutationReconciliation' as const,
+      cycle,
+      delayMs,
+      observedAt: evaluatedAt,
+      ...(brokerRefreshRequired === false ? { brokerRefreshRequired: false as const } : {}),
+      logContext: {
+        cycleId: cycle.identity.cycleId,
+        intentId: 'a'.repeat(64),
+        mutationAction: 'RECOVER_SUBMIT' as const,
+        mutationPhase: 'ENTRY' as const,
+      },
+    }),
+  )
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, forbidden)
+        const result = yield* driver.advance
+        expect(result.observation.result === 'SUCCESS' && result.observation.waitReason).toBe(expectedWaitReason)
+        expect(result.nextDelayMs).toBe(delayMs)
+      }).pipe(
+        Effect.provideService(BrokerRead, services.brokerRead),
+        withFixtureCycleStore({ readOldestUnfinished: () => Effect.succeed(Option.none()) }),
+        withExecutionStores(services.executionStore),
+        Effect.provideService(WriterFence, services.writerFence),
+        withFixtureIntentStore(),
+        withFixtureMutationStore(),
+        Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  } finally {
+    pass.mockRestore()
+  }
+})
 
 test.each([
   { phase: 'CLOSE' as const, marked: true, kind: BrokerReadErrorKind.Timeout, closeMs: 60_000, fast: true },
