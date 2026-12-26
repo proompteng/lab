@@ -1051,3 +1051,91 @@ def test_basket_policy_panel_reexecutes_resized_hedge_leg() -> None:
     assert res["filledOrders"] == 2
     assert res["filledUnhedgedBaskets"] == 0
     assert res["filledOrphanHedges"] == 0
+
+
+def test_xenon_jev_filter_callers_invariant_to_future_buckets_and_fill_price() -> None:
+    """Both generate_xenon_candidate_events and _evaluate_basket_policy_panel stay strictly causal."""
+    sessions_base: list[SessionData] = []
+    sessions_pert: list[SessionData] = []
+    hft_date = "2026-11-16"
+    for d_idx in range(22):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        q5_b: dict[str, dict[int, QuoteBucket5s]] = {}
+        t5_b: dict[str, dict[int, TradeBucket5s]] = {}
+        q5_p: dict[str, dict[int, QuoteBucket5s]] = {}
+        t5_p: dict[str, dict[int, TradeBucket5s]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            base = 100.0 + s_idx * 2.0
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                px = base * (1.0 + 0.005 * (d_idx if d_idx < 21 else 21) + 0.0002 * m)
+                sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 25_000.0)
+            bars[sym] = sb
+            if date_str == hft_date:
+                sqm_b: dict[int, QuoteBucket5s] = {}
+                stm_b: dict[int, TradeBucket5s] = {}
+                sqm_p: dict[int, QuoteBucket5s] = {}
+                stm_p: dict[int, TradeBucket5s] = {}
+                ref_m = usd_to_micros(sb[1].close)
+                for sec in range(110, 220, 5):
+                    sqm_b[sec] = QuoteBucket5s(sec, ref_m - 10_000, ref_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)
+                    stm_b[sec] = TradeBucket5s(sec, 5, ref_m, ref_m + 5_000, ref_m - 5_000, ref_m, 500, ref_m, 250, 250)
+                    # Perturb strictly future buckets for ALL arrival times at m=1 (leg 0..3 -> min cutoff 121)
+                    if sec >= 195:
+                        sqm_p[sec] = QuoteBucket5s(
+                            sec, int(ref_m * 0.90), int(ref_m * 1.10), 1, 1, 1.0, 1.0, 2000.0, -999_999
+                        )
+                        stm_p[sec] = TradeBucket5s(
+                            sec,
+                            5,
+                            ref_m,
+                            int(ref_m * 1.10),
+                            int(ref_m * 0.90),
+                            int(ref_m * 1.10),
+                            500,
+                            int(ref_m * 1.10),
+                            0,
+                            500,
+                        )
+                    else:
+                        sqm_p[sec] = sqm_b[sec]
+                        stm_p[sec] = stm_b[sec]
+                q5_b[sym] = sqm_b
+                t5_b[sym] = stm_b
+                q5_p[sym] = sqm_p
+                t5_p[sym] = stm_p
+        sessions_base.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q5_b, t5_b, {}, {}))
+        sessions_pert.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q5_p, t5_p, {}, {}))
+
+    ev_b, _ = generate_xenon_candidate_events(
+        sessions_base, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    ev_p, _ = generate_xenon_candidate_events(
+        sessions_pert, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    assert len(ev_b) == len(ev_p) and len(ev_b) > 0
+    for eb, ep in zip(ev_b, ev_p, strict=True):
+        assert eb.bundle_filled == ep.bundle_filled
+        assert eb.bundle_pnl_usd == ep.bundle_pnl_usd
+
+    panel_b = _evaluate_basket_policy_panel(
+        ev_b,
+        [hft_date],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_base[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    panel_p = _evaluate_basket_policy_panel(
+        ev_p,
+        [hft_date],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_pert[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    assert panel_b["filledOrders"] == panel_p["filledOrders"]
+    assert panel_b["totalUsd"] == panel_p["totalUsd"]

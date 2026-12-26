@@ -1977,16 +1977,58 @@ def _latest_trade_at(
     return t_map[best_s] if best_s >= 0 else None
 
 
-def _quote_at_or_after(
-    q_map: Mapping[int, QuoteBucket5s],
-    target_s: int,
-    window_s: int = 10,
-) -> QuoteBucket5s | None:
-    best_s = 10**9
-    for s in q_map:
-        if target_s <= s <= target_s + window_s and s < best_s:
-            best_s = s
-    return q_map[best_s] if best_s < 10**9 else None
+@dataclass(frozen=True)
+class LegExecutionResult:
+    admitted: bool
+    filled: bool
+    rejection_reason: str | None
+    decision_time_s: int
+    entry_limit_price_micros: int | None
+    planned_shares: int
+    fill_price_micros: int | None
+    fill_time_s: int | None
+    entry_minute: int
+    short_starved: bool
+    dropped_minute_boundary: bool
+    ofi_vetoed: bool
+    ofi_deferred_s: int
+    wide_iex_recovered: bool
+
+
+@dataclass(frozen=True)
+class _PendingBasketLeg:
+    symbol: str
+    side: Literal["LONG", "SHORT"]
+    planned_shares: int
+    limit_price_usd: float
+    filled: bool
+    fill_price_usd: float | None
+    fill_time_s: int | None
+    expire_s: int
+
+
+def _causal_open_positions_at(
+    resolved_open_positions: Sequence[XenonOpenPos],
+    pending_legs: Sequence[_PendingBasketLeg],
+    at_s: int,
+    *,
+    fill_bucket_duration_s: int = 5,
+) -> list[XenonOpenPos]:
+    """Build the causal open-position view observable at decision time ``at_s``."""
+    out = list(resolved_open_positions)
+    for leg in pending_legs:
+        if leg.planned_shares <= 0:
+            continue
+        if (
+            leg.filled
+            and leg.fill_price_usd is not None
+            and leg.fill_time_s is not None
+            and leg.fill_time_s + fill_bucket_duration_s <= at_s
+        ):
+            out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.fill_price_usd))
+        elif leg.expire_s > at_s:
+            out.append(XenonOpenPos(leg.symbol, leg.side, leg.planned_shares, leg.limit_price_usd))
+    return out
 
 
 def _simulate_limit_fill_5s(
@@ -1996,23 +2038,23 @@ def _simulate_limit_fill_5s(
     submit_s: int,
     limit_micros: int,
     horizon_s: int = 15,
-) -> tuple[bool, int | None]:
-    """Causal limit fill simulation over real 5s trades in [submit_s, submit_s + horizon_s]."""
+) -> tuple[bool, int | None, int | None]:
+    """Causal limit fill simulation over real 5s trades in [submit_s, submit_s + horizon_s)."""
     for s in sorted(t_map):
         if s < submit_s:
             continue
-        if s > submit_s + horizon_s:
+        if s >= submit_s + horizon_s:
             break
         tb = t_map[s]
         if tb.trade_count <= 0:
             continue
         if side == "LONG" and tb.low_micros <= limit_micros:
             fill_m = min(limit_micros, tb.vwap_micros) if tb.vwap_micros <= limit_micros else limit_micros
-            return True, fill_m
+            return True, fill_m, s
         if side == "SHORT" and tb.high_micros >= limit_micros:
             fill_m = max(limit_micros, tb.vwap_micros) if tb.vwap_micros >= limit_micros else limit_micros
-            return True, fill_m
-    return False, None
+            return True, fill_m, s
+    return False, None, None
 
 
 def _simulate_limit_fill_1m(
@@ -2315,44 +2357,104 @@ def _evaluate_leg_execution(
     arrival_offset_s: int,
     config: ExecConfig,
     has_5s_quotes: bool,
-) -> tuple[
-    bool,
-    bool,
-    str | None,
-    int | None,
-    int,
-    bool,
-    bool,
-    bool,
-    int,
-    bool,
-]:
-    """Evaluate admission & causal fill for one leg.
+    open_positions: Sequence[XenonOpenPos] = (),
+    equity_usd: float = DEFAULT_EQUITY_USD,
+) -> LegExecutionResult:
+    """Evaluate strictly causal admission, sizing, and post-submission fill for one leg."""
+    if arrival_offset_s < 0:
+        raise ValueError(f"arrival_offset_s must be >= 0, got {arrival_offset_s}")
 
-    Returns:
-      (admitted, filled, rejection_reason, fill_price_micros, entry_minute,
-       short_starved, dropped_minute_boundary, ofi_vetoed, ofi_deferred_s, wide_iex_recovered)
-    """
     sym = order.symbol
     side = order.side
     assert side is not None and order.bracket is not None
     orig_bar_close_m = usd_to_micros(order.ref_price)
     orig_bar = session.bars.get(sym, {}).get(decision_minute)
     prior_1m_vol = round(orig_bar.volume) if orig_bar is not None and orig_bar.volume > 0 else 0
+    t0_s = (decision_minute + 1) * 60
+
+    def _reject(
+        reason: str | None,
+        *,
+        decision_time_s: int,
+        entry_limit_price_micros: int | None = None,
+        planned_shares: int = 0,
+        entry_minute: int | None = None,
+        short_starved: bool = False,
+        dropped_minute_boundary: bool = False,
+        ofi_vetoed: bool = False,
+        ofi_deferred_s: int = 0,
+        wide_iex_recovered: bool = False,
+    ) -> LegExecutionResult:
+        return LegExecutionResult(
+            admitted=False,
+            filled=False,
+            rejection_reason=reason,
+            decision_time_s=decision_time_s,
+            entry_limit_price_micros=entry_limit_price_micros,
+            planned_shares=planned_shares,
+            fill_price_micros=None,
+            fill_time_s=None,
+            entry_minute=decision_time_s // 60 if entry_minute is None else entry_minute,
+            short_starved=short_starved,
+            dropped_minute_boundary=dropped_minute_boundary,
+            ofi_vetoed=ofi_vetoed,
+            ofi_deferred_s=ofi_deferred_s,
+            wide_iex_recovered=wide_iex_recovered,
+        )
 
     if config.collar_mode == "theoretical":
         exec_m = decision_minute + 1
+        req_shares = usd_to_micros(order.notional_usd) // orig_bar_close_m
+        if req_shares <= 0:
+            return _reject(
+                "ZERO_SHARES", decision_time_s=t0_s, entry_limit_price_micros=orig_bar_close_m, entry_minute=exec_m
+            )
+        planned_shares = _check_v56_headroom(
+            open_positions,
+            symbol=sym,
+            side=side,
+            entry_price=orig_bar_close_m / MICROS,
+            stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
+            requested_shares=req_shares,
+            equity_usd=equity_usd,
+        )
+        if planned_shares <= 0:
+            return _reject(
+                "PORTFOLIO_HEADROOM_CAP",
+                decision_time_s=t0_s,
+                entry_limit_price_micros=orig_bar_close_m,
+                entry_minute=exec_m,
+            )
         exec_bar = session.bars.get(sym, {}).get(exec_m)
         fill_px = usd_to_micros(exec_bar.open) if exec_bar is not None else orig_bar_close_m
-        return True, True, None, fill_px, exec_m, False, False, False, 0, False
+        return LegExecutionResult(
+            admitted=True,
+            filled=True,
+            rejection_reason=None,
+            decision_time_s=t0_s,
+            entry_limit_price_micros=orig_bar_close_m,
+            planned_shares=planned_shares,
+            fill_price_micros=fill_px,
+            fill_time_s=exec_m * 60,
+            entry_minute=exec_m,
+            short_starved=False,
+            dropped_minute_boundary=False,
+            ofi_vetoed=False,
+            ofi_deferred_s=0,
+            wide_iex_recovered=False,
+        )
 
-    t0_s = (decision_minute + 1) * 60
     t_arr_s = t0_s + arrival_offset_s
     # Strict single-minute window in live v58 drops any leg arriving after t0_s + 59s.
     # Grace window allows continuation anchored to the originating decision minute.
     max_allowed_s = t0_s + 59 if config.grace_minutes == 0 else t0_s + (config.grace_minutes + 1) * 60 - 1
     if t_arr_s > max_allowed_s:
-        return False, False, "DROPPED_MINUTE_BOUNDARY", None, decision_minute + 1, False, True, False, 0, False
+        return _reject(
+            "DROPPED_MINUTE_BOUNDARY",
+            decision_time_s=t_arr_s,
+            entry_minute=decision_minute + 1,
+            dropped_minute_boundary=True,
+        )
 
     ofi_deferred_s = 0
     if has_5s_quotes:
@@ -2372,7 +2474,7 @@ def _evaluate_leg_execution(
             )
             if not dec.admitted:
                 if config.ofi_mode == "veto":
-                    return False, False, "HFT_OFI_UNANIMOUS_ADVERSE", None, t_arr_s // 60, False, False, True, 0, False
+                    return _reject("HFT_OFI_UNANIMOUS_ADVERSE", decision_time_s=t_arr_s, ofi_vetoed=True)
                 # Defer in 5s steps up to 15s (bounded by grace window)
                 admitted_after_defer = False
                 for extra in (5, 10, 15):
@@ -2392,16 +2494,24 @@ def _evaluate_leg_execution(
                         admitted_after_defer = True
                         break
                 if not admitted_after_defer:
-                    return False, False, "HFT_OFI_DEFER_EXHAUSTED", None, t_arr_s // 60, False, False, True, 15, False
+                    return _reject(
+                        "HFT_OFI_DEFER_EXHAUSTED",
+                        decision_time_s=t_arr_s,
+                        ofi_vetoed=True,
+                        ofi_deferred_s=15,
+                    )
 
-        q_now = _latest_quote_at(q_map, t_arr_s - 5, 30)
-        q_next = _quote_at_or_after(q_map, t_arr_s, 10) or q_now
-        t_now = _latest_trade_at(t_map, t_arr_s - 5, 30)
-        if q_now is None or q_next is None:
-            return False, False, "MISSING_IEX_QUOTE", None, t_arr_s // 60, False, False, False, ofi_deferred_s, False
+        t_submit_s = t_arr_s
+        # Strictly causal completed 5s snapshots: bucket_start_s + 5 <= t_submit_s (and <= t0_s for origin).
+        q_orig = _latest_quote_at(q_map, t0_s - 5, 30)
+        t_orig = _latest_trade_at(t_map, t0_s - 5, 30)
+        q_now = _latest_quote_at(q_map, t_submit_s - 5, 30)
+        t_now = _latest_trade_at(t_map, t_submit_s - 5, 30)
+        if q_now is None:
+            return _reject("MISSING_IEX_QUOTE", decision_time_s=t_submit_s, ofi_deferred_s=ofi_deferred_s)
 
-        quote_age_ms = max(0, (t_arr_s - (q_now.bucket_start_s + 5)) * 1000)
-        trade_age_ms = max(0, (t_arr_s - (t_now.bucket_start_s + 5)) * 1000) if t_now is not None else None
+        quote_age_ms = (t_submit_s - (q_now.bucket_start_s + 5)) * 1000
+        trade_age_ms = (t_submit_s - (t_now.bucket_start_s + 5)) * 1000 if t_now is not None else None
         bid_sz_raw = q_now.avg_bid_size if config.use_avg_bid_sz else q_now.last_bid_size
         disp_bid_shares = max(0, round(bid_sz_raw))
         disp_ask_shares = max(0, round(q_now.avg_ask_size if config.use_avg_bid_sz else q_now.last_ask_size))
@@ -2415,7 +2525,7 @@ def _evaluate_leg_execution(
             and quote_age_ms <= 10_000
         )
 
-        # Estimate planned shares for short liquidity gate using bar-close reference.
+        # Build protective bracket anchored to originating decision bar close.
         est_limit_bps = 5 if config.collar_mode in ("v58_bar5_drift5", "v57_trade5") else 10
         est_bracket = plan_xenon_protective_bracket(
             side=side,
@@ -2426,45 +2536,72 @@ def _evaluate_leg_execution(
             safety_take_profit_bps=DEFAULT_XENON_POLICY.safety_take_profit_bps,
         )
         if est_bracket is None or est_bracket.safety_take_profit_price_micros is None:
-            return False, False, "INVALID_BRACKET", None, t_arr_s // 60, False, False, False, ofi_deferred_s, False
-        planned_shares = usd_to_micros(order.notional_usd) // est_bracket.entry_limit_price_micros
-        if planned_shares <= 0:
-            return False, False, "ZERO_SHARES", None, t_arr_s // 60, False, False, False, ofi_deferred_s, False
+            return _reject("INVALID_BRACKET", decision_time_s=t_submit_s, ofi_deferred_s=ofi_deferred_s)
 
-        # Lever 1: Short Liquidity Gate (v58 legacy 90% vs v57 ShortLiquidityGatePolicyV2).
-        if side == "SHORT":
+        def _check_short_liquidity(limit_px_m: int, shares: int) -> tuple[bool, str | None]:
+            if side != "SHORT":
+                return True, None
             if config.short_gate == "v58_legacy_90":
-                ok_short, rej_short = evaluate_short_displayed_bid_depth_gate(
+                return evaluate_short_displayed_bid_depth_gate(
                     side="SHORT",
-                    planned_shares=planned_shares,
+                    planned_shares=shares,
                     displayed_bid_shares=disp_bid_shares,
                     minimum_coverage_bps=9_000,
                 )
-                if not ok_short:
-                    return False, False, rej_short, None, t_arr_s // 60, True, False, False, ofi_deferred_s, False
-            else:
-                ok_short, _, rejs = evaluate_short_liquidity_gate_v2(
-                    symbol=sym,
-                    side="SHORT",
-                    planned_shares=planned_shares,
-                    planned_notional_micros=planned_shares * est_bracket.entry_limit_price_micros,
-                    prior_1m_volume_shares=prior_1m_vol,
-                    displayed_bid_shares=disp_bid_shares,
-                    fresh_trade_price_micros=t_now.close_micros if t_now is not None else None,
-                    fresh_trade_age_ms=trade_age_ms,
-                    bar_close_micros=orig_bar_close_m,
-                    tight_fresh_quote_confirmed=tight_fresh_quote,
-                )
-                if not ok_short:
-                    reason = rejs[0] if rejs else "SHORT_LIQ_V2_REJECT"
-                    return False, False, reason, None, t_arr_s // 60, True, False, False, ofi_deferred_s, False
+            ok_s, _, rejs = evaluate_short_liquidity_gate_v2(
+                symbol=sym,
+                side="SHORT",
+                planned_shares=shares,
+                planned_notional_micros=shares * limit_px_m,
+                prior_1m_volume_shares=prior_1m_vol,
+                displayed_bid_shares=disp_bid_shares,
+                fresh_trade_price_micros=t_now.close_micros if t_now is not None else None,
+                fresh_trade_age_ms=trade_age_ms,
+                bar_close_micros=orig_bar_close_m,
+                tight_fresh_quote_confirmed=tight_fresh_quote,
+            )
+            return ok_s, (None if ok_s else (rejs[0] if rejs else "SHORT_LIQ_V2_REJECT"))
 
-        # Lever 2: Entry Collar & Price Anchor.
+        # Lever 2: Entry Collar, Price Anchor, Decision-Time Sizing & Causal Drift Gate.
         wide_recovered = False
         if config.collar_mode in ("v58_bar5_drift5", "bar10_drift10"):
             slip_bps = 5 if config.collar_mode == "v58_bar5_drift5" else 10
             drift_bps = slip_bps
-            # Check wide-IEX admission using v52 (for v58) or v57 (for bar10_drift10)
+            limit_micros = est_bracket.entry_limit_price_micros
+            req_shares = usd_to_micros(order.notional_usd) // limit_micros
+            if req_shares <= 0:
+                return _reject(
+                    "ZERO_SHARES",
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
+            planned_shares = _check_v56_headroom(
+                open_positions,
+                symbol=sym,
+                side=side,
+                entry_price=limit_micros / MICROS,
+                stop_limit_price=est_bracket.stop_limit_price_micros / MICROS,
+                requested_shares=req_shares,
+                equity_usd=equity_usd,
+            )
+            if planned_shares <= 0:
+                return _reject(
+                    "PORTFOLIO_HEADROOM_CAP",
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
+            ok_short, rej_short = _check_short_liquidity(limit_micros, planned_shares)
+            if not ok_short:
+                return _reject(
+                    rej_short,
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    planned_shares=planned_shares,
+                    short_starved=True,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
             ta_pol = TradeAnchoredEntryPolicyV2(
                 maximum_trade_age_ms=10_000 if config.collar_mode == "v58_bar5_drift5" else 30_000,
                 maximum_entry_limit_offset_bps=slip_bps,
@@ -2482,7 +2619,7 @@ def _evaluate_leg_execution(
                 ask_micros=q_now.last_ask_micros,
                 bid_size=disp_bid_shares,
                 ask_size=disp_ask_shares,
-                quote_age_ms=min(quote_age_ms, 10_000),
+                quote_age_ms=quote_age_ms,
                 fresh_trade_price_micros=t_now.close_micros if t_now is not None else None,
                 fresh_trade_age_ms=trade_age_ms,
                 bar_close_micros=orig_bar_close_m,
@@ -2495,37 +2632,31 @@ def _evaluate_leg_execution(
                 policy=ta_pol,
             )
             if not ta.admitted:
-                return (
-                    False,
-                    False,
+                return _reject(
                     ta.rejection_reason,
-                    None,
-                    t_arr_s // 60,
-                    False,
-                    False,
-                    False,
-                    ofi_deferred_s,
-                    False,
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    planned_shares=planned_shares,
+                    ofi_deferred_s=ofi_deferred_s,
                 )
             wide_recovered = ta.recovered_from_wide_iex
-            # Exact runtime.ts:1062-1070 quote-drift rejection on single-venue IEX BBO
-            orig_q = q_now.last_bid_micros if side == "SHORT" else q_now.last_ask_micros
-            curr_q = q_next.last_bid_micros if side == "SHORT" else q_next.last_ask_micros
+            # Causal quote-drift check: origin quote (<= t0_s) vs current quote (<= t_submit_s).
+            orig_q = (
+                (q_orig.last_bid_micros if side == "SHORT" else q_orig.last_ask_micros)
+                if (q_orig is not None and q_now.bucket_start_s >= q_orig.bucket_start_s)
+                else orig_bar_close_m
+            )
+            curr_q = q_now.last_bid_micros if side == "SHORT" else q_now.last_ask_micros
             adverse = (orig_q - curr_q) if side == "SHORT" else (curr_q - orig_q)
             if adverse * BPS > orig_q * drift_bps:
-                return (
-                    False,
-                    False,
+                return _reject(
                     "XENON_ENTRY_QUOTE_DRIFT",
-                    None,
-                    t_arr_s // 60,
-                    False,
-                    False,
-                    False,
-                    ofi_deferred_s,
-                    False,
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    planned_shares=planned_shares,
+                    ofi_deferred_s=ofi_deferred_s,
                 )
-            limit_micros = est_bracket.entry_limit_price_micros
+            anti_chase_ref = t_now.close_micros if t_now is not None else curr_q
         else:
             offset_bps = 5 if config.collar_mode == "v57_trade5" else 10
             ta_pol = TradeAnchoredEntryPolicyV2(maximum_entry_limit_offset_bps=offset_bps)
@@ -2536,7 +2667,7 @@ def _evaluate_leg_execution(
                 ask_micros=q_now.last_ask_micros,
                 bid_size=disp_bid_shares,
                 ask_size=disp_ask_shares,
-                quote_age_ms=min(quote_age_ms, 10_000),
+                quote_age_ms=quote_age_ms,
                 fresh_trade_price_micros=t_now.close_micros if t_now is not None else None,
                 fresh_trade_age_ms=trade_age_ms,
                 bar_close_micros=orig_bar_close_m,
@@ -2549,89 +2680,124 @@ def _evaluate_leg_execution(
                 policy=ta_pol,
             )
             if not ta.admitted or ta.entry_limit_price_micros is None:
-                return (
-                    False,
-                    False,
+                return _reject(
                     ta.rejection_reason,
-                    None,
-                    t_arr_s // 60,
-                    False,
-                    False,
-                    False,
-                    ofi_deferred_s,
-                    False,
+                    decision_time_s=t_submit_s,
+                    ofi_deferred_s=ofi_deferred_s,
                 )
             wide_recovered = ta.recovered_from_wide_iex
             limit_micros = ta.entry_limit_price_micros
-            # Fresh-trade anchored drift check (no flickering IEX stub quote rejection)
-            t_next = _latest_trade_at(t_map, t_arr_s + 5, 15)
-            if t_now is not None and t_next is not None and t_next.bucket_start_s >= t_now.bucket_start_s:
-                adv_t = (
-                    (t_now.close_micros - t_next.close_micros)
-                    if side == "SHORT"
-                    else (t_next.close_micros - t_now.close_micros)
+            # Causal trade-anchored drift check: origin trade (<= t0_s) vs current trade (<= t_submit_s).
+            if t_now is not None:
+                orig_t = (
+                    t_orig.close_micros
+                    if (t_orig is not None and t_now.bucket_start_s >= t_orig.bucket_start_s)
+                    else orig_bar_close_m
                 )
-                if adv_t * BPS > t_now.close_micros * offset_bps:
-                    return (
-                        False,
-                        False,
+                adv_t = (orig_t - t_now.close_micros) if side == "SHORT" else (t_now.close_micros - orig_t)
+                if adv_t * BPS > orig_t * offset_bps:
+                    return _reject(
                         "TRADE_ANCHORED_DRIFT",
-                        None,
-                        t_arr_s // 60,
-                        False,
-                        False,
-                        False,
-                        ofi_deferred_s,
-                        False,
+                        decision_time_s=t_submit_s,
+                        entry_limit_price_micros=limit_micros,
+                        ofi_deferred_s=ofi_deferred_s,
                     )
+            else:
+                orig_q = (
+                    (q_orig.last_bid_micros if side == "SHORT" else q_orig.last_ask_micros)
+                    if (q_orig is not None and q_now.bucket_start_s >= q_orig.bucket_start_s)
+                    else orig_bar_close_m
+                )
+                curr_q = q_now.last_bid_micros if side == "SHORT" else q_now.last_ask_micros
+                adverse = (orig_q - curr_q) if side == "SHORT" else (curr_q - orig_q)
+                if adverse * BPS > orig_q * offset_bps:
+                    return _reject(
+                        "XENON_ENTRY_QUOTE_DRIFT",
+                        decision_time_s=t_submit_s,
+                        entry_limit_price_micros=limit_micros,
+                        ofi_deferred_s=ofi_deferred_s,
+                    )
+            anti_chase_ref = (
+                ta.anchor_price_micros
+                if ta.anchor_price_micros is not None
+                else (
+                    t_now.close_micros
+                    if t_now is not None
+                    else (q_now.last_bid_micros if side == "SHORT" else q_now.last_ask_micros)
+                )
+            )
+            req_shares = usd_to_micros(order.notional_usd) // limit_micros
+            if req_shares <= 0:
+                return _reject(
+                    "ZERO_SHARES",
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
+            planned_shares = _check_v56_headroom(
+                open_positions,
+                symbol=sym,
+                side=side,
+                entry_price=limit_micros / MICROS,
+                stop_limit_price=est_bracket.stop_limit_price_micros / MICROS,
+                requested_shares=req_shares,
+                equity_usd=equity_usd,
+            )
+            if planned_shares <= 0:
+                return _reject(
+                    "PORTFOLIO_HEADROOM_CAP",
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
+            ok_short, rej_short = _check_short_liquidity(limit_micros, planned_shares)
+            if not ok_short:
+                return _reject(
+                    rej_short,
+                    decision_time_s=t_submit_s,
+                    entry_limit_price_micros=limit_micros,
+                    planned_shares=planned_shares,
+                    short_starved=True,
+                    ofi_deferred_s=ofi_deferred_s,
+                )
 
         # Grace continuation anti-chase guard (applies when arriving after originating minute)
-        if (
-            t_arr_s >= t0_s + 60
-            and t_now is not None
-            and abs(t_now.close_micros - orig_bar_close_m) * BPS > orig_bar_close_m * 25
-        ):
-            return (
-                False,
-                False,
+        if t_submit_s >= t0_s + 60 and abs(anti_chase_ref - orig_bar_close_m) * BPS > orig_bar_close_m * 25:
+            return _reject(
                 "GRACE_ANTI_CHASE_DRIFT_25BP",
-                None,
-                t_arr_s // 60,
-                False,
-                False,
-                False,
-                ofi_deferred_s,
-                False,
+                decision_time_s=t_submit_s,
+                entry_limit_price_micros=limit_micros,
+                planned_shares=planned_shares,
+                ofi_deferred_s=ofi_deferred_s,
             )
 
-        filled, fill_px = _simulate_limit_fill_5s(
-            t_map, side=side, submit_s=t_arr_s, limit_micros=limit_micros, horizon_s=15
+        filled, fill_px, fill_s = _simulate_limit_fill_5s(
+            t_map, side=side, submit_s=t_submit_s, limit_micros=limit_micros, horizon_s=15
         )
-        entry_m = t_arr_s // 60
-        return (
-            True,
-            filled,
-            None if filled else "LIMIT_NOT_TOUCHED_15S",
-            fill_px,
-            entry_m,
-            False,
-            False,
-            False,
-            ofi_deferred_s,
-            wide_recovered,
+        entry_m = (fill_s // 60) if (filled and fill_s is not None) else (t_submit_s // 60)
+        return LegExecutionResult(
+            admitted=True,
+            filled=filled,
+            rejection_reason=None if filled else "LIMIT_NOT_TOUCHED_15S",
+            decision_time_s=t_submit_s,
+            entry_limit_price_micros=limit_micros,
+            planned_shares=planned_shares,
+            fill_price_micros=fill_px,
+            fill_time_s=fill_s,
+            entry_minute=entry_m,
+            short_starved=False,
+            dropped_minute_boundary=False,
+            ofi_vetoed=False,
+            ofi_deferred_s=ofi_deferred_s,
+            wide_iex_recovered=wide_recovered,
         )
 
     # 1m-bar fallback (for 83d IEX 1m and 709d 3-year SIP 1m structural panels)
     entry_m = t_arr_s // 60
-    exec_bar = session.bars.get(sym, {}).get(entry_m)
-    if exec_bar is None:
-        return False, False, "MISSING_EXEC_BAR", None, entry_m, False, False, False, 0, False
+    prev_bar = session.bars.get(sym, {}).get(max(decision_minute, entry_m - 1))
+    prev_close_m = usd_to_micros(prev_bar.close) if prev_bar is not None else orig_bar_close_m
     offset_bps = 5 if config.collar_mode in ("v58_bar5_drift5", "v57_trade5") else 10
-    if config.collar_mode in ("v58_bar5_drift5", "bar10_drift10"):
-        ref_m = orig_bar_close_m
-    else:
-        prev_bar = session.bars.get(sym, {}).get(max(decision_minute, entry_m - 1))
-        ref_m = usd_to_micros(prev_bar.close) if prev_bar is not None else orig_bar_close_m
+    ref_m = orig_bar_close_m if config.collar_mode in ("v58_bar5_drift5", "bar10_drift10") else prev_close_m
     bracket = plan_xenon_protective_bracket(
         side=side,
         ref_price_micros=ref_m,
@@ -2641,12 +2807,72 @@ def _evaluate_leg_execution(
         safety_take_profit_bps=DEFAULT_XENON_POLICY.safety_take_profit_bps,
     )
     if bracket is None:
-        return False, False, "INVALID_BRACKET", None, entry_m, False, False, False, 0, False
-    # Anti-chase guard on grace continuation
-    if t_arr_s >= t0_s + 60 and abs(usd_to_micros(exec_bar.open) - orig_bar_close_m) * BPS > orig_bar_close_m * 25:
-        return False, False, "GRACE_ANTI_CHASE_DRIFT_25BP", None, entry_m, False, False, False, 0, False
-    filled, fill_px = _simulate_limit_fill_1m(exec_bar, side=side, limit_micros=bracket.entry_limit_price_micros)
-    return True, filled, (None if filled else "LIMIT_NOT_TOUCHED_1M"), fill_px, entry_m, False, False, False, 0, False
+        return _reject("INVALID_BRACKET", decision_time_s=t_arr_s, entry_minute=entry_m)
+    limit_micros = bracket.entry_limit_price_micros
+    # Causal anti-chase guard on grace continuation using strictly completed prior bar close.
+    if t_arr_s >= t0_s + 60 and abs(prev_close_m - orig_bar_close_m) * BPS > orig_bar_close_m * 25:
+        return _reject(
+            "GRACE_ANTI_CHASE_DRIFT_25BP",
+            decision_time_s=t_arr_s,
+            entry_limit_price_micros=limit_micros,
+            entry_minute=entry_m,
+        )
+    req_shares = usd_to_micros(order.notional_usd) // limit_micros
+    if req_shares <= 0:
+        return _reject(
+            "ZERO_SHARES", decision_time_s=t_arr_s, entry_limit_price_micros=limit_micros, entry_minute=entry_m
+        )
+    planned_shares = _check_v56_headroom(
+        open_positions,
+        symbol=sym,
+        side=side,
+        entry_price=limit_micros / MICROS,
+        stop_limit_price=bracket.stop_limit_price_micros / MICROS,
+        requested_shares=req_shares,
+        equity_usd=equity_usd,
+    )
+    if planned_shares <= 0:
+        return _reject(
+            "PORTFOLIO_HEADROOM_CAP",
+            decision_time_s=t_arr_s,
+            entry_limit_price_micros=limit_micros,
+            entry_minute=entry_m,
+        )
+    exec_bar = session.bars.get(sym, {}).get(entry_m)
+    if exec_bar is None:
+        return LegExecutionResult(
+            admitted=True,
+            filled=False,
+            rejection_reason="MISSING_EXEC_BAR",
+            decision_time_s=t_arr_s,
+            entry_limit_price_micros=limit_micros,
+            planned_shares=planned_shares,
+            fill_price_micros=None,
+            fill_time_s=None,
+            entry_minute=entry_m,
+            short_starved=False,
+            dropped_minute_boundary=False,
+            ofi_vetoed=False,
+            ofi_deferred_s=0,
+            wide_iex_recovered=False,
+        )
+    filled, fill_px = _simulate_limit_fill_1m(exec_bar, side=side, limit_micros=limit_micros)
+    return LegExecutionResult(
+        admitted=True,
+        filled=filled,
+        rejection_reason=None if filled else "LIMIT_NOT_TOUCHED_1M",
+        decision_time_s=t_arr_s,
+        entry_limit_price_micros=limit_micros,
+        planned_shares=planned_shares,
+        fill_price_micros=fill_px,
+        fill_time_s=entry_m * 60 if filled else None,
+        entry_minute=entry_m,
+        short_starved=False,
+        dropped_minute_boundary=False,
+        ofi_vetoed=False,
+        ofi_deferred_s=0,
+        wide_iex_recovered=False,
+    )
 
 
 def run_xenon_replay(
@@ -2742,10 +2968,13 @@ def run_xenon_replay(
             filled_shorts = 0
             dropped_trailing = 0
             has_5s = use_5s_quotes and bool(_sess.quotes_5s)
+            pending_basket_legs: list[_PendingBasketLeg] = []
+            basket_filled_positions: list[XenonOpenPos] = []
 
             for leg_idx, order in enumerate(enters):
                 assert order.side is not None and order.bracket is not None
                 arr_offset_s = 1 + leg_idx * config.leg_latency_s
+                at_s = (m + 1) * 60 + arr_offset_s
                 # Compute theoretical full-fill reference PnL for missed-winner attribution.
                 theo_exec_m = m + 1
                 theo_bar = _sess.bars.get(order.symbol, {}).get(theo_exec_m)
@@ -2778,25 +3007,28 @@ def run_xenon_replay(
                     for bps in COST_STRESS_TIERS_BPS
                 }
 
-                (
-                    admitted,
-                    filled,
-                    rej_reason,
-                    fill_px_m,
-                    entry_m,
-                    short_starved,
-                    dropped_mb,
-                    ofi_vetoed,
-                    ofi_deferred_s,
-                    wide_rec,
-                ) = _evaluate_leg_execution(
+                causal_open = _causal_open_positions_at(_open_positions, pending_basket_legs, at_s)
+                leg = _evaluate_leg_execution(
                     _sess,
                     order,
                     decision_minute=m,
                     arrival_offset_s=arr_offset_s,
                     config=config,
                     has_5s_quotes=has_5s,
+                    open_positions=causal_open,
+                    equity_usd=DEFAULT_EQUITY_USD,
                 )
+                admitted = leg.admitted
+                filled = leg.filled
+                rej_reason = leg.rejection_reason
+                fill_px_m = leg.fill_price_micros
+                entry_m = leg.entry_minute
+                short_starved = leg.short_starved
+                dropped_mb = leg.dropped_minute_boundary
+                ofi_vetoed = leg.ofi_vetoed
+                ofi_deferred_s = leg.ofi_deferred_s
+                wide_rec = leg.wide_iex_recovered
+
                 if dropped_mb:
                     dropped_trailing += 1
 
@@ -2805,116 +3037,116 @@ def run_xenon_replay(
                 exit_px_usd: float | None = None
                 exit_reason: str | None = None
                 slip_bps: float | None = None
-                planned_shares = int(order.notional_usd // max(order.ref_price, 1e-6))
+                planned_shares = (
+                    leg.planned_shares
+                    if leg.planned_shares > 0
+                    else int(order.notional_usd // max(order.ref_price, 1e-6))
+                )
 
-                if admitted and filled and fill_px_m is not None:
-                    fill_px_usd = fill_px_m / MICROS
-                    allowed_shares = _check_v56_headroom(
-                        _open_positions,
-                        symbol=order.symbol,
-                        side=order.side,
-                        entry_price=fill_px_usd,
-                        stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
-                        requested_shares=max(0, int(order.notional_usd // max(fill_px_usd, 1e-6))),
-                        equity_usd=DEFAULT_EQUITY_USD,
+                if admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
+                    expire_s = (
+                        leg.decision_time_s + 15
+                        if has_5s and config.collar_mode != "theoretical"
+                        else (entry_m + 1) * 60
                     )
-                    if allowed_shares <= 0:
-                        filled = False
-                        rej_reason = "PORTFOLIO_HEADROOM_CAP"
-                        fill_px_usd = None
-                    else:
-                        planned_shares = allowed_shares
-                        direction = 1 if order.side == "LONG" else -1
-                        slip_bps = direction * (fill_px_usd / order.ref_price - 1.0) * 1e4
-                        if order.side == "LONG":
-                            filled_longs += 1
-                        else:
-                            filled_shorts += 1
-                        exit_override = policy.p2_mid_exit_minute if m == policy.p2_mid_entry_minute else None
-                        exit_px_usd, exit_reason, ex_m = _simulate_position_exit(
-                            _sess,
+                    pending_basket_legs.append(
+                        _PendingBasketLeg(
                             symbol=order.symbol,
                             side=order.side,
-                            entry_minute=entry_m,
-                            entry_price=fill_px_usd,
-                            stop_price=order.bracket.stop_price_micros / MICROS,
-                            stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
-                            safety_tp_price=(
-                                order.bracket.safety_take_profit_price_micros / MICROS
-                                if order.bracket.safety_take_profit_price_micros is not None
-                                else None
-                            ),
-                            max_hold_minutes=order.max_hold_minutes,
-                            exit_override_minute=exit_override,
+                            planned_shares=leg.planned_shares,
+                            limit_price_usd=leg.entry_limit_price_micros / MICROS,
+                            filled=filled,
+                            fill_price_usd=(fill_px_m / MICROS) if (filled and fill_px_m is not None) else None,
+                            fill_time_s=leg.fill_time_s if filled else None,
+                            expire_s=expire_s,
                         )
-                        stop_px_usd = order.bracket.stop_price_micros / MICROS
-                        stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
-                        stop_gap_bps = 0.0
-                        if exit_reason == "STOP_LIMIT" and stop_px_usd > 0.0:
-                            adv_gap = (
-                                (stop_px_usd - exit_px_usd) if order.side == "LONG" else (exit_px_usd - stop_px_usd)
-                            )
-                            stop_gap_bps = max(0.0, adv_gap / stop_px_usd * 10_000.0)
-                        iv_idx = len(filled_intervals)
-                        filled_intervals.append(
-                            FilledTradeInterval(
-                                date=_sess.date,
-                                symbol=order.symbol,
+                    )
+
+                if admitted and filled and fill_px_m is not None and leg.planned_shares > 0:
+                    fill_px_usd = fill_px_m / MICROS
+                    planned_shares = leg.planned_shares
+                    direction = 1 if order.side == "LONG" else -1
+                    slip_bps = direction * (fill_px_usd / order.ref_price - 1.0) * 1e4
+                    if order.side == "LONG":
+                        filled_longs += 1
+                    else:
+                        filled_shorts += 1
+                    exit_override = policy.p2_mid_exit_minute if m == policy.p2_mid_entry_minute else None
+                    exit_px_usd, exit_reason, ex_m = _simulate_position_exit(
+                        _sess,
+                        symbol=order.symbol,
+                        side=order.side,
+                        entry_minute=entry_m,
+                        entry_price=fill_px_usd,
+                        stop_price=order.bracket.stop_price_micros / MICROS,
+                        stop_limit_price=order.bracket.stop_limit_price_micros / MICROS,
+                        safety_tp_price=(
+                            order.bracket.safety_take_profit_price_micros / MICROS
+                            if order.bracket.safety_take_profit_price_micros is not None
+                            else None
+                        ),
+                        max_hold_minutes=order.max_hold_minutes,
+                        exit_override_minute=exit_override,
+                    )
+                    stop_px_usd = order.bracket.stop_price_micros / MICROS
+                    stop_lim_usd = order.bracket.stop_limit_price_micros / MICROS
+                    stop_gap_bps = 0.0
+                    if exit_reason == "STOP_LIMIT" and stop_px_usd > 0.0:
+                        adv_gap = (stop_px_usd - exit_px_usd) if order.side == "LONG" else (exit_px_usd - stop_px_usd)
+                        stop_gap_bps = max(0.0, adv_gap / stop_px_usd * 10_000.0)
+                    iv_idx = len(filled_intervals)
+                    filled_intervals.append(
+                        FilledTradeInterval(
+                            date=_sess.date,
+                            symbol=order.symbol,
+                            side=order.side,
+                            shares=planned_shares,
+                            entry_price=fill_px_usd,
+                            exit_price=exit_px_usd,
+                            stop_price=stop_px_usd,
+                            stop_limit_price=stop_lim_usd,
+                            entry_minute=entry_m,
+                            exit_minute=ex_m,
+                            exit_reason=exit_reason,
+                            stop_gap_bps=stop_gap_bps,
+                            notional_usd=planned_shares * fill_px_usd,
+                        )
+                    )
+                    basket_filled_positions.append(XenonOpenPos(order.symbol, order.side, planned_shares, fill_px_usd))
+                    # Defer PnL settlement if m=29 F3_W1B_DROP can exit this position
+                    if m == 1 and not planner.f1_fired:
+                        _pos_interval_idx[order.symbol] = iv_idx
+                        # Save real exit result by overwriting at EOD if not dropped at m=29
+                        _pos_exit_info[order.symbol] = (
+                            ex_m,
+                            fill_px_usd,
+                            order.side,
+                            planned_shares,
+                            exit_px_usd,
+                        )
+                    else:
+                        for bps in COST_STRESS_TIERS_BPS:
+                            pnl = _compute_net_pnl(
                                 side=order.side,
                                 shares=planned_shares,
                                 entry_price=fill_px_usd,
                                 exit_price=exit_px_usd,
-                                stop_price=stop_px_usd,
-                                stop_limit_price=stop_lim_usd,
-                                entry_minute=entry_m,
-                                exit_minute=ex_m,
-                                exit_reason=exit_reason,
-                                stop_gap_bps=stop_gap_bps,
-                                notional_usd=planned_shares * fill_px_usd,
+                                cost_bps_per_side=bps,
+                                session_date=_sess.date,
                             )
-                        )
-                        # Defer PnL settlement if m=29 F3_W1B_DROP can exit this position
-                        if m == 1 and not planner.f1_fired:
-                            _open_positions.append(XenonOpenPos(order.symbol, order.side, planned_shares, fill_px_usd))
-                            _pos_interval_idx[order.symbol] = iv_idx
-                            _pos_exit_info[order.symbol] = (
-                                entry_m,
-                                fill_px_usd,
-                                order.side,
-                                planned_shares,
-                                exit_px_usd,
-                            )
-                            # Save real exit result by overwriting at EOD if not dropped at m=29
-                            _pos_exit_info[order.symbol] = (
-                                ex_m,
-                                fill_px_usd,
-                                order.side,
-                                planned_shares,
-                                exit_px_usd,
-                            )
-                        else:
-                            for bps in COST_STRESS_TIERS_BPS:
-                                pnl = _compute_net_pnl(
-                                    side=order.side,
-                                    shares=planned_shares,
-                                    entry_price=fill_px_usd,
-                                    exit_price=exit_px_usd,
-                                    cost_bps_per_side=bps,
-                                    session_date=_sess.date,
-                                )
-                                pnl_by_cost[bps] = pnl
-                                _day_pnl[bps] += pnl
+                            pnl_by_cost[bps] = pnl
+                            _day_pnl[bps] += pnl
 
-                        if m == 1 and not planner.f1_fired:
-                            for bps in COST_STRESS_TIERS_BPS:
-                                pnl_by_cost[bps] = _compute_net_pnl(
-                                    side=order.side,
-                                    shares=planned_shares,
-                                    entry_price=fill_px_usd,
-                                    exit_price=exit_px_usd,
-                                    cost_bps_per_side=bps,
-                                    session_date=_sess.date,
-                                )
+                    if m == 1 and not planner.f1_fired:
+                        for bps in COST_STRESS_TIERS_BPS:
+                            pnl_by_cost[bps] = _compute_net_pnl(
+                                side=order.side,
+                                shares=planned_shares,
+                                entry_price=fill_px_usd,
+                                exit_price=exit_px_usd,
+                                cost_bps_per_side=bps,
+                                session_date=_sess.date,
+                            )
 
                 records.append(
                     OrderExecutionRecord(
@@ -2944,6 +3176,7 @@ def run_xenon_replay(
                     )
                 )
 
+            _open_positions.extend(basket_filled_positions)
             # Basket is unhedged if planned both sides (e.g. F1 or F3_W1A) and filled >=1 leg on only one side,
             # or filled fewer legs than planned when planned had >=2 legs with a missing opposite hedge.
             filled_total = filled_longs + filled_shorts
@@ -2976,6 +3209,21 @@ def run_xenon_replay(
 
         # m = 29 (only when F1 did not fire)
         if not planner.f1_fired:
+            # Settle and prune m=1 positions that already exited strictly before m=29.
+            for sym_ex in [s_k for s_k, (ex_m0, *_rest) in pos_exit_info.items() if ex_m0 < 29]:
+                _ex_m0, ent_px, p_side, sh, ex_px = pos_exit_info.pop(sym_ex)
+                pos_interval_idx.pop(sym_ex, None)
+                for bps in COST_STRESS_TIERS_BPS:
+                    day_pnl[bps] += _compute_net_pnl(
+                        side=p_side,
+                        shares=sh,
+                        entry_price=ent_px,
+                        exit_price=ex_px,
+                        cost_bps_per_side=bps,
+                        session_date=sess.date,
+                    )
+                open_positions[:] = [p for p in open_positions if p.symbol != sym_ex]
+
             closes_0_to_29: list[list[float]] = []
             for sym in V52_CANDIDATE_SYMBOLS:
                 if sym in excluded_symbols:

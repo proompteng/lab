@@ -25,7 +25,13 @@ from bayn_research.jev.xenon_execution_parity import (
     TradeAnchoredEntryPolicyV2,
     TradeBucket5s,
     XenonIntradayCorePlanner,
+    XenonOpenPos,
+    XenonPlannedOrder,
     _build_rejection_assessment,
+    _causal_open_positions_at,
+    _evaluate_leg_execution,
+    _PendingBasketLeg,
+    _simulate_limit_fill_5s,
     build_v59_blueprint,
     evaluate_atomic_bundle_gate,
     evaluate_hft_ofi_gate,
@@ -762,3 +768,484 @@ def test_atomic_bundle_tie_break_prefers_tighter_grace_window() -> None:
         ),
     )
     assert winner.name == "BUNDLE_L1_L2T10_L3_G2"
+
+
+def _make_single_order_session(
+    *,
+    symbol: str = "NVDA",
+    ref_price: float = 100.0,
+    side: str = "LONG",
+    quotes_5s: dict[int, QuoteBucket5s],
+    trades_5s: dict[int, TradeBucket5s],
+    bars_override: dict[int, Bar1m] | None = None,
+) -> tuple[SessionData, XenonPlannedOrder]:
+    bars: dict[int, Bar1m] = {
+        m: Bar1m(ref_price, ref_price * 1.001, ref_price * 0.999, ref_price, 50_000.0) for m in range(390)
+    }
+    if bars_override:
+        bars.update(bars_override)
+    sess = SessionData(
+        date="2026-11-20",
+        open_epoch_s=1_760_000_000,
+        total_minutes=390,
+        bars={symbol: bars},
+        quotes_5s={symbol: quotes_5s},
+        trades_5s={symbol: trades_5s},
+        quotes_1s={},
+        trades_1s={},
+    )
+    br = plan_xenon_protective_bracket(
+        side=side,  # type: ignore[arg-type]
+        ref_price_micros=usd_to_micros(ref_price),
+        stop_bps=150,
+        stop_limit_slippage_bps=20,
+        entry_limit_slippage_bps=10,
+        safety_take_profit_bps=1500,
+    )
+    assert br is not None
+    order = XenonPlannedOrder(
+        action="ENTER",
+        symbol=symbol,
+        tag="F1_DIR_SEMI",
+        side=side,  # type: ignore[arg-type]
+        notional_usd=20_000.0,
+        stop_price=br.stop_price_micros / 1_000_000.0,
+        max_hold_minutes=119,
+        ref_price=ref_price,
+        stop_bps=150,
+        bracket=br,
+    )
+    return sess, order
+
+
+def test_regression_future_quote_and_trade_drift_do_not_flip_admission() -> None:
+    """Regression: future q_next / t_arr_s+5 buckets MUST NEVER flip admission at t_arr_s."""
+    # decision_minute=1 => t0_s=120, arrival_offset_s=1 => t_arr_s=121.
+    # Completed buckets at t_arr_s=121 are those with bucket_start_s + 5 <= 121 (i.e. <= 115).
+    # Buckets 120 and 125 are strictly future relative to t_arr_s=121.
+    base_m = 100_000_000
+    for collar_mode in ("v58_bar5_drift5", "bar10_drift10", "v57_trade5", "v57_trade10"):
+        for side in ("LONG", "SHORT"):
+            shock_mult = 1.05 if side == "LONG" else 0.95
+            q_clean = {
+                115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50),
+                120: QuoteBucket5s(120, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50),
+                125: QuoteBucket5s(125, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50),
+            }
+            q_shock = {
+                115: q_clean[115],
+                120: QuoteBucket5s(
+                    120,
+                    int(base_m * shock_mult) - 10_000,
+                    int(base_m * shock_mult) + 10_000,
+                    1,
+                    1,
+                    1.0,
+                    1.0,
+                    500.0,
+                    -999_999,
+                ),
+                125: QuoteBucket5s(
+                    125,
+                    int(base_m * shock_mult) - 10_000,
+                    int(base_m * shock_mult) + 10_000,
+                    1,
+                    1,
+                    1.0,
+                    1.0,
+                    500.0,
+                    -999_999,
+                ),
+            }
+            t_clean = {
+                115: TradeBucket5s(115, 5, base_m, base_m + 5_000, base_m - 5_000, base_m, 500, base_m, 250, 250),
+                120: TradeBucket5s(120, 5, base_m, base_m + 5_000, base_m - 5_000, base_m, 500, base_m, 250, 250),
+                125: TradeBucket5s(125, 5, base_m, base_m + 5_000, base_m - 5_000, base_m, 500, base_m, 250, 250),
+            }
+            shock_px = int(base_m * shock_mult)
+            t_shock = {
+                115: t_clean[115],
+                120: TradeBucket5s(120, 5, shock_px, shock_px, shock_px, shock_px, 500, shock_px, 0, 500),
+                125: TradeBucket5s(125, 5, shock_px, shock_px, shock_px, shock_px, 500, shock_px, 0, 500),
+            }
+            sess_c, order = _make_single_order_session(side=side, quotes_5s=q_clean, trades_5s=t_clean)
+            sess_s, _ = _make_single_order_session(side=side, quotes_5s=q_shock, trades_5s=t_shock)
+            cfg = ExecConfig(
+                name=f"REG_{collar_mode}_{side}",
+                short_gate="v57_liq_v2",
+                collar_mode=collar_mode,  # type: ignore[arg-type]
+                grace_minutes=2,
+            )
+            r_c = _evaluate_leg_execution(
+                sess_c, order, decision_minute=1, arrival_offset_s=1, config=cfg, has_5s_quotes=True
+            )
+            r_s = _evaluate_leg_execution(
+                sess_s, order, decision_minute=1, arrival_offset_s=1, config=cfg, has_5s_quotes=True
+            )
+            assert r_c.admitted is True, f"{collar_mode}/{side}: {r_c}"
+            assert r_s.admitted == r_c.admitted
+            assert r_s.rejection_reason is None if r_s.filled else r_s.rejection_reason == "LIMIT_NOT_TOUCHED_15S"
+            assert r_s.entry_limit_price_micros == r_c.entry_limit_price_micros
+            assert r_s.planned_shares == r_c.planned_shares
+
+
+def test_future_bucket_perturbation_zero_flips_all_modes_and_callers() -> None:
+    """Perturbing all buckets with bucket_start_s + 5 > decision_time_s produces zero admission/price/size diffs."""
+    sessions = _make_synthetic_sessions(n_days=26, bid_size=1_000, ask_size=1_000, include_5s=True)
+    warmup = sessions[:20]
+    active = sessions[20:]
+
+    def _perturb_session_after(sess: SessionData, sym: str, cutoff_s: int, mult: float) -> SessionData:
+        new_q5 = dict(sess.quotes_5s)
+        qm = dict(sess.quotes_5s.get(sym, {}))
+        for sec, qb in list(qm.items()):
+            if sec + 5 > cutoff_s:
+                qm[sec] = QuoteBucket5s(
+                    sec,
+                    max(1, int(qb.last_bid_micros * 0.90)),
+                    int(qb.last_ask_micros * 1.10),
+                    0,
+                    0,
+                    0.0,
+                    0.0,
+                    2000.0,
+                    -999_999,
+                )
+        new_q5[sym] = qm
+        new_t5 = dict(sess.trades_5s)
+        tm = dict(sess.trades_5s.get(sym, {}))
+        for sec, tb in list(tm.items()):
+            if sec + 5 > cutoff_s:
+                tm[sec] = TradeBucket5s(
+                    sec,
+                    tb.trade_count,
+                    tb.open_micros,
+                    int(tb.high_micros * 1.10),
+                    max(1, int(tb.low_micros * 0.90)),
+                    max(1, int(tb.close_micros * mult)),
+                    tb.volume,
+                    max(1, int(tb.vwap_micros * mult)),
+                    0,
+                    tb.volume,
+                )
+        new_t5[sym] = tm
+        return SessionData(
+            date=sess.date,
+            open_epoch_s=sess.open_epoch_s,
+            total_minutes=sess.total_minutes,
+            bars=sess.bars,
+            quotes_5s=new_q5,
+            trades_5s=new_t5,
+            quotes_1s=sess.quotes_1s,
+            trades_1s=sess.trades_1s,
+        )
+
+    def _decision_sig(r):
+        return (
+            r.admitted,
+            r.rejection_reason if not r.admitted else None,
+            r.entry_limit_price_micros,
+            r.planned_shares,
+            r.ofi_deferred_s,
+            r.short_starved,
+            r.wide_iex_recovered,
+            r.decision_time_s,
+        )
+
+    # Check all 4 collar modes x 3 OFI modes x 2 leg latencies on the synthetic session with 5s buckets.
+    s0 = active[0]
+    for collar_mode in ("v58_bar5_drift5", "bar10_drift10", "v57_trade5", "v57_trade10"):
+        for ofi_mode in ("off", "veto", "defer_15s"):
+            for leg_lat in (10, 20):
+                cfg = ExecConfig(
+                    name=f"P_{collar_mode}_{ofi_mode}_{leg_lat}",
+                    short_gate="v57_liq_v2",
+                    collar_mode=collar_mode,  # type: ignore[arg-type]
+                    grace_minutes=2,
+                    leg_latency_s=leg_lat,
+                    ofi_mode=ofi_mode,  # type: ignore[arg-type]
+                )
+                for side in ("LONG", "SHORT"):
+                    sym = "NVDA"
+                    ref = s0.bars[sym][1].close
+                    _, order = _make_single_order_session(
+                        symbol=sym, ref_price=ref, side=side, quotes_5s={}, trades_5s={}
+                    )
+                    for leg_idx in (0, 1):
+                        arr_off = 1 + leg_idx * leg_lat
+                        r0 = _evaluate_leg_execution(
+                            s0, order, decision_minute=1, arrival_offset_s=arr_off, config=cfg, has_5s_quotes=True
+                        )
+                        for mult in (1.10, 0.90):
+                            sp = _perturb_session_after(s0, sym, r0.decision_time_s, mult)
+                            r1 = _evaluate_leg_execution(
+                                sp, order, decision_minute=1, arrival_offset_s=arr_off, config=cfg, has_5s_quotes=True
+                            )
+                            assert _decision_sig(r1) == _decision_sig(r0), (
+                                f"{collar_mode}/{ofi_mode}/{leg_lat}/{side}/leg{leg_idx}: {r0} vs {r1}"
+                            )
+
+    # Check 1m fallback: perturbing bar >= entry_m must not alter admission, limit price, or planned shares.
+    base_1m = {m: Bar1m(100.0, 100.2, 99.8, 100.0, 10_000.0) for m in range(10)}
+    mut_1m = dict(base_1m)
+    mut_1m[3] = Bar1m(115.0, 116.0, 114.0, 115.5, 99_999.0)
+    s1m_base, ord_1m = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=base_1m)
+    s1m_mut, _ = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=mut_1m)
+    cfg_g2 = ExecConfig(name="M1_G2", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    r1m_0 = _evaluate_leg_execution(
+        s1m_base, ord_1m, decision_minute=1, arrival_offset_s=61, config=cfg_g2, has_5s_quotes=False
+    )
+    r1m_1 = _evaluate_leg_execution(
+        s1m_mut, ord_1m, decision_minute=1, arrival_offset_s=61, config=cfg_g2, has_5s_quotes=False
+    )
+    assert _decision_sig(r1m_1) == _decision_sig(r1m_0)
+
+    # Multi-leg overlapping headroom at leg_latency_s=10: leg 0 expires at 136 (> leg 1 at 131),
+    # so leg 1 sees leg 0 reserved at its decision-time limit price, NOT its post-submission fill price.
+    pending = [
+        _PendingBasketLeg(
+            symbol="AMD",
+            side="LONG",
+            planned_shares=100,
+            limit_price_usd=100.10,
+            filled=True,
+            fill_price_usd=95.00,
+            fill_time_s=130,
+            expire_s=136,
+        )
+    ]
+    at_131 = _causal_open_positions_at([], pending, at_s=131)
+    assert len(at_131) == 1 and at_131[0].mark_price == 100.10
+    at_135 = _causal_open_positions_at([], pending, at_s=135)
+    assert len(at_135) == 1 and at_135[0].mark_price == 95.00
+
+    # Ensure full replay runs cleanly at leg_latency_s=10 and 20.
+    for dt in (10, 20):
+        res = run_xenon_replay(
+            active,
+            ExecConfig(
+                name=f"OV_{dt}", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2, leg_latency_s=dt
+            ),
+            panel_name="SYNTH",
+            warmup_sessions=warmup,
+            use_5s_quotes=True,
+        )
+        assert res.n_sessions == len(active)
+
+
+def test_causal_clock_drift_age_and_fill_equality_boundaries() -> None:
+    base_m = 100_000_000
+    # 1. Bucket completion boundary: bucket_start_s + 5 == t_arr_s INCLUDED (age=0ms), +1 EXCLUDED.
+    q_edge = {115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50)}
+    t_edge = {115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250)}
+    sess_edge, ord_edge = _make_single_order_session(quotes_5s=q_edge, trades_5s=t_edge)
+    cfg_b5 = ExecConfig(name="B5", short_gate="v57_liq_v2", collar_mode="v58_bar5_drift5", grace_minutes=2)
+    r_inc = _evaluate_leg_execution(
+        sess_edge, ord_edge, decision_minute=1, arrival_offset_s=0, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_inc.admitted is True
+    # At t_arr_s=120, bucket 116 ends at 121 > 120 -> MUST be excluded (no quote -> MISSING_IEX_QUOTE).
+    q_fut = {116: QuoteBucket5s(116, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50)}
+    sess_fut, ord_fut = _make_single_order_session(quotes_5s=q_fut, trades_5s=t_edge)
+    r_exc = _evaluate_leg_execution(
+        sess_fut, ord_fut, decision_minute=1, arrival_offset_s=0, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_exc.admitted is False and r_exc.rejection_reason == "MISSING_IEX_QUOTE"
+
+    # 2. Unmasked quote_age_ms boundary: 10_000ms ADMITTED, 11_000ms REJECTED with STALE_QUOTE.
+    q_age = {105: QuoteBucket5s(105, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 50)}
+    t_fresh = {115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250)}
+    sess_age, ord_age = _make_single_order_session(quotes_5s=q_age, trades_5s=t_fresh)
+    r_10s = _evaluate_leg_execution(
+        sess_age, ord_age, decision_minute=1, arrival_offset_s=0, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_10s.admitted is True
+    r_11s = _evaluate_leg_execution(
+        sess_age, ord_age, decision_minute=1, arrival_offset_s=1, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_11s.admitted is False and r_11s.rejection_reason == "STALE_QUOTE"
+
+    # 3. XENON_ENTRY_QUOTE_DRIFT equality boundary (5bp and 10bp, LONG & SHORT).
+    for collar_mode, bps in (("v58_bar5_drift5", 5), ("bar10_drift10", 10)):
+        cfg_q = ExecConfig(
+            name=f"QD_{bps}",
+            short_gate="v57_liq_v2",
+            collar_mode=collar_mode,  # type: ignore[arg-type]
+            grace_minutes=2,
+        )
+        for side in ("LONG", "SHORT"):
+            orig_ask = base_m + 10_000
+            orig_bid = base_m - 10_000
+            if side == "LONG":
+                exact_adv = orig_ask + (orig_ask * bps) // 10_000
+                over_adv = exact_adv + 1
+                q_eq = {
+                    115: QuoteBucket5s(115, orig_bid, orig_ask, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                    135: QuoteBucket5s(135, exact_adv - 20_000, exact_adv, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                }
+                q_ov = {
+                    115: q_eq[115],
+                    135: QuoteBucket5s(135, over_adv - 20_000, over_adv, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                }
+            else:
+                exact_adv = orig_bid - (orig_bid * bps) // 10_000
+                over_adv = exact_adv - 1
+                q_eq = {
+                    115: QuoteBucket5s(115, orig_bid, orig_ask, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                    135: QuoteBucket5s(135, exact_adv, exact_adv + 20_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                }
+                q_ov = {
+                    115: q_eq[115],
+                    135: QuoteBucket5s(135, over_adv, over_adv + 20_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                }
+            t_eq = {
+                115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+                135: TradeBucket5s(135, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+            }
+            s_eq, o_eq = _make_single_order_session(side=side, quotes_5s=q_eq, trades_5s=t_eq)
+            s_ov, _ = _make_single_order_session(side=side, quotes_5s=q_ov, trades_5s=t_eq)
+            assert (
+                _evaluate_leg_execution(
+                    s_eq, o_eq, decision_minute=1, arrival_offset_s=21, config=cfg_q, has_5s_quotes=True
+                ).admitted
+                is True
+            )
+            r_ov = _evaluate_leg_execution(
+                s_ov, o_eq, decision_minute=1, arrival_offset_s=21, config=cfg_q, has_5s_quotes=True
+            )
+            assert r_ov.admitted is False and r_ov.rejection_reason == "XENON_ENTRY_QUOTE_DRIFT"
+
+    # 4. TRADE_ANCHORED_DRIFT equality boundary (5bp and 10bp, LONG & SHORT).
+    for collar_mode, bps in (("v57_trade5", 5), ("v57_trade10", 10)):
+        cfg_t = ExecConfig(
+            name=f"TD_{bps}",
+            short_gate="v57_liq_v2",
+            collar_mode=collar_mode,  # type: ignore[arg-type]
+            grace_minutes=2,
+        )
+        for side in ("LONG", "SHORT"):
+            if side == "LONG":
+                exact_t = base_m + (base_m * bps) // 10_000
+                over_t = exact_t + 1
+            else:
+                exact_t = base_m - (base_m * bps) // 10_000
+                over_t = exact_t - 1
+            q_flat = {
+                115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+                135: QuoteBucket5s(135, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+            }
+            t_eq = {
+                115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+                135: TradeBucket5s(135, 5, exact_t, exact_t, exact_t, exact_t, 500, exact_t, 250, 250),
+            }
+            t_ov = {
+                115: t_eq[115],
+                135: TradeBucket5s(135, 5, over_t, over_t, over_t, over_t, 500, over_t, 250, 250),
+            }
+            s_eq, o_eq = _make_single_order_session(side=side, quotes_5s=q_flat, trades_5s=t_eq)
+            s_ov, _ = _make_single_order_session(side=side, quotes_5s=q_flat, trades_5s=t_ov)
+            assert (
+                _evaluate_leg_execution(
+                    s_eq, o_eq, decision_minute=1, arrival_offset_s=21, config=cfg_t, has_5s_quotes=True
+                ).admitted
+                is True
+            )
+            r_ov = _evaluate_leg_execution(
+                s_ov, o_eq, decision_minute=1, arrival_offset_s=21, config=cfg_t, has_5s_quotes=True
+            )
+            assert r_ov.admitted is False and r_ov.rejection_reason == "TRADE_ANCHORED_DRIFT"
+
+    # 5. Half-open fill window [submit_s, submit_s + horizon_s) and minute-crossing clock.
+    t_fill = {
+        115: TradeBucket5s(115, 5, base_m, base_m, base_m - 500_000, base_m, 500, base_m, 250, 250),
+        135: TradeBucket5s(135, 5, base_m, base_m, base_m - 500_000, base_m, 500, base_m, 250, 250),
+    }
+    assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=15) == (
+        False,
+        None,
+        None,
+    )
+    assert _simulate_limit_fill_5s(t_fill, side="LONG", submit_s=120, limit_micros=base_m, horizon_s=16) == (
+        True,
+        base_m,
+        135,
+    )
+    # Crossing minute boundary: submit_s=175 (minute 2), fill at s=180 (minute 3) => entry_minute==3.
+    q_cross = {170: QuoteBucket5s(170, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)}
+    t_cross = {
+        115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+        170: TradeBucket5s(170, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+        180: TradeBucket5s(
+            180, 5, base_m - 50_000, base_m, base_m - 100_000, base_m - 50_000, 500, base_m - 50_000, 250, 250
+        ),
+    }
+    s_cr, o_cr = _make_single_order_session(quotes_5s=q_cross, trades_5s=t_cross)
+    r_cr = _evaluate_leg_execution(
+        s_cr, o_cr, decision_minute=1, arrival_offset_s=55, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_cr.admitted and r_cr.filled and r_cr.fill_time_s == 180 and r_cr.entry_minute == 3
+
+    # 6. Decision-time sizing invariance: changing post-submission fill price does NOT change planned_shares.
+    t_cr2 = dict(t_cross)
+    t_cr2[180] = TradeBucket5s(
+        180, 5, base_m - 500_000, base_m, base_m - 1_000_000, base_m - 500_000, 500, base_m - 500_000, 250, 250
+    )
+    s_cr2, _ = _make_single_order_session(quotes_5s=q_cross, trades_5s=t_cr2)
+    r_cr2 = _evaluate_leg_execution(
+        s_cr2, o_cr, decision_minute=1, arrival_offset_s=55, config=cfg_b5, has_5s_quotes=True
+    )
+    assert r_cr2.admitted and r_cr2.filled
+    assert r_cr2.fill_price_micros != r_cr.fill_price_micros
+    assert r_cr2.planned_shares == r_cr.planned_shares
+
+
+def test_negative_controls_causal_drift_stale_quote_and_headroom() -> None:
+    """Ensure drift gates, stale quote guard, and headroom cap actively reject invalid admissions."""
+    base_m = 100_000_000
+    # Exhausted headroom (4 open positions) rejects at admission before submission.
+    open_4 = [
+        XenonOpenPos("AAPL", "LONG", 10, 100.0),
+        XenonOpenPos("AMD", "LONG", 10, 100.0),
+        XenonOpenPos("AMZN", "LONG", 10, 100.0),
+        XenonOpenPos("MSFT", "LONG", 10, 100.0),
+    ]
+    q_ok = {115: QuoteBucket5s(115, base_m - 10_000, base_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)}
+    t_ok = {115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250)}
+    sess, order = _make_single_order_session(quotes_5s=q_ok, trades_5s=t_ok)
+    cfg = ExecConfig(name="NC", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    r_cap = _evaluate_leg_execution(
+        sess,
+        order,
+        decision_minute=1,
+        arrival_offset_s=1,
+        config=cfg,
+        has_5s_quotes=True,
+        open_positions=open_4,
+    )
+    assert r_cap.admitted is False
+    assert r_cap.rejection_reason == "PORTFOLIO_HEADROOM_CAP"
+    assert r_cap.planned_shares == 0
+
+    # Genuine causal drift (20bp adverse between t0_s and t_arr_s) MUST be rejected.
+    t_drifted = {
+        115: TradeBucket5s(115, 5, base_m, base_m, base_m, base_m, 500, base_m, 250, 250),
+        135: TradeBucket5s(
+            135,
+            5,
+            base_m + 200_000,
+            base_m + 200_000,
+            base_m + 200_000,
+            base_m + 200_000,
+            500,
+            base_m + 200_000,
+            250,
+            250,
+        ),
+    }
+    q_drifted = {
+        115: q_ok[115],
+        135: QuoteBucket5s(135, base_m + 190_000, base_m + 210_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0),
+    }
+    sess_d, _ = _make_single_order_session(quotes_5s=q_drifted, trades_5s=t_drifted)
+    r_d = _evaluate_leg_execution(sess_d, order, decision_minute=1, arrival_offset_s=21, config=cfg, has_5s_quotes=True)
+    assert r_d.admitted is False and r_d.rejection_reason == "TRADE_ANCHORED_DRIFT"

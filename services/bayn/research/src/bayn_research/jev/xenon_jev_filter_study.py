@@ -75,11 +75,12 @@ from bayn_research.jev.xenon_execution_parity import (
     XenonOpenPos,
     XenonPlannedOrder,
     _build_minute_arrays,
-    _check_v56_headroom,
+    _causal_open_positions_at,
     _compute_max_dd,
     _compute_net_pnl,
     _compute_sharpe,
     _evaluate_leg_execution,
+    _PendingBasketLeg,
     _session_summary,
     _simulate_position_exit,
     load_iex_sessions,
@@ -1739,6 +1740,8 @@ def generate_xenon_candidate_events(
             )
             basket_id = f"{_sess.date}:m{m}"
             has_5s = _is_hft and bool(_sess.quotes_5s)
+            pending_bundle_legs: list[_PendingBasketLeg] = []
+            basket_filled_pos: list[XenonOpenPos] = []
             for idx, order in enumerate(enters):
                 assert order.side is not None and order.bracket is not None
                 dsign = 1 if order.side == "LONG" else -1
@@ -1785,53 +1788,71 @@ def generate_xenon_candidate_events(
                 if b_order is not None and b_order.side is not None and b_order.bracket is not None:
                     b_stop_px = b_order.bracket.stop_price_micros / 1e6
                     b_stop_lim_px = b_order.bracket.stop_limit_price_micros / 1e6
-                    admitted, filled, _, fill_px_m, ent_m, *_ = _evaluate_leg_execution(
+                    arr_offset_s = 1 + idx * bundle_cfg.leg_latency_s
+                    at_s = (m + 1) * 60 + arr_offset_s
+                    causal_open = _causal_open_positions_at(_open_pos, pending_bundle_legs, at_s)
+                    leg = _evaluate_leg_execution(
                         _sess,
                         b_order,
                         decision_minute=m,
-                        arrival_offset_s=1 + idx * bundle_cfg.leg_latency_s,
+                        arrival_offset_s=arr_offset_s,
                         config=bundle_cfg,
                         has_5s_quotes=has_5s,
+                        open_positions=causal_open,
+                        equity_usd=equity_usd,
                     )
-                    if admitted and filled and fill_px_m is not None:
-                        b_ent = fill_px_m / 1e6
-                        allowed = _check_v56_headroom(
-                            _open_pos,
-                            symbol=b_order.symbol,
-                            side=b_order.side,
-                            entry_price=b_ent,
-                            stop_limit_price=b_stop_lim_px,
-                            requested_shares=max(0, int(b_order.notional_usd // max(b_ent, 1e-6))),
-                            equity_usd=equity_usd,
+                    if leg.admitted and leg.entry_limit_price_micros is not None and leg.planned_shares > 0:
+                        expire_s = (
+                            leg.decision_time_s + 15
+                            if has_5s and bundle_cfg.collar_mode != "theoretical"
+                            else (leg.entry_minute + 1) * 60
                         )
-                        if allowed > 0:
-                            b_filled = True
-                            b_allowed = allowed
-                            b_ex, _, b_ex_m = _simulate_position_exit(
-                                _sess,
+                        pending_bundle_legs.append(
+                            _PendingBasketLeg(
                                 symbol=b_order.symbol,
                                 side=b_order.side,
-                                entry_minute=ent_m,
-                                entry_price=b_ent,
-                                stop_price=b_stop_px,
-                                stop_limit_price=b_stop_lim_px,
-                                safety_tp_price=(
-                                    b_order.bracket.safety_take_profit_price_micros / 1e6
-                                    if b_order.bracket.safety_take_profit_price_micros is not None
+                                planned_shares=leg.planned_shares,
+                                limit_price_usd=leg.entry_limit_price_micros / 1e6,
+                                filled=leg.filled,
+                                fill_price_usd=(
+                                    leg.fill_price_micros / 1e6
+                                    if (leg.filled and leg.fill_price_micros is not None)
                                     else None
                                 ),
-                                max_hold_minutes=b_order.max_hold_minutes,
-                                exit_override_minute=exit_override,
+                                fill_time_s=leg.fill_time_s if leg.filled else None,
+                                expire_s=expire_s,
                             )
-                            b_pnl = _compute_net_pnl(
-                                side=b_order.side,
-                                shares=allowed,
-                                entry_price=b_ent,
-                                exit_price=b_ex,
-                                cost_bps_per_side=HEADLINE_COST_BPS,
-                                session_date=_sess.date,
-                            )
-                            b_ret_bps = dsign * (b_ex / b_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS
+                        )
+                    if leg.admitted and leg.filled and leg.fill_price_micros is not None and leg.planned_shares > 0:
+                        b_ent = leg.fill_price_micros / 1e6
+                        b_filled = True
+                        b_allowed = leg.planned_shares
+                        b_ex, _, b_ex_m = _simulate_position_exit(
+                            _sess,
+                            symbol=b_order.symbol,
+                            side=b_order.side,
+                            entry_minute=leg.entry_minute,
+                            entry_price=b_ent,
+                            stop_price=b_stop_px,
+                            stop_limit_price=b_stop_lim_px,
+                            safety_tp_price=(
+                                b_order.bracket.safety_take_profit_price_micros / 1e6
+                                if b_order.bracket.safety_take_profit_price_micros is not None
+                                else None
+                            ),
+                            max_hold_minutes=b_order.max_hold_minutes,
+                            exit_override_minute=exit_override,
+                        )
+                        b_pnl = _compute_net_pnl(
+                            side=b_order.side,
+                            shares=b_allowed,
+                            entry_price=b_ent,
+                            exit_price=b_ex,
+                            cost_bps_per_side=HEADLINE_COST_BPS,
+                            session_date=_sess.date,
+                        )
+                        b_ret_bps = dsign * (b_ex / b_ent - 1.0) * 1e4 - 2.0 * HEADLINE_COST_BPS
+                        basket_filled_pos.append(XenonOpenPos(b_order.symbol, b_order.side, b_allowed, b_ent))
 
                 t_m29_pnl: float | None = None
                 b_m29_pnl: float | None = None
@@ -1887,8 +1908,8 @@ def generate_xenon_candidate_events(
                         _open_pos_theo.append(XenonOpenPos(order.symbol, order.side, t_sh, t_ent))
                         _m1_theo_meta[order.symbol] = (ev_idx, t_ent, t_sh, t_ex_m)
                     if b_filled:
-                        _open_pos.append(XenonOpenPos(order.symbol, order.side, b_allowed, b_ent))
                         _m1_bundle_meta[order.symbol] = (ev_idx, b_ent, b_allowed, b_ex_m)
+            _open_pos.extend(basket_filled_pos)
 
         _, c1, v1, val1 = _build_minute_arrays(sess, 1)
         orders_m1 = planner.on_bar(1, positions=[], o0=o0, cm=c1, vm=v1, val0=val0, val_m=val1)
@@ -2083,6 +2104,8 @@ def _evaluate_basket_policy_panel(
             )
 
             executed: list[XenonPlannedOrder] = []
+            pending_legs: list[_PendingBasketLeg] = []
+            basket_new_open: list[tuple[XenonOpenPos, int]] = []
             for idx, o in enumerate(res.admitted_orders):
                 assert o.side is not None and o.bracket is not None
                 b_stop_px = o.bracket.stop_price_micros / 1e6
@@ -2092,35 +2115,62 @@ def _evaluate_basket_policy_panel(
                     if o.bracket.safety_take_profit_price_micros is not None
                     else None
                 )
-                ckey = (b_date, b_minute, idx, o.symbol, round(o.notional_usd, 2), o.stop_bps, o.side)
+                arr_offset_s = 1 + idx * cfg.leg_latency_s
+                at_s = (b_minute + 1) * 60 + arr_offset_s
+                causal_open = _causal_open_positions_at([p for p, _ in open_pos], pending_legs, at_s)
+                open_key = tuple((p.symbol, p.side, p.shares, round(p.mark_price, 6)) for p in causal_open)
+                ckey = (
+                    b_date,
+                    b_minute,
+                    idx,
+                    o.symbol,
+                    round(o.notional_usd, 2),
+                    o.stop_bps,
+                    o.side,
+                    round(equity_usd, 2),
+                    open_key,
+                )
                 cached_ex = exec_cache.get(ckey)
                 if cached_ex is None:
-                    adm_l, filled_l, _, fill_px_m, ent_m, *_ = _evaluate_leg_execution(
+                    leg = _evaluate_leg_execution(
                         sess,
                         o,
                         decision_minute=b_minute,
-                        arrival_offset_s=1 + idx * cfg.leg_latency_s,
+                        arrival_offset_s=arr_offset_s,
                         config=cfg,
                         has_5s_quotes=has_5s,
+                        open_positions=causal_open,
+                        equity_usd=equity_usd,
                     )
-                    cached_ex = (bool(adm_l and filled_l and fill_px_m is not None), fill_px_m, ent_m)
+                    cached_ex = (
+                        leg.admitted,
+                        leg.filled,
+                        leg.fill_price_micros,
+                        leg.entry_minute,
+                        leg.planned_shares,
+                        leg.entry_limit_price_micros,
+                        leg.fill_time_s,
+                        leg.decision_time_s,
+                    )
                     exec_cache[ckey] = cached_ex
-                ok_fill, fill_px_m, ent_m = cached_ex
-                if not ok_fill or fill_px_m is None:
+                adm_l, filled_l, fill_px_m, ent_m, allowed, lim_px_m, fill_time_s, dec_time_s = cached_ex
+                if adm_l and lim_px_m is not None and allowed > 0:
+                    expire_s = dec_time_s + 15 if has_5s and cfg.collar_mode != "theoretical" else (ent_m + 1) * 60
+                    pending_legs.append(
+                        _PendingBasketLeg(
+                            symbol=o.symbol,
+                            side=o.side,
+                            planned_shares=allowed,
+                            limit_price_usd=lim_px_m / 1e6,
+                            filled=filled_l,
+                            fill_price_usd=(fill_px_m / 1e6) if (filled_l and fill_px_m is not None) else None,
+                            fill_time_s=fill_time_s if filled_l else None,
+                            expire_s=expire_s,
+                        )
+                    )
+                if not (adm_l and filled_l and fill_px_m is not None and allowed > 0):
                     continue
                 b_ent = fill_px_m / 1e6
-                req_sh = max(0, int(o.notional_usd // max(b_ent, 1e-6)))
-                allowed = _check_v56_headroom(
-                    [p for p, _ in open_pos],
-                    symbol=o.symbol,
-                    side=o.side,
-                    entry_price=b_ent,
-                    stop_limit_price=b_stop_lim_px,
-                    requested_shares=req_sh,
-                    equity_usd=equity_usd,
-                )
-                if allowed <= 0:
-                    continue
                 xkey = (
                     b_date,
                     b_minute,
@@ -2173,7 +2223,8 @@ def _evaluate_basket_policy_panel(
                     )
                 executed.append(o)
                 reexec_results[o.symbol] = (full_pnl, m29_pnl, b_ex_m)
-                open_pos.append((XenonOpenPos(o.symbol, o.side, allowed, b_ent), b_ex_m))
+                basket_new_open.append((XenonOpenPos(o.symbol, o.side, allowed, b_ent), b_ex_m))
+            open_pos.extend(basket_new_open)
         else:
             executed = [
                 o
