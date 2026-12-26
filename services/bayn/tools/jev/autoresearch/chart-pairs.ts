@@ -21,6 +21,8 @@ const header = Schema.Struct({
   cycles: Schema.Array(JevStudyCycleSchema),
 })
 
+export type ChartPairSessionHeader = typeof header.Type
+
 const batch = Schema.Struct({
   batchId: Sha256Schema,
   cycleId: Sha256Schema,
@@ -34,12 +36,12 @@ const batch = Schema.Struct({
 // Only the observation and request plan may influence these prompts. Recorded responses are deliberately excluded.
 const wire = ({ wireBody, wireOrderHash }: PreparedV59ShadowContextRequest) => ({ wireBody, wireOrderHash })
 
-export const chartPairStudy = (input: unknown) => {
+export const chartPairSessionReader = (input: unknown) => {
   const scope = Schema.decodeUnknownSync(header, strictParseOptions)(input)
   const cycles = new Map(scope.cycles.map((cycle) => [cycle.cycleId, cycle.protocolHash]))
   if (cycles.size !== scope.cycles.length) throw new Error('Duplicate cycle in chart study')
   const seen = new Set<string>()
-  return (record: unknown) => {
+  const readBatch = (record: unknown) => {
     const row = Schema.decodeUnknownSync(batch, strictParseOptions)(record)
     const source = reproduceJevTradingSignalBatchEvidence(row.observation, row.plan)
     if (Result.isFailure(source)) throw new Error('Cannot reproduce chart study batch')
@@ -63,24 +65,55 @@ export const chartPairStudy = (input: unknown) => {
     if (seen.has(plan.batchId)) throw new Error('Duplicate chart study batch')
     seen.add(plan.batchId)
     const requested = plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
-    if (row.purpose !== JevPurpose.Entry || requested.length === 0) return []
+    if (row.purpose !== JevPurpose.Entry || requested.length === 0) return null
     const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { graceMinutes: 2 }))
-    return requested.map(({ symbol, request }) => {
+    const items = requested.map(({ symbol, request }) => {
       const matches = contexts.filter((c) => c.order.symbol === symbol)
       const ctx = matches[0]
       if (ctx === undefined || matches.length !== 1) throw new Error('Missing or ambiguous chart context')
-      const { candidate, diagnostics } = Result.getOrThrow(buildV59ShadowCandidatePair(observation, ctx))
+      const { control, candidate, diagnostics } = Result.getOrThrow(buildV59ShadowCandidatePair(observation, ctx))
       const reversed = Result.getOrThrow(reverseV59ShadowChoiceOptions(candidate.request))
       if (candidate.requestHash !== reversed.requestHash || candidate.wireOrderHash === reversed.wireOrderHash)
         throw new Error('Choice reversal must change only wire order')
       return {
         requestId: request.requestId,
+        symbol,
         observedAt: plan.observedAt,
+        ctx,
+        control,
+        candidate,
+        reversed,
         diagnostics,
-        forward: wire(candidate),
-        reversed: wire(reversed),
       }
     })
+    return {
+      batchId: plan.batchId,
+      cycleId: plan.cycleId,
+      observedAt: plan.observedAt,
+      observation,
+      plan,
+      rawResult: row.result,
+      items,
+    }
+  }
+  return { scope, readBatch }
+}
+
+export type PreparedChartPairBatch = NonNullable<ReturnType<ReturnType<typeof chartPairSessionReader>['readBatch']>>
+export type PreparedChartPairItem = PreparedChartPairBatch['items'][number]
+
+export const chartPairStudy = (input: unknown) => {
+  const { readBatch } = chartPairSessionReader(input)
+  return (record: unknown) => {
+    const prepared = readBatch(record)
+    if (prepared === null) return []
+    return prepared.items.map(({ requestId, observedAt, diagnostics, candidate, reversed }) => ({
+      requestId,
+      observedAt,
+      diagnostics,
+      forward: wire(candidate),
+      reversed: wire(reversed),
+    }))
   }
 }
 

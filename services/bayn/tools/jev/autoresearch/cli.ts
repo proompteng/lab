@@ -16,6 +16,7 @@ import {
 } from '@/src/opencode/configuration'
 import { decodeRegisteredJevExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { auditTarget, calibrationInventoryDevelopmentCutoffDate, labelProjection, summarize } from './ablation'
+import { scoreChartPairSession } from './chart-pair-score'
 import { type ChartPair, chartPairStudy } from './chart-pairs'
 import { lintRequest } from './jaggedness'
 
@@ -136,17 +137,86 @@ export async function run(mode: string, path: string, sha256: string) {
   }
 }
 
+async function readNdjsonPinned(path: string, expectedSha256: string, allowEmpty: boolean): Promise<unknown[]> {
+  const input = createReadStream(path)
+  const hash = createHash('sha256')
+  input.on('data', (chunk) => hash.update(chunk))
+  const rows: unknown[] = []
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    rows.push(JSON.parse(line))
+  }
+  const actualSha256 = hash.digest('hex')
+  if (actualSha256 !== expectedSha256) throw new Error('Empty input or SHA-256 mismatch')
+  if (!allowEmpty && rows.length === 0) throw new Error('Empty input or SHA-256 mismatch')
+  return rows
+}
+
+export async function runScoreChartPairs(input: {
+  readonly batchesPath: string
+  readonly batchesSha256: string
+  readonly receiptsPath: string
+  readonly receiptsSha256: string
+  readonly barsPath: string
+  readonly barsSha256: string
+}) {
+  const batchRows = await readNdjsonPinned(input.batchesPath, input.batchesSha256, false)
+  const receiptRows = await readNdjsonPinned(input.receiptsPath, input.receiptsSha256, true)
+  const barRows = await readNdjsonPinned(input.barsPath, input.barsSha256, true)
+  const [header, ...batches] = batchRows
+  const report = scoreChartPairSession({
+    header,
+    batches,
+    receipts: receiptRows,
+    bars: barRows,
+  })
+  return {
+    schemaVersion: 'bayn.jev-chart-pair-score.v1' as const,
+    inputs: {
+      batchesSha256: input.batchesSha256,
+      receiptsSha256: input.receiptsSha256,
+      barsSha256: input.barsSha256,
+    },
+    ...report,
+  }
+}
+
 if (import.meta.main) {
-  const [mode, input, digest, output, ...extra] = process.argv.slice(2)
+  const [mode, ...rest] = process.argv.slice(2)
   if (mode === 'editor') {
+    const [input, digest, extra] = rest
     if (input === undefined) console.log(JSON.stringify(nativeEditor()))
-    else if (digest !== undefined && output === undefined)
+    else if (digest !== undefined && extra === undefined)
       console.log(JSON.stringify(nativeEditor({ rate: input, evidence: digest })))
     else throw new Error('Usage: cli editor [<rate.json> <source-evidence>]')
+  } else if (mode === 'score-chart-pairs') {
+    const [batchesPath, batchesSha256, receiptsPath, receiptsSha256, barsPath, barsSha256, output, ...extra] = rest
+    if (
+      batchesPath === undefined ||
+      batchesSha256 === undefined ||
+      receiptsPath === undefined ||
+      receiptsSha256 === undefined ||
+      barsPath === undefined ||
+      barsSha256 === undefined ||
+      output === undefined ||
+      extra.length > 0
+    )
+      throw new Error(
+        'Usage: cli score-chart-pairs <batches.ndjson> <batches-sha256> <receipts.ndjson> <receipts-sha256> <bars.ndjson> <bars-sha256> <new-output.json>',
+      )
+    const report = await runScoreChartPairs({
+      batchesPath,
+      batchesSha256,
+      receiptsPath,
+      receiptsSha256,
+      barsPath,
+      barsSha256,
+    })
+    writeFileSync(output, JSON.stringify(report) + '\n', { flag: 'wx', mode: 0o600 })
   } else {
+    const [input, digest, output, ...extra] = rest
     if (mode === undefined || input === undefined || digest === undefined || output === undefined || extra.length > 0)
       throw new Error(
-        'Usage: cli editor [<rate.json> <source-evidence>] | (audit|project|lint|chart-pairs) <input.ndjson> <sha256> <new-output.json>',
+        'Usage: cli editor [<rate.json> <source-evidence>] | (audit|project|lint|chart-pairs) <input.ndjson> <sha256> <new-output.json> | score-chart-pairs <batches.ndjson> <batches-sha256> <receipts.ndjson> <receipts-sha256> <bars.ndjson> <bars-sha256> <new-output.json>',
       )
     writeFileSync(output, JSON.stringify(await run(mode, input, digest)) + '\n', { flag: 'wx', mode: 0o600 })
   }
