@@ -522,6 +522,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const postCloseFills = fills.filter(({ at }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, at))
   const sleevesByFill = new Map<string, Entry['sleeve']>()
   const tagsByFill = new Map<string, XenonEntryTag>()
+  const ownerEntryByFill = new Map<string, Entry>()
+  const closedEntryIds = new Set<string>()
   const openSleeves = new Map<string, Entry['sleeve']>()
   const openTags = new Map<string, XenonEntryTag>()
   const closeSleeves = new Map<string, Entry['sleeve']>()
@@ -540,6 +542,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       if (owner === undefined || firstFill === undefined) return
       for (const fill of [...entered, ...exited]) {
         sleevesByFill.set(fill.id, owner.sleeve)
+        ownerEntryByFill.set(fill.id, owner)
         if (owner.xenonTag !== undefined) tagsByFill.set(fill.id, owner.xenonTag)
       }
       if (open) {
@@ -567,6 +570,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           })
       }
       if (!open) {
+        closedEntryIds.add(owner.id)
         closed?.({ entry: owner, entered, exited })
         const entryBps = slippage(entered, () => owner?.signalMicros ?? owner?.referenceMicros ?? null)
         const exitBps = slippage(exited, (fill) => {
@@ -1170,6 +1174,78 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       cancelBySymbol.set(order.symbol, row)
     }
 
+    const buildP2SingleLegShadow = () => {
+      const evaluatedEntries = entryReports.filter((e) => e.p2SingleLegShadowSelected !== undefined)
+      const evaluatedJevRows = rawJevEvals.filter((e) => e.p2SingleLegShadowSelected !== undefined)
+      if (evaluatedEntries.length === 0 && evaluatedJevRows.length === 0) return undefined
+      const uniqueEvalMap = new Map<string, (typeof rawJevEvals)[number]>()
+      for (const row of evaluatedJevRows) {
+        const key = `${row.symbol}|${row.xenonTag}|${row.barCloseAt ?? row.decidedAt}|${row.requestHash ?? ''}|${row.p2SingleLegShadowRevisitedFilledWindow === true ? '1' : '0'}`
+        if (!uniqueEvalMap.has(key)) uniqueEvalMap.set(key, row)
+      }
+      const revisitedFilledWindowEvaluations = [...uniqueEvalMap.values()].filter(
+        (row) => row.p2SingleLegShadowRevisitedFilledWindow === true,
+      ).length
+      const unevaluatedV59Entries = entryReports.filter(
+        (e) => e.sleeve === 'JEV_V59' && e.p2SingleLegShadowSelected === undefined,
+      ).length
+      const retainedEntries = evaluatedEntries.filter((e) => e.p2SingleLegShadowSelected === true).length
+      const dropped = evaluatedEntries.filter((e) => e.p2SingleLegShadowSelected === false)
+      const revisitedFilledWindowDroppedEntries = dropped.filter(
+        (e) => e.p2SingleLegShadowRevisitedFilledWindow === true,
+      ).length
+      const droppedFilled = dropped.filter((e) => e.filledQuantityAtoms !== '0')
+      const droppedSymbols = [...new Set(dropped.map((e) => e.symbol))].toSorted(byKey)
+      const policyHashes = [
+        ...new Set([
+          ...evaluatedEntries.flatMap((e) =>
+            e.p2SingleLegShadowPolicyHash === undefined ? [] : [e.p2SingleLegShadowPolicyHash],
+          ),
+          ...evaluatedJevRows.flatMap((e) =>
+            e.p2SingleLegShadowPolicyHash === undefined ? [] : [e.p2SingleLegShadowPolicyHash],
+          ),
+        ]),
+      ]
+      const policyHash = policyHashes.length === 1 ? policyHashes[0]! : null
+      const droppedFilledIdSet = new Set(droppedFilled.map((e) => e.id))
+      const unattributedDroppedFilledEntries = droppedFilled.filter((e) => !closedEntryIds.has(e.id)).length
+      const droppedFills = fills.filter((f) => {
+        const owner = ownerEntryByFill.get(f.id)
+        return owner !== undefined && droppedFilledIdSet.has(owner.id)
+      })
+      const canComputeMatched =
+        session.missingFillEvents === 0 &&
+        session.unverifiedDecisions === 0 &&
+        unevaluatedV59Entries === 0 &&
+        policyHash !== null &&
+        all.realizedMicros !== null &&
+        unattributedDroppedFilledEntries === 0 &&
+        droppedFills.every((f) => f.realizedMicros !== null)
+      const droppedGross = canComputeMatched ? add(droppedFills.map((f) => BigInt(f.realizedMicros ?? '0'))) : null
+      const droppedDirectFees = canComputeMatched ? add(droppedFills.map((f) => BigInt(f.feeMicros))) : null
+      const actualGross = all.realizedMicros === null ? null : BigInt(all.realizedMicros)
+      return {
+        basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' as const,
+        policyHash,
+        evaluatedEntries: evaluatedEntries.length,
+        unevaluatedV59Entries,
+        retainedEntries,
+        droppedEntries: dropped.length,
+        revisitedFilledWindowDroppedEntries,
+        revisitedFilledWindowEvaluations,
+        droppedFilledEntries: droppedFilled.length,
+        unattributedDroppedFilledEntries,
+        droppedSymbols,
+        actualGrossRealizedMicros: all.realizedMicros,
+        droppedActualGrossRealizedMicros: droppedGross?.toString() ?? null,
+        matchedCounterfactualGrossRealizedMicros:
+          actualGross !== null && droppedGross !== null ? (actualGross - droppedGross).toString() : null,
+        matchedCounterfactualGrossDeltaMicros: droppedGross !== null ? (-droppedGross).toString() : null,
+        matchedCounterfactualDirectFeesSavedMicros: droppedDirectFees?.toString() ?? null,
+      }
+    }
+    const p2SingleLegShadow = buildP2SingleLegShadow()
+
     return {
       byPhase: {
         openingBasket: { ...summarizePhase('openingBasket'), unhedgedOpeningLegs },
@@ -1179,6 +1255,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       concentration,
       fees,
       jevFilter: buildJevFilter(),
+      ...(p2SingleLegShadow === undefined ? {} : { p2SingleLegShadow }),
       cancellations: {
         submittedEntryOrders,
         filledEntryOrders,

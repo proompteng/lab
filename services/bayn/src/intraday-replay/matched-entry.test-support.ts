@@ -94,6 +94,9 @@ export const matchedCommittedTargetFixture = (
       bidPriceMicros: compiled.bidPriceMicros,
       askPriceMicros: compiled.askPriceMicros,
     }
+    const hasCoHeldPositions =
+      native.portfolio.concurrentDisjointPositions === true &&
+      broker.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
     const plannerInput: QuoteBoundTargetPlannerInput = {
       schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
       strategyName: 'jev',
@@ -108,6 +111,7 @@ export const matchedCommittedTargetFixture = (
       precision: { ...native.protocol.executionModel.precision, quantityIncrementAtoms: '1' },
       allocationCapitalMicros,
       executionTerms: {
+        ...(hasCoHeldPositions ? { executionPurpose: 'disjoint-entry' as const } : {}),
         orderType: OrderType.Limit,
         timeInForce: cashSpotLimitTimeInForce(instrumentMarket(decision.selectedSymbols[0] ?? 'AAPL')),
         priceReference: 'verified-adverse-quote-boundary' as const,
