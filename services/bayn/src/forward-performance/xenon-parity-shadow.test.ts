@@ -6,11 +6,16 @@ import {
   compareXenonSchedules,
   defaultXenonParitySymbols,
   simulateXenonParityShadow,
+  simulateXenonV59CausalShadowSuite,
+  simulateXenonV59P2SingleLegShadow,
+  simulateXenonV59P2SingleLegWinnerHoldShadow,
   simulateXenonV59WinnerHoldShadow,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
   xenonV59CausalControlChallengerId,
+  xenonV59P2SingleLegChallengerId,
+  xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59WinnerHoldChallengerId,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
@@ -1761,5 +1766,242 @@ describe('simulateXenonV59WinnerHoldShadow', () => {
     expect(cleanVeto.matchedControlChallenger.status).toBe('NO_FILLS')
     expect(cleanVeto.matchedControlChallenger.netPnlMicros).toBe('0')
     expect(cleanVeto.extendedLegCount).toBe(0)
+  })
+})
+
+describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', () => {
+  const makeMultiLegP2Fixture = () => {
+    const symbols = defaultXenonParitySymbols.map((s) =>
+      s.symbol === 'QQQ' || s.symbol === 'NVDA' ? s : { ...s, tobUsd: 1 },
+    )
+    const history = (value: number) => Array.from({ length: 10 }, () => symbols.map(() => value))
+    const minuteBarsBySymbol = Object.fromEntries(
+      symbols.map(({ symbol }) => [
+        symbol,
+        Array.from({ length: 390 }, (_, m) => {
+          const isDriver = symbol === 'QQQ' || symbol === 'NVDA'
+          const px = isDriver && m >= 30 ? 100.1 + m * 0.003 : 100
+          return { open: px, high: px, low: px, close: px, volume: 10_000 }
+        }),
+      ]),
+    )
+    const sessionOpenAt = '2026-12-21T14:30:00.000Z'
+    const sessionOpenMs = Date.parse(sessionOpenAt)
+    const baseInput = {
+      sessionDate: '2026-12-21',
+      totalMinutes: 390 as const,
+      sessionOpenAt,
+      symbols,
+      minuteBarsBySymbol,
+      openingEquityMicros: '93005280000',
+      priorHistory: {
+        histCloses: history(100),
+        histRanges: history(200),
+        histDvols: history(100_000_000),
+        lastSymbols: symbols.map((s) => s.symbol),
+      },
+      slippageBps: 2,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      rollingEntries: true,
+      liveLegs: [],
+    }
+    const det = Result.getOrThrow(simulateXenonParityShadow(baseInput))
+    const allApproved = det.theoreticalLegs.map((leg, i) =>
+      makeEval(`suite-${i}`, leg, {
+        activeAdmitted: true,
+        convictionAdmitted: true,
+        barCloseAt: new Date(sessionOpenMs + (leg.signalMinute + 1) * 60_000).toISOString(),
+      }),
+    )
+    return { baseInput, det, allApproved, sessionOpenMs }
+  }
+
+  test('runs matched 4-arm suite with identical dates, exact deltas, and invariant control hash', () => {
+    const { baseInput, det, allApproved } = makeMultiLegP2Fixture()
+    const m45Det = det.theoreticalLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    expect(m45Det.length).toBeGreaterThanOrEqual(2)
+
+    const input = { ...baseInput, jevEvaluations: allApproved }
+    const controlBefore = Result.getOrThrow(simulateXenonParityShadow(input))
+    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(input, controlBefore))
+    const controlAfter = Result.getOrThrow(simulateXenonParityShadow(input))
+
+    expect(controlAfter.contentHash).toBe(controlBefore.contentHash)
+    expect(suite.matchedControlChallenger.challengerId).toBe(xenonV59CausalControlChallengerId)
+    expect(suite.p2SingleLegChallenger.challengerId).toBe(xenonV59P2SingleLegChallengerId)
+    expect(suite.winnerHoldChallenger.challengerId).toBe(xenonV59WinnerHoldChallengerId)
+    expect(suite.p2SingleLegWinnerHoldChallenger.challengerId).toBe(xenonV59P2SingleLegWinnerHoldChallengerId)
+
+    for (const c of [
+      suite.matchedControlChallenger,
+      suite.p2SingleLegChallenger,
+      suite.winnerHoldChallenger,
+      suite.p2SingleLegWinnerHoldChallenger,
+    ]) {
+      expect(c.status).toBe('MEASURED')
+      expect(c.grantsLiveCapitalAuthority).toBe(false)
+      expect(c.entryFillRate).toBeNull()
+    }
+
+    const m45Ctrl = suite.matchedControlLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    const m45Sel = suite.p2SingleLegLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    const m45Hold = suite.winnerHoldLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    const m45Comb = suite.p2SingleLegWinnerHoldLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+
+    expect(m45Ctrl.length).toBeGreaterThanOrEqual(2)
+    expect(m45Ctrl.every((l) => l.exitReason === 'MAX_HOLD' && l.exitMinute === 195)).toBe(true)
+
+    expect(m45Sel).toHaveLength(1)
+    expect(m45Sel[0]!.exitReason).toBe('MAX_HOLD')
+    expect(m45Sel[0]!.exitMinute).toBe(195)
+    expect(suite.p2SingleLegDroppedCount).toBeGreaterThan(0)
+
+    expect(m45Hold.length).toBeGreaterThanOrEqual(2)
+    expect(m45Hold.every((l) => l.exitReason === 'EOD_FLATTEN' && l.exitMinute === 385)).toBe(true)
+    expect(suite.winnerHoldExtendedLegCount).toBeGreaterThanOrEqual(2)
+
+    expect(m45Comb).toHaveLength(1)
+    expect(m45Comb[0]!.exitReason).toBe('EOD_FLATTEN')
+    expect(m45Comb[0]!.exitMinute).toBe(385)
+    expect(suite.combinedP2DroppedCount).toBeGreaterThan(0)
+    expect(suite.combinedExtendedLegCount).toBeGreaterThanOrEqual(1)
+
+    expect(suite.p2SingleLegNetDeltaMicros).toBe(
+      (BigInt(suite.p2SingleLegNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
+    )
+    expect(suite.winnerHoldNetDeltaMicros).toBe(
+      (BigInt(suite.winnerHoldNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
+    )
+    expect(suite.p2SingleLegWinnerHoldNetDeltaMicros).toBe(
+      (BigInt(suite.p2SingleLegWinnerHoldNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
+    )
+    expect(suite.combinedVsP2SingleLegNetDeltaMicros).toBe(
+      (BigInt(suite.p2SingleLegWinnerHoldNetPnlMicros!) - BigInt(suite.p2SingleLegNetPnlMicros!)).toString(),
+    )
+    expect(suite.combinedVsWinnerHoldNetDeltaMicros).toBe(
+      (BigInt(suite.p2SingleLegWinnerHoldNetPnlMicros!) - BigInt(suite.winnerHoldNetPnlMicros!)).toString(),
+    )
+
+    // Standalone single-variant exports agree identically with the 4-arm suite.
+    const selOnly = Result.getOrThrow(simulateXenonV59P2SingleLegShadow(input, controlBefore))
+    const combOnly = Result.getOrThrow(simulateXenonV59P2SingleLegWinnerHoldShadow(input, controlBefore))
+    expect(selOnly.p2SelectionPolicyHash).toBe(suite.p2SelectionPolicyHash)
+    expect(selOnly.challenger.contentHash).toBe(suite.p2SingleLegChallenger.contentHash)
+    expect(combOnly.challenger.contentHash).toBe(suite.p2SingleLegWinnerHoldChallenger.contentHash)
+  })
+
+  test('keeps Jev consequential on P2 single-leg promotion and drop accounting', () => {
+    const { baseInput, allApproved } = makeMultiLegP2Fixture()
+    const baseSuite = Result.getOrThrow(
+      simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: allApproved }),
+    )
+    const firstLeg = baseSuite.p2SingleLegLegs.find((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))!
+    const secondLeg = baseSuite.matchedControlLegs.find(
+      (l) => l.signalMinute === 45 && l.tag.startsWith('P2_') && l.symbol !== firstLeg.symbol,
+    )!
+
+    // Vetoing the first admitted leg promotes the second Jev-admitted leg in both selection and combined arms.
+    const vetoFirst = allApproved.map((ev) =>
+      ev.symbol === firstLeg.symbol && ev.signalMinute === 45
+        ? { ...ev, activeAdmitted: false, activeReason: 'RED_FLAG_VETO' }
+        : ev,
+    )
+    const promoted = Result.getOrThrow(simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: vetoFirst }))
+    const m45Sel = promoted.p2SingleLegLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    const m45Comb = promoted.p2SingleLegWinnerHoldLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))
+    expect(m45Sel.map((l) => l.symbol)).toEqual([secondLeg.symbol])
+    expect(m45Comb.map((l) => l.symbol)).toEqual([secondLeg.symbol])
+
+    // Vetoing the second leg removes it via Jev (not counted as a concentration drop).
+    const vetoSecond = allApproved.map((ev) =>
+      ev.symbol === secondLeg.symbol && ev.signalMinute === 45
+        ? { ...ev, activeAdmitted: false, activeReason: 'RED_FLAG_VETO' }
+        : ev,
+    )
+    const secondVetoed = Result.getOrThrow(
+      simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: vetoSecond }),
+    )
+    expect(secondVetoed.p2SingleLegDroppedCount).toBe(baseSuite.p2SingleLegDroppedCount - 1)
+    expect(secondVetoed.combinedP2DroppedCount).toBe(baseSuite.combinedP2DroppedCount - 1)
+  })
+
+  test('fails all 4 suite arms closed on non-v59, counterfactual single-arm gap, and returns NO_FILLS on all-veto day', () => {
+    const base = rollingFixture(390, true)
+    const nonV59Suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(base))
+    expect(nonV59Suite.coverageGaps).toContain('V59_SHADOW_SUITE_REQUIRES_V59')
+    for (const c of [
+      nonV59Suite.matchedControlChallenger,
+      nonV59Suite.p2SingleLegChallenger,
+      nonV59Suite.winnerHoldChallenger,
+      nonV59Suite.p2SingleLegWinnerHoldChallenger,
+    ]) {
+      expect(c.status).toBe('INCOMPLETE')
+      expect(c.netPnlMicros).toBeNull()
+    }
+    const nonV59Sel = Result.getOrThrow(simulateXenonV59P2SingleLegShadow(base))
+    expect(nonV59Sel.challenger.status).toBe('INCOMPLETE')
+    expect(nonV59Sel.coverageGaps).toContain('P2_SINGLE_LEG_REQUIRES_V59')
+    const nonV59Comb = Result.getOrThrow(simulateXenonV59P2SingleLegWinnerHoldShadow(base))
+    expect(nonV59Comb.challenger.status).toBe('INCOMPLETE')
+    expect(nonV59Comb.coverageGaps).toContain('WINNER_HOLD_REQUIRES_V59')
+
+    // Missing Jev evaluation on the second P2 leg still fails ALL 4 arms closed (never masked by SINGLE_LEG_PER_WINDOW).
+    const { baseInput, det, allApproved, sessionOpenMs } = makeMultiLegP2Fixture()
+    const m45Second = det.theoreticalLegs.filter((l) => l.signalMinute === 45 && l.tag.startsWith('P2_'))[1]!
+    const missingSecondEval = allApproved.filter(
+      (ev) => !(ev.symbol === m45Second.symbol && ev.signalMinute === m45Second.signalMinute),
+    )
+    const partialSuite = Result.getOrThrow(
+      simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: missingSecondEval }),
+    )
+    for (const c of [
+      partialSuite.matchedControlChallenger,
+      partialSuite.p2SingleLegChallenger,
+      partialSuite.winnerHoldChallenger,
+      partialSuite.p2SingleLegWinnerHoldChallenger,
+    ]) {
+      expect(c.status).toBe('INCOMPLETE')
+      expect(c.netPnlMicros).toBeNull()
+    }
+    expect(partialSuite.p2SingleLegWinnerHoldNetDeltaMicros).toBeNull()
+
+    // Clean all-vetoed day returns NO_FILLS and '0' across all 4 arms.
+    const vetoEvals = det.theoreticalLegs.map((leg, i) =>
+      makeEval(`suite-veto-${i}`, leg, {
+        activeAdmitted: false,
+        convictionAdmitted: false,
+        activeReason: 'VETO',
+        barCloseAt: new Date(sessionOpenMs + (leg.signalMinute + 1) * 60_000).toISOString(),
+      }),
+    )
+    const discovered = Result.getOrThrow(simulateXenonParityShadow({ ...baseInput, jevEvaluations: vetoEvals }))
+    const extraEvals = (discovered.v59ApprovalParity?.v59GatedCoverageGaps ?? [])
+      .filter((g) => g.startsWith('GATED_MISSING_JEV_EVALUATION:'))
+      .map((g, i) => {
+        const [, symbol, side, tag, minuteStr] = g.split(':')
+        const signalMinute = Number(minuteStr!.slice(1))
+        return makeEval(
+          `suite-veto-extra-${i}`,
+          { symbol: symbol!, side: side as 'LONG' | 'SHORT', tag: tag!, signalMinute },
+          {
+            activeAdmitted: false,
+            convictionAdmitted: false,
+            activeReason: 'VETO',
+            barCloseAt: new Date(sessionOpenMs + (signalMinute + 1) * 60_000).toISOString(),
+          },
+        )
+      })
+    const cleanVeto = Result.getOrThrow(
+      simulateXenonV59CausalShadowSuite({ ...baseInput, jevEvaluations: [...vetoEvals, ...extraEvals] }),
+    )
+    for (const c of [
+      cleanVeto.matchedControlChallenger,
+      cleanVeto.p2SingleLegChallenger,
+      cleanVeto.winnerHoldChallenger,
+      cleanVeto.p2SingleLegWinnerHoldChallenger,
+    ]) {
+      expect(c.status).toBe('NO_FILLS')
+      expect(c.netPnlMicros).toBe('0')
+    }
   })
 })
