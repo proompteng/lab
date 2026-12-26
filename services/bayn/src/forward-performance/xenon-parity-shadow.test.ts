@@ -332,3 +332,32 @@ test('withholds the paired delta for incomplete history, lookbacks and missing e
     expect(comparison.netDeltaMicros).toBeNull()
   }
 })
+
+test('keeps the two model paths comparable without crediting an unresolved paper leg', () => {
+  const input = rollingFixture(390, true)
+  const baseline = Result.getOrThrow(compareXenonSchedules(input))
+  const unresolved = Result.getOrThrow(
+    compareXenonSchedules({
+      ...input,
+      liveLegs: [
+        {
+          entryId: 'unfinished',
+          symbol: 'QQQ',
+          side: 'LONG',
+          tag: 'P2_MID_ETF',
+          filledShares: 1,
+          entryVwapMicros: '100120020',
+          exitVwapMicros: null,
+          netPnlMicros: null,
+          feesMicros: '0',
+          signalMicros: null,
+        },
+      ],
+    }),
+  )
+  expect(unresolved.scheduled.status).toBe('INCOMPLETE')
+  expect(unresolved.scheduled.liveNetPnlMicros).toBeNull()
+  expect(unresolved.scheduled.totalShortfallMicros).toBeNull()
+  expect(baseline.comparison.netDeltaMicros).not.toBeNull()
+  expect(unresolved.comparison).toEqual(baseline.comparison)
+})

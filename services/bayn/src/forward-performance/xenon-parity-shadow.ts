@@ -593,7 +593,7 @@ export const compareXenonSchedules = (input: XenonParityInput) =>
       theoreticalNetPnlMicros: incomplete ? null : theoreticalNet.toString(),
     }
     const netDeltaMicros =
-      scheduled.status === 'INCOMPLETE' || incomplete
+      scheduled.coverageGaps.length > 0 || incomplete
         ? null
         : (theoreticalNet - BigInt(scheduled.theoreticalNetPnlMicros)).toString()
     return { scheduled, comparison: { rolling, netDeltaMicros } }
