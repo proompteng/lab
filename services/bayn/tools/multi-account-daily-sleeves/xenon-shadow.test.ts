@@ -259,7 +259,9 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(day.parity.parity.grantsLiveCapitalAuthority).toBe(false)
       expect(day.parity.parity.status).toBe('MEASURED')
       expect(day.parity.v59CausalControlChallenger).toBeUndefined()
+      expect(day.parity.v59P2SingleLegChallenger).toBeUndefined()
       expect(day.parity.v59WinnerHoldChallenger).toBeUndefined()
+      expect(day.parity.v59P2SingleLegWinnerHoldChallenger).toBeUndefined()
       expect(day.parity.parity.theoreticalLegCount).toBeGreaterThan(0)
       expect(day.parity.challenger.challengerId).toBe('xenon-v2d-theoretical-parity')
     }
@@ -482,8 +484,12 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(measured.v59ApprovedChallenger?.netPnlMicros).toBeNull()
       expect(measured.v59CausalControlChallenger?.status).toBe('INCOMPLETE')
       expect(measured.v59CausalControlChallenger?.netPnlMicros).toBeNull()
+      expect(measured.v59P2SingleLegChallenger?.status).toBe('INCOMPLETE')
+      expect(measured.v59P2SingleLegChallenger?.netPnlMicros).toBeNull()
       expect(measured.v59WinnerHoldChallenger?.status).toBe('INCOMPLETE')
       expect(measured.v59WinnerHoldChallenger?.netPnlMicros).toBeNull()
+      expect(measured.v59P2SingleLegWinnerHoldChallenger?.status).toBe('INCOMPLETE')
+      expect(measured.v59P2SingleLegWinnerHoldChallenger?.netPnlMicros).toBeNull()
       expect(result.xenonShadowDay?.shadowSession.status).toBe('blocked')
       if (strategyProtocol === morning) expect(measured.scheduleComparison).toBeNull()
       else {
@@ -524,8 +530,12 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(result.xenonShadowDay.parity.v59ApprovedChallenger?.status).toBe('INCOMPLETE')
       expect(result.xenonShadowDay.parity.v59CausalControlChallenger?.status).toBe('INCOMPLETE')
       expect(result.xenonShadowDay.parity.v59CausalControlChallenger?.netPnlMicros).toBeNull()
+      expect(result.xenonShadowDay.parity.v59P2SingleLegChallenger?.status).toBe('INCOMPLETE')
+      expect(result.xenonShadowDay.parity.v59P2SingleLegChallenger?.netPnlMicros).toBeNull()
       expect(result.xenonShadowDay.parity.v59WinnerHoldChallenger?.status).toBe('INCOMPLETE')
       expect(result.xenonShadowDay.parity.v59WinnerHoldChallenger?.netPnlMicros).toBeNull()
+      expect(result.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.status).toBe('INCOMPLETE')
+      expect(result.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.netPnlMicros).toBeNull()
     }
   })
 
@@ -652,11 +662,21 @@ describe('xenon-shadow daily sleeves wiring', () => {
       )
       expect(scored.xenonShadowDay.parity.v59CausalControlChallenger?.status).toBe('MEASURED')
       expect(scored.xenonShadowDay.parity.v59CausalControlChallenger?.grantsLiveCapitalAuthority).toBe(false)
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegChallenger?.challengerId).toBe(
+        'xenon-v59-jev-p2-single-leg-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegChallenger?.status).toBe('MEASURED')
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegChallenger?.grantsLiveCapitalAuthority).toBe(false)
       expect(scored.xenonShadowDay.parity.v59WinnerHoldChallenger?.challengerId).toBe(
         'xenon-v59-jev-winner-hold-shadow',
       )
       expect(scored.xenonShadowDay.parity.v59WinnerHoldChallenger?.status).toBe('MEASURED')
       expect(scored.xenonShadowDay.parity.v59WinnerHoldChallenger?.grantsLiveCapitalAuthority).toBe(false)
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.challengerId).toBe(
+        'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.status).toBe('MEASURED')
+      expect(scored.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.grantsLiveCapitalAuthority).toBe(false)
     }
 
     if ('shadowComparison' in scored.scorecard && scored.scorecard.shadowComparison !== undefined) {
@@ -664,6 +684,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(scored.scorecard.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
         'xenon-v59-jev-approved-causal-control',
         'xenon-v59-jev-approved-parity',
+        'xenon-v59-jev-p2-single-leg-shadow',
+        'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
         'xenon-v59-jev-winner-hold-shadow',
       ])
     } else {
@@ -678,6 +700,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(learned!.report.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
       'xenon-v59-jev-approved-causal-control',
       'xenon-v59-jev-approved-parity',
+      'xenon-v59-jev-p2-single-leg-shadow',
+      'xenon-v59-jev-p2-single-leg-winner-hold-shadow',
       'xenon-v59-jev-winner-hold-shadow',
     ])
 
@@ -732,8 +756,35 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(allVetoedScore.xenonShadowDay.parity.v59ApprovedChallenger?.netPnlMicros).toBe('0')
       expect(allVetoedScore.xenonShadowDay.parity.v59CausalControlChallenger?.status).toBe('NO_FILLS')
       expect(allVetoedScore.xenonShadowDay.parity.v59CausalControlChallenger?.netPnlMicros).toBe('0')
+      expect(allVetoedScore.xenonShadowDay.parity.v59P2SingleLegChallenger?.status).toBe('NO_FILLS')
+      expect(allVetoedScore.xenonShadowDay.parity.v59P2SingleLegChallenger?.netPnlMicros).toBe('0')
       expect(allVetoedScore.xenonShadowDay.parity.v59WinnerHoldChallenger?.status).toBe('NO_FILLS')
       expect(allVetoedScore.xenonShadowDay.parity.v59WinnerHoldChallenger?.netPnlMicros).toBe('0')
+      expect(allVetoedScore.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.status).toBe('NO_FILLS')
+      expect(allVetoedScore.xenonShadowDay.parity.v59P2SingleLegWinnerHoldChallenger?.netPnlMicros).toBe('0')
     }
+
+    // Legacy XenonShadowTrack containing only xenon-v59-jev-approved-parity resumes cleanly.
+    const legacyObs = learned!.track.observations.map((obs) => {
+      const { contentHash: _old, ...rest } = obs
+      const material = {
+        ...rest,
+        challengers: obs.challengers.filter((c) => c.challengerId === 'xenon-v59-jev-approved-parity'),
+      }
+      return { ...material, contentHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    })
+    const legacyTrack = {
+      ...learned!.track,
+      observations: legacyObs,
+      historyHash: Result.getOrThrow(canonicalHashV1Result(legacyObs)),
+    }
+    const resumed = learnXenonShadow(
+      legacyTrack,
+      allVetoedScore.xenonShadowDay!,
+      '2026-12-23T10:20:00.000Z',
+      'c'.repeat(40),
+    )
+    expect(resumed).not.toBeNull()
+    expect(resumed!.track.observations).toHaveLength(2)
   })
 })
