@@ -208,7 +208,10 @@ export const readFreshBoundMutationDocument = (
 export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const store = yield* CycleStore
-    const rawRead = rawReadDecisionDocumentSlot.get(store) ?? store.readDecisionDocument
+    if (rawReadDecisionDocumentSlot.get(store) !== undefined) {
+      return yield* effect
+    }
+    const rawRead = store.readDecisionDocument
     const cached = new Map<string, CycleDecisionDocument>()
     const cachedStore: typeof store = {
       ...store,
@@ -227,7 +230,7 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
       },
       bindDecision: (cycleId, document, observedAt, evidence) =>
         store.bindDecision(cycleId, document, observedAt, evidence).pipe(
-          Effect.tap(() =>
+          Effect.ensuring(
             Effect.sync(() => {
               cached.delete(cycleId)
             }),

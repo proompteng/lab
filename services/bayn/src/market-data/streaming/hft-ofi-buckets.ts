@@ -67,8 +67,6 @@ export interface HftOfiTradeTick {
   readonly availableAtMs: number
   readonly priceMicros: bigint
   readonly sizeAtoms: bigint
-  readonly eventAt?: string
-  readonly ingestedAt?: string
   readonly coordinate?: HftOfiSourceCoordinate
 }
 
@@ -95,8 +93,6 @@ export interface InternalHftOfiTradeBucket {
   readonly closePriceMicros: string
   readonly tradeCount: number
   readonly maxAvailableAtMs: number
-  readonly lastEventAt?: string
-  readonly lastIngestedAt?: string
 }
 
 export interface HftOfiSymbolQuoteState {
@@ -449,8 +445,6 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
       closePriceMicros: tick.priceMicros.toString(),
       tradeCount: tail.tradeCount + 1,
       maxAvailableAtMs: Math.max(tail.maxAvailableAtMs, tick.availableAtMs),
-      ...(tick.eventAt === undefined ? {} : { lastEventAt: tick.eventAt }),
-      ...(tick.ingestedAt === undefined ? {} : { lastIngestedAt: tick.ingestedAt }),
     }
     nextBuckets = replaceTailBucket(prevBuckets, updatedTail)
   } else {
@@ -466,8 +460,6 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
       closePriceMicros: priceText,
       tradeCount: 1,
       maxAvailableAtMs: tick.availableAtMs,
-      ...(tick.eventAt === undefined ? {} : { lastEventAt: tick.eventAt }),
-      ...(tick.ingestedAt === undefined ? {} : { lastIngestedAt: tick.ingestedAt }),
     }
     nextBuckets = appendRingBucket(prevBuckets, opened, state.maxBucketsPerSymbol)
   }
@@ -534,8 +526,6 @@ export const incorporateStreamingTrade = (
     availableAtMs,
     priceMicros,
     sizeAtoms,
-    eventAt: trade.eventAt,
-    ingestedAt: trade.ingestedAt,
     coordinate: {
       sourceTopic: trade.sourceTopic,
       sourcePartition: trade.sourcePartition,
@@ -658,45 +648,6 @@ export const readHftOfiSymbolBuckets = (
   quoteBuckets: selectCompletedHftOfiQuoteBuckets(state, symbol, evaluatedAt, options),
   tradeBuckets: selectCompletedHftOfiTradeBuckets(state, symbol, evaluatedAt, options),
 })
-
-export interface CausalTradeAnchor {
-  readonly priceMicros: bigint
-  readonly eventAt: string
-  readonly ingestedAt: string
-}
-
-/**
- * Select the most recent causally available trade anchor for a symbol without altering
- * quote-only snapshot manifests, `snapshot.trades`, or content hashes.
- */
-export const selectLatestCausalTradeAnchor = (
-  state: HftOfiProjection,
-  symbol: string,
-  observedAt: string,
-  observedAtMs: number,
-): CausalTradeAnchor | undefined => {
-  if (!isSymbol(symbol) || !isUtcSourceTimestamp(observedAt) || !isValidAvailableAtMs(observedAtMs)) {
-    return undefined
-  }
-  const symbolState = state.trades.get(symbol)
-  if (symbolState === undefined || symbolState.buckets.length === 0) return undefined
-  const observedAtNanos = intradayInstantNanos(observedAt)
-  for (let index = symbolState.buckets.length - 1; index >= 0; index -= 1) {
-    const bucket = symbolState.buckets[index]
-    if (bucket === undefined || bucket.maxAvailableAtMs > observedAtMs) continue
-    const eventAt = bucket.lastEventAt ?? bucket.bucketStartAt
-    if (!isUtcSourceTimestamp(eventAt)) continue
-    if (intradayInstantNanos(eventAt) > observedAtNanos) continue
-    const priceMicros = BigInt(bucket.closePriceMicros)
-    if (priceMicros <= 0n) continue
-    const ingestedAt =
-      bucket.lastIngestedAt !== undefined && isUtcSourceTimestamp(bucket.lastIngestedAt)
-        ? bucket.lastIngestedAt
-        : new Date(bucket.maxAvailableAtMs).toISOString()
-    return { priceMicros, eventAt, ingestedAt }
-  }
-  return undefined
-}
 
 /** Build a `#17488` `HftOfiGateCandidate` directly from the streaming ring buffer. */
 export const buildHftOfiGateCandidate = (

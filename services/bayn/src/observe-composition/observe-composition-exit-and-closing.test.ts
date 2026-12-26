@@ -1305,7 +1305,11 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
       })
       expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
     } else {
-      expect(result._tag).toBe('PostMutationReconciliation')
+      expect(result).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        delayMs: mutationConsistencyDelayMs,
+        protectionReleaseCycleId: fixture.boundCycle.identity.cycleId,
+      })
       expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
     }
   },

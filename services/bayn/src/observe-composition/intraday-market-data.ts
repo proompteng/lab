@@ -1,24 +1,17 @@
-import {
-  liquidationTradeAnchorsForSnapshot,
-  type StrategyMarketSnapshot,
-  type VerifiedStrategyMarketSnapshot,
-} from '../market-data/streaming/snapshot'
+import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { Data, Effect, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import type { OperationalError } from '../errors'
 import {
-  defaultQuoteOnlyLiquidationExitPricingPolicy,
-  EXIT_PRICING_BPS_SCALE,
   guardEquityClosingQuote,
   type ExitPositionSide,
   type GuardedExitPricingPolicy,
-  type GuardedExitTrade,
 } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { type IntradayMarketDataService, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
@@ -107,39 +100,6 @@ export interface AdverseClosingQuoteOptions {
   readonly policy?: GuardedExitPricingPolicy
 }
 
-const maxTradeAnchoredExecutingSideDriftBps = 10n
-
-const latestGuardedExitTrade = (snapshot: StrategyMarketSnapshot, symbol: string): GuardedExitTrade | null => {
-  let latest: StrategyMarketSnapshot['trades'][number] | undefined
-  let latestEventAt = -1n
-  let latestIngestedAt = -1n
-  for (const candidate of snapshot.trades) {
-    if (candidate.symbol !== symbol) continue
-    const eventAt = intradayInstantNanos(candidate.eventAt)
-    const ingestedAt = intradayInstantNanos(candidate.ingestedAt)
-    if (
-      latest === undefined ||
-      eventAt > latestEventAt ||
-      (eventAt === latestEventAt && ingestedAt > latestIngestedAt)
-    ) {
-      latest = candidate
-      latestEventAt = eventAt
-      latestIngestedAt = ingestedAt
-    }
-  }
-  if (latest === undefined) {
-    const anchor = liquidationTradeAnchorsForSnapshot(snapshot)?.[symbol]
-    return anchor === undefined ? null : anchor
-  }
-  const price = priceNumberToMicros(latest.price, `trade price for ${symbol}`, 'DOWN')
-  if (Result.isFailure(price) || price.success <= 0n) return null
-  return {
-    priceMicros: price.success,
-    eventAt: latest.eventAt,
-    ingestedAt: latest.ingestedAt,
-  }
-}
-
 export const adverseClosingQuotePrices = (
   snapshot: StrategyMarketSnapshot,
   symbols: readonly string[],
@@ -176,15 +136,9 @@ export const adverseClosingQuotePrices = (
       if (Result.isFailure(prices) || prices.success.bid <= 0n || prices.success.ask <= 0n) {
         return Result.fail(failure('prices', `quote for ${symbol} is outside the exact price domain`))
       }
-      const positionSide = options?.positionSides?.[symbol] ?? 'LONG'
-      const policy: GuardedExitPricingPolicy = options?.policy ?? {
-        ...defaultQuoteOnlyLiquidationExitPricingPolicy,
-        maximumQuoteAgeMs: Math.min(30_000, Math.max(100, snapshot.manifest.maximumQuoteAgeMs)),
-      }
-      const trade = latestGuardedExitTrade(snapshot, symbol)
       const guarded = guardEquityClosingQuote({
         symbol,
-        positionSide,
+        positionSide: options?.positionSides?.[symbol] ?? 'LONG',
         urgency: 'URGENT_CLOSE',
         observedAt: snapshot.manifest.observedAt,
         quote: {
@@ -193,10 +147,10 @@ export const adverseClosingQuotePrices = (
           eventAt: quote.eventAt,
           ingestedAt: quote.ingestedAt,
         },
-        trade,
+        trade: null,
         maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
         clockSkewAllowanceMs: marketFeatureClockSkewAllowanceMs,
-        policy,
+        ...(options?.policy === undefined ? {} : { policy: options.policy }),
       })
       if (Result.isFailure(guarded)) {
         return Result.fail(
@@ -208,22 +162,6 @@ export const adverseClosingQuotePrices = (
             eventAt: quote.eventAt,
           }),
         )
-      }
-      if (guarded.success.anchorSource === 'trade-anchored') {
-        const executingSideMicros = positionSide === 'LONG' ? prices.success.bid : prices.success.ask
-        const anchorMicros = guarded.success.anchorPriceMicros
-        const driftMicros =
-          executingSideMicros >= anchorMicros ? executingSideMicros - anchorMicros : anchorMicros - executingSideMicros
-        if (driftMicros * EXIT_PRICING_BPS_SCALE > maxTradeAnchoredExecutingSideDriftBps * anchorMicros) {
-          return Result.fail(
-            new IntradayMarketDataFailure({
-              operation: 'close-quote-not-ready',
-              message: `closing quote executing side for ${symbol} drifts beyond ${maxTradeAnchoredExecutingSideDriftBps} bps from verified trade anchor`,
-              symbol,
-              eventAt: quote.eventAt,
-            }),
-          )
-        }
       }
     }
   }
