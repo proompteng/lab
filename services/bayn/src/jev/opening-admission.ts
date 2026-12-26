@@ -6,6 +6,7 @@ import {
   type XenonPlannedEnterOrder as Order,
 } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError, prepareJevRequest } from './contract'
+import { OvernightCrossMarketStatus, type OvernightCrossMarketEvaluation } from './cross-asset-alpha-signal'
 import {
   decodeV59JevResponse,
   lintV59XenonJevRequest,
@@ -245,3 +246,212 @@ export const calibrateOpeningRoles = (
   receipts: readonly Receipt[],
   variant: Exclude<Variant, 'opening'>,
 ) => evaluate(legs, receipts, [], variant)
+
+export const crossMarketQuestion = 'xenon_overnight_transmission_confirmed' as const
+
+export interface OvernightTransmissionPromptState {
+  readonly posture: 'ALIGNED' | 'NEUTRAL' | 'HEADWIND' | 'UNOBSERVABLE'
+  readonly signalStrength: 'NONE' | 'MODERATE' | 'STRONG'
+  readonly peerCoverage: 'COMPLETE' | 'UNOBSERVABLE'
+}
+
+const crossMarketQuestions = {
+  headwind: {
+    question:
+      'Does the opening tape in `chart` decisively overcome the opposing `overnightTransmission` headwind for `candidate`?',
+    true: 'Forceful opening bodies advance cleanly along the arrow despite the opposing overseas backdrop.',
+    false: 'Opening candles hesitate, print adverse rejection wicks, yield to the opposing overseas backdrop.',
+  },
+  default: {
+    question:
+      'Does the opening tape in `chart` confirm directional continuation matching `candidate` given `overnightTransmission`?',
+    true: 'Opening bodies hold steady directional continuation supporting the intended arrow.',
+    false: 'Opening candles stall sideways, print opposing rejection wicks, fade into chop.',
+  },
+} as const
+
+export const crossMarketOpeningPolicy = Object.freeze({
+  version: 'bayn.jev.v60.opening.cross-market.observe.v1',
+  mode: 'shadow' as const,
+  grantsLiveCapitalAuthority: false as const,
+  requiresGenuineJevEvidence: true as const,
+  model: V59_XENON_JEV_MODEL,
+  support,
+  question: crossMarketQuestion,
+  questions: crossMarketQuestions,
+  no: policy.no,
+  yes: policy.yes,
+  exhaustion: policy.exhaustion,
+  lowerTail: policy.lowerTail,
+  hedge: policy.hedge,
+  pair: policy.pair,
+})
+export const crossMarketOpeningPolicyHash = Result.getOrThrow(canonicalHashV1Result(crossMarketOpeningPolicy))
+
+export type CrossMarketOpeningRequest = Omit<Request, 'state'> & {
+  readonly state: Request['state'] & { readonly overnightTransmission: OvernightTransmissionPromptState }
+}
+
+export const toOvernightTransmissionPromptState = (
+  evaluation: OvernightCrossMarketEvaluation,
+): Result.Result<OvernightTransmissionPromptState, JevContractError> => {
+  if (
+    evaluation.status === OvernightCrossMarketStatus.CausalityViolationFutureForeignClose ||
+    evaluation.status === OvernightCrossMarketStatus.InvalidInput
+  ) {
+    return Result.fail(
+      new JevContractError({
+        message: `Refusing to pass invalid or non-causal overnight cross-market evidence to Jev: ${evaluation.status}`,
+      }),
+    )
+  }
+  if (
+    evaluation.status === OvernightCrossMarketStatus.UnobservableForeignHoliday ||
+    evaluation.status === OvernightCrossMarketStatus.UnobservableMissingUsOpen0930 ||
+    evaluation.status === OvernightCrossMarketStatus.StaleForeignSession
+  ) {
+    return Result.succeed({ posture: 'UNOBSERVABLE', signalStrength: 'NONE', peerCoverage: 'UNOBSERVABLE' })
+  }
+  const absSigned =
+    evaluation.signedTransmissionBpsTrunc === null
+      ? 0n
+      : BigInt(evaluation.signedTransmissionBpsTrunc) < 0n
+        ? -BigInt(evaluation.signedTransmissionBpsTrunc)
+        : BigInt(evaluation.signedTransmissionBpsTrunc)
+  const signalStrength: OvernightTransmissionPromptState['signalStrength'] =
+    absSigned >= 150n ? 'STRONG' : absSigned >= 50n ? 'MODERATE' : 'NONE'
+  const posture: OvernightTransmissionPromptState['posture'] =
+    evaluation.status === OvernightCrossMarketStatus.Aligned
+      ? 'ALIGNED'
+      : evaluation.status === OvernightCrossMarketStatus.Headwind
+        ? 'HEADWIND'
+        : 'NEUTRAL'
+  return Result.succeed({ posture, signalStrength, peerCoverage: 'COMPLETE' })
+}
+
+export function buildCrossMarketOpeningRequest(source: Request, overnight: OvernightCrossMarketEvaluation) {
+  return Result.gen(function* () {
+    const overnightTransmission = yield* toOvernightTransmissionPromptState(overnight)
+    const { request: base } = yield* buildOpeningAdmissionRequest(source)
+    const { question, ...criteria } =
+      overnightTransmission.posture === 'HEADWIND' ? crossMarketQuestions.headwind : crossMarketQuestions.default
+    const request: CrossMarketOpeningRequest = {
+      ...base,
+      state: { ...base.state, overnightTransmission },
+      questions: {
+        ...base.questions,
+        [crossMarketQuestion]: {
+          type: 'noul',
+          instructions: { question, inspect: ['`chart`', '`candidate`', '`overnightTransmission`'] },
+          criteria,
+        },
+      },
+    }
+    const issues = lintV59XenonJevRequest(request)
+    if (issues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Invalid cross-market opening question set', cause: issues }),
+      )
+    }
+    const { requestHash } = yield* prepareJevRequest(request)
+    return { request, requestHash }
+  })
+}
+
+export type CrossMarketOpeningLeg = {
+  readonly order: Order
+  readonly request: Request
+  readonly overnight: OvernightCrossMarketEvaluation
+}
+
+export function evaluateCrossMarketOpeningAdmission(
+  legs: readonly CrossMarketOpeningLeg[],
+  receipts: readonly Receipt[],
+  filled: readonly Order[] = [],
+) {
+  const orders = [...legs.map((l) => l.order), ...filled]
+  const valid =
+    orders.length > 0 &&
+    new Set(orders.map((o) => o.symbol)).size === orders.length &&
+    orders.every(
+      (o) =>
+        o.notionalMicros > 0n &&
+        Number.isFinite(o.notionalUsd) &&
+        o.notionalUsd > 0 &&
+        (orders[0]!.tag.startsWith('F1_')
+          ? ['F1_DIR_SEMI', 'F1_DIR_ETF', 'F1_MEGA_HEDGE'].includes(o.tag)
+          : o.tag === (o.side === 'LONG' ? 'F3_W1A_L' : 'F3_W1A_S')),
+    )
+  const missingPairReceipt = filled.length > 0 && orders[0]!.tag.startsWith('F3_')
+  const decisions = legs.map(({ order, request: source, overnight }): Decision => {
+    const { symbol } = order
+    const missing = (reason: string, requestHash = ''): Decision => ({
+      symbol,
+      requestHash,
+      reason,
+      evidence: null,
+    })
+    if (
+      overnight.status === OvernightCrossMarketStatus.CausalityViolationFutureForeignClose ||
+      overnight.status === OvernightCrossMarketStatus.InvalidInput
+    ) {
+      return missing('CAUSALITY_VIOLATION')
+    }
+    const semantics = mapXenonTagToSemantics(order.tag)
+    if (
+      !valid ||
+      Result.isFailure(semantics) ||
+      source.state.symbol !== symbol ||
+      source.state.candidate.direction !== order.side ||
+      source.state.candidate.sessionWindow !== 'MARKET_OPEN' ||
+      source.state.candidate.basketRole !== semantics.success.basketRole ||
+      source.state.candidate.sleeveFamily !== semantics.success.sleeveFamily
+    ) {
+      return missing('INVALID_OPENING_PLAN')
+    }
+    const prepared = buildCrossMarketOpeningRequest(source, overnight)
+    if (Result.isFailure(prepared)) return missing('INVALID_REQUEST')
+    const { request, requestHash } = prepared.success
+    const matches = receipts.filter((r) => r.requestHash === requestHash)
+    if (matches.length !== 1) return missing(matches.length > 0 ? 'DUPLICATE_RECEIPT' : 'MISSING_RECEIPT', requestHash)
+    const { response, responseHash } = matches[0]!
+    const hash = canonicalHashV1Result(response)
+    if (Result.isFailure(hash) || hash.success !== responseHash) return missing('INVALID_RECEIPT', requestHash)
+    const decoded = decodeV59JevResponse(request as unknown as Request, response)
+    if (Result.isFailure(decoded)) return missing('INVALID_RESPONSE', requestHash)
+    const role = roleOf(request as unknown as Request)
+    const evidence = assess(decoded.success, role, 'opening')
+    const cmAnswer = decoded.success.answers[crossMarketQuestion]
+    const cmMicros = cmAnswer?.type === 'noul' ? micros(cmAnswer.noul) : NaN
+    if (evidence === null || !Number.isFinite(cmMicros)) return missing('INVALID_RESPONSE', requestHash)
+    let reason = evidence.reason
+    if (reason === null) {
+      if (overnight.status === OvernightCrossMarketStatus.Headwind && role === 'direction' && cmMicros < policy.yes) {
+        reason = 'OVERNIGHT_HEADWIND_UNCONFIRMED_BY_JEV'
+      } else if (
+        (overnight.status === OvernightCrossMarketStatus.Aligned ||
+          overnight.status === OvernightCrossMarketStatus.Neutral) &&
+        cmMicros <= policy.no
+      ) {
+        reason = 'OVERNIGHT_TRANSMISSION_REJECTED_BY_JEV'
+      }
+    }
+    return { symbol, requestHash, reason, evidence }
+  })
+  const unknown = missingPairReceipt || decisions.length === 0 || decisions.some((d) => d.evidence === null)
+  if (unknown) {
+    for (const d of decisions) d.reason ??= missingPairReceipt ? 'MISSING_FILLED_PAIR_RECEIPT' : 'INCOMPLETE_BASKET'
+  }
+  const exposure = unknown ? null : select(orders, decisions)
+  const status = unknown ? ('UNKNOWN' as const) : ('OBSERVED' as const)
+  return {
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    requiresGenuineJevEvidence: true as const,
+    policyHash: crossMarketOpeningPolicyHash,
+    status,
+    decisions,
+    exposure,
+    symbols: unknown ? [] : decisions.filter((d) => d.reason === null).map((d) => d.symbol),
+  }
+}

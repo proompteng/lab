@@ -2,8 +2,13 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { planXenonProtectiveBracket, usdToNotionalMicros } from '../strategy/xenon-intraday-core/signals'
+import { OvernightCrossMarketStatus, type OvernightCrossMarketEvaluation } from './cross-asset-alpha-signal'
 import {
+  buildCrossMarketOpeningRequest,
   buildOpeningAdmissionRequest,
+  crossMarketOpeningPolicyHash,
+  crossMarketQuestion,
+  evaluateCrossMarketOpeningAdmission,
   evaluateOpeningAdmission,
   calibrateOpeningRoles,
   openingAdmissionPolicyHash,
@@ -129,4 +134,163 @@ test('pair legs need joint excursion support and equal counts on both sides', ()
     symbols: [],
     decisions: [{ reason: 'MISSING_FILLED_PAIR_RECEIPT' }],
   })
+})
+
+const makeOvernight = (overrides?: Partial<OvernightCrossMarketEvaluation>): OvernightCrossMarketEvaluation => ({
+  mode: 'shadow',
+  grantsLiveCapitalAuthority: false,
+  status: OvernightCrossMarketStatus.Aligned,
+  observedPeerCount: 2,
+  meanIdiosyncraticReturnBpsTrunc: '150',
+  signedTransmissionBpsTrunc: '150',
+  adverseHeadwindBpsFloor: '0',
+  shadowMultiplierBps: 10_000,
+  unobservableReason: null,
+  ...overrides,
+})
+
+function crossMarketReceipt(
+  item: typeof dir,
+  overnight: OvernightCrossMarketEvaluation,
+  cmNoul: number,
+  options?: Parameters<typeof makeV59Response>[1],
+) {
+  const { request, requestHash } = Result.getOrThrow(buildCrossMarketOpeningRequest(item.request, overnight))
+  const raw = makeV59Response(request as unknown as typeof item.request, options)
+  const { xenon_catalyst_confirmed: xenon_opening_support, ...rest } = raw.answers
+  const answers = {
+    ...rest,
+    xenon_opening_support,
+    [crossMarketQuestion]: { type: 'noul' as const, noul: cmNoul },
+  }
+  const response = { ...raw, answers }
+  return { requestHash, response, responseHash: hash(response) }
+}
+
+test('cross-market opening Jev request passes jaggedness lint and refuses non-causal or non-opening inputs', () => {
+  const aligned = makeOvernight()
+  const built = Result.getOrThrow(buildCrossMarketOpeningRequest(dir.request, aligned))
+  const plain = Result.getOrThrow(buildOpeningAdmissionRequest(dir.request))
+  expect(built.requestHash).not.toBe(plain.requestHash)
+  expect(built.request.state.overnightTransmission).toEqual({
+    posture: 'ALIGNED',
+    signalStrength: 'STRONG',
+    peerCoverage: 'COMPLETE',
+  })
+  expect(
+    Result.isFailure(
+      buildCrossMarketOpeningRequest(
+        dir.request,
+        makeOvernight({
+          status: OvernightCrossMarketStatus.CausalityViolationFutureForeignClose,
+          unobservableReason: 'foreign_close_after_us_regular_open',
+        }),
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      buildCrossMarketOpeningRequest(dir.request, makeOvernight({ status: OvernightCrossMarketStatus.InvalidInput })),
+    ),
+  ).toBe(true)
+  expect(Result.isFailure(buildCrossMarketOpeningRequest(leg('NVDA', 'P2_MID_SEMI', 'LONG').request, aligned))).toBe(
+    true,
+  )
+})
+
+test('cross-market opening admission strictly requires genuine hash-bound Jev evidence', () => {
+  const aligned = makeOvernight()
+  const hedgeAligned = makeOvernight({
+    status: OvernightCrossMarketStatus.Headwind,
+    signedTransmissionBpsTrunc: '-150',
+    adverseHeadwindBpsFloor: '150',
+    shadowMultiplierBps: 6_667,
+  })
+  const legs = [
+    { ...dir, overnight: aligned },
+    { ...hedge, overnight: hedgeAligned },
+  ]
+  const old = [receipt(dir), receipt(hedge)]
+  expect(evaluateCrossMarketOpeningAdmission(legs, old)).toMatchObject({
+    mode: 'shadow',
+    grantsLiveCapitalAuthority: false,
+    requiresGenuineJevEvidence: true,
+    policyHash: crossMarketOpeningPolicyHash,
+    status: 'UNKNOWN',
+    symbols: [],
+  })
+  const dirOk = crossMarketReceipt(dir, aligned, 0.8)
+  const hedgeOk = crossMarketReceipt(hedge, hedgeAligned, 0.65, { excursion: 0.1 })
+  // Missing one receipt fails closed (Jev cannot be bypassed)
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirOk])).toMatchObject({ status: 'UNKNOWN', symbols: [] })
+  // Duplicate receipt fails closed
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirOk, dirOk, hedgeOk])).toMatchObject({
+    status: 'UNKNOWN',
+    symbols: [],
+  })
+  // Valid receipts admit both legs in shadow mode
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirOk, hedgeOk])).toMatchObject({
+    mode: 'shadow',
+    grantsLiveCapitalAuthority: false,
+    requiresGenuineJevEvidence: true,
+    status: 'OBSERVED',
+    symbols: ['NVDA', 'AAPL'],
+  })
+  // Active Jev denial on aligned directional leg rejects the basket
+  const dirDenied = crossMarketReceipt(dir, aligned, 0.2)
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirDenied, hedgeOk])).toMatchObject({
+    status: 'OBSERVED',
+    symbols: [],
+  })
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirDenied, hedgeOk]).decisions[0]?.reason).toBe(
+    'OVERNIGHT_TRANSMISSION_REJECTED_BY_JEV',
+  )
+})
+
+test('under overnight headwind Jev must confirm overcoming the headwind; holidays rely on Jev chart evidence', () => {
+  const dirHeadwind = makeOvernight({
+    status: OvernightCrossMarketStatus.Headwind,
+    signedTransmissionBpsTrunc: '-160',
+    adverseHeadwindBpsFloor: '160',
+    shadowMultiplierBps: 6_334,
+  })
+  const hedgeAligned = makeOvernight({
+    status: OvernightCrossMarketStatus.Aligned,
+    signedTransmissionBpsTrunc: '160',
+  })
+  const legs = [
+    { ...dir, overnight: dirHeadwind },
+    { ...hedge, overnight: hedgeAligned },
+  ]
+  const hedgeOk = crossMarketReceipt(hedge, hedgeAligned, 0.8, { excursion: 0.1 })
+  // Strong chart opening (0.85) alone is insufficient if Jev gives only 0.55 on overcoming headwind
+  const dirWeak = crossMarketReceipt(dir, dirHeadwind, 0.55, { catalyst: 0.85 })
+  const rejected = evaluateCrossMarketOpeningAdmission(legs, [dirWeak, hedgeOk])
+  expect(rejected).toMatchObject({ status: 'OBSERVED', symbols: [] })
+  expect(rejected.decisions[0]?.reason).toBe('OVERNIGHT_HEADWIND_UNCONFIRMED_BY_JEV')
+  // When Jev genuinely confirms >= 0.70, directional leg passes
+  const dirStrong = crossMarketReceipt(dir, dirHeadwind, 0.8, { catalyst: 0.85 })
+  expect(evaluateCrossMarketOpeningAdmission(legs, [dirStrong, hedgeOk])).toMatchObject({
+    status: 'OBSERVED',
+    symbols: ['NVDA', 'AAPL'],
+  })
+  // Unobservable foreign holiday relies strictly on Jev's chart judgment (no fake penalty/boost)
+  const holiday = makeOvernight({
+    status: OvernightCrossMarketStatus.UnobservableForeignHoliday,
+    observedPeerCount: 1,
+    meanIdiosyncraticReturnBpsTrunc: null,
+    signedTransmissionBpsTrunc: null,
+    adverseHeadwindBpsFloor: null,
+    unobservableReason: 'insufficient_fresh_foreign_peers',
+  })
+  const hLegs = [
+    { ...dir, overnight: holiday },
+    { ...hedge, overnight: holiday },
+  ]
+  expect(
+    evaluateCrossMarketOpeningAdmission(hLegs, [
+      crossMarketReceipt(dir, holiday, 0.2),
+      crossMarketReceipt(hedge, holiday, 0.2, { excursion: 0.1 }),
+    ]),
+  ).toMatchObject({ status: 'OBSERVED', symbols: ['NVDA', 'AAPL'] })
 })
