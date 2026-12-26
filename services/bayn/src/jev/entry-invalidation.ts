@@ -1,5 +1,6 @@
 import { Result } from 'effect'
 
+import { canonicalHashV1Result } from '../hash'
 import { JevContractError } from './contract'
 import { jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -12,6 +13,112 @@ import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 
 export const JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS = 15 as const
+export const JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION = 'bayn.jev-entry-evidence-shadow-candidate.v1' as const
+export const JEV_ENTRY_EVIDENCE_SHADOW_COMPARISON_SCHEMA_VERSION =
+  'bayn.jev-entry-evidence-shadow-comparison.v1' as const
+
+export type JevEntryEvidenceShadowCandidateId =
+  | 'jev-v59-evidence-drift-p2-reversal.v1'
+  | 'jev-composite-reversal-drift.v1'
+
+export type JevEntryEvidenceShadowTargetScope = 'v59_xenon' | 'composite_non_xenon'
+
+export type JevEntryEvidenceShadowReversalScope = 'xenon_p2_midday_only' | 'all_target_plans'
+
+export interface JevEntryEvidenceShadowCandidateSpec {
+  readonly schemaVersion: typeof JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION
+  readonly candidateId: JevEntryEvidenceShadowCandidateId
+  readonly mode: 'shadow'
+  readonly grantsLiveCapitalAuthority: false
+  readonly targetScope: JevEntryEvidenceShadowTargetScope
+  readonly maximumTightQuoteSpreadBps: number
+  readonly enforceSpreadImmuneChase: boolean
+  readonly maximumChaseDriftBps: number | null
+  readonly reversalScope: JevEntryEvidenceShadowReversalScope
+  readonly maximumReversalDriftBps: number | null
+  readonly enforceOriginatingSignalBarReversal: boolean
+}
+
+export interface JevEntryEvidenceShadowCandidate extends JevEntryEvidenceShadowCandidateSpec {
+  readonly policyHash: string
+}
+
+const makeShadowCandidate = (spec: JevEntryEvidenceShadowCandidateSpec): JevEntryEvidenceShadowCandidate =>
+  Object.freeze({
+    ...spec,
+    policyHash: Result.getOrThrow(canonicalHashV1Result(spec)),
+  })
+
+export const v59EvidenceDriftP2ReversalShadowCandidate = makeShadowCandidate({
+  schemaVersion: JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION,
+  candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+  mode: 'shadow',
+  grantsLiveCapitalAuthority: false,
+  targetScope: 'v59_xenon',
+  maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+  enforceSpreadImmuneChase: true,
+  maximumChaseDriftBps: 10,
+  reversalScope: 'xenon_p2_midday_only',
+  maximumReversalDriftBps: 10,
+  enforceOriginatingSignalBarReversal: true,
+})
+
+export const compositeReversalDriftShadowCandidate = makeShadowCandidate({
+  schemaVersion: JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION,
+  candidateId: 'jev-composite-reversal-drift.v1',
+  mode: 'shadow',
+  grantsLiveCapitalAuthority: false,
+  targetScope: 'composite_non_xenon',
+  maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
+  enforceSpreadImmuneChase: false,
+  maximumChaseDriftBps: null,
+  reversalScope: 'all_target_plans',
+  maximumReversalDriftBps: 10,
+  enforceOriginatingSignalBarReversal: false,
+})
+
+export const jevEntryEvidenceShadowCandidates = Object.freeze({
+  [v59EvidenceDriftP2ReversalShadowCandidate.candidateId]: v59EvidenceDriftP2ReversalShadowCandidate,
+  [compositeReversalDriftShadowCandidate.candidateId]: compositeReversalDriftShadowCandidate,
+})
+
+export const verifyJevEntryEvidenceShadowCandidate = (
+  candidate: JevEntryEvidenceShadowCandidate,
+): Result.Result<JevEntryEvidenceShadowCandidate, JevContractError> =>
+  Result.gen(function* () {
+    if (candidate.schemaVersion !== JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Entry evidence shadow candidate schemaVersion is invalid' }),
+      )
+    }
+    if (candidate.mode !== 'shadow' || candidate.grantsLiveCapitalAuthority !== false) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Entry evidence shadow candidate must be shadow-only without live authority' }),
+      )
+    }
+    const registered = (
+      jevEntryEvidenceShadowCandidates as Readonly<Record<string, JevEntryEvidenceShadowCandidate | undefined>>
+    )[candidate.candidateId]
+    if (registered === undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: `Unknown entry evidence shadow candidate: ${candidate.candidateId}` }),
+      )
+    }
+    const { policyHash, ...spec } = candidate
+    const hashed = yield* canonicalHashV1Result(spec).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Failed to hash entry evidence shadow candidate', cause }),
+      ),
+    )
+    if (hashed !== policyHash || hashed !== registered.policyHash) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Entry evidence shadow candidate ${candidate.candidateId} failed policyHash verification`,
+        }),
+      )
+    }
+    return registered
+  })
 
 export type JevEntryEvidenceDriftFailureKind =
   | 'POST_OBSERVATION_CHASE'
