@@ -164,7 +164,6 @@ export interface DecisionContextInput {
   readonly targetWeights?: Readonly<Record<string, number>> | null | undefined
   readonly exitPolicyPlans?: Readonly<Record<string, unknown>> | null | undefined
   readonly orderedIntentIds?: readonly string[] | null | undefined
-  readonly batchRequestIds?: readonly string[] | null | undefined
   readonly batchRequestedCandidates?: readonly BatchRequestedCandidate[] | null | undefined
   readonly targetPlanStatus?: string | null | undefined
   readonly targetPlanReason?: string | null | undefined
@@ -280,6 +279,7 @@ export interface JevReceiptObservabilityCoverage {
 }
 
 export interface CoverageRowInput {
+  readonly symbol: string
   readonly recordKind: ReceiptObservabilityRecordKind
   readonly cycleId: string
   readonly protocolSchemaVersion: string | null
@@ -758,7 +758,8 @@ export const assessInferenceUsability = (input: {
 }
 
 /** Enforces src/jev/batch.ts subject, batch, and [completedAt, expiresAt) validity window rules. */
-export const assessDecisionBinding = (input: {
+const assessDecisionBinding = (input: {
+  readonly symbol: string
   readonly requestId: string
   readonly snapshotId: string | null
   readonly authorityGenerationHash: string | null
@@ -805,11 +806,8 @@ export const assessDecisionBinding = (input: {
   ) {
     return 'UNBOUND_BATCH'
   }
-  if (
-    !Array.isArray(decision.batchRequestIds) ||
-    input.requestId === '' ||
-    !decision.batchRequestIds.includes(input.requestId)
-  ) {
+  const matches = decision.batchRequestedCandidates?.filter((candidate) => candidate.requestId === input.requestId)
+  if (input.requestId === '' || matches?.length !== 1 || matches[0]?.symbol !== input.symbol) {
     return 'UNBOUND_BATCH'
   }
 
@@ -1199,8 +1197,8 @@ export const derivePairedDecisionAndExecution = (input: {
       decisionPresent === true &&
       input.protocolSchemaVersion != null &&
       isJevProtocolV58({ schemaVersion: input.protocolSchemaVersion }) &&
-      Array.isArray(input.decision?.batchRequestIds) &&
-      input.decision.batchRequestIds.length === 0
+      Array.isArray(input.decision?.batchRequestedCandidates) &&
+      input.decision.batchRequestedCandidates.length === 0
     const isDeterministicSelection = isDeterministicV58 && symbolSelected
 
     if (isDeterministicSelection) {
@@ -1240,7 +1238,7 @@ export const derivePairedDecisionAndExecution = (input: {
       !isDeterministicV58 &&
       (asNonEmptyString(input.requestId) !== null ||
         symbolSelected ||
-        (input.decision?.batchRequestIds?.length ?? 0) > 0)
+        (input.decision?.batchRequestedCandidates?.length ?? 0) > 0)
 
     if (isOmittedRequiredRequest) {
       return {
@@ -1306,6 +1304,7 @@ export const derivePairedDecisionAndExecution = (input: {
   const binding: DecisionBindingStatus | null =
     decisionPresent === true && input.decision !== undefined
       ? assessDecisionBinding({
+          symbol: input.symbol,
           requestId: input.requestId ?? '',
           snapshotId: input.snapshotId ?? null,
           authorityGenerationHash: input.authorityGenerationHash ?? null,
@@ -1501,6 +1500,7 @@ const increment = (counts: Map<string, number>, key: string): void => {
 export const summarizeJevReceiptObservabilityCoverage = (
   source: JevReceiptObservabilityCoverage['source'],
   rows: readonly CoverageRowInput[],
+  decisions?: ReadonlyMap<string, DecisionContextInput>,
 ): JevReceiptObservabilityCoverage => {
   const protocolVersionCounts = new Map<string, number>()
   const v59PolicyProfileCounts = new Map<string, number>()
@@ -1516,8 +1516,14 @@ export const summarizeJevReceiptObservabilityCoverage = (
   let receiptsMissingCount = 0
   let unknownDecisionCount = 0
   let unknownExecutionForSelectedCount = 0
+  // A different snapshot of the same symbol cannot stand in for a selected request.
+  const unmatchedSelections = new Set<string>()
+  for (const [cycleId, decision] of decisions ?? []) {
+    for (const symbol of decision.selectedSymbols ?? []) unmatchedSelections.add(`${cycleId}\u0000${symbol}`)
+  }
 
   for (const row of rows) {
+    if (row.decisionSelected === true) unmatchedSelections.delete(`${row.cycleId}\u0000${row.symbol}`)
     if (row.cycleId.length > 0) allCycles.add(row.cycleId)
     if (row.recordKind === 'EVALUATION_REQUEST') {
       requestRowCount += 1
@@ -1545,6 +1551,7 @@ export const summarizeJevReceiptObservabilityCoverage = (
       unknownDecisionCount += 1
     }
     if (
+      (row.decisionSelected === true && row.executionOutcome === 'EXECUTION_UNAVAILABLE') ||
       row.pairingOutcome === 'APPROVED_EXECUTION_UNAVAILABLE' ||
       row.pairingOutcome === 'DETERMINISTIC_EXECUTION_UNAVAILABLE' ||
       row.pairingOutcome === 'APPROVED_PENDING_OR_OPEN' ||
@@ -1575,7 +1582,7 @@ export const summarizeJevReceiptObservabilityCoverage = (
     v59PolicyProfileCounts: sortedCountMap(v59PolicyProfileCounts),
     pairingOutcomeCounts: sortedCountMap(pairingOutcomeCounts),
     decisionCoverageComplete: unknownDecisionCount === 0,
-    executionCoverageComplete: unknownExecutionForSelectedCount === 0,
+    executionCoverageComplete: unknownExecutionForSelectedCount === 0 && unmatchedSelections.size === 0,
     privateIdsRedacted: true,
   }
 }

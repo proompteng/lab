@@ -48,7 +48,7 @@ export { computeAccountBindingHash }
 export const jevReceiptObservabilitySchemaVersion = 'bayn.jev-receipt-observability.v2' as const
 export const jevReceiptObservabilityExportSchemaVersion = 'bayn.jev-receipt-observability-export.v2' as const
 
-export const legacyReceiptTsvColumns = [
+export const observabilityTsvColumns = [
   'request_id',
   'cycle_id',
   'symbol',
@@ -63,10 +63,6 @@ export const legacyReceiptTsvColumns = [
   'jev_completed_at',
   'jev_answers_json',
   'proposals_json',
-] as const
-
-export const observabilityTsvColumns = [
-  ...legacyReceiptTsvColumns,
   'protocol_version',
   'spread_bps',
   'displayed_bid_quantity_atoms',
@@ -918,23 +914,18 @@ export const extractCycleWithoutRequestRows = (input: {
   ]
 }
 
-export const extractCycleWithoutRequestRow = (input: {
-  readonly cycle: CycleContextInput
-  readonly decision?: DecisionContextInput | undefined
-  readonly execution?: ExecutionContextInput | undefined
-}): JevReceiptObservabilityRow => extractCycleWithoutRequestRows(input)[0]!
-
 export const buildJevReceiptObservabilityExport = (input: {
   readonly source: JevReceiptObservabilityCoverage['source']
   readonly sessionDate: string | null
   readonly accountBindingHash: string | null
   readonly rows: readonly JevReceiptObservabilityRow[]
+  readonly decisions?: ReadonlyMap<string, DecisionContextInput>
 }): JevReceiptObservabilityExport => ({
   schemaVersion: jevReceiptObservabilityExportSchemaVersion,
   sessionDate: input.sessionDate,
   accountBindingHash: input.accountBindingHash,
   rowCount: input.rows.length,
-  coverage: summarizeJevReceiptObservabilityCoverage(input.source, input.rows),
+  coverage: summarizeJevReceiptObservabilityCoverage(input.source, input.rows, input.decisions),
   rows: input.rows,
 })
 
@@ -1096,10 +1087,11 @@ const asBatchRequestedCandidates = (value: unknown): readonly BatchRequestedCand
   if (!Array.isArray(value)) return null
   const out: BatchRequestedCandidate[] = []
   for (const item of value) {
-    if (!isRecord(item)) continue
+    if (!isRecord(item)) return null
     const symbol = asNonEmptyString(item['symbol'])
     const requestId = asNonEmptyString(item['requestId'])
-    if (symbol !== null && requestId !== null) out.push({ symbol, requestId })
+    if (symbol === null || requestId === null) return null
+    out.push({ symbol, requestId })
   }
   return out
 }
@@ -1128,7 +1120,6 @@ const DbCycleDecisionRowSchema = Schema.Struct({
   targetWeights: Schema.NullOr(Schema.Unknown),
   exitPolicyPlans: Schema.NullOr(Schema.Unknown),
   orderedIntentIds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  batchRequestIds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   batchRequestedCandidates: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
   targetPlanStatus: Schema.NullOr(Schema.String),
   targetPlanReason: Schema.NullOr(Schema.String),
@@ -1302,56 +1293,49 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           to_char(c.terminal_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "terminalAt",
           dec.schema_version AS "decisionSchemaVersion",
           dec.decision_hash AS "decisionHash",
-          dec.document #>> '{bindings,strategyDecisionHash}' AS "strategyDecisionHash",
+          doc.bindings->>'strategyDecisionHash' AS "strategyDecisionHash",
           to_char(dec.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "decisionRecordedAt",
-          dec.document #>> '{strategyDecision,observedAt}' AS "observedAt",
-          dec.document #>> '{strategyDecision,decidedAt}' AS "decidedAt",
-          dec.document #>> '{strategyDecision,snapshotId}' AS "snapshotId",
-          dec.document #>> '{strategyDecision,evidence,batchPlan,authorityGenerationHash}' AS "authorityGenerationHash",
-          dec.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolSchemaVersion",
-          dec.document #>> '{strategyDecision,evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash",
-          dec.document #> '{strategyDecision,selectedSymbols}' AS "selectedSymbols",
-          dec.document #> '{strategyDecision,entryPlanRejections}' AS "entryPlanRejections",
-          dec.document #> '{strategyDecision,targetWeights}' AS "targetWeights",
+          doc."strategyDecision" ->> 'observedAt' AS "observedAt",
+          doc."strategyDecision" ->> 'decidedAt' AS "decidedAt",
+          doc."strategyDecision" ->> 'snapshotId' AS "snapshotId",
+          doc."strategyDecision" #>> '{evidence,batchPlan,authorityGenerationHash}' AS "authorityGenerationHash",
+          doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolSchemaVersion",
+          doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash",
+          doc."strategyDecision" -> 'selectedSymbols' AS "selectedSymbols",
+          doc."strategyDecision" -> 'entryPlanRejections' AS "entryPlanRejections",
+          doc."strategyDecision" -> 'targetWeights' AS "targetWeights",
           (
             SELECT jsonb_object_agg(
               entry.key,
               jsonb_build_object('levels', jsonb_build_object('proposalId', entry.value #>> '{levels,proposalId}'))
             )
-            FROM jsonb_each(COALESCE(dec.document #> '{strategyDecision,exitPolicy,plans}', '{}'::jsonb)) AS entry
+            FROM jsonb_each(COALESCE(doc."strategyDecision" #> '{exitPolicy,plans}', '{}'::jsonb)) AS entry
           ) AS "exitPolicyPlans",
-          dec.document #> '{orderedIntentIds}' AS "orderedIntentIds",
+          doc."orderedIntentIds" AS "orderedIntentIds",
           CASE
-            WHEN jsonb_typeof(dec.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array' THEN COALESCE(
-              (
-                SELECT jsonb_agg(cand->'request'->>'requestId')
-                FROM jsonb_array_elements(dec.document #> '{strategyDecision,evidence,batchPlan,candidates}') AS cand
-                WHERE cand->>'status' = 'REQUESTED'
-              ),
-              '[]'::jsonb
-            )
-            ELSE NULL
-          END AS "batchRequestIds",
-          CASE
-            WHEN jsonb_typeof(dec.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array' THEN COALESCE(
+            WHEN jsonb_typeof(doc."strategyDecision" #> '{evidence,batchPlan,candidates}') = 'array' THEN COALESCE(
               (
                 SELECT jsonb_agg(jsonb_build_object('symbol', cand->>'symbol', 'requestId', cand->'request'->>'requestId'))
-                FROM jsonb_array_elements(dec.document #> '{strategyDecision,evidence,batchPlan,candidates}') AS cand
+                FROM jsonb_array_elements(doc."strategyDecision" #> '{evidence,batchPlan,candidates}') AS cand
                 WHERE cand->>'status' = 'REQUESTED'
               ),
               '[]'::jsonb
             )
             ELSE NULL
           END AS "batchRequestedCandidates",
-          dec.document #>> '{targetPlan,status}' AS "targetPlanStatus",
-          dec.document #>> '{targetPlan,reason}' AS "targetPlanReason",
-          dec.document #>> '{strategyDecision,evidence,batchPlan,batchId}' AS "batchId",
-          dec.document #>> '{strategyDecision,evidence,batchPlan,expiresAt}' AS "batchExpiresAt",
-          dec.document #>> '{strategyDecision,evidence,batchResult,completedAt}' AS "batchCompletedAt",
-          dec.document #>> '{strategyDecision,evidence,batchResult,resultHash}' AS "batchResultHash"
+          doc."targetPlan"->>'status' AS "targetPlanStatus",
+          doc."targetPlan"->>'reason' AS "targetPlanReason",
+          doc."strategyDecision" #>> '{evidence,batchPlan,batchId}' AS "batchId",
+          doc."strategyDecision" #>> '{evidence,batchPlan,expiresAt}' AS "batchExpiresAt",
+          doc."strategyDecision" #>> '{evidence,batchResult,completedAt}' AS "batchCompletedAt",
+          doc."strategyDecision" #>> '{evidence,batchResult,resultHash}' AS "batchResultHash"
         FROM autonomous_cycles c
         LEFT JOIN autonomous_cycle_shadow_decisions dec
           ON dec.cycle_id = c.cycle_id AND dec.decision_hash = c.decision_hash
+        -- Unpack each large decision once. Repeated paths on the stored value decompress it for every field.
+        LEFT JOIN LATERAL jsonb_to_record(dec.document) AS doc(
+          bindings jsonb, "strategyDecision" jsonb, "orderedIntentIds" jsonb, "targetPlan" jsonb
+        ) ON true
         WHERE c.account_id = ${accountId}
           AND c.execution_session_date = ${sessionDate}::date
           AND c.strategy_name = 'jev'
@@ -1435,7 +1419,6 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
           targetWeights: asNumberRecord(row.targetWeights),
           exitPolicyPlans: isRecord(row.exitPolicyPlans) ? row.exitPolicyPlans : null,
           orderedIntentIds: asStringArray(row.orderedIntentIds),
-          batchRequestIds: asStringArray(row.batchRequestIds),
           batchRequestedCandidates: asBatchRequestedCandidates(row.batchRequestedCandidates),
           targetPlanStatus: row.targetPlanStatus,
           targetPlanReason: row.targetPlanReason,
@@ -1466,8 +1449,7 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         const requestId = asNonEmptyString(requestPayload['requestId']) ?? ''
         const symbol = asNonEmptyString(requestPayload['symbol']) ?? ''
         if (cycleId.length > 0) seenRequestCycles.add(cycleId)
-        if (requestId.length > 0) seenRequestIds.add(requestId)
-        if (cycleId.length > 0 && symbol.length > 0) seenRequestCycleSymbols.add(`${cycleId}\u0000${symbol}`)
+        if (requestId.length > 0) seenRequestIds.add(`${cycleId}\u0000${symbol}\u0000${requestId}`)
         const cycle = cycleById.get(cycleId)
         const decision = decisionByCycleId.get(cycleId)
         const strategyDecisionHash = decision?.strategyDecisionHash ?? null
@@ -1515,6 +1497,7 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
               isRecord(b) && typeof b['symbol'] === 'string' && typeof b['event_at'] === 'string',
           ),
         })
+        if (cycleId.length > 0 && symbol.length > 0) seenRequestCycleSymbols.add(`${cycleId}\u0000${symbol}`)
         return extracted
       })
 
@@ -1524,7 +1507,7 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         if (cycle === undefined) continue
         const decision = decisionByCycleId.get(row.cycleId)
         const omittedRequests = (decision?.batchRequestedCandidates ?? []).filter(
-          (candidate) => !seenRequestIds.has(candidate.requestId),
+          (candidate) => !seenRequestIds.has(`${row.cycleId}\u0000${candidate.symbol}\u0000${candidate.requestId}`),
         )
         const strategyDecisionHash = decision?.strategyDecisionHash ?? null
         const cycleIntents =
@@ -1568,8 +1551,8 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         })
         const isDeterministicV58 =
           identity.protocolSchemaVersion === 'bayn.jev.protocol.v58' &&
-          Array.isArray(decision.batchRequestIds) &&
-          decision.batchRequestIds.length === 0
+          Array.isArray(decision.batchRequestedCandidates) &&
+          decision.batchRequestedCandidates.length === 0
         if (!isDeterministicV58) {
           for (const symbol of decision.selectedSymbols ?? []) {
             if (seenRequestCycleSymbols.has(`${row.cycleId}\u0000${symbol}`) || emittedOmittedSymbols.has(symbol)) {
@@ -1592,12 +1575,10 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         sessionDate,
         accountBindingHash: computeAccountBindingHash(accountId),
         rows: [...requestRows, ...noRequestCycleRows],
+        decisions: decisionByCycleId,
       })
     }),
   )
-
-export const readJevReceiptObservability = (sql: PgClient.PgClient, accountId: string, sessionDate: string) =>
-  readJevReceiptObservabilityExport(sql, accountId, sessionDate).pipe(Effect.map((result) => result.rows))
 
 const usage =
   'Usage: bun services/bayn/tools/jev/receipt-observability-export.ts (--fixture PATH | --session YYYY-MM-DD --account ID) [--format json|tsv]'
@@ -1667,7 +1648,7 @@ const parseDecisionContext = (value: unknown): DecisionContextInput | undefined 
     targetWeights: asNumberRecord(value['targetWeights']),
     exitPolicyPlans: isRecord(value['exitPolicyPlans']) ? value['exitPolicyPlans'] : null,
     orderedIntentIds: asStringArray(value['orderedIntentIds']),
-    batchRequestIds: asStringArray(value['batchRequestIds']),
+    batchRequestedCandidates: asBatchRequestedCandidates(value['batchRequestedCandidates']),
     targetPlanStatus: asNonEmptyString(value['targetPlanStatus']),
     targetPlanReason: asNonEmptyString(value['targetPlanReason']),
     batchId: asNonEmptyString(value['batchId']),
@@ -1796,7 +1777,12 @@ export const runJevReceiptObservabilityExport = (argv: readonly string[]) =>
         return yield* readJevReceiptObservabilityExport(sql, account, session)
       }).pipe(
         // @effect-diagnostics-next-line strictEffectProvide:off -- CLI owns read-only DB pool
-        Effect.provide(PostgresClientLive({ operationTimeoutMs: 30_000, postgres: config })),
+        Effect.provide(
+          PostgresClientLive(
+            { operationTimeoutMs: 30_000, postgres: config },
+            { readOnly: true, applicationName: 'bayn-jev-observability', maxConnections: 1 },
+          ),
+        ),
       )
     }
     yield* print(

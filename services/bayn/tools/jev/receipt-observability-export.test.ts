@@ -32,12 +32,9 @@ import {
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import {
   computeAccountBindingHash,
-  extractCycleWithoutRequestRow,
   extractCycleWithoutRequestRows,
   extractJevReceiptObservabilityRow,
-  legacyReceiptTsvColumns,
   observabilityTsvColumns,
-  readJevReceiptObservability,
   readJevReceiptObservabilityExport,
   renderJevReceiptObservabilityJson,
   renderJevReceiptObservabilityTsv,
@@ -382,7 +379,7 @@ const validDecision = (overrides?: Record<string, unknown>) => ({
   entryPlanRejections: {},
   targetWeights: { NVDA: 0.25 },
   orderedIntentIds: ['d'.repeat(64)],
-  batchRequestIds: ['1'.repeat(64)],
+  batchRequestedCandidates: [{ symbol: 'NVDA', requestId: '1'.repeat(64) }],
   batchId: '9'.repeat(64),
   batchExpiresAt: '2026-12-24T15:16:12.312Z',
   batchCompletedAt: '2026-12-24T15:16:03.143Z',
@@ -596,7 +593,7 @@ describe('Jev receipt observability exporter', () => {
       decision: validDecision({
         decisionHash: 'c476a68ccc8f40c7832c156d0baad0f9cb5c28a742c671adba1fcc7e6d75815f',
         strategyDecisionHash: stratDecHash,
-        batchRequestIds: [requestId],
+        batchRequestedCandidates: [{ symbol: 'NVDA', requestId }],
         entryPlanRejections: { SMH: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' },
         exitPolicyPlans: { NVDA: { levels: { proposalId } } },
       }),
@@ -690,7 +687,7 @@ describe('Jev receipt observability exporter', () => {
       }),
       resolution: { status: 'RECORDED', resolutionHash: '8'.repeat(64), receiptHash: '5'.repeat(64) },
       batch: validBatch,
-      decision: validDecision(),
+      decision: validDecision({ batchRequestedCandidates: [{ symbol: 'QQQ', requestId: '1'.repeat(64) }] }),
       execution: { entryIntentId: null },
     })
     expect(deferred.pairingOutcome).toBe('APPROVED_DEFERRED_OTHER_LEG')
@@ -802,7 +799,10 @@ describe('Jev receipt observability exporter', () => {
       }),
       resolution: { status: 'RECORDED', resolutionHash: '8'.repeat(64), receiptHash: '5'.repeat(64) },
       batch: validBatch,
-      decision: validDecision({ entryPlanRejections: { QQQ: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' } }),
+      decision: validDecision({
+        batchRequestedCandidates: [{ symbol: 'QQQ', requestId: '1'.repeat(64) }],
+        entryPlanRejections: { QQQ: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' },
+      }),
     })
     expect(basketVeto.pairingOutcome).toBe('VETOED_BASKET_OR_POLICY')
 
@@ -822,7 +822,10 @@ describe('Jev receipt observability exporter', () => {
       }),
       resolution: { status: 'RECORDED', resolutionHash: '8'.repeat(64), receiptHash: '5'.repeat(64) },
       batch: validBatch,
-      decision: validDecision({ entryPlanRejections: { QQQ: 'NO_FUNDED_CANDIDATES' } }),
+      decision: validDecision({
+        batchRequestedCandidates: [{ symbol: 'QQQ', requestId: '1'.repeat(64) }],
+        entryPlanRejections: { QQQ: 'NO_FUNDED_CANDIDATES' },
+      }),
     })
     expect(unfunded.pairingOutcome).toBe('REJECTED_UNFUNDED')
 
@@ -1054,7 +1057,7 @@ describe('Jev receipt observability exporter', () => {
       ],
     ] as const) {
       const strategyProtocolHash = 'strategyProtocolHash' in doc ? doc.strategyProtocolHash : protocolHashFor(doc)
-      const noReq = extractCycleWithoutRequestRow({
+      const noReq = extractCycleWithoutRequestRows({
         cycle: {
           cycleId: '2f401c9519d4cd3c91199f50a6fe93f69f48c3e6eb82c49605f4b4de4cebadef',
           sessionDate: '2026-12-24',
@@ -1063,7 +1066,7 @@ describe('Jev receipt observability exporter', () => {
           terminalReason: 'BLOCKED_UNUSED_ENTRY_EXPIRED',
           decisionHash: null,
         },
-      })
+      })[0]!
       expect(noReq.protocolSchemaVersion).toBe('bayn.jev.protocol.v59')
       expect(noReq.equityPolicyHash).toBe(expectedEquityHash)
       expect(noReq.v59PolicyProfile).toBe(expectedProfile)
@@ -1085,7 +1088,7 @@ describe('Jev receipt observability exporter', () => {
         selectedSymbols: ['AAPL'],
         targetWeights: { AAPL: 0.25 },
         exitPolicyPlans: { AAPL: { levels: { proposalId } } },
-        batchRequestIds: [],
+        batchRequestedCandidates: [],
       }),
       execution: validExecution({
         entryIntentSymbol: 'AAPL',
@@ -1404,6 +1407,11 @@ describe('Jev receipt observability exporter', () => {
     expect(jevAfterBatch.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
     expect(jevAfterBatch.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
     expect(jevAfterBatch.entryIntentId).toBeNull()
+    expect(jevAfterBatch.decisionSelected).toBe(true)
+    expect(jevAfterBatch.executionOutcome).toBe('EXECUTION_UNAVAILABLE')
+    expect(JSON.parse(renderJevReceiptObservabilityJson([jevAfterBatch])).coverage.executionCoverageComplete).toBe(
+      false,
+    )
 
     // 6. Missing batch membership & missing orderedIntentIds fail closed.
     const missingBatch = extractJevReceiptObservabilityRow({
@@ -1411,24 +1419,27 @@ describe('Jev receipt observability exporter', () => {
       receiptPayload: baseRec,
       resolution: baseRes,
       batch: { batchId: null },
-      decision: validDecision({ batchId: null, batchResultHash: null, batchRequestIds: null }),
+      decision: validDecision({ batchId: null, batchResultHash: null, batchRequestedCandidates: null }),
       execution: validExecution(),
     })
     expect(missingBatch.jevApprovalStatus).toBe('INFERENCE_UNAVAILABLE')
     expect(missingBatch.pairingOutcome).toBe('INFERENCE_UNAVAILABLE')
     expect(missingBatch.entryIntentId).toBeNull()
 
-    const missingBatchRequestIds = extractJevReceiptObservabilityRow({
-      requestPayload: baseReq,
-      receiptPayload: baseRec,
-      resolution: baseRes,
-      batch: validBatch,
-      decision: validDecision({ batchRequestIds: null }),
-      execution: validExecution(),
-    })
-    expect(missingBatchRequestIds.jevApprovalStatus).toBe('UNBOUND_TO_DECISION')
-    expect(missingBatchRequestIds.pairingOutcome).toBe('UNBOUND_SNAPSHOT')
-    expect(missingBatchRequestIds.entryIntentId).toBeNull()
+    const candidate = { symbol: 'NVDA', requestId: '1'.repeat(64) }
+    for (const batchRequestedCandidates of [null, [{ ...candidate, symbol: 'QQQ' }], [candidate, candidate]]) {
+      const unbound = extractJevReceiptObservabilityRow({
+        requestPayload: baseReq,
+        receiptPayload: baseRec,
+        resolution: baseRes,
+        batch: validBatch,
+        decision: validDecision({ batchRequestedCandidates }),
+        execution: validExecution(),
+      })
+      expect(unbound.jevApprovalStatus).toBe('UNBOUND_TO_DECISION')
+      expect(unbound.pairingOutcome).toBe('UNBOUND_SNAPSHOT')
+      expect(unbound.entryIntentId).toBeNull()
+    }
 
     const missingOrderedIds = extractJevReceiptObservabilityRow({
       requestPayload: baseReq,
@@ -1498,14 +1509,13 @@ describe('Jev receipt observability exporter', () => {
     expect(genuinelyNotPlanned.pairingOutcome).toBe('APPROVED_NOT_PLANNED')
   })
 
-  test('TSV preserves the exact 14 legacy jev_completed_receipts columns first and CLI fixture mode emits coverage', async () => {
+  test('TSV and CLI expose the receipt observations and coverage', async () => {
     const row = extractJevReceiptObservabilityRow({
       requestPayload: makeRequestPayload({ displayedBidQuantityAtoms: '50000000000' }),
       receiptPayload: makeReceiptPayload(true),
     })
     const tsv = renderJevReceiptObservabilityTsv([row])
     const [header, body] = tsv.split('\n')
-    expect(header?.split('\t').slice(0, 14)).toEqual([...legacyReceiptTsvColumns])
     expect(header?.split('\t')).toEqual([...observabilityTsvColumns])
     expect(body?.split('\t')).toHaveLength(observabilityTsvColumns.length)
     expect(JSON.parse(renderJevReceiptObservabilityJson([row]))).toMatchObject({
@@ -1590,6 +1600,7 @@ describe('Jev receipt observability exporter', () => {
     const missingCycleId = 'd'.repeat(64)
     const decisionHash = 'e'.repeat(64)
 
+    let plannedSymbol = 'NVDA'
     const sql = postgresQueryFixture(
       Object.assign(
         (parts: TemplateStringsArray) => {
@@ -1658,7 +1669,7 @@ describe('Jev receipt observability exporter', () => {
                 targetWeights: { NVDA: 0.25 },
                 exitPolicyPlans: { NVDA: { levels: { proposalId } } },
                 orderedIntentIds: ['7'.repeat(64)],
-                batchRequestIds: ['1'.repeat(64)],
+                batchRequestedCandidates: [{ symbol: plannedSymbol, requestId: '1'.repeat(64) }],
                 targetPlanStatus: 'PLANNED',
                 targetPlanReason: null,
                 batchId: '9'.repeat(64),
@@ -1690,7 +1701,7 @@ describe('Jev receipt observability exporter', () => {
                 targetWeights: null,
                 exitPolicyPlans: null,
                 orderedIntentIds: null,
-                batchRequestIds: null,
+                batchRequestedCandidates: null,
                 targetPlanStatus: null,
                 targetPlanReason: null,
                 batchId: null,
@@ -1763,7 +1774,10 @@ describe('Jev receipt observability exporter', () => {
       privateIdsRedacted: true,
     })
 
-    const legacyRows = await Effect.runPromise(readJevReceiptObservability(sql, secretAccount, '2026-12-24'))
-    expect(legacyRows).toHaveLength(2)
+    plannedSymbol = 'QQQ'
+    const mismatch = await Effect.runPromise(readJevReceiptObservabilityExport(sql, secretAccount, '2026-12-24'))
+    expect(mismatch.coverage.executionCoverageComplete).toBe(false)
+    expect(mismatch.rows.every((row) => row.entryIntentId === null)).toBe(true)
+    expect(mismatch.rows.find((row) => row.symbol === 'NVDA')?.pairingOutcome).toBe('UNBOUND_SNAPSHOT')
   })
 })
