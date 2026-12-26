@@ -13,10 +13,12 @@ import {
   OrderType,
   ReconciliationStatus,
   TerminalOutcome,
+  TimeInForce,
   type Intent,
   type Order,
   type Position,
 } from '../execution/contracts'
+import { utcInstantFromEpochMillis } from '../time'
 import { inspectPreparedMutation } from './mutation-lifecycle'
 import { legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
 import {
@@ -546,6 +548,57 @@ export const mutationRecoveryIsDue = (event: MutationEvent, observedAt: string):
 
 export const executionSubmitExpiresAt = (documentExpiresAt: string, riskDecisionExpiresAt: string): string =>
   riskDecisionExpiresAt < documentExpiresAt ? riskDecisionExpiresAt : documentExpiresAt
+
+export const v59RestingDayEntryWorkingWindowMs = 30_000
+
+export interface ExecutionPendingEntryExpiryInput {
+  readonly submissionCutoffAt: string
+  readonly documentExpiresAt: string
+  readonly riskDecisionExpiresAt: string
+  readonly riskDecisionDecidedAt?: string
+  readonly intentCreatedAt: string
+  readonly intentTimeInForce: TimeInForce
+  readonly latestSubmit?: Pick<MutationEvent, 'eventType' | 'occurredAt'>
+  readonly decisionTtlMs?: number
+  readonly maxIntentAgeMs?: number
+  readonly isV59ProtectedEntry: boolean
+}
+
+export const executionPendingEntryExpiresAt = (input: ExecutionPendingEntryExpiryInput): string => {
+  const submitExpiresAt = executionSubmitExpiresAt(input.submissionCutoffAt, input.riskDecisionExpiresAt)
+  if (!input.isV59ProtectedEntry || input.intentTimeInForce !== TimeInForce.Day || input.latestSubmit === undefined) {
+    return submitExpiresAt
+  }
+  const submitExpiresMs = Date.parse(submitExpiresAt)
+  const cutoffMs = Date.parse(input.submissionCutoffAt)
+  const docExpiresMs = Date.parse(input.documentExpiresAt)
+  const anchorAt =
+    input.latestSubmit.eventType === MutationEventType.SubmitAccepted
+      ? input.latestSubmit.occurredAt
+      : input.intentCreatedAt
+  const anchorMs = Date.parse(anchorAt)
+  if (
+    !Number.isFinite(submitExpiresMs) ||
+    !Number.isFinite(cutoffMs) ||
+    !Number.isFinite(docExpiresMs) ||
+    !Number.isFinite(anchorMs)
+  ) {
+    return submitExpiresAt
+  }
+  let hardCeilingMs = Math.min(cutoffMs, docExpiresMs)
+  if (input.riskDecisionDecidedAt !== undefined && input.decisionTtlMs !== undefined) {
+    const decidedMs = Date.parse(input.riskDecisionDecidedAt)
+    if (!Number.isFinite(decidedMs) || !Number.isFinite(input.decisionTtlMs)) return submitExpiresAt
+    hardCeilingMs = Math.min(hardCeilingMs, decidedMs + input.decisionTtlMs)
+  }
+  if (input.maxIntentAgeMs !== undefined) {
+    const createdMs = Date.parse(input.intentCreatedAt)
+    if (!Number.isFinite(createdMs) || !Number.isFinite(input.maxIntentAgeMs)) return submitExpiresAt
+    hardCeilingMs = Math.min(hardCeilingMs, createdMs + input.maxIntentAgeMs)
+  }
+  const workingExpiresMs = Math.min(anchorMs + v59RestingDayEntryWorkingWindowMs, hardCeilingMs)
+  return utcInstantFromEpochMillis(Math.max(submitExpiresMs, workingExpiresMs))
+}
 
 export const expiredExecutionPlanTerminalReason = (
   observedAt: string,
