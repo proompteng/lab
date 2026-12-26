@@ -3,6 +3,7 @@ import { Clock, Effect, Layer, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { prepareOpeningHedge, replayOpeningHedge } from '../../tools/jev/opening-hedge'
+import { xenonWindowProtocolHash } from '../db/candidate-observation-postgres'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { prepareObservePlanner } from '../observe-composition/decision-builder'
 import { recordedPlanMatches } from '../shadow-decision-contract/streaming-pricing-verification'
@@ -1461,5 +1462,205 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     // Unclamped v59 keeps the execution limit marketable at/above the drifted ask and within the 10bp ceiling.
     expect(unclampedPricing.expectedExecutionPriceMicros).toBeGreaterThanOrEqual(unclampedDriftedAsk)
     expect(unclampedPricing.expectedExecutionPriceMicros).toBeLessThanOrEqual(unclampedCeiling)
+  })
+
+  test('xenonWindowProtocolHash resolves and isolates v58, v59 clamped, and v59 unclamped identities', () => {
+    const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
+    const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
+    const v59Unclamped = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59UnclampedEntryDocument))
+    expect(xenonWindowProtocolHash(v58)).toBe(candidateJevProtocolV58Identity.protocolHash)
+    expect(xenonWindowProtocolHash(v59)).toBe(candidateJevProtocolV59Identity.protocolHash)
+    expect(xenonWindowProtocolHash(v59Unclamped)).toBe(candidateJevProtocolV59UnclampedEntryIdentity.protocolHash)
+    expect(xenonWindowProtocolHash(v59Unclamped)).not.toBe(candidateJevProtocolV59Identity.protocolHash)
+    // Tampered equityPolicyHash must fail closed (null) instead of falling back to v58/v59.
+    expect(xenonWindowProtocolHash({ ...v59Unclamped, equityPolicyHash: '0'.repeat(64) })).toBeNull()
+  })
+
+  test('v59 unclamped full path handles wide-spread LONG/SHORT, tight-to-wide transition, and caps >10bp adverse drift', async () => {
+    const decideUnclamped = async (fixture: ReturnType<typeof makeV59Fixture>) => {
+      const batch = await runV59BatchWithStubClient(fixture, (_, req) => Effect.succeed(makeV59Response(req)))
+      return Result.getOrThrow(
+        decideJevEntry({
+          observation: fixture.observation.payload,
+          batchPlan: batch.plan,
+          batchResult: batch.batchResult,
+          decidedAt: batch.decidedAt,
+        }),
+      )
+    }
+
+    // 1. Wide-spread LONG (>5bp spread, ~12bp): compileJevEntry sets unclamped tradeAnchoredDecision and
+    //    deriveExecutionIntentPricing with limitSlippageBps=0n yields the exact inward-quantized +10bp limit.
+    const baseLong = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV59UnclampedEntryDocument,
+      minute: 180,
+      shortAllowed: false,
+      previousBucket: true,
+    })
+    const baseLongTarget = await decideUnclamped(baseLong)
+    expect(baseLongTarget.selectedSymbols).toHaveLength(1)
+    const longSym = baseLongTarget.selectedSymbols[0]!
+    const baseLongTrade = baseLong.snapshot.trades.findLast((t) => t.symbol === longSym)!
+    const wideBid = Number((baseLongTrade.price - 0.05).toFixed(2))
+    const wideAsk = Number((baseLongTrade.price + 0.07).toFixed(2))
+    const wideLongFixture = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV59UnclampedEntryDocument,
+      minute: 180,
+      shortAllowed: false,
+      previousBucket: true,
+      quoteOverrides: { [longSym]: { bidPrice: wideBid, askPrice: wideAsk } },
+    })
+    const wideLongTarget = await decideUnclamped(wideLongFixture)
+    expect(wideLongTarget.selectedSymbols[0]).toBe(longSym)
+    const wideLongCompiled = Result.getOrThrow(
+      compileJevEntry(wideLongTarget, wideLongFixture.snapshot, wideLongFixture.snapshot),
+    )
+    const wideLongTa = wideLongCompiled.tradeAnchoredDecisions?.[longSym]
+    expect(wideLongTa).toBeDefined()
+    expect(wideLongTa?.admitted).toBe(true)
+    expect(wideLongTa?.recoveredFromWideIexSpread).toBe(true)
+    expect(wideLongTa?.clampedToDisplayedQuote).toBe(false)
+    const wideLongPlan = wideLongTarget.exitPolicy.plans[longSym]!
+    expect(wideLongPlan.levels.schemaVersion).toBe('bayn.jev-strategy-exit-plan.v4')
+    const wideLongCeiling =
+      wideLongPlan.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4'
+        ? BigInt(wideLongPlan.levels.maximumEntryPriceMicros!)
+        : 0n
+    const wideLongExpected = (BigInt(Math.round(baseLongTrade.price * 1_000_000)) * 10_010n) / 10_000n
+    const wideLongQuantized = (wideLongExpected / 10_000n) * 10_000n
+    expect(BigInt(wideLongTa!.entryLimitPriceMicros!)).toBe(wideLongQuantized)
+    expect(wideLongCeiling).toBe(wideLongQuantized)
+    const wideLongPricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol: longSym,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: BigInt(wideLongCompiled.maximumBuyQuantityAtoms[longSym]!),
+        referencePriceMicros: BigInt(wideLongCompiled.askPriceMicros[longSym]!),
+        limitSlippageBps: 0n,
+        maximumBuyPriceMicros: wideLongCeiling,
+      }),
+    )
+    expect(wideLongPricing.expectedExecutionPriceMicros).toBe(wideLongQuantized)
+
+    // 2. Tight-to-wide transition: tight obs quote sets +10bp ceiling; wide pricing quote evaluates
+    //    trade-anchored pricing and remains bounded by the observation ceiling.
+    const tightObsQuote = baseLong.snapshot.latestQuotes[longSym]!
+    const tightObsCeiling =
+      baseLongTarget.exitPolicy.plans[longSym]!.levels.schemaVersion === 'bayn.jev-strategy-exit-plan.v4'
+        ? BigInt(baseLongTarget.exitPolicy.plans[longSym]!.levels.maximumEntryPriceMicros!)
+        : 0n
+    const tightToWideSnap = {
+      ...baseLong.snapshot,
+      latestQuotes: {
+        ...baseLong.snapshot.latestQuotes,
+        [longSym]: {
+          ...tightObsQuote,
+          bidPrice: Number((tightObsQuote.bidPrice - 0.06).toFixed(2)),
+          askPrice: Number((tightObsQuote.askPrice + 0.06).toFixed(2)),
+        },
+      },
+    }
+    const tightToWideCompiled = Result.getOrThrow(compileJevEntry(baseLongTarget, baseLong.snapshot, tightToWideSnap))
+    expect(tightToWideCompiled.tradeAnchoredDecisions?.[longSym]?.clampedToDisplayedQuote).toBe(false)
+    const tightToWidePricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol: longSym,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: BigInt(tightToWideCompiled.maximumBuyQuantityAtoms[longSym]!),
+        referencePriceMicros: BigInt(tightToWideCompiled.askPriceMicros[longSym]!),
+        limitSlippageBps: 0n,
+        maximumBuyPriceMicros: tightObsCeiling,
+      }),
+    )
+    expect(tightToWidePricing.expectedExecutionPriceMicros).toBeLessThanOrEqual(tightObsCeiling)
+
+    // 3. Negative control: post-Jev +25bp adverse ask drift MUST still be capped at +10bp observation ceiling.
+    const chasedAsk = Number((tightObsQuote.askPrice * 1.0025).toFixed(2))
+    const chasedSnap = {
+      ...baseLong.snapshot,
+      latestQuotes: {
+        ...baseLong.snapshot.latestQuotes,
+        [longSym]: {
+          ...tightObsQuote,
+          askPrice: chasedAsk,
+        },
+      },
+    }
+    const chasedCompiled = Result.getOrThrow(compileJevEntry(baseLongTarget, baseLong.snapshot, chasedSnap))
+    const chasedPricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol: longSym,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: BigInt(chasedCompiled.maximumBuyQuantityAtoms[longSym]!),
+        referencePriceMicros: BigInt(chasedCompiled.askPriceMicros[longSym]!),
+        limitSlippageBps: 10n,
+        maximumBuyPriceMicros: tightObsCeiling,
+      }),
+    )
+    expect(chasedPricing.expectedExecutionPriceMicros).toBe(tightObsCeiling)
+    expect(chasedPricing.expectedExecutionPriceMicros).toBeLessThan(BigInt(Math.round(chasedAsk * 1_000_000)))
+
+    // 4. Wide-spread SHORT (>5bp spread): inward-quantized UP -10bp floor honored end-to-end.
+    const baseShort = makeV59Fixture({
+      protocolDocument: candidateJevProtocolV59UnclampedEntryDocument,
+      minute: 180,
+      shortAllowed: true,
+      previousBucket: true,
+    })
+    const baseShortTarget = await decideUnclamped(baseShort)
+    const shortSym = baseShortTarget.selectedSymbols.find(
+      (s) => baseShortTarget.exitPolicy.plans[s]?.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1',
+    )
+    if (shortSym !== undefined) {
+      const shortTrade = baseShort.snapshot.trades.findLast((t) => t.symbol === shortSym)!
+      const wideShortFixture = makeV59Fixture({
+        protocolDocument: candidateJevProtocolV59UnclampedEntryDocument,
+        minute: 180,
+        shortAllowed: true,
+        previousBucket: true,
+        quoteOverrides: {
+          [shortSym]: {
+            bidPrice: Number((shortTrade.price - 0.08).toFixed(2)),
+            askPrice: Number((shortTrade.price + 0.08).toFixed(2)),
+          },
+        },
+      })
+      const wideShortTarget = await decideUnclamped(wideShortFixture)
+      const shortPlan = wideShortTarget.exitPolicy.plans[shortSym]!
+      expect(shortPlan.levels.schemaVersion).toBe('bayn.jev-short-strategy-exit-plan.v1')
+      const wideShortCompiled = Result.getOrThrow(
+        compileJevEntry(wideShortTarget, wideShortFixture.snapshot, wideShortFixture.snapshot),
+      )
+      const wideShortTa = wideShortCompiled.tradeAnchoredDecisions?.[shortSym]
+      expect(wideShortTa?.admitted).toBe(true)
+      expect(wideShortTa?.clampedToDisplayedQuote).toBe(false)
+      const rawShortFloor = (BigInt(Math.round(shortTrade.price * 1_000_000)) * 9_990n + 9_999n) / 10_000n
+      const quantizedShortFloor = ((rawShortFloor + 9_999n) / 10_000n) * 10_000n
+      expect(BigInt(wideShortTa!.entryLimitPriceMicros!)).toBe(quantizedShortFloor)
+      const shortFloor =
+        shortPlan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1'
+          ? BigInt(shortPlan.levels.minimumEntryPriceMicros)
+          : 0n
+      expect(shortFloor).toBe(quantizedShortFloor)
+      const wideShortPricing = Result.getOrThrow(
+        deriveExecutionIntentPricing({
+          symbol: shortSym,
+          side: OrderSide.Sell,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: BigInt(wideShortCompiled.maximumSellQuantityAtoms[shortSym]!),
+          referencePriceMicros: BigInt(wideShortCompiled.bidPriceMicros[shortSym]!),
+          limitSlippageBps: 0n,
+          minimumSellPriceMicros: shortFloor,
+        }),
+      )
+      expect(wideShortPricing.expectedExecutionPriceMicros).toBe(quantizedShortFloor)
+    }
   })
 })

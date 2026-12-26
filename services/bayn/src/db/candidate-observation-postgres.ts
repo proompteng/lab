@@ -27,8 +27,10 @@ import {
 import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV59UnclampedEntryIdentity,
   jevBehaviorHash,
   matchesQualifyingJevProtocolIdentity,
+  usesUnclampedXenonEntryLimits,
 } from '../jev/protocol'
 import { isJevProtocolV59 } from '../jev/protocol-features'
 import { xenonEntryWindow } from '../jev/xenon-window'
@@ -351,6 +353,17 @@ const readXenonWindowQuery = (
     ORDER BY c.cycle_id
   `
 
+export const xenonWindowProtocolHash = (
+  protocol: Parameters<typeof matchesQualifyingJevProtocolIdentity>[0],
+): string | null => {
+  const { protocolHash } = usesUnclampedXenonEntryLimits(protocol)
+    ? candidateJevProtocolV59UnclampedEntryIdentity
+    : isJevProtocolV59(protocol)
+      ? candidateJevProtocolV59Identity
+      : candidateJevProtocolV58Identity
+  return matchesQualifyingJevProtocolIdentity(protocol, protocolHash) ? protocolHash : null
+}
+
 export const makeCandidateObservationStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   return {
@@ -376,10 +389,8 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       Effect.gen(function* () {
         const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
         if (window === null) return null
-        const { protocolHash } = isJevProtocolV59(input.protocol)
-          ? candidateJevProtocolV59Identity
-          : candidateJevProtocolV58Identity
-        if (!matchesQualifyingJevProtocolIdentity(input.protocol, protocolHash)) return null
+        const protocolHash = xenonWindowProtocolHash(input.protocol)
+        if (protocolHash === null) return null
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(
             Schema.Struct({

@@ -11,8 +11,11 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
+  candidateJevProtocolV59UnclampedEntryDocument,
+  candidateJevProtocolV59UnclampedEntryIdentity,
   decodeJevProtocol,
   retainedJevProtocolV46Document,
+  usesUnclampedXenonEntryLimits,
 } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
@@ -33,6 +36,7 @@ import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-s
 const session = { date: '2026-09-04', openAt: '2026-09-04T13:30:00.000Z', closeAt: '2026-09-04T20:00:00.000Z' }
 const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
 const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
+const v59Unclamped = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59UnclampedEntryDocument))
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const runtime = ManagedRuntime.make(
@@ -114,9 +118,11 @@ const xenonWindowFixture = Effect.gen(function* () {
     Effect.forEach([cycleId, sibling, second], (id) =>
       insertCycle(
         id,
-        protocol.schemaVersion === v59.schemaVersion
-          ? candidateJevProtocolV59Identity.protocolHash
-          : candidateJevProtocolV58Identity.protocolHash,
+        usesUnclampedXenonEntryLimits(protocol)
+          ? candidateJevProtocolV59UnclampedEntryIdentity.protocolHash
+          : protocol.schemaVersion === v59.schemaVersion
+            ? candidateJevProtocolV59Identity.protocolHash
+            : candidateJevProtocolV58Identity.protocolHash,
       ),
     )
   const read = (minute: number, protocol = v59, marketSession = session) =>
@@ -210,6 +216,43 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         }),
       ))
   }
+
+  test('v59 unclamped entry binds opening-window fills through grace period and isolates protocol identities', () =>
+    withXenonWindow(({ initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v59Unclamped)
+        yield* insertObservation(sibling, 'obs-unclamped-1', intent, 'NVDA', minuteEnd(1))
+        yield* insertObservation(second, 'obs-unclamped-2', otherIntent, 'INTC', minuteEnd(3))
+        const nvda = {
+          cycleId: sibling,
+          authorityGenerationHash: authority,
+          symbol: 'NVDA',
+          protectionIntentIds: [intent],
+        }
+        expect(yield* read(1, v59Unclamped)).toEqual([nvda])
+        expect(yield* read(2, v59Unclamped)).toEqual([nvda])
+        expect(yield* read(3, v59Unclamped)).toEqual([
+          nvda,
+          { cycleId: second, authorityGenerationHash: authority, symbol: 'INTC', protectionIntentIds: [otherIntent] },
+        ])
+        expect(yield* read(4, v59Unclamped)).toBeNull()
+        // Clamped v59 and v58 cannot read unclamped v59 window fills.
+        expect(yield* read(1, v59)).toBeNull()
+        expect(yield* read(1, v58)).toBeNull()
+      }),
+    ))
+
+  test('v59 clamped cycles are isolated from v59 unclamped window reads', () =>
+    withXenonWindow(({ initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v59)
+        yield* insertObservation(sibling, 'obs-clamped-1', intent, 'NVDA', minuteEnd(1))
+        expect(yield* read(1, v59)).toEqual([
+          { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
+        ])
+        expect(yield* read(1, v59Unclamped)).toBeNull()
+      }),
+    ))
 
   test('Rolling Xenon covers each scheduled origin and grace minute, respecting early closes', () =>
     withXenonWindow(({ sql, initialize, insertObservation, read }) =>
