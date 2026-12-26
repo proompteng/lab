@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 
-import { OrderSide, OrderStatus } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, TerminalOutcome } from '@/src/execution/contracts'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema as Count,
@@ -201,6 +201,71 @@ const XenonP2SingleLegShadowSummary = Schema.Struct({
   matchedCounterfactualGrossDeltaMicros: money,
   matchedCounterfactualDirectFeesSavedMicros: Schema.NullOr(UnsignedMicros),
 })
+const XenonRealizedPairArmSummary = Schema.Struct({
+  computable: Bool,
+  retainedEntries: Count,
+  droppedEntries: Count,
+  droppedFilledEntries: Count,
+  droppedUnfilledEntries: Count,
+  unattributedDroppedFilledEntries: Count,
+  droppedSymbols: symbols,
+  droppedActualGrossRealizedMicros: money,
+  avoidedLossGrossMicros: Schema.NullOr(UnsignedMicros),
+  foregoneGainGrossMicros: Schema.NullOr(UnsignedMicros),
+  counterfactualGrossRealizedMicros: money,
+  counterfactualGrossDeltaMicros: money,
+  directFeesSavedMicros: Schema.NullOr(UnsignedMicros),
+  counterfactualModeledSessionFeesMicros: Schema.NullOr(UnsignedMicros),
+  modeledSessionFeesSavedMicros: money,
+  counterfactualModeled2027FeesMicros: Schema.NullOr(UnsignedMicros),
+  modeled2027FeesSavedMicros: money,
+  counterfactualNetHoldingPostedFeesMicros: money,
+  counterfactualNetAfterModeledSessionFeesMicros: money,
+  counterfactualNetAfterModeled2027FeesMicros: money,
+  counterfactualGrossExcludingDominantWinnerMicros: money,
+  counterfactualGrossExcludingTopSymbolMicros: money,
+})
+const XenonRealizedPairDeltas = Schema.Struct({
+  p2OverControl: money,
+  reentryOverControl: money,
+  jointOverControl: money,
+  jointOverP2: money,
+  jointOverReentry: money,
+})
+const XenonRealizedPairShadowSummary = Schema.Struct({
+  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
+  p2PolicyHash: Schema.NullOr(Id),
+  reentryPolicyHash: Id,
+  evaluatedV59Entries: Count,
+  missingDecidedAtEntries: Count,
+  unevaluatedP2Entries: Count,
+  nonCausalDecisionEntries: Count,
+  priorSessionCarryPositions: Count,
+  residualOpenPositions: Count,
+  unattributedFills: Count,
+  roundTripDerivationFailed: Bool,
+  preventedReentryUnblockedEntries: Count,
+  p2ReentryWindowInteractionEntries: Count,
+  reentryRejectionByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
+  dominantWinner: Schema.Struct({
+    entryId: Schema.NullOr(Id),
+    symbol: Schema.NullOr(SymbolSchema),
+    grossRealizedMicros: money,
+  }),
+  actualGrossRealizedMicros: money,
+  controlModeledSessionNetMicros: money,
+  overlap: Schema.Struct({
+    entries: Count,
+    filledEntries: Count,
+    symbols,
+    actualGrossRealizedMicros: money,
+  }),
+  p2Only: XenonRealizedPairArmSummary,
+  reentryOnly: XenonRealizedPairArmSummary,
+  joint: XenonRealizedPairArmSummary,
+  incrementalGrossDeltaMicros: XenonRealizedPairDeltas,
+  incrementalModeledSessionNetDeltaMicros: XenonRealizedPairDeltas,
+})
 const XenonAttributionSummary = Schema.Struct({
   byPhase: Schema.Struct({
     openingBasket: XenonOpeningPhaseSummary,
@@ -227,6 +292,7 @@ const XenonAttributionSummary = Schema.Struct({
   }),
   jevFilter: Schema.NullOr(XenonJevFilterSummary),
   p2SingleLegShadow: Schema.optionalKey(XenonP2SingleLegShadowSummary),
+  realizedPairShadow: Schema.optionalKey(XenonRealizedPairShadowSummary),
   cancellations: Schema.Struct({
     submittedEntryOrders: Count,
     filledEntryOrders: Count,
@@ -262,6 +328,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowSelected: Schema.optionalKey(Bool),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Bool),
+  intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
