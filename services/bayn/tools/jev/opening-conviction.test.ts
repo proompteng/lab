@@ -186,6 +186,12 @@ test('summarizeOpeningConviction separates eligible vs admitted legs, gap-throug
 
   const scored = scoreOpeningConviction(session, pairs, 'candidate', responses)
   const summary = summarizeOpeningConviction([scored])
+  expect(summary.excursion30m.reduce((total, group) => total + group.count, 0)).toBe(pairs.length)
+  for (const group of summary.excursion30m) {
+    const counts = Object.values(group.outcomes)
+    expect(counts.reduce((x, y) => x + y, 0)).toBe(group.count)
+    expect(group.outcomes.UNOBSERVED).toBe(0)
+  }
   const vetoVariant = summary.variants.find((v) => v.variant === 'vetoOnly')!
   const unfilteredVariant = summary.variants.find((v) => v.variant === 'unfiltered')!
   expect(vetoVariant.eligibleLegs).toBe(pairs.length - 1)
