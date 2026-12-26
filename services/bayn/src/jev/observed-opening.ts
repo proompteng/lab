@@ -4,6 +4,13 @@ import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/t
 import { quantityScale } from '../quantity'
 import type { XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
+import {
+  CrossAssetLeadLagSide,
+  evaluateOvernightCrossMarketTransmission,
+  type OvernightCrossMarketEvaluation,
+  type OvernightCrossMarketObservation,
+  type OvernightCrossMarketPolicy,
+} from './cross-asset-alpha-signal'
 import { entryCapacity } from './entry-capacity'
 import type { reproduceJevCandidateObservation } from './observation'
 import { JevPurpose } from './portfolio'
@@ -18,7 +25,12 @@ import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
 type Observation = Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
-export const planObservedOpening = (observation: Observation) =>
+export interface ObservedOpeningOptions {
+  readonly overnightCrossMarket?: OvernightCrossMarketObservation
+  readonly overnightPolicy?: OvernightCrossMarketPolicy
+}
+
+export const planObservedOpening = (observation: Observation, options?: ObservedOpeningOptions) =>
   Result.gen(function* () {
     const { protocol, portfolio, snapshot, xenonFilledSymbols: filledSymbols = [] } = observation
     const { manifest } = snapshot
@@ -80,15 +92,38 @@ export const planObservedOpening = (observation: Observation) =>
     const paired =
       candidates.length > 0 && orders.some((o) => o.side === 'LONG') && orders.some((o) => o.side === 'SHORT')
     if (!paired) for (const ctx of candidates) rejected[ctx.order.symbol] = 'unpaired'
+    const resolvedOrders = paired ? orders : []
+    const overnightObs = options?.overnightCrossMarket
+    let overnightTransmission: Readonly<Record<string, OvernightCrossMarketEvaluation>> | null = null
+    if (overnightObs !== undefined) {
+      const openMs = Date.parse(manifest.rangeStartAt)
+      const bySymbol: Record<string, OvernightCrossMarketEvaluation> = {}
+      for (const order of resolvedOrders) {
+        const bar0 = snapshot.bars.find(
+          (bar) => bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === openMs,
+        )
+        bySymbol[order.symbol] = evaluateOvernightCrossMarketTransmission({
+          side: order.side === 'LONG' ? CrossAssetLeadLagSide.Long : CrossAssetLeadLagSide.Short,
+          observation: {
+            ...overnightObs,
+            usRegularOpenAt: manifest.rangeStartAt,
+            usOpenBar0930StartAt: bar0 === undefined ? null : bar0.eventAt,
+          },
+          ...(options?.overnightPolicy === undefined ? {} : { policy: options.overnightPolicy }),
+        })
+      }
+      overnightTransmission = Object.freeze(bySymbol)
+    }
     return {
       observation,
       baseline,
       basket,
       filledSymbols,
       rejected,
-      orders: paired ? orders : [],
+      orders: resolvedOrders,
       contexts: paired ? candidates : [],
       hedge: paired ? (orders.find((o) => o.tag === 'F1_MEGA_HEDGE')?.symbol ?? null) : null,
+      overnightTransmission,
     }
   })
 

@@ -8,6 +8,7 @@ import {
 } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import {
+  IsoDateSchema,
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
   PositiveMicrosSchema,
@@ -368,3 +369,297 @@ export const isMissingBenchmarkAvailabilityReason = (reason: CrossAssetLeadLagRe
   reason === CrossAssetLeadLagRejectionReason.MissingBenchmarkBars ||
   reason === CrossAssetLeadLagRejectionReason.BenchmarkBarStale ||
   reason === CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory
+
+const MAX_FOREIGN_CLOSE_AGE_MS = 72 * 3_600_000
+
+export enum OvernightCrossMarketStatus {
+  Aligned = 'ALIGNED',
+  Neutral = 'NEUTRAL',
+  Headwind = 'HEADWIND',
+  UnobservableForeignHoliday = 'UNOBSERVABLE_FOREIGN_HOLIDAY',
+  UnobservableMissingUsOpen0930 = 'UNOBSERVABLE_MISSING_US_OPEN_0930',
+  StaleForeignSession = 'STALE_FOREIGN_SESSION',
+  CausalityViolationFutureForeignClose = 'CAUSALITY_VIOLATION_FUTURE_FOREIGN_CLOSE',
+  InvalidInput = 'INVALID_INPUT',
+}
+
+const ForeignTickerSchema = Schema.String.check(Schema.isPattern(/^\^?[A-Z0-9][A-Z0-9.-]{0,15}$/))
+
+export const OvernightCrossMarketPeerBarSchema = Schema.Struct({
+  symbol: ForeignTickerSchema,
+  homeBenchmarkSymbol: ForeignTickerSchema,
+  peerSessionOpenAt: UtcSourceTimestampSchema,
+  peerSessionCloseAt: UtcSourceTimestampSchema,
+  peerOpenPriceMicros: PositiveMicrosSchema,
+  peerClosePriceMicros: PositiveMicrosSchema,
+  benchmarkSessionOpenAt: UtcSourceTimestampSchema,
+  benchmarkSessionCloseAt: UtcSourceTimestampSchema,
+  benchmarkOpenPriceMicros: PositiveMicrosSchema,
+  benchmarkClosePriceMicros: PositiveMicrosSchema,
+})
+export type OvernightCrossMarketPeerBar = typeof OvernightCrossMarketPeerBarSchema.Type
+
+export const OvernightCrossMarketObservationSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-overnight-cross-market-observation.v1'),
+  usSessionDate: IsoDateSchema,
+  usRegularOpenAt: UtcSourceTimestampSchema,
+  usOpenBar0930StartAt: Schema.NullOr(UtcSourceTimestampSchema),
+  peers: Schema.Array(OvernightCrossMarketPeerBarSchema),
+})
+export type OvernightCrossMarketObservation = typeof OvernightCrossMarketObservationSchema.Type
+
+export const OvernightCrossMarketPolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-overnight-cross-market-policy.v1'),
+  minObservedPeers: PositiveIntegerSchema,
+  maxForeignCloseAgeMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_FOREIGN_CLOSE_AGE_MS)),
+  requireUsOpenBar0930: Schema.Boolean,
+  alignmentDeadbandBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_HEADWIND_BPS)),
+  headwindFullDampenBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_HEADWIND_BPS)),
+  minPositionMultiplierBps: MinMultiplierBpsSchema,
+}).check(
+  Schema.makeFilter((policy) =>
+    policy.alignmentDeadbandBps < policy.headwindFullDampenBps
+      ? []
+      : [
+          {
+            path: ['alignmentDeadbandBps'],
+            issue: 'alignmentDeadbandBps must be strictly less than headwindFullDampenBps',
+          },
+        ],
+  ),
+)
+export type OvernightCrossMarketPolicy = typeof OvernightCrossMarketPolicySchema.Type
+
+/**
+ * Shadow-only default policy for strictly causal overnight Asian supply-chain idiosyncratic
+ * open-to-close transmission (foreign peer OC minus home index OC, closing <= 04:00 ET).
+ * Never grants live capital authority or increases position leverage above 1.00x.
+ */
+export const defaultOvernightSemiTransmissionPolicy: OvernightCrossMarketPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-overnight-cross-market-policy.v1',
+  minObservedPeers: 2,
+  maxForeignCloseAgeMs: 14 * 3_600_000,
+  requireUsOpenBar0930: true,
+  alignmentDeadbandBps: 50,
+  headwindFullDampenBps: 200,
+  minPositionMultiplierBps: 5_000,
+})
+
+export const OvernightCrossMarketEvaluationSchema = Schema.Struct({
+  mode: Schema.Literal('shadow'),
+  grantsLiveCapitalAuthority: Schema.Literal(false),
+  status: Schema.Enum(OvernightCrossMarketStatus),
+  observedPeerCount: NonNegativeIntegerSchema,
+  meanIdiosyncraticReturnBpsTrunc: Schema.NullOr(SignedMicrosSchema),
+  signedTransmissionBpsTrunc: Schema.NullOr(SignedMicrosSchema),
+  adverseHeadwindBpsFloor: Schema.NullOr(UnsignedMicrosSchema),
+  shadowMultiplierBps: MultiplierBpsSchema,
+  unobservableReason: Schema.NullOr(Schema.String),
+})
+export type OvernightCrossMarketEvaluation = typeof OvernightCrossMarketEvaluationSchema.Type
+
+const shadowUnobservableResult = (
+  status: OvernightCrossMarketStatus,
+  observedPeerCount: number,
+  unobservableReason: string,
+): OvernightCrossMarketEvaluation => ({
+  mode: 'shadow',
+  grantsLiveCapitalAuthority: false,
+  status,
+  observedPeerCount,
+  meanIdiosyncraticReturnBpsTrunc: null,
+  signedTransmissionBpsTrunc: null,
+  adverseHeadwindBpsFloor: null,
+  shadowMultiplierBps: MAX_MULTIPLIER_BPS,
+  unobservableReason,
+})
+
+/**
+ * Pure exact-BigInt, strictly causal, shadow-only evaluator for global overnight cross-market
+ * idiosyncratic transmission (e.g. Asian semiconductor peer open-to-close minus home index
+ * open-to-close, closing strictly at or before the US 09:30 ET regular open).
+ *
+ * Guarantees:
+ * - Never infers a US 09:30 ET open bar from a later print (e.g. 09:34 ET).
+ * - Fails closed if ANY supplied foreign peer or benchmark closes strictly after `usRegularOpenAt`
+ *   (e.g. same-day European daily close at 11:30 ET).
+ * - Never silently treats missing/holiday or stale foreign sessions as zero return.
+ * - Never increases leverage (`shadowMultiplierBps` is always bounded in `[minPositionMultiplierBps, 10_000]`).
+ */
+export const evaluateOvernightCrossMarketTransmission = (input: {
+  readonly side: CrossAssetLeadLagSide
+  readonly observation: OvernightCrossMarketObservation
+  readonly policy?: OvernightCrossMarketPolicy
+}): OvernightCrossMarketEvaluation => {
+  const policy = input.policy ?? defaultOvernightSemiTransmissionPolicy
+  const { observation, side } = input
+  if (
+    !isValidSafeIntInRange(policy.minObservedPeers, 1, 100) ||
+    !isValidSafeIntInRange(policy.maxForeignCloseAgeMs, 1, MAX_FOREIGN_CLOSE_AGE_MS) ||
+    !isValidSafeIntInRange(policy.alignmentDeadbandBps, 0, MAX_HEADWIND_BPS) ||
+    !isValidSafeIntInRange(policy.headwindFullDampenBps, 1, MAX_HEADWIND_BPS) ||
+    !isValidSafeIntInRange(policy.minPositionMultiplierBps, MIN_ALLOWED_MULTIPLIER_BPS, MAX_MULTIPLIER_BPS - 1) ||
+    policy.alignmentDeadbandBps >= policy.headwindFullDampenBps ||
+    (side !== CrossAssetLeadLagSide.Long && side !== CrossAssetLeadLagSide.Short)
+  ) {
+    return shadowUnobservableResult(OvernightCrossMarketStatus.InvalidInput, 0, 'invalid_policy_or_side')
+  }
+
+  let usOpenNanos: bigint
+  try {
+    usOpenNanos = intradayInstantNanos(observation.usRegularOpenAt)
+  } catch {
+    return shadowUnobservableResult(OvernightCrossMarketStatus.InvalidInput, 0, 'invalid_us_regular_open_at')
+  }
+
+  if (policy.requireUsOpenBar0930) {
+    if (observation.usOpenBar0930StartAt === null) {
+      return shadowUnobservableResult(
+        OvernightCrossMarketStatus.UnobservableMissingUsOpen0930,
+        0,
+        'missing_authoritative_0930_bar',
+      )
+    }
+    let bar0930Nanos: bigint
+    try {
+      bar0930Nanos = intradayInstantNanos(observation.usOpenBar0930StartAt)
+    } catch {
+      return shadowUnobservableResult(OvernightCrossMarketStatus.InvalidInput, 0, 'invalid_0930_bar_timestamp')
+    }
+    if (bar0930Nanos !== usOpenNanos) {
+      return shadowUnobservableResult(
+        OvernightCrossMarketStatus.UnobservableMissingUsOpen0930,
+        0,
+        'open_bar_timestamp_mismatch_not_0930',
+      )
+    }
+  }
+
+  const maxAgeNanos = millisecondsAsNanos(policy.maxForeignCloseAgeMs)
+  let sumIdioBps = 0n
+  let observedCount = 0
+  let staleCount = 0
+
+  for (const peer of observation.peers) {
+    let peerOpenNanos: bigint
+    let peerCloseNanos: bigint
+    let benchOpenNanos: bigint
+    let benchCloseNanos: bigint
+    let peerOpenPx: bigint
+    let peerClosePx: bigint
+    let benchOpenPx: bigint
+    let benchClosePx: bigint
+    try {
+      peerOpenNanos = intradayInstantNanos(peer.peerSessionOpenAt)
+      peerCloseNanos = intradayInstantNanos(peer.peerSessionCloseAt)
+      benchOpenNanos = intradayInstantNanos(peer.benchmarkSessionOpenAt)
+      benchCloseNanos = intradayInstantNanos(peer.benchmarkSessionCloseAt)
+      peerOpenPx = BigInt(peer.peerOpenPriceMicros)
+      peerClosePx = BigInt(peer.peerClosePriceMicros)
+      benchOpenPx = BigInt(peer.benchmarkOpenPriceMicros)
+      benchClosePx = BigInt(peer.benchmarkClosePriceMicros)
+    } catch {
+      return shadowUnobservableResult(OvernightCrossMarketStatus.InvalidInput, 0, 'invalid_peer_bar_encoding')
+    }
+
+    if (
+      peerOpenPx <= 0n ||
+      peerClosePx <= 0n ||
+      benchOpenPx <= 0n ||
+      benchClosePx <= 0n ||
+      peerOpenNanos >= peerCloseNanos ||
+      benchOpenNanos >= benchCloseNanos
+    ) {
+      return shadowUnobservableResult(OvernightCrossMarketStatus.InvalidInput, 0, 'invalid_peer_price_or_window')
+    }
+
+    if (peerCloseNanos > usOpenNanos || benchCloseNanos > usOpenNanos) {
+      return shadowUnobservableResult(
+        OvernightCrossMarketStatus.CausalityViolationFutureForeignClose,
+        0,
+        'foreign_close_after_us_regular_open',
+      )
+    }
+
+    const peerAgeNanos = usOpenNanos - peerCloseNanos
+    const benchAgeNanos = usOpenNanos - benchCloseNanos
+    if (peerAgeNanos > maxAgeNanos || benchAgeNanos > maxAgeNanos) {
+      staleCount += 1
+      continue
+    }
+
+    const peerOcBps = ((peerClosePx - peerOpenPx) * BPS_SCALE) / peerOpenPx
+    const benchOcBps = ((benchClosePx - benchOpenPx) * BPS_SCALE) / benchOpenPx
+    sumIdioBps += peerOcBps - benchOcBps
+    observedCount += 1
+  }
+
+  if (observedCount === 0 && staleCount > 0) {
+    return shadowUnobservableResult(OvernightCrossMarketStatus.StaleForeignSession, 0, 'all_foreign_sessions_stale')
+  }
+
+  if (observedCount < policy.minObservedPeers) {
+    return shadowUnobservableResult(
+      OvernightCrossMarketStatus.UnobservableForeignHoliday,
+      observedCount,
+      'insufficient_fresh_foreign_peers',
+    )
+  }
+
+  const meanIdioBps = sumIdioBps / BigInt(observedCount)
+  const signedBps = side === CrossAssetLeadLagSide.Long ? meanIdioBps : -meanIdioBps
+  const adverseBps = signedBps < 0n ? -signedBps : 0n
+  const deadband = BigInt(policy.alignmentDeadbandBps)
+  const fullDampen = BigInt(policy.headwindFullDampenBps)
+
+  if (signedBps >= deadband) {
+    return {
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      status: OvernightCrossMarketStatus.Aligned,
+      observedPeerCount: observedCount,
+      meanIdiosyncraticReturnBpsTrunc: meanIdioBps.toString(),
+      signedTransmissionBpsTrunc: signedBps.toString(),
+      adverseHeadwindBpsFloor: '0',
+      shadowMultiplierBps: MAX_MULTIPLIER_BPS,
+      unobservableReason: null,
+    }
+  }
+
+  if (signedBps > -deadband) {
+    return {
+      mode: 'shadow',
+      grantsLiveCapitalAuthority: false,
+      status: OvernightCrossMarketStatus.Neutral,
+      observedPeerCount: observedCount,
+      meanIdiosyncraticReturnBpsTrunc: meanIdioBps.toString(),
+      signedTransmissionBpsTrunc: signedBps.toString(),
+      adverseHeadwindBpsFloor: adverseBps.toString(),
+      shadowMultiplierBps: MAX_MULTIPLIER_BPS,
+      unobservableReason: null,
+    }
+  }
+
+  let shadowMultiplierBps: number
+  if (adverseBps >= fullDampen) {
+    shadowMultiplierBps = policy.minPositionMultiplierBps
+  } else {
+    const excess = adverseBps - deadband
+    const span = fullDampen - deadband
+    const maxReduction = BigInt(MAX_MULTIPLIER_BPS - policy.minPositionMultiplierBps)
+    const reduction = (maxReduction * excess) / span
+    shadowMultiplierBps = Number(BigInt(MAX_MULTIPLIER_BPS) - reduction)
+  }
+
+  return {
+    mode: 'shadow',
+    grantsLiveCapitalAuthority: false,
+    status: OvernightCrossMarketStatus.Headwind,
+    observedPeerCount: observedCount,
+    meanIdiosyncraticReturnBpsTrunc: meanIdioBps.toString(),
+    signedTransmissionBpsTrunc: signedBps.toString(),
+    adverseHeadwindBpsFloor: adverseBps.toString(),
+    shadowMultiplierBps,
+    unobservableReason: null,
+  }
+}

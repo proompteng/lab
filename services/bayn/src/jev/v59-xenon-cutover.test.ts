@@ -29,6 +29,7 @@ import {
 } from './batch'
 import { JevClient } from './client'
 import { JevFailure } from './contract'
+import { OvernightCrossMarketStatus } from './cross-asset-alpha-signal'
 import { decideJevEntry, selectJevEntryCandidates } from './decision'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
@@ -544,6 +545,73 @@ describe('observation-only opening candidates', () => {
       Result.getOrThrow(fundObservedOpening(pinned, new Set([shorts[0]]))).funded.map((f) => f.order.symbol),
     ).toEqual([shorts[0]])
     expect(Result.isFailure(planObservedOpening(makeV59Fixture({ minute: 29 }).owned.verified))).toBe(true)
+  })
+  test('attaches shadow-only overnight cross-market diagnostics without altering live plans', () => {
+    const base = makeV59Fixture({ barVolume: 5000 }).owned.verified
+    const plain = Result.getOrThrow(planObservedOpening(base))
+    expect(plain.overnightTransmission).toBeNull()
+    const openAt = base.snapshot.manifest.rangeStartAt
+    const openMs = Date.parse(openAt)
+    const peerBase = {
+      peerSessionOpenAt: new Date(openMs - 14 * 3_600_000).toISOString(),
+      peerSessionCloseAt: new Date(openMs - 8 * 3_600_000).toISOString(),
+      benchmarkSessionOpenAt: new Date(openMs - 14 * 3_600_000).toISOString(),
+      benchmarkSessionCloseAt: new Date(openMs - 8 * 3_600_000).toISOString(),
+      peerOpenPriceMicros: '100000000',
+      peerClosePriceMicros: '103000000',
+      benchmarkOpenPriceMicros: '100000000',
+      benchmarkClosePriceMicros: '101000000',
+    }
+    const obs = {
+      schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1' as const,
+      usSessionDate: base.snapshot.manifest.sessionDate,
+      usRegularOpenAt: openAt,
+      usOpenBar0930StartAt: openAt,
+      peers: [
+        { symbol: '000660.KS', homeBenchmarkSymbol: 'KS11', ...peerBase },
+        { symbol: '8035.T', homeBenchmarkSymbol: 'N225', ...peerBase },
+      ],
+    }
+    const enriched = Result.getOrThrow(planObservedOpening(base, { overnightCrossMarket: obs }))
+    expect(enriched.orders).toEqual(plain.orders)
+    expect(enriched.overnightTransmission).not.toBeNull()
+    for (const order of enriched.orders) {
+      const ev = enriched.overnightTransmission![order.symbol]!
+      expect(ev.mode).toBe('shadow')
+      expect(ev.grantsLiveCapitalAuthority).toBe(false)
+      expect(ev.status).toBe(
+        order.side === 'LONG' ? OvernightCrossMarketStatus.Aligned : OvernightCrossMarketStatus.Headwind,
+      )
+    }
+    // Missing authoritative bar-0 for a symbol ensures the planner refuses to emit it (no inferred 09:30 open)
+    const firstOrder = enriched.orders[0]!
+    const withoutBar0 = {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        bars: base.snapshot.bars.filter(
+          (bar) => !(bar.symbol === firstOrder.symbol && Date.parse(bar.eventAt) === openMs),
+        ),
+      },
+    }
+    const missing0930 = Result.getOrThrow(planObservedOpening(withoutBar0, { overnightCrossMarket: obs }))
+    expect(missing0930.orders.some((o) => o.symbol === firstOrder.symbol)).toBe(false)
+    expect(missing0930.overnightTransmission?.[firstOrder.symbol]).toBeUndefined()
+    // Foreign holiday (< minObservedPeers) marks UNOBSERVABLE_FOREIGN_HOLIDAY explicitly
+    const holidayObs = { ...obs, peers: [obs.peers[0]!] }
+    const holiday = Result.getOrThrow(planObservedOpening(base, { overnightCrossMarket: holidayObs }))
+    expect(holiday.overnightTransmission?.[firstOrder.symbol]?.status).toBe(
+      OvernightCrossMarketStatus.UnobservableForeignHoliday,
+    )
+    // Future foreign close after US open fails closed to CAUSALITY_VIOLATION_FUTURE_FOREIGN_CLOSE
+    const futureObs = {
+      ...obs,
+      peers: [{ ...obs.peers[0]!, peerSessionCloseAt: new Date(openMs + 60_000).toISOString() }, obs.peers[1]!],
+    }
+    const violated = Result.getOrThrow(planObservedOpening(base, { overnightCrossMarket: futureObs }))
+    expect(violated.overnightTransmission?.[firstOrder.symbol]?.status).toBe(
+      OvernightCrossMarketStatus.CausalityViolationFutureForeignClose,
+    )
   })
 })
 

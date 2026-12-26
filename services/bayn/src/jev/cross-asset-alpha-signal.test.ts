@@ -13,9 +13,16 @@ import {
   CrossAssetLeadLagSide,
   CrossAssetLeadLagStatus,
   CrossAssetMissingBenchmarkBehavior,
+  type OvernightCrossMarketPeerBar,
+  OvernightCrossMarketEvaluationSchema,
+  OvernightCrossMarketObservationSchema,
+  OvernightCrossMarketPolicySchema,
+  OvernightCrossMarketStatus,
   applyCrossAssetPositionMultiplier,
   defaultCrossAssetLeadLagPolicy,
+  defaultOvernightSemiTransmissionPolicy,
   evaluateCrossAssetHeadwindMultiplier,
+  evaluateOvernightCrossMarketTransmission,
   isMissingBenchmarkAvailabilityReason,
   neutralFallbackCrossAssetLeadLagPolicy,
   selectCausalBenchmarkBarPair,
@@ -565,3 +572,202 @@ const makeSpySeries = (
     closePriceMicros: closeMicros.toString(),
   }))
 }
+
+const makeAsiaPeerBar = (overrides?: Partial<OvernightCrossMarketPeerBar>): OvernightCrossMarketPeerBar => ({
+  symbol: '000660.KS',
+  homeBenchmarkSymbol: 'KS11',
+  peerSessionOpenAt: '2026-12-22T00:00:00.000Z',
+  peerSessionCloseAt: '2026-12-22T06:30:00.000Z', // 01:30 ET (strictly before 09:30 ET open)
+  peerOpenPriceMicros: '100000000',
+  peerClosePriceMicros: '103000000', // +300 bps
+  benchmarkSessionOpenAt: '2026-12-22T00:00:00.000Z',
+  benchmarkSessionCloseAt: '2026-12-22T06:30:00.000Z',
+  benchmarkOpenPriceMicros: '100000000',
+  benchmarkClosePriceMicros: '101000000', // +100 bps -> +200 bps idiosyncratic
+  ...overrides,
+})
+
+describe('overnight cross-market supply-chain transmission (shadow-only)', () => {
+  const usOpenAt = '2026-12-22T14:30:00.000Z' // 09:30 ET
+  const jpPeer = makeAsiaPeerBar({
+    symbol: '8035.T',
+    homeBenchmarkSymbol: 'N225',
+    peerClosePriceMicros: '102000000', // +200 bps
+    benchmarkClosePriceMicros: '101000000', // +100 bps -> +100 bps idiosyncratic
+  })
+  const krPeer = makeAsiaPeerBar() // +200 bps idiosyncratic; basket mean = +150 bps
+
+  it('validates overnight schemas and computes exact BigInt idiosyncratic peer-minus-index transmission', () => {
+    expect(
+      Result.getOrThrow(
+        Schema.decodeUnknownResult(
+          OvernightCrossMarketPolicySchema,
+          strictParseOptions,
+        )(defaultOvernightSemiTransmissionPolicy),
+      ),
+    ).toEqual(defaultOvernightSemiTransmissionPolicy)
+
+    const observation = Result.getOrThrow(
+      Schema.decodeUnknownResult(
+        OvernightCrossMarketObservationSchema,
+        strictParseOptions,
+      )({
+        schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+        usSessionDate: '2026-12-22',
+        usRegularOpenAt: usOpenAt,
+        usOpenBar0930StartAt: usOpenAt,
+        peers: [krPeer, jpPeer],
+      }),
+    )
+
+    const longEval = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Long,
+      observation,
+    })
+    expect(
+      Result.getOrThrow(Schema.decodeUnknownResult(OvernightCrossMarketEvaluationSchema, strictParseOptions)(longEval)),
+    ).toEqual(longEval)
+    expect(longEval.mode).toBe('shadow')
+    expect(longEval.grantsLiveCapitalAuthority).toBe(false)
+    expect(longEval.status).toBe(OvernightCrossMarketStatus.Aligned)
+    expect(longEval.observedPeerCount).toBe(2)
+    expect(longEval.meanIdiosyncraticReturnBpsTrunc).toBe('150')
+    expect(longEval.signedTransmissionBpsTrunc).toBe('150')
+    expect(longEval.shadowMultiplierBps).toBe(10_000)
+
+    // Exact permutation invariance
+    const reversed = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Long,
+      observation: { ...observation, peers: [jpPeer, krPeer] },
+    })
+    expect(reversed).toEqual(longEval)
+
+    // Opposite side (SHORT against +150 bps shock): HEADWIND, linearly dampened between 50 and 200 bps
+    // excess = 150 - 50 = 100; span = 200 - 50 = 150; reduction = (5000 * 100) / 150 = 3333 -> 6667 bps
+    const shortEval = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Short,
+      observation,
+    })
+    expect(shortEval.status).toBe(OvernightCrossMarketStatus.Headwind)
+    expect(shortEval.signedTransmissionBpsTrunc).toBe('-150')
+    expect(shortEval.adverseHeadwindBpsFloor).toBe('150')
+    expect(shortEval.shadowMultiplierBps).toBe(6_667)
+  })
+
+  it('fails closed on future foreign close (e.g. Europe 11:30 ET daily close or +1ns lookahead)', () => {
+    const futurePeer = makeAsiaPeerBar({
+      symbol: 'ASML.AS',
+      homeBenchmarkSymbol: 'STOXX50E',
+      peerSessionCloseAt: '2026-12-22T14:30:00.000000001Z', // 1ns past US open
+    })
+    const res = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Long,
+      observation: {
+        schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+        usSessionDate: '2026-12-22',
+        usRegularOpenAt: usOpenAt,
+        usOpenBar0930StartAt: usOpenAt,
+        peers: [krPeer, futurePeer],
+      },
+    })
+    expect(res.status).toBe(OvernightCrossMarketStatus.CausalityViolationFutureForeignClose)
+    expect(res.mode).toBe('shadow')
+    expect(res.grantsLiveCapitalAuthority).toBe(false)
+    expect(res.shadowMultiplierBps).toBe(10_000)
+  })
+
+  it('never infers US 09:30 open from a 09:34 print or missing bar-0', () => {
+    for (const badOpen of [null, '2026-12-22T14:34:00.000Z']) {
+      const res = evaluateOvernightCrossMarketTransmission({
+        side: CrossAssetLeadLagSide.Long,
+        observation: {
+          schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+          usSessionDate: '2026-12-22',
+          usRegularOpenAt: usOpenAt,
+          usOpenBar0930StartAt: badOpen,
+          peers: [krPeer, jpPeer],
+        },
+      })
+      expect(res.status).toBe(OvernightCrossMarketStatus.UnobservableMissingUsOpen0930)
+      expect(res.meanIdiosyncraticReturnBpsTrunc).toBeNull()
+      expect(res.shadowMultiplierBps).toBe(10_000)
+    }
+  })
+
+  it('marks foreign holidays and stale foreign sessions explicitly without imputing zero', () => {
+    const holiday = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Long,
+      observation: {
+        schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+        usSessionDate: '2026-12-22',
+        usRegularOpenAt: usOpenAt,
+        usOpenBar0930StartAt: usOpenAt,
+        peers: [krPeer], // < minObservedPeers (2)
+      },
+    })
+    expect(holiday.status).toBe(OvernightCrossMarketStatus.UnobservableForeignHoliday)
+    expect(holiday.observedPeerCount).toBe(1)
+    expect(holiday.meanIdiosyncraticReturnBpsTrunc).toBeNull()
+
+    const stalePeer = makeAsiaPeerBar({
+      peerSessionOpenAt: '2026-12-20T00:00:00.000Z',
+      peerSessionCloseAt: '2026-12-20T06:30:00.000Z',
+      benchmarkSessionOpenAt: '2026-12-20T00:00:00.000Z',
+      benchmarkSessionCloseAt: '2026-12-20T06:30:00.000Z',
+    })
+    const stale = evaluateOvernightCrossMarketTransmission({
+      side: CrossAssetLeadLagSide.Long,
+      observation: {
+        schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+        usSessionDate: '2026-12-22',
+        usRegularOpenAt: usOpenAt,
+        usOpenBar0930StartAt: usOpenAt,
+        peers: [stalePeer],
+      },
+    })
+    expect(stale.status).toBe(OvernightCrossMarketStatus.StaleForeignSession)
+    expect(stale.observedPeerCount).toBe(0)
+  })
+
+  it('property: shadowMultiplierBps never expands leverage and is monotonically bounded', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(CrossAssetLeadLagSide.Long, CrossAssetLeadLagSide.Short),
+        fc.bigInt({ min: 10_000_000n, max: 500_000_000n }),
+        fc.bigInt({ min: 10_000_000n, max: 500_000_000n }),
+        fc.bigInt({ min: 10_000_000n, max: 500_000_000n }),
+        fc.bigInt({ min: 10_000_000n, max: 500_000_000n }),
+        (side, p1Close, p2Close, b1Close, b2Close) => {
+          const res = evaluateOvernightCrossMarketTransmission({
+            side,
+            observation: {
+              schemaVersion: 'bayn.jev-overnight-cross-market-observation.v1',
+              usSessionDate: '2026-12-22',
+              usRegularOpenAt: usOpenAt,
+              usOpenBar0930StartAt: usOpenAt,
+              peers: [
+                makeAsiaPeerBar({
+                  peerClosePriceMicros: p1Close.toString(),
+                  benchmarkClosePriceMicros: b1Close.toString(),
+                }),
+                makeAsiaPeerBar({
+                  symbol: '8035.T',
+                  homeBenchmarkSymbol: 'N225',
+                  peerClosePriceMicros: p2Close.toString(),
+                  benchmarkClosePriceMicros: b2Close.toString(),
+                }),
+              ],
+            },
+          })
+          expect(res.mode).toBe('shadow')
+          expect(res.grantsLiveCapitalAuthority).toBe(false)
+          expect(res.shadowMultiplierBps).toBeGreaterThanOrEqual(
+            defaultOvernightSemiTransmissionPolicy.minPositionMultiplierBps,
+          )
+          expect(res.shadowMultiplierBps).toBeLessThanOrEqual(10_000)
+        },
+      ),
+      { numRuns: 200 },
+    )
+  })
+})
