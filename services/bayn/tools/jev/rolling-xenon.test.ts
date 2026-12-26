@@ -376,3 +376,66 @@ test('the first partial fill closes the entire grace window, without charging fo
   expect(replayRollingXenon(isolated, 'rolling', 'quotes').netUsd).toBeNull()
   expect(replayRollingXenon({ ...isolated, book: new Map() }, 'one-per-window', 'quotes').netUsd).toBeNull()
 })
+
+test('an execution quote cannot choose a substitute at the same timestamp', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const end = at(window.minute + 1)
+  const simulate = (ask: number) => {
+    const quotes = window.signals.map(
+      ({ symbol }, i) =>
+        [
+          sessionDate,
+          window.minute,
+          symbol,
+          [end + 900, end + 950, 100.45, 100.46, 100, 100],
+          [end + 2300, end + 2400, 100.45, i === 0 ? ask : 100.46, 100, 100],
+        ] as const,
+    )
+    const priced = planWindows(session, quotes)
+    return replayRollingXenon({ ...priced, windows: [window] }, 'one-per-window', 'quotes')
+  }
+  expect(simulate(100.46).trades.map((t) => t.symbol)).toEqual([window.signals[0]!.symbol])
+  expect(simulate(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+})
+
+test('the future opening price cannot resize an order, choose another leg or release its reserved capital', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const symbol = window.signals[0]!.symbol
+  const atPrice = (price: number) => {
+    const changed = planWindows({
+      ...session,
+      bars: session.bars.map((b) =>
+        b.symbol === symbol && b.minute === 47
+          ? { ...b, open: price, high: Math.max(b.high, price), low: Math.min(b.low, price) }
+          : b,
+      ),
+    })
+    return { ...changed, windows: [window] }
+  }
+  const run = (price: number) => replayRollingXenon(atPrice(price), 'one-per-window', 'bars')
+  expect(run(100.01).trades[0]!.requested).toBe(run(100.51).trades[0]!.requested)
+  expect(run(101)).toMatchObject({ trades: [], netUsd: 0, skips: { 'missed-limit': 1 } })
+  const basket = (price: number) => replayRollingXenon({ ...atPrice(price), equity: 49000 }, 'rolling', 'bars').trades
+  expect(basket(101)).toEqual(basket(100.45).slice(1))
+})
+
+test('short funding reserves the higher planned price and fails closed if actual collateral exceeds cash', () => {
+  const replay = (improve: number) => {
+    const plan = planWindows({
+      ...session,
+      equityMicros: '93005280000',
+      bars: session.bars.map((b) => {
+        const price = 200 - b.open + (b.minute === 47 ? improve : 0)
+        return { ...b, open: price, high: price, low: price, close: price }
+      }),
+    })
+    return replayRollingXenon({ ...plan, windows: [plan.windows[0]!] }, 'rolling', 'bars')
+  }
+  const result = replay(0)
+  expect(result.trades.map((t) => t.requested)).toEqual([361, 261])
+  expect(result.trades.reduce((sum, t) => sum + 1.5 * 99.55 * t.requested, 0)).toBeLessThanOrEqual(93005.28)
+  expect(result.netUsd).not.toBeNull()
+  expect(replay(0.25)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { 'insufficient-collateral': 1 } })
+})
