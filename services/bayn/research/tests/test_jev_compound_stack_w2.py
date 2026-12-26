@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,7 +27,11 @@ from bayn_research.jev.compound_stack_w2 import (
     simulate_compound_outcome,
     simulate_passive_first_timed_exit,
 )
-from bayn_research.jev.jev_metalabel_calibration import FittedMetaLabelModel, JevProposalRecord, MinuteBar
+from bayn_research.jev.jev_metalabel_calibration import (
+    FittedMetaLabelModel,
+    JevProposalRecord,
+    MinuteBar,
+)
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -437,8 +442,10 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     assert perm_inc["pValue"] == 1.0
 
     # 10) P2: Extended target directional penny quantization (LONG DOWN: 100 + 1.5*1.01 = 101.515 -> 101.51).
+    # An exact touch high=101.51 must NOT fill; high=101.52 fills at 101.51.
     bars_tgt_q = _flat_bars(100.0)
     bars_tgt_q[12] = _bar(100.50, 101.51, 100.40, 101.20)
+    bars_tgt_q[13] = _bar(101.20, 101.52, 101.10, 101.40)
     p_tgt_q = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.01)
     out_tgt_q, skip_tgt_q = simulate_compound_outcome(
         p_tgt_q,
@@ -447,7 +454,7 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert skip_tgt_q is None and out_tgt_q is not None
     assert out_tgt_q.exit_reason == "TARGET"
-    assert out_tgt_q.exit_minute == 12
+    assert out_tgt_q.exit_minute == 13
     assert out_tgt_q.exit_price_usd == pytest.approx(101.51)
 
     # 11) P2: Completed-bar holding deadline closes at minute 60 close ($100), not minute 61 open ($103).
@@ -718,3 +725,130 @@ def test_end_to_end_synthetic_study_and_output_schema(tmp_path: Path) -> None:
     )
     assert rebuilt.canonical_hash() == fp["canonicalHash"]
     assert "VERDICT:" in proof1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rank_ties_use_composite_before_stop_distance(reverse: bool) -> None:
+    day = "2026-11-10"
+    bars = {(name, day): _flat_bars() for name in ("AMD", "NVDA")}
+    cfg = CompoundReplayConfig(max_concurrent_positions=1, slippage_bps_per_side=0)
+    wide = _proposal(proposal_id="a", symbol="AMD", stop_price=99, target_price=102)
+    tight = _proposal(proposal_id="b", symbol="NVDA", stop_price=99.5, target_price=101)
+
+    def selected(left: JevProposalRecord, right: JevProposalRecord) -> str:
+        pair = [right, left] if reverse else [left, right]
+        result = replay_compound_portfolio({day: pair}, [day], bars, lambda *_: 1.0, cfg)
+        assert result.replay.trade_count == 1
+        return result.replay.trades[0].symbol
+
+    assert selected(wide, tight) == "NVDA"
+    assert (
+        selected(replace(wide, composite_rank=0.8, modeled_rr=1.0), replace(tight, composite_rank=0.4, modeled_rr=2.0))
+        == "AMD"
+    )
+
+
+def test_unfinished_entry_bar_cannot_resize_or_displace_an_earlier_order() -> None:
+    day = "2026-11-10"
+    cfg = CompoundReplayConfig(max_concurrent_positions=1, slippage_bps_per_side=0, starting_equity_usd=93005.28)
+    proposals = {
+        day: [
+            _proposal(proposal_id="a", symbol="NVDA", decision_minute=10.5),
+            _proposal(proposal_id="b", symbol="AAPL", decision_minute=11.2),
+        ]
+    }
+
+    def replay(full_volume: int) -> tuple[str, int]:
+        bars = {(sym, day): _flat_bars() for sym in ("NVDA", "AAPL")}
+        bars["NVDA", day][11] = _bar(100, 100.05, 99.95, 100, volume=full_volume)
+        result = replay_compound_portfolio(proposals, [day], bars, lambda *_: 1.0, cfg)
+        (trade,) = result.replay.trades
+        return trade.symbol, trade.shares
+
+    name, shares = replay(5000)
+    assert name == "NVDA" and shares > 100
+    assert replay(1) == replay(400) == (name, shares)
+
+
+def test_strict_target_trade_through() -> None:
+    # LONG: ext_tgt = 100.00 + 1.5 * 1.00 = 101.50.
+    p_long = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.0)
+    bars_long = _flat_bars(100.0)
+    # Exact touch intrabar and exact touch open must NOT fill.
+    bars_long[12] = _bar(100.50, 101.50, 100.40, 101.00)
+    bars_long[13] = _bar(101.50, 101.50, 101.10, 101.20)
+    bars_long[14] = _bar(101.20, 101.51, 101.10, 101.40)
+
+    strict_cfg = CompoundReplayConfig(
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        slippage_bps_per_side=0.0,
+    )
+    out_l, skip_l = simulate_compound_outcome(p_long, bars_long, strict_cfg)
+    assert skip_l is None and out_l is not None
+    assert out_l.exit_reason == "TARGET"
+    assert out_l.exit_minute == 14
+    assert out_l.exit_price_usd == pytest.approx(101.50)
+
+    # SHORT: ext_tgt = 100.00 - 1.5 * 1.00 = 98.50.
+    p_short = _proposal(decision_minute=10.5, direction=-1, entry_proxy=100.0, stop_price=101.0, target_price=99.0)
+    bars_short = _flat_bars(100.0)
+    bars_short[12] = _bar(99.50, 99.60, 98.50, 99.00)  # exact touch low=98.50 -> no fill
+    bars_short[13] = _bar(98.50, 98.90, 98.50, 98.80)  # exact touch open=98.50 -> no TARGET_GAP
+    bars_short[14] = _bar(98.80, 98.90, 98.49, 98.60)  # strict penny trade-through -> fills at 98.50
+    out_s, skip_s = simulate_compound_outcome(p_short, bars_short, strict_cfg)
+    assert skip_s is None and out_s is not None
+    assert out_s.exit_reason == "TARGET"
+    assert out_s.exit_minute == 14
+    assert out_s.exit_price_usd == pytest.approx(98.50)
+
+
+def test_delayed_entry_uses_completed_prior_bar_volume() -> None:
+    d = "2026-11-10"
+    p1 = _proposal(
+        proposal_id="thin_ent",
+        symbol="NVDA",
+        decision_minute=10.5,
+        stop_price=99.5,
+        target_price=101.0,
+        prior_bar_volume=10_000.0,
+    )
+    # entry_delay_bars=2 -> entry_minute=13, actual prior bar = 12 (vol=200 -> cap=50 shares).
+    b_delay = _flat_bars(100.0, volume=10_000.0)
+    b_delay[12] = _bar(100.0, 100.05, 99.95, 100.0, volume=200.0)
+    cfg_delay = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        entry_delay_bars=2,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_participation_rate=0.25,
+    )
+    res2 = replay_compound_portfolio({d: [p1]}, [d], {("NVDA", d): b_delay}, lambda _d, _p: 1.0, cfg_delay)
+    assert res2.replay.trade_count == 1
+    assert res2.replay.trades[0].shares == 50
+
+    # Zero-volume actual prior bar under entry_delay_bars > 0 fails closed with ZERO_PRIOR_BAR_VOLUME.
+    b_delay[12] = _bar(100.0, 100.05, 99.95, 100.0, volume=0.0)
+    res3 = replay_compound_portfolio({d: [p1]}, [d], {("NVDA", d): b_delay}, lambda _d, _p: 1.0, cfg_delay)
+    assert res3.replay.trade_count == 0
+    assert res3.replay.skip_counts.get("ZERO_PRIOR_BAR_VOLUME") == 1
+
+
+def test_cached_outcomes_do_not_leak_across_slippage_scenarios() -> None:
+    day = "2026-11-10"
+    cfg = CompoundReplayConfig(slippage_bps_per_side=0.0)
+    proposal = _proposal()
+    bars = {("NVDA", day): _flat_bars()}
+    cache = {}
+
+    def net(configuration: CompoundReplayConfig) -> float:
+        return replay_compound_portfolio(
+            {day: [proposal]}, [day], bars, lambda *_: 1.0, configuration, outcome_cache=cache
+        ).replay.total_pnl_usd
+
+    clean = net(cfg)
+    stressed = net(replace(cfg, slippage_bps_per_side=5.0))
+    assert stressed < clean
+    cache.clear()
+    assert net(replace(cfg, slippage_bps_per_side=5.0)) == stressed

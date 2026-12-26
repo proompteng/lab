@@ -233,7 +233,9 @@ export const RepoSessionOpenInputSchema = Schema.Struct({
   name: Schema.optionalKey(
     NonEmptyString.annotate({ description: 'Short name used in the generated branch and worktree.' }),
   ),
-  baseBranch: Schema.optionalKey(NonEmptyString.annotate({ description: 'Remote base branch. Defaults to main.' })),
+  baseBranch: Schema.optionalKey(
+    NonEmptyString.annotate({ description: 'Remote base branch. Defaults to the configured base branch.' }),
+  ),
 })
 
 export const RepoSessionInputSchema = Schema.Struct({

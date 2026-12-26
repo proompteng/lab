@@ -3,7 +3,12 @@ import { Result } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
-import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonFrozenRankingInputs,
+  defaultXenonIntradayCorePolicy,
+  isRollingXenonMinute,
+  rollingXenonSchedule,
+} from '../strategy/xenon-intraday-core/policy'
 import {
   XenonIntradayCorePlanner,
   type XenonHistorySnapshot,
@@ -271,9 +276,19 @@ const toOpenPositions = (
 const finitePositive = (value: number | undefined | null): value is number =>
   value !== undefined && value !== null && Number.isFinite(value) && value > 0
 
-export const simulateXenonParityShadow = (
+interface PricedSchedule {
+  readonly theoreticalLegs: readonly XenonTheoreticalLeg[]
+  readonly coverageGaps: readonly string[]
+  readonly feeBpsPerSide: number
+  readonly theoreticalNet: bigint
+}
+
+type ParityError = { readonly _tag: 'XenonParityError'; readonly message: string }
+
+const simulateSchedule = (
   input: XenonParityInput,
-): Result.Result<XenonParityShadowReceipt, { readonly _tag: 'XenonParityError'; readonly message: string }> => {
+  variant: 'v2d_2phase' | 'rolling',
+): Result.Result<PricedSchedule, ParityError> => {
   const openingEquity = BigInt(input.openingEquityMicros)
   if (openingEquity <= 0n) {
     return Result.fail({ _tag: 'XenonParityError', message: 'openingEquityMicros must be strictly positive' })
@@ -308,6 +323,29 @@ export const simulateXenonParityShadow = (
   const openPositions = new Map<string, ActiveSimPosition>()
   const theoreticalLegs: XenonTheoreticalLeg[] = []
   const coverageGaps: string[] = []
+  if (variant === 'rolling') {
+    const { histCloses, histRanges, histDvols, lastSymbols } = input.priorHistory
+    const minimumHistory = Math.max(policy.atrLookbackSessions, policy.dvolLookbackSessions)
+    if (
+      lastSymbols === null ||
+      lastSymbols.length !== symbols.length ||
+      symbols.some((s, i) => s.symbol !== lastSymbols[i]) ||
+      [histCloses, histRanges, histDvols].some(
+        (history) =>
+          history.length !== histCloses.length ||
+          history.length < minimumHistory ||
+          history
+            .slice(-minimumHistory)
+            .some(
+              (row) =>
+                row.length !== symbols.length ||
+                row.some((v) => !Number.isFinite(v) || (history === histCloses ? v <= 0 : v < 0)),
+            ),
+      )
+    ) {
+      coverageGaps.push('INCOMPLETE_ROLLING_HISTORY')
+    }
+  }
   const lastKnownClose = new Map<string, number>()
   const closes0to29: (number | null)[][] = symbols.map(() => Array.from({ length: 30 }, () => null))
 
@@ -328,6 +366,9 @@ export const simulateXenonParityShadow = (
       if (m < 30) {
         const series = closes0to29[i]
         if (series !== undefined) {
+          if (variant === 'rolling' && m > 1 && m < 29 && !finitePositive(bar?.close)) {
+            coverageGaps.push(`MISSING_OPENING_BAR:${sym.symbol}:m${m}`)
+          }
           series[m] = lastKnownClose.get(sym.symbol) ?? null
         }
       }
@@ -387,20 +428,20 @@ export const simulateXenonParityShadow = (
       }
     }
 
-    // 2. Run planner at decision minutes (0, 1, 29, 180, and p2ExitMinute matching signals.ts).
     const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMinute - 5)
-    const isDecisionMinute =
-      m === 0 || m === 1 || m === 29 || m === policy.p2MidEntryMinute || m === p2ExitMinute || m === flattenMinute
-    if (!isDecisionMinute) continue
+    const rollingEntry = variant === 'rolling' && isRollingXenonMinute(m, input.totalMinutes)
+    const midEntry = variant === 'rolling' ? rollingEntry : m === policy.p2MidEntryMinute
+    const lookback = m - rollingXenonSchedule.lookbackMinutes
+    const needsBars = m === 0 || m === 1 || m === 29 || midEntry
+    if (!needsBars && m !== p2ExitMinute && m !== flattenMinute) continue
 
-    const requiresBarCoverage = m === 0 || m === 1 || m === 29 || m === policy.p2MidEntryMinute
-    if (requiresBarCoverage) {
+    if (needsBars) {
       for (const meta of symbols) {
-        if (barAt(meta.symbol, m) === null) {
+        if (!finitePositive(barAt(meta.symbol, m)?.close)) {
           coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${m}`)
         }
-        if (m === policy.p2MidEntryMinute && barAt(meta.symbol, 150) === null) {
-          coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m150`)
+        if (midEntry && !finitePositive(barAt(meta.symbol, lookback)?.close)) {
+          coverageGaps.push(`MISSING_DECISION_BAR:${meta.symbol}:m${lookback}`)
         }
       }
     }
@@ -411,11 +452,11 @@ export const simulateXenonParityShadow = (
     const cm = symbols.map((meta) => barAt(meta.symbol, m)?.close ?? null)
     const vm = symbols.map((meta) => barAt(meta.symbol, m)?.volume ?? 0)
     const valM = symbols.map((meta) => barAt(meta.symbol, m) !== null)
-    const c150 =
-      m === policy.p2MidEntryMinute ? symbols.map((meta) => barAt(meta.symbol, 150)?.close ?? null) : undefined
-    const val150 = m === policy.p2MidEntryMinute ? symbols.map((meta) => barAt(meta.symbol, 150) !== null) : undefined
+    const c150 = midEntry ? symbols.map((meta) => barAt(meta.symbol, lookback)?.close ?? null) : undefined
+    const val150 = midEntry ? symbols.map((meta) => barAt(meta.symbol, lookback) !== null) : undefined
 
     const orders = planner.onBar(m, {
+      rollingEntry,
       totalMinutes: input.totalMinutes,
       positions: toOpenPositions(openPositions, input.minuteBarsBySymbol, m),
       o0,
@@ -523,6 +564,50 @@ export const simulateXenonParityShadow = (
     }
   }
 
+  const theoreticalNet = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.netPnlMicros), 0n)
+  return Result.succeed({
+    theoreticalLegs,
+    coverageGaps: [...new Set(coverageGaps)].sort(),
+    feeBpsPerSide,
+    theoreticalNet,
+  })
+}
+
+// Separate deterministic paths with identical prices and costs. This diagnostic never attributes Jev answers.
+export const compareXenonSchedules = (input: XenonParityInput) =>
+  Result.gen(function* () {
+    const scheduled = yield* simulateXenonParityShadow(input)
+    const { theoreticalLegs, coverageGaps, theoreticalNet } = yield* simulateSchedule(input, 'rolling')
+    const incomplete = coverageGaps.length > 0
+    const rolling = {
+      variant: 'rolling' as const,
+      grantsLiveCapitalAuthority: false as const,
+      status: incomplete
+        ? ('INCOMPLETE' as const)
+        : theoreticalLegs.length === 0
+          ? ('NO_FILLS' as const)
+          : ('MEASURED' as const),
+      coverageGaps,
+      theoreticalLegs,
+      theoreticalLegCount: theoreticalLegs.length,
+      theoreticalNetPnlMicros: incomplete ? null : theoreticalNet.toString(),
+    }
+    const netDeltaMicros =
+      scheduled.coverageGaps.length > 0 || incomplete
+        ? null
+        : (theoreticalNet - BigInt(scheduled.theoreticalNetPnlMicros)).toString()
+    return { scheduled, comparison: { rolling, netDeltaMicros } }
+  })
+
+export type XenonScheduleComparison = Result.Result.Success<ReturnType<typeof compareXenonSchedules>>['comparison']
+
+export const simulateXenonParityShadow = (
+  input: XenonParityInput,
+): Result.Result<XenonParityShadowReceipt, ParityError> => {
+  const path = simulateSchedule(input, 'v2d_2phase')
+  if (Result.isFailure(path)) return Result.fail(path.failure)
+  const { theoreticalLegs, coverageGaps, feeBpsPerSide, theoreticalNet } = path.success
+
   // Pair theoretical vs live legs by (symbol, side, tag) deterministically.
   const liveByKey = new Map<string, XenonLiveLegObservation[]>()
   for (const leg of input.liveLegs) {
@@ -627,7 +712,6 @@ export const simulateXenonParityShadow = (
 
   const theoreticalGross = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
   const theoreticalFees = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.feesMicros), 0n)
-  const theoreticalNet = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.netPnlMicros), 0n)
   const theoreticalNotional = theoreticalLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
   const liveNetComplete = input.liveLegs.every((leg) => leg.netPnlMicros !== null)
   const liveNet = liveNetComplete
@@ -656,7 +740,7 @@ export const simulateXenonParityShadow = (
     matchedLegCount,
     missedLegCount,
     extraLiveLegCount,
-    coverageGaps: [...new Set(coverageGaps)].sort(),
+    coverageGaps,
     theoreticalGrossPnlMicros: theoreticalGross.toString(),
     theoreticalFeesMicros: theoreticalFees.toString(),
     theoreticalNetPnlMicros: theoreticalNet.toString(),

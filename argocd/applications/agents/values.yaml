@@ -207,16 +207,19 @@ agentsShell:
     tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
     digest: sha256:003865da3f34421485d009efb803dec1554be0296aa4d5b6e96ce203d6d4d548
     pullPolicy: IfNotPresent
+  serviceAccount:
+    automountServiceAccountToken: true
   env:
     vars:
       MCP_DEPLOYMENT_BINDINGS: '{"openresearch":{"openresearch-colab":"openresearch"},"opencode":{"opencode":"opencode"}}'
+      AGENTS_SHELL_DEPLOYMENT_ROLES: '{"system:serviceaccount:openresearch:openresearch-colab":"admin","system:serviceaccount:opencode:opencode":"admin"}'
+      AGENTS_SHELL_INTEGRATIONS: memory,kubernetes,infrastructure,bmc,paperless,agent-runs,diagnostics,ontology
       AGENTS_SUBMISSION_TOKEN_PATH: /var/run/secrets/agent-run-submit/token
       AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai/mcp
       AGENTS_SHELL_OAUTH_ISSUER: https://auth.proompteng.ai/realms/platform
       AGENTS_SHELL_ALLOWED_EMAILS: greg@proompteng.ai
       AGENTS_SHELL_ALLOWED_USERNAMES: greg
       AGENTS_SHELL_ALLOWED_K8S_NAMESPACES: ""
-      AGENTS_SHELL_WORKSPACE_ROOT: /workspace
       AGENTS_SHELL_AUDIT_LOG_PATH: ""
       AGENTS_SHELL_DEFAULT_TIMEOUT_SECONDS: "60"
       AGENTS_SHELL_MAX_TIMEOUT_SECONDS: "1800"
@@ -224,10 +227,8 @@ agentsShell:
       AGENTS_SHELL_MAX_OUTPUT_BYTES: "1048576"
       AGENTS_SHELL_MAX_CONCURRENT_JOBS: "4"
       AGENTS_SHELL_ENABLE_K8S_APPLY: "true"
-      HOME: /workspace/.agents-shell/home
       AGENTS_SHELL_GIT_USER_NAME: Greg Konush
       AGENTS_SHELL_GIT_USER_EMAIL: 12027037+gregkonush@users.noreply.github.com
-      AGENTS_SHELL_REPO_BASE_BRANCH: main
       AGENTS_SHELL_PAPERLESS_URL: http://paperless.paperless.svc.cluster.local:8000
       AGENTS_SHELL_PAPERLESS_TOKEN_FILE: /var/run/secrets/agents-shell-paperless/token
       AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES: "268435456"
@@ -247,6 +248,7 @@ agentsShell:
         secretName: agents-shell-omni
         key: service-account-key
   rbac:
+    create: true
     clusterAdmin: true
     extraReadNamespaces:
       - torghut
@@ -267,13 +269,15 @@ agentsShell:
   nodeSelector:
     kubernetes.io/arch: amd64
   workspace:
+    root: /workspace
+    repository: proompteng/lab
+    origin: https://github.com/proompteng/lab.git
+    checkoutPath: /workspace/lab
+    baseBranch: main
     volumeMode: emptyDir
     size: 20Gi
     bootstrap:
       enabled: true
-      repository: https://github.com/proompteng/lab.git
-      branch: main
-      targetPath: /workspace/lab
       depth: 0
       tokenSecret:
         name: github-token
