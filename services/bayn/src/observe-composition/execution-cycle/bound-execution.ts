@@ -1,5 +1,6 @@
-import { Effect } from 'effect'
+import { Effect, Result } from 'effect'
 
+import { BrokerRead } from '../../broker/alpaca/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
@@ -182,12 +183,19 @@ export const executePreparedMutationCycleStep = (
       )
     }
     if (executed.mutationAdvanced) {
-      const brokerRefreshRequired = !(
+      const candidateWithoutRefresh =
         step.action === 'RECOVER_SUBMIT' &&
         step.reconciledTerminalObservation === true &&
         executed.operation === MutationOperation.Submit &&
         executed.settlement.outcome === 'accepted'
-      )
+      const broker = candidateWithoutRefresh ? yield* BrokerRead : undefined
+      const observationStillCurrent = !candidateWithoutRefresh
+        ? false
+        : broker?.projection === undefined
+          ? true
+          : broker.projection.healthSnapshot !== undefined &&
+            Result.isSuccess(yield* Effect.result(broker.projection.healthSnapshot))
+      const brokerRefreshRequired = !(candidateWithoutRefresh && observationStillCurrent)
       return {
         _tag: 'PostMutationReconciliation',
         cycle,

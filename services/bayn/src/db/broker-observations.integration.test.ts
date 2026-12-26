@@ -4738,6 +4738,7 @@ describePostgres('Durable per-account broker observations', () => {
 
   test.each([
     'terminal-submit-accepted',
+    'exempt-recovery-plus-non-exempt-mutation',
     'partial-fill-and-recovery-during-poll',
     'missing-updated-at-on-partially-filled-cut',
     'clock-skew-new-fill-on-partially-filled-cut',
@@ -4774,6 +4775,7 @@ describePostgres('Durable per-account broker observations', () => {
       const isTerminal = scenario !== 'non-terminal-intent'
       const usesOutcomeStore =
         scenario === 'terminal-submit-accepted' ||
+        scenario === 'exempt-recovery-plus-non-exempt-mutation' ||
         scenario === 'missing-updated-at-on-partially-filled-cut' ||
         scenario === 'clock-skew-new-fill-on-partially-filled-cut'
       const isBracket = scenario === 'bracket-missing-child'
@@ -4787,7 +4789,7 @@ describePostgres('Durable per-account broker observations', () => {
         const orderAt = utcInstantFromEpochMillis(Date.parse(bracketAt) + 500)
         const completed = utcInstantFromEpochMillis(Date.parse(bracketAt) + 2_000)
         const recoveryAt = utcInstantFromEpochMillis(Date.parse(bracketAt) + 3_000)
-        const probe = (withChild: boolean) =>
+        const probe = (protectionTag: 'Bracket' | 'Oco', childCount: 0 | 1 | 2) =>
           sql.withTransaction(
             Effect.gen(function* () {
               yield* sql`CREATE TEMP TABLE mutation_events (
@@ -4804,9 +4806,9 @@ describePostgres('Durable per-account broker observations', () => {
                 (${intentId}, 'SUBMIT', 'RECOVERY_FOUND', ${brokerOrderId}, ${recoveryAt})`
               yield* sql`INSERT INTO broker_events VALUES ('ev-parent', ${orderAt})`
               yield* sql`INSERT INTO orders VALUES ('ev-parent', ${accountId}, ${brokerOrderId}, ${clientOrderId}, NULL, 'FILLED')`
-              if (withChild) {
-                yield* sql`INSERT INTO broker_events VALUES ('ev-child', ${orderAt})`
-                yield* sql`INSERT INTO orders VALUES ('ev-child', ${accountId}, 'ro-child', ${`${clientOrderId}-c`}, ${brokerOrderId}, 'NEW')`
+              for (let idx = 1; idx <= childCount; idx += 1) {
+                yield* sql`INSERT INTO broker_events VALUES (${`ev-child-${idx}`}, ${orderAt})`
+                yield* sql`INSERT INTO orders VALUES (${`ev-child-${idx}`}, ${accountId}, ${`ro-child-${idx}`}, ${`${clientOrderId}-c${idx}`}, ${brokerOrderId}, 'NEW')`
               }
               const [row] = yield* sql<{ allowed: boolean }>`
                 SELECT ${readOnlyTerminalSubmitRecovery(sql)} AS allowed
@@ -4820,14 +4822,17 @@ describePostgres('Durable per-account broker observations', () => {
                 CROSS JOIN (
                   SELECT ${intentId}::text AS intent_id, ${accountId}::text AS account_id,
                     ${clientOrderId}::text AS client_order_id, 'TERMINAL'::text AS state,
-                    'FILLED'::text AS terminal_outcome, ${sql.json({ _tag: 'Bracket' })}::jsonb AS protection
+                    'FILLED'::text AS terminal_outcome, ${sql.json({ _tag: protectionTag })}::jsonb AS protection
                 ) AS intent
               `
               return row?.allowed
             }),
           )
-        expect(yield* probe(false)).toBe(false)
-        expect(yield* probe(true)).toBe(true)
+        expect(yield* probe('Bracket', 0)).toBe(false)
+        expect(yield* probe('Bracket', 1)).toBe(false)
+        expect(yield* probe('Bracket', 2)).toBe(true)
+        expect(yield* probe('Oco', 0)).toBe(false)
+        expect(yield* probe('Oco', 1)).toBe(true)
         return
       }
       if (!usesOutcomeStore) {
@@ -4947,7 +4952,7 @@ describePostgres('Durable per-account broker observations', () => {
         scenario === 'clock-skew-new-fill-on-partially-filled-cut'
       ) {
         yield* insertOrderRow('3'.padStart(64, 'e'), 1, 'PARTIALLY_FILLED', '500000', orderObservedAt)
-      } else if (scenario === 'terminal-submit-accepted') {
+      } else if (scenario === 'terminal-submit-accepted' || scenario === 'exempt-recovery-plus-non-exempt-mutation') {
         const fence = {
           check: Effect.void,
           transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -5022,6 +5027,12 @@ describePostgres('Durable per-account broker observations', () => {
       if (scenario === 'newer-broker-event') {
         const afterCompleteEvent = utcInstantFromEpochMillis(Date.parse(afterCompleted) + 1_000)
         yield* insertOrderRow('9'.padStart(64, 'c'), 2, 'FILLED', '1000000', afterCompleteEvent)
+      }
+      if (scenario === 'exempt-recovery-plus-non-exempt-mutation') {
+        // Place a non-exempt mutation BETWEEN poll_started_at and the exempt terminal RECOVERY_FOUND
+        // so the ordered DESC LIMIT 1 probe must skip the exempt newest row and still reject.
+        const otherIntentId = '9'.repeat(64)
+        yield* reserve(sql, otherIntentId, afterPoll)
       }
 
       const [obsAfter] = yield* sql<{ available: boolean }>`

@@ -42,7 +42,7 @@ export const runBrokerObservationStore = <A, E, R>(
     ),
   )
 
-export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`COALESCE((
+export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`COALESCE(CASE WHEN (
   notification_fence_at IS NOT NULL
   AND financial_reconciliation_fence_at = notification_fence_at
   AND completed_at IS NOT NULL
@@ -52,7 +52,8 @@ export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`CO
   AND mutation.occurred_at > completed_at
   AND intent.state = 'TERMINAL'
   AND intent.terminal_outcome IN ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED')
-  AND EXISTS (
+) THEN (
+  EXISTS (
     SELECT 1 FROM mutation_events AS prior
     WHERE prior.intent_id = mutation.intent_id
       AND prior.operation = 'SUBMIT'
@@ -74,27 +75,31 @@ export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`CO
   AND (
     intent.protection IS NULL
     OR intent.protection->>'_tag' IN ('StopLimit', 'EquityShortStopLimit')
-    OR EXISTS (
-      SELECT 1
+    OR (
+      SELECT COUNT(DISTINCT child_order.broker_order_id)
       FROM orders AS child_order
       JOIN broker_events AS child_event ON child_event.event_id = child_order.event_id
       WHERE child_order.account_id = intent.account_id
         AND child_order.parent_broker_order_id = mutation.broker_order_id
         AND child_event.observed_at <= completed_at
-    )
+    ) >= CASE
+      WHEN intent.protection->>'_tag' IN ('Bracket', 'EquityShortBracket') THEN 2
+      ELSE 1
+    END
   )
-), false)`
+) ELSE false END, false)`
 
 export const availableProjection = (ctx: BrokerObservationStoreContext, intentId: string | null) => {
   const { sql, accountId, sourceRevision } = ctx
   return sql`account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
-        AND NOT EXISTS (
-          SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+        AND NOT COALESCE((
+          SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
           WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
             AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
               AND mutation.event_type = 'SUBMIT_STARTED')
             AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
-        )
+          ORDER BY mutation.occurred_at DESC LIMIT 1
+        ), false)
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands
           WHERE account_id = ${accountId} AND admitted_at >= poll_started_at

@@ -147,14 +147,17 @@ export const makeMutationOutcomePostgres = (
               AND (
                 intent.protection IS NULL
                 OR intent.protection->>'_tag' IN ('StopLimit', 'EquityShortStopLimit')
-                OR EXISTS (
-                  SELECT 1
+                OR (
+                  SELECT COUNT(DISTINCT child_order.broker_order_id)
                   FROM orders AS child_order
                   JOIN broker_events AS child_event ON child_event.event_id = child_order.event_id
                   WHERE child_order.account_id = intent.account_id
                     AND child_order.parent_broker_order_id = ${decision.event.brokerOrderId ?? null}::text
                     AND child_event.observed_at <= broker_observations.completed_at
-                )
+                ) >= CASE
+                  WHEN intent.protection->>'_tag' IN ('Bracket', 'EquityShortBracket') THEN 2
+                  ELSE 1
+                END
               )
               AND NOT EXISTS (
                 SELECT 1 FROM broker_events
