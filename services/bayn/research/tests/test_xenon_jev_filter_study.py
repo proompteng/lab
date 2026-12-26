@@ -16,11 +16,13 @@ from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord
 from bayn_research.jev.xenon_execution_parity import (
     V52_CANDIDATE_SYMBOLS,
     Bar1m,
+    ExecConfig,
     QuoteBucket5s,
     SessionData,
     TradeBucket5s,
     XenonPlannedOrder,
     plan_xenon_protective_bracket,
+    run_xenon_replay,
     usd_to_micros,
 )
 from bayn_research.jev.xenon_jev_filter_study import (
@@ -566,6 +568,7 @@ def test_end_to_end_synthetic_study_determinism_and_schema() -> None:
                 trades_5s=t5,
                 quotes_1s={},
                 trades_1s={},
+                has_5s_feed=(d_idx >= 22),
             )
         )
 
@@ -727,11 +730,9 @@ def test_basket_policy_panel_reports_execution_unhedged_and_orphan_hedges() -> N
     assert r_f1["orphanHedgesEmitted"] == 1
 
 
-def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
+def test_generate_xenon_candidate_events_settles_f3_w1b_drop_after_m29() -> None:
     # Build 21 flat warmup sessions (so mac ~= 0 and F1 never fires -> F3_W1A fires on day 21)
-    # plus 1 active session where the F3_W1A_S short leg jumps sharply AFTER m=29.
-    # If F3_W1B_DROP properly settles at m=29 close, the dropped leg PnL matches m=29 close
-    # (near 0) rather than taking the post-m=29 adverse stop-out.
+    # The m=29 decision sells at the next open, before a sharp m=31 drop.
     sessions: list[SessionData] = []
     for d_idx in range(22):
         date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-02"
@@ -748,10 +749,10 @@ def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
                     step = (s_idx - 8) * 0.0005
                     if m == 0:
                         px = base * (1.0 + step)
-                    elif m <= 29:
+                    elif m <= 30:
                         px = base * (1.0 + step + 0.0002 * m)
                     else:
-                        # Massive move after m=29 so full-hold exit diverges sharply from m=29 close
+                        # A retained leg remains exposed to the selloff.
                         px = base * (1.0 + step + 0.0002 * 29 - 0.04)
                 sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 20_000.0)
             bars[sym] = sb
@@ -776,12 +777,13 @@ def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
     )
     m1_longs = [e for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"]
     assert len(m1_longs) == 2
-    # Exactly one F3_W1A_L leg must be dropped at m=29 and settled near flat (~0 bps),
-    # whereas the retained leg suffers the post-m=29 -4% adverse drop (-300bp stop).
+    assert min(e.theo_exit_minute for e in m1_longs) == 30
+    assert min(e.bundle_exit_minute for e in m1_longs) == 30
+    # Only the retained leg suffers the adverse move.
     rets = sorted(e.theo_ret_bps for e in m1_longs)
     assert rets[0] < -200.0, f"Expected retained leg to hit stop after m=29, got {rets}"
-    assert abs(rets[1]) < 120.0, f"Expected F3_W1B_DROP leg to settle at m=29 close, got {rets}"
-    # Bundle side must also settle the dropped leg at m=29 close.
+    assert abs(rets[1]) < 120.0, f"Expected F3_W1B_DROP leg to settle at m=30 open, got {rets}"
+    # Bundle side must also settle the dropped leg at m=30 open.
     b_rets = sorted(e.bundle_ret_bps for e in m1_longs if e.bundle_filled)
     assert len(b_rets) == 2
     assert b_rets[0] < -200.0 and abs(b_rets[1]) < 120.0
@@ -828,7 +830,10 @@ def test_generate_xenon_candidate_events_prunes_stopped_f3_legs_before_m29_plann
                         step = (s_idx - 8) * 0.0005
                         if m == 0:
                             px = base * (1.0 + step)
-                        elif crash_sym == sym and m >= 5:
+                        elif crash_sym == sym and m == 5:
+                            # Trade through the -3.0%/-3.2% stop-limit band so the protective limit fills at m=5.
+                            px = base * (1.0 + step - 0.031)
+                        elif crash_sym == sym and m >= 6:
                             px = base * (1.0 + step - 0.05)
                         elif m <= 29:
                             px = base * (1.0 + step + 0.0002 * m)
@@ -891,7 +896,7 @@ def test_basket_policy_panel_recomputes_w1b_drop_after_filtering() -> None:
                     step = (s_idx - 8) * 0.0005
                     if m == 0:
                         px = base * (1.0 + step)
-                    elif m <= 29:
+                    elif m <= 30:
                         px = base * (1.0 + step + 0.0002 * m)
                     else:
                         px = base * (1.0 + step + 0.0002 * 29 - 0.04)
@@ -968,7 +973,7 @@ def test_basket_policy_panel_reexecutes_resized_hedge_leg() -> None:
     for sym, vol in (("AAPL", 1_000.0), ("NVDA", 10_000.0), ("INTC", 10_000.0), ("QQQ", 10_000.0)):
         sb: dict[int, Bar1m] = {}
         for m in range(390):
-            px = 100.0 if m <= 2 else (101.0 if sym == "NVDA" else 100.0)
+            px = 100.0 if m <= 3 else (101.0 if sym == "NVDA" else 100.0)
             sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, vol)
         bars[sym] = sb
     sess = SessionData(
@@ -1051,3 +1056,456 @@ def test_basket_policy_panel_reexecutes_resized_hedge_leg() -> None:
     assert res["filledOrders"] == 2
     assert res["filledUnhedgedBaskets"] == 0
     assert res["filledOrphanHedges"] == 0
+
+
+def test_xenon_jev_filter_callers_invariant_to_future_buckets_and_fill_price() -> None:
+    """Both generate_xenon_candidate_events and _evaluate_basket_policy_panel stay strictly causal."""
+    sessions_base: list[SessionData] = []
+    sessions_pert: list[SessionData] = []
+    hft_date = "2026-11-16"
+    for d_idx in range(22):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        q5_b: dict[str, dict[int, QuoteBucket5s]] = {}
+        t5_b: dict[str, dict[int, TradeBucket5s]] = {}
+        q5_p: dict[str, dict[int, QuoteBucket5s]] = {}
+        t5_p: dict[str, dict[int, TradeBucket5s]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            base = 100.0 + s_idx * 2.0
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                px = base * (1.0 + 0.005 * (d_idx if d_idx < 21 else 21) + 0.0002 * m)
+                sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 25_000.0)
+            bars[sym] = sb
+            if date_str == hft_date:
+                sqm_b: dict[int, QuoteBucket5s] = {}
+                stm_b: dict[int, TradeBucket5s] = {}
+                sqm_p: dict[int, QuoteBucket5s] = {}
+                stm_p: dict[int, TradeBucket5s] = {}
+                ref_m = usd_to_micros(sb[1].close)
+                for sec in range(110, 220, 5):
+                    sqm_b[sec] = QuoteBucket5s(sec, ref_m - 10_000, ref_m + 10_000, 1000, 1000, 1000.0, 1000.0, 2.0, 0)
+                    stm_b[sec] = TradeBucket5s(sec, 5, ref_m, ref_m + 5_000, ref_m - 5_000, ref_m, 500, ref_m, 250, 250)
+                    # Perturb strictly future buckets for ALL arrival times at m=1 (leg 0..3 -> min cutoff 121)
+                    if sec >= 195:
+                        sqm_p[sec] = QuoteBucket5s(
+                            sec, int(ref_m * 0.90), int(ref_m * 1.10), 1, 1, 1.0, 1.0, 2000.0, -999_999
+                        )
+                        stm_p[sec] = TradeBucket5s(
+                            sec,
+                            5,
+                            ref_m,
+                            int(ref_m * 1.10),
+                            int(ref_m * 0.90),
+                            int(ref_m * 1.10),
+                            500,
+                            int(ref_m * 1.10),
+                            0,
+                            500,
+                        )
+                    else:
+                        sqm_p[sec] = sqm_b[sec]
+                        stm_p[sec] = stm_b[sec]
+                q5_b[sym] = sqm_b
+                t5_b[sym] = stm_b
+                q5_p[sym] = sqm_p
+                t5_p[sym] = stm_p
+        sessions_base.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q5_b, t5_b, {}, {}))
+        sessions_pert.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q5_p, t5_p, {}, {}))
+
+    ev_b, _ = generate_xenon_candidate_events(
+        sessions_base, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    ev_p, _ = generate_xenon_candidate_events(
+        sessions_pert, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    assert len(ev_b) == len(ev_p) and len(ev_b) > 0
+    for eb, ep in zip(ev_b, ev_p, strict=True):
+        assert eb.bundle_filled == ep.bundle_filled
+        assert eb.bundle_pnl_usd == ep.bundle_pnl_usd
+
+    panel_b = _evaluate_basket_policy_panel(
+        ev_b,
+        [hft_date],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_base[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    panel_p = _evaluate_basket_policy_panel(
+        ev_p,
+        [hft_date],
+        lambda _ev: True,
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_pert[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    assert panel_b["filledOrders"] == panel_p["filledOrders"]
+    assert panel_b["totalUsd"] == panel_p["totalUsd"]
+
+
+def test_theoretical_sizing_aligned_between_study_and_replay() -> None:
+    """Codex #3: generate_xenon_candidate_events sizes theoretical legs from decision-time ref_price."""
+
+    def _build(next_open_mult: float) -> list[SessionData]:
+        sessions: list[SessionData] = []
+        for d_idx in range(22):
+            date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-16"
+            bars: dict[str, dict[int, Bar1m]] = {}
+            for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+                base = 100.0 + s_idx * 2.0
+                sb: dict[int, Bar1m] = {}
+                for m in range(390):
+                    px = base * (1.0 + 0.005 * (d_idx if d_idx < 21 else 21) + 0.0002 * m)
+                    op = px * next_open_mult if (date_str == "2026-11-16" and m in (2, 30, 181)) else px
+                    sb[m] = Bar1m(op, max(op, px) * 1.001, min(op, px) * 0.999, px, 25_000.0)
+                bars[sym] = sb
+            sessions.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, {}, {}, {}, {}))
+        return sessions
+
+    s_gap = _build(1.01)
+    evs, dates = generate_xenon_candidate_events(
+        s_gap, start_date="2026-11-16", end_date="2026-11-16", hft_dates=frozenset()
+    )
+    assert len(evs) > 0
+    theo_cfg = ExecConfig(name="THEO", collar_mode="theoretical", grace_minutes=3)
+    rep = run_xenon_replay(s_gap[21:], theo_cfg, panel_name="SYNTH", warmup_sessions=s_gap[:21], use_5s_quotes=False)
+    ev_filled = sum(1 for e in evs if e.theo_filled)
+    ev_total = sum(e.theo_pnl_usd for e in evs if e.theo_filled and e.theo_pnl_usd is not None)
+    assert ev_filled == rep.filled_orders
+    assert abs(ev_total - rep.headline_total_usd) < 0.05
+    # Verify decision-time sizing uses order.ref_price, not bars[m+1].open.
+    s_flat = _build(1.00)
+    rep_flat = run_xenon_replay(
+        s_flat[21:], theo_cfg, panel_name="SYNTH", warmup_sessions=s_flat[:21], use_5s_quotes=False
+    )
+    assert rep.filled_orders == rep_flat.filled_orders
+    assert len(dates) == 1
+
+
+def test_regression_study_future_quote_10900_and_missing_exit_valuation() -> None:
+    """Future quote 10900 must not switch morning feed in study callers; missing exit bars stay missing."""
+    sessions_base: list[SessionData] = []
+    sessions_fut: list[SessionData] = []
+    hft_date = "2026-11-16"
+    for d_idx in range(21):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 20 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            px = 100.0 + s_idx * 5.0
+            if d_idx == 20:
+                px *= 1.005
+            drift = 0.0012 if d_idx == 20 else 0.0002 * (1 if s_idx % 2 == 0 else -1)
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if 150 <= m <= 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.0004 * (m - 150))
+                elif m > 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.012 + 0.0002 * (m - 180))
+                else:
+                    p_m = px * (1.0 + drift * (m + 1))
+                sb[m] = Bar1m(
+                    open=round(p_m * 0.9998, 4),
+                    high=round(p_m * 1.0020, 4),
+                    low=round(p_m * 0.9980, 4),
+                    close=round(p_m, 4),
+                    volume=50_000.0,
+                )
+            bars[sym] = sb
+        q_fut: dict[str, dict[int, QuoteBucket5s]] = {}
+        if d_idx == 20:
+            nvda_px = bars["NVDA"][180].close
+            q_fut["NVDA"] = {
+                10900: QuoteBucket5s(
+                    10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+                )
+            }
+        sessions_base.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, {}, {}, {}, {}))
+        sessions_fut.append(SessionData(date_str, 1_760_000_000 + d_idx * 86_400, 390, bars, q_fut, {}, {}, {}))
+
+    ev_base, _ = generate_xenon_candidate_events(
+        sessions_base, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    ev_fut, _ = generate_xenon_candidate_events(
+        sessions_fut, start_date=hft_date, end_date=hft_date, hft_dates=frozenset({hft_date})
+    )
+    assert len(ev_base) == len(ev_fut) and len(ev_base) > 0
+    assert sum(e.bundle_filled for e in ev_base) == 0
+    assert sum(e.bundle_filled for e in ev_fut) == 0
+
+    p_base = _evaluate_basket_policy_panel(
+        ev_base,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_base[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    p_fut = _evaluate_basket_policy_panel(
+        ev_fut,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={hft_date: sessions_fut[-1]},
+        hft_dates=frozenset({hft_date}),
+    )
+    assert p_base["filledOrders"] == p_fut["filledOrders"] == 0
+    assert p_base["totalUsd"] == p_fut["totalUsd"] == 0.0
+
+    # Missing post-entry bars after a filled entry must preserve missing valuation (never $0 fabricated PnL).
+    last_bars = {sym: {m: b for m, b in sb.items() if m <= 2} for sym, sb in sessions_base[-1].bars.items()}
+    sess_trunc = [
+        *sessions_base[:-1],
+        SessionData(hft_date, sessions_base[-1].open_epoch_s, 390, last_bars, {}, {}, {}, {}),
+    ]
+    ev_trunc, _ = generate_xenon_candidate_events(
+        sess_trunc, start_date=hft_date, end_date=hft_date, hft_dates=frozenset()
+    )
+    filled_trunc = [e for e in ev_trunc if e.theo_filled]
+    assert len(filled_trunc) > 0
+    assert all(e.theo_valuation_missing and e.theo_pnl_usd is None and e.theo_ret_bps is None for e in filled_trunc)
+    p_trunc = _evaluate_basket_policy_panel(
+        ev_trunc,
+        [hft_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=False,
+    )
+    assert p_trunc["missingValuationOrders"] == len(filled_trunc)
+    assert p_trunc["equityReferenceUsd"] == 93_005.28
+
+
+def _make_study_test_sessions(*, hft_date: str = "2026-11-16", n_days: int = 21) -> list[SessionData]:
+    sessions: list[SessionData] = []
+    for d_idx in range(n_days):
+        date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < n_days - 1 else hft_date
+        bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V52_CANDIDATE_SYMBOLS):
+            px = 100.0 + s_idx * 5.0
+            if d_idx == n_days - 1:
+                px *= 1.005
+            drift = 0.0012 if d_idx == n_days - 1 else 0.0002 * (1 if s_idx % 2 == 0 else -1)
+            sb: dict[int, Bar1m] = {}
+            for m in range(390):
+                if 150 <= m <= 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.0004 * (m - 150))
+                elif m > 180:
+                    p_m = px * (1.0 + drift * 20.0 + 0.012 + 0.0002 * (m - 180))
+                else:
+                    p_m = px * (1.0 + drift * (m + 1))
+                sb[m] = Bar1m(
+                    open=round(p_m * 0.9998, 4),
+                    high=round(p_m * 1.0020, 4),
+                    low=round(p_m * 0.9980, 4),
+                    close=round(p_m, 4),
+                    volume=50_000.0,
+                )
+            bars[sym] = sb
+        sessions.append(
+            SessionData(
+                date_str,
+                1_760_000_000 + d_idx * 86_400,
+                390,
+                bars,
+                {},
+                {},
+                {},
+                {},
+                has_5s_feed=False,
+            )
+        )
+    return sessions
+
+
+def test_regression_run_full_study_future_quote_10900_preserves_earlier_fills() -> None:
+    """run_full_study must select HFT dates ex-ante so adding NVDA@10900 never wipes earlier fills."""
+    target_date = "2026-12-04"
+    sessions_base = _make_study_test_sessions(hft_date=target_date)
+    last = sessions_base[-1]
+    nvda_px = last.bars["NVDA"][180].close
+    q_fut = {
+        "NVDA": {
+            10900: QuoteBucket5s(
+                10900, usd_to_micros(nvda_px - 0.02), usd_to_micros(nvda_px + 0.02), 500, 500, 500.0, 500.0, 2.0, 0
+            )
+        }
+    }
+    sessions_fut_false = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, last.bars, q_fut, {}, {}, {}, has_5s_feed=False),
+    ]
+    sessions_fut_none = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, last.bars, q_fut, {}, {}, {}, has_5s_feed=None),
+    ]
+    kwargs: dict[str, Any] = dict(
+        receipt_audit={"totalRows": 0, "jev116ReceiptCount": 0, "equityReceivedByModel": {}},
+        props_by_date={},
+        receipt_extras={},
+        cal_diagnostics=None,
+        cal_models_by_date={},
+        manifest_digests={"synth": {"MANIFEST.json": "0" * 64}},
+        commit_sha="c" * 40,
+        pr_number=17629,
+        pr_merged=False,
+    )
+    m_base, p_base = run_full_study(iex_sessions=sessions_base, **kwargs)
+    m_false, p_false = run_full_study(iex_sessions=sessions_fut_false, **kwargs)
+    m_none, p_none = run_full_study(iex_sessions=sessions_fut_none, **kwargs)
+
+    assert m_base["hftFeedSelection"] == "EX_ANTE"
+    assert m_base["hftDatesCount"] == 0
+    assert m_base == m_false == m_none
+    assert p_base == p_false == p_none
+    # Earlier fills on target_date must remain intact across all three runs.
+    ev_none, _ = generate_xenon_candidate_events(
+        sessions_fut_none, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    assert sum(1 for e in ev_none if e.bundle_filled) > 0
+
+
+def test_regression_study_truncated_and_1share_exit_propagate_missing_valuation() -> None:
+    """Truncation after m=182 and 1-share exit bars must propagate missing valuation end to end."""
+    target_date = "2026-11-17"
+    sessions_base = _make_study_test_sessions(hft_date=target_date)
+    last = sessions_base[-1]
+
+    # Case 1: truncate all post-entry bars after m=182.
+    bars_t182 = {sym: {m: b for m, b in sb.items() if m <= 182} for sym, sb in last.bars.items()}
+    sess_t182 = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, bars_t182, {}, {}, {}, {}, has_5s_feed=False),
+    ]
+    ev_t182, _ = generate_xenon_candidate_events(
+        sess_t182, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    m180_filled = [e for e in ev_t182 if e.decision_minute == 180 and e.bundle_filled]
+    assert len(m180_filled) > 0
+    assert all(
+        e.bundle_valuation_missing and e.bundle_pnl_usd is None and e.bundle_exit_minute is None for e in m180_filled
+    )
+
+    # Propagate through _evaluate_basket_policy_panel and run_full_study.
+    p_t182 = _evaluate_basket_policy_panel(
+        ev_t182,
+        [target_date],
+        lambda _e: True,
+        mode="INDEPENDENT_PER_LEG",
+        use_bundle_pnl=True,
+        sessions_by_date={target_date: sess_t182[-1]},
+        hft_dates=frozenset(),
+    )
+    assert p_t182["missingValuationOrders"] >= len(m180_filled)
+
+    # Include a matching receipt so _split_metrics reports missingValuation > 0.
+    sample = m180_filled[0]
+    dsign: Literal[-1, 1] = 1 if sample.order.side == "LONG" else -1
+    fake_prop = JevProposalRecord(
+        proposal_id="p_miss_1",
+        session_date=target_date,
+        decision_minute=179.0,
+        entry_minute=180,
+        symbol=sample.order.symbol,
+        cluster="SEMICONDUCTORS",
+        direction=dsign,
+        setup="SUPPORT_RECOVERY",
+        model_version="jev-1.14.0",
+        entry_proxy_usd=sample.order.ref_price,
+        stop_price_usd=sample.order.ref_price * 0.985,
+        target_price_usd=sample.order.ref_price * 1.0225,
+        stop_bps=150.0,
+        target_bps=225.0,
+        raw_rr=1.5,
+        spread_bps=1.5,
+        setup_noul=0.80,
+        stop_noul=0.80,
+        target_obstructed_noul=0.10,
+        p_min2=0.80,
+        prior_bar_volume=10_000.0,
+        dir_gap_bps=10.0,
+        qqq_align_bps=15.0,
+        pm_align_bps=5.0,
+        pm_range_bps=50.0,
+        pm_volume=25_000.0,
+        pm_break=1,
+        passes_v53_structural=True,
+        joint_confirm_sum=1.60,
+        stop_above_half=True,
+    )
+    m_study, p_study = run_full_study(
+        iex_sessions=sess_t182,
+        receipt_audit={"totalRows": 1, "jev116ReceiptCount": 0, "equityReceivedByModel": {}},
+        props_by_date={target_date: [fake_prop]},
+        receipt_extras={"p_miss_1": (0.1, "TREND")},
+        cal_diagnostics=None,
+        cal_models_by_date={},
+        manifest_digests={"synth": {"MANIFEST.json": "0" * 64}},
+        commit_sha="c" * 40,
+        pr_number=17629,
+        pr_merged=False,
+    )
+    assert m_study["missingValuationCounts"]["34dBundleMissing"] >= len(m180_filled)
+    assert '"missingValuation": 1' in p_study
+
+    # Case 2: 1-share m=329 with no later bars cannot liquidate multi-share P2_MID positions.
+    bars_1sh = {
+        sym: {m: (Bar1m(b.open, b.high, b.low, b.close, 1.0) if m == 329 else b) for m, b in sb.items() if m <= 329}
+        for sym, sb in last.bars.items()
+    }
+    sess_1sh = [
+        *sessions_base[:-1],
+        SessionData(target_date, last.open_epoch_s, 390, bars_1sh, {}, {}, {}, {}, has_5s_feed=False),
+    ]
+    ev_1sh, _ = generate_xenon_candidate_events(
+        sess_1sh, start_date=target_date, end_date=target_date, hft_dates=frozenset()
+    )
+    m180_1sh = [e for e in ev_1sh if e.decision_minute == 180 and e.bundle_filled]
+    assert len(m180_1sh) > 0
+    assert all(
+        e.bundle_valuation_missing and e.bundle_pnl_usd is None and e.bundle_exit_minute is None for e in m180_1sh
+    )
+
+
+@pytest.mark.parametrize("resume", [180, 181, 390])
+def test_midday_replay_requires_morning_book_flat_at_decision(resume: int) -> None:
+    day = "2026-11-16"
+    bar = Bar1m(100.0, 100.1, 99.9, 100.0, 20_000.0)
+    bars = {
+        "NVDA": {m: bar for m in range(390) if m < 120 or m >= resume},
+        "QQQ": dict.fromkeys(range(390), bar),
+    }
+    session = SessionData(day, 1_763_299_200, 390, bars, {}, {}, {}, {})
+    events = [
+        XenonCandidateEvent(
+            date=day,
+            decision_minute=m,
+            basket_id=f"{day}:m{m}",
+            order=_make_order(sym, tag, "LONG"),
+            is_hft_date=False,
+            theo_filled=False,
+            theo_ret_bps=None,
+            theo_pnl_usd=None,
+            bundle_filled=False,
+            bundle_ret_bps=None,
+            bundle_pnl_usd=None,
+            proxy_admitted=True,
+        )
+        for m, sym, tag in [(1, "NVDA", "F1_DIR_SEMI"), (180, "QQQ", "P2_MID_ETF")]
+    ]
+
+    for allow_morning in (True, False):
+        result = _evaluate_basket_policy_panel(
+            events,
+            [day],
+            lambda ev, allow=allow_morning: allow or ev.decision_minute == 180,
+            mode="INDEPENDENT_PER_LEG",
+            use_bundle_pnl=True,
+            sessions_by_date={day: session},
+        )
+        # Rejecting the morning trade frees midday entry even with missing NVDA data.
+        assert result["filledOrders"] == (2 if allow_morning and resume == 180 else 1)
+        assert result["missingValuationOrders"] == int(allow_morning and resume == 390)
