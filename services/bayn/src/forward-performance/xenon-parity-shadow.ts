@@ -28,6 +28,13 @@ const GRACE_WINDOW_MINUTES = 2
 const MINUTE_MS = 60_000
 const DEFAULT_MIN_PAIRED_SESSIONS = 5
 
+export const XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES = 60 as const
+export const XENON_V59_CONDITIONAL_TAKE_PROFIT_STOP_MULTIPLE = 1 as const
+export const XENON_V59_QUOTE_RECOVERY_ARRIVAL_LAG_MS = 1_000 as const
+export const XENON_V59_QUOTE_RECOVERY_INITIAL_WINDOW_MS = 10_000 as const
+export const XENON_V59_QUOTE_RECOVERY_MAX_WAIT_MS = 60_000 as const
+export const XENON_V59_QUOTE_RECOVERY_MAX_SPREAD_BPS = 15 as const
+
 export const defaultXenonParitySymbols: readonly XenonSymbolMeta[] = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
   return {
@@ -68,6 +75,16 @@ export interface XenonLiveSkipObservation {
   readonly signalMinute?: number | null
 }
 
+export interface XenonMarketQuoteObservation {
+  readonly symbol: string
+  readonly at: string
+  readonly feed: 'iex' | 'sip'
+  readonly bidMicros: string | null
+  readonly askMicros: string | null
+  readonly bidShares: number
+  readonly askShares: number
+}
+
 export interface XenonV59JevEvaluationObservation {
   readonly id: string
   readonly decisionStatus: 'PLANNED' | 'BLOCKED' | 'NO_TRADE'
@@ -81,6 +98,10 @@ export interface XenonV59JevEvaluationObservation {
   readonly convictionAdmitted: boolean
   readonly convictionReason: string | null
   readonly basketDroppedReason: string | null
+  readonly excursionBand?: 'NO' | 'UNCERTAIN' | 'YES' | null
+  readonly catalystBand?: 'NO' | 'UNCERTAIN' | 'YES' | null
+  readonly redFlagBand?: 'NO' | 'UNCERTAIN' | 'YES' | null
+  readonly compositeQualityMicros?: string | null
   readonly signalMinute: number | null
   readonly barCloseAt?: string | null
   readonly decidedAt?: string | null
@@ -115,6 +136,7 @@ export interface XenonParityInput {
   readonly applyRegulatoryFees?: boolean
   readonly liveLegs: readonly XenonLiveLegObservation[]
   readonly liveSkips?: readonly XenonLiveSkipObservation[]
+  readonly marketQuotes?: readonly XenonMarketQuoteObservation[]
   readonly jevEvaluations?: readonly XenonV59JevEvaluationObservation[]
   readonly liveEvidence?: XenonLiveEvidenceHealth
 }
@@ -127,7 +149,14 @@ export interface XenonTheoreticalLeg {
   readonly entryMinute: number
   readonly entryPriceSource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK'
   readonly exitMinute: number
-  readonly exitReason: 'STOP' | 'MAX_HOLD' | 'F3_W1B_DROP' | 'P2_EXIT' | 'EOD_FLATTEN'
+  readonly exitReason:
+    | 'STOP'
+    | 'MAX_HOLD'
+    | 'F3_W1B_DROP'
+    | 'P2_EXIT'
+    | 'EOD_FLATTEN'
+    | 'CONDITIONAL_TAKE_PROFIT'
+    | 'CONDITIONAL_EXCURSION_HOLD'
   readonly shares: string
   readonly entryPriceMicros: string
   readonly signalPriceMicros: string | null
@@ -163,6 +192,26 @@ export interface XenonParityLegComparison {
   readonly liveNetPnlMicros: string | null
   readonly entrySlippageShortfallMicros: string | null
   readonly exitParityShortfallMicros: string | null
+}
+
+export interface XenonV59PayoffCaptureSummary {
+  readonly status: 'MEASURED' | 'NO_FILLS' | 'INCOMPLETE'
+  readonly conditionalExcursionHoldMinutes: typeof XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES
+  readonly conditionalTakeProfitStopMultiple: typeof XENON_V59_CONDITIONAL_TAKE_PROFIT_STOP_MULTIPLE
+  readonly quoteRecoveryWindowMs: typeof XENON_V59_QUOTE_RECOVERY_MAX_WAIT_MS
+  readonly coverageGaps: readonly string[]
+  readonly legCount: number
+  readonly grossPnlMicros: string
+  readonly feesMicros: string
+  readonly netPnlMicros: string
+  readonly notionalMicros: string
+  readonly vsApprovedBaselineNetPnlMicros: string | null
+  readonly conditionalExcursionHoldCount: number
+  readonly conditionalTakeProfitCount: number
+  readonly quoteRecoveredCount: number
+  readonly quoteUnusableBlockedCount: number
+  readonly quoteStopInvalidatedCount: number
+  readonly legs: readonly XenonTheoreticalLeg[]
 }
 
 export interface XenonV59ApprovalParity {
@@ -208,6 +257,7 @@ export interface XenonV59ApprovalParity {
   readonly v59GatedTrajectoryNotionalMicros: string
   readonly v59GatedTrajectoryVsDeterministicNetPnlMicros: string
   readonly v59GatedTrajectoryLegs: readonly XenonTheoreticalLeg[]
+  readonly v59PayoffCapture: XenonV59PayoffCaptureSummary
 }
 
 export interface XenonParityShadowReceipt {
@@ -249,7 +299,10 @@ export interface XenonShadowChallengerReceipt {
   readonly schemaVersion: 'bayn.shadow-challenger-session.v1'
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
-  readonly challengerId: 'xenon-v2d-theoretical-parity' | 'xenon-v59-jev-approved-parity'
+  readonly challengerId:
+    | 'xenon-v2d-theoretical-parity'
+    | 'xenon-v59-jev-approved-parity'
+    | 'xenon-v59-jev-payoff-capture'
   readonly strategyName: 'xenon-intraday-core'
   readonly protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59'
   readonly sessionDate: string
@@ -304,6 +357,27 @@ export interface XenonV59PairedEvidenceSummary {
     readonly topSymbolShareOfIncremental: number | null
     readonly incrementalExcludingTopSymbolMicros: string | null
   }
+  readonly payoffCapture: {
+    readonly measuredSessions: number
+    readonly incompleteSessions: number
+    readonly positiveDeltaSessions: number
+    readonly negativeDeltaSessions: number
+    readonly flatDeltaSessions: number
+    readonly cumulativePayoffCaptureNetPnlMicros: string
+    readonly cumulativeApprovedBaselineNetPnlMicros: string
+    readonly cumulativeDeltaVsApprovedMicros: string
+    readonly conditionalExcursionHoldCount: number
+    readonly conditionalTakeProfitCount: number
+    readonly quoteRecoveredCount: number
+    readonly quoteUnusableBlockedCount: number
+    readonly quoteStopInvalidatedCount: number
+    readonly concentration: {
+      readonly distinctContributingSymbols: number
+      readonly topSymbol: string | null
+      readonly topSymbolDeltaMicros: string | null
+      readonly deltaExcludingTopSymbolMicros: string | null
+    }
+  }
   readonly verdict: 'INSUFFICIENT_PAIRED_EVIDENCE' | 'NEGATIVE_OR_ZERO_INCREMENTAL_EDGE' | 'POSITIVE_INCREMENTAL_EDGE'
   readonly contentHash: string
 }
@@ -337,6 +411,8 @@ interface ActiveSimPosition {
   readonly entryPriceMicros: bigint
   readonly signalPriceMicros: bigint | null
   readonly stopPriceMicros: bigint
+  readonly takeProfitPriceMicros: bigint | null
+  readonly conditionalHoldApplied: boolean
   readonly exitDeadlineMinute: number
 }
 
@@ -345,6 +421,198 @@ interface PendingSimEntry {
   readonly signalMinute: number
   readonly entryMinute: number
   readonly signalPriceMicros: bigint | null
+  readonly conditionalExcursionHoldMinutes?: number
+  readonly conditionalTakeProfitStopMultiple?: number
+}
+
+interface IndexedIexQuote {
+  readonly offsetMs: number
+  readonly bidMicros: bigint | null
+  readonly askMicros: bigint | null
+  readonly bidShares: number
+  readonly askShares: number
+}
+
+export type XenonQuoteRecoveryResult =
+  | { readonly status: 'NO_QUOTE_OBSERVATIONS'; readonly entryOffsetMs: number }
+  | { readonly status: 'IMMEDIATE_USABLE'; readonly entryOffsetMs: number }
+  | { readonly status: 'RECOVERED'; readonly entryOffsetMs: number }
+  | { readonly status: 'UNUSABLE_NO_RECOVERY' }
+  | { readonly status: 'STOP_BREACHED_WAITING_QUOTE' }
+
+const parseOptionalPositiveMicros = (value: string | null): bigint | null => {
+  if (value === null || !/^\d+$/.test(value)) return null
+  const parsed = BigInt(value)
+  return parsed > 0n ? parsed : null
+}
+
+const indexIexQuotesBySymbol = (
+  quotes: readonly XenonMarketQuoteObservation[] | undefined,
+  sessionOpenMs: number | null,
+): ReadonlyMap<string, readonly IndexedIexQuote[]> => {
+  const bySymbol = new Map<string, IndexedIexQuote[]>()
+  if (quotes === undefined || quotes.length === 0 || sessionOpenMs === null) return bySymbol
+  for (const quote of quotes) {
+    if (quote.feed !== 'iex') continue
+    const quoteMs = Date.parse(quote.at)
+    if (!Number.isFinite(quoteMs)) continue
+    const indexed: IndexedIexQuote = {
+      offsetMs: quoteMs - sessionOpenMs,
+      bidMicros: parseOptionalPositiveMicros(quote.bidMicros),
+      askMicros: parseOptionalPositiveMicros(quote.askMicros),
+      bidShares: quote.bidShares,
+      askShares: quote.askShares,
+    }
+    const bucket = bySymbol.get(quote.symbol)
+    if (bucket === undefined) bySymbol.set(quote.symbol, [indexed])
+    else bucket.push(indexed)
+  }
+  for (const bucket of bySymbol.values()) {
+    bucket.sort((a, b) => a.offsetMs - b.offsetMs)
+  }
+  return bySymbol
+}
+
+/**
+ * Resolves a causal entry timestamp from post-decision IEX quote observations.
+ * Scans strictly within `[decisionOffsetMs + 1_000, min(decisionOffsetMs + 61_000, flattenOffsetMs)]`.
+ */
+export const resolveCausalQuoteRecoveryEntry = (params: {
+  readonly quotes: readonly IndexedIexQuote[] | undefined
+  readonly side: 'LONG' | 'SHORT'
+  readonly decisionOffsetMs: number
+  readonly flattenOffsetMs: number
+  readonly signalPriceMicros: bigint | null
+  readonly stopPriceMicros: bigint
+}): XenonQuoteRecoveryResult => {
+  const { quotes, side, decisionOffsetMs, flattenOffsetMs, signalPriceMicros, stopPriceMicros } = params
+  if (quotes === undefined || quotes.length === 0) {
+    return { status: 'NO_QUOTE_OBSERVATIONS', entryOffsetMs: decisionOffsetMs }
+  }
+  const startMs = decisionOffsetMs + XENON_V59_QUOTE_RECOVERY_ARRIVAL_LAG_MS
+  const initialEndMs = startMs + XENON_V59_QUOTE_RECOVERY_INITIAL_WINDOW_MS
+  const maxEndMs = Math.min(startMs + XENON_V59_QUOTE_RECOVERY_MAX_WAIT_MS, flattenOffsetMs)
+  const isLong = side === 'LONG'
+  const maxSpreadBps = BigInt(XENON_V59_QUOTE_RECOVERY_MAX_SPREAD_BPS)
+  const maxDriftBps = BigInt(defaultXenonIntradayCorePolicy.maximumEntryQuoteDriftBps)
+
+  let inWindowCount = 0
+  let sawQuote = false
+  for (const quote of quotes) {
+    if (quote.offsetMs < startMs) continue
+    if (quote.offsetMs > maxEndMs) break
+    inWindowCount += 1
+
+    const bid = quote.bidMicros
+    const ask = quote.askMicros
+    const stopBreached = isLong
+      ? (bid !== null && bid <= stopPriceMicros) || (ask !== null && ask <= stopPriceMicros)
+      : (ask !== null && ask >= stopPriceMicros) || (bid !== null && bid >= stopPriceMicros)
+    if (stopBreached) {
+      return { status: 'STOP_BREACHED_WAITING_QUOTE' }
+    }
+
+    const usableShape =
+      bid !== null &&
+      ask !== null &&
+      bid > 0n &&
+      ask >= bid &&
+      quote.bidShares >= 1 &&
+      quote.askShares >= 1 &&
+      (ask - bid) * 20_000n <= maxSpreadBps * (ask + bid) &&
+      (isLong ? ask > stopPriceMicros : bid < stopPriceMicros)
+
+    let driftOk = false
+    if (usableShape && bid !== null && ask !== null) {
+      const touch = isLong ? ask : bid
+      if (signalPriceMicros !== null && signalPriceMicros > 0n) {
+        const adverse = isLong
+          ? touch > signalPriceMicros
+            ? touch - signalPriceMicros
+            : 0n
+          : signalPriceMicros > touch
+            ? signalPriceMicros - touch
+            : 0n
+        driftOk = adverse * BPS_SCALE <= signalPriceMicros * maxDriftBps
+      } else {
+        driftOk = true
+      }
+    }
+
+    if (usableShape && driftOk) {
+      if (!sawQuote && quote.offsetMs <= initialEndMs) {
+        return { status: 'IMMEDIATE_USABLE', entryOffsetMs: quote.offsetMs }
+      }
+      return { status: 'RECOVERED', entryOffsetMs: quote.offsetMs }
+    }
+    sawQuote = true
+  }
+
+  if (inWindowCount === 0) {
+    return { status: 'NO_QUOTE_OBSERVATIONS', entryOffsetMs: decisionOffsetMs }
+  }
+  return { status: 'UNUSABLE_NO_RECOVERY' }
+}
+
+const buildSimPosition = (params: {
+  readonly order: XenonPlannedEnterOrder
+  readonly signalMinute: number
+  readonly entryMinute: number
+  readonly entryPriceSource: 'NEXT_OPEN' | 'SIGNAL_CLOSE_FALLBACK'
+  readonly shares: bigint
+  readonly entryPriceMicros: bigint
+  readonly signalPriceMicros: bigint | null
+  readonly flattenMinute: number
+  readonly conditionalExcursionHoldMinutes?: number
+  readonly conditionalTakeProfitStopMultiple?: number
+}): ActiveSimPosition => {
+  const {
+    order,
+    signalMinute,
+    entryMinute,
+    entryPriceSource,
+    shares,
+    entryPriceMicros,
+    signalPriceMicros,
+    flattenMinute,
+    conditionalExcursionHoldMinutes,
+    conditionalTakeProfitStopMultiple,
+  } = params
+  const stopPriceMicros = order.bracketMicros.stopPriceMicros
+  const isLong = order.side === 'LONG'
+  const baseDeadline = Math.min(flattenMinute, signalMinute + order.maxHoldMinutes)
+  const conditionalDeadline =
+    conditionalExcursionHoldMinutes === undefined
+      ? baseDeadline
+      : Math.min(flattenMinute, entryMinute + conditionalExcursionHoldMinutes, signalMinute + order.maxHoldMinutes)
+  const conditionalHoldApplied = conditionalExcursionHoldMinutes !== undefined && conditionalDeadline < baseDeadline
+
+  let takeProfitPriceMicros: bigint | null = null
+  if (conditionalTakeProfitStopMultiple !== undefined && conditionalTakeProfitStopMultiple > 0) {
+    const stopDist = isLong ? entryPriceMicros - stopPriceMicros : stopPriceMicros - entryPriceMicros
+    if (stopDist > 0n) {
+      const candidate = isLong
+        ? entryPriceMicros + stopDist * BigInt(conditionalTakeProfitStopMultiple)
+        : entryPriceMicros - stopDist * BigInt(conditionalTakeProfitStopMultiple)
+      if (candidate > 0n) {
+        takeProfitPriceMicros = candidate
+      }
+    }
+  }
+
+  return {
+    order,
+    signalMinute,
+    entryMinute,
+    entryPriceSource,
+    shares,
+    entryPriceMicros,
+    signalPriceMicros,
+    stopPriceMicros,
+    takeProfitPriceMicros,
+    conditionalHoldApplied,
+    exitDeadlineMinute: conditionalDeadline,
+  }
 }
 
 // Fix whole shares at the planned limit. A later bar can change the mark, never the submitted quantity.
@@ -623,6 +891,8 @@ const isV59EvaluationApproved = (ev: XenonV59JevEvaluationObservation | null): b
 interface AdmissionDecision {
   readonly admit: boolean
   readonly entryMinute?: number
+  readonly conditionalExcursionHoldMinutes?: number
+  readonly conditionalTakeProfitStopMultiple?: number
 }
 
 interface TrajectoryParams {
@@ -632,7 +902,11 @@ interface TrajectoryParams {
   readonly feeBpsPerSide: number
   readonly rollingEntries: boolean
   readonly sessionDateForRegulatoryFees: string | null
-  readonly admitEnterOrder?: (order: XenonPlannedEnterOrder, signalMinute: number) => AdmissionDecision
+  readonly admitEnterOrder?: (
+    order: XenonPlannedEnterOrder,
+    signalMinute: number,
+    signalPriceMicros: bigint | null,
+  ) => AdmissionDecision
 }
 
 interface TrajectoryResult {
@@ -734,17 +1008,25 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         const entryPriceMicros = applyAdverseSlippage(rawEntry, pending.order.side === 'LONG', input.slippageBps)
         const requestedShares = plannedShares(pending.order)
         if (requestedShares <= 0n) continue
-        openPositions.set(pending.order.symbol, {
-          order: pending.order,
-          signalMinute: pending.signalMinute,
-          entryMinute: m,
-          entryPriceSource: 'NEXT_OPEN',
-          shares: requestedShares,
-          entryPriceMicros,
-          signalPriceMicros: pending.signalPriceMicros,
-          stopPriceMicros: pending.order.bracketMicros.stopPriceMicros,
-          exitDeadlineMinute: Math.min(flattenMinute, pending.signalMinute + pending.order.maxHoldMinutes),
-        })
+        openPositions.set(
+          pending.order.symbol,
+          buildSimPosition({
+            order: pending.order,
+            signalMinute: pending.signalMinute,
+            entryMinute: m,
+            entryPriceSource: 'NEXT_OPEN',
+            shares: requestedShares,
+            entryPriceMicros,
+            signalPriceMicros: pending.signalPriceMicros,
+            flattenMinute,
+            ...(pending.conditionalExcursionHoldMinutes === undefined
+              ? {}
+              : { conditionalExcursionHoldMinutes: pending.conditionalExcursionHoldMinutes }),
+            ...(pending.conditionalTakeProfitStopMultiple === undefined
+              ? {}
+              : { conditionalTakeProfitStopMultiple: pending.conditionalTakeProfitStopMultiple }),
+          }),
+        )
       }
       pendingEntries.length = 0
       pendingEntries.push(...remaining)
@@ -807,6 +1089,34 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         openPositions.delete(symbol)
         continue
       }
+      if (pos.takeProfitPriceMicros !== null) {
+        const tpMicros = pos.takeProfitPriceMicros
+        const tpHit = isLong ? barHighMicros >= tpMicros : barLowMicros <= tpMicros
+        if (tpHit) {
+          const barOpenMicros = toMicros(bar.open)
+          const fillBase = isLong
+            ? barOpenMicros > tpMicros
+              ? barOpenMicros
+              : tpMicros
+            : barOpenMicros < tpMicros
+              ? barOpenMicros
+              : tpMicros
+          const closed = closeSimPosition(
+            pos,
+            m,
+            fillBase,
+            tpMicros,
+            'CONDITIONAL_TAKE_PROFIT',
+            input.slippageBps,
+            feeBpsPerSide,
+            sessionDateForRegulatoryFees,
+          )
+          if (Result.isFailure(closed)) return Result.fail(closed.failure)
+          theoreticalLegs.push(closed.success)
+          openPositions.delete(symbol)
+          continue
+        }
+      }
       if (m >= flattenMinute) {
         const closeMicros = toMicros(bar.close)
         const closed = closeSimPosition(
@@ -831,7 +1141,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           m,
           closeMicros,
           closeMicros,
-          'MAX_HOLD',
+          pos.conditionalHoldApplied ? 'CONDITIONAL_EXCURSION_HOLD' : 'MAX_HOLD',
           input.slippageBps,
           feeBpsPerSide,
           sessionDateForRegulatoryFees,
@@ -932,9 +1242,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const currBar = barAt(order.symbol, m)
       const signalPriceMicros = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : null
 
+      let conditionalExcursionHoldMinutes: number | undefined
+      let conditionalTakeProfitStopMultiple: number | undefined
       if (admitEnterOrder !== undefined) {
-        const decision = admitEnterOrder(order, m)
+        const decision = admitEnterOrder(order, m, signalPriceMicros)
         if (!decision.admit) continue
+        conditionalExcursionHoldMinutes = decision.conditionalExcursionHoldMinutes
+        conditionalTakeProfitStopMultiple = decision.conditionalTakeProfitStopMultiple
         if (decision.entryMinute !== undefined && decision.entryMinute > m + 1) {
           if (decision.entryMinute < flattenMinute) {
             pendingEntries.push({
@@ -942,6 +1256,8 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
               signalMinute: m,
               entryMinute: decision.entryMinute,
               signalPriceMicros,
+              ...(conditionalExcursionHoldMinutes === undefined ? {} : { conditionalExcursionHoldMinutes }),
+              ...(conditionalTakeProfitStopMultiple === undefined ? {} : { conditionalTakeProfitStopMultiple }),
             })
           }
           continue
@@ -967,17 +1283,21 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       const entryPriceMicros = applyAdverseSlippage(rawEntry, order.side === 'LONG', input.slippageBps)
       const requestedShares = plannedShares(order)
       if (requestedShares <= 0n) continue
-      openPositions.set(order.symbol, {
-        order,
-        signalMinute: m,
-        entryMinute: entrySource === 'NEXT_OPEN' ? m + 1 : m,
-        entryPriceSource: entrySource,
-        shares: requestedShares,
-        entryPriceMicros,
-        signalPriceMicros,
-        stopPriceMicros: order.bracketMicros.stopPriceMicros,
-        exitDeadlineMinute: Math.min(flattenMinute, m + order.maxHoldMinutes),
-      })
+      openPositions.set(
+        order.symbol,
+        buildSimPosition({
+          order,
+          signalMinute: m,
+          entryMinute: entrySource === 'NEXT_OPEN' ? m + 1 : m,
+          entryPriceSource: entrySource,
+          shares: requestedShares,
+          entryPriceMicros,
+          signalPriceMicros,
+          flattenMinute,
+          ...(conditionalExcursionHoldMinutes === undefined ? {} : { conditionalExcursionHoldMinutes }),
+          ...(conditionalTakeProfitStopMultiple === undefined ? {} : { conditionalTakeProfitStopMultiple }),
+        }),
+      )
     }
   }
 
@@ -1097,6 +1417,7 @@ export const simulateXenonParityShadow = (
       else list.push(entry)
     }
   }
+  const timingCoverageGaps = [...v59GatedCoverageGaps]
   const consumedEvalIds = new Set<string>()
   const sim1CandidateKeys = new Set(
     theoreticalLegs.map((leg) => `${legKey(leg.symbol, leg.side, leg.tag)}|${leg.signalMinute}`),
@@ -1406,6 +1727,144 @@ export const simulateXenonParityShadow = (
         ? Number(((Number(pairedApprovalIncremental) / Number(openingEquity)) * 10_000).toFixed(6))
         : null
 
+    const quotesBySymbol = indexIexQuotesBySymbol(input.marketQuotes, sessionOpenMs)
+    const flattenOffsetMs = flattenMinute * MINUTE_MS
+    const payoffCaptureGaps: string[] = [...timingCoverageGaps]
+    const payoffCaptureConsumedEvalIds = new Set<string>()
+    let quoteRecoveredCount = 0
+    let quoteUnusableBlockedCount = 0
+    let quoteStopInvalidatedCount = 0
+
+    const sim3 = runXenonCausalTrajectory({
+      input,
+      symbols,
+      equityUsd,
+      feeBpsPerSide,
+      rollingEntries,
+      sessionDateForRegulatoryFees,
+      admitEnterOrder: (order, signalMinute, signalPriceMicros) => {
+        const candidateKey = `${legKey(order.symbol, order.side, order.tag)}|${signalMinute}`
+        const isSim1Candidate = sim1CandidateKeys.has(candidateKey)
+        const terminal = matchJevEvaluations(
+          evaluationsByKey,
+          order.symbol,
+          order.side,
+          order.tag,
+          signalMinute,
+          payoffCaptureConsumedEvalIds,
+          payoffCaptureGaps,
+        )
+        if (terminal === null) {
+          if (!isSim1Candidate) {
+            payoffCaptureGaps.push(
+              `GATED_MISSING_JEV_EVALUATION:${order.symbol}:${order.side}:${order.tag}:m${signalMinute}`,
+            )
+          }
+          return { admit: false }
+        }
+        if (!terminal.ev.usable) {
+          if (!isSim1Candidate) {
+            payoffCaptureGaps.push(`GATED_JEV_UNAVAILABLE:${terminal.ev.id}`)
+          }
+          return { admit: false }
+        }
+        if (!isV59EvaluationApproved(terminal.ev)) return { admit: false }
+        if (terminal.ev.excursionBand === undefined || terminal.ev.excursionBand === null) {
+          payoffCaptureGaps.push(`MISSING_JEV_EXCURSION_BAND:${terminal.ev.id}`)
+          return { admit: false }
+        }
+        let effectiveDecisionOffsetMs = terminal.timing.decisionOffsetMs
+        if (sessionOpenMs !== null && quotesBySymbol.size > 0) {
+          const recovery = resolveCausalQuoteRecoveryEntry({
+            quotes: quotesBySymbol.get(order.symbol),
+            side: order.side,
+            decisionOffsetMs: terminal.timing.decisionOffsetMs,
+            flattenOffsetMs,
+            signalPriceMicros,
+            stopPriceMicros: order.bracketMicros.stopPriceMicros,
+          })
+          if (recovery.status === 'STOP_BREACHED_WAITING_QUOTE') {
+            quoteStopInvalidatedCount += 1
+            return { admit: false }
+          }
+          if (recovery.status === 'UNUSABLE_NO_RECOVERY') {
+            quoteUnusableBlockedCount += 1
+            return { admit: false }
+          }
+          if (recovery.status === 'RECOVERED') {
+            quoteRecoveredCount += 1
+            effectiveDecisionOffsetMs = recovery.entryOffsetMs
+          } else if (recovery.status === 'IMMEDIATE_USABLE') {
+            effectiveDecisionOffsetMs = Math.max(effectiveDecisionOffsetMs, recovery.entryOffsetMs)
+          }
+        }
+        const entryMinute = Math.ceil(effectiveDecisionOffsetMs / MINUTE_MS)
+        if (entryMinute >= flattenMinute) {
+          payoffCaptureGaps.push(`LATE_JEV_APPROVAL:${terminal.ev.id}`)
+          return { admit: false }
+        }
+        if (terminal.ev.excursionBand === 'YES') {
+          return {
+            admit: true,
+            entryMinute,
+            conditionalExcursionHoldMinutes: XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES,
+            conditionalTakeProfitStopMultiple: XENON_V59_CONDITIONAL_TAKE_PROFIT_STOP_MULTIPLE,
+          }
+        }
+        return { admit: true, entryMinute }
+      },
+    })
+    if (Result.isFailure(sim3)) return Result.fail(sim3.failure)
+    payoffCaptureGaps.push(...sim3.success.coverageGaps)
+    const dedupedPayoffGaps = [...new Set(payoffCaptureGaps)].sort()
+    const payoffLegs = sim3.success.legs
+    const payoffGross = payoffLegs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
+    const payoffFees = payoffLegs.reduce((sum, leg) => sum + BigInt(leg.feesMicros), 0n)
+    const payoffNet = sim3.success.netPnlMicros
+    const payoffNotional = payoffLegs.reduce((sum, leg) => sum + BigInt(leg.notionalMicros), 0n)
+    const conditionalExcursionHoldCount = payoffLegs.filter(
+      (leg) => leg.exitReason === 'CONDITIONAL_EXCURSION_HOLD',
+    ).length
+    const conditionalTakeProfitCount = payoffLegs.filter((leg) => leg.exitReason === 'CONDITIONAL_TAKE_PROFIT').length
+    const payoffStatus: XenonV59PayoffCaptureSummary['status'] =
+      status === 'INCOMPLETE' ||
+      pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED' ||
+      dedupedPayoffGaps.length > 0 ||
+      unattributedMissedCount > 0 ||
+      unmatchedJevEvaluationCount > 0 ||
+      jevUnavailableCount > 0 ||
+      preFilterBlockedCount > 0
+        ? 'INCOMPLETE'
+        : payoffLegs.length === 0
+          ? 'NO_FILLS'
+          : 'MEASURED'
+    const approvedBaselineComparable =
+      status !== 'INCOMPLETE' &&
+      pairedEvidenceStatus !== 'PARTIAL_OR_UNVERIFIED' &&
+      preFilterBlockedCount === 0 &&
+      dedupedGatedGaps.length === 0
+    const vsApprovedBaselineNetPnlMicros =
+      approvedBaselineComparable && payoffStatus !== 'INCOMPLETE' ? (payoffNet - gatedNet).toString() : null
+    const v59PayoffCapture: XenonV59PayoffCaptureSummary = {
+      status: payoffStatus,
+      conditionalExcursionHoldMinutes: XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES,
+      conditionalTakeProfitStopMultiple: XENON_V59_CONDITIONAL_TAKE_PROFIT_STOP_MULTIPLE,
+      quoteRecoveryWindowMs: XENON_V59_QUOTE_RECOVERY_MAX_WAIT_MS,
+      coverageGaps: dedupedPayoffGaps,
+      legCount: payoffLegs.length,
+      grossPnlMicros: payoffGross.toString(),
+      feesMicros: payoffFees.toString(),
+      netPnlMicros: payoffNet.toString(),
+      notionalMicros: payoffNotional.toString(),
+      vsApprovedBaselineNetPnlMicros,
+      conditionalExcursionHoldCount,
+      conditionalTakeProfitCount,
+      quoteRecoveredCount,
+      quoteUnusableBlockedCount,
+      quoteStopInvalidatedCount,
+      legs: payoffLegs,
+    }
+
     v59ApprovalParity = {
       sessionClassification,
       pairedEvidenceStatus,
@@ -1455,6 +1914,7 @@ export const simulateXenonParityShadow = (
       v59GatedTrajectoryNotionalMicros: gatedNotional.toString(),
       v59GatedTrajectoryVsDeterministicNetPnlMicros: (gatedNet - theoreticalNet).toString(),
       v59GatedTrajectoryLegs: gatedLegs,
+      v59PayoffCapture,
     }
   }
 
@@ -1714,6 +2174,108 @@ export const xenonV59ApprovedToShadowChallengerReceipt = (
   return Result.succeed({ ...material, contentHash: hashed.success })
 }
 
+export const xenonV59PayoffCaptureToShadowChallengerReceipt = (
+  receipt: XenonParityShadowReceipt,
+): Result.Result<XenonShadowChallengerReceipt, XenonParityError> => {
+  const payoff = receipt.v59ApprovalParity?.v59PayoffCapture ?? null
+  if (receipt.status === 'INCOMPLETE' || payoff === null || payoff.status === 'INCOMPLETE') {
+    const material = {
+      schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+      mode: 'shadow' as const,
+      grantsLiveCapitalAuthority: false as const,
+      challengerId: 'xenon-v59-jev-payoff-capture' as const,
+      strategyName: 'xenon-intraday-core' as const,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      sessionDate: receipt.sessionDate,
+      status: 'INCOMPLETE' as const,
+      entries: payoff?.legCount ?? 0,
+      fills: (payoff?.legCount ?? 0) * 2,
+      grossPnlMicros: null,
+      feesMicros: payoff?.feesMicros ?? '0',
+      netPnlMicros: null,
+      tradedNotionalMicros: payoff?.notionalMicros ?? '0',
+      entryFillRate: null,
+      entryVsSignalMedianBps: null,
+      entryVsReferenceMedianBps: null,
+      roundTrip: {
+        samples: 0,
+        meanBps: null,
+        medianBps: null,
+      },
+    }
+    const hashed = canonicalHashV1Result(material)
+    if (Result.isFailure(hashed)) {
+      return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 payoff-capture challenger receipt' })
+    }
+    return Result.succeed({ ...material, contentHash: hashed.success })
+  }
+
+  if (payoff.status === 'NO_FILLS' || payoff.legs.length === 0) {
+    const material = {
+      schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+      mode: 'shadow' as const,
+      grantsLiveCapitalAuthority: false as const,
+      challengerId: 'xenon-v59-jev-payoff-capture' as const,
+      strategyName: 'xenon-intraday-core' as const,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      sessionDate: receipt.sessionDate,
+      status: 'NO_FILLS' as const,
+      entries: 0,
+      fills: 0,
+      grossPnlMicros: '0',
+      feesMicros: '0',
+      netPnlMicros: '0',
+      tradedNotionalMicros: '0',
+      entryFillRate: null,
+      entryVsSignalMedianBps: null,
+      entryVsReferenceMedianBps: null,
+      roundTrip: {
+        samples: 0,
+        meanBps: null,
+        medianBps: null,
+      },
+    }
+    const hashed = canonicalHashV1Result(material)
+    if (Result.isFailure(hashed)) {
+      return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 payoff-capture challenger receipt' })
+    }
+    return Result.succeed({ ...material, contentHash: hashed.success })
+  }
+
+  const signalSlippages = payoff.legs.flatMap((leg) => (leg.entryVsSignalBps === null ? [] : [leg.entryVsSignalBps]))
+  const roundTripSlippages = payoff.legs.flatMap((leg) => (leg.roundTripBps === null ? [] : [leg.roundTripBps]))
+  const material = {
+    schemaVersion: 'bayn.shadow-challenger-session.v1' as const,
+    mode: 'shadow' as const,
+    grantsLiveCapitalAuthority: false as const,
+    challengerId: 'xenon-v59-jev-payoff-capture' as const,
+    strategyName: 'xenon-intraday-core' as const,
+    protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+    sessionDate: receipt.sessionDate,
+    status: 'MEASURED' as const,
+    entries: payoff.legs.length,
+    fills: payoff.legs.length * 2,
+    grossPnlMicros: payoff.grossPnlMicros,
+    feesMicros: payoff.feesMicros,
+    netPnlMicros: payoff.netPnlMicros,
+    tradedNotionalMicros: payoff.notionalMicros,
+    // Minute bars establish a mark. They do not establish a filled order.
+    entryFillRate: null,
+    entryVsSignalMedianBps: medianOrNull(signalSlippages),
+    entryVsReferenceMedianBps: null,
+    roundTrip: {
+      samples: roundTripSlippages.length,
+      meanBps: meanOrNull(roundTripSlippages),
+      medianBps: medianOrNull(roundTripSlippages),
+    },
+  }
+  const hashed = canonicalHashV1Result(material)
+  if (Result.isFailure(hashed)) {
+    return Result.fail({ _tag: 'XenonParityError', message: 'Failed to hash v59 payoff-capture challenger receipt' })
+  }
+  return Result.succeed({ ...material, contentHash: hashed.success })
+}
+
 export const summarizeXenonV59PairedEvidence = (
   receipts: readonly XenonParityShadowReceipt[],
   options?: { readonly minPairedSessions?: number },
@@ -1754,6 +2316,20 @@ export const summarizeXenonV59PairedEvidence = (
 
   const pairedIncrementalBpsValues: number[] = []
   const incrementalBySymbol = new Map<string, bigint>()
+  let payoffMeasuredSessions = 0
+  let payoffIncompleteSessions = 0
+  let payoffPositiveDeltaSessions = 0
+  let payoffNegativeDeltaSessions = 0
+  let payoffFlatDeltaSessions = 0
+  let cumulativePayoffCaptureNet = 0n
+  let cumulativeApprovedBaselineNet = 0n
+  let cumulativeDeltaVsApproved = 0n
+  let totalConditionalHoldCount = 0
+  let totalConditionalTakeProfitCount = 0
+  let totalQuoteRecoveredCount = 0
+  let totalQuoteUnusableBlockedCount = 0
+  let totalQuoteStopInvalidatedCount = 0
+  const payoffDeltaBySymbol = new Map<string, bigint>()
 
   for (const receipt of v59Receipts) {
     const approval = receipt.v59ApprovalParity
@@ -1763,6 +2339,7 @@ export const summarizeXenonV59PairedEvidence = (
       approval.pairedEvidenceStatus === 'PARTIAL_OR_UNVERIFIED'
     ) {
       partialOrIncompleteSessions += 1
+      payoffIncompleteSessions += 1
       continue
     }
     if (approval.pairedEvidenceStatus === 'NO_EVALUATED_CANDIDATES') {
@@ -1802,6 +2379,31 @@ export const summarizeXenonV59PairedEvidence = (
       const contribution = -BigInt(cmp.theoreticalNetPnlMicros)
       incrementalBySymbol.set(cmp.symbol, (incrementalBySymbol.get(cmp.symbol) ?? 0n) + contribution)
     }
+
+    const payoff = approval.v59PayoffCapture
+    if (payoff.status === 'INCOMPLETE' || payoff.vsApprovedBaselineNetPnlMicros === null) {
+      payoffIncompleteSessions += 1
+    } else {
+      payoffMeasuredSessions += 1
+      const delta = BigInt(payoff.vsApprovedBaselineNetPnlMicros)
+      if (delta > 0n) payoffPositiveDeltaSessions += 1
+      else if (delta < 0n) payoffNegativeDeltaSessions += 1
+      else payoffFlatDeltaSessions += 1
+      cumulativePayoffCaptureNet += BigInt(payoff.netPnlMicros)
+      cumulativeApprovedBaselineNet += BigInt(approval.v59GatedTrajectoryNetPnlMicros)
+      cumulativeDeltaVsApproved += delta
+      totalConditionalHoldCount += payoff.conditionalExcursionHoldCount
+      totalConditionalTakeProfitCount += payoff.conditionalTakeProfitCount
+      totalQuoteRecoveredCount += payoff.quoteRecoveredCount
+      totalQuoteUnusableBlockedCount += payoff.quoteUnusableBlockedCount
+      totalQuoteStopInvalidatedCount += payoff.quoteStopInvalidatedCount
+      for (const leg of payoff.legs) {
+        payoffDeltaBySymbol.set(leg.symbol, (payoffDeltaBySymbol.get(leg.symbol) ?? 0n) + BigInt(leg.netPnlMicros))
+      }
+      for (const leg of approval.v59GatedTrajectoryLegs) {
+        payoffDeltaBySymbol.set(leg.symbol, (payoffDeltaBySymbol.get(leg.symbol) ?? 0n) - BigInt(leg.netPnlMicros))
+      }
+    }
   }
 
   const sortedSymbols = [...incrementalBySymbol.entries()].toSorted((a, b) =>
@@ -1813,6 +2415,12 @@ export const summarizeXenonV59PairedEvidence = (
     topEntry !== null && cumulativePairedIncremental !== 0n
       ? Number((Number(topEntry[1]) / Number(cumulativePairedIncremental)).toFixed(6))
       : null
+
+  const sortedPayoffSymbols = [...payoffDeltaBySymbol.entries()]
+    .filter(([, delta]) => delta !== 0n)
+    .toSorted((a, b) => (a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : compareCodePoint(a[0], b[0])))
+  const topPayoffEntry = sortedPayoffSymbols[0] ?? null
+  const payoffDeltaExTop = topPayoffEntry !== null ? cumulativeDeltaVsApproved - topPayoffEntry[1] : null
 
   const verdict: XenonV59PairedEvidenceSummary['verdict'] =
     pairedMeasuredSessions < minPairedSessions
@@ -1853,6 +2461,27 @@ export const summarizeXenonV59PairedEvidence = (
       topSymbolIncrementalMicros: topEntry?.[1].toString() ?? null,
       topSymbolShareOfIncremental: topSymbolShare,
       incrementalExcludingTopSymbolMicros: incrementalExTop?.toString() ?? null,
+    },
+    payoffCapture: {
+      measuredSessions: payoffMeasuredSessions,
+      incompleteSessions: payoffIncompleteSessions,
+      positiveDeltaSessions: payoffPositiveDeltaSessions,
+      negativeDeltaSessions: payoffNegativeDeltaSessions,
+      flatDeltaSessions: payoffFlatDeltaSessions,
+      cumulativePayoffCaptureNetPnlMicros: cumulativePayoffCaptureNet.toString(),
+      cumulativeApprovedBaselineNetPnlMicros: cumulativeApprovedBaselineNet.toString(),
+      cumulativeDeltaVsApprovedMicros: cumulativeDeltaVsApproved.toString(),
+      conditionalExcursionHoldCount: totalConditionalHoldCount,
+      conditionalTakeProfitCount: totalConditionalTakeProfitCount,
+      quoteRecoveredCount: totalQuoteRecoveredCount,
+      quoteUnusableBlockedCount: totalQuoteUnusableBlockedCount,
+      quoteStopInvalidatedCount: totalQuoteStopInvalidatedCount,
+      concentration: {
+        distinctContributingSymbols: sortedPayoffSymbols.length,
+        topSymbol: topPayoffEntry?.[0] ?? null,
+        topSymbolDeltaMicros: topPayoffEntry?.[1].toString() ?? null,
+        deltaExcludingTopSymbolMicros: payoffDeltaExTop?.toString() ?? null,
+      },
     },
     verdict,
   }

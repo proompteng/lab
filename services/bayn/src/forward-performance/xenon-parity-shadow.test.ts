@@ -3,12 +3,16 @@ import { Result } from 'effect'
 
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import {
+  XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES,
   compareXenonSchedules,
   defaultXenonParitySymbols,
+  resolveCausalQuoteRecoveryEntry,
   simulateXenonParityShadow,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
+  xenonV59PayoffCaptureToShadowChallengerReceipt,
+  type XenonMarketQuoteObservation,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
   type XenonV59JevEvaluationObservation,
@@ -92,6 +96,7 @@ const makeEval = (
   convictionAdmitted: true,
   convictionReason: null,
   basketDroppedReason: null,
+  excursionBand: 'UNCERTAIN',
   signalMinute: leg.signalMinute,
   decisionDelayMs: 400,
   ...overrides,
@@ -1096,6 +1101,378 @@ describe('xenon-parity-shadow', () => {
         .map((leg) => `${leg.symbol}|${leg.side}|${leg.tag}`)
         .sort()
     expect(keyM1(perturbed)).toEqual(keyM1(det))
+  })
+
+  test('v59 payoff capture fails closed on missing excursionBand while baseline stays MEASURED', () => {
+    const history = makeFlatHistory()
+    const bars = makeSyntheticBars(390)
+    const det = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        liveLegs: [],
+      }),
+    )
+    const evalsMissingBand = approveAllEvaluations(det).map(({ excursionBand: _dropped, ...rest }) => rest)
+    const res = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        jevEvaluations: evalsMissingBand,
+        liveLegs: [],
+      }),
+    )
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(res)).status).toBe('MEASURED')
+    expect(res.v59ApprovalParity!.v59PayoffCapture.status).toBe('INCOMPLETE')
+    expect(res.v59ApprovalParity!.v59PayoffCapture.vsApprovedBaselineNetPnlMicros).toBeNull()
+    expect(
+      res.v59ApprovalParity!.v59PayoffCapture.coverageGaps.some((g) => g.startsWith('MISSING_JEV_EXCURSION_BAND:')),
+    ).toBe(true)
+    const payoffReceipt = Result.getOrThrow(xenonV59PayoffCaptureToShadowChallengerReceipt(res))
+    expect(payoffReceipt.challengerId).toBe('xenon-v59-jev-payoff-capture')
+    expect(payoffReceipt.status).toBe('INCOMPLETE')
+    expect(payoffReceipt.netPnlMicros).toBeNull()
+    expect(payoffReceipt.grantsLiveCapitalAuthority).toBe(false)
+  })
+
+  test('v59 payoff capture applies conditional 60m hold, 1.0R TP, and conservative STOP-first tie-break', () => {
+    const history = makeFlatHistory()
+    const baseBars = makeSyntheticBars(390)
+    const det = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: baseBars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        liveLegs: [],
+      }),
+    )
+    const target = det.theoreticalLegs.find((leg) => leg.exitReason === 'MAX_HOLD')!
+    expect(target).toBeDefined()
+    expect(target.exitReason).toBe('MAX_HOLD')
+
+    // 1) excursionBand === 'YES' caps hold horizon at entryMinute + 60 when no TP/STOP hits.
+    const capped = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: baseBars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        jevEvaluations: approveAllEvaluations(det).map((ev) =>
+          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
+        ),
+        liveLegs: [],
+      }),
+    )
+    const cappedLeg = capped.v59ApprovalParity!.v59PayoffCapture.legs.find(
+      (l) => l.symbol === target.symbol && l.tag === target.tag,
+    )!
+    expect(capped.v59ApprovalParity!.v59PayoffCapture.status).toBe('MEASURED')
+    expect(cappedLeg.exitReason).toBe('CONDITIONAL_EXCURSION_HOLD')
+    expect(cappedLeg.exitMinute).toBe(cappedLeg.entryMinute + XENON_V59_CONDITIONAL_EXCURSION_HOLD_MINUTES)
+    expect(capped.v59ApprovalParity!.v59PayoffCapture.conditionalExcursionHoldCount).toBeGreaterThanOrEqual(1)
+    const baselineLeg = capped.v59ApprovalParity!.v59GatedTrajectoryLegs.find(
+      (l) => l.symbol === target.symbol && l.tag === target.tag,
+    )!
+    expect(baselineLeg.exitReason).toBe('MAX_HOLD')
+
+    // 2) Clean 1.0R target touch exits as CONDITIONAL_TAKE_PROFIT; simultaneous STOP+TP bar exits as STOP.
+    const isLong = target.side === 'LONG'
+    const tpBars = structuredClone(baseBars)
+    const entryMin = target.signalMinute + 2
+    const touchMin = entryMin + 5
+    const symSeries = tpBars[target.symbol]!
+    const entryBar = symSeries[entryMin]!
+    symSeries[touchMin] = isLong
+      ? {
+          open: entryBar.open,
+          high: entryBar.open * 1.05,
+          low: entryBar.open * 0.999,
+          close: entryBar.open * 1.03,
+          volume: 10_000,
+        }
+      : {
+          open: entryBar.open,
+          high: entryBar.open * 1.001,
+          low: entryBar.open * 0.95,
+          close: entryBar.open * 0.97,
+          volume: 10_000,
+        }
+    const tpRun = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: tpBars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        jevEvaluations: approveAllEvaluations(det).map((ev) =>
+          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
+        ),
+        liveLegs: [],
+      }),
+    )
+    const tpLeg = tpRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+      (l) => l.symbol === target.symbol && l.tag === target.tag,
+    )!
+    expect(tpLeg.exitReason).toBe('CONDITIONAL_TAKE_PROFIT')
+    expect(tpLeg.exitMinute).toBe(touchMin)
+    expect(tpRun.v59ApprovalParity!.v59PayoffCapture.conditionalTakeProfitCount).toBeGreaterThanOrEqual(1)
+
+    // Simultaneous stop + TP on the same bar MUST choose STOP conservatively.
+    const tieBars = structuredClone(tpBars)
+    tieBars[target.symbol]![touchMin] = {
+      open: entryBar.open,
+      high: entryBar.open * 1.05,
+      low: entryBar.open * 0.95,
+      close: entryBar.open,
+      volume: 10_000,
+    }
+    const tieRun = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        priorHistory: history,
+        minuteBarsBySymbol: tieBars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        jevEvaluations: approveAllEvaluations(det).map((ev) =>
+          ev.symbol === target.symbol && ev.tag === target.tag ? { ...ev, excursionBand: 'YES' as const } : ev,
+        ),
+        liveLegs: [],
+      }),
+    )
+    const tieLeg = tieRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+      (l) => l.symbol === target.symbol && l.tag === target.tag,
+    )!
+    expect(tieLeg.exitReason).toBe('STOP')
+    expect(tieLeg.exitMinute).toBe(touchMin)
+  })
+
+  test('causal quote recovery handles immediate, recovered, persistent-wide, stop-breach, and pre-arrival quotes', () => {
+    const decisionOffsetMs = 120_400
+    const flattenOffsetMs = 385 * 60_000
+    const signalPriceMicros = 100_000_000n
+    const stopPriceMicros = 98_500_000n
+
+    // Pre-arrival quote at <= decisionOffsetMs + 1_000 is ignored -> NO_QUOTE_OBSERVATIONS.
+    expect(
+      resolveCausalQuoteRecoveryEntry({
+        quotes: [
+          {
+            offsetMs: decisionOffsetMs + 500,
+            bidMicros: 100_000_000n,
+            askMicros: 100_020_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+        ],
+        side: 'LONG',
+        decisionOffsetMs,
+        flattenOffsetMs,
+        signalPriceMicros,
+        stopPriceMicros,
+      }),
+    ).toEqual({ status: 'NO_QUOTE_OBSERVATIONS', entryOffsetMs: decisionOffsetMs })
+
+    // Immediate tight quote within 10s.
+    expect(
+      resolveCausalQuoteRecoveryEntry({
+        quotes: [
+          {
+            offsetMs: decisionOffsetMs + 2_000,
+            bidMicros: 100_000_000n,
+            askMicros: 100_050_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+        ],
+        side: 'LONG',
+        decisionOffsetMs,
+        flattenOffsetMs,
+        signalPriceMicros,
+        stopPriceMicros,
+      }),
+    ).toEqual({ status: 'IMMEDIATE_USABLE', entryOffsetMs: decisionOffsetMs + 2_000 })
+
+    // Wide spread (>15bp) recovers at +25s -> RECOVERED at +25s.
+    expect(
+      resolveCausalQuoteRecoveryEntry({
+        quotes: [
+          {
+            offsetMs: decisionOffsetMs + 2_000,
+            bidMicros: 99_500_000n,
+            askMicros: 100_500_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+          {
+            offsetMs: decisionOffsetMs + 25_000,
+            bidMicros: 100_000_000n,
+            askMicros: 100_050_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+        ],
+        side: 'LONG',
+        decisionOffsetMs,
+        flattenOffsetMs,
+        signalPriceMicros,
+        stopPriceMicros,
+      }),
+    ).toEqual({ status: 'RECOVERED', entryOffsetMs: decisionOffsetMs + 25_000 })
+
+    // Persistent wide spread across 60s -> UNUSABLE_NO_RECOVERY.
+    expect(
+      resolveCausalQuoteRecoveryEntry({
+        quotes: [
+          {
+            offsetMs: decisionOffsetMs + 2_000,
+            bidMicros: 99_500_000n,
+            askMicros: 100_500_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+          {
+            offsetMs: decisionOffsetMs + 55_000,
+            bidMicros: 99_500_000n,
+            askMicros: 100_500_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+        ],
+        side: 'LONG',
+        decisionOffsetMs,
+        flattenOffsetMs,
+        signalPriceMicros,
+        stopPriceMicros,
+      }),
+    ).toEqual({ status: 'UNUSABLE_NO_RECOVERY' })
+
+    // Stop breach while waiting aborts immediately.
+    expect(
+      resolveCausalQuoteRecoveryEntry({
+        quotes: [
+          {
+            offsetMs: decisionOffsetMs + 2_000,
+            bidMicros: 99_500_000n,
+            askMicros: 100_500_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+          {
+            offsetMs: decisionOffsetMs + 10_000,
+            bidMicros: 98_400_000n,
+            askMicros: 98_450_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+          {
+            offsetMs: decisionOffsetMs + 25_000,
+            bidMicros: 100_000_000n,
+            askMicros: 100_050_000n,
+            bidShares: 100,
+            askShares: 100,
+          },
+        ],
+        side: 'LONG',
+        decisionOffsetMs,
+        flattenOffsetMs,
+        signalPriceMicros,
+        stopPriceMicros,
+      }),
+    ).toEqual({ status: 'STOP_BREACHED_WAITING_QUOTE' })
+
+    // Integrated end-to-end quote recovery in simulateXenonParityShadow + causality perturbation.
+    const history = makeFlatHistory()
+    const bars = makeSyntheticBars(390)
+    const openAt = '2026-12-21T14:30:00.000Z'
+    const openMs = Date.parse(openAt)
+    const det = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        liveLegs: [],
+      }),
+    )
+    const target = det.theoreticalLegs[0]!
+    const signalClose = bars[target.symbol]![target.signalMinute]!.close
+    const closeMicros = Math.round(signalClose * 1_000_000)
+    const barCloseMs = openMs + (target.signalMinute + 1) * 60_000
+    const decidedMs = barCloseMs + 400
+    const quotes: XenonMarketQuoteObservation[] = [
+      {
+        symbol: target.symbol,
+        at: new Date(decidedMs + 2_000).toISOString(),
+        feed: 'iex',
+        bidMicros: String(Math.round(closeMicros * 0.995)),
+        askMicros: String(Math.round(closeMicros * 1.005)),
+        bidShares: 100,
+        askShares: 100,
+      },
+      // Recovery occurs strictly past the next minute boundary (decidedMs + 60_000 -> entryMinute = signalMinute + 3).
+      {
+        symbol: target.symbol,
+        at: new Date(decidedMs + 60_000).toISOString(),
+        feed: 'iex',
+        bidMicros: String(closeMicros - 10_000),
+        askMicros: String(closeMicros + 10_000),
+        bidShares: 100,
+        askShares: 100,
+      },
+    ]
+    const recRun = Result.getOrThrow(
+      simulateXenonParityShadow({
+        sessionDate: '2026-12-21',
+        totalMinutes: 390,
+        openingEquityMicros: '93005280000',
+        sessionOpenAt: openAt,
+        priorHistory: history,
+        minuteBarsBySymbol: bars,
+        slippageBps: 2,
+        protocolSchemaVersion: 'bayn.jev.protocol.v59',
+        marketQuotes: quotes,
+        jevEvaluations: approveAllEvaluations(det).map((ev) => ({
+          ...ev,
+          barCloseAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000).toISOString(),
+          decidedAt: new Date(openMs + (ev.signalMinute! + 1) * 60_000 + 400).toISOString(),
+          decisionDelayMs: 400,
+        })),
+        liveLegs: [],
+      }),
+    )
+    expect(recRun.v59ApprovalParity!.v59PayoffCapture.quoteRecoveredCount).toBe(1)
+    const recLeg = recRun.v59ApprovalParity!.v59PayoffCapture.legs.find(
+      (l) => l.symbol === target.symbol && l.tag === target.tag,
+    )!
+    expect(recLeg.entryMinute).toBe(Math.ceil((decidedMs + 60_000 - openMs) / 60_000))
+    const summary = Result.getOrThrow(summarizeXenonV59PairedEvidence([recRun], { minPairedSessions: 1 }))
+    expect(summary.payoffCapture.measuredSessions).toBe(1)
+    expect(summary.payoffCapture.quoteRecoveredCount).toBe(1)
   })
 })
 

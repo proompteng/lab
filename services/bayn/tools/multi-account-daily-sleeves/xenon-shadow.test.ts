@@ -567,6 +567,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
         convictionAdmitted: admitted,
         convictionReason: reason,
         basketDroppedReason: null,
+        excursionBand: 'UNCERTAIN' as const,
         barCloseAt: new Date(barCloseMs).toISOString(),
         decidedAt: new Date(barCloseMs + 400).toISOString(),
       }
@@ -637,12 +638,15 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(p.v59ApprovalParity?.vetoedCount).toBe(vetoedLegs.length)
       expect(scored.xenonShadowDay.parity.v59ApprovedChallenger?.challengerId).toBe('xenon-v59-jev-approved-parity')
       expect(scored.xenonShadowDay.parity.v59ApprovedChallenger?.status).toBe('MEASURED')
+      expect(scored.xenonShadowDay.parity.v59PayoffCaptureChallenger?.challengerId).toBe('xenon-v59-jev-payoff-capture')
+      expect(scored.xenonShadowDay.parity.v59PayoffCaptureChallenger?.status).toBe('MEASURED')
     }
 
     if ('shadowComparison' in scored.scorecard && scored.scorecard.shadowComparison !== undefined) {
-      // Only the Jev-gated challenger enters scorecard.shadowComparison on v59 sessions (no no-Jev baseline).
+      // Only Jev-gated challengers enter scorecard.shadowComparison on v59 sessions (no no-Jev baseline).
       expect(scored.scorecard.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
         'xenon-v59-jev-approved-parity',
+        'xenon-v59-jev-payoff-capture',
       ])
     } else {
       throw new Error('Expected shadowComparison on scored JEV_V59 scorecard')
@@ -652,10 +656,33 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(learned).not.toBeNull()
     expect(learned!.report.v59PairedSummary).not.toBeNull()
     expect(learned!.report.v59PairedSummary!.pairedMeasuredSessions).toBe(1)
+    expect(learned!.report.v59PairedSummary!.payoffCapture.measuredSessions).toBe(1)
     expect(learned!.report.v59PairedSummary!.verdict).toBe('INSUFFICIENT_PAIRED_EVIDENCE')
+    expect(learned!.report.grantsLiveCapitalAuthority).toBe(false)
     expect(learned!.report.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
       'xenon-v59-jev-approved-parity',
+      'xenon-v59-jev-payoff-capture',
     ])
+
+    // Missing excursionBand on legacy evaluations fails closed on payoff-capture only.
+    const missingBandScore = await runScore(
+      monday,
+      makeXenonAuditInput(monday, {
+        entries: [],
+        skippedEntries: [],
+        orders: [],
+        fills: [],
+        jevEvaluations: jevEvaluations.map(({ excursionBand: _dropped, ...rest }) => rest),
+      }),
+      reader,
+      v59Protocol,
+    )
+    expect(missingBandScore.xenonShadowDay?.parity.status).toBe('ok')
+    if (missingBandScore.xenonShadowDay?.parity.status === 'ok') {
+      expect(missingBandScore.xenonShadowDay.parity.v59ApprovedChallenger?.status).toBe('MEASURED')
+      expect(missingBandScore.xenonShadowDay.parity.v59PayoffCaptureChallenger?.status).toBe('INCOMPLETE')
+      expect(missingBandScore.xenonShadowDay.parity.v59PayoffCaptureChallenger?.netPnlMicros).toBeNull()
+    }
 
     // All-vetoed clean no-trade day -> MEASURED_NO_TRADE_V59_BLOCKED and NO_FILLS challenger.
     const tuesday = '2026-12-22'

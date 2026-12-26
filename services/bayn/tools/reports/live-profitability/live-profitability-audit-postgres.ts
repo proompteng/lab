@@ -455,6 +455,14 @@ const extractXenonV59DecisionAudit = (
       convictionAdmitted: conviction?.admitted ?? false,
       convictionReason: conviction === null ? 'MISSING_OR_UNUSABLE_RECEIPT' : conviction.rejectionReason,
       basketDroppedReason,
+      ...(active === null
+        ? {}
+        : {
+            excursionBand: active.excursionBand,
+            catalystBand: active.catalystBand,
+            redFlagBand: active.redFlagBand,
+            compositeQualityMicros: active.compositeQualityMicros.toString(),
+          }),
       barCloseAt,
       decidedAt: target.decidedAt,
       ...(requestHash === undefined ? {} : { requestHash }),
