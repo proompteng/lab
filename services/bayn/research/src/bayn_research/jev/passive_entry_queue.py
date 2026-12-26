@@ -1187,7 +1187,19 @@ def evaluate_adverse_selection_cohort(
         bars = rth_bars.get((p.symbol, session_date))
         sess_close = close_minutes.get(session_date, 390)
         arr_close_ms = arr_ms + cfg.bucket_ms
-        fill = simulate_entry_execution(d_sign, probe_shares, p.stop_price_usd, arr_ms, q_d, t_d, cfg)
+        can_wait_quote = cfg.wait_for_tight_quote and cfg.mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B")
+        enforce_target_guard = cfg.reject_entry_past_target or can_wait_quote
+        fill = simulate_entry_execution(
+            d_sign,
+            probe_shares,
+            p.stop_price_usd,
+            arr_ms,
+            q_d,
+            t_d,
+            cfg,
+            entry_proxy_usd=p.entry_proxy_usd,
+            target_price_usd=p.target_price_usd if enforce_target_guard else None,
+        )
         q_dis_wait += int(fill.quote_disappeared)
         if fill.filled_shares > 0:
             nf += 1

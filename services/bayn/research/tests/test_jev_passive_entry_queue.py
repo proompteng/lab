@@ -1690,3 +1690,25 @@ def test_allow_intraday_profit_reuse_blocks_unsettled_gains_but_applies_losses()
         env_noreuse,
     )
     assert s_loss_noreuse.filled_shares_total == 100 + 989
+
+
+def test_evaluate_adverse_selection_cohort_forwards_entry_guards() -> None:
+    arr_ms = compute_arrival_bucket_ms(BASE_MS - 1_000)
+    p_chase = _prop("cohort_chase", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=101.0)
+    p_past = _prop("cohort_past", symbol="AAPL", entry_px=100.0, stop_px=99.0, target_px=100.15)
+    quotes = {
+        ("NVDA", TEST_DATE): {arr_ms: _qb(arr_ms, 100.24, 100.26, bsz=1000, asz=1000)},
+        ("AAPL", TEST_DATE): {arr_ms: _qb(arr_ms, 100.18, 100.20, bsz=1000, asz=1000)},
+    }
+    bars = {
+        ("NVDA", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("AAPL", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+    items = [(TEST_DATE, p_chase, BASE_MS - 1_000), (TEST_DATE, p_past, BASE_MS - 1_000)]
+    cfg_unguarded = PassiveEntryConfig(mode="IOC_MULTISLICE_12B")
+    cfg_guarded = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_entry_drift_bps=25.0, reject_entry_past_target=True)
+    m_off = evaluate_adverse_selection_cohort("off", items, quotes, {}, bars, {TEST_DATE: 390}, cfg_unguarded)
+    m_on = evaluate_adverse_selection_cohort("on", items, quotes, {}, bars, {TEST_DATE: 390}, cfg_guarded)
+    assert m_off.filled_count == 2
+    assert m_on.filled_count == 0
+    assert m_on.unfilled_count == 2
