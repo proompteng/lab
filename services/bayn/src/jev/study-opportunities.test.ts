@@ -597,7 +597,7 @@ describe('complete inference opportunity cost coverage', () => {
   })
 
   test('retains the current two-stage graph without presenting stage obligations as paid calls', () => {
-    const request = entryEvaluationRequestFixture('2026-11-09T15:30:32.000Z')
+    const request = entryEvaluationRequestFixture('2026-12-18T15:30:32.000Z')
     const completion = entryCompletionFixture(request)
     const receipt = Result.getOrThrow(
       makeJevEvaluationReceipt(request, {
@@ -618,7 +618,7 @@ describe('complete inference opportunity cost coverage', () => {
     )
     const source = {
       accountId: 'current-stage-test',
-      sessionDate: '2026-11-09' as const,
+      sessionDate: '2026-12-18' as const,
       asOf: request.expiresAt,
       requestId: request.requestId,
       cycleId: request.cycleId,

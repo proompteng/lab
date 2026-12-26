@@ -101,7 +101,6 @@ def _summary(path: PortfolioPath, base: np.ndarray, costs: tuple[int, ...]) -> d
         "annual_turnover_one_way": float(path.turnover[index].mean() * ANNUAL_SESSIONS / 2),
         "annual_turnover_traded_notional": float(path.turnover[index].mean() * ANNUAL_SESSIONS),
         "rho_B0": _rho(selection, base[:, 0]),
-        "rho_MacroV3": _rho(selection, base[:, 1]),
     }
 
 
@@ -113,7 +112,6 @@ def _economic_gates(summary: dict) -> dict[str, bool]:
         "sharpe_5bp": passes(summary["cost_surface"]["5"]["sharpe"], PROMOTION_GATES["sharpe_5bp_min"]),
         "sharpe_10bp": passes(summary["cost_surface"]["10"]["sharpe"], PROMOTION_GATES["sharpe_10bp_min"]),
         "rho_B0": passes(summary["rho_B0"], PROMOTION_GATES["abs_rho_b0_lt"], correlation=True),
-        "rho_MacroV3": passes(summary["rho_MacroV3"], PROMOTION_GATES["abs_rho_macro_v3_lt"], correlation=True),
     }
 
 
@@ -213,7 +211,6 @@ def _stress(simulate, weights, mask, returns, symbols, base, path, phase_period)
                 str(bp): performance(r, ANNUAL_SESSIONS) for bp, r in zip(FOLD_COSTS, ensemble, strict=True)
             },
             "rho_B0": _rho(ensemble[0], base[:, 0]),
-            "rho_MacroV3": _rho(ensemble[0], base[:, 1]),
             "phases": phase_period,
             "phase_sharpes_5bp": [annualized_sharpe(r[0]) for r in phases],
         }
@@ -235,6 +232,7 @@ def evaluate(
     phase_period: int | None = None,
     cpcv_test_groups: int = 2,
     defer_unquoted: bool = False,
+    formal: dict | None = None,
 ) -> dict:
     if selected not in trials or not EXPERIMENT_ID.fullmatch(experiment_id) or not hypothesis.strip():
         raise ValueError("select a registered trial and provide an experiment ID and hypothesis")
@@ -248,6 +246,25 @@ def evaluate(
     symbols = all_symbols if symbols is None else symbols
     if len(symbols) < 2 or len(set(symbols)) != len(symbols) or not set(symbols).issubset(all_symbols):
         raise ValueError("evaluate needs at least two distinct pack equity or ETF symbols")
+    if formal is not None:
+        if not isinstance(formal, dict) or formal.keys() != {"manifest", "totalTrialsEvaluated"}:
+            raise ValueError("formal input requires only manifest and totalTrialsEvaluated")
+        manifest = formal["manifest"]
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("candidateId") != experiment_id
+            or manifest.get("universe") != list(symbols)
+        ):
+            raise ValueError("formal manifest must match the experiment ID and ordered symbols")
+        params = manifest.get("parameters")
+        if (
+            not isinstance(params, dict)
+            or params.get("packSha256", pack.sha256) != pack.sha256
+            or params.get("strategySourceSha256", strategy_sha256) != strategy_sha256
+        ):
+            raise ValueError("formal manifest parameters must match the supplied pack and strategy")
+        if type(formal["totalTrialsEvaluated"]) is not int or formal["totalTrialsEvaluated"] < len(trials):
+            raise ValueError("totalTrialsEvaluated cannot be smaller than the family")
     bars = all_bars[:, [all_symbols.index(symbol) for symbol in symbols]]
     dates.flags.writeable = bars.flags.writeable = False
     simulate = partial(_simulate, OpeningReplay(dates, bars), defer_unquoted=defer_unquoted)
@@ -286,6 +303,8 @@ def evaluate(
     full_sr = np.full((2, len(trials)), np.nan)
     trial_hashes = {}
     trade_hashes = set()
+    family_returns, family_turnover = [], []
+    peer_costs = (0, *FOLD_COSTS) if formal is not None else FOLD_COSTS
     causality = _causality(
         trials[selected],
         dates,
@@ -300,12 +319,14 @@ def evaluate(
         trial_hashes[label] = _path_hash(*trial)
         exec_mask = trial[1][:-1]
         trade_hashes.add(_path_hash(trial[0][:-1][exec_mask], exec_mask))
-        full_returns = (
-            path.returns[[COSTS.index(bp) for bp in FOLD_COSTS]]
-            if label == selected
-            else simulate(*trial, FOLD_COSTS).returns
-        )
-        for c, series in enumerate(full_returns):
+        costs = COSTS if label == selected else peer_costs
+        full = path if label == selected else simulate(*trial, costs)
+        if formal is not None:
+            # Borrow remains in the zero-fee path. Discovery applies execution costs once.
+            family_returns.append(full.returns[costs.index(0)].tolist())
+            family_turnover.append(full.turnover[costs.index(0)].tolist())
+        for c, fee in enumerate(FOLD_COSTS):
+            series = full.returns[costs.index(fee)]
             sr = annualized_sharpe(series)
             if sr is not None:
                 full_sr[c, i] = sr / np.sqrt(ANNUAL_SESSIONS)
@@ -395,7 +416,7 @@ def evaluate(
     prereg_sha = hashlib.sha256(canonical_json_dumps(prereg).encode()).hexdigest()
     allowed = all(gates.values()) and pack.manifest["kind"] == "archive"
     failed = ", ".join(key for key, passed in gates.items() if not passed) or "none"
-    return {
+    report = {
         "schema": EVALUATION_SCHEMA,
         "experiment_id": experiment_id,
         "hypothesis": hypothesis,
@@ -412,7 +433,7 @@ def evaluate(
         "dev_cpcv_pbo": cpcv["5"]["pbo"],
         "dev_dsr": cpcv["5"]["dsr"],
         "corr_vs_b0": primary["rho_B0"],
-        "corr_vs_macro_v3": primary["rho_MacroV3"],
+        "corr_vs_macro_v3": None,
         **primary,
         "cpcv": cpcv,
         "stress": stress,
@@ -422,3 +443,15 @@ def evaluate(
         "preregistration_sha256": prereg_sha,
         "memory_note": f"{experiment_id} dev only. {hypothesis} Failed gates: {failed}. Preregistration: {prereg_sha}.",
     }
+    if formal is not None:
+        report["formal_input"] = {
+            **formal,
+            "developmentDates": dates.tolist(),
+            "candidateReturns": family_returns[sel],
+            "candidateDailyTurnover": family_turnover[sel],
+            "familyReturnMatrix": family_returns,
+            "familyDailyTurnoverMatrix": family_turnover,
+            "incumbentSleeveReturns": base.T.tolist(),
+            "incumbentPortfolioReturns": base.mean(axis=1).tolist(),
+        }
+    return report

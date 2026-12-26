@@ -17,8 +17,11 @@ import {
   evaluateModeledRewardRiskDeadZoneGate,
   evaluateSetupEligibilityGate,
   evaluateTimedPostStopCooldownGate,
+  floor50TimedCooldownIntradayAlphaFilterPolicy,
   intradayAlphaFilterPolicyHash,
   timedCooldownIntradayAlphaFilterPolicy,
+  v51TimedCooldownIntradayAlphaFilterPolicy,
+  v52TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 
 describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
@@ -33,6 +36,42 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
     expect(timedHash).toMatch(/^[a-f0-9]{64}$/)
     expect(defaultIntradayAlphaFilterPolicyHash).not.toBe(timedHash)
     expect(Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedDefault))).toBe(defaultIntradayAlphaFilterPolicyHash)
+
+    const decodedFloor50 = Result.getOrThrow(
+      decodeIntradayAlphaFilterPolicy(floor50TimedCooldownIntradayAlphaFilterPolicy),
+    )
+    expect(decodedFloor50).toEqual(floor50TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 1_900n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(false)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 5_000n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(true)
+
+    const decodedV51 = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(v51TimedCooldownIntradayAlphaFilterPolicy))
+    expect(decodedV51).toEqual(v51TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      [499n, 500n, 2_499n, 2_500n, 4_999n, 5_000n].map(
+        (gain) =>
+          evaluateModeledRewardRiskDeadZoneGate({
+            modeledGainMicros: gain,
+            modeledLossMicros: 10_000n,
+            minimumModeledRewardRiskBps: decodedV51.minimumModeledRewardRiskBps,
+            excludedMinInclusiveBps: decodedV51.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: decodedV51.excludedModeledRewardRiskMaxExclusiveBps,
+          }).admitted,
+      ),
+    ).toEqual([false, true, true, false, false, true])
   })
 
   it('rejects malformed policies (unsorted or duplicate setups, inverted RR bounds, out-of-range fields)', () => {
@@ -67,6 +106,14 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
           ...defaultIntradayAlphaFilterPolicy,
           excludedModeledRewardRiskMinInclusiveBps: 6_000,
           excludedModeledRewardRiskMaxExclusiveBps: 5_000,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeIntradayAlphaFilterPolicy({
+          ...defaultIntradayAlphaFilterPolicy,
+          minimumModeledRewardRiskBps: 2_501,
         }),
       ),
     ).toBe(true)
@@ -540,6 +587,80 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
         ),
         { numRuns: 200 },
       )
+    })
+
+    it('enforces v52 friction-aware >=10bp target floor and >=75bp wide-stop >=0.50R gate with distinct rejection reasons', () => {
+      const decodedV52 = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(v52TimedCooldownIntradayAlphaFilterPolicy))
+      expect(decodedV52).toEqual(v52TimedCooldownIntradayAlphaFilterPolicy)
+
+      // Sub-10bp target rejected with TargetDistanceBelowMinimum (not dead-zone)
+      const sub10bp = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 90_000n,
+        modeledLossMicros: 500_000n,
+        minimumTargetDistanceBps: decodedV52.minimumTargetDistanceBps,
+        wideStopMinimumRewardRiskGate: decodedV52.wideStopMinimumRewardRiskGate,
+        referencePriceMicros: 100_000_000n,
+        stopDistanceMicros: 500_000n, // 50 bp
+        targetDistanceMicros: 99_999n, // 9.9999 bp < 10 bp
+        excludedMinInclusiveBps: decodedV52.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedV52.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      expect(sub10bp.admitted).toBe(false)
+      expect(sub10bp.rejectionReason).toBe(IntradayAlphaFilterRejectionReason.TargetDistanceBelowMinimum)
+
+      // Exact 10bp target on 50bp stop (0.20R < 0.25R) admitted
+      const exact10bp = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 100_000n,
+        modeledLossMicros: 500_000n,
+        minimumTargetDistanceBps: decodedV52.minimumTargetDistanceBps,
+        wideStopMinimumRewardRiskGate: decodedV52.wideStopMinimumRewardRiskGate,
+        referencePriceMicros: 100_000_000n,
+        stopDistanceMicros: 500_000n, // 50 bp (< 75 bp)
+        targetDistanceMicros: 100_000n, // exact 10 bp
+        excludedMinInclusiveBps: decodedV52.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedV52.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      expect(exact10bp.admitted).toBe(true)
+
+      // Wide-stop (>=75bp) penny-picking (<0.50R, e.g. 0.20R with 120bp stop & 24bp target) rejected
+      const wideStopLowRr = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 240_000n,
+        modeledLossMicros: 1_200_000n,
+        minimumTargetDistanceBps: decodedV52.minimumTargetDistanceBps,
+        wideStopMinimumRewardRiskGate: decodedV52.wideStopMinimumRewardRiskGate,
+        referencePriceMicros: 100_000_000n,
+        stopDistanceMicros: 1_200_000n, // 120 bp >= 75 bp
+        targetDistanceMicros: 240_000n, // 24 bp >= 10 bp
+        excludedMinInclusiveBps: decodedV52.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedV52.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      expect(wideStopLowRr.admitted).toBe(false)
+      expect(wideStopLowRr.rejectionReason).toBe(IntradayAlphaFilterRejectionReason.WideStopRewardRiskTooLow)
+
+      // Wide-stop (>=75bp) with >=0.50R (e.g. 120bp stop & 60bp target = 0.50R) admitted
+      const wideStopHighRr = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 600_000n,
+        modeledLossMicros: 1_200_000n,
+        minimumTargetDistanceBps: decodedV52.minimumTargetDistanceBps,
+        wideStopMinimumRewardRiskGate: decodedV52.wideStopMinimumRewardRiskGate,
+        referencePriceMicros: 100_000_000n,
+        stopDistanceMicros: 1_200_000n, // 120 bp >= 75 bp
+        targetDistanceMicros: 600_000n, // 60 bp >= 10 bp
+        excludedMinInclusiveBps: decodedV52.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedV52.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      expect(wideStopHighRr.admitted).toBe(true)
+
+      // v51 minimumModeledRewardRiskBps returns ModeledRewardRiskBelowMinimum (distinct from dead-zone)
+      const v51BelowMin = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 400n,
+        modeledLossMicros: 10_000n,
+        minimumModeledRewardRiskBps: v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps,
+        excludedMinInclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      expect(v51BelowMin.admitted).toBe(false)
+      expect(v51BelowMin.rejectionReason).toBe(IntradayAlphaFilterRejectionReason.ModeledRewardRiskBelowMinimum)
     })
   })
 })

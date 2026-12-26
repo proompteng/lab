@@ -9,10 +9,10 @@ The API begins fenced. Publishing this configuration does not establish a comple
 
 | Component | Configuration |
 | --- | --- |
-| SpiceDB | Three replicas of upstream `v1.57.1`, pinned to its multi-architecture image digest |
+| SpiceDB | Three replicas of upstream `v1.58.0`, pinned to its multi-architecture image digest |
 | PostgreSQL | CNPG PostgreSQL 18.6, three instances, one required synchronous standby, 30 GiB per instance |
 | Backups | Barman Cloud plugin, WAL archived within 60 seconds, daily base backup at 10:30 UTC, 35-day recovery window on Ceph S3 |
-| Playground | Two replicas of upstream `v0.3.1`, pinned to its multi-architecture image digest |
+| Playground | Two replicas of upstream `v0.4.1`, pinned to its multi-architecture image digest |
 | Authorization API | Two replicas, exact SPIFFE mTLS, SQL-backed sessions and policy commands |
 | Audit exporter | Two replicas with one SQL lease, versioned COMPLIANCE archive on Ceph S3 |
 | Browser endpoint | <https://ofz.ide-newton.ts.net>, through the lab's Tailscale ingress |

@@ -969,6 +969,38 @@ describe('verified streaming decision snapshot', () => {
     },
   )
 
+  test('EntryPricing includes the latest observed trade alongside the fresh quote while Liquidation stays quote-only', () => {
+    const staleTrade = rawRecord('trades', 1, end - 12_000, { p: 130.1, s: 100 })
+    const freshQuote = rawRecord('quotes', 2, end + 2000, { bp: 130.0, ap: 130.4, bs: 100, as: 100 })
+    const freshTrade = rawRecord('trades', 3, end + 1500, { p: 130.2, s: 50 })
+    const state = incorporate([staleTrade, freshQuote, freshTrade])
+    const entryPricing = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(state), {
+        ...query,
+        purpose: IntradaySnapshotPurpose.EntryPricing,
+        rangeStartAt: new Date(end - 60_000).toISOString(),
+      }),
+    )
+    expect(entryPricing.latestQuotes['AAPL']?.eventAt).toBe('2026-09-11T14:00:02.000000000Z')
+    expect(entryPricing.trades).toHaveLength(1)
+    expect(entryPricing.trades[0]).toMatchObject({
+      symbol: 'AAPL',
+      price: 130.2,
+      eventAt: '2026-09-11T14:00:01.500000000Z',
+    })
+    expect(entryPricing.manifest.streaming.records).toHaveLength(2)
+
+    const liquidation = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(state), {
+        ...query,
+        purpose: IntradaySnapshotPurpose.Liquidation,
+        rangeStartAt: new Date(end - 60_000).toISOString(),
+      }),
+    )
+    expect(liquidation.trades).toHaveLength(0)
+    expect(liquidation.manifest.streaming.records).toHaveLength(1)
+  })
+
   test.each(['quotes', 'trades'] as const)(
     'signal evidence waits when the latest received %s record predates the requested range',
     (channel) => {
@@ -1055,6 +1087,51 @@ describe('verified streaming decision snapshot', () => {
         reproduceStreamingSnapshot(snapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(snapshot))),
       ),
     ).toEqual(snapshot)
+  })
+
+  test('ProtectionExcursion allows missing IEX minutes only when allowSparseExcursionBars is enabled (v52)', () => {
+    const windowStart = end - 3 * 60_000
+    const sparseRecords = [
+      rawRecord('bars', 1, windowStart, { o: 130, h: 131, l: 129.5, c: 130.5, v: 100 }),
+      rawRecord('bars', 2, windowStart + 2 * 60_000, { o: 130.5, h: 132, l: 130, c: 131.5, v: 100 }),
+      rawRecord('quotes', 3, end + 1_000, { bp: 131.4, ap: 131.6, bs: 100, as: 100 }),
+    ]
+    const state = incorporate(sparseRecords, end + 2_000)
+    const excursionQuery: IntradaySnapshotQuery = {
+      ...query,
+      purpose: IntradaySnapshotPurpose.ProtectionExcursion,
+      symbols: ['AAPL'],
+      rangeStartAt: new Date(windowStart).toISOString(),
+      rangeEndAt: new Date(end).toISOString(),
+      observedAt: new Date(end + 2_000).toISOString(),
+    }
+
+    expect(Result.isFailure(constructStreamingSnapshot(cutFor(state), excursionQuery))).toBe(true)
+
+    const v52Snapshot = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(state), { ...excursionQuery, allowSparseExcursionBars: true }),
+    )
+    expect(v52Snapshot.bars.map((bar) => Date.parse(bar.eventAt))).toEqual([windowStart, windowStart + 2 * 60_000])
+
+    const noBarState = incorporate(
+      [rawRecord('quotes', 1, end + 1_000, { bp: 131.4, ap: 131.6, bs: 100, as: 100 })],
+      end + 2_000,
+    )
+    expect(
+      Result.isFailure(
+        constructStreamingSnapshot(cutFor(noBarState), { ...excursionQuery, allowSparseExcursionBars: true }),
+      ),
+    ).toBe(true)
+
+    expect(
+      Result.isFailure(
+        constructStreamingSnapshot(cutFor(state), {
+          ...excursionQuery,
+          purpose: IntradaySnapshotPurpose.Liquidation,
+          allowSparseExcursionBars: true,
+        }),
+      ),
+    ).toBe(true)
   })
 
   test('cannot create entry evidence without the required feature or a complete source barrier', () => {

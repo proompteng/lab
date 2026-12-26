@@ -38,13 +38,42 @@
     "packages/temporal-bun-sdk-example",
     "apps/docs/.source"
   ],
+  "rules": {
+    "typescript/ban-ts-comment": "error"
+  },
   "overrides": [
+    {
+      "files": [
+        "**/services/bayn/src/**/*.ts",
+        "**/services/bayn/tools/**/*.ts",
+        "**/services/bayn/migrations/**/*.ts"
+      ],
+      "rules": {
+        "eslint/default-case-last": "error",
+        "eslint/eqeqeq": ["error", "always", { "null": "ignore" }],
+        "eslint/no-constructor-return": "error",
+        "eslint/no-debugger": "error",
+        "eslint/no-empty": "error",
+        "eslint/no-eval": "error",
+        "eslint/no-loss-of-precision": "error",
+        "eslint/no-new-wrappers": "error",
+        "eslint/no-self-compare": "error",
+        "eslint/no-template-curly-in-string": "error",
+        "eslint/no-throw-literal": "error",
+        "eslint/no-var": "error",
+        "eslint/preserve-caught-error": "error",
+        "eslint/radix": "error",
+        "eslint/use-isnan": "error",
+        "typescript/no-explicit-any": "error",
+        "typescript/no-non-null-asserted-optional-chain": "error",
+        "typescript/no-wrapper-object-types": "error",
+        "typescript/prefer-as-const": "error"
+      }
+    },
     {
       "files": ["**/services/bayn/src/**/*.ts"],
       "plugins": ["node", "unicorn"],
       "rules": {
-        "eslint/no-empty": "error",
-        "eslint/preserve-caught-error": "error",
         "node/no-process-env": "error",
         "unicorn/no-process-exit": "error"
       }
@@ -54,11 +83,14 @@
         "**/services/bayn/src/**/*.test.ts",
         "**/services/bayn/src/**/*test-support*.ts",
         "**/services/bayn/src/testing/**",
+        "**/services/bayn/tools/**/*.test.ts",
+        "**/services/bayn/tools/**/*test-support*.ts",
         "**/services/bayn/src/error-tracking.ts",
         "**/services/bayn/src/glitchtip-smoke-command.ts"
       ],
       "plugins": ["node", "unicorn"],
       "rules": {
+        "eslint/no-template-curly-in-string": "off",
         "eslint/preserve-caught-error": "off",
         "node/no-process-env": "off",
         "unicorn/no-process-exit": "off"

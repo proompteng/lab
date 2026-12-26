@@ -7,6 +7,7 @@ import {
   OrderClass,
   OrderSide as BrokerOrderSide,
   OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
   PositionSide,
   type Order as BrokerOrder,
   type Position,
@@ -14,9 +15,9 @@ import {
 import { orderObservation } from '../broker/observations'
 import type { IntentBinding } from '../db/intent-bindings'
 import type { ReconciliationPassResult } from '../reconciler'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
-import { normalizationFixture } from '../simulation-reconciliation/broker-normalization.test-support'
-import type { ReconciledProtectionGroup } from '../simulation-reconciliation/broker-reconciler-model'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
+import { normalizationFixture } from '../reconciliation/broker-normalization.test-support'
+import type { ReconciledProtectionGroup } from '../reconciliation/broker-reconciler-model'
 import { makeBrokerStateCache } from './broker-state-cache'
 import { cachedBrokerStateFixture, nativeBrokerStateFixture } from './broker-state-cache.fixture'
 import { OrderStatus, type NativeProtection } from './contracts'
@@ -126,6 +127,24 @@ describe('reconciled protection order reuse', () => {
       Exit.isFailure(await Effect.runPromiseExit(cache.take(result.report.reconciliation.reconciledAt, 1000))),
     ).toBe(true)
   })
+
+  test.each([false, true])(
+    'admits a filled bracket with live take-profit and held stop, but rejects a held take-profit (short=%s)',
+    (short) => {
+      const activeBracket = changeParent(fixture([short]), (parent) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child, i) => (i === 0 ? { ...child, status: BrokerOrderStatus.Held } : child)),
+      }))
+      expect(reconciledOpenProtectionOrders(activeBracket)).toEqual(
+        activeBracket.protectionGroups?.[0]?.parent.value.legs ?? [],
+      )
+      const heldProfit = changeParent(fixture([short]), (parent) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child, i) => (i === 1 ? { ...child, status: BrokerOrderStatus.Held } : child)),
+      }))
+      expect(reconciledOpenProtectionOrders(heldProfit)).toBeNull()
+    },
+  )
 
   test.each([false, true])('retains provider bracket-class children after the parent fills (short=%s)', (short) => {
     // Alpaca's Create Order bracket example labels both nested children order_class=bracket.
@@ -265,4 +284,158 @@ describe('reconciled protection order reuse', () => {
       ).toBeNull()
     },
   )
+
+  const ocoFixture = (short: boolean): ReconciliationPassResult => {
+    const base = fixture([short])
+    const group = base.protectionGroups?.[0]
+    if (group === undefined) throw new Error('missing group fixture')
+    const bracketParent = group.parent.value
+    const stopChild = bracketParent.legs?.find((leg) => leg.orderType === BrokerOrderType.StopLimit)
+    const profitChild = bracketParent.legs?.find((leg) => leg.orderType === BrokerOrderType.Limit)
+    if (stopChild === undefined || profitChild === undefined) throw new Error('missing bracket legs')
+    const exitSide = short ? BrokerOrderSide.Buy : BrokerOrderSide.Sell
+    const { legs: _omitLegs, ...stopLeaf } = stopChild
+    const stopOrder: BrokerOrder = {
+      ...stopLeaf,
+      orderClass: OrderClass.OneCancelsOther,
+      side: exitSide,
+      status: BrokerOrderStatus.New,
+      parentBrokerOrderId: profitChild.brokerOrderId,
+      filledQuantityAtoms: '0',
+    }
+    const { parentBrokerOrderId: _omitParent, filledAt: _omitFilledAt, ...profitRoot } = profitChild
+    const parent: BrokerOrder = {
+      ...profitRoot,
+      orderClass: OrderClass.OneCancelsOther,
+      orderType: BrokerOrderType.Limit,
+      side: exitSide,
+      status: BrokerOrderStatus.New,
+      filledQuantityAtoms: '0',
+      legs: [stopOrder],
+    }
+    const protection: NativeProtection = short
+      ? {
+          _tag: 'EquityShortOco',
+          stopPriceMicros: '210000000',
+          stopLimitPriceMicros: '211000000',
+          profitLimitPriceMicros: '190000000',
+          entryDecisionHash: 'a'.repeat(64),
+        }
+      : {
+          _tag: 'Oco',
+          stopPriceMicros: '190000000',
+          stopLimitPriceMicros: '189000000',
+          profitLimitPriceMicros: '210000000',
+          entryDecisionHash: 'a'.repeat(64),
+        }
+    const ocoGroup: ReconciledProtectionGroup = {
+      ...group,
+      protection,
+      parent: { ...group.parent, value: parent },
+    }
+    const orders = [parent, stopOrder].map((order) => {
+      const event = Result.getOrThrow(orderObservation(order, group.parent.evidence, group.intentId))
+      if (event._tag !== 'Order') throw new Error('unexpected fixture event')
+      return event.order
+    })
+    return { ...base, protectionGroups: [ocoGroup], brokerState: { ...base.brokerState, orders } }
+  }
+
+  test.each([false, true])(
+    'admits active OCO and EquityShortOco protection groups through BrokerStateCache (short=%s)',
+    async (short) => {
+      const result = ocoFixture(short)
+      const parent = result.protectionGroups?.[0]?.parent.value
+      const stopChild = parent?.legs?.[0]
+      if (parent === undefined || stopChild === undefined) throw new Error('missing OCO fixture')
+      const { legs: _legs, ...parentLeaf } = parent
+      expect(reconciledOpenProtectionOrders(result)).toEqual([parentLeaf, stopChild])
+
+      // Held stop leg with live limit parent is also admitted.
+      const heldStop = changeParent(result, (order) => ({
+        ...order,
+        legs: (order.legs ?? []).map((child) => ({ ...child, status: BrokerOrderStatus.Held })),
+      }))
+      const heldStopParent = heldStop.protectionGroups?.[0]?.parent.value
+      const heldStopChild = heldStopParent?.legs?.[0]
+      if (heldStopParent === undefined || heldStopChild === undefined) throw new Error('missing held stop fixture')
+      const { legs: _hLegs, ...heldStopParentLeaf } = heldStopParent
+      expect(reconciledOpenProtectionOrders(heldStop)).toEqual([heldStopParentLeaf, heldStopChild])
+
+      const cache = makeBrokerStateCache(result.brokerState.account.accountId, '1'.repeat(64))
+      await Effect.runPromise(cache.record(result))
+      const cached = await Effect.runPromise(cache.take(result.report.reconciliation.reconciledAt, 1000))
+      expect(cached.openOrders).toEqual([parentLeaf, stopChild])
+    },
+  )
+
+  test.each([
+    ['held parent', (parent: BrokerOrder) => ({ ...parent, status: BrokerOrderStatus.Held })],
+    [
+      'terminal parent',
+      (parent: BrokerOrder) => ({
+        ...parent,
+        status: BrokerOrderStatus.Canceled,
+        canceledAt: parent.observedAt,
+      }),
+    ],
+    ['missing stop child', (parent: BrokerOrder) => ({ ...parent, legs: [] })],
+    [
+      'canceled stop child',
+      (parent: BrokerOrder) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child) => ({
+          ...child,
+          status: BrokerOrderStatus.Canceled,
+          canceledAt: child.observedAt,
+        })),
+      }),
+    ],
+    [
+      'wrong-side stop child',
+      (parent: BrokerOrder) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child) => ({ ...child, side: BrokerOrderSide.Buy })),
+      }),
+    ],
+    [
+      'excess stop child quantity',
+      (parent: BrokerOrder) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child) => ({ ...child, quantityAtoms: '2000000000' })),
+      }),
+    ],
+    [
+      'unrelated child class',
+      (parent: BrokerOrder) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child) => ({ ...child, orderClass: OrderClass.Bracket })),
+      }),
+    ],
+  ] as const)('rejects invalid OCO group with %s', (_label, change) => {
+    expect(reconciledOpenProtectionOrders(changeParent(ocoFixture(false), change))).toBeNull()
+  })
+
+  test('rejects OCO group when signed position does not cover residual', () => {
+    const longOco = ocoFixture(false)
+    expect(
+      reconciledOpenProtectionOrders({
+        ...longOco,
+        brokerState: {
+          ...longOco.brokerState,
+          positions: longOco.brokerState.positions.map((pos) => ({ ...pos, quantityAtoms: '500000000' })),
+        },
+      }),
+    ).toBeNull()
+    const shortOco = ocoFixture(true)
+    expect(
+      reconciledOpenProtectionOrders({
+        ...shortOco,
+        brokerState: {
+          ...shortOco.brokerState,
+          positions: shortOco.brokerState.positions.map((pos) => ({ ...pos, quantityAtoms: '-500000000' })),
+        },
+      }),
+    ).toBeNull()
+  })
 })

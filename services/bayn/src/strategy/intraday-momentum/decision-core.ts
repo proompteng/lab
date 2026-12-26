@@ -1,5 +1,6 @@
 import { Result } from 'effect'
 
+import { ceilDivSigned as ceilDivide, floorDivSigned as floorDivide } from '../../fixed-point'
 import { intradayAgeNanos, millisecondsAsNanos } from '../../market-data/intraday/time'
 import {
   intradayMomentumSignalRejectionReasons,
@@ -90,16 +91,6 @@ const scaledInteger = (
     }
     return Result.succeed(BigInt(integer))
   })
-
-const floorDivide = (numerator: bigint, denominator: bigint): bigint => {
-  const quotient = numerator / denominator
-  return numerator < 0n && numerator % denominator !== 0n ? quotient - 1n : quotient
-}
-
-const ceilDivide = (numerator: bigint, denominator: bigint): bigint => {
-  const quotient = numerator / denominator
-  return numerator > 0n && numerator % denominator !== 0n ? quotient + 1n : quotient
-}
 
 const safeInteger = (value: bigint, field: string, symbol: string): Result.Result<number, IntradayMomentumFailure> =>
   value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)

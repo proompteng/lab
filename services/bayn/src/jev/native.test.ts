@@ -8,12 +8,12 @@ import { decideJevEntry, jevEntryQuoteMaximumAgeMs, JevEntryTargetSchema } from 
 import { entryQuoteExpiresAtMillis } from '../risk'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { jevProtocolIdentityMatches } from '../shadow-decision-contract'
 import { makeJevObservation, reproduceJevCandidateObservation } from './observation'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash } from './protocol'
+import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, retainedMorningV59Document } from './protocol'
 import { makeJevTradingSignalBatch, reproduceJevTradingSignalBatch } from './trading-signals'
 
 const batchFor = (fixture: ReturnType<typeof nativeJevFixture>) =>
@@ -213,6 +213,16 @@ describe('native Jev entry and position observations', () => {
     expect(
       jevProtocolIdentityMatches({ ...active, maximumSymbolWeight: active.maximumSymbolWeight / 2 }, identity),
     ).toBe(false)
+    const retainedMorning = Result.getOrThrow(decodeJevProtocol(retainedMorningV59Document))
+    const retainedMorningIdentity = Result.getOrThrow(
+      makeStrategyProtocolHashResult({
+        name: 'jev',
+        behaviorHash: jevBehaviorHash,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(retainedMorning)),
+        parameterSchemaVersion: retainedMorning.schemaVersion,
+      }),
+    )
+    expect(jevProtocolIdentityMatches(retainedMorning, retainedMorningIdentity)).toBe(true)
   })
 
   test('recomputed reconciliation hashes cannot legitimize mixed-account or future position evidence', () => {

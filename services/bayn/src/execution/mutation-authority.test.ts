@@ -1847,3 +1847,98 @@ test('marginable equities use margin buyingPowerMicros when cash is deployed, wh
   expect(failureTag(nonMarginableBlocked.exit)).toBe('BuyingPowerExceeded')
   expect(nonMarginableBlocked.submits).toBe(0)
 })
+
+test('validateExecutionBrokerSubmitSnapshot rejects native equity protection after an early regular close while allowing close-only flatten', () => {
+  const earlyCloseAt = '2026-12-24T18:00:00.000Z'
+  const afterEarlyClose = '2026-12-24T18:01:00.000Z'
+  const auth = mutationAuthority(BrokerEnvironment.Sandbox, grantedCapitalAuthority(authorityGenerationHash))
+  const baseAccount = account({
+    observedAt: afterEarlyClose,
+    buyingPowerMicros: '4000000000',
+    cashMicros: '4000000000',
+    equityMicros: '4000000000',
+    lastEquityMicros: '4000000000',
+  })
+  const baseAsset = brokerAssetFixture('AAPL', afterEarlyClose)
+  const commonContext = {
+    maxBrokerStateAgeMs: 300_000,
+    maxNetExposureMicros: '1000000000',
+    currentDailyTradedNotionalMicros: '0',
+    maxDailyTradedNotionalMicros: '1000000000',
+    peakEquityMicros: '4000000000',
+    maxDrawdownMicros: '1000000000',
+    maximumCryptoEntryTakerFeeBps: null,
+    regularEquityCloseAt: earlyCloseAt,
+  }
+  const protectedEntry = intent({
+    symbol: 'AAPL',
+    side: OrderSide.Buy,
+    quantityAtoms: '1000000000',
+    limitPriceMicros: '100000000',
+    notionalLimitMicros: '100000000',
+    createdAt: afterEarlyClose,
+    protection: {
+      _tag: 'Bracket',
+      stopPriceMicros: '98000000',
+      stopLimitPriceMicros: '97900000',
+      profitLimitPriceMicros: '104000000',
+    },
+  })
+  const rejected = validateExecutionBrokerSubmitSnapshot(
+    auth,
+    defaultLimits,
+    protectedEntry,
+    {
+      account: baseAccount,
+      asset: baseAsset,
+      positions: [],
+      openOrders: [],
+      accountObservedAt: afterEarlyClose,
+      positionsObservedAt: afterEarlyClose,
+      ordersObservedAt: afterEarlyClose,
+      positionsConfirmedAt: afterEarlyClose,
+      ordersConfirmedAt: afterEarlyClose,
+    },
+    afterEarlyClose,
+    { ...commonContext, closeOnly: false },
+  )
+  expect(Result.isFailure(rejected)).toBe(true)
+  if (Result.isFailure(rejected)) {
+    expect('message' in rejected.failure ? rejected.failure.message : '').toContain('regular session')
+  }
+  const closeIntent = intent({
+    symbol: 'AAPL',
+    side: OrderSide.Sell,
+    quantityAtoms: '1000000000',
+    limitPriceMicros: '100000000',
+    notionalLimitMicros: '100000000',
+    createdAt: afterEarlyClose,
+  })
+  const allowedClose = validateExecutionBrokerSubmitSnapshot(
+    auth,
+    defaultLimits,
+    closeIntent,
+    {
+      account: baseAccount,
+      asset: baseAsset,
+      positions: [
+        position({
+          symbol: 'AAPL',
+          side: PositionSide.Long,
+          quantityAtoms: '1000000000',
+          marketValueMicros: '100000000',
+          observedAt: afterEarlyClose,
+        }),
+      ],
+      openOrders: [],
+      accountObservedAt: afterEarlyClose,
+      positionsObservedAt: afterEarlyClose,
+      ordersObservedAt: afterEarlyClose,
+      positionsConfirmedAt: afterEarlyClose,
+      ordersConfirmedAt: afterEarlyClose,
+    },
+    afterEarlyClose,
+    { ...commonContext, closeOnly: true },
+  )
+  expect(allowedClose).toMatchObject({ _tag: 'Success' })
+})

@@ -34,13 +34,15 @@ spec:
   resources:
     requests:
       cpu: 250m
-      memory: 2Gi
+      memory: 12Gi
     limits:
-      memory: 8Gi
+      memory: 32Gi
   postgresql:
     parameters:
-      shared_buffers: 2GB
-      effective_cache_size: 6GB
+      # Keep Atlas chunks, vectors, and HNSW pages resident while full-corpus
+      # validation and the daily base backup read the database.
+      shared_buffers: 8GB
+      effective_cache_size: 24GB
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 4GB

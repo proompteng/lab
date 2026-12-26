@@ -21,7 +21,7 @@ import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { quantityScale } from '../quantity'
 import { makeJevObservation } from './observation'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 
 test('crypto funding binds the inference ask instead of spending the adverse-price allowance', () => {
   const economics = Result.getOrThrow(

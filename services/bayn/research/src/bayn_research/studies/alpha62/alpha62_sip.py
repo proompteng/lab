@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,13 +10,11 @@ import numpy as np
 from bayn_research.data.alpha32_sip import (
     FIRST_LISTING,
     Tape,
-    _calendar,
-    digest,
     encode_moves,
     load_tape,
     sip_epoch_seconds,
 )
-from bayn_research.studies.alpha62.alpha62_protocol import ARCHIVE_SHA, BARS, LAST, STOCKS
+from bayn_research.studies.alpha62.alpha62_protocol import BARS, LAST, STOCKS
 
 
 @dataclass(frozen=True)
@@ -78,46 +74,11 @@ def full_vwap(pack, tape, starts):
 
 
 def prepare(work: Path):
-    from bayn_research.playground.dev_pack import load_daily, open_pack
-
-    root = work / ARCHIVE_SHA
-    if digest(root / "manifest.json") != ARCHIVE_SHA or json.loads((root / "manifest.json").read_bytes())["sources"][
-        "benchmarks_sha256"
-    ] != digest(work / "benchmarks.json.gz"):
-        raise ValueError("SIP pack or benchmark binding mismatch")
-    pack = open_pack(root, ARCHIVE_SHA)
-    daily = load_daily(pack)
-    tape = load_tape(work / "equity.npz")
-    admission(tape)
-    dates, starts, slots = _calendar(json.loads((work / "sip-calendar.json").read_bytes()))
-    if (
-        not np.array_equal(tape.dates, dates)
-        or not np.array_equal(tape.slots, slots)
-        or not np.array_equal(daily["equity_dates"], dates)
-        or tuple(daily["equity_symbols"]) != STOCKS
-        or np.isfinite(daily["crypto_bars"]).any()
-    ):
-        raise ValueError("SIP, calendar and evaluator must describe the same equity-only development scope")
-    with gzip.open(work / "references.json.gz", "rt") as stream:
-        references = json.load(stream)
-    if (
-        references["schemaVersion"] != "bayn.alpha43.market.v1"
-        or not np.array_equal(np.asarray(references["calendar"])[:, 0], dates)
-        or not np.array_equal(np.asarray(references["calendar"])[:, 2].astype(int), slots)
-        or not np.array_equal(references["baseline"], daily["baseline"])
-    ):
-        raise ValueError("canonical B0/Macro V3/SPY/SHY sidecars do not align exactly")
-    with (work / "companions.npz").open("xb") as output:
-        np.savez_compressed(
-            output,
-            dates=dates,
-            symbols=STOCKS,
-            bars=daily["equity_bars"],
-            bar_vwap=full_vwap(root, tape, starts),
-            baseline=daily["baseline"],
-            spy=np.asarray(references["spyClose"], dtype=np.float64),
-            carry=np.asarray(references["carry"], dtype=np.float64),
-        )
+    del work
+    raise RuntimeError(
+        "ALPHA-62 prepare requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def load(work: Path) -> Data:

@@ -20,7 +20,17 @@ import (
 	"github.com/coder/websocket"
 )
 
-const browserPort = 13339
+const (
+	browserPort           = 13339
+	browserInstallTimeout = 4 * time.Minute
+)
+
+// OpenBrowser and the computer tool both have five-minute deadlines. Give a
+// retained browser extra time to page in on a cold disk, leaving 30 seconds
+// for cleanup and the response even after a new installation.
+func browserLaunchTimeout(elapsed time.Duration) time.Duration {
+	return min(2*time.Minute, browserInstallTimeout+30*time.Second-elapsed)
+}
 
 //go:embed browser-client.html
 var browserClient []byte
@@ -97,7 +107,8 @@ func (browser *browserSupervisor) run(run *browserRun) {
 		browser.running = false
 		close(run.done)
 	}()
-	if err := bootstrapPersistentInstall(browser.ctx, browser.bootstrap, 4*time.Minute, "BROWSER_BOOTSTRAP_COMMAND", "Chromium", "HOME="+browser.home); err != nil {
+	started := time.Now()
+	if err := bootstrapPersistentInstall(browser.ctx, browser.bootstrap, browserInstallTimeout, "BROWSER_BOOTSTRAP_COMMAND", "Chromium", "HOME="+browser.home); err != nil {
 		failure = err
 		return
 	}
@@ -111,7 +122,9 @@ func (browser *browserSupervisor) run(run *browserRun) {
 		failure = err
 		return
 	}
-	command := exec.CommandContext(browser.ctx, browser.binary)
+	launchCtx, stopLaunch := context.WithCancel(browser.ctx)
+	defer stopLaunch()
+	command := exec.CommandContext(launchCtx, browser.binary)
 	command.Env = childEnvironment("HOME="+browser.home, "TENGRI_BROWSER_DOWNLOADS="+browser.downloads)
 	command.Dir = browser.home
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -131,7 +144,7 @@ func (browser *browserSupervisor) run(run *browserRun) {
 	defer killProcessGroup(command)
 	exited := make(chan error, 1)
 	go func() { exited <- command.Wait() }()
-	timeout := time.NewTimer(30 * time.Second)
+	timeout := time.NewTimer(browserLaunchTimeout(time.Since(started)))
 	defer timeout.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -145,9 +158,11 @@ func (browser *browserSupervisor) run(run *browserRun) {
 			failure = browser.ctx.Err()
 			return
 		case <-timeout.C:
-			killProcessGroup(command)
+			// Let the launcher close the display and release its lock before
+			// falling back to WaitDelay and the deferred process-group kill.
+			stopLaunch()
 			<-exited
-			failure = errors.New("Chromium did not become ready within 30 seconds; see .tengri/browser/server.log")
+			failure = errors.New("Chromium startup timed out; see .tengri/browser/server.log")
 			return
 		case <-ticker.C:
 			if _, err := os.Stat(readyPath); err == nil {

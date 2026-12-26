@@ -1235,14 +1235,6 @@ def evaluate (json : Json) : Except String Json := do
         (← readNatural json "remaining")
         (← readNatural json "reservePrice")
       return Json.mkObj [("shares", toJson (toString shares))]
-    | "macroRebalanceDue" =>
-      return Json.mkObj [("due", toJson (macroEtfRebalanceDue
-        (← readNatural json "buyDrift")
-        (← readNatural json "sellDrift")
-        (← readNatural json "equity")
-        (← readNatural json "weightScale")
-        (← readNatural json "deadbandBps")
-        (← readNatural json "bpsScale")))]
     | "signedCloseReducesExposure" =>
       let inventory ← readInteger json "inventory"
       let side ← json.getObjValAs? String "side"

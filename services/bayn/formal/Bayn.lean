@@ -31,5 +31,6 @@ public import Bayn.ReplaySession
 public import Bayn.Ledger
 public import Bayn.Authority
 public import Bayn.Cycle
+public import Bayn.XenonV59
 
 @[expose] public section

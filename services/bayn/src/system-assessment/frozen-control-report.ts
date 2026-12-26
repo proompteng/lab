@@ -1,5 +1,11 @@
 import { Result, Schema } from 'effect'
-import { OrderStatus, OrderType, TimeInForce } from '../broker/alpaca/model'
+import {
+  AlpacaFrozenOrderTypeWireSchema,
+  AlpacaFrozenTimeInForceWireSchema,
+  AlpacaOrderStatusWireSchema,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+} from '../broker/alpaca/wire-adapters'
 import { canonicalHashV1Result } from '../hash'
 import { createReplayLedger, applyReplayFill, type EconomicReplayFill } from '../intraday-replay/ledger'
 import { numberToMicros } from '../strategy/execution-model/fixed-point'
@@ -11,7 +17,7 @@ import {
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
-import { ReconciliationStatus } from '../execution/contracts'
+import { OrderType, ReconciliationStatus, TimeInForce } from '../execution/contracts'
 import { SystemAssessmentError } from './economics'
 import { FrozenControlBacktestSchema, prepareFrozenControlReplay } from './frozen-control-replay'
 import { ReplaySessionCostsSchema, reproduceSessionEconomics } from './latency-economics'
@@ -41,15 +47,15 @@ const Order = Schema.Struct({
   accountId: Schema.String,
   symbol: Schema.String,
   side: Schema.Literals(['buy', 'sell']),
-  status: Schema.Enum(OrderStatus),
+  status: AlpacaOrderStatusWireSchema,
   quantityMicros: PositiveMicrosSchema,
   filledQuantityMicros: UnsignedMicrosSchema,
   limitPriceMicros: Schema.optionalKey(PositiveMicrosSchema),
   submittedAt: UtcInstantSchema,
   updatedAt: UtcInstantSchema,
   orderClass: Schema.Literal('simple'),
-  orderType: Schema.Literals([OrderType.Limit, OrderType.Market]),
-  timeInForce: Schema.Literals([TimeInForce.ImmediateOrCancel, TimeInForce.Day]),
+  orderType: AlpacaFrozenOrderTypeWireSchema,
+  timeInForce: AlpacaFrozenTimeInForceWireSchema,
   extendedHours: Schema.Literal(false),
 })
 const Ledger = Schema.Struct({
@@ -363,12 +369,14 @@ export const reproduceFrozenControlReport = (
       if (instrument === undefined) return yield* fail('Frozen order has no registered instrument')
       const quantity = frozenQuantityAtoms(BigInt(order.quantityMicros))
       const limit = order.limitPriceMicros
+      const orderType = alpacaOrderTypeToContract(order.orderType)
+      const timeInForce = alpacaTimeInForceToContract(order.timeInForce)
       const validTerms =
-        order.orderType === OrderType.Limit
-          ? order.timeInForce === TimeInForce.ImmediateOrCancel &&
+        orderType === OrderType.Limit
+          ? timeInForce === TimeInForce.ImmediateOrCancel &&
             limit !== undefined &&
             (BigInt(limit) * 1000n) % BigInt(instrument.priceIncrementAtoms) === 0n
-          : order.timeInForce === TimeInForce.Day && order.side === 'sell' && limit === undefined
+          : timeInForce === TimeInForce.Day && order.side === 'sell' && limit === undefined
       // The old model's declared precision may be finer; its actual terms must still obey the registered instrument.
       if (
         !validTerms ||

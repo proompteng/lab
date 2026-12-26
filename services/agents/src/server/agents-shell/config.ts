@@ -1,9 +1,8 @@
+import { deploymentBindings, type DeploymentBindings } from '../mcp-deployment-identity'
 import {
   AGENTS_SHELL_VERSION,
   DEFAULT_REPO_BASE_BRANCH,
-  DEFAULT_ISSUER,
   DEFAULT_OUTPUT_BYTES,
-  DEFAULT_RESOURCE,
   DEFAULT_TIMEOUT_SECONDS,
   MAX_OUTPUT_BYTES,
   MAX_CONCURRENT_JOBS,
@@ -11,7 +10,60 @@ import {
   SCOPES,
 } from './constants'
 
+import { validatePaperlessConfig } from './paperless'
+import { parseWorkspace, type Workspace } from './workspace'
+
+export const integrationNames = [
+  'memory',
+  'kubernetes',
+  'infrastructure',
+  'bmc',
+  'paperless',
+  'agent-runs',
+  'diagnostics',
+  'ontology',
+] as const
+export type Integration = (typeof integrationNames)[number]
+
+const parseIntegrations = (value?: string) => {
+  const enabled = new Set<Integration>()
+  for (const name of parseList(value)) {
+    const group = integrationNames.find((key) => key === name)
+    if (!group) throw new Error('Unknown AGENTS_SHELL_INTEGRATIONS entry: ' + name)
+    enabled.add(group)
+  }
+  return enabled
+}
+
+const requiredUrl = (env: NodeJS.ProcessEnv, key: string) => {
+  const value = env[key]?.trim()
+  const url = value && URL.parse(value)
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash)
+    throw new Error(key + ' must be an HTTP(S) URL')
+  return value
+}
+
+const deploymentScopes = (bindings: DeploymentBindings, raw?: string) => {
+  const roles: unknown = JSON.parse(raw ?? '{}')
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles))
+    throw new Error('AGENTS_SHELL_DEPLOYMENT_ROLES must be a subject to role object')
+  const grants = new Map<string, readonly string[]>()
+  for (const [subject, role] of Object.entries<unknown>(roles as Record<string, unknown>)) {
+    if (!bindings.has(subject)) throw new Error('Role supplied for an unbound workload: ' + subject)
+    if (role !== 'read' && role !== 'write' && role !== 'admin') throw new Error('Invalid role for ' + subject)
+    grants.set(subject, [SCOPES[role]])
+  }
+  for (const subject of bindings.keys()) {
+    if (!grants.has(subject)) throw new Error('Missing AGENTS_SHELL_DEPLOYMENT_ROLES entry for ' + subject)
+  }
+  return grants
+}
+
 export type AgentsShellConfig = {
+  workspace: Workspace
+  gitUserName?: string
+  integrations: ReadonlySet<Integration>
+  paperless?: ReturnType<typeof validatePaperlessConfig>
   name: string
   version: string
   resource: string
@@ -21,6 +73,8 @@ export type AgentsShellConfig = {
   allowedEmails: Set<string>
   allowedUsernames: Set<string>
   allowedSubjects: Set<string>
+  deployments: DeploymentBindings
+  deploymentScopes: ReadonlyMap<string, readonly string[]>
   workspaceRoot: string
   defaultTimeoutSeconds: number
   maxTimeoutSeconds: number
@@ -63,8 +117,11 @@ const parseBoundedInteger = (env: NodeJS.ProcessEnv, key: string, fallback: numb
 }
 
 export const defaultAgentsShellConfigFromEnv = (env: NodeJS.ProcessEnv = process.env): AgentsShellConfig => {
-  const issuer = env.AGENTS_SHELL_OAUTH_ISSUER ?? DEFAULT_ISSUER
-  const resource = env.AGENTS_SHELL_RESOURCE ?? DEFAULT_RESOURCE
+  const issuer = requiredUrl(env, 'AGENTS_SHELL_OAUTH_ISSUER')
+  const resource = requiredUrl(env, 'AGENTS_SHELL_RESOURCE')
+  const workspaceRoot = env.AGENTS_SHELL_WORKSPACE_ROOT ?? '/workspace'
+  const integrations = parseIntegrations(env.AGENTS_SHELL_INTEGRATIONS)
+  const deployments = deploymentBindings(env.MCP_DEPLOYMENT_BINDINGS)
   const maxOutputBytes = parseBoundedInteger(
     env,
     'AGENTS_SHELL_MAX_OUTPUT_BYTES',
@@ -90,7 +147,13 @@ export const defaultAgentsShellConfigFromEnv = (env: NodeJS.ProcessEnv = process
     allowedEmails: parseList(env.AGENTS_SHELL_ALLOWED_EMAILS),
     allowedUsernames: parseList(env.AGENTS_SHELL_ALLOWED_USERNAMES),
     allowedSubjects: parseList(env.AGENTS_SHELL_ALLOWED_SUBJECTS),
-    workspaceRoot: env.AGENTS_SHELL_WORKSPACE_ROOT ?? '/workspace',
+    deployments,
+    deploymentScopes: deploymentScopes(deployments, env.AGENTS_SHELL_DEPLOYMENT_ROLES),
+    workspaceRoot,
+    workspace: parseWorkspace(env, workspaceRoot),
+    gitUserName: env.AGENTS_SHELL_GIT_USER_NAME?.trim(),
+    integrations,
+    paperless: integrations.has('paperless') ? validatePaperlessConfig(env) : undefined,
     defaultTimeoutSeconds: parseBoundedInteger(
       env,
       'AGENTS_SHELL_DEFAULT_TIMEOUT_SECONDS',

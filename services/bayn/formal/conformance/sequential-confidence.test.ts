@@ -12,7 +12,7 @@ import {
   runSequentialEProcess,
   selectEBhStrategies,
   unsafeBrandStoppedEValue,
-} from '../../src/system-assessment/sequential-confidence'
+} from '../../src/stats/sequential-confidence'
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe
 

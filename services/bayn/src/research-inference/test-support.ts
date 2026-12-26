@@ -37,7 +37,7 @@ export const editorFixture = () => {
       policy: {
         model: editorModel,
         checkpoint: editorCheckpoint,
-        servingImage: 'sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1',
+        servingImage: 'sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56',
         tokenizerRevision: editorCheckpoint,
         chatTemplateRevision: editorCheckpoint,
         temperature: 0.7,

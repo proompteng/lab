@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openresearch-colab
+  namespace: openresearch
+automountServiceAccountToken: false
+---
+# Only the gateway can inspect the dashboard's owner chain. The dashboard has no Kubernetes API role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: verify-openresearch-colab
+  namespace: openresearch
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [openresearch]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: verify-openresearch-colab
+  namespace: openresearch
+subjects:
+  - kind: ServiceAccount
+    name: agents-colab-mcp-gateway
+    namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: verify-openresearch-colab

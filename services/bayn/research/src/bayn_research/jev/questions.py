@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-MODEL = "jev-1.14.0"
+MODEL = "jev-1.16.0"
 _RULES = json.loads(Path(__file__).with_name("jaggedness.json").read_text())
 _LEVELS = ("Absent", "Faint trace", "Clearly visible", "Strong", "Dominant")
 _NAME = re.compile("[a-z][a-z0-9_]{0,63}")

@@ -16,6 +16,25 @@ from bayn_research.experiments.run_alpha50 import ALPHA50
 from bayn_research.playground.colab_runner import Payload
 
 
+def test_discovery_requires_per_session_turnover_for_the_zero_fee_family():
+    from bayn_research.experiments.alpha44_formal import pooled_daily_turnover
+    from bayn_research.experiments.alpha44_protocol import COSTS
+
+    trades = np.zeros((2, 3, len(COSTS), 7))
+    trades[0, 1, COSTS.index(0), 1] = 0.25
+    trades[1, 2, COSTS.index(0), 2] = 0.5
+    trades[:, :, COSTS.index(5), :] = 1
+    actual = trades[:, :, COSTS.index(0)].mean(axis=1)
+    paths = {"phase_full_turnover": trades.mean(axis=-1) * 252, "daily_turnover": actual}
+    np.testing.assert_array_equal(pooled_daily_turnover(paths), actual)
+    for bad in (actual[::-1], -actual, actual[:, :3], actual * np.nan, actual[:1], trades[:, 0, COSTS.index(5)]):
+        with pytest.raises(ValueError, match="daily_turnover"):
+            pooled_daily_turnover(paths | {"daily_turnover": bad})
+    del paths["daily_turnover"]
+    with pytest.raises(ValueError, match="daily_turnover"):
+        pooled_daily_turnover(paths)
+
+
 def test_registration_fixes_structural_controls_and_preserves_alpha49_training():
     spec = json.loads(ALPHA50.registration_path.read_bytes())
     assert spec == registration()

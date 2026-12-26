@@ -31,7 +31,7 @@ import { requireSettledCashFees } from './broker/alpaca/observed-snapshot'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './broker/alpaca-test-support'
 import { verifyProtectionGroup } from './broker/alpaca/protection-group'
 import { canonicalHashV1Result } from './hash'
-import { ReconciliationStatus, type AccountingReceipt, type Valuation } from './execution/contracts'
+import { OrderStatus, ReconciliationStatus, type AccountingReceipt, type Valuation } from './execution/contracts'
 import {
   BrokerEventStore,
   AuthorityRestrictionStore,
@@ -48,8 +48,8 @@ import {
 import type { BrokerSnapshot, ReconciliationWriteResult } from './db/reconciliation'
 import { WriterFence, type WriterFenceService } from './execution/writer-fence'
 import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
-import { decideContainment } from './simulation-reconciliation/broker-containment'
+import { reconciledStateHash } from './reconciliation/broker-model'
+import { decideContainment } from './reconciliation/broker-containment'
 import {
   decideFillPage,
   decideOrderPage,
@@ -57,10 +57,10 @@ import {
   makeFeePageReader,
   readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
-} from './simulation-reconciliation/broker-history'
-import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
-import { normalizeTimestamp } from './simulation-reconciliation/broker-reconciler-model'
-import { reconciliationObservationCut } from './simulation-reconciliation/broker-reconciler-program'
+} from './reconciliation/broker-history'
+import { decideAccountBaseline } from './reconciliation/broker-normalization'
+import { normalizeTimestamp } from './reconciliation/broker-reconciler-model'
+import { reconciliationObservationCut } from './reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -416,6 +416,32 @@ describe('reconciliation pure decisions', () => {
     )
   })
 
+  test('a hidden predecessor consumes a page slot and the older fill history is retained', () => {
+    const prior = order(1)
+    const successor = { ...order(5), replaces: prior.brokerOrderId }
+    const newest = { ...order(4), orderClass: OrderClass.Bracket, legs: [order(6), successor] }
+    const middle = order(3)
+    const deferred = order(2)
+    const older = order(0)
+    const page = { value: [newest, middle, deferred], evidence: evidence('replaced-stop-page') }
+    const next = Result.getOrThrow(decideOrderPage(firstOrderPage, 6, page))
+    expect(next._tag).toBe('Continue')
+    if (next._tag !== 'Continue') return
+    expect(next.state.cursor).toBe(middle.submittedAt)
+    expect(next.state.rows.map((r) => r.value)).toEqual([newest, middle])
+    const tail = Result.getOrThrow(
+      decideOrderPage(next.state, 6, { value: [deferred, older], evidence: evidence('older-fills') }),
+    )
+    expect(tail._tag).toBe('Complete')
+    if (tail._tag === 'Complete') expect(tail.read.rows.map((r) => r.value)).toEqual([newest, middle, deferred, older])
+    expect(decideOrderPage(firstOrderPage, 7, page)).toMatchObject({ _tag: 'Success', success: { _tag: 'Complete' } })
+    // An explicit predecessor counts only once. The same boundary must work when its row is already present.
+    expect(decideOrderPage(firstOrderPage, 7, { ...page, value: [...page.value, prior] })).toMatchObject({
+      _tag: 'Success',
+      success: { _tag: 'Complete' },
+    })
+  })
+
   test('nested bracket children consume the page limit without ending older order history', () => {
     const state = firstOrderPage
     const newest: BrokerOrder = {
@@ -678,7 +704,7 @@ describe('reconciliation pure decisions', () => {
           fillMismatch: {
             activityRelation: scenario.activityRelation,
             orderRole: scenario.orderRole,
-            orderStatus: BrokerOrderStatus.Filled,
+            orderStatus: OrderStatus.Filled,
           },
         },
       },
@@ -1816,9 +1842,15 @@ describe('execution reconciliation loop', () => {
   })
 
   test('reads complete fill history beyond ten thousand rows', async () => {
-    const fills = Array.from({ length: 10_001 }, (_, index) => fill(index))
+    const orders = Array.from({ length: 10_001 }, (_, i) => ({
+      ...order(i),
+      submittedAt: utcInstantFromEpochMillis(i - 10_001),
+    }))
+    const fills = orders.map((row, index) => fill(index, row))
     const read: BrokerReadShape = {
       ...emptyRead(),
+      orders: (query = {}) =>
+        Effect.succeed({ value: descendingOrderPage(orders, query.until, query.limit), evidence: evidence('orders') }),
       fillActivities: (query = {}) => {
         const offset =
           query.pageToken === undefined ? 0 : fills.findIndex((row) => row.activityId === query.pageToken) + 1

@@ -16,7 +16,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: mcp
-          image: nvcr.io/nvidia/auto-ontology-mcp:1.3.0@sha256:c0b46acbf957d1210341a3984ca7941f5a7b292aee8fefd16c6305cc34f9fdf0
+          image: nvcr.io/nvidia/auto-ontology-mcp:1.4.0@sha256:d665a9cb048583b99983584d1aa4c7a2260b09d72669bb254c47ef2123c6ccaa
           # Remove once the image includes https://github.com/NVIDIA/auto-ontology/pull/648.
           args:
             - /opt/venv/bin/python

@@ -1,11 +1,10 @@
 import { Result, Schema } from 'effect'
 
-import { compositeChartQuestionPolicy } from './chart-questions'
-import { hasBoxChartProtocol, isJevProtocolV47 } from './protocol-features'
+import { chartPolicyFor } from './chart-questions'
+import { hasBoxChartProtocol } from './protocol-features'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { strictParseOptions } from '../schemas'
-import { stagedChartQuestionPolicy } from './staged-chart-questions'
+import { Sha256Schema, strictParseOptions } from '../schemas'
 import { stagedChartQuestionPolicy as retainedJevChartPolicy } from './retained-jev-staged-chart-questions'
 import { JevContractError } from './contract'
 import { EntryAblationSelection } from './entry-inference-input'
@@ -20,19 +19,15 @@ const observedChartPolicy = retainedObservedChartStages.stagedChartQuestionPolic
 const filteredChartPolicy = retainedFilteredChartStages.stagedChartQuestionPolicy
 const candidateChartPolicy = retainedCandidateChartStages.stagedChartQuestionPolicy
 
-const boxAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(stagedChartQuestionPolicy))
-const compositeAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(compositeChartQuestionPolicy))
 export const retainedJevAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(retainedJevChartPolicy))
 export const entryAblationBehaviorHash = sha256('bayn.chart-entry-ablation.behavior.v1')
 
 export const historicalAblationQuestionPolicyHash = (protocol: JevProtocolMaterial) =>
   canonicalHashV1Result(
     usesJevOnlyInference(protocol)
-      ? isJevProtocolV47(protocol)
-        ? compositeChartQuestionPolicy
-        : hasBoxChartProtocol(protocol)
-          ? stagedChartQuestionPolicy
-          : retainedJevChartPolicy
+      ? hasBoxChartProtocol(protocol)
+        ? chartPolicyFor(protocol)
+        : retainedJevChartPolicy
       : protocol.schemaVersion === 'bayn.jev.protocol.v36' || protocol.schemaVersion === 'bayn.jev.protocol.v35'
         ? observedChartPolicy
         : protocol.schemaVersion === 'bayn.jev.protocol.v33' || protocol.schemaVersion === 'bayn.jev.protocol.v34'
@@ -44,13 +39,12 @@ export const EntryAblationPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.entry-ablation-policy.v1'),
   sharedProtocol: JevProtocolSchema,
   selectionPolicy: Schema.Enum(EntryAblationSelection),
-  questionPolicyHash: Schema.Literals([boxAblationQuestionPolicyHash, compositeAblationQuestionPolicyHash]),
+  questionPolicyHash: Sha256Schema,
   jevStage: Schema.Literal('OMITTED_BY_POLICY'),
 }).check(
   Schema.makeFilter(
     (policy) =>
-      policy.questionPolicyHash ===
-      (isJevProtocolV47(policy.sharedProtocol) ? compositeAblationQuestionPolicyHash : boxAblationQuestionPolicyHash),
+      Result.getOrUndefined(historicalAblationQuestionPolicyHash(policy.sharedProtocol)) === policy.questionPolicyHash,
   ),
 )
 export type EntryAblationPolicy = typeof EntryAblationPolicySchema.Type

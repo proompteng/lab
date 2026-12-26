@@ -360,9 +360,6 @@ export const computeCanonicalInputDigest = (input: unknown): string =>
 
 export const computeSha256Hex = (body: Uint8Array | string): string => createHash('sha256').update(body).digest('hex')
 
-export const formatReplayIdentity = (identity: Pick<LogicalOperationIdentity, 'agentRunUid' | 'operationId'>): string =>
-  `${identity.agentRunUid}:${identity.operationId}`
-
 export const validateWriterFence = (fence: DurableWriterFence): DurableWriterFence => {
   const agentRunUid = fence.agentRunUid.trim()
   const workspaceUid = fence.workspaceUid.trim()
@@ -392,7 +389,11 @@ export const resolveDurableWriterFenceFromEnv = (
     env.AGENTS_DURABLE_WORKSPACE_UID?.trim() ||
     env.AGENTS_WORKSPACE_UID?.trim() ||
     ''
-  const rawGen = env.AGENT_RUN_ATTEMPT_GENERATION?.trim() || env.AGENTS_ATTEMPT_GENERATION?.trim() || '1'
+  const rawGen =
+    env.AGENTS_DURABLE_ATTEMPT_GENERATION?.trim() ||
+    env.AGENT_RUN_ATTEMPT_GENERATION?.trim() ||
+    env.AGENTS_ATTEMPT_GENERATION?.trim() ||
+    '1'
   const attemptGeneration = /^\d+$/.test(rawGen) ? Number(rawGen) : Number.NaN
   return validateWriterFence({ agentRunUid, workspaceUid, attemptGeneration })
 }
@@ -567,9 +568,11 @@ const hasNativeBlockingState = (nativeState: NativeSessionInspection): SessionRe
     )
   }
   if (nativeState.unresolvedToolCallIds.length > 0) {
+    const sample = nativeState.unresolvedToolCallIds.slice(0, 5).join(', ')
+    const suffix = nativeState.unresolvedToolCallIds.length > 5 ? ', ...' : ''
     return refuse(
       'unresolved_tool_calls',
-      `Native ${nativeState.provider} session has ${nativeState.unresolvedToolCallIds.length} unresolved tool call(s); refusing to repeat unknown writes`,
+      `Native ${nativeState.provider} session has ${nativeState.unresolvedToolCallIds.length} unresolved tool call(s) (${sample}${suffix}); refusing to repeat unknown writes`,
     )
   }
   if (nativeState.threadStatus === 'active' || nativeState.lastTurn?.status === 'in_progress') {
@@ -590,6 +593,7 @@ export const evaluateSessionRecovery = ({
   nativeState,
   resultBodyVerified = false,
   canReadAuthoritativeTurnResult = false,
+  inProcessPendingDirectiveIds = [],
 }: {
   readonly capabilities: ProviderRecoveryCapabilities
   readonly fence: DurableWriterFence
@@ -599,6 +603,7 @@ export const evaluateSessionRecovery = ({
   readonly nativeState: NativeSessionInspection | null
   readonly resultBodyVerified?: boolean
   readonly canReadAuthoritativeTurnResult?: boolean
+  readonly inProcessPendingDirectiveIds?: readonly string[]
 }): SessionRecoveryDecision => {
   validateWriterFence(fence)
   if (!operation.operationId.trim() || !SHA256_HEX_RE.test(operation.inputDigest)) {
@@ -677,10 +682,15 @@ export const evaluateSessionRecovery = ({
   }
 
   // 3. Protect unconfirmed steering deliveries across replacement.
-  if (checkpoint.steering.unconfirmedDeliveredIds.length > 0) {
+  const inProcessPendingIds = new Set(inProcessPendingDirectiveIds)
+  const unresolvedUnconfirmedDeliveries =
+    checkpoint.fence.attemptGeneration === fence.attemptGeneration
+      ? checkpoint.steering.unconfirmedDeliveredIds.filter((id) => !inProcessPendingIds.has(id))
+      : checkpoint.steering.unconfirmedDeliveredIds
+  if (unresolvedUnconfirmedDeliveries.length > 0) {
     return refuse(
       'unconfirmed_steering_delivery',
-      `Checkpoint retains ${checkpoint.steering.unconfirmedDeliveredIds.length} unconfirmed steering delivery(ies) from a previous attempt`,
+      `Checkpoint retains ${unresolvedUnconfirmedDeliveries.length} unconfirmed steering delivery(ies) from a previous attempt`,
     )
   }
 

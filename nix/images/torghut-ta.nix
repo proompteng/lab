@@ -81,15 +81,15 @@ let
   flinkBaseBySystem = {
     x86_64-linux = {
       arch = "amd64";
-      imageDigest = "sha256:dbbc4a0745fbcbf87a3d0d772f50127920e3220779ce2b9ae0179e6ee7a44cca";
-      hash = "sha256-J/lYUAuLFoHz3fbW6rAvqLJ3uvoiYxvf6d0XEdMSmCA=";
-      finalImageTag = "2.2.1-scala_2.12-java21-amd64";
+      imageDigest = "sha256:eec79d6d215dfb19e6dd1ed1da637ef3a34c5103db05310c8c3f437875c0d21a";
+      hash = "sha256-jfiQ9ijV52YYTPMCGJQ9rMgj3nMKaeOdgNn/FpeZHEw=";
+      finalImageTag = "2.3.1-scala_2.12-java21-amd64";
     };
     aarch64-linux = {
       arch = "arm64";
-      imageDigest = "sha256:ff1d667c4c13912fe89c3a5365e72c6faabe44d1a9cc9f41025989833b1c4d2c";
-      hash = "sha256-gGRPMhCWhDRPgRE6lrQoS9A7vdrMZPbkyw8eBDuJAVY=";
-      finalImageTag = "2.2.1-scala_2.12-java21-arm64";
+      imageDigest = "sha256:e3d9bc6fdd1b79eb20dcfc78496828f19a86ae2d399a1ce5521c3ab94f240c7b";
+      hash = "sha256-QURYSj3iONfQA3B1TwVYFLZPHSCZK6bWaChEkYRbT0c=";
+      finalImageTag = "2.3.1-scala_2.12-java21-arm64";
     };
   };
   flinkBaseSpec =
@@ -105,8 +105,8 @@ let
   };
 
   s3Plugin = pkgs.fetchurl {
-    url = "https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-hadoop/2.2.1/flink-s3-fs-hadoop-2.2.1.jar";
-    hash = "sha256-8af4ZH3j96wsRnf5uiIco+0y6VQfYZZ9pEXDaq3K+Sc=";
+    url = "https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-hadoop/2.3.1/flink-s3-fs-hadoop-2.3.1.jar";
+    hash = "sha256-cP278YV+E1cu5SOg6wQyjEElj8dklyxMktp+MuKLx2U=";
   };
 
   appLayer = pkgs.stdenvNoCC.mkDerivation {
@@ -130,7 +130,7 @@ let
       mkdir -p "$out/opt/flink/usrlib" "$out/opt/flink/lib" "$out/opt/flink/plugins/s3-fs-hadoop"
       cp ${appJar}/app.jar "$out/opt/flink/usrlib/app.jar"
       cp ${appJar}/dorvud-glitchtip.jar "$out/opt/flink/lib/dorvud-glitchtip.jar"
-      cp ${s3Plugin} "$out/opt/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-2.2.1.jar"
+      cp ${s3Plugin} "$out/opt/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-2.3.1.jar"
 
       runHook postInstall
     '';

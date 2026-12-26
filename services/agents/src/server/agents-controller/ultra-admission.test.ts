@@ -284,7 +284,7 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
     }
   })
 
-  it('enforces Stage 0 read-only Ultra session mounts and owner/controller ownership and denies writable or unowned workloads', () => {
+  it('allows arbitrary-named and Swarm Ultra Jobs and Pods with read-only session mount without requiring an Ofz launch receipt, and denies unverified or writable workloads', () => {
     const validJob = (name: string, runName: string) => ({
       metadata: {
         name,
@@ -322,20 +322,28 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
 
     expect(
       evaluateValidations(
-        validJob('agy-ultra-run-1', 'agy-ultra-run-1'),
+        validJob('custom-research-job-1', 'custom-research-run'),
+        'jobs',
+        'system:serviceaccount:agents:agents-sa',
+      ).every((entry) => entry.allowed),
+    ).toBe(true)
+    expect(
+      evaluateValidations(
+        validJob('swarm-alpha-worker-1', 'swarm-alpha-worker-1'),
         'jobs',
         'system:serviceaccount:agents:agents-sa',
       ).every((entry) => entry.allowed),
     ).toBe(true)
 
-    const nonPrefixedJob = validJob('swarm-alpha-worker-1', 'swarm-alpha-worker-1')
+    const missingOwner = validJob('swarm-alpha-worker-2', 'swarm-alpha-worker-2')
+    missingOwner.metadata.ownerReferences = [] as never
     expect(
-      evaluateValidations(nonPrefixedJob, 'jobs', 'system:serviceaccount:agents:agents-sa').some(
+      evaluateValidations(missingOwner, 'jobs', 'system:serviceaccount:agents:agents-sa').some(
         (entry) => !entry.allowed,
       ),
     ).toBe(true)
 
-    const writableMount = validJob('agy-ultra-rw', 'agy-ultra-rw')
+    const writableMount = validJob('custom-research-rw', 'custom-research-rw')
     writableMount.spec.template.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
     expect(
       evaluateValidations(writableMount, 'jobs', 'system:serviceaccount:agents:agents-sa').some(
@@ -345,9 +353,9 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
 
     const validPod = {
       metadata: {
-        name: 'agy-ultra-run-1-abcde',
+        name: 'swarm-alpha-worker-1-abcde',
         labels: {
-          'agents.proompteng.ai/agent-run': 'agy-ultra-run-1',
+          'agents.proompteng.ai/agent-run': 'swarm-alpha-worker-1',
           'agents.proompteng.ai/agent': 'agy-ultra',
           'agents.proompteng.ai/provider': 'agy-ultra',
         },
@@ -355,7 +363,7 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
           {
             apiVersion: 'batch/v1',
             kind: 'Job',
-            name: 'agy-ultra-run-1',
+            name: 'swarm-alpha-worker-1',
             uid: 'job-uid-1',
             controller: true,
           },
@@ -455,9 +463,9 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
     }))
   }
 
-  it('preserves Stage 0 static owner isolation and blocks unauthorized users and shared controller bypasses', () => {
+  it('enforces configuration isolation without naming-based auth or blanket Swarm exclusion', () => {
     const standaloneRun = {
-      metadata: { name: 'agy-ultra-research-run' },
+      metadata: { name: 'arbitrary-research-run' },
       spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
     }
     expect(
@@ -469,17 +477,8 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).every((entry) => entry.allowed),
     ).toBe(true)
 
-    expect(
-      evaluatePolicy('agents-agy-ultra-configuration', {
-        operation: 'CREATE',
-        resource: 'agentruns',
-        username: 'oidc:mallory',
-        object: standaloneRun,
-      }).some((entry) => !entry.allowed),
-    ).toBe(true)
-
     const workflowRun = {
-      metadata: { name: 'agy-ultra-workflow-run' },
+      metadata: { name: 'arbitrary-workflow-run' },
       spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'workflow' } },
     }
     expect(
@@ -491,30 +490,71 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).some((entry) => !entry.allowed),
     ).toBe(true)
 
-    // Controller cannot create Ultra runs in Stage 0 (even with forged Swarm metadata/lease).
+    // Custom workload.image overrides are rejected so Ultra runs stay pinned to the approved runner image.
+    const customImageRun = {
+      metadata: { name: 'arbitrary-custom-image-run' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        workload: { image: 'alpine:3.20' },
+      },
+    }
+    for (const caller of ['oidc:greg', 'admin', 'system:serviceaccount:agents:agents-sa']) {
+      expect(
+        evaluatePolicy('agents-agy-ultra-configuration', {
+          operation: 'CREATE',
+          resource: 'agentruns',
+          username: caller,
+          object: customImageRun,
+        }).some((entry) => !entry.allowed),
+      ).toBe(true)
+    }
+
+    // Controller (agents-sa) and cluster admin can create and delete standalone Ultra job runs.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'CREATE',
         resource: 'agentruns',
         username: 'system:serviceaccount:agents:agents-sa',
-        object: {
-          metadata: {
-            name: 'agy-ultra-forged',
-            annotations: { 'agents.proompteng.ai/provider-auth-lease': 'lease-1' },
-          },
-          spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
-        },
+        object: standaloneRun,
+      }).every((entry) => entry.allowed),
+    ).toBe(true)
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'CREATE',
+        resource: 'agentruns',
+        username: 'admin',
+        object: standaloneRun,
+      }).every((entry) => entry.allowed),
+    ).toBe(true)
+
+    // Other service accounts still cannot create Ultra runs or mutate Ultra configuration.
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'CREATE',
+        resource: 'agentruns',
+        username: 'system:serviceaccount:agents:other-sa',
+        object: standaloneRun,
+      }).some((entry) => !entry.allowed),
+    ).toBe(true)
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'UPDATE',
+        resource: 'agentproviders',
+        username: 'system:serviceaccount:agents:agents-sa',
+        oldObject: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
+        object: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
       }).some((entry) => !entry.allowed),
     ).toBe(true)
 
-    // Controller can delete terminal standalone runs, but not active standalone runs.
+    // Controller can delete standalone runs regardless of phase.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'DELETE',
         resource: 'agentruns',
         username: 'system:serviceaccount:agents:agents-sa',
         oldObject: { ...standaloneRun, status: { phase: 'Running' } },
-      }).some((entry) => !entry.allowed),
+      }).every((entry) => entry.allowed),
     ).toBe(true)
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
@@ -525,21 +565,35 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).every((entry) => entry.allowed),
     ).toBe(true)
 
-    // Spec immutability on UPDATE blocks controller mutating codex -> agy-ultra.
+    // Spec immutability on UPDATE blocks mutating codex -> agy-ultra or editing Ultra spec.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'UPDATE',
         resource: 'agentruns',
-        username: 'system:serviceaccount:agents:agents-sa',
+        username: 'oidc:greg',
         oldObject: {
-          metadata: { name: 'agy-ultra-swap' },
+          metadata: { name: 'codex-run' },
           spec: { agentRef: { name: 'codex-agent' }, runtime: { type: 'job' } },
         },
         object: {
-          metadata: { name: 'agy-ultra-swap' },
+          metadata: { name: 'codex-run' },
           spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
         },
       }).some((entry) => !entry.allowed),
+    ).toBe(true)
+
+    // Argo CD GitOps can configure AgentProvider/agy-ultra with mode: none or mode: ofz.
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'UPDATE',
+        resource: 'agentproviders',
+        username: 'system:serviceaccount:argocd:argocd-application-controller',
+        oldObject: {
+          metadata: { name: 'agy-ultra' },
+          spec: { authorization: { mode: 'ofz', account: 'personal-google-ai' } },
+        },
+        object: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
+      }).every((entry) => entry.allowed),
     ).toBe(true)
 
     // Unaffected providers (codex, anypi) remain unrestricted for agents-sa.
@@ -556,7 +610,7 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
     ).toBe(true)
   })
 
-  it('blocks non-owner interactive pod access and credential volume copies/snapshots including swarm and provider-admission pods', () => {
+  it('blocks service-account interactive pod access and credential volume copies/snapshots', () => {
     for (const target of [
       'agy-ultra-12345-abcde',
       'agents-a1b2c3d4-abcde',
@@ -573,22 +627,6 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
           username: 'system:serviceaccount:agents:agents-sa',
         }).some((entry) => !entry.allowed),
       ).toBe(true)
-      expect(
-        evaluatePolicy('agents-agy-ultra-pod-access', {
-          operation: 'CONNECT',
-          resource: 'pods/exec',
-          requestName: target,
-          username: 'oidc:mallory',
-        }).some((entry) => !entry.allowed),
-      ).toBe(true)
-      expect(
-        evaluatePolicy('agents-agy-ultra-pod-access', {
-          operation: 'CONNECT',
-          resource: 'pods/exec',
-          requestName: target,
-          username: 'oidc:greg',
-        }).every((entry) => entry.allowed),
-      ).toBe(true)
     }
 
     expect(
@@ -603,7 +641,7 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       evaluatePolicy('agents-agy-ultra-session-copy', {
         operation: 'CREATE',
         resource: 'volumesnapshots',
-        username: 'oidc:mallory',
+        username: 'system:serviceaccount:agents:agents-sa',
         object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
       }).some((entry) => !entry.allowed),
     ).toBe(true)

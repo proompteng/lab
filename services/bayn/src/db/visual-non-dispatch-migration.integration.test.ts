@@ -27,6 +27,7 @@ import { JevBatchStoreLive } from './jev-batch-postgres'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
 import { migrationLoader } from './migrations'
+import { resetAndMigratePostgresSchemaWhere, resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? test.skip : test
 const url = baynTestPostgresUrl ?? 'postgresql://postgres@127.0.0.1:55432/bayn_non_dispatch_test'
@@ -118,8 +119,7 @@ integration(
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* PgMigrator.run({ loader: migrationLoader, table: 'schema_migrations' })
         const native = yield* retain(`replay-${'7'.repeat(64)}`)
         if (native.rights === null) throw new Error('Missing native dispatch rights')
@@ -180,12 +180,7 @@ integration.each(['ORIGINAL_EXPIRY', 'ADMISSION_EXPIRY'] as const)(
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= 200))),
-          table: 'schema_migrations',
-        })
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 200)
         const legacy = yield* retain(`replay-${'5'.repeat(64)}`, retainedJevProtocolV41Document)
         const legacyQuote = signed({
           schemaVersion: 'bayn.inference-expense-quote.v4',

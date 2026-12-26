@@ -110,6 +110,14 @@ describe('Finder model', () => {
     expect(finderRenamePath('/workspace', 'new')).toBeNull()
   })
 
+  test('enforces the UTF-8 filename limit on creation and rename', () => {
+    const name = '🐉'.repeat(63) + 'abc'
+    expect(finderChildPath('/workspace', name)).toBe(`/workspace/${name}`)
+    expect(finderRenamePath('/workspace/old', name)).toBe(`/workspace/${name}`)
+    expect(finderChildPath('/workspace', name + 'd')).toBeNull()
+    expect(finderRenamePath('/workspace/old', name + 'd')).toBeNull()
+  })
+
   test('supports replacement, additive toggles, and stable contiguous ranges', () => {
     const entries = ['/workspace/a', '/workspace/b', '/workspace/c', '/workspace/d'].map((path) => ({ path }))
     const replaced = updateFinderSelection(new Set(['/workspace/a']), entries, '/workspace/c', '/workspace/a', {

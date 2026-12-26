@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
 
 import { Context, Effect, Layer } from 'effect'
+import { decodeJwt } from 'jose'
 
+import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
+import { findForbiddenDeploymentAuthorityParameters } from '../../deployment-mcp/scope'
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
 import { extractProviderSecretEnvNames } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
@@ -11,8 +14,12 @@ import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { isManagedExecutionEnabled } from '../durable-agent-run/managed'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
+import { deploymentBindings, verifyDeploymentIdentity } from '../mcp-deployment-identity'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
-import { parseProviderAuthorization } from '../provider-auth/contract'
+import { parseProviderAuthorization, parseProviderWorkloadIsolation } from '../provider-auth/contract'
+import { STEERING_AUDIENCE } from '../../steering/schema'
+import { SteeringError } from '../../steering/store'
+import { createSteeringAuthenticator, rejectRunnerOperator, steeringBearer } from './steering-auth'
 import {
   extractAllowedImplementationSourceProviders,
   extractAllowedServiceAccounts,
@@ -35,6 +42,7 @@ import {
   AgentRunPolicyDeniedError,
   type AgentRunSubmitError,
   type AgentRunSubmitSuccess,
+  AgentRunUnauthorizedError,
   describeAgentRunSubmitError,
   toErrorMessage,
 } from './agent-run-errors'
@@ -104,6 +112,10 @@ type AgentRunPolicyServiceDefinition = {
     checks: PolicyChecks,
     kube: KubernetesClient,
   ) => Effect.Effect<void, AgentRunPolicyDeniedError>
+  readonly authorizeWorkloadIsolatedSubmission: (
+    request: Request,
+    input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+  ) => Effect.Effect<void, AgentRunUnauthorizedError | AgentRunForbiddenError>
 }
 
 type AgentRunAuditContextServiceDefinition = {
@@ -824,6 +836,61 @@ const kubeEffect = <A>(
     catch: (cause) => new AgentRunKubeError({ operation, resource, namespace, cause }),
   })
 
+let sharedSubmissionAuthenticator: ReturnType<typeof createSteeringAuthenticator> | undefined
+
+export const authorizeWorkloadIsolatedSubmissionRequest = async (
+  request: Request,
+  input: {
+    namespace: string
+    providerName: string
+    kube: Pick<KubernetesClient, 'get'>
+    authenticator?: Pick<ReturnType<typeof createSteeringAuthenticator>, 'review' | 'checkResource'>
+  },
+) => {
+  const token = steeringBearer(request)
+  const authenticator = input.authenticator ?? (sharedSubmissionAuthenticator ??= createSteeringAuthenticator())
+  const audience = process.env.AGENTS_SUBMISSION_AUDIENCE?.trim()
+  const bindings = deploymentBindings(process.env.MCP_DEPLOYMENT_BINDINGS)
+  // The unverified subject selects an audience only. TokenReview authenticates the bound Pod.
+  let projected = false
+  if (audience && bindings.size && token.split('.').length === 3) {
+    try {
+      projected = bindings.has(decodeJwt(token).sub ?? '')
+    } catch {
+      throw new SteeringError(401, 'Invalid submission bearer token')
+    }
+  }
+  const review = await authenticator.review(token, projected ? audience : undefined)
+  if (!review.authenticated || !review.username || review.error) {
+    throw new SteeringError(401, `Valid Kubernetes bearer token required to submit provider ${input.providerName}`)
+  }
+  if (review.audiences.includes(STEERING_AUDIENCE)) {
+    throw new SteeringError(403, `Runner tokens cannot submit workload-isolated provider ${input.providerName}`)
+  }
+  await rejectRunnerOperator(review, input.kube)
+  if (projected && audience) {
+    const caller = await verifyDeploymentIdentity(bindings, review, audience, input.kube)
+    if (caller.namespace !== input.namespace) throw new SteeringError(403, 'Submission outside deployment namespace')
+  } else if (review.username.startsWith('system:')) {
+    throw new SteeringError(
+      403,
+      `Service accounts cannot submit workload-isolated provider ${input.providerName} via /v1/agent-runs`,
+    )
+  }
+  const allowed = await authenticator.checkResource(review, {
+    namespace: input.namespace,
+    verb: 'create',
+    group: 'agents.proompteng.ai',
+    resource: 'agentruns',
+  })
+  if (!allowed) {
+    throw new SteeringError(
+      403,
+      `Kubernetes RBAC denied AgentRun creation for workload-isolated provider ${input.providerName} in namespace ${input.namespace}`,
+    )
+  }
+}
+
 const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
   Layer.mergeAll(
     Layer.succeed(AgentRunStoreService, makeAgentRunStoreService(deps.storeFactory)),
@@ -873,6 +940,22 @@ const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
               subject: checks.subject ?? { kind: 'AgentRun', name: 'unknown', namespace },
               cause,
             }),
+        }),
+      authorizeWorkloadIsolatedSubmission: (request, input) =>
+        Effect.tryPromise({
+          try: () =>
+            (deps.authorizeWorkloadIsolatedSubmission ?? authorizeWorkloadIsolatedSubmissionRequest)(request, input),
+          catch: (cause) => {
+            if (cause instanceof SteeringError && cause.status === 401) {
+              return new AgentRunUnauthorizedError({ message: cause.message })
+            }
+            return new AgentRunForbiddenError({
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `authentication and Kubernetes RBAC authorization required for provider ${input.providerName}`,
+            })
+          },
         }),
     }),
     Layer.succeed(AgentRunAuditContextService, {
@@ -1009,6 +1092,27 @@ const submitAgentRunWithServicesEffect = (
           cause,
         }),
     })
+    if (parsed.metadata?.annotations?.[DEPLOYMENT_SCOPE_ANNOTATION] !== undefined) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message:
+            'deployment-scoped AgentRuns require direct authenticated owner submission; shared control-plane API submission is denied',
+        }),
+      )
+    }
+    const forbiddenDeploymentParams = [
+      ...findForbiddenDeploymentAuthorityParameters({ spec: { parameters: parsed.parameters ?? {} } }),
+      ...(parsed.workflow?.steps ?? []).flatMap((step) =>
+        findForbiddenDeploymentAuthorityParameters({ spec: { parameters: step.parameters ?? {} } }),
+      ),
+    ]
+    if (forbiddenDeploymentParams.length > 0) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message: `AgentRun parameters may not grant or expand deployment authority (${[...new Set(forbiddenDeploymentParams)].sort().join(', ')})`,
+        }),
+      )
+    }
     const dryRun = yield* Effect.try({
       try: () => parseDryRunQuery(request),
       catch: (cause) =>
@@ -1135,6 +1239,37 @@ const submitAgentRunWithServicesEffect = (
                   message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
                 }),
               )
+            }
+            let providerIsolation = null
+            try {
+              providerIsolation = parseProviderWorkloadIsolation(provider, parsed.namespace)
+            } catch (error) {
+              return yield* Effect.fail(
+                new AgentRunForbiddenError({
+                  message: error instanceof Error ? error.message : 'invalid provider workload isolation policy',
+                }),
+              )
+            }
+            if (providerIsolation) {
+              if (parsed.runtime.type !== 'job') {
+                return yield* Effect.fail(
+                  new AgentRunForbiddenError({
+                    message: `provider ${providerIsolation.providerName} requires the job runtime`,
+                  }),
+                )
+              }
+              if (asString(parsed.workload?.image)?.trim()) {
+                return yield* Effect.fail(
+                  new AgentRunForbiddenError({
+                    message: `provider ${providerIsolation.providerName} requires the pinned runner image and rejects workload.image overrides`,
+                  }),
+                )
+              }
+              yield* policies.authorizeWorkloadIsolatedSubmission(request, {
+                namespace: parsed.namespace,
+                providerName: providerIsolation.providerName,
+                kube,
+              })
             }
           }
           const allowedServiceAccounts = extractAllowedServiceAccounts(agentSpec)
