@@ -7,7 +7,7 @@ import { MarketCalendarObservationSchema } from '@/src/broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
 import { retryableOperationalError } from '@/src/errors'
-import { OrderSide, OrderStatus, type Position } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, TerminalOutcome, type Position } from '@/src/execution/contracts'
 import {
   candidateJevProtocolV51Document,
   candidateJevProtocolV52Document,
@@ -511,6 +511,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         }
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
+          statement.includes('FROM intents') ||
           statement.startsWith('WITH movements') ||
           statement.includes('FROM account_snapshots') ||
           statement.includes('FROM reconciliations') ||
@@ -1359,6 +1360,64 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
   const md = renderAuditMarkdown(report)
   expect(md).toContain('P2 single-leg shadow')
   expect(md).toContain('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY')
+})
+
+test('attaches intents.terminal_outcome onto unsubmitted entries bounded by session endAt', async () => {
+  const account = 'paper-fixture'
+  const document = await Effect.runPromise(
+    makePersistenceDocumentFixture(account, 1, false, candidateJevProtocolV58Document),
+  )
+  const target = document.strategyDecision
+  if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
+  const date = target.sessionDate
+  const endAt = new Date(`${date}T23:00:00.000Z`)
+  const intentId = document.orderedIntentIds[0]!
+  const ref = {
+    source: 'entry',
+    key: document.bindings.cycleId,
+    cycle_id: document.bindings.cycleId,
+    decision_hash: document.contentHash,
+    created_at: new Date(document.createdAt),
+  }
+  const seenIntentQuery: Array<{
+    readonly hasEndAtBound: boolean
+    readonly accountId: unknown
+    readonly ids: unknown
+    readonly endAt: unknown
+  }> = []
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const query = parts.join('?').trimStart()
+        if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (query.startsWith('WITH bounds'))
+          return Effect.succeed([{ startAt: new Date(`${date}T04:00:00.000Z`), endAt }])
+        if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
+        if (query.includes('AS document_json'))
+          return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+        if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (query.includes('FROM intents')) {
+          seenIntentQuery.push({
+            hasEndAtBound: query.includes('updated_at<'),
+            accountId: values[0],
+            ids: values[1],
+            endAt: values[2],
+          })
+          return Effect.succeed([{ id: intentId, terminalOutcome: TerminalOutcome.Expired }])
+        }
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const evidence = Result.getOrThrow(decodeAuditInput(input))
+  expect(seenIntentQuery).toEqual([{ hasEndAtBound: true, accountId: account, ids: [intentId], endAt }])
+  expect(evidence.sessions[0]?.orders).toEqual([])
+  expect(evidence.sessions[0]?.entries[0]).toMatchObject({
+    id: intentId,
+    intentTerminalOutcome: TerminalOutcome.Expired,
+  })
 })
 
 test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-window reversal and admitted entries', async () => {

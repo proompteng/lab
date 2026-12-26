@@ -3,7 +3,7 @@ import { Data, Effect, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
@@ -1597,6 +1597,29 @@ const readSession = (
       ORDER BY o.content_hash
     `.pipe(readBrokerKeys)
 
+    const entryIds = entries.map(({ id }) => id)
+    const intentOutcomes =
+      entryIds.length === 0
+        ? []
+        : yield* sql`
+      SELECT intent_id AS id, terminal_outcome AS "terminalOutcome"
+      FROM intents
+      WHERE account_id=${account} AND intent_id=ANY(${entryIds}::text[])
+        AND terminal_outcome IS NOT NULL AND updated_at<${endAt}
+    `.pipe(
+            read(
+              Schema.Struct({
+                id: Entry.fields.id,
+                terminalOutcome: Schema.NullOr(Schema.Enum(TerminalOutcome)),
+              }),
+            ),
+          )
+    const outcomeByIntentId = new Map(intentOutcomes.map((row) => [row.id, row.terminalOutcome]))
+    const attributedEntries = entries.map((entry) => {
+      const outcome = outcomeByIntentId.get(entry.id)
+      return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
+    })
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -1607,7 +1630,7 @@ const readSession = (
       openingPositions,
       positionMarks,
       reconciliation,
-      entries,
+      entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
       orders,

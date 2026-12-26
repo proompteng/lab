@@ -1,7 +1,20 @@
 import { Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
-import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import {
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TerminalOutcome,
+  type Fill as ContractFill,
+} from '@/src/execution/contracts'
+import { legacyFillSchemaVersion } from '@/src/execution/legacy-wire'
+import {
+  defaultSessionReentryPolicy,
+  defaultSessionReentryPolicyHash,
+  deriveSessionClosedRoundTrips,
+  evaluateSessionReentryGate,
+} from '@/src/jev/session-reentry-policy'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale, quantityToDecimal } from '@/src/quantity'
 import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
@@ -390,6 +403,19 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
                   ? EntrySkipReason.OrderCanceled
                   : undefined
           : undefined
+      const preSubmitIntentSkipReason: EntrySkipReason | undefined =
+        filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
+          ? entry.intentTerminalOutcome === TerminalOutcome.Expired
+            ? EntrySkipReason.WindowExpiry
+            : entry.intentTerminalOutcome === TerminalOutcome.Rejected
+              ? EntrySkipReason.BrokerRejected
+              : entry.intentTerminalOutcome === TerminalOutcome.Canceled
+                ? EntrySkipReason.OrderCanceled
+                : entry.intentTerminalOutcome === TerminalOutcome.Blocked
+                  ? EntrySkipReason.OtherUnfunded
+                  : undefined
+          : undefined
+      const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
       const firstOrder = orders[0]
       const firstFill = matched[0]
       const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
@@ -415,7 +441,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       }
       const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
       const includeSkipReason =
-        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || postSubmitSkipReason !== undefined
+        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
       const displaySlip = (reference: (fill: Fill) => string | null) => {
         const result = slippage(matched, reference)
         return result === null ? null : round(result)
@@ -429,7 +455,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         versusSignalBps: displaySlip(() => entry.signalMicros),
         versusReferenceBps: displaySlip(() => entry.referenceMicros),
         versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
-        ...(includeSkipReason && postSubmitSkipReason !== undefined ? { skipReason: postSubmitSkipReason } : {}),
+        ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
         ...(hasAnyLatency ? { latenciesMs } : {}),
       }
     })
@@ -852,11 +878,16 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         side: entry.side,
         xenonTag: entry.xenonTag ?? null,
         reason: entry.skipReason,
-        stage: 'POST_SUBMIT' as const,
+        stage: entry.orderIds.length === 0 ? ('PRE_SUBMIT' as const) : ('POST_SUBMIT' as const),
         plannedNotionalMicros,
         barCloseAt: entry.barCloseAt ?? null,
         decidedAt: entry.decidedAt ?? null,
-        detail: entry.collarMissed ? 'Outside-collar quote observed at submission' : null,
+        detail:
+          entry.orderIds.length === 0 && entry.intentTerminalOutcome != null
+            ? 'Intent terminated before broker order submission'
+            : entry.collarMissed
+              ? 'Outside-collar quote observed at submission'
+              : null,
       },
     ]
   })
@@ -1253,6 +1284,464 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     }
     const p2SingleLegShadow = buildP2SingleLegShadow()
 
+    const buildRealizedPairShadow = () => {
+      const v59Entries = entryReports.filter((e) => e.sleeve === 'JEV_V59')
+      if (v59Entries.length === 0) return undefined
+      const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
+      const toContractFill = (f: Fill): ContractFill => ({
+        schemaVersion: legacyFillSchemaVersion,
+        accountId: 'audit',
+        fillId: f.id,
+        brokerOrderId: f.orderId,
+        clientOrderId: f.orderId,
+        symbol: f.symbol,
+        side: f.side,
+        quantityAtoms: f.quantityAtoms,
+        priceAtoms: f.priceAtoms,
+        feeMicros: f.feeMicros,
+        occurredAt: f.at,
+      })
+      const toFeeInputs = (rows: readonly Fill[]) =>
+        rows.map((f) => ({
+          symbol: f.symbol,
+          side: (f.side === OrderSide.Buy ? 'buy' : 'sell') as 'buy' | 'sell',
+          quantityAtoms: BigInt(f.quantityAtoms),
+          notionalMicros: usdMicros(fillNotional(f)),
+        }))
+
+      const evaluatedV59Entries = v59Entries.length
+      const missingDecidedAtEntries = v59Entries.filter((e) => e.decidedAt === undefined).length
+      const unevaluatedP2Entries = v59Entries.filter((e) => e.p2SingleLegShadowSelected === undefined).length
+      const priorSessionCarryPositions = priorSessionCarry.length
+      const residualOpenPositions = positions.filter((p) => p.lastLedgerQuantity !== '0').length
+      const unattributedFills = fills.filter((f) => !ownerEntryByFill.has(f.id)).length
+      const nonCausalDecisionEntries = v59Entries.filter(
+        (e) =>
+          e.decidedAt !== undefined &&
+          fills.some((f) => entryFor(boundOrder(f))?.id === e.id && before(f.at, e.decidedAt!)),
+      ).length
+      const allContractFills = fills.map(toContractFill)
+      let roundTripDerivationFailed = Result.isFailure(
+        deriveSessionClosedRoundTrips({ fills: allContractFills, sessionDate: session.date }),
+      )
+
+      const p2PolicyHashes = [
+        ...new Set([
+          ...v59Entries.flatMap((e) =>
+            e.p2SingleLegShadowPolicyHash === undefined ? [] : [e.p2SingleLegShadowPolicyHash],
+          ),
+          ...rawJevEvals.flatMap((e) =>
+            e.p2SingleLegShadowPolicyHash === undefined ? [] : [e.p2SingleLegShadowPolicyHash],
+          ),
+        ]),
+      ]
+      const p2PolicyHash = p2PolicyHashes.length === 1 ? p2PolicyHashes[0]! : null
+      const reentryPolicyHash = defaultSessionReentryPolicyHash
+
+      const chronologicalV59 = v59Entries
+        .filter((e) => e.decidedAt !== undefined)
+        .toSorted((a, b) => compareIntradayInstants(a.decidedAt!, b.decidedAt!) || byKey(a.id, b.id))
+
+      const p2DroppedIds = new Set(v59Entries.filter((e) => e.p2SingleLegShadowSelected === false).map((e) => e.id))
+
+      const canDeriveTrips =
+        missingDecidedAtEntries === 0 &&
+        nonCausalDecisionEntries === 0 &&
+        priorSessionCarryPositions === 0 &&
+        !roundTripDerivationFailed
+
+      const reentryDroppedIds = new Set<string>()
+      const reentryRejectionByReason = new Map<string, number>()
+      let preventedReentryUnblockedEntries = 0
+      if (canDeriveTrips) {
+        for (const e of chronologicalV59) {
+          const retainedContractFills = fills
+            .filter((f) => {
+              const ownerId = ownerEntryByFill.get(f.id)?.id
+              return ownerId === undefined || !reentryDroppedIds.has(ownerId)
+            })
+            .map(toContractFill)
+          const chainedTrips = deriveSessionClosedRoundTrips({
+            fills: retainedContractFills,
+            sessionDate: session.date,
+            asOf: e.decidedAt!,
+          })
+          const actualTrips = deriveSessionClosedRoundTrips({
+            fills: allContractFills,
+            sessionDate: session.date,
+            asOf: e.decidedAt!,
+          })
+          if (Result.isFailure(chainedTrips) || Result.isFailure(actualTrips)) {
+            roundTripDerivationFailed = true
+            break
+          }
+          const side = e.side === OrderSide.Buy ? ('LONG' as const) : ('SHORT' as const)
+          const chainedDecision = evaluateSessionReentryGate({
+            symbol: e.symbol,
+            side,
+            evaluatedAt: e.decidedAt!,
+            closedRoundTrips: chainedTrips.success,
+            policy: defaultSessionReentryPolicy,
+          })
+          const actualDecision = evaluateSessionReentryGate({
+            symbol: e.symbol,
+            side,
+            evaluatedAt: e.decidedAt!,
+            closedRoundTrips: actualTrips.success,
+            policy: defaultSessionReentryPolicy,
+          })
+          if (chainedDecision.admitted !== actualDecision.admitted) preventedReentryUnblockedEntries += 1
+          if (!chainedDecision.admitted) {
+            reentryDroppedIds.add(e.id)
+            const reason = chainedDecision.reason ?? 'UNKNOWN'
+            reentryRejectionByReason.set(reason, (reentryRejectionByReason.get(reason) ?? 0) + 1)
+          }
+        }
+      }
+
+      const jointDroppedIds = new Set<string>()
+      const jointReentryDroppedIds = new Set<string>()
+      const overlapIds = new Set<string>()
+      if (canDeriveTrips && !roundTripDerivationFailed) {
+        for (const e of chronologicalV59) {
+          const droppedByP2 = e.p2SingleLegShadowSelected === false
+          const retainedContractFills = fills
+            .filter((f) => {
+              const ownerId = ownerEntryByFill.get(f.id)?.id
+              return ownerId === undefined || !jointDroppedIds.has(ownerId)
+            })
+            .map(toContractFill)
+          const chainedTrips = deriveSessionClosedRoundTrips({
+            fills: retainedContractFills,
+            sessionDate: session.date,
+            asOf: e.decidedAt!,
+          })
+          if (Result.isFailure(chainedTrips)) {
+            roundTripDerivationFailed = true
+            break
+          }
+          const decision = evaluateSessionReentryGate({
+            symbol: e.symbol,
+            side: e.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+            evaluatedAt: e.decidedAt!,
+            closedRoundTrips: chainedTrips.success,
+            policy: defaultSessionReentryPolicy,
+          })
+          const droppedByReentry = !decision.admitted
+          if (droppedByP2 && droppedByReentry) overlapIds.add(e.id)
+          if (droppedByReentry) jointReentryDroppedIds.add(e.id)
+          if (droppedByP2 || droppedByReentry) jointDroppedIds.add(e.id)
+        }
+      }
+
+      const reentryDroppedFilledP2Entries = chronologicalV59.filter(
+        (e) =>
+          !p2DroppedIds.has(e.id) &&
+          jointReentryDroppedIds.has(e.id) &&
+          isP2MidTag(e.xenonTag) &&
+          e.filledQuantityAtoms !== '0',
+      )
+      const reentryDroppedFilledP2Windows = reentryDroppedFilledP2Entries.flatMap((e) =>
+        e.barCloseAt === undefined ? [] : [e.barCloseAt],
+      )
+      const reentryDroppedP2MissingWindow = reentryDroppedFilledP2Entries.some((e) => e.barCloseAt === undefined)
+      const p2WindowMatches = (revisitBarCloseAt: string, droppedBarCloseAt: string): boolean => {
+        if (compareIntradayInstants(revisitBarCloseAt, droppedBarCloseAt) === 0) return true
+        const ageNanos = intradayAgeNanos(revisitBarCloseAt, droppedBarCloseAt)
+        return ageNanos >= 0n && ageNanos <= millisecondsAsNanos(2 * 60_000)
+      }
+      const p2ReentryWindowInteractionEntries =
+        reentryDroppedFilledP2Entries.length === 0
+          ? 0
+          : chronologicalV59.filter(
+              (e) =>
+                isP2MidTag(e.xenonTag) &&
+                e.p2SingleLegShadowSelected === false &&
+                e.p2SingleLegShadowRevisitedFilledWindow === true &&
+                (reentryDroppedP2MissingWindow ||
+                  e.barCloseAt === undefined ||
+                  reentryDroppedFilledP2Windows.some((windowAt) => p2WindowMatches(e.barCloseAt!, windowAt))),
+            ).length
+
+      const entryGrossById = new Map<string, bigint>()
+      if (all.realizedMicros !== null && unattributedFills === 0) {
+        for (const f of fills) {
+          if (!closedFillIds.has(f.id)) continue
+          const owner = ownerEntryByFill.get(f.id)
+          if (owner === undefined) continue
+          entryGrossById.set(owner.id, (entryGrossById.get(owner.id) ?? 0n) + BigInt(f.realizedMicros ?? '0'))
+        }
+      }
+      let dominantWinnerEntryId: string | null = null
+      let dominantWinnerSymbol: string | null = null
+      let dominantWinnerGross: bigint | null = null
+      for (const [entryId, gross] of [...entryGrossById.entries()].toSorted(([a], [b]) => byKey(a, b))) {
+        if (gross <= 0n) continue
+        if (dominantWinnerGross === null || gross > dominantWinnerGross) {
+          dominantWinnerEntryId = entryId
+          dominantWinnerSymbol = entryById.get(entryId)?.symbol ?? null
+          dominantWinnerGross = gross
+        }
+      }
+
+      const modeledSessionTotal = Result.isSuccess(modeledSessionFees) ? modeledSessionFees.success.totalMicros : null
+      const modeled2027Total = Result.isSuccess(modeled2027Fees) ? modeled2027Fees.success.totalMicros : null
+      const summarizeArm = (droppedIds: ReadonlySet<string>, armPreconditionsOk: boolean) => {
+        const dropped = v59Entries.filter((e) => droppedIds.has(e.id))
+        const retainedEntries = v59Entries.length - dropped.length
+        const droppedFilled = dropped.filter((e) => e.filledQuantityAtoms !== '0')
+        const droppedUnfilledEntries = dropped.length - droppedFilled.length
+        const droppedSymbols = [...new Set(dropped.map((e) => e.symbol))].toSorted(byKey)
+        const droppedFilledIdSet = new Set(droppedFilled.map((e) => e.id))
+        const unattributedDroppedFilledEntries = droppedFilled.filter((e) => {
+          const entryFills = fills.filter((f) => entryFor(boundOrder(f))?.id === e.id)
+          return (
+            entryFills.length === 0 ||
+            entryFills.some((f) => ownerEntryByFill.get(f.id)?.id !== e.id || !closedFillIds.has(f.id))
+          )
+        }).length
+        const droppedFills = fills.filter((f) => {
+          const owner = ownerEntryByFill.get(f.id)
+          return owner !== undefined && droppedFilledIdSet.has(owner.id)
+        })
+        const retainedFills = fills.filter((f) => {
+          const owner = ownerEntryByFill.get(f.id)
+          return owner === undefined || !droppedFilledIdSet.has(owner.id)
+        })
+        const canCompute =
+          armPreconditionsOk &&
+          session.missingFillEvents === 0 &&
+          session.unverifiedDecisions === 0 &&
+          all.realizedMicros !== null &&
+          unattributedDroppedFilledEntries === 0 &&
+          droppedFills.every((f) => f.realizedMicros !== null && closedFillIds.has(f.id))
+        if (!canCompute) {
+          return {
+            computable: false,
+            retainedEntries,
+            droppedEntries: dropped.length,
+            droppedFilledEntries: droppedFilled.length,
+            droppedUnfilledEntries,
+            unattributedDroppedFilledEntries,
+            droppedSymbols,
+            droppedActualGrossRealizedMicros: null,
+            avoidedLossGrossMicros: null,
+            foregoneGainGrossMicros: null,
+            counterfactualGrossRealizedMicros: null,
+            counterfactualGrossDeltaMicros: null,
+            directFeesSavedMicros: null,
+            counterfactualModeledSessionFeesMicros: null,
+            modeledSessionFeesSavedMicros: null,
+            counterfactualModeled2027FeesMicros: null,
+            modeled2027FeesSavedMicros: null,
+            counterfactualNetHoldingPostedFeesMicros: null,
+            counterfactualNetAfterModeledSessionFeesMicros: null,
+            counterfactualNetAfterModeled2027FeesMicros: null,
+            counterfactualGrossExcludingDominantWinnerMicros: null,
+            counterfactualGrossExcludingTopSymbolMicros: null,
+          }
+        }
+        const actualGross = BigInt(all.realizedMicros!)
+        const droppedGrossByEntry = new Map<string, bigint>()
+        for (const f of droppedFills) {
+          const ownerId = ownerEntryByFill.get(f.id)!.id
+          droppedGrossByEntry.set(ownerId, (droppedGrossByEntry.get(ownerId) ?? 0n) + BigInt(f.realizedMicros ?? '0'))
+        }
+        let droppedGross = 0n
+        let avoidedLossGross = 0n
+        let foregoneGainGross = 0n
+        for (const entryGross of droppedGrossByEntry.values()) {
+          droppedGross += entryGross
+          if (entryGross < 0n) avoidedLossGross += -entryGross
+          else if (entryGross > 0n) foregoneGainGross += entryGross
+        }
+        const counterfactualGross = actualGross - droppedGross
+        const directFeesSaved = add(droppedFills.map((f) => BigInt(f.feeMicros)))
+        const retainedDirectFees = add(retainedFills.map((f) => BigInt(f.feeMicros)))
+        const retainedFeeInputs = toFeeInputs(retainedFills)
+        const retainedModSessionRes = calculateSessionFees(
+          retainedFeeInputs,
+          intradayExecutionModel,
+          1_000_000n,
+          cryptoMaximumTakerFeeBps,
+          session.date,
+        )
+        const retainedMod2027Res = calculateSessionFees(
+          retainedFeeInputs,
+          intradayExecutionModel,
+          1_000_000n,
+          cryptoMaximumTakerFeeBps,
+          '2027-01-04',
+        )
+        const retainedModSession = Result.isSuccess(retainedModSessionRes)
+          ? retainedModSessionRes.success.totalMicros
+          : null
+        const retainedMod2027 = Result.isSuccess(retainedMod2027Res) ? retainedMod2027Res.success.totalMicros : null
+        const netHoldingPosted =
+          settledFlat && session.pendingFees === 0
+            ? counterfactualGross - retainedDirectFees - BigInt(session.postedFeeDebitMicros)
+            : null
+        const grossExDomWinner =
+          unattributedFills === 0 && retainedFills.every((f) => f.realizedMicros !== null)
+            ? add(
+                retainedFills
+                  .filter(
+                    (f) => dominantWinnerEntryId === null || ownerEntryByFill.get(f.id)?.id !== dominantWinnerEntryId,
+                  )
+                  .map((f) => BigInt(f.realizedMicros ?? '0')),
+              )
+            : null
+        const grossExTopSymbol =
+          concentration.topSymbol !== null && retainedFills.every((f) => f.realizedMicros !== null)
+            ? add(
+                retainedFills
+                  .filter((f) => f.symbol !== concentration.topSymbol)
+                  .map((f) => BigInt(f.realizedMicros ?? '0')),
+              )
+            : null
+        return {
+          computable: true,
+          retainedEntries,
+          droppedEntries: dropped.length,
+          droppedFilledEntries: droppedFilled.length,
+          droppedUnfilledEntries,
+          unattributedDroppedFilledEntries,
+          droppedSymbols,
+          droppedActualGrossRealizedMicros: droppedGross.toString(),
+          avoidedLossGrossMicros: avoidedLossGross.toString(),
+          foregoneGainGrossMicros: foregoneGainGross.toString(),
+          counterfactualGrossRealizedMicros: counterfactualGross.toString(),
+          counterfactualGrossDeltaMicros: (-droppedGross).toString(),
+          directFeesSavedMicros: directFeesSaved.toString(),
+          counterfactualModeledSessionFeesMicros: retainedModSession?.toString() ?? null,
+          modeledSessionFeesSavedMicros:
+            modeledSessionTotal !== null && retainedModSession !== null
+              ? (modeledSessionTotal - retainedModSession).toString()
+              : null,
+          counterfactualModeled2027FeesMicros: retainedMod2027?.toString() ?? null,
+          modeled2027FeesSavedMicros:
+            modeled2027Total !== null && retainedMod2027 !== null
+              ? (modeled2027Total - retainedMod2027).toString()
+              : null,
+          counterfactualNetHoldingPostedFeesMicros: netHoldingPosted?.toString() ?? null,
+          counterfactualNetAfterModeledSessionFeesMicros:
+            retainedModSession !== null
+              ? (counterfactualGross - retainedDirectFees - retainedModSession).toString()
+              : null,
+          counterfactualNetAfterModeled2027FeesMicros:
+            retainedMod2027 !== null ? (counterfactualGross - retainedDirectFees - retainedMod2027).toString() : null,
+          counterfactualGrossExcludingDominantWinnerMicros: grossExDomWinner?.toString() ?? null,
+          counterfactualGrossExcludingTopSymbolMicros: grossExTopSymbol?.toString() ?? null,
+        }
+      }
+
+      const p2PreconditionsOk = unevaluatedP2Entries === 0 && p2PolicyHash !== null
+      const reentryPreconditionsOk =
+        missingDecidedAtEntries === 0 &&
+        nonCausalDecisionEntries === 0 &&
+        priorSessionCarryPositions === 0 &&
+        !roundTripDerivationFailed &&
+        unattributedFills === 0
+      const jointPreconditionsOk =
+        p2PreconditionsOk && reentryPreconditionsOk && p2ReentryWindowInteractionEntries === 0
+
+      const p2Only = summarizeArm(p2DroppedIds, p2PreconditionsOk)
+      const reentryOnly = summarizeArm(reentryDroppedIds, reentryPreconditionsOk)
+      const joint = summarizeArm(jointDroppedIds, jointPreconditionsOk)
+
+      const overlapEntriesList = v59Entries.filter((e) => overlapIds.has(e.id))
+      const overlapFilledList = overlapEntriesList.filter((e) => e.filledQuantityAtoms !== '0')
+      const overlapFilledIds = new Set(overlapFilledList.map((e) => e.id))
+      const overlapFills = fills.filter((f) => {
+        const owner = ownerEntryByFill.get(f.id)
+        return owner !== undefined && overlapFilledIds.has(owner.id)
+      })
+      const canComputeOverlap =
+        p2Only.computable &&
+        reentryOnly.computable &&
+        overlapFills.every((f) => f.realizedMicros !== null && closedFillIds.has(f.id)) &&
+        overlapFilledList.every((e) => {
+          const entryFills = fills.filter((f) => entryFor(boundOrder(f))?.id === e.id)
+          return (
+            entryFills.length > 0 &&
+            entryFills.every((f) => ownerEntryByFill.get(f.id)?.id === e.id && closedFillIds.has(f.id))
+          )
+        })
+      const overlapGross = canComputeOverlap ? add(overlapFills.map((f) => BigInt(f.realizedMicros ?? '0'))) : null
+
+      const actualGrossBig = all.realizedMicros === null ? null : BigInt(all.realizedMicros)
+      const controlModeledSessionNet =
+        actualGrossBig !== null && modeledSessionTotal !== null
+          ? actualGrossBig - BigInt(all.directFeesMicros) - modeledSessionTotal
+          : null
+      const diffBig = (left: string | null, right: bigint | null) =>
+        left !== null && right !== null ? (BigInt(left) - right).toString() : null
+      const diffStrings = (left: string | null, right: string | null) =>
+        left !== null && right !== null ? (BigInt(left) - BigInt(right)).toString() : null
+
+      return {
+        basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' as const,
+        p2PolicyHash,
+        reentryPolicyHash,
+        evaluatedV59Entries,
+        missingDecidedAtEntries,
+        unevaluatedP2Entries,
+        nonCausalDecisionEntries,
+        priorSessionCarryPositions,
+        residualOpenPositions,
+        unattributedFills,
+        roundTripDerivationFailed,
+        preventedReentryUnblockedEntries,
+        p2ReentryWindowInteractionEntries,
+        reentryRejectionByReason: Object.fromEntries(
+          [...reentryRejectionByReason.entries()].toSorted(([a], [b]) => byKey(a, b)),
+        ),
+        dominantWinner: {
+          entryId: dominantWinnerEntryId,
+          symbol: dominantWinnerSymbol,
+          grossRealizedMicros: dominantWinnerGross?.toString() ?? null,
+        },
+        actualGrossRealizedMicros: all.realizedMicros,
+        controlModeledSessionNetMicros: controlModeledSessionNet?.toString() ?? null,
+        overlap: {
+          entries: overlapEntriesList.length,
+          filledEntries: overlapFilledList.length,
+          symbols: [...new Set(overlapEntriesList.map((e) => e.symbol))].toSorted(byKey),
+          actualGrossRealizedMicros: overlapGross?.toString() ?? null,
+        },
+        p2Only,
+        reentryOnly,
+        joint,
+        incrementalGrossDeltaMicros: {
+          p2OverControl: p2Only.counterfactualGrossDeltaMicros,
+          reentryOverControl: reentryOnly.counterfactualGrossDeltaMicros,
+          jointOverControl: joint.counterfactualGrossDeltaMicros,
+          jointOverP2: diffStrings(joint.counterfactualGrossRealizedMicros, p2Only.counterfactualGrossRealizedMicros),
+          jointOverReentry: diffStrings(
+            joint.counterfactualGrossRealizedMicros,
+            reentryOnly.counterfactualGrossRealizedMicros,
+          ),
+        },
+        incrementalModeledSessionNetDeltaMicros: {
+          p2OverControl: diffBig(p2Only.counterfactualNetAfterModeledSessionFeesMicros, controlModeledSessionNet),
+          reentryOverControl: diffBig(
+            reentryOnly.counterfactualNetAfterModeledSessionFeesMicros,
+            controlModeledSessionNet,
+          ),
+          jointOverControl: diffBig(joint.counterfactualNetAfterModeledSessionFeesMicros, controlModeledSessionNet),
+          jointOverP2: diffStrings(
+            joint.counterfactualNetAfterModeledSessionFeesMicros,
+            p2Only.counterfactualNetAfterModeledSessionFeesMicros,
+          ),
+          jointOverReentry: diffStrings(
+            joint.counterfactualNetAfterModeledSessionFeesMicros,
+            reentryOnly.counterfactualNetAfterModeledSessionFeesMicros,
+          ),
+        },
+      }
+    }
+    const realizedPairShadow = buildRealizedPairShadow()
+
     return {
       byPhase: {
         openingBasket: { ...summarizePhase('openingBasket'), unhedgedOpeningLegs },
@@ -1263,6 +1752,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       fees,
       jevFilter: buildJevFilter(),
       ...(p2SingleLegShadow === undefined ? {} : { p2SingleLegShadow }),
+      ...(realizedPairShadow === undefined ? {} : { realizedPairShadow }),
       cancellations: {
         submittedEntryOrders,
         filledEntryOrders,
