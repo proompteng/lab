@@ -3,7 +3,7 @@ import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import { insertJevEvaluationReceipts, insertJevEvaluationResolutions } from './jev-evaluation-postgres'
 import { InferenceWorkPayloadPaths, ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
+import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
 import type { Statement } from 'effect/sql'
 
 import { operationalError } from '../errors'
@@ -27,6 +27,8 @@ import {
   type JevBatchEvidence,
 } from '../jev/batch-evaluation'
 import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
+import { usesXenonJevSystemOneFilter } from '../jev/protocol-features'
+import { prewarmV59XenonChartBatch } from '../jev/v59-xenon-candidate-request'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest } from '../jev/evidence'
 import { jevInferenceWorkChannel } from '../jev/inference-work'
 import {
@@ -58,6 +60,16 @@ const StoredEvaluationRow = Schema.Struct({
 })
 const OneBatch = Schema.Tuple([Schema.Struct({ batch_id: Sha256Schema })])
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
+const InsertedBatchIds = Schema.Array(Schema.Struct({ batch_id: Sha256Schema }))
+const InsertedRequestIds = Schema.Array(Schema.Struct({ request_id: Sha256Schema }))
+const InsertedSnapshotIds = Schema.Array(Schema.Struct({ snapshot_id: Sha256Schema }))
+
+const hasAllInsertedRequestIds = (rows: unknown, expectedRequestIds: readonly string[]): boolean => {
+  const decoded = Schema.decodeUnknownResult(InsertedRequestIds, strictParseOptions)(rows)
+  if (Result.isFailure(decoded) || decoded.success.length !== expectedRequestIds.length) return false
+  const insertedIds = new Set(decoded.success.map((row) => row.request_id))
+  return insertedIds.size === expectedRequestIds.length && expectedRequestIds.every((id) => insertedIds.has(id))
+}
 const SettlementBatchIds = Schema.Array(
   Schema.Struct({
     batch_id: Sha256Schema,
@@ -202,21 +214,28 @@ export const makeJevBatchStore = Effect.gen(function* () {
         'bayn.jev.observed_at': plan.observedAt,
         'bayn.jev.expires_at': plan.expiresAt,
       })
-      const observations = yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ payload: Schema.Unknown })),
+      const [precheck] = yield* Schema.decodeUnknownEffect(
+        Schema.Tuple([
+          Schema.Struct({ observation_payload: Schema.NullOr(Schema.Unknown), batch_exists: Schema.Boolean }),
+        ]),
         strictParseOptions,
-      )(yield* sql`SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`)
-      const storedObservation = observations[0]
+      )(
+        yield* sql`SELECT
+          (SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}) AS observation_payload,
+          EXISTS (SELECT 1 FROM jev_batch_plans WHERE batch_id = ${plan.batchId}) AS batch_exists`,
+      )
       if (
-        storedObservation !== undefined &&
-        (yield* Effect.fromResult(canonicalHashV1Result(storedObservation.payload))) !== source.verified.contentHash
+        precheck.observation_payload !== null &&
+        (yield* Effect.fromResult(canonicalHashV1Result(precheck.observation_payload))) !== source.verified.contentHash
       )
         return yield* persistError('Jev batch observation bytes differ from their stored hash')
-      const existing = yield* read(plan.batchId)
-      if (existing !== null) {
-        yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'recorded')
-        lastAdmitted = batch
-        return { ...existing, dispatches: [] }
+      if (precheck.batch_exists) {
+        const existing = yield* read(plan.batchId)
+        if (existing !== null) {
+          yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'recorded')
+          lastAdmitted = batch
+          return { ...existing, dispatches: [] }
+        }
       }
       const checkWindow = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis
@@ -247,10 +266,18 @@ export const makeJevBatchStore = Effect.gen(function* () {
       const candidateRequests = plan.candidates.flatMap((candidate) =>
         candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
       )
-      if (candidateRequests.length > 0)
-        yield* prewarmNativeChartEvidenceBatch(candidateRequests.map((request) => request.request.chartSource))
+      if (candidateRequests.length > 0) {
+        const v59Inputs = []
+        const legacySources = []
+        for (const request of candidateRequests) {
+          if (usesXenonJevSystemOneFilter(request.request.protocol)) v59Inputs.push(request.request)
+          else legacySources.push(request.request.chartSource)
+        }
+        if (v59Inputs.length > 0) yield* prewarmV59XenonChartBatch(v59Inputs)
+        if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
+      }
       let committedObservationPgSha256: string | undefined
-      const dispatches = yield* sql.withTransaction(
+      const tx = yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
           const checkedAt = yield* checkWindow
@@ -273,7 +300,11 @@ export const makeJevBatchStore = Effect.gen(function* () {
             // With no inference claims to wait for, admission can commit the plan and
             // final result together. RETURNING keeps a racing retry from rewriting an
             // existing plan or result, including unfinished plans from older workers.
-            yield* sql`
+            const inserted = yield* Schema.decodeUnknownEffect(
+              InsertedBatchIds,
+              strictParseOptions,
+            )(
+              yield* sql`
           WITH admitted AS (
             INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
             VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})
@@ -282,10 +313,16 @@ export const makeJevBatchStore = Effect.gen(function* () {
           )
           INSERT INTO jev_batch_results (batch_id, result_hash, payload)
           SELECT admitted.batch_id, ${result.resultHash}, ${sql.json(result)} FROM admitted
-        `
+          RETURNING batch_id
+        `,
+            )
+            const wasInserted = inserted.length === 1 && inserted[0]?.batch_id === plan.batchId
+            if (inserted.length > 0 && !wasInserted)
+              return yield* persistError('Admitted Jev batch result identity differs')
+            return { inserted: wasInserted, result: wasInserted ? result : null, dispatches: [] }
           } else {
             const inserted = yield* Schema.decodeUnknownEffect(
-              Schema.Array(Schema.Struct({ batch_id: Sha256Schema })),
+              InsertedBatchIds,
               strictParseOptions,
             )(
               yield* sql`
@@ -294,7 +331,9 @@ export const makeJevBatchStore = Effect.gen(function* () {
         ON CONFLICT DO NOTHING RETURNING batch_id
       `,
             )
-            if (inserted.length === 0) return []
+            if (inserted.length === 0) return { inserted: false, result: null, dispatches: [] }
+            if (inserted.length !== 1 || inserted[0]?.batch_id !== plan.batchId)
+              return yield* persistError('Admitted Jev batch plan identity differs')
             yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
               Arr.map(requests, (request) => ({
                 request_id: request.requestId,
@@ -332,21 +371,28 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
                   ? 'simulated_snapshot_references'
                   : 'streaming_snapshot_references'
-              yield* sql`INSERT INTO ${sql(referenceTable)} (snapshot_id, schema_version, content_hash, observed_at, manifest)
-                VALUES (${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
-                  ${manifest.observedAt}::timestamptz, ${sql.json(manifest)})
-                ON CONFLICT (snapshot_id) DO NOTHING`
-              const [match] = yield* Schema.decodeUnknownEffect(
-                Schema.Tuple([Schema.Struct({ matches: Schema.Boolean })]),
+              const insertedRef = yield* Schema.decodeUnknownEffect(
+                InsertedSnapshotIds,
                 strictParseOptions,
               )(
-                yield* sql`SELECT EXISTS (SELECT 1 FROM ${sql(referenceTable)}
-                WHERE snapshot_id = ${manifest.snapshotId} AND schema_version = ${reference.schemaVersion}
-                  AND content_hash = ${manifest.contentHash} AND observed_at = ${manifest.observedAt}::timestamptz
-                  AND manifest = ${sql.json(manifest)}) AS matches`,
+                yield* sql`INSERT INTO ${sql(referenceTable)} (snapshot_id, schema_version, content_hash, observed_at, manifest)
+                VALUES (${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
+                  ${manifest.observedAt}::timestamptz, ${sql.json(manifest)})
+                ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id`,
               )
-              if (!match.matches)
-                return yield* persistError('Deferred inference reference conflicts with recorded source')
+              if (insertedRef.length !== 1 || insertedRef[0]?.snapshot_id !== manifest.snapshotId) {
+                const [match] = yield* Schema.decodeUnknownEffect(
+                  Schema.Tuple([Schema.Struct({ matches: Schema.Boolean })]),
+                  strictParseOptions,
+                )(
+                  yield* sql`SELECT EXISTS (SELECT 1 FROM ${sql(referenceTable)}
+                  WHERE snapshot_id = ${manifest.snapshotId} AND schema_version = ${reference.schemaVersion}
+                    AND content_hash = ${manifest.contentHash} AND observed_at = ${manifest.observedAt}::timestamptz
+                    AND manifest = ${sql.json(manifest)}) AS matches`,
+                )
+                if (!match.matches)
+                  return yield* persistError('Deferred inference reference conflicts with recorded source')
+              }
               const [admittedWork] = yield* Schema.decodeUnknownEffect(
                 Schema.Tuple([Schema.Struct({ notified: Schema.Unknown, observation_pg_sha256: Sha256Schema })]),
                 strictParseOptions,
@@ -367,20 +413,23 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 FROM admitted`,
               )
               committedObservationPgSha256 = admittedWork.observation_pg_sha256
-              return null
+              return { inserted: true, result: null, dispatches: null }
             }
-            return dispatches
+            return { inserted: true, result: null, dispatches }
           }
-          return []
         }),
       )
       if (committedObservationPgSha256 !== undefined) {
         verifiedObservationSeals.set(plan.observationHash, committedObservationPgSha256)
       }
+      if (tx.inserted) {
+        lastAdmitted = batch
+        return { ...attachPreparation({ plan, result: tx.result }), dispatches: tx.dispatches }
+      }
       const saved = yield* read(plan.batchId)
       if (saved === null) return yield* persistError('Committed Jev batch plan is missing')
       lastAdmitted = batch
-      return { ...saved, dispatches }
+      return { ...saved, dispatches: tx.dispatches }
     }).pipe(
       Effect.mapError((cause) => (cause instanceof JevBatchExpired ? cause : persistError(cause))),
       withObservedStage('bayn.jev.batch-admission', { dependency: 'postgresql' }),
@@ -744,40 +793,51 @@ export const makeJevBatchStore = Effect.gen(function* () {
               diagnosticOnly: true,
             }),
           )
-          if (Arr.isArrayNonEmpty(entries))
-            yield* insertJevEvaluationReceipts(sql, entries).pipe(
-              Effect.andThen(
-                insertJevEvaluationResolutions(
-                  sql,
-                  Arr.map(entries, ({ resolution }) => resolution),
-                ),
-              ),
+          let allFresh = true
+          if (Arr.isArrayNonEmpty(entries)) {
+            const { insertedReceipts, insertedResolutions } = yield* Effect.gen(function* () {
+              const insertedReceipts = yield* insertJevEvaluationReceipts(sql, entries)
+              const insertedResolutions = yield* insertJevEvaluationResolutions(
+                sql,
+                Arr.map(entries, ({ resolution }) => resolution),
+              )
+              return { insertedReceipts, insertedResolutions }
+            }).pipe(
               withObservedStage('bayn.jev.batch-completion.phase', {
                 dependency: 'postgresql',
                 operation: 'receipts',
                 diagnosticOnly: true,
               }),
             )
+            const expectedIds = entries.map(({ request }) => request.requestId)
+            allFresh =
+              hasAllInsertedRequestIds(insertedReceipts, expectedIds) &&
+              hasAllInsertedRequestIds(insertedResolutions, expectedIds)
+          }
 
           // The receipt insert trigger checks the independent committed handoff.
           // Conflicting receipts and prior abandonment cannot seal a fresh batch.
-          yield* sql`SELECT NOT EXISTS (
-            SELECT 1 FROM jsonb_array_elements(${sql.json(result.candidates)}::jsonb) candidate
-            LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'
-            LEFT JOIN jev_evaluation_resolutions resolution ON resolution.request_id=candidate->>'requestId'
-            WHERE candidate->>'status'=${JevCandidateResultStatus.Resolved}
-              AND (receipt.payload IS DISTINCT FROM candidate->'receipt'
-                OR resolution.payload IS DISTINCT FROM candidate->'resolution'
-                OR receipt.receipt_hash IS DISTINCT FROM candidate#>>'{receipt,receiptHash}'
-                OR resolution.resolution_hash IS DISTINCT FROM candidate#>>'{resolution,resolutionHash}')
-          ) AS matches`.pipe(
-            Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)),
-            withObservedStage('bayn.jev.batch-completion.phase', {
-              dependency: 'postgresql',
-              operation: 'evidence',
-              diagnosticOnly: true,
-            }),
-          )
+          // When this transaction inserted every receipt and resolution row directly,
+          // no pre-existing row can conflict with result.candidates.
+          if (!allFresh) {
+            yield* sql`SELECT NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(${sql.json(result.candidates)}::jsonb) candidate
+              LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'
+              LEFT JOIN jev_evaluation_resolutions resolution ON resolution.request_id=candidate->>'requestId'
+              WHERE candidate->>'status'=${JevCandidateResultStatus.Resolved}
+                AND (receipt.payload IS DISTINCT FROM candidate->'receipt'
+                  OR resolution.payload IS DISTINCT FROM candidate->'resolution'
+                  OR receipt.receipt_hash IS DISTINCT FROM candidate#>>'{receipt,receiptHash}'
+                  OR resolution.resolution_hash IS DISTINCT FROM candidate#>>'{resolution,resolutionHash}')
+            ) AS matches`.pipe(
+              Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)),
+              withObservedStage('bayn.jev.batch-completion.phase', {
+                dependency: 'postgresql',
+                operation: 'evidence',
+                diagnosticOnly: true,
+              }),
+            )
+          }
           return yield* recordResult(plan, result).pipe(
             withObservedStage('bayn.jev.batch-completion.phase', {
               dependency: 'postgresql',
