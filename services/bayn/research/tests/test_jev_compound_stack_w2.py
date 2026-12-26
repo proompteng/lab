@@ -1217,3 +1217,114 @@ def test_load_jev_request_counts_by_date_unique_and_calendar_semantics(tmp_path:
         max_date="2026-11-10",
     )
     assert counts_with_crypto == {"2026-11-10": 5}
+
+
+def test_compound_funded_allocation_target_floor_and_unit_multiplier() -> None:
+    default_cfg = CompoundReplayConfig()
+    assert default_cfg.min_plan_target_bps == 0.0
+    assert default_cfg.normalize_positive_risk_multiplier is False
+
+    for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="min_plan_target_bps"):
+            CompoundReplayConfig(min_plan_target_bps=bad)
+
+    day = "2026-11-10"
+    p_small = _proposal(
+        proposal_id="small",
+        session_date=day,
+        decision_minute=15.5,
+        symbol="NVDA",
+        entry_proxy=100.0,
+        stop_price=99.5,
+        target_price=100.25,
+    )
+    p_nan = replace(
+        _proposal(
+            proposal_id="nan_tgt",
+            session_date=day,
+            decision_minute=15.5,
+            symbol="AAPL",
+            entry_proxy=100.0,
+            stop_price=99.5,
+            target_price=101.0,
+        ),
+        target_bps=float("nan"),
+    )
+    p_good = _proposal(
+        proposal_id="good",
+        session_date=day,
+        decision_minute=15.5,
+        symbol="MSFT",
+        entry_proxy=100.0,
+        stop_price=99.5,
+        target_price=100.60,
+    )
+    bars = {
+        ("NVDA", day): _flat_bars(100.0),
+        ("AAPL", day): _flat_bars(100.0),
+        ("MSFT", day): _flat_bars(100.0),
+    }
+
+    # With min_plan_target_bps=40.0 and max_concurrent_positions=1, micro-target and NaN target skip
+    # with PLAN_TARGET_FLOOR and free the slot for p_good.
+    cfg_floor = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_concurrent_positions=1,
+        risk_budget_bps=100.0,
+        min_plan_target_bps=40.0,
+        buying_power_multiplier=None,
+    )
+    r_floor = replay_compound_portfolio(
+        {day: [p_small, p_nan, p_good]},
+        [day],
+        bars,
+        lambda *_: 1.0,
+        cfg_floor,
+    )
+    assert r_floor.replay.skip_counts["PLAN_TARGET_FLOOR"] == 2
+    assert [t.symbol for t in r_floor.replay.trades] == ["MSFT"]
+
+    # normalize_positive_risk_multiplier=True maps 0.25 and 1.5 identically to 1.0 while keeping
+    # <= 0 and non-finite multipliers vetoed via META_VETO.
+    cfg_norm = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        risk_budget_bps=100.0,
+        normalize_positive_risk_multiplier=True,
+        buying_power_multiplier=None,
+    )
+    # Use a wider stop so risk budget (not notional cap) binds share count.
+    p_wide = _proposal(
+        proposal_id="wide",
+        session_date=day,
+        decision_minute=15.5,
+        symbol="MSFT",
+        entry_proxy=100.0,
+        stop_price=98.0,
+        target_price=102.0,
+        prior_bar_volume=50_000.0,
+    )
+    shares_by_mult = {}
+    for m in (0.25, 1.0, 1.5):
+        res = replay_compound_portfolio({day: [p_wide]}, [day], bars, lambda *_, mv=m: mv, cfg_norm)
+        assert len(res.replay.trades) == 1
+        assert res.replay.trades[0].multiplier == 1.0
+        shares_by_mult[m] = res.replay.trades[0].shares
+    assert shares_by_mult[0.25] == shares_by_mult[1.0] == shares_by_mult[1.5] == 465
+
+    res_unnorm = replay_compound_portfolio(
+        {day: [p_wide]},
+        [day],
+        bars,
+        lambda *_: 0.25,
+        replace(cfg_norm, normalize_positive_risk_multiplier=False),
+    )
+    assert res_unnorm.replay.trades[0].shares == 116
+
+    for veto_m in (0.0, -0.5, float("nan"), float("inf")):
+        rv = replay_compound_portfolio({day: [p_wide]}, [day], bars, lambda *_, mv=veto_m: mv, cfg_norm)
+        assert len(rv.replay.trades) == 0
+        assert rv.replay.skip_counts["META_VETO"] == 1

@@ -285,10 +285,16 @@ class PortfolioEnvelopeConfig:
     max_symbol_usd_override: float | None = None
     risk_budget_bps_override: float | None = None
     allow_intraday_profit_reuse: bool = True
+    min_plan_target_bps: float = 0.0
+    normalize_positive_risk_multiplier: bool = False
 
     def __post_init__(self) -> None:
         if not (0.0 < self.exit_bar_participation_cap <= 1.0):
             raise ValueError("exit_bar_participation_cap must lie in (0, 1]")
+        if not math.isfinite(self.target_extension_multiplier) or self.target_extension_multiplier <= 0.0:
+            raise ValueError("target_extension_multiplier must be finite and positive")
+        if not math.isfinite(self.min_plan_target_bps) or self.min_plan_target_bps < 0.0:
+            raise ValueError("min_plan_target_bps must be finite and non-negative")
         if (
             not math.isfinite(self.borrow_bps_per_short_entry)
             or self.borrow_bps_per_short_entry < 0.0
@@ -1551,7 +1557,7 @@ def replay_passive_queue_portfolio(
         pending: dict[int, tuple[int, WorkingOrderReservation]] = {}
         events: list[tuple[int, bool, int]] = []
         for i, (ev_ms, _, mult) in enumerate(day_candidates):
-            if mult > 0:
+            if math.isfinite(mult) and mult > 0.0:
                 arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
                 events.append((ev_ms, True, i))
                 events.append((arr_ms + cfg.bucket_ms, False, i))
@@ -1580,6 +1586,10 @@ def replay_passive_queue_portfolio(
             enforce_target_guard = cfg.reject_entry_past_target or can_wait_quote
             keep_decision_res = False
             if is_decision:
+                if env.min_plan_target_bps > 0.0 and (
+                    not math.isfinite(p.target_bps) or p.target_bps < env.min_plan_target_bps - 1e-12
+                ):
+                    continue
                 touch_px = p.entry_proxy_usd
             else:
                 arr_ms = now_ms - cfg.bucket_ms
@@ -1647,7 +1657,8 @@ def replay_passive_queue_portfolio(
             if notional_cap <= 0.0 or risk_room <= 0.0 or vol_cap_sh <= 0:
                 continue
 
-            risk_budget_usd = min(risk_room, eq0 * (risk_budget_bps / BPS_SCALE) * mult)
+            eff_mult = 1.0 if env.normalize_positive_risk_multiplier else mult
+            risk_budget_usd = min(risk_room, eq0 * (risk_budget_bps / BPS_SCALE) * eff_mult)
             tgt_sh = min(int(risk_budget_usd // stop_dist), int(notional_cap // touch_px), vol_cap_sh)
             if tgt_sh <= 0:
                 continue
