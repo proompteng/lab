@@ -2162,3 +2162,188 @@ test('preserves policyHash on NO_TRADE shadow evaluations and deduplicates same-
   })
   expect(reversed).toEqual(forward)
 })
+
+test('fails closed on matched P2 single-leg shadow economics when a closed dropped entry later receives an open or unattributable remainder fill', () => {
+  const hash = 'a'.repeat(64)
+  const baseRemainderSession: Session = {
+    ...session,
+    date: '2026-12-24',
+    dayStartAt: '2026-12-24T05:00:00.000Z',
+    asOf: '2026-12-24T22:00:00.000Z',
+    calendar: { openAt: '2026-12-24T14:30:00.000Z', closeAt: '2026-12-24T21:00:00.000Z' },
+    entries: [
+      {
+        id: 'e-smh-drop',
+        sleeve: 'JEV_V59',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        signalMicros: '250000000',
+        referenceMicros: '250000000',
+        holdMinutes: 149,
+        xenonTag: 'P2_MID_SEMI',
+        barCloseAt: '2026-12-24T15:16:00.000Z',
+        decidedAt: '2026-12-24T15:16:02.000Z',
+        p2SingleLegShadowSelected: false,
+        p2SingleLegShadowPolicyHash: hash,
+        p2SingleLegShadowRevisitedFilledWindow: true,
+      },
+    ],
+    orders: [
+      order({
+        id: 'o-smh-in',
+        entryId: 'e-smh-drop',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(10),
+        limitMicros: '250500000',
+        openedAt: '2026-12-24T15:16:05.000Z',
+        terminalAt: '2026-12-24T15:20:00.000Z',
+      }),
+      order({
+        id: 'o-smh-out-1',
+        entryId: null,
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(5),
+        limitMicros: '248000000',
+        openedAt: '2026-12-24T15:17:00.000Z',
+        terminalAt: '2026-12-24T15:17:00.000Z',
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'f-smh-in-1',
+        orderId: 'o-smh-in',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:16:05.000Z',
+        quantityAtoms: atoms(5),
+        priceAtoms: '250000000000',
+        feeMicros: '50000',
+        realizedMicros: '0',
+      }),
+      fill({
+        id: 'f-smh-out-1',
+        orderId: 'o-smh-out-1',
+        symbol: 'SMH',
+        side: OrderSide.Sell,
+        at: '2026-12-24T15:17:00.000Z',
+        quantityAtoms: atoms(5),
+        priceAtoms: '248000000000',
+        feeMicros: '50000',
+        realizedMicros: '-10000000',
+      }),
+      fill({
+        id: 'f-smh-in-2',
+        orderId: 'o-smh-in',
+        symbol: 'SMH',
+        side: OrderSide.Buy,
+        at: '2026-12-24T15:19:00.000Z',
+        quantityAtoms: atoms(5),
+        priceAtoms: '250000000000',
+        feeMicros: '50000',
+        realizedMicros: '0',
+      }),
+    ],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+    market: { bars: [], quotes: [] },
+  }
+
+  // Case 1: Remainder fill starts a second episode that stays open
+  const openRemainder = analyzeProfitability(wrap(baseRemainderSession)).sessions[0]!.xenonAttribution
+    ?.p2SingleLegShadow
+  expect(openRemainder).toMatchObject({
+    droppedFilledEntries: 1,
+    unattributedDroppedFilledEntries: 1,
+    droppedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+
+  // Case 2: Remainder fill collides with another open entry's position and closes unattributably
+  const mixedRemainder = analyzeProfitability(
+    wrap({
+      ...baseRemainderSession,
+      entries: [
+        ...baseRemainderSession.entries,
+        {
+          id: 'e-smh-other',
+          sleeve: 'JEV_V59',
+          symbol: 'SMH',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(5),
+          signalMicros: '250000000',
+          referenceMicros: '250000000',
+          holdMinutes: 149,
+          xenonTag: 'P2_MID_SEMI',
+          barCloseAt: '2026-12-24T15:18:00.000Z',
+          decidedAt: '2026-12-24T15:18:02.000Z',
+          p2SingleLegShadowSelected: true,
+          p2SingleLegShadowPolicyHash: hash,
+          p2SingleLegShadowRevisitedFilledWindow: false,
+        },
+      ],
+      orders: [
+        ...baseRemainderSession.orders,
+        order({
+          id: 'o-smh-other-in',
+          entryId: 'e-smh-other',
+          symbol: 'SMH',
+          side: OrderSide.Buy,
+          quantityAtoms: atoms(5),
+          limitMicros: '250500000',
+          openedAt: '2026-12-24T15:18:05.000Z',
+          terminalAt: '2026-12-24T15:18:05.000Z',
+        }),
+        order({
+          id: 'o-smh-out-2',
+          entryId: null,
+          symbol: 'SMH',
+          side: OrderSide.Sell,
+          quantityAtoms: atoms(10),
+          limitMicros: '249000000',
+          openedAt: '2026-12-24T15:25:00.000Z',
+          terminalAt: '2026-12-24T15:25:00.000Z',
+        }),
+      ],
+      fills: [
+        baseRemainderSession.fills[0]!,
+        baseRemainderSession.fills[1]!,
+        fill({
+          id: 'f-smh-other-in',
+          orderId: 'o-smh-other-in',
+          symbol: 'SMH',
+          side: OrderSide.Buy,
+          at: '2026-12-24T15:18:05.000Z',
+          quantityAtoms: atoms(5),
+          priceAtoms: '250000000000',
+          feeMicros: '50000',
+          realizedMicros: '0',
+        }),
+        baseRemainderSession.fills[2]!,
+        fill({
+          id: 'f-smh-out-2',
+          orderId: 'o-smh-out-2',
+          symbol: 'SMH',
+          side: OrderSide.Sell,
+          at: '2026-12-24T15:25:00.000Z',
+          quantityAtoms: atoms(10),
+          priceAtoms: '249000000000',
+          feeMicros: '50000',
+          realizedMicros: '-10000000',
+        }),
+      ],
+    }),
+  ).sessions[0]!.xenonAttribution?.p2SingleLegShadow
+  expect(mixedRemainder).toMatchObject({
+    droppedFilledEntries: 1,
+    unattributedDroppedFilledEntries: 1,
+    droppedActualGrossRealizedMicros: null,
+    matchedCounterfactualGrossRealizedMicros: null,
+    matchedCounterfactualGrossDeltaMicros: null,
+    matchedCounterfactualDirectFeesSavedMicros: null,
+  })
+})
