@@ -386,6 +386,33 @@ describe('offline F1 hedge research', () => {
       expect(replay.requests.map((r) => r.symbol)).not.toContain('AAPL')
     }
   })
+  test('regression: pre-inference exclusions are never misattributed as Jev rejections', () => {
+    const { observation, observedAt } = makeV59Fixture({
+      barVolume: 5_000,
+      wideQuoteSymbol: 'QQQ',
+      spreadFactor: 0.012,
+    })
+    const prepared = prepareOpeningHedge(observation)
+    expect(prepared.report.rejected['QQQ']).toBe('unfunded')
+    const replayed = replayOpeningHedge({
+      ...observation,
+      inferences: prepared.requests.map(({ request, requestHash }) => {
+        const response = makeV59Response(request)
+        return {
+          requestHash,
+          response,
+          responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+          startedAt: observedAt,
+          completedAt: observedAt,
+        }
+      }),
+    })
+    expect(replayed.rejected['QQQ']).toBe('unfunded')
+    expect(replayed.rejections).not.toBeNull()
+    expect(Object.hasOwn(replayed.rejections!, 'QQQ')).toBe(false)
+    expect(replayed.selected?.symbol).toBe('AAPL')
+  })
+
   test('rejects stale, corrupt and duplicate receipts', () => {
     const { observation, observedAt } = blocked()
     const { request, requestHash } = prepareOpeningHedge(observation).requests[0]
