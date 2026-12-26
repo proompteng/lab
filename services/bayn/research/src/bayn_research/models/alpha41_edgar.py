@@ -13,7 +13,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass
 from functools import partial
@@ -36,6 +36,8 @@ BULK = "https://www.sec.gov/files/structureddata/data/insider-transactions-data-
 ARCHIVE = "https://www.sec.gov/Archives/edgar/data/"
 EASTERN = ZoneInfo("America/New_York")
 ITEMS = ("2.02", "1.01", "5.02", "4.02", "7.01", "8.01")
+EARNINGS_FORMS: tuple[str, ...] = ("8-K", "8-K/A", *PERIODIC_FORMS)
+EARNINGS_CATALOG_SCHEMA = "bayn.edgar-earnings-catalog.v1"
 DEV_START = "2016-01-04"
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
 PAGE = re.compile(r"CIK\d{10}-submissions-\d+\.json")
@@ -76,26 +78,81 @@ def acceptance(stamp: str) -> dt.datetime:
     return value.astimezone(EASTERN)
 
 
-def submission_rows(cik: str, page: dict) -> Iterable[Filing]:
+def _validate_iso_date(value: str, label: str) -> str:
+    if not isinstance(value, str) or dt.date.fromisoformat(value).isoformat() != value:
+        raise ValueError(f"Malformed ISO date for {label}: {value!r}")
+    return value
+
+
+def _normalize_items(items: object) -> tuple[str, ...]:
+    """Normalize SEC EDGAR `items` from delimited strings or sequences to canonical `ITEMS`."""
+    if not items:
+        return ()
+    if isinstance(items, str):
+        codes = {tok for tok in re.split(r"[,;\s]+", items) if tok}
+    elif isinstance(items, Sequence):
+        codes = {str(tok).strip() for tok in items if str(tok).strip()}
+    else:
+        raise ValueError(f"Unsupported EDGAR items value: {type(items).__name__}")
+    return tuple(k for k in ITEMS if k in codes)
+
+
+def submission_rows(
+    cik: str,
+    page: dict,
+    *,
+    forms: tuple[str, ...] = ("4", "8-K", *PERIODIC_FORMS),
+    start_date: str = SEC_HISTORY_START,
+    cutoff_date: str = CANONICAL_DEV_CUTOFF,
+) -> Iterable[Filing]:
+    _validate_iso_date(start_date, "start_date")
+    _validate_iso_date(cutoff_date, "cutoff_date")
+    if start_date > cutoff_date:
+        raise ValueError(f"start_date {start_date} exceeds cutoff_date {cutoff_date}")
+    allowed_forms = frozenset(forms)
     keys = ("form", "accessionNumber", "filingDate", "acceptanceDateTime", "reportDate", "primaryDocument", "items")
     for form, accession, filed, stamp, period, document, items in zip(*(page[k] for k in keys), strict=True):
-        if form not in ("4", "8-K", *PERIODIC_FORMS) or not SEC_HISTORY_START <= filed <= CANONICAL_DEV_CUTOFF:
+        if form not in allowed_forms or not start_date <= filed <= cutoff_date:
             continue
         if not ACCESSION.fullmatch(accession) or dt.date.fromisoformat(filed).isoformat() != filed:
             raise ValueError(f"Malformed EDGAR filing identifier/date for CIK {cik}")
-        if acceptance(stamp).date().isoformat() <= CANONICAL_DEV_CUTOFF:
-            codes = set(re.split(r"[,;\s]+", items or ""))
-            yield Filing(cik, accession, form, filed, stamp, period, document, tuple(k for k in ITEMS if k in codes))
+        if acceptance(stamp).date().isoformat() <= cutoff_date:
+            yield Filing(cik, accession, form, filed, stamp, period, document, _normalize_items(items))
 
 
-def issuer_filings(client: SecClient, cik: str) -> tuple[Filing, ...]:
-    filings = client.json(f"{SUBMISSIONS}CIK{cik}.json")["filings"]
-    rows = list(submission_rows(cik, filings["recent"]))
+def issuer_filings(
+    client: SecClient,
+    cik: str,
+    *,
+    forms: tuple[str, ...] = ("4", "8-K", *PERIODIC_FORMS),
+    start_date: str = SEC_HISTORY_START,
+    cutoff_date: str = CANONICAL_DEV_CUTOFF,
+    source_digests: dict[str, str] | None = None,
+) -> tuple[Filing, ...]:
+    _validate_iso_date(start_date, "start_date")
+    _validate_iso_date(cutoff_date, "cutoff_date")
+    if start_date > cutoff_date:
+        raise ValueError(f"start_date {start_date} exceeds cutoff_date {cutoff_date}")
+
+    def _fetch_json(name: str) -> dict:
+        url = SUBMISSIONS + name
+        if source_digests is None:
+            return client.json(url)
+        raw = client.read(url)
+        source_digests[name] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw)
+
+    filings = _fetch_json(f"CIK{cik}.json")["filings"]
+    rows = list(submission_rows(cik, filings["recent"], forms=forms, start_date=start_date, cutoff_date=cutoff_date))
     for page in filings["files"]:
-        if page["filingFrom"] <= CANONICAL_DEV_CUTOFF and page["filingTo"] >= SEC_HISTORY_START:
+        if page["filingFrom"] <= cutoff_date and page["filingTo"] >= start_date:
             if not PAGE.fullmatch(page["name"]):
                 raise ValueError("Invalid EDGAR submissions page")
-            rows.extend(submission_rows(cik, client.json(SUBMISSIONS + page["name"])))
+            rows.extend(
+                submission_rows(
+                    cik, _fetch_json(page["name"]), forms=forms, start_date=start_date, cutoff_date=cutoff_date
+                )
+            )
     by_accession = {row.accession: row for row in rows}
     if len(by_accession) != len(rows):
         raise ValueError(f"Duplicate EDGAR submissions for CIK {cik}")
@@ -291,6 +348,172 @@ def write_gzip(path: Path, value) -> None:
 
 def read_gzip(path: Path):
     return json.loads(gzip.decompress(path.read_bytes()))
+
+
+def _is_earnings_filing(row: Filing) -> bool:
+    return (row.form in ("8-K", "8-K/A") and "2.02" in row.items) or row.form in PERIODIC_FORMS
+
+
+def collect_earnings_catalog(
+    symbols: Sequence[str],
+    out_path: Path,
+    *,
+    cutoff_date: str = CANONICAL_DEV_CUTOFF,
+    start_date: str = SEC_HISTORY_START,
+    client: SecClient | None = None,
+    ciks_by_symbol: Mapping[str, Sequence[str]] | None = None,
+    max_workers: int = 8,
+) -> dict:
+    """Collect a compact, SHA-256-indexed SEC EDGAR earnings catalog (`8-K/A 2.02`, `10-Q`, `10-K`).
+
+    Uses the existing `SecClient` rate limiter and `resolve_ciks` mapping with zero invented
+    sources, contacts, or timestamps. Output rows match `edgar_pead.align_edgar_filings_to_sessions`
+    and `edgar_pead.align_edgar_intraday_events` directly.
+    """
+    _validate_iso_date(start_date, "start_date")
+    _validate_iso_date(cutoff_date, "cutoff_date")
+    if start_date > cutoff_date:
+        raise ValueError(f"start_date {start_date} exceeds cutoff_date {cutoff_date}")
+    clean_symbols = tuple(sorted({str(s).strip().upper() for s in symbols if str(s).strip()}))
+    if not clean_symbols:
+        raise ValueError("symbols must be non-empty")
+
+    sec_client = client if client is not None else SecClient()
+    if ciks_by_symbol is None:
+        resolved = resolve_ciks(sec_client, clean_symbols)
+    else:
+        resolved = {}
+        for sym in clean_symbols:
+            raw_ciks = tuple(dict.fromkeys(str(c).strip().zfill(10) for c in ciks_by_symbol.get(sym, ())))
+            if not raw_ciks or not all(re.fullmatch(r"\d{10}", c) and int(c) > 0 for c in raw_ciks):
+                raise ValueError(f"Invalid or missing CIKs for {sym}")
+            resolved[sym] = raw_ciks
+
+    all_ciks = sorted(set(sum(resolved.values(), ())))
+
+    def _fetch_cik(cik: str) -> tuple[str, tuple[Filing, ...], dict[str, str]]:
+        digests: dict[str, str] = {}
+        filings = issuer_filings(
+            sec_client,
+            cik,
+            forms=EARNINGS_FORMS,
+            start_date=start_date,
+            cutoff_date=cutoff_date,
+            source_digests=digests,
+        )
+        return cik, tuple(row for row in filings if _is_earnings_filing(row)), digests
+
+    by_cik: dict[str, tuple[Filing, ...]] = {}
+    source_digests: dict[str, str] = {}
+    workers = max(1, min(max_workers, len(all_ciks)))
+    if workers == 1:
+        results = [_fetch_cik(cik) for cik in all_ciks]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_fetch_cik, all_ciks))
+    for cik, filings, digests in results:
+        by_cik[cik] = filings
+        source_digests.update(digests)
+
+    filings_by_symbol: dict[str, list[dict]] = {}
+    form_counts: Counter[str] = Counter()
+    all_dates: list[str] = []
+    for sym in clean_symbols:
+        dedup: dict[tuple[str, str], Filing] = {}
+        for cik in resolved[sym]:
+            for row in by_cik[cik]:
+                dedup[(row.cik, row.accession)] = row
+        ordered = sorted(dedup.values(), key=lambda r: (acceptance(r.accepted), r.accession))
+        rows_out = []
+        for row in ordered:
+            key = f"{row.form}_2.02" if row.form in ("8-K", "8-K/A") else row.form
+            form_counts[key] += 1
+            all_dates.append(row.filed)
+            rows_out.append(
+                {
+                    "cik": row.cik,
+                    "accession": row.accession,
+                    "form": row.form,
+                    "filingDate": row.filed,
+                    "acceptanceDateTime": row.accepted,
+                    "reportDate": row.period,
+                    "items": list(row.items),
+                }
+            )
+        filings_by_symbol[sym] = rows_out
+
+    coverage = {
+        "symbols_total": len(clean_symbols),
+        "symbols_with_filings": sum(1 for rows in filings_by_symbol.values() if rows),
+        "symbols_zero_filings": sorted(sym for sym, rows in filings_by_symbol.items() if not rows),
+        "filings_total": sum(len(rows) for rows in filings_by_symbol.values()),
+        "form_counts": dict(sorted(form_counts.items())),
+        "min_filing_date": min(all_dates) if all_dates else None,
+        "max_filing_date": max(all_dates) if all_dates else None,
+    }
+    payload = {
+        "schema_version": EARNINGS_CATALOG_SCHEMA,
+        "start_date": start_date,
+        "cutoff_date": cutoff_date,
+        "ciks": {sym: list(ciks) for sym, ciks in sorted(resolved.items())},
+        "filings_by_symbol": filings_by_symbol,
+        "source_digests": dict(sorted(source_digests.items())),
+        "coverage": coverage,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_gzip(out_path, payload)
+    catalog_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    return {
+        "catalog_sha256": catalog_sha256,
+        "coverage": coverage,
+        "source_digests": payload["source_digests"],
+    }
+
+
+def load_earnings_catalog(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    cutoff_date: str | None = None,
+    strict_cutoff: bool = True,
+) -> dict:
+    """Read and SHA-256-verify a normalized SEC EDGAR earnings catalog offline."""
+    raw_bytes = path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise ValueError(f"EDGAR earnings catalog SHA-256 mismatch: {actual_sha256} != {expected_sha256}")
+    payload = json.loads(gzip.decompress(raw_bytes))
+    if not isinstance(payload, dict) or payload.get("schema_version") != EARNINGS_CATALOG_SCHEMA:
+        raise ValueError(f"Unexpected EDGAR earnings catalog schema: {payload.get('schema_version')!r}")
+
+    filings_by_symbol = payload.get("filings_by_symbol")
+    if not isinstance(filings_by_symbol, dict):
+        raise ValueError("EDGAR earnings catalog missing filings_by_symbol mapping")
+
+    filtered: dict[str, list[dict]] = {}
+    if cutoff_date is not None:
+        _validate_iso_date(cutoff_date, "cutoff_date")
+        for sym, rows in filings_by_symbol.items():
+            kept = []
+            for row in rows:
+                fdate = _validate_iso_date(str(row.get("filingDate", "")), f"{sym}.filingDate")
+                acc_date = acceptance(str(row.get("acceptanceDateTime", ""))).date().isoformat()
+                if fdate > cutoff_date or acc_date > cutoff_date:
+                    if strict_cutoff:
+                        raise ValueError(
+                            f"EDGAR earnings catalog filing exceeds cutoff {cutoff_date}: "
+                            f"{sym}/{row.get('accession')} ({fdate}, {acc_date})"
+                        )
+                    continue
+                kept.append(row)
+            filtered[sym] = kept
+    else:
+        filtered = {sym: list(rows) for sym, rows in filings_by_symbol.items()}
+
+    result = dict(payload)
+    result["filings_by_symbol"] = filtered
+    result["catalog_sha256"] = actual_sha256
+    return result
 
 
 def collect(sectors_path: Path, out: Path) -> dict:

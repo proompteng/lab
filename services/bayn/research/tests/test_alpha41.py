@@ -39,7 +39,16 @@ from bayn_research.experiments.run_alpha41 import (
     gpu_specs,
 )
 from bayn_research.kernels.xbrl_factor_ops import XbrlFact
-from bayn_research.models.alpha41_edgar import Filing, Trade, opportunistic, parse_ownership, submission_rows
+from bayn_research.models.alpha41_edgar import (
+    EARNINGS_CATALOG_SCHEMA,
+    Filing,
+    Trade,
+    collect_earnings_catalog,
+    load_earnings_catalog,
+    opportunistic,
+    parse_ownership,
+    submission_rows,
+)
 from bayn_research.models.alpha41_panel import decision_row, event_features, insider_features, original_quality
 from bayn_research.playground.colab_runner import ColabFailure
 
@@ -404,3 +413,119 @@ def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
     assert session_requests[0] == session_requests[1]
     assert result["stdout"] == "confirmed" and result["runtimes_after_cleanup"] == []
     assert result["lease_minutes"] == 60 and events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+def test_submission_rows_accepts_list_items_and_custom_cutoff():
+    page = {
+        "form": ["8-K", "8-K/A", "4", "10-Q"],
+        "accessionNumber": [
+            "0000320193-25-000001",
+            "0000320193-25-000002",
+            "0000320193-25-000003",
+            "0000320193-26-000004",
+        ],
+        "filingDate": ["2025-05-01", "2025-05-02", "2025-05-03", "2026-12-26"],
+        "acceptanceDateTime": [
+            "2025-05-01T20:30:00.000Z",
+            "2025-05-02T20:30:00.000Z",
+            "2025-05-03T20:30:00.000Z",
+            "2026-12-26T20:30:00.000Z",
+        ],
+        "reportDate": ["2025-03-31"] * 4,
+        "primaryDocument": ["doc.htm"] * 4,
+        "items": [["2.02", "9.01"], "2.02; 5.02", "", []],
+    }
+    rows = list(
+        submission_rows(
+            CIK,
+            page,
+            forms=("8-K", "8-K/A", "10-Q", "10-K"),
+            start_date="2025-01-01",
+            cutoff_date="2026-12-24",
+        )
+    )
+    assert [(r.form, r.accession, r.items) for r in rows] == [
+        ("8-K", "0000320193-25-000001", ("2.02",)),
+        ("8-K/A", "0000320193-25-000002", ("2.02", "5.02")),
+    ]
+
+
+def test_collect_and_load_earnings_catalog_verifies_digests_and_cutoff(tmp_path):
+    recent_payload = {
+        "filings": {
+            "recent": {
+                "form": ["8-K", "8-K", "8-K/A", "4", "10-Q", "10-K", "8-K"],
+                "accessionNumber": [
+                    "0000320193-23-000001",
+                    "0000320193-23-000002",
+                    "0000320193-24-000003",
+                    "0000320193-24-000004",
+                    "0000320193-24-000005",
+                    "0000320193-25-000006",
+                    "0000320193-26-000007",
+                ],
+                "filingDate": [
+                    "2023-11-02",
+                    "2023-11-10",
+                    "2024-02-02",
+                    "2024-02-05",
+                    "2024-05-03",
+                    "2025-11-01",
+                    "2026-12-24",
+                ],
+                "acceptanceDateTime": [
+                    "2023-11-02T20:30:00.000Z",
+                    "2023-11-10T15:00:00.000Z",
+                    "2024-02-02T21:30:00.000Z",
+                    "2024-02-05T21:30:00.000Z",
+                    "2024-05-03T12:00:00.000Z",
+                    "2025-11-01T14:00:00.000Z",
+                    "2026-12-25T05:30:00.000Z",  # 2026-12-25 in ET -> exceeds 2026-12-24 cutoff
+                ],
+                "reportDate": ["", "", "", "", "2024-03-31", "2025-09-30", ""],
+                "primaryDocument": ["doc.htm"] * 7,
+                "items": ["2.02,9.01", "5.02", "2.02", "", "", "", "2.02"],
+            },
+            "files": [],
+        }
+    }
+    raw_bytes = json.dumps(recent_payload, sort_keys=True).encode()
+
+    class StubClient:
+        def read(self, url: str) -> bytes:
+            assert url == f"https://data.sec.gov/submissions/CIK{CIK}.json"
+            return raw_bytes
+
+        def json(self, url: str) -> dict:
+            return json.loads(self.read(url))
+
+    out = tmp_path / "catalog.json.gz"
+    meta = collect_earnings_catalog(
+        ["AAPL"],
+        out,
+        start_date="2020-01-01",
+        cutoff_date="2026-12-24",
+        client=StubClient(),
+        ciks_by_symbol={"AAPL": (CIK,)},
+    )
+    assert meta["source_digests"][f"CIK{CIK}.json"] == hashlib.sha256(raw_bytes).hexdigest()
+    assert meta["coverage"]["filings_total"] == 4
+    assert meta["coverage"]["form_counts"] == {"10-K": 1, "10-Q": 1, "8-K/A_2.02": 1, "8-K_2.02": 1}
+
+    loaded = load_earnings_catalog(out, expected_sha256=meta["catalog_sha256"], cutoff_date="2026-12-24")
+    assert loaded["schema_version"] == EARNINGS_CATALOG_SCHEMA
+    assert [r["accession"] for r in loaded["filings_by_symbol"]["AAPL"]] == [
+        "0000320193-23-000001",
+        "0000320193-24-000003",
+        "0000320193-24-000005",
+        "0000320193-25-000006",
+    ]
+
+    with pytest.raises(ValueError, match="exceeds cutoff"):
+        load_earnings_catalog(out, cutoff_date="2023-12-29", strict_cutoff=True)
+
+    sliced = load_earnings_catalog(out, cutoff_date="2023-12-29", strict_cutoff=False)
+    assert [r["accession"] for r in sliced["filings_by_symbol"]["AAPL"]] == ["0000320193-23-000001"]
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_earnings_catalog(out, expected_sha256="0" * 64)

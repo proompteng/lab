@@ -9,14 +9,21 @@ from bayn_research.kernels import rolling_pca_residuals
 from bayn_research.models.edgar_pead import (
     CausalEapWindows,
     PeadConfig,
+    QuoteSnapshot,
+    account_roundtrip_trade,
     align_edgar_filings_to_sessions,
+    align_edgar_intraday_events,
     blend_and_rebalance_weights,
     build_eap_weights,
     build_pead_weights,
+    check_intrabar_exit,
     compute_causal_eap_windows,
     compute_pca_shock_features,
+    evaluate_causal_quote_entry,
     parse_edgar_acceptance_et,
     rolling_pca_residuals_fast,
+    shift_edgar_events_for_placebo,
+    shift_edgar_panel_for_placebo,
 )
 
 
@@ -476,3 +483,253 @@ def test_build_pead_rejects_invalid_config() -> None:
         build_pead_weights(feat, PeadConfig(event_filter="edgar_all"), edgar_panel=None)
     with pytest.raises(ValueError, match="hold_days"):
         build_pead_weights(feat, PeadConfig(event_filter="all", hold_days=0))
+
+
+def test_ancient_events_never_enter_first_session_and_holiday_rollover_uses_calendar() -> None:
+    full_calendar = ("2023-12-27", "2023-12-28", "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04")
+    panel_dates = ("2024-01-02", "2024-01-03", "2024-01-04")
+    filings = {
+        "AAPL": [
+            # Ancient 2018 & 2023-12-28 filings MUST NOT enter 2024-01-02
+            {
+                "accession": "0001-18-000001",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2018-11-01",
+                "acceptanceDateTime": "2018-11-01T21:00:00.000Z",
+            },
+            {
+                "accession": "0001-23-000002",
+                "form": "10-Q",
+                "items": [],
+                "filingDate": "2023-12-28",
+                "acceptanceDateTime": "2023-12-28T21:30:00.000Z",
+            },
+            # After close on Fri 2023-12-29 (Mon 2024-01-01 is holiday) -> rolls cleanly to 2024-01-02
+            {
+                "accession": "0001-23-000003",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2023-12-29",
+                "acceptanceDateTime": "2023-12-29T21:15:00.000Z",
+            },
+        ]
+    }
+    daily = align_edgar_filings_to_sessions(panel_dates, ["AAPL"], filings, calendar_dates=full_calendar)
+    assert daily.is_8k_202[:, 0].tolist() == [True, False, False]
+    assert daily.is_10qk[:, 0].tolist() == [False, False, False]
+    assert daily.episode_dates_by_symbol["AAPL"] == ("2018-11-02", "2023-12-29")
+
+    intraday = align_edgar_intraday_events(panel_dates, ["AAPL"], filings, calendar_dates=full_calendar)
+    assert [(e.accession, e.effective_session_date, e.timing_bucket, e.eligible_minute_et) for e in intraday] == [
+        ("0001-23-000003", "2024-01-02", "OVERNIGHT_PRE_OPEN", 0)
+    ]
+
+    # Without full calendar, ancient events still cannot enter 2024-01-02
+    intraday_no_cal = align_edgar_intraday_events(panel_dates, ["AAPL"], filings)
+    assert intraday_no_cal == ()
+
+
+def test_intraday_rth_timing_early_close_missing_stamp_and_filing_date_bound() -> None:
+    dates = ("2024-07-02", "2024-07-03", "2024-07-05", "2024-07-08")
+    filings = {
+        "NVDA": [
+            # RTH 10:02:15 EDT (14:02:15 UTC) on 2024-07-02 + 60s latency = 10:03:15
+            # -> minute 34 on 1m bars, minute 35 on 5m bars
+            {
+                "accession": "acc-rth",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2024-07-02",
+                "acceptanceDateTime": "2024-07-02T14:02:15.000Z",
+            },
+            # 12:56:00 EDT (16:56:00 UTC) on 2024-07-03 early close (13:00 ET) -> rolls to 2024-07-05
+            {
+                "accession": "acc-early",
+                "form": "10-Q",
+                "items": [],
+                "filingDate": "2024-07-03",
+                "acceptanceDateTime": "2024-07-03T16:56:00.000Z",
+            },
+            # Missing acceptance timestamp -> fail-closed after-close on filingDate -> 2024-07-08
+            {
+                "accession": "acc-missing",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2024-07-05",
+                "acceptanceDateTime": None,
+            },
+            # Anomalous acceptanceDateTime earlier than filingDate -> clamped >= filingDate (2024-07-08)
+            {
+                "accession": "acc-anomalous",
+                "form": "10-K",
+                "items": [],
+                "filingDate": "2024-07-08",
+                "acceptanceDateTime": "2024-07-02T13:00:00.000Z",
+            },
+        ]
+    }
+    ev_1m = align_edgar_intraday_events(dates, ["NVDA"], filings, bar_minutes=1, decision_latency_seconds=60)
+    assert [(e.accession, e.effective_session_date, e.timing_bucket, e.eligible_minute_et) for e in ev_1m] == [
+        ("acc-rth", "2024-07-02", "INTRADAY_RTH", 34),
+        ("acc-early", "2024-07-05", "OVERNIGHT_PRE_OPEN", 0),
+        ("acc-anomalous", "2024-07-08", "OVERNIGHT_PRE_OPEN", 0),
+        ("acc-missing", "2024-07-08", "OVERNIGHT_PRE_OPEN", 0),
+    ]
+    ev_5m = align_edgar_intraday_events(dates, ["NVDA"], filings, bar_minutes=5, decision_latency_seconds=60)
+    assert ev_5m[0].eligible_minute_et == 35
+    assert ev_5m[0].timing_bucket == "INTRADAY_RTH"
+
+
+def test_placebo_controls_are_strictly_causal_and_never_wrap_future_filings() -> None:
+    dates = _business_dates("2024-06-18", 20)
+    cut_idx = 10
+    base_filings = {
+        "AMD": [
+            {
+                "accession": "acc-1",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": dates[2],
+                "acceptanceDateTime": f"{dates[2]}T12:00:00.000Z",
+            },
+            {
+                "accession": "acc-late",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": dates[18],
+                "acceptanceDateTime": f"{dates[18]}T12:00:00.000Z",
+            },
+        ]
+    }
+    perturbed_filings = {
+        "AMD": [
+            *base_filings["AMD"],
+            {
+                "accession": "acc-future-1",
+                "form": "10-Q",
+                "items": [],
+                "filingDate": dates[cut_idx + 1],
+                "acceptanceDateTime": f"{dates[cut_idx + 1]}T12:00:00.000Z",
+            },
+            {
+                "accession": "acc-out-of-panel",
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2026-11-01",
+                "acceptanceDateTime": "2026-11-01T21:00:00.000Z",
+            },
+        ]
+    }
+
+    ev_base = align_edgar_intraday_events(dates, ["AMD"], base_filings)
+    ev_pert = align_edgar_intraday_events(dates, ["AMD"], perturbed_filings)
+    with pytest.raises(ValueError, match=">= 1"):
+        shift_edgar_events_for_placebo(ev_base, dates, shift_sessions=-7)
+
+    pl_base = shift_edgar_events_for_placebo(ev_base, dates, shift_sessions=5)
+    pl_pert = shift_edgar_events_for_placebo(ev_pert, dates, shift_sessions=5)
+    # acc-late (idx 18 + 5 >= 20) and acc-out-of-panel MUST be dropped, never wrapped
+    assert [e.session_idx for e in pl_base] == [7]
+    # Future filing injection after cut_idx leaves prefix [0..cut_idx] bitwise identical
+    assert [e for e in pl_base if e.session_idx <= cut_idx] == [e for e in pl_pert if e.session_idx <= cut_idx]
+
+    panel_base = align_edgar_filings_to_sessions(dates, ["AMD"], base_filings)
+    panel_pert = align_edgar_filings_to_sessions(dates, ["AMD"], perturbed_filings)
+    with pytest.raises(ValueError, match=">= 1"):
+        shift_edgar_panel_for_placebo(panel_base, shift_sessions=0)
+    sp_base = shift_edgar_panel_for_placebo(panel_base, shift_sessions=5)
+    sp_pert = shift_edgar_panel_for_placebo(panel_pert, shift_sessions=5)
+    assert np.array_equal(sp_base.is_earnings_filing[: cut_idx + 1], sp_pert.is_earnings_filing[: cut_idx + 1])
+    assert int(sp_base.is_earnings_filing[:5].sum()) == 0
+    assert int(sp_base.is_earnings_filing[7, 0]) == 1
+
+    # RTH event shifted onto NYSE 13:00 ET early close (2024-07-03) past 12:55 cutoff is dropped
+    rth_dates = ("2024-07-01", "2024-07-02", "2024-07-03")
+    rth_ev = align_edgar_intraday_events(
+        rth_dates,
+        ["AMD"],
+        {
+            "AMD": [
+                {
+                    "accession": "acc-pm",
+                    "form": "8-K",
+                    "items": ["2.02"],
+                    "filingDate": "2024-07-01",
+                    "acceptanceDateTime": "2024-07-01T18:00:00.000Z",  # 14:00 EDT (min 270)
+                }
+            ]
+        },
+        bar_minutes=1,
+    )
+    assert shift_edgar_events_for_placebo(rth_ev, rth_dates, shift_sessions=2) == ()
+
+
+def test_quote_accounting_rejects_zero_depth_avoids_double_spread_and_checks_entry_bar() -> None:
+    # 1. Zero contra-side displayed size MUST reject (never bypass size cap)
+    zero_buy = evaluate_causal_quote_entry(
+        1,
+        100.0,
+        25_000.0,
+        100_000.0,
+        entry_quote=QuoteSnapshot(bid=100.0, ask=100.10, bid_size=500, ask_size=0),
+        max_quote_spread_bps=25.0,
+    )
+    assert not zero_buy.admitted
+    assert zero_buy.reject_reason == "ZERO_DISPLAYED_DEPTH"
+    assert zero_buy.shares == 0
+
+    zero_sell = evaluate_causal_quote_entry(
+        -1,
+        100.0,
+        25_000.0,
+        100_000.0,
+        entry_quote=QuoteSnapshot(bid=100.0, ask=100.10, bid_size=0, ask_size=500),
+        max_quote_spread_bps=25.0,
+    )
+    assert not zero_sell.admitted
+    assert zero_sell.reject_reason == "ZERO_DISPLAYED_DEPTH"
+
+    # 2. Unchanged 100/101 quote-crossed roundtrip loses $1/share ONCE (never $2/share)
+    q = QuoteSnapshot(bid=100.0, ask=101.0, bid_size=100, ask_size=100)
+    entry = evaluate_causal_quote_entry(
+        1,
+        100.5,
+        25_000.0,
+        100_000.0,
+        entry_quote=q,
+        max_quote_spread_bps=200.0,
+    )
+    assert entry.admitted and entry.shares == 100 and entry.entry_price == 101.0
+    acct = account_roundtrip_trade(1, entry, 100.5, fees_usd=0.25, exit_quote=q, expect_exit_quote=True)
+    assert acct.full_quote_roundtrip is True
+    assert acct.exit_quote_missing is False
+    assert acct.exit_price == 100.0
+    assert acct.gross_pnl_usd == pytest.approx(-100.0)
+    assert acct.explicit_slippage_usd == pytest.approx(0.0)
+    assert acct.spread_diagnostic_usd == pytest.approx(100.0)
+    assert acct.net_pnl_usd == pytest.approx(-100.25)
+
+    # 3. Missing exit quote MUST NOT fabricate quote_crossed=True or full_quote_roundtrip=True
+    acct_miss = account_roundtrip_trade(
+        1, entry, 100.5, fees_usd=0.25, exit_quote=None, expect_exit_quote=True, fallback_cost_bps_per_side=3.0
+    )
+    assert acct_miss.exit_quote_crossed is False
+    assert acct_miss.full_quote_roundtrip is False
+    assert acct_miss.exit_quote_missing is True
+    assert acct_miss.explicit_slippage_usd == pytest.approx(100.5 * 100 * 3.0 / 10_000.0)
+
+    # 4. Prior-completed-minute spread gate fails closed when missing or above cap
+    miss_sp = evaluate_causal_quote_entry(
+        1, 100.0, 25_000.0, 100_000.0, prior_completed_spread_bps=None, require_prior_completed_spread=True
+    )
+    assert not miss_sp.admitted and miss_sp.reject_reason == "PRIOR_SPREAD_MISSING"
+    wide_sp = evaluate_causal_quote_entry(
+        1, 100.0, 25_000.0, 100_000.0, prior_completed_spread_bps=30.0, max_prior_spread_bps=25.0
+    )
+    assert not wide_sp.admitted and wide_sp.reject_reason == "PRIOR_SPREAD_CAP"
+
+    # 5. Entry-bar stop breach followed by recovery MUST stop out (not survive!)
+    assert check_intrabar_exit(1, 104.0, 106.0, 90.0, 100.0, 110.0, is_entry_bar=True) == ("STOP", 100.0)
+    assert check_intrabar_exit(1, 98.0, 102.0, 97.0, 100.0, 110.0, is_entry_bar=False) == ("STOP_GAP", 98.0)
+    assert check_intrabar_exit(-1, 100.0, 105.0, 95.0, 102.0, 96.0, is_entry_bar=True) == ("STOP", 102.0)

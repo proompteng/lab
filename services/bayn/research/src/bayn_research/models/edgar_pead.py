@@ -39,9 +39,11 @@ except ImportError:  # pragma: no cover - optional GPU accelerator
 _ET = ZoneInfo("America/New_York")
 _UTC = dt.UTC
 
+DEFAULT_OPEN_ET: tuple[int, int] = (9, 30)
 DEFAULT_CLOSE_CUTOFF_ET: tuple[int, int] = (16, 0)
 DEFAULT_EARLY_CLOSE_CUTOFF_ET: tuple[int, int] = (13, 0)
 DEFAULT_BORROW_RATE: float = 0.005  # 50 bp/yr short borrow
+IntradayTimingBucket = Literal["OVERNIGHT_PRE_OPEN", "INTRADAY_RTH"]
 
 
 def _is_standard_nyse_early_close(iso_date: str) -> bool:
@@ -133,15 +135,85 @@ class PeadConfig:
     max_single_weight: float = 0.25
 
 
-def parse_edgar_acceptance_et(
+@dataclass(frozen=True, slots=True)
+class IntradayEdgarEvent:
+    """Strictly causal SEC EDGAR earnings event aligned to a panel session and bar minute."""
+
+    symbol: str
+    accession: str
+    form: str
+    items: tuple[str, ...]
+    filing_date: str
+    acceptance_et_iso: str | None
+    effective_session_date: str
+    session_idx: int
+    timing_bucket: IntradayTimingBucket
+    eligible_minute_et: int  # minutes since 09:30 ET; 0 for OVERNIGHT_PRE_OPEN
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteSnapshot:
+    """Top-of-book L1 quote snapshot for causal crossing and displayed-depth checks."""
+
+    bid: float
+    ask: float
+    bid_size: int
+    ask_size: int
+
+    @property
+    def spread_bps(self) -> float:
+        if (
+            not math.isfinite(self.bid)
+            or not math.isfinite(self.ask)
+            or self.bid <= 0.0
+            or self.ask <= 0.0
+            or self.ask < self.bid
+        ):
+            return math.inf
+        mid = 0.5 * (self.bid + self.ask)
+        return ((self.ask - self.bid) / mid) * 10_000.0 if mid > 0.0 else math.inf
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteEntryDecision:
+    """Result of evaluating a causal entry against displayed depth and completed spread state."""
+
+    admitted: bool
+    reject_reason: str | None
+    entry_price: float
+    shares: int
+    entry_quote_crossed: bool
+    entry_spread_bps: float | None
+    entry_half_spread_usd: float
+
+
+@dataclass(frozen=True, slots=True)
+class TradeAccountingResult:
+    """Roundtrip trade economics without double-counted crossing spreads or fabricated exits."""
+
+    entry_price: float
+    exit_price: float
+    shares: int
+    gross_pnl_usd: float
+    fees_usd: float
+    explicit_slippage_usd: float
+    spread_diagnostic_usd: float
+    net_pnl_usd: float
+    entry_quote_crossed: bool
+    exit_quote_crossed: bool
+    full_quote_roundtrip: bool
+    exit_quote_missing: bool
+
+
+def parse_edgar_acceptance_detail_et(
     acceptance_datetime: str | None,
     filing_date: str,
     *,
     close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
     session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
     use_default_early_closes: bool = True,
-) -> tuple[str, bool]:
-    """Convert an SEC EDGAR `acceptanceDateTime` to `(et_iso_date, is_after_close)`.
+) -> tuple[str, dt.datetime | None, bool]:
+    """Convert an SEC EDGAR `acceptanceDateTime` to `(et_iso_date, parsed_et_dt, is_after_close)`.
 
     - ISO-8601 UTC timestamps (e.g., `2023-11-02T20:30:45.000Z`) are converted to
       `America/New_York` handling EST/EDT transitions exactly.
@@ -149,7 +221,7 @@ def parse_edgar_acceptance_et(
     - Per-session close overrides (`session_close_cutoffs_et`) and standard NYSE 13:00 ET
       early-close sessions are honored so filings accepted after an early close roll to the
       next trading session without lookahead.
-    - Missing or unparseable timestamps conservatively return `(filing_date, True)`
+    - Missing or unparseable timestamps conservatively return `(filing_date, None, True)`
       (after-close) so intraday availability is never assumed without proof.
     """
     raw = (acceptance_datetime or "").strip()
@@ -190,10 +262,39 @@ def parse_edgar_acceptance_et(
                 et_date, close_cutoff_hm, session_close_cutoffs_et, use_default_early_closes
             )
             is_after_close = (parsed_et.hour, parsed_et.minute, parsed_et.second) >= (cutoff_h, cutoff_m, 0)
-            return et_date, is_after_close
+            return et_date, parsed_et, is_after_close
 
     # Conservative fallback: treat unknown acceptance time as after regular close
-    return filing_date.strip(), True
+    return filing_date.strip(), None, True
+
+
+def parse_edgar_acceptance_et(
+    acceptance_datetime: str | None,
+    filing_date: str,
+    *,
+    close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
+    use_default_early_closes: bool = True,
+) -> tuple[str, bool]:
+    """Convert an SEC EDGAR `acceptanceDateTime` to `(et_iso_date, is_after_close)`."""
+    et_date, _parsed_et, is_after_close = parse_edgar_acceptance_detail_et(
+        acceptance_datetime,
+        filing_date,
+        close_cutoff_hm=close_cutoff_hm,
+        session_close_cutoffs_et=session_close_cutoffs_et,
+        use_default_early_closes=use_default_early_closes,
+    )
+    return et_date, is_after_close
+
+
+def _validate_strictly_increasing_dates(dates: Sequence[str], label: str) -> tuple[str, ...]:
+    clean_dates = tuple(str(d) for d in dates)
+    if not clean_dates:
+        raise ValueError(f"{label} must be non-empty")
+    for prev, curr in itertools.pairwise(clean_dates):
+        if curr <= prev:
+            raise ValueError(f"{label} must be strictly increasing; got {curr!r} after {prev!r}")
+    return clean_dates
 
 
 def _effective_session_date(
@@ -201,16 +302,53 @@ def _effective_session_date(
     is_after_close: bool,
     dates_sorted: Sequence[str],
     date_to_idx: Mapping[str, int],
+    *,
+    calendar_sorted: Sequence[str] | None = None,
+    calendar_to_idx: Mapping[str, int] | None = None,
 ) -> tuple[int | None, str]:
     """Map an ET filing `(date, is_after_close)` to `(session_idx_or_None, effective_iso_date)`.
 
-    Returns `(idx, dates_sorted[idx])` when the effective session falls within `dates_sorted`.
-    For pre-sample dates `< dates_sorted[0]`, returns `(None, eff_cal_date)` so pre-sample
-    history can seed causal quarterly cadence without leaking post-sample data.
-    For dates strictly after `dates_sorted[-1]`, returns `(None, "")`.
+    When `calendar_sorted` is supplied, rollover across holidays/weekends before `dates_sorted[0]`
+    resolves against the full exchange calendar first, then projects onto `dates_sorted`. Pre-panel
+    effective dates `< dates_sorted[0]` ALWAYS return `(None, eff_cal_date)` so ancient filings
+    never enter the first panel session.
     """
     if not dates_sorted:
         return None, ""
+
+    if calendar_sorted is not None and calendar_to_idx is not None:
+        if et_date < calendar_sorted[0]:
+            if is_after_close:
+                d_obj = dt.date.fromisoformat(et_date) + dt.timedelta(days=1)
+                while d_obj.weekday() >= 5:
+                    d_obj += dt.timedelta(days=1)
+                eff = d_obj.isoformat()
+                if eff >= calendar_sorted[0]:
+                    cal_idx = bisect.bisect_left(calendar_sorted, eff)
+                    if cal_idx >= len(calendar_sorted):
+                        return None, ""
+                    eff = calendar_sorted[cal_idx]
+                else:
+                    return None, eff
+            else:
+                return None, et_date
+        elif et_date in calendar_to_idx:
+            cal_idx = calendar_to_idx[et_date] + (1 if is_after_close else 0)
+            if cal_idx >= len(calendar_sorted):
+                return None, ""
+            eff = calendar_sorted[cal_idx]
+        else:
+            cal_idx = bisect.bisect_right(calendar_sorted, et_date)
+            if cal_idx >= len(calendar_sorted):
+                return None, ""
+            eff = calendar_sorted[cal_idx]
+
+        if eff in date_to_idx:
+            return date_to_idx[eff], eff
+        if eff < dates_sorted[0]:
+            return None, eff
+        return None, ""
+
     if et_date < dates_sorted[0]:
         if is_after_close:
             d_obj = dt.date.fromisoformat(et_date) + dt.timedelta(days=1)
@@ -264,11 +402,18 @@ def _collapse_quarterly_episodes(
     return tuple(episodes)
 
 
+def _parse_filing_items(items_raw: Any) -> tuple[str, ...]:
+    if isinstance(items_raw, str):
+        return tuple(x.strip() for x in items_raw.replace(";", ",").split(",") if x.strip())
+    return tuple(str(x).strip() for x in (items_raw or ()) if str(x).strip())
+
+
 def align_edgar_filings_to_sessions(
     dates: Sequence[str],
     symbols: Sequence[str],
     filings_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
+    calendar_dates: Sequence[str] | None = None,
     close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
     session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
     use_default_early_closes: bool = True,
@@ -283,14 +428,15 @@ def align_edgar_filings_to_sessions(
         map to the next trading session.
       - Any filing with raw `filingDate > cutoff_date` or effective session `> cutoff_date`
         is excluded before populating matrices or episode lists.
+      - When `calendar_dates` is supplied, holiday/weekend rollovers spanning the panel start
+        boundary resolve on the full exchange calendar before projecting onto `dates`.
+      - Effective dates are lower-bounded by `filingDate` so anomalous acceptance stamps never
+        activate prior to the recorded filing date.
     """
-    clean_dates = tuple(str(d) for d in dates)
+    clean_dates = _validate_strictly_increasing_dates(dates, "dates")
     clean_symbols = tuple(str(s) for s in symbols)
-    if not clean_dates:
-        raise ValueError("dates must be non-empty")
-    for prev, curr in itertools.pairwise(clean_dates):
-        if curr <= prev:
-            raise ValueError(f"dates must be strictly increasing; got {curr!r} after {prev!r}")
+    cal_sorted = _validate_strictly_increasing_dates(calendar_dates, "calendar_dates") if calendar_dates else None
+    cal_to_idx = {d: i for i, d in enumerate(cal_sorted)} if cal_sorted is not None else None
 
     t_len = len(clean_dates)
     a_len = len(clean_symbols)
@@ -311,11 +457,7 @@ def align_edgar_filings_to_sessions(
                 continue
             if fdate > effective_cutoff:
                 continue
-            items_raw = row.get("items", ())
-            if isinstance(items_raw, str):
-                items = [x.strip() for x in items_raw.split(",") if x.strip()]
-            else:
-                items = [str(x).strip() for x in (items_raw or ())]
+            items = _parse_filing_items(row.get("items", ()))
             flag_8k = form in ("8-K", "8-K/A") and "2.02" in items
             flag_10 = form in ("10-Q", "10-K")
             if not (flag_8k or flag_10):
@@ -330,7 +472,23 @@ def align_edgar_filings_to_sessions(
             )
             if et_date > effective_cutoff:
                 continue
-            idx, eff_date = _effective_session_date(et_date, is_after_close, clean_dates, date_to_idx)
+            idx, eff_date = _effective_session_date(
+                et_date,
+                is_after_close,
+                clean_dates,
+                date_to_idx,
+                calendar_sorted=cal_sorted,
+                calendar_to_idx=cal_to_idx,
+            )
+            if eff_date and eff_date < fdate:
+                idx, eff_date = _effective_session_date(
+                    fdate,
+                    False,
+                    clean_dates,
+                    date_to_idx,
+                    calendar_sorted=cal_sorted,
+                    calendar_to_idx=cal_to_idx,
+                )
             if not eff_date or eff_date > effective_cutoff:
                 continue
             if idx is not None:
@@ -350,6 +508,397 @@ def align_edgar_filings_to_sessions(
         episode_dates_by_symbol=episodes_by_sym,
         cutoff_date=cutoff_date,
     )
+
+
+def align_edgar_intraday_events(
+    dates: Sequence[str],
+    symbols: Sequence[str],
+    filings_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    calendar_dates: Sequence[str] | None = None,
+    close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
+    use_default_early_closes: bool = True,
+    bar_minutes: int = 1,
+    decision_latency_seconds: int = 60,
+    flatten_before_close_minutes: int = 5,
+    cutoff_date: str | None = None,
+) -> tuple[IntradayEdgarEvent, ...]:
+    """Align verified SEC EDGAR earnings filings to exact causal `(session_idx, eligible_minute_et)`.
+
+    - Only `8-K`/`8-K/A` with Item `2.02` and `10-Q`/`10-K` filings are emitted.
+    - Pre-panel filings whose true effective session precedes `dates[0]` are dropped (never
+      dumped into session `0`).
+    - Holiday/weekend rollovers across `dates[0]` use `calendar_dates` when supplied.
+    - Missing/unparseable acceptance timestamps fail closed to `OVERNIGHT_PRE_OPEN` on the next
+      trading session.
+    - Intraday RTH filings become eligible strictly at the next completed bar boundary after
+      `acceptance + decision_latency_seconds` (never `0` / pre-open).
+    """
+    if bar_minutes < 1:
+        raise ValueError(f"bar_minutes must be >= 1, got {bar_minutes}")
+    if decision_latency_seconds < 0:
+        raise ValueError(f"decision_latency_seconds must be >= 0, got {decision_latency_seconds}")
+    if flatten_before_close_minutes < 0:
+        raise ValueError(f"flatten_before_close_minutes must be >= 0, got {flatten_before_close_minutes}")
+
+    clean_dates = _validate_strictly_increasing_dates(dates, "dates")
+    clean_symbols = tuple(str(s) for s in symbols)
+    cal_sorted = _validate_strictly_increasing_dates(calendar_dates, "calendar_dates") if calendar_dates else None
+    cal_to_idx = {d: i for i, d in enumerate(cal_sorted)} if cal_sorted is not None else None
+    date_to_idx = {d: i for i, d in enumerate(clean_dates)}
+    effective_cutoff = cutoff_date if cutoff_date is not None else clean_dates[-1]
+    open_sec = DEFAULT_OPEN_ET[0] * 3600 + DEFAULT_OPEN_ET[1] * 60
+    bar_sec = bar_minutes * 60
+
+    events: list[IntradayEdgarEvent] = []
+    seen_accessions: set[tuple[str, str]] = set()
+
+    for sym in clean_symbols:
+        for row in filings_by_symbol.get(sym, ()):
+            form = str(row.get("form", "")).strip().upper()
+            fdate = str(row.get("filingDate", "")).strip()
+            if not fdate or len(fdate) != 10 or fdate > effective_cutoff:
+                continue
+            items = _parse_filing_items(row.get("items", ()))
+            flag_8k = form in ("8-K", "8-K/A") and "2.02" in items
+            flag_10 = form in ("10-Q", "10-K")
+            if not (flag_8k or flag_10):
+                continue
+            accession = str(row.get("accession", "")).strip()
+            if accession:
+                dedup_key = (sym, accession)
+                if dedup_key in seen_accessions:
+                    continue
+                seen_accessions.add(dedup_key)
+
+            et_date, parsed_et, is_after_close = parse_edgar_acceptance_detail_et(
+                row.get("acceptanceDateTime"),
+                fdate,
+                close_cutoff_hm=close_cutoff_hm,
+                session_close_cutoffs_et=session_close_cutoffs_et,
+                use_default_early_closes=use_default_early_closes,
+            )
+            if et_date > effective_cutoff:
+                continue
+
+            idx, eff_date = _effective_session_date(
+                et_date,
+                is_after_close,
+                clean_dates,
+                date_to_idx,
+                calendar_sorted=cal_sorted,
+                calendar_to_idx=cal_to_idx,
+            )
+            if eff_date and eff_date < fdate:
+                idx, eff_date = _effective_session_date(
+                    fdate,
+                    False,
+                    clean_dates,
+                    date_to_idx,
+                    calendar_sorted=cal_sorted,
+                    calendar_to_idx=cal_to_idx,
+                )
+            if idx is None or not eff_date or eff_date > effective_cutoff:
+                continue
+
+            acc_et_iso = parsed_et.isoformat(timespec="seconds") if parsed_et is not None else None
+            if parsed_et is None or eff_date != et_date or is_after_close:
+                bucket: IntradayTimingBucket = "OVERNIGHT_PRE_OPEN"
+                eligible_min = 0
+            else:
+                cur_sec = parsed_et.hour * 3600 + parsed_et.minute * 60 + parsed_et.second
+                if cur_sec < open_sec:
+                    bucket = "OVERNIGHT_PRE_OPEN"
+                    eligible_min = 0
+                else:
+                    cutoff_h, cutoff_m = _resolve_session_close_cutoff(
+                        et_date, close_cutoff_hm, session_close_cutoffs_et, use_default_early_closes
+                    )
+                    total_mins = (cutoff_h * 60 + cutoff_m) - (DEFAULT_OPEN_ET[0] * 60 + DEFAULT_OPEN_ET[1])
+                    elapsed_sec = (cur_sec - open_sec) + decision_latency_seconds
+                    eligible_min = max(bar_minutes, ((elapsed_sec + bar_sec - 1) // bar_sec) * bar_minutes)
+                    if eligible_min >= total_mins - flatten_before_close_minutes:
+                        next_idx = idx + 1
+                        if next_idx >= len(clean_dates) or clean_dates[next_idx] > effective_cutoff:
+                            continue
+                        idx = next_idx
+                        eff_date = clean_dates[next_idx]
+                        bucket = "OVERNIGHT_PRE_OPEN"
+                        eligible_min = 0
+                    else:
+                        bucket = "INTRADAY_RTH"
+
+            events.append(
+                IntradayEdgarEvent(
+                    symbol=sym,
+                    accession=accession,
+                    form=form,
+                    items=items,
+                    filing_date=fdate,
+                    acceptance_et_iso=acc_et_iso,
+                    effective_session_date=eff_date,
+                    session_idx=idx,
+                    timing_bucket=bucket,
+                    eligible_minute_et=eligible_min,
+                )
+            )
+
+    events.sort(key=lambda e: (e.session_idx, e.eligible_minute_et, e.symbol, e.accession, e.form))
+    return tuple(events)
+
+
+def shift_edgar_events_for_placebo(
+    events: Sequence[IntradayEdgarEvent],
+    dates: Sequence[str],
+    *,
+    shift_sessions: int = 10,
+    close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
+    use_default_early_closes: bool = True,
+    flatten_before_close_minutes: int = 5,
+) -> tuple[IntradayEdgarEvent, ...]:
+    """Shift aligned earnings events strictly forward for causal placebo controls (no wrap-around).
+
+    Rejects non-positive shifts so future filings can never leak backward into earlier sessions,
+    and drops events that shift past the end of `dates` or into an early-close flatten window.
+    """
+    if shift_sessions < 1:
+        raise ValueError(f"shift_sessions must be >= 1 to preserve causality, got {shift_sessions}")
+    clean_dates = _validate_strictly_increasing_dates(dates, "dates")
+    n_dates = len(clean_dates)
+    shifted: list[IntradayEdgarEvent] = []
+
+    for ev in events:
+        if not (0 <= ev.session_idx < n_dates) or clean_dates[ev.session_idx] != ev.effective_session_date:
+            continue
+        new_idx = ev.session_idx + shift_sessions
+        if new_idx >= n_dates:
+            continue
+        new_date = clean_dates[new_idx]
+        if ev.timing_bucket == "INTRADAY_RTH":
+            cutoff_h, cutoff_m = _resolve_session_close_cutoff(
+                new_date, close_cutoff_hm, session_close_cutoffs_et, use_default_early_closes
+            )
+            total_mins = (cutoff_h * 60 + cutoff_m) - (DEFAULT_OPEN_ET[0] * 60 + DEFAULT_OPEN_ET[1])
+            if ev.eligible_minute_et >= total_mins - flatten_before_close_minutes:
+                continue
+        shifted.append(
+            IntradayEdgarEvent(
+                symbol=ev.symbol,
+                accession=ev.accession,
+                form=ev.form,
+                items=ev.items,
+                filing_date=ev.filing_date,
+                acceptance_et_iso=ev.acceptance_et_iso,
+                effective_session_date=new_date,
+                session_idx=new_idx,
+                timing_bucket=ev.timing_bucket,
+                eligible_minute_et=ev.eligible_minute_et,
+            )
+        )
+
+    shifted.sort(key=lambda e: (e.session_idx, e.eligible_minute_et, e.symbol, e.accession, e.form))
+    return tuple(shifted)
+
+
+def shift_edgar_panel_for_placebo(panel: EdgarAlignedPanel, *, shift_sessions: int = 10) -> EdgarAlignedPanel:
+    """Shift an `EdgarAlignedPanel` strictly forward with zero-fill and no wrap-around."""
+    if shift_sessions < 1:
+        raise ValueError(f"shift_sessions must be >= 1 to preserve causality, got {shift_sessions}")
+    t_len, a_len = panel.is_8k_202.shape
+    s_8k = np.zeros((t_len, a_len), dtype=bool)
+    s_10 = np.zeros((t_len, a_len), dtype=bool)
+    if shift_sessions < t_len:
+        s_8k[shift_sessions:] = panel.is_8k_202[:-shift_sessions]
+        s_10[shift_sessions:] = panel.is_10qk[:-shift_sessions]
+    s_all = s_8k | s_10
+    episodes_by_sym = {
+        sym: tuple(panel.dates[ti] for ti in np.flatnonzero(s_all[:, ai])) for ai, sym in enumerate(panel.symbols)
+    }
+    return EdgarAlignedPanel(
+        dates=panel.dates,
+        symbols=panel.symbols,
+        is_8k_202=s_8k,
+        is_10qk=s_10,
+        is_earnings_filing=s_all,
+        episode_dates_by_symbol=episodes_by_sym,
+        cutoff_date=panel.cutoff_date,
+    )
+
+
+def evaluate_causal_quote_entry(
+    direction: int,
+    bar_open: float,
+    target_notional_usd: float,
+    prior_bar_volume: float,
+    *,
+    prior_bar_volume_cap: float = 0.01,
+    entry_quote: QuoteSnapshot | None = None,
+    max_quote_spread_bps: float | None = 25.0,
+    prior_completed_spread_bps: float | None = None,
+    require_prior_completed_spread: bool = False,
+    max_prior_spread_bps: float | None = None,
+    require_entry_quote: bool = False,
+) -> QuoteEntryDecision:
+    """Evaluate a causal entry enforcing displayed depth (`> 0`) and completed-prior spreads."""
+    if direction not in (1, -1):
+        raise ValueError(f"direction must be 1 or -1, got {direction}")
+    if not math.isfinite(bar_open) or bar_open <= 0.0:
+        return QuoteEntryDecision(False, "INVALID_BAR_OPEN", 0.0, 0, False, None, 0.0)
+    if not math.isfinite(prior_bar_volume) or prior_bar_volume <= 0.0:
+        return QuoteEntryDecision(False, "MISSING_PRIOR_VOL", 0.0, 0, False, None, 0.0)
+    if not math.isfinite(target_notional_usd) or target_notional_usd <= 0.0:
+        return QuoteEntryDecision(False, "INVALID_NOTIONAL", 0.0, 0, False, None, 0.0)
+
+    vol_cap_shares = int(prior_bar_volume * prior_bar_volume_cap)
+    if vol_cap_shares <= 0:
+        return QuoteEntryDecision(False, "PARTICIPATION_ZERO", 0.0, 0, False, None, 0.0)
+
+    if require_entry_quote and entry_quote is None:
+        return QuoteEntryDecision(False, "QUOTE_MISSING", 0.0, 0, False, None, 0.0)
+
+    if entry_quote is not None:
+        sp_bps = entry_quote.spread_bps
+        if not math.isfinite(sp_bps):
+            return QuoteEntryDecision(False, "INVALID_QUOTE", 0.0, 0, False, None, 0.0)
+        if max_quote_spread_bps is not None and sp_bps > max_quote_spread_bps:
+            return QuoteEntryDecision(False, "QUOTE_SPREAD_CAP", 0.0, 0, False, sp_bps, 0.0)
+        contra_size = int(entry_quote.ask_size if direction == 1 else entry_quote.bid_size)
+        if contra_size <= 0:
+            return QuoteEntryDecision(False, "ZERO_DISPLAYED_DEPTH", 0.0, 0, False, sp_bps, 0.0)
+        entry_px = entry_quote.ask if direction == 1 else entry_quote.bid
+        shares = min(int(target_notional_usd // entry_px), vol_cap_shares, contra_size)
+        if shares <= 0:
+            return QuoteEntryDecision(False, "SIZE_ZERO", 0.0, 0, False, sp_bps, 0.0)
+        mid = 0.5 * (entry_quote.bid + entry_quote.ask)
+        half_diag = abs(entry_px - mid) * shares
+        return QuoteEntryDecision(True, None, entry_px, shares, True, sp_bps, half_diag)
+
+    if require_prior_completed_spread and (
+        prior_completed_spread_bps is None or not math.isfinite(prior_completed_spread_bps)
+    ):
+        return QuoteEntryDecision(False, "PRIOR_SPREAD_MISSING", 0.0, 0, False, None, 0.0)
+    if (
+        max_prior_spread_bps is not None
+        and prior_completed_spread_bps is not None
+        and prior_completed_spread_bps > max_prior_spread_bps
+    ):
+        return QuoteEntryDecision(False, "PRIOR_SPREAD_CAP", 0.0, 0, False, prior_completed_spread_bps, 0.0)
+
+    shares = min(int(target_notional_usd // bar_open), vol_cap_shares)
+    if shares <= 0:
+        return QuoteEntryDecision(False, "SIZE_ZERO", 0.0, 0, False, prior_completed_spread_bps, 0.0)
+    half_cost = (
+        bar_open * shares * (0.5 * prior_completed_spread_bps / 10_000.0)
+        if prior_completed_spread_bps is not None
+        else 0.0
+    )
+    return QuoteEntryDecision(True, None, bar_open, shares, False, prior_completed_spread_bps, half_cost)
+
+
+def account_roundtrip_trade(
+    direction: int,
+    entry: QuoteEntryDecision,
+    raw_exit_price: float,
+    *,
+    fees_usd: float = 0.0,
+    exit_quote: QuoteSnapshot | None = None,
+    expect_exit_quote: bool = False,
+    exit_spread_bps: float | None = None,
+    fallback_cost_bps_per_side: float = 0.0,
+) -> TradeAccountingResult:
+    """Compute roundtrip PnL without double-counting crossed quotes or fabricating exit coverage."""
+    if direction not in (1, -1):
+        raise ValueError(f"direction must be 1 or -1, got {direction}")
+    if not entry.admitted or entry.shares <= 0:
+        raise ValueError("entry must be admitted with positive shares")
+
+    shares = entry.shares
+    if exit_quote is not None and math.isfinite(exit_quote.spread_bps):
+        exit_price = exit_quote.bid if direction == 1 else exit_quote.ask
+        exit_quote_crossed = True
+        exit_quote_missing = False
+        exit_mid = 0.5 * (exit_quote.bid + exit_quote.ask)
+        exit_diag = abs(exit_price - exit_mid) * shares
+        exit_explicit_slip = 0.0
+    else:
+        exit_price = raw_exit_price
+        exit_quote_crossed = False
+        exit_quote_missing = expect_exit_quote
+        if exit_spread_bps is not None and math.isfinite(exit_spread_bps):
+            exit_explicit_slip = raw_exit_price * shares * (0.5 * exit_spread_bps / 10_000.0)
+            exit_diag = exit_explicit_slip
+        else:
+            exit_explicit_slip = raw_exit_price * shares * (fallback_cost_bps_per_side / 10_000.0)
+            exit_diag = exit_explicit_slip
+
+    if entry.entry_quote_crossed:
+        entry_explicit_slip = 0.0
+        entry_diag = entry.entry_half_spread_usd
+    elif entry.entry_spread_bps is not None and math.isfinite(entry.entry_spread_bps):
+        entry_explicit_slip = entry.entry_half_spread_usd
+        entry_diag = entry.entry_half_spread_usd
+    else:
+        entry_explicit_slip = entry.entry_price * shares * (fallback_cost_bps_per_side / 10_000.0)
+        entry_diag = entry_explicit_slip
+
+    gross_pnl = direction * (exit_price - entry.entry_price) * shares
+    explicit_slip = entry_explicit_slip + exit_explicit_slip
+    spread_diag = entry_diag + exit_diag
+    net_pnl = gross_pnl - fees_usd - explicit_slip
+    return TradeAccountingResult(
+        entry_price=entry.entry_price,
+        exit_price=exit_price,
+        shares=shares,
+        gross_pnl_usd=gross_pnl,
+        fees_usd=fees_usd,
+        explicit_slippage_usd=explicit_slip,
+        spread_diagnostic_usd=spread_diag,
+        net_pnl_usd=net_pnl,
+        entry_quote_crossed=entry.entry_quote_crossed,
+        exit_quote_crossed=exit_quote_crossed,
+        full_quote_roundtrip=entry.entry_quote_crossed and exit_quote_crossed,
+        exit_quote_missing=exit_quote_missing,
+    )
+
+
+def check_intrabar_exit(
+    direction: int,
+    bar_open: float,
+    bar_high: float,
+    bar_low: float,
+    stop_price: float,
+    target_price: float | None = None,
+    *,
+    is_entry_bar: bool = False,
+) -> tuple[str, float] | None:
+    """Evaluate stop-before-target conservatively, including on the entry bar itself."""
+    if direction not in (1, -1):
+        raise ValueError(f"direction must be 1 or -1, got {direction}")
+
+    if direction == 1:
+        if not is_entry_bar and bar_open <= stop_price:
+            return ("STOP_GAP", bar_open)
+        if bar_low <= stop_price:
+            return ("STOP", stop_price)
+        if target_price is not None:
+            if not is_entry_bar and bar_open >= target_price:
+                return ("TARGET_GAP", bar_open)
+            if bar_high >= target_price:
+                return ("TARGET", target_price)
+        return None
+
+    if not is_entry_bar and bar_open >= stop_price:
+        return ("STOP_GAP", bar_open)
+    if bar_high >= stop_price:
+        return ("STOP", stop_price)
+    if target_price is not None:
+        if not is_entry_bar and bar_open <= target_price:
+            return ("TARGET_GAP", bar_open)
+        if bar_low <= target_price:
+            return ("TARGET", target_price)
+    return None
 
 
 def compute_causal_eap_windows(
