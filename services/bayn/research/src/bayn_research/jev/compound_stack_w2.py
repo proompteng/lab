@@ -22,7 +22,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -595,6 +595,13 @@ class CompoundReplayConfig:
     # Reg-T buying power multiplier: None uses exact #17456 cash/short-collateral mode;
     # 4.0 uses exact #17451 target-planner Reg-T BP mode (1.0x LONG + 1.5x SHORT).
     buying_power_multiplier: float | None = None
+    # Optional absolute dollar execution-risk-policy caps (default None preserves legacy callers).
+    max_order_notional_usd: float | None = None
+    max_symbol_exposure_usd: float | None = None
+    max_gross_exposure_usd: float | None = None
+    max_net_exposure_usd: float | None = None
+    max_daily_loss_usd: float | None = None
+    max_daily_traded_notional_usd: float | None = None
     incomplete_exit_policy: IncompleteExitPolicy = "mark_incomplete"
 
     def __post_init__(self) -> None:
@@ -608,6 +615,17 @@ class CompoundReplayConfig:
             raise ValueError("timed_exit_bonus_bps must be non-negative")
         if self.buying_power_multiplier is not None and self.buying_power_multiplier <= 0.0:
             raise ValueError("buying_power_multiplier must be positive when set")
+        for cap_name in (
+            "max_order_notional_usd",
+            "max_symbol_exposure_usd",
+            "max_gross_exposure_usd",
+            "max_net_exposure_usd",
+            "max_daily_loss_usd",
+            "max_daily_traded_notional_usd",
+        ):
+            cap_val = getattr(self, cap_name)
+            if cap_val is not None and (not math.isfinite(cap_val) or cap_val <= 0.0):
+                raise ValueError(f"{cap_name} must be finite and positive when set")
         if self.short_collateral_ratio <= 1.0:
             raise ValueError("short_collateral_ratio must be > 1.0")
         if not (0.0 < self.max_participation_rate <= 1.0):
@@ -935,6 +953,7 @@ class CompoundReplayResult:
     stop_exit_count: int
     fixed_collar_breaches: int
     adaptive_collar_breaches: int
+    binding_bottleneck_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -963,9 +982,65 @@ class _PendingEnt:
     trade_notional_cap: float
     prior_bar_volume: float
     multiplier: float
+    decision_bottleneck: str = "UNKNOWN"
 
 
-def _compute_compound_headroom(
+@dataclass(frozen=True)
+class _HeadroomDetail:
+    trade_risk_budget: float
+    notional_cap: float
+    bp_used: float
+    total_short_collat: float
+    stop_risk_budget: float
+    agg_open_risk_rem: float
+    pos_weight_cap: float
+    abs_order_sym_cap: float
+    gross_weight_rem: float
+    abs_gross_rem: float
+    net_weight_rem: float
+    abs_net_rem: float
+    funding_notional: float
+    daily_turnover_rem: float
+
+
+def _identify_binding_bottleneck(
+    detail: _HeadroomDetail,
+    unit_stop: Decimal,
+    unit_price: float,
+    max_part_shares: int,
+) -> tuple[int, str]:
+    """Compute whole-share size and label the single binding constraint deterministically."""
+
+    def _cap_shares(budget: float, unit: Decimal | float) -> int | None:
+        if not math.isfinite(budget):
+            return None
+        return _floor_div_shares(budget, unit)
+
+    candidates: tuple[tuple[str, int | None], ...] = (
+        ("STOP_RISK_BUDGET", _cap_shares(detail.stop_risk_budget, unit_stop)),
+        ("AGG_OPEN_RISK", _cap_shares(detail.agg_open_risk_rem, unit_stop)),
+        ("ABS_ORDER_SYMBOL_CAP", _cap_shares(detail.abs_order_sym_cap, unit_price)),
+        ("POS_WEIGHT_CAP", _cap_shares(detail.pos_weight_cap, unit_price)),
+        ("ABS_GROSS_CAP", _cap_shares(detail.abs_gross_rem, unit_price)),
+        ("GROSS_WEIGHT_CAP", _cap_shares(detail.gross_weight_rem, unit_price)),
+        ("ABS_NET_CAP", _cap_shares(detail.abs_net_rem, unit_price)),
+        ("NET_WEIGHT_CAP", _cap_shares(detail.net_weight_rem, unit_price)),
+        ("BUYING_POWER_CAP", _cap_shares(detail.funding_notional, unit_price)),
+        ("DAILY_TURNOVER_CAP", _cap_shares(detail.daily_turnover_rem, unit_price)),
+        ("PRIOR_BAR_VOL_CAP", max(0, max_part_shares)),
+    )
+    best_name = "PRIOR_BAR_VOL_CAP"
+    best_shares: int | None = None
+    for name, sh in candidates:
+        if sh is None:
+            continue
+        if best_shares is None or sh < best_shares:
+            best_name = name
+            best_shares = sh
+    return best_shares or 0, best_name
+
+
+def _compute_compound_headroom_detail(
     direction: int,
     open_positions: Sequence[_OpenPos],
     pending_entries: Sequence[_PendingEnt],
@@ -975,7 +1050,8 @@ def _compute_compound_headroom(
     cfg: CompoundReplayConfig,
     *,
     risk_multiplier: float = 1.0,
-) -> tuple[float, float, float, float]:
+    daily_traded_notional_usd: float = 0.0,
+) -> _HeadroomDetail:
     held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
     open_net = sum(p.direction * p.notional_usd for p in open_positions)
     same_dir_pending = sum(pe.notional_usd for pe in pending_entries if pe.direction == direction)
@@ -1008,19 +1084,92 @@ def _compute_compound_headroom(
             else (available_cash / (cfg.short_collateral_ratio - 1.0) if direction == -1 else available_cash)
         )
 
-    rem_gross = max(0.0, eq * cfg.max_gross_weight - held_gross)
-    rem_net = (
+    pos_weight_cap = eq * cfg.max_position_weight
+    abs_order_sym_candidates = [v for v in (cfg.max_order_notional_usd, cfg.max_symbol_exposure_usd) if v is not None]
+    abs_order_sym_cap = min(abs_order_sym_candidates) if abs_order_sym_candidates else math.inf
+
+    gross_weight_rem = max(0.0, eq * cfg.max_gross_weight - held_gross)
+    abs_gross_rem = (
+        max(0.0, cfg.max_gross_exposure_usd - held_gross) if cfg.max_gross_exposure_usd is not None else math.inf
+    )
+
+    net_weight_rem = (
         max(0.0, eq * cfg.max_net_weight - open_net - same_dir_pending)
         if direction == 1
         else max(0.0, eq * cfg.max_net_weight + open_net - same_dir_pending)
     )
-    rem_risk = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
+    if cfg.max_net_exposure_usd is not None:
+        abs_net_rem = (
+            max(0.0, cfg.max_net_exposure_usd - open_net - same_dir_pending)
+            if direction == 1
+            else max(0.0, cfg.max_net_exposure_usd + open_net - same_dir_pending)
+        )
+    else:
+        abs_net_rem = math.inf
 
+    if cfg.max_daily_traded_notional_usd is not None:
+        pending_gross = sum(pe.notional_usd for pe in pending_entries)
+        daily_turnover_rem = max(0.0, cfg.max_daily_traded_notional_usd - daily_traded_notional_usd - pending_gross)
+    else:
+        daily_turnover_rem = math.inf
+
+    agg_open_risk_rem = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
     dd_bps = (day_peak - eq) / day_peak * BPS_SCALE if day_peak > 0.0 else 0.0
     throttle = max(0.0, 1.0 - dd_bps / cfg.hard_halt_drawdown_bps)
-    trade_risk_budget = min(eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier, rem_risk)
-    notional_cap = min(eq * cfg.max_position_weight, rem_gross, rem_net, funding_notional)
-    return trade_risk_budget, notional_cap, bp_used, total_short_collat
+    stop_risk_budget = eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier
+    trade_risk_budget = min(stop_risk_budget, agg_open_risk_rem)
+    notional_cap = min(
+        pos_weight_cap,
+        abs_order_sym_cap,
+        gross_weight_rem,
+        abs_gross_rem,
+        net_weight_rem,
+        abs_net_rem,
+        funding_notional,
+        daily_turnover_rem,
+    )
+    return _HeadroomDetail(
+        trade_risk_budget=trade_risk_budget,
+        notional_cap=notional_cap,
+        bp_used=bp_used,
+        total_short_collat=total_short_collat,
+        stop_risk_budget=stop_risk_budget,
+        agg_open_risk_rem=agg_open_risk_rem,
+        pos_weight_cap=pos_weight_cap,
+        abs_order_sym_cap=abs_order_sym_cap,
+        gross_weight_rem=gross_weight_rem,
+        abs_gross_rem=abs_gross_rem,
+        net_weight_rem=net_weight_rem,
+        abs_net_rem=abs_net_rem,
+        funding_notional=funding_notional,
+        daily_turnover_rem=daily_turnover_rem,
+    )
+
+
+def _compute_compound_headroom(
+    direction: int,
+    open_positions: Sequence[_OpenPos],
+    pending_entries: Sequence[_PendingEnt],
+    eq: float,
+    cash: float,
+    day_peak: float,
+    cfg: CompoundReplayConfig,
+    *,
+    risk_multiplier: float = 1.0,
+    daily_traded_notional_usd: float = 0.0,
+) -> tuple[float, float, float, float]:
+    detail = _compute_compound_headroom_detail(
+        direction,
+        open_positions,
+        pending_entries,
+        eq,
+        cash,
+        day_peak,
+        cfg,
+        risk_multiplier=risk_multiplier,
+        daily_traded_notional_usd=daily_traded_notional_usd,
+    )
+    return detail.trade_risk_budget, detail.notional_cap, detail.bp_used, detail.total_short_collat
 
 
 def _settle_open(
@@ -1033,6 +1182,8 @@ def _settle_open(
     day_pnl: float,
     last_stop_complete_min: dict[tuple[str, int], float],
     hard_halt_drawdown_bps: float,
+    *,
+    max_daily_loss_usd: float | None = None,
 ) -> tuple[list[_OpenPos], float, float, float, bool, float]:
     closing = [p for p in open_positions if p.release_minute <= cur_t]
     remaining = [p for p in open_positions if p.release_minute > cur_t]
@@ -1049,6 +1200,8 @@ def _settle_open(
         if eq > day_peak:
             day_peak = eq
         if day_peak > 0.0 and (day_peak - eq) / day_peak * BPS_SCALE >= hard_halt_drawdown_bps:
+            halted = True
+        if max_daily_loss_usd is not None and day_pnl <= -max_daily_loss_usd + 1e-9:
             halted = True
         if trade.is_stop:
             last_stop_complete_min[(trade.symbol, trade.direction)] = pos.release_minute
@@ -1084,6 +1237,7 @@ def replay_compound_portfolio(
     all_trades: list[SimulatedTrade] = []
     incomplete_exits: list[IncompleteExit] = []
     skip_counts: Counter[str] = Counter()
+    binding_bottleneck_counts: Counter[str] = Counter()
 
     peak_gross_usd = 0.0
     peak_gross_weight = 0.0
@@ -1116,6 +1270,7 @@ def replay_compound_portfolio(
         day_peak = cfg.starting_equity_usd
         halted = False
         day_net = 0.0
+        daily_traded_notional_usd = 0.0
         open_positions: list[_OpenPos] = []
         pending_entries: list[_PendingEnt] = []
         last_stop_complete_min: dict[tuple[str, int], float] = {}
@@ -1137,6 +1292,7 @@ def replay_compound_portfolio(
             _last_stop: dict[tuple[str, int], float] = last_stop_complete_min,
         ) -> None:
             nonlocal open_positions, pending_entries, eq, cash, day_peak, halted, day_net
+            nonlocal daily_traded_notional_usd
             nonlocal timed_exit_count, passive_filled_timed_exits, stop_exit_count
             nonlocal fixed_collar_breaches, adaptive_collar_breaches
             while True:
@@ -1144,6 +1300,7 @@ def replay_compound_portfolio(
                 if not due:
                     break
                 next_exec_t = min(pe.entry_minute for pe in due)
+                prev_open = open_positions
                 open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
                     float(next_exec_t),
                     open_positions,
@@ -1154,7 +1311,12 @@ def replay_compound_portfolio(
                     day_net,
                     _last_stop,
                     cfg.hard_halt_drawdown_bps,
+                    max_daily_loss_usd=cfg.max_daily_loss_usd,
                 )
+                remaining_ids = {id(p) for p in open_positions}
+                for pos in prev_open:
+                    if id(pos) not in remaining_ids and pos.trade is not None:
+                        daily_traded_notional_usd += pos.trade.shares * pos.trade.exit_price_usd
                 batch = [pe for pe in pending_entries if pe.entry_minute == next_exec_t]
                 pending_entries = [pe for pe in pending_entries if pe.entry_minute != next_exec_t]
                 for pe in batch:
@@ -1239,6 +1401,18 @@ def replay_compound_portfolio(
 
                     notional_in = shares * outcome.fill_price_usd
                     sizing_risk_usd = shares * float(sizing_stop_dec)
+                    daily_traded_notional_usd += notional_in
+                    binding_name = pe.decision_bottleneck
+                    if shares < pe.planned_shares:
+                        part_sh = max(0, max_part_shares)
+                        risk_sh = _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec)
+                        not_sh = _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), outcome.fill_price_usd)
+                        if part_sh == shares and part_sh <= risk_sh and part_sh <= not_sh:
+                            binding_name = "PRIOR_BAR_VOL_CAP"
+                        elif risk_sh == shares and risk_sh <= not_sh:
+                            binding_name = "EXEC_STOP_RISK_CLAMP"
+                        else:
+                            binding_name = "EXEC_NOTIONAL_CLAMP"
                     if skip_reason == "INCOMPLETE_EXIT":
                         skip_counts["INCOMPLETE_EXIT"] += 1
                         if cfg.incomplete_exit_policy == "raise":
@@ -1327,12 +1501,14 @@ def replay_compound_portfolio(
                         )
                     )
                     _track_utilization(open_positions, eq)
+                    binding_bottleneck_counts[binding_name] += 1
                     all_trades.append(trade)
 
         while t_idx < len(decision_times):
             cur_t = decision_times[t_idx]
             t_idx += 1
             _execute_due_pending(cur_t)
+            prev_open = open_positions
             open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
                 cur_t,
                 open_positions,
@@ -1343,7 +1519,12 @@ def replay_compound_portfolio(
                 day_net,
                 last_stop_complete_min,
                 cfg.hard_halt_drawdown_bps,
+                max_daily_loss_usd=cfg.max_daily_loss_usd,
             )
+            remaining_ids = {id(p) for p in open_positions}
+            for pos in prev_open:
+                if id(pos) not in remaining_ids and pos.trade is not None:
+                    daily_traded_notional_usd += pos.trade.shares * pos.trade.exit_price_usd
             if halted:
                 skip_counts["DAY_HALTED"] += 1
                 continue
@@ -1429,7 +1610,7 @@ def replay_compound_portfolio(
                 if cluster_dir_count >= cfg.max_same_dir_per_cluster:
                     continue
 
-                trade_risk_budget, notional_cap, _bp_used, _sc = _compute_compound_headroom(
+                detail = _compute_compound_headroom_detail(
                     p.direction,
                     open_positions,
                     pending_entries,
@@ -1438,7 +1619,10 @@ def replay_compound_portfolio(
                     day_peak,
                     cfg,
                     risk_multiplier=mult,
+                    daily_traded_notional_usd=daily_traded_notional_usd,
                 )
+                trade_risk_budget = detail.trade_risk_budget
+                notional_cap = detail.notional_cap
                 if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
                     skip_counts["NO_HEADROOM"] += 1
                     continue
@@ -1447,9 +1631,10 @@ def replay_compound_portfolio(
                 if plan_stop_dec <= 0:
                     continue
                 max_part_shares = math.floor(p.prior_bar_volume * cfg.max_participation_rate)
-                planned_shares = min(
-                    _floor_div_shares(trade_risk_budget, plan_stop_dec),
-                    _floor_div_shares(notional_cap, p.entry_proxy_usd),
+                planned_shares, decision_bottleneck = _identify_binding_bottleneck(
+                    detail,
+                    plan_stop_dec,
+                    p.entry_proxy_usd,
                     max_part_shares,
                 )
                 if planned_shares < 1:
@@ -1481,6 +1666,7 @@ def replay_compound_portfolio(
                         trade_notional_cap=notional_cap,
                         prior_bar_volume=p.prior_bar_volume,
                         multiplier=mult,
+                        decision_bottleneck=decision_bottleneck,
                     )
                 )
 
@@ -1495,6 +1681,7 @@ def replay_compound_portfolio(
             day_net,
             last_stop_complete_min,
             cfg.hard_halt_drawdown_bps,
+            max_daily_loss_usd=cfg.max_daily_loss_usd,
         )
         for pos in open_positions:
             if pos.trade is not None:
@@ -1560,6 +1747,7 @@ def replay_compound_portfolio(
         stop_exit_count=stop_exit_count,
         fixed_collar_breaches=fixed_collar_breaches,
         adaptive_collar_breaches=adaptive_collar_breaches,
+        binding_bottleneck_counts=dict(binding_bottleneck_counts),
     )
 
 

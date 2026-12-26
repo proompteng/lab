@@ -852,3 +852,236 @@ def test_cached_outcomes_do_not_leak_across_slippage_scenarios() -> None:
     assert stressed < clean
     cache.clear()
     assert net(replace(cfg, slippage_bps_per_side=5.0)) == stressed
+
+
+def test_absolute_dollar_caps_and_bottleneck_attribution() -> None:
+    d = "2026-11-10"
+    # Wide-enough stop (100bp -> $1/sh) and huge prior volume so notional caps bind before stop risk.
+    p1 = _proposal(
+        proposal_id="abs_sym",
+        symbol="NVDA",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=102.0,
+        prior_bar_volume=100_000.0,
+    )
+    p2 = _proposal(
+        proposal_id="abs_gross",
+        symbol="AAPL",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=102.0,
+        prior_bar_volume=100_000.0,
+    )
+    bars = {
+        ("NVDA", d): _flat_bars(100.0, volume=100_000.0),
+        ("AAPL", d): _flat_bars(100.0, volume=100_000.0),
+    }
+
+    # Live v7 style: 1.50 * $93,005.28 = $139,507.92, but abs cap is $139,358.
+    cfg_abs_sym = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_concurrent_positions=4,
+        max_gross_weight=2.50,
+        max_net_weight=1.667,
+        max_position_weight=1.50,
+        risk_budget_bps=500.0,
+        max_open_risk_bps=1_000.0,
+        buying_power_multiplier=4.0,
+        max_order_notional_usd=139_358.0,
+        max_symbol_exposure_usd=139_358.0,
+        max_gross_exposure_usd=232_264.0,
+        max_net_exposure_usd=154_873.0,
+    )
+    res_sym = replay_compound_portfolio({d: [p1]}, [d], bars, lambda *_: 1.0, cfg_abs_sym)
+    assert res_sym.replay.trade_count == 1
+    assert res_sym.replay.trades[0].shares == 1393
+    assert res_sym.replay.trades[0].notional_usd <= 139_358.0
+    assert res_sym.binding_bottleneck_counts.get("ABS_ORDER_SYMBOL_CAP") == 1
+
+    # Abs gross cap binds on second simultaneous trade even though relative gross allows more.
+    cfg_abs_gross = replace(
+        cfg_abs_sym,
+        max_order_notional_usd=120_000.0,
+        max_symbol_exposure_usd=120_000.0,
+        max_gross_exposure_usd=150_000.0,
+        max_net_exposure_usd=200_000.0,
+    )
+    res_gross = replay_compound_portfolio({d: [p1, p2]}, [d], bars, lambda *_: 1.0, cfg_abs_gross)
+    assert res_gross.replay.trade_count == 2
+    assert res_gross.replay.trades[0].shares == 1200
+    assert res_gross.replay.trades[1].shares == 300
+    assert res_gross.binding_bottleneck_counts.get("ABS_ORDER_SYMBOL_CAP") == 1
+    assert res_gross.binding_bottleneck_counts.get("ABS_GROSS_CAP") == 1
+
+    # Daily traded notional cap (live v4 style: $40k order, $200k daily turnover) blocks subsequent entries.
+    cfg_turn = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_concurrent_positions=4,
+        max_gross_weight=2.50,
+        max_net_weight=2.50,
+        max_position_weight=1.00,
+        risk_budget_bps=500.0,
+        max_open_risk_bps=1_000.0,
+        buying_power_multiplier=4.0,
+        max_order_notional_usd=40_000.0,
+        max_symbol_exposure_usd=40_000.0,
+        max_daily_traded_notional_usd=60_000.0,
+    )
+    res_turn = replay_compound_portfolio({d: [p1, p2]}, [d], bars, lambda *_: 1.0, cfg_turn)
+    assert res_turn.replay.trade_count == 2
+    assert res_turn.replay.trades[0].shares == 400
+    assert res_turn.replay.trades[1].shares == 200
+    assert res_turn.binding_bottleneck_counts.get("ABS_ORDER_SYMBOL_CAP") == 1
+    assert res_turn.binding_bottleneck_counts.get("DAILY_TURNOVER_CAP") == 1
+
+    # Absolute daily loss halt stops new entries after realized loss >= max_daily_loss_usd even if halt_bps is huge.
+    bars_loss = {
+        ("NVDA", d): _flat_bars(100.0, volume=100_000.0),
+        ("AAPL", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    bars_loss[("NVDA", d)][12] = _bar(100.0, 100.0, 98.5, 98.6, volume=100_000.0)  # stops NVDA at 99.0 (-$1,000)
+    p_late = _proposal(
+        proposal_id="after_loss",
+        symbol="AAPL",
+        decision_minute=20.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=102.0,
+        prior_bar_volume=100_000.0,
+    )
+    cfg_loss = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_concurrent_positions=4,
+        max_gross_weight=2.50,
+        max_net_weight=2.50,
+        max_position_weight=1.50,
+        risk_budget_bps=500.0,
+        max_open_risk_bps=1_000.0,
+        hard_halt_drawdown_bps=5_000.0,
+        buying_power_multiplier=4.0,
+        max_order_notional_usd=100_000.0,
+        max_daily_loss_usd=500.0,
+    )
+    res_loss = replay_compound_portfolio({d: [p1, p_late]}, [d], bars_loss, lambda *_: 1.0, cfg_loss)
+    assert res_loss.replay.trade_count == 1
+    assert res_loss.replay.skip_counts.get("DAY_HALTED") == 1
+
+
+def test_bottleneck_attribution_covers_stop_risk_agg_bp_net_and_vol() -> None:
+    d = "2026-11-10"
+    bars = {
+        ("NVDA", d): _flat_bars(100.0, volume=100_000.0),
+        ("AAPL", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    p_wide = _proposal(
+        proposal_id="p_stop",
+        symbol="NVDA",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=98.0,
+        target_price=104.0,
+        prior_bar_volume=100_000.0,
+    )
+    # Stop risk budget binds: $100k * 100bp = $1,000 / $2 = 500 shares.
+    cfg_stop = CompoundReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_gross_weight=2.5,
+        max_net_weight=2.5,
+        max_position_weight=1.5,
+        risk_budget_bps=100.0,
+        max_open_risk_bps=500.0,
+        buying_power_multiplier=4.0,
+    )
+    res_stop = replay_compound_portfolio({d: [p_wide]}, [d], bars, lambda *_: 1.0, cfg_stop)
+    assert res_stop.replay.trades[0].shares == 500
+    assert res_stop.binding_bottleneck_counts.get("STOP_RISK_BUDGET") == 1
+
+    # Aggregate open risk binds on second trade.
+    p_wide2 = _proposal(
+        proposal_id="p_agg",
+        symbol="AAPL",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=98.0,
+        target_price=104.0,
+        prior_bar_volume=100_000.0,
+    )
+    cfg_agg = replace(cfg_stop, max_open_risk_bps=150.0)
+    res_agg = replay_compound_portfolio({d: [p_wide, p_wide2]}, [d], bars, lambda *_: 1.0, cfg_agg)
+    assert res_agg.replay.trade_count == 2
+    assert res_agg.replay.trades[1].shares == 250
+    assert res_agg.binding_bottleneck_counts.get("AGG_OPEN_RISK") == 1
+
+    # Prior bar volume cap binds.
+    p_thin = _proposal(
+        proposal_id="p_vol",
+        symbol="NVDA",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=102.0,
+        prior_bar_volume=400.0,
+    )
+    res_vol = replay_compound_portfolio({d: [p_thin]}, [d], bars, lambda *_: 1.0, cfg_stop)
+    assert res_vol.replay.trades[0].shares == 100
+    assert res_vol.binding_bottleneck_counts.get("PRIOR_BAR_VOL_CAP") == 1
+
+    # Position weight cap binds.
+    cfg_pos = replace(cfg_stop, max_position_weight=0.50, risk_budget_bps=500.0, max_open_risk_bps=1_000.0)
+    res_pos = replay_compound_portfolio({d: [p_wide]}, [d], bars, lambda *_: 1.0, cfg_pos)
+    assert res_pos.replay.trades[0].shares == 500
+    assert res_pos.binding_bottleneck_counts.get("POS_WEIGHT_CAP") == 1
+
+    # Net weight cap binds.
+    cfg_net = replace(cfg_pos, max_position_weight=1.50, max_net_weight=0.40)
+    res_net = replay_compound_portfolio({d: [p_wide]}, [d], bars, lambda *_: 1.0, cfg_net)
+    assert res_net.replay.trades[0].shares == 400
+    assert res_net.binding_bottleneck_counts.get("NET_WEIGHT_CAP") == 1
+
+    # Gross weight cap binds.
+    cfg_gross = replace(cfg_pos, max_position_weight=1.50, max_net_weight=2.0, max_gross_weight=0.30)
+    res_gross = replay_compound_portfolio({d: [p_wide]}, [d], bars, lambda *_: 1.0, cfg_gross)
+    assert res_gross.replay.trades[0].shares == 300
+    assert res_gross.binding_bottleneck_counts.get("GROSS_WEIGHT_CAP") == 1
+
+    # Buying power cap binds.
+    cfg_bp = replace(
+        cfg_pos,
+        max_position_weight=2.0,
+        max_net_weight=2.0,
+        max_gross_weight=2.0,
+        buying_power_multiplier=0.5,
+    )
+    res_bp = replay_compound_portfolio({d: [p_wide]}, [d], bars, lambda *_: 1.0, cfg_bp)
+    assert res_bp.replay.trades[0].shares == 500
+    assert res_bp.binding_bottleneck_counts.get("BUYING_POWER_CAP") == 1
+
+
+def test_negative_absolute_dollar_caps_rejected() -> None:
+    for field_name in (
+        "max_order_notional_usd",
+        "max_symbol_exposure_usd",
+        "max_gross_exposure_usd",
+        "max_net_exposure_usd",
+        "max_daily_loss_usd",
+        "max_daily_traded_notional_usd",
+    ):
+        with pytest.raises(ValueError, match=field_name):
+            CompoundReplayConfig(**{field_name: 0.0})
+        with pytest.raises(ValueError, match=field_name):
+            CompoundReplayConfig(**{field_name: -1.0})
