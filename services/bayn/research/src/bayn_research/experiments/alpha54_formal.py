@@ -17,7 +17,14 @@ from bayn_research.data.alpha44 import filing_pivot, load_panel
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator, register, shadow_input
-from bayn_research.experiments.alpha44_formal import formal_replays, publish, read_json, run_shadow, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    publish,
+    read_json,
+    run_shadow,
+    verify_source,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_protocol import MAX_CORRELATION, MAX_PBO, MIN_DSR, MIN_SHARPE, PHASES
 from bayn_research.experiments.alpha50_formal import native_prefix_passes, verify_fold_evidence, verify_primary_surfaces
@@ -330,6 +337,7 @@ def evaluate(market, inputs, cuda, registry, output):
     dates = panel.dates[WARMUP:]
     peer, peer_evidence = registered_alpha50(dates)
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         family, cpcv, turnover, active = verify_phases(paths, dates, gpu, canonical)
     primary = family[PRIMARY_INDEX, COMPACT_COSTS.index(5)]
     correlations = dict(
@@ -347,6 +355,7 @@ def evaluate(market, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA54,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=CAPACITY_PARAMETERS,

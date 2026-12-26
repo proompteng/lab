@@ -2,12 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: keycloak
 resources:
-  - postgres-upgrade-backup.yaml
   - server-upgrade-backup.yaml
-  - agents-shell-client-bootstrap-job.yaml
-  - agents-shell-client-sealedsecret.yaml
-  - agents-shell-openwebui-client-sealedsecret.yaml
-  - agents-shell-user-sealedsecret.yaml
   - headlamp-client-bootstrap-job.yaml
   - headlamp-client-sealedsecret.yaml
   - ingressroute.yaml
@@ -19,6 +14,7 @@ resources:
   - certificate.yaml
   - network-policy.yaml
   - pod-disruption-budget.yaml
+  - kubernetes-cli
   - platform
   - tengri
 configMapGenerator:
@@ -46,7 +42,34 @@ configMapGenerator:
       - webauthn-register.ftl=proompteng/theme/login/webauthn-register.ftl
       - webauthn-authenticate.ftl=proompteng/theme/login/webauthn-authenticate.ftl
       - delete-credential.ftl=proompteng/theme/login/delete-credential.ftl
+      - login-oauth2-device-verify-user-code.ftl=proompteng/theme/login/login-oauth2-device-verify-user-code.ftl
+      - login-oauth-grant.ftl=proompteng/theme/login/login-oauth-grant.ftl
+      - info.ftl=proompteng/theme/login/info.ftl
+      - error.ftl=proompteng/theme/login/error.ftl
+      - logout-confirm.ftl=proompteng/theme/login/logout-confirm.ftl
+      - login-page-expired.ftl=proompteng/theme/login/login-page-expired.ftl
+      - select-authenticator.ftl=proompteng/theme/login/select-authenticator.ftl
+      - webauthn-error.ftl=proompteng/theme/login/webauthn-error.ftl
+      - login-update-password.ftl=proompteng/theme/login/login-update-password.ftl
+      - login-reset-password.ftl=proompteng/theme/login/login-reset-password.ftl
+      - login-verify-email.ftl=proompteng/theme/login/login-verify-email.ftl
+      - login-otp.ftl=proompteng/theme/login/login-otp.ftl
+      - code.ftl=proompteng/theme/login/code.ftl
+      - frontchannel-logout.ftl=proompteng/theme/login/frontchannel-logout.ftl
+      - login-config-totp.ftl=proompteng/theme/login/login-config-totp.ftl
+      - login-recovery-authn-code-config.ftl=proompteng/theme/login/login-recovery-authn-code-config.ftl
+      - login-recovery-authn-code-input.ftl=proompteng/theme/login/login-recovery-authn-code-input.ftl
+      - login-update-profile.ftl=proompteng/theme/login/login-update-profile.ftl
+      - update-email.ftl=proompteng/theme/login/update-email.ftl
+      - delete-account-confirm.ftl=proompteng/theme/login/delete-account-confirm.ftl
+      - login-reset-otp.ftl=proompteng/theme/login/login-reset-otp.ftl
+      - link-idp-action.ftl=proompteng/theme/login/link-idp-action.ftl
+      - login-idp-link-confirm.ftl=proompteng/theme/login/login-idp-link-confirm.ftl
+      - login-idp-link-confirm-override.ftl=proompteng/theme/login/login-idp-link-confirm-override.ftl
+      - login-idp-link-email.ftl=proompteng/theme/login/login-idp-link-email.ftl
+      - terms.ftl=proompteng/theme/login/terms.ftl
       - proompteng.css=proompteng/theme/login/resources/css/proompteng.css
+      - deviceCode.js=proompteng/theme/login/resources/js/deviceCode.js
       - webauthnAuthenticate.js=proompteng/theme/login/resources/js/webauthnAuthenticate.js
       - webauthnRegister.js=proompteng/theme/login/resources/js/webauthnRegister.js
       - messages_en.properties=proompteng/theme/login/messages/messages_en.properties

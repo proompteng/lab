@@ -10,7 +10,6 @@ resources:
 configMapGenerator:
   - name: auto-ontology-sql-routing
     files:
-      - sql-routing.patch
       - model-error-propagation.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
@@ -21,20 +20,24 @@ configMapGenerator:
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg
+  - name: auto-ontology-frontend-oauth
+    files:
+      - frontend-oauth-offline-access.mjs
 helmCharts:
   - name: auto-ontology
     releaseName: auto-ontology
     namespace: auto-ontology
-    version: 1.3.0
+    version: 1.4.0
     repo: https://helm.ngc.nvidia.com/nvidia
     valuesFile: values.yaml
 patches:
+  - path: frontend-oauth-offline-access.patch.yaml
   - path: ingestion-timeout.patch.yaml
   - path: sql-routing-deployment.patch.yaml
-  # Helm emits this Deployment without a namespace. Match the generated ConfigMap for hash rewriting.
+  # Helm emits these Deployments without a namespace. Match the generated ConfigMaps for hash rewriting.
   - target:
       kind: Deployment
-      name: auto-ontology|ingestion
+      name: auto-ontology|frontend|ingestion
     patch: |-
       - op: add
         path: /metadata/namespace
@@ -69,6 +72,16 @@ patches:
                     mountPath: /var/lib/postgresql
 
 replacements:
+  - source:
+      kind: Deployment
+      name: frontend
+      fieldPath: spec.template.spec.containers.[name=frontend].image
+    targets:
+      - select:
+          kind: Deployment
+          name: frontend
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=patch-oauth-offline-access].image
   - source:
       kind: Deployment
       name: ingestion

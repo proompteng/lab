@@ -23,13 +23,13 @@ const withReplayFile = <T>(json: string, use: (path: string) => T): T => {
 
 const sleeves = [
   { sleeveId: 'B0', ownedSymbols: ['SPY'], maxWeightMicros: '250000' },
-  { sleeveId: 'Macro V3', ownedSymbols: ['TLT'], maxWeightMicros: '500000' },
+  { sleeveId: 'Intraday B1', ownedSymbols: ['SMH'], maxWeightMicros: '500000' },
 ]
-const observe = (b0: string, macro: string) =>
+const observe = (b0: string, b1: string) =>
   sleeves.map(({ sleeveId }, index) => ({
     sleeveId,
     manifestGen: 0,
-    returnMicros: index === 0 ? b0 : macro,
+    returnMicros: index === 0 ? b0 : b1,
     decayDiffMicros: '0',
     hasPendingExposure: false,
   }))
@@ -93,7 +93,7 @@ test('--demo emits reproducible advisory-only receipts with a paper candidate, m
   expect(report.snapshots[0].sleeves[2]).toMatchObject({ sleeveId: 'Sleeve #3', lifecycle: 'PaperShadow' })
   expect(report.snapshots[3].closingPlan.experimentWeightMicros).toBe('25000')
   expect(report.snapshots[4].sleeves[1]).toMatchObject({
-    sleeveId: 'Macro V3',
+    sleeveId: 'Intraday B1',
     lifecycle: 'Retired',
     decayWealth: '2744000000',
     decayAlarm: true,
@@ -105,7 +105,7 @@ test('--demo emits reproducible advisory-only receipts with a paper candidate, m
   }
 })
 
-test('--input replays B0 and Macro V3 without a third sleeve and compares cumulative growth', () => {
+test('--input replays B0 and Intraday B1 without a third sleeve and compares cumulative growth', () => {
   const result = withReplayFile(JSON.stringify(replay), (path) => run('--input', path))
   expect(result.stderr.toString()).toBe('')
   expect(result.exitCode).toBe(0)
@@ -114,7 +114,7 @@ test('--input replays B0 and Macro V3 without a third sleeve and compares cumula
   expect(report.snapshots).toHaveLength(2)
   expect(report.snapshots[0].openingPlan.sleeveWeights).toEqual([
     { sleeveId: 'B0', weightMicros: '250000' },
-    { sleeveId: 'Macro V3', weightMicros: '500000' },
+    { sleeveId: 'Intraday B1', weightMicros: '500000' },
   ])
   expect(report.snapshots[0].closingWealthMicros).toBe('101250000')
   expect(report.snapshots[1].closingWealthMicros).toBe('102262500')

@@ -97,6 +97,8 @@ const successful = {
   LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
+  SHADOW_WORKER_RELEVANT: 'false',
+  SHADOW_WORKER_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
   PR_CHECKS_RESULT: 'success',
   POSTGRES_RELEVANT: 'true',
@@ -156,7 +158,7 @@ const run = async (overrides: Record<string, string>) => {
 }
 
 test('exact-revision callers must select full validation and all specialty suites', async () => {
-  expect(gate.env?.EXACT_REVISION).toBe("${{ github.event_name != 'pull_request' }}")
+  expect(gate.env?.EXACT_REVISION).toBe("${{ github.event_name != 'pull_request' && inputs.base_sha == '' }}")
   expect((await run({ EXACT_REVISION: 'true' })).exit).toBe(0)
   for (const flag of ['FULL_RELEVANT', 'LEDGER_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
     const failed = await run({ EXACT_REVISION: 'true', [flag]: 'false' })
@@ -165,6 +167,24 @@ test('exact-revision callers must select full validation and all specialty suite
       'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.',
     )
   }
+})
+
+test('shadow-worker changes require pr-checks and shadow-worker-tests without full or fast tiers', async () => {
+  const shadowOnly = {
+    ...noChecks,
+    PR_CHECKS_RELEVANT: 'true',
+    PR_CHECKS_RESULT: 'success',
+    SHADOW_WORKER_RELEVANT: 'true',
+    SHADOW_WORKER_RESULT: 'success',
+  }
+  expect((await run(shadowOnly)).exit).toBe(0)
+  for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
+    const failed = await run({ ...shadowOnly, SHADOW_WORKER_RESULT: outcome })
+    expect(failed.exit).toBe(1)
+    expect(failed.stderr).toContain('SHADOW_WORKER_RESULT must be success')
+  }
+  expect((await run({ ...shadowOnly, PR_CHECKS_RELEVANT: 'false', PR_CHECKS_RESULT: 'skipped' })).exit).toBe(1)
+  expect((await run({ ...successful, SHADOW_WORKER_RELEVANT: 'true', SHADOW_WORKER_RESULT: 'success' })).exit).toBe(1)
 })
 
 test('the full tier must select every full check and cannot select the fast tier', async () => {
@@ -354,11 +374,18 @@ esac
 
 test('market-data fixture runs for Bayn changes and participates in the existing release gate', () => {
   expect(replay.needs).toBe('changes')
+  expect(replay.steps.map((step) => step.run)).toEqual(
+    expect.arrayContaining([
+      'timeout 8m bash services/bayn/scripts/test-market-data-replay.sh',
+      'timeout 10m bash services/bayn/scripts/test-market-data-replay.sh --session',
+    ]),
+  )
   expect(replay['timeout-minutes']).toBeLessThanOrEqual(15)
   for (const [job, result, selector] of [
     ['gepa', 'GEPA_RESULT', 'gepa'],
     ['research', 'RESEARCH_RESULT', 'research'],
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
+    ['shadow-worker-tests', 'SHADOW_WORKER_RESULT', 'shadow_worker'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
     ['ledger-integration', 'LEDGER_RESULT', 'ledger'],

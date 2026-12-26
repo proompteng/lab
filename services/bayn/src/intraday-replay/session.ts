@@ -104,6 +104,7 @@ export const makeStreamingReplaySession = <SourceError, BrokerError>(events: {
               case DecisionReadinessReason.TurnoverBudgetExhausted:
               case DecisionReadinessReason.LookbackWarmup:
               case DecisionReadinessReason.NoEligibleCandidate:
+              case DecisionReadinessReason.EntryWindowClosed:
               case DecisionReadinessReason.SignalWindowObserved:
                 break
               case DecisionReadinessReason.DecisionPending:
@@ -209,6 +210,7 @@ export const driveReplaySession = <E>(
           case DecisionReadinessReason.TurnoverBudgetExhausted:
           case DecisionReadinessReason.LookbackWarmup:
           case DecisionReadinessReason.NoEligibleCandidate:
+          case DecisionReadinessReason.EntryWindowClosed:
           case DecisionReadinessReason.SignalWindowObserved:
             break
           case DecisionReadinessReason.DecisionPending:

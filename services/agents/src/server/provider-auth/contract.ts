@@ -1,3 +1,4 @@
+import { canonicalizeAgyModelIdentifier, DEFAULT_AGY_ADC_MODEL, DEFAULT_AGY_CLI_MODEL } from '../../agy-model'
 import { asRecord, asString, readNested } from '../primitives'
 
 export const PROVIDER_AUTH_LEASE_ANNOTATION = 'agents.proompteng.ai/provider-auth-lease'
@@ -30,6 +31,13 @@ export type AgentProviderAuthorizationConfig = {
   readonly account: string
   readonly allowSwarmDelegation: boolean
   readonly requireJobRuntime: boolean
+  readonly protectedVolumes: readonly string[]
+  readonly protectedServiceAccount: string | null
+}
+
+export type AgentProviderWorkloadIsolationConfig = {
+  readonly providerName: string
+  readonly namespace: string
   readonly protectedVolumes: readonly string[]
   readonly protectedServiceAccount: string | null
 }
@@ -154,20 +162,61 @@ export const parseProviderAuthorization = (
   }
 }
 
+/**
+ * Extracts workload isolation boundaries (protected PVCs and dedicated runner ServiceAccount)
+ * independently of `spec.authorization.mode`.
+ *
+ * Returns `null` when a provider declares no protected PVC volumes (via `spec.workload.volumes`
+ * or `spec.authorization.protectedVolumes`). Providers that mount personal or shared credential
+ * volumes (such as `agy-ultra` with `mode: "none"`) still isolate interactive Pod access and
+ * PVC/VolumeSnapshot copy operations from `system:*` service accounts regardless of Pod name.
+ */
+export const parseProviderWorkloadIsolation = (
+  provider: Record<string, unknown>,
+  fallbackNamespace?: string,
+): AgentProviderWorkloadIsolationConfig | null => {
+  const protectedVolumes = extractProtectedVolumes(provider)
+  if (protectedVolumes.length === 0) return null
+  const providerName = asString(readNested(provider, ['metadata', 'name']))?.trim() ?? ''
+  const namespace = asString(readNested(provider, ['metadata', 'namespace']))?.trim() || fallbackNamespace?.trim() || ''
+  if (!providerName || !namespace) {
+    throw new ProviderAuthorizationError(
+      400,
+      'Workload-isolated AgentProvider requires metadata.name and namespace',
+      'InvalidAuthPolicy',
+    )
+  }
+  const protectedServiceAccount =
+    asString(readNested(provider, ['spec', 'workload', 'serviceAccountName']))?.trim() || null
+  return {
+    providerName,
+    namespace,
+    protectedVolumes,
+    protectedServiceAccount,
+  }
+}
+
 export const resolveEffectiveProviderModel = (
   provider: Record<string, unknown>,
   explicitModel?: string | null,
 ): string => {
+  const adapterType = asString(readNested(provider, ['spec', 'adapter', 'type']))
+  const agyAdcAuth = readNested(provider, ['spec', 'adapter', 'agy', 'adcAuth']) === true
+  const agyDefault =
+    adapterType === 'agy-cli' ? (agyAdcAuth ? DEFAULT_AGY_ADC_MODEL : DEFAULT_AGY_CLI_MODEL) : undefined
   const candidates = [
     explicitModel,
     asString(readNested(provider, ['spec', 'adapter', 'agy', 'model'])),
+    agyDefault,
     asString(readNested(provider, ['spec', 'adapter', 'codex', 'model'])),
     asString(readNested(provider, ['spec', 'envTemplate', 'AGENTS_SWARM_MODEL'])),
     asString(readNested(provider, ['spec', 'envTemplate', 'ANYPI_MODEL'])),
   ]
   for (const candidate of candidates) {
     const trimmed = candidate?.trim()
-    if (trimmed && VALID_MODEL.test(trimmed)) return trimmed
+    if (!trimmed) continue
+    const normalized = adapterType === 'agy-cli' ? (canonicalizeAgyModelIdentifier(trimmed) ?? trimmed) : trimmed
+    if (VALID_MODEL.test(normalized)) return normalized
   }
   return ''
 }

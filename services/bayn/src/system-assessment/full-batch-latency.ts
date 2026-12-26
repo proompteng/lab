@@ -7,12 +7,13 @@ import { MutationEventType, type MutationEvent } from '../execution/mutations/mo
 import { canonicalHashV1Result } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanVersion } from '../jev/batch'
+import { matchesQualifyingJevProtocolIdentity } from '../jev/protocol'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
-import { jevProtocolIdentityMatches } from '../shadow-decision-contract'
 import { measureControllerLatency, nearestRank95 } from './controller-latency'
 import { sourceFitsRegisteredSession } from './decision-work'
 import type { ScheduledEvaluation } from './policy'
 import type { SystemSourceCut } from './source-cut'
+import { compareCodePoint } from '../compare'
 
 const submissionResolved = (event: MutationEvent) =>
   event.eventType === MutationEventType.SubmitAccepted ||
@@ -128,7 +129,7 @@ export const measureFullBatchLatency = (
         observation.portfolio.brokerState.account.accountId !== identity.accountId ||
         candidate === undefined ||
         observation.authorityGenerationHash !== candidate.authorityGenerationHash ||
-        !jevProtocolIdentityMatches(observation.protocol, candidate.protocolHash) ||
+        !matchesQualifyingJevProtocolIdentity(observation.protocol, candidate.protocolHash) ||
         !sourceFitsRegisteredSession(observation.manifest, registration, observation.observedAt)
       ) {
         violations.push(`BATCH_SCOPE_OR_CONTENT_MISMATCH:${plan.success.batchId}`)
@@ -137,7 +138,7 @@ export const measureFullBatchLatency = (
       const related = passesByObservation.get(plan.success.observationHash) ?? []
       const start = related
         .filter((pass) => pass.issuedAt <= plan.success.observedAt && plan.success.observedAt <= pass.completedAt)
-        .toSorted((a, b) => a.issuedAt.localeCompare(b.issuedAt))[0]
+        .toSorted((a, b) => compareCodePoint(a.issuedAt, b.issuedAt))[0]
       if (start === undefined) missing.push(`MISSING_ORIGINAL_BATCH_COMMAND:${plan.success.batchId}`)
       if (batch.result === null) {
         missing.push(`UNFINISHED_BATCH:${plan.success.batchId}`)
@@ -154,7 +155,7 @@ export const measureFullBatchLatency = (
       if (batchWitness !== undefined) endTimes.push(batchWitness)
       const finishedPass = related
         .filter((pass) => pass.completedAt >= batchCompletedAt)
-        .toSorted((a, b) => a.completedAt.localeCompare(b.completedAt))[0]
+        .toSorted((a, b) => compareCodePoint(a.completedAt, b.completedAt))[0]
       if (finishedPass === undefined) missing.push(`MISSING_BATCH_COMPLETION_COMMAND:${plan.success.batchId}`)
       else endTimes.push(finishedPass.witnessedAt)
       const decisions = decisionsByBatch.get(plan.success.batchId) ?? []
@@ -292,7 +293,9 @@ export const measureFullBatchLatency = (
       p95FullBatchMs: complete ? nearestRank95(samples.map((sample) => sample.durationMs)) : null,
       admittedBatchCount: seen.size,
       measuredBatchCount: samples.length,
-      samples: samples.toSorted((a, b) => a.startedAt.localeCompare(b.startedAt) || a.batchId.localeCompare(b.batchId)),
+      samples: samples.toSorted(
+        (a, b) => compareCodePoint(a.startedAt, b.startedAt) || compareCodePoint(a.batchId, b.batchId),
+      ),
       missing: [...new Set(missing)],
       violations: [...new Set(violations)],
       limitations: [

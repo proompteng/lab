@@ -149,7 +149,10 @@ export const createOpenAiCompatibleManagedAdapter = (config: OpenAiCompatibleMan
           ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}),
           ...config.extraHeaders,
         }
-        const response = await fetchImpl(`${baseUrl}/v1/chat/completions`, {
+        const completionsUrl = baseUrl.endsWith('/v1')
+          ? `${baseUrl}/chat/completions`
+          : `${baseUrl}/v1/chat/completions`
+        const response = await fetchImpl(completionsUrl, {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
@@ -306,10 +309,10 @@ export const createHttpNativeProviderBridge = (config: HttpNativeProviderBridgeC
       redirect: 'error',
       headers: {
         'content-type': 'application/json',
-        'x-agents-workspace-uid': fenceHeaders.workspaceUid,
-        'x-agents-attempt-generation': String(fenceHeaders.attemptGeneration),
-        ...(fenceHeaders.operationId ? { 'x-agents-operation-id': fenceHeaders.operationId } : {}),
-        ...(fenceHeaders.inputDigest ? { 'x-agents-input-digest': fenceHeaders.inputDigest } : {}),
+        'x-agent-run-workspace-uid': fenceHeaders.workspaceUid,
+        'x-agent-run-attempt-generation': String(fenceHeaders.attemptGeneration),
+        ...(fenceHeaders.operationId ? { 'x-agent-run-operation-id': fenceHeaders.operationId } : {}),
+        ...(fenceHeaders.inputDigest ? { 'x-agent-run-input-digest': fenceHeaders.inputDigest } : {}),
         ...(config.bearerToken ? { authorization: `Bearer ${config.bearerToken}` } : {}),
       },
       body: JSON.stringify(payload),
@@ -482,7 +485,14 @@ export const createKubernetesManagedProviderRegistry = ({
       asString(readNested(spec, ['adapter', 'codex', 'model'])) ??
       asString(readNested(spec, ['adapter', 'agy', 'model']))
     if (openAiBaseUrl && openAiModel) {
-      const apiKey = secrets.get('OPENAI_API_KEY') ?? secrets.get('ANYPI_API_KEY') ?? secrets.get('LLM_API_KEY')
+      const apiKey =
+        secrets.get('OPENAI_API_KEY') ??
+        secrets.get('ANYPI_API_KEY') ??
+        secrets.get('LLM_API_KEY') ??
+        asString(envTemplate.OPENAI_API_KEY) ??
+        asString(envTemplate.ANYPI_API_KEY) ??
+        asString(envTemplate.LLM_API_KEY) ??
+        undefined
       return createOpenAiCompatibleManagedAdapter({
         provider: providerName,
         baseUrl: openAiBaseUrl,

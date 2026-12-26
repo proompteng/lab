@@ -16,14 +16,18 @@ import { jevSignalDueAtMs, jevSignalWindowEndMs } from '../jev/observation-query
 import { NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema } from '../schemas'
 import {
   isSnapshotExecutionMarketDataBinding,
-  jevProtocolIdentityMatches,
   type RecordedExecutionDecisionDocument as ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { isNativeSystemRegistration, isStrategyBoundSystemRegistration, type ScheduledEvaluation } from './policy'
 import { isAlphaBinding, ResearchStrategyEngine, validateResearchStrategyBinding } from './strategy-binding'
 import type { RecordedProtectedEntryTarget as ProtectedEntryTarget } from '../strategy/runtime-decision'
-import { JevProtocolSchema, usesJevOnlyInference, type JevProtocolMaterial } from '../jev/protocol'
+import {
+  JevProtocolSchema,
+  matchesQualifyingJevProtocolIdentity,
+  usesJevOnlyInference,
+  type JevProtocolMaterial,
+} from '../jev/protocol'
 import { qualificationCalendar } from './calendar'
 import { SnapshotCalendarSchema } from '../market-data/streaming/manifest-schema'
 import { exchangeSessions, isContinuousMarket, marketHoursAreCanonical } from '../market-hours'
@@ -275,7 +279,7 @@ const registeredControllerOwns = (
     const strategyMatches =
       binding === null
         ? Schema.is(JevProtocolSchema)(protocol)
-          ? jevProtocolIdentityMatches(protocol, candidate?.protocolHash ?? '')
+          ? matchesQualifyingJevProtocolIdentity(protocol, candidate?.protocolHash ?? '')
           : historicalParameters === candidate?.parametersHash &&
             historicalIdentity === candidate?.protocolHash &&
             historicalBehavior === candidate?.strategyHash

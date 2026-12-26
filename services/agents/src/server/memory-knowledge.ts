@@ -156,7 +156,9 @@ export const reflectKnowledge = async (
   const result = await createHindsightClient().request<Reflection>(
     '/reflect',
     {
-      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six source memory IDs as [memory UUID], using only IDs returned by retrieval tools. Question: ${input.query}`,
+      // Hindsight shows request-local fact aliases to its model, then resolves
+      // them to fact UUIDs. UUIDs inside note text can identify unrelated objects.
+      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six retrieved facts using their exact id aliases in brackets, for example [f1]. Use only the id field of facts returned by retrieval tools; never copy identifiers from inside a fact's text. Question: ${input.query}`,
       budget: 'low',
       max_tokens: 1024,
       tag_groups: [

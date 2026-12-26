@@ -23,6 +23,7 @@ import { SystemAssessmentError } from './economics'
 import type { SystemRegistration } from './policy'
 import type { SystemSourceCut } from './source-cut'
 import type { AccountMarkSchema } from './valuation'
+import { compareCodePoint } from '../compare'
 
 const RetainedCashLedger = Schema.Struct({
   account: Schema.Struct({ accountId: StrictNonEmptyStringSchema }),
@@ -208,7 +209,7 @@ export const confirmEquityFeeCash = (
     )
     const fills = history
       .filter((trade) => accountTradingDate(trade.occurredAt) === sessionDate)
-      .toSorted((left, right) => left.occurredAt.localeCompare(right.occurredAt))
+      .toSorted((left, right) => compareCodePoint(left.occurredAt, right.occurredAt))
     const settlements = new Map(forward.accountCashSettlements.map((row) => [row.data.transactionId, row]))
     if (
       period.length !== fills.length ||

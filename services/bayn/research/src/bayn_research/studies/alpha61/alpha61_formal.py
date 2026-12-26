@@ -21,7 +21,13 @@ from bayn_research.data.alpha34_equities import DEV_END, SECTOR_COLUMNS, STOCKS
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator, register, shadow_input
-from bayn_research.experiments.alpha44_formal import formal_replays, read_json, run_shadow, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    checked_daily_turnover,
+    formal_replays,
+    read_json,
+    run_shadow,
+    verify_source,
+)
 from bayn_research.experiments.alpha54_formal import pearson, read_object
 from bayn_research.experiments.alpha58_protocol import LABELS as ALPHA58_LABELS
 from bayn_research.experiments.alpha58_protocol import read_returns as read_alpha58_returns
@@ -259,19 +265,14 @@ def read_phases(paths, panel, gpu, canonical):
             or not np.allclose(selected_paths.mean(0, dtype=float), pooled[selected, FIVE], rtol=1e-6, atol=1e-10)
         ):
             raise ValueError("invalid 10-phase, five-cost or 20-fold CUDA evidence")
-        daily_turnover = phases["daily_turnover"] if "daily_turnover" in phases.files else None
-        if daily_turnover is not None and (
-            daily_turnover.shape != (len(LABELS), len(dates))
-            or daily_turnover.dtype != np.dtype("float32")
-            or (daily_turnover < 0).any()
-            or not np.isfinite(daily_turnover).all()
-        ):
+        daily_turnover = checked_daily_turnover(phases, turnover[:, COSTS.index(0)])
+        if daily_turnover.shape != (len(LABELS), len(dates)) or daily_turnover.dtype != np.dtype("float32"):
             raise ValueError("invalid per-session daily_turnover CUDA evidence")
     return (
         checkpoint,
         pooled.astype(float),
         turnover.astype(float),
-        None if daily_turnover is None else daily_turnover.astype(float),
+        daily_turnover.astype(float),
         train,
         test,
         fills,

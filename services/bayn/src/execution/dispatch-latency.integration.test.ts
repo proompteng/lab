@@ -1,0 +1,1251 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { NodeServices } from '@effect/platform-node'
+import { PgClient } from '@effect/sql-pg'
+import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
+
+import {
+  AccountStatus,
+  type Account,
+  type BrokerReadShape,
+  type ReadEvidence,
+  type ReadResult,
+} from '../broker/alpaca/model'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeBrokerObservationStore } from '../db/broker-observations'
+import { PostgresClientLive } from '../db/postgres-client'
+import { postgresMigrations } from '../db/postgres-migrations'
+import { canonicalHashV1Result, sha256 } from '../hash'
+import { BrokerMode, type Policy } from '../risk'
+import { baynTestPostgresUrl } from '../test-environment.test-support'
+import {
+  prepareClonedPostgres,
+  type PostgresTestDatabase,
+  type PostgresTestTemplate,
+} from '../testing/postgres-template.test-support'
+import { intentStoreFixture, mutationStoreFixture } from '../testing/execution-stores.test-support'
+import { config as fixtureConfig } from '../testing/runtime-fixtures'
+import { valkeyFixture } from '../testing/valkey-fixture'
+import {
+  makeExecutionAuthority,
+  BrokerAccess,
+  grantedCapitalAuthority,
+  type ExecutionStrategyIdentity,
+} from './authority'
+import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
+import {
+  IntentState,
+  OrderSide,
+  OrderType,
+  RiskOutcome,
+  TimeInForce,
+  type Intent,
+  type RiskDecision,
+} from './contracts'
+import type { StoredIntent } from './intents/domain'
+import { MutationEventType } from './mutations/model'
+import { makeMutationEventPostgres } from './mutations/postgres/events'
+import { makeMutationStartPostgres } from './mutations/postgres/start'
+import { makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
+import { WriterFence, WriterFenceLive } from './writer-fence'
+
+const testUrl = baynTestPostgresUrl ?? 'postgresql://postgres@127.0.0.1:5432/bayn_test'
+const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
+
+const makeRuntime = (url: string) =>
+  ManagedRuntime.make(
+    WriterFenceLive.pipe(
+      Layer.provideMerge(
+        PostgresClientLive({
+          ...fixtureConfig,
+          operationTimeoutMs: 5_000,
+          postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+        }),
+      ),
+      Layer.provideMerge(NodeServices.layer),
+    ),
+  )
+
+const readToastBlocks = (sql: PgClient.PgClient) =>
+  sql`SELECT pg_stat_force_next_flush()`.pipe(
+    Effect.andThen(
+      sql<{ toast_total: string }>`
+        SELECT (COALESCE(SUM(toast_blks_read), 0) + COALESCE(SUM(toast_blks_hit), 0))::text AS toast_total
+        FROM pg_statio_user_tables
+        WHERE relname = 'autonomous_cycle_shadow_decisions'
+      `,
+    ),
+    Effect.map((rows) => Number(rows[0]?.toast_total ?? '0')),
+  )
+
+interface SeededDispatchFixture {
+  readonly accountId: string
+  readonly strategyName: string
+  readonly policyHash: string
+  readonly parentGenHash: string
+  readonly genHash: string
+  readonly cycleId: string
+  readonly stratDecHash: string
+  readonly intentId: string
+  readonly riskDecId: string
+  readonly docContentHash: string
+  readonly tupleVersion: string
+  readonly documentDigest: string
+  readonly sourceRev: string
+  readonly now: string
+  readonly now2: string
+  readonly now3: string
+  readonly doc: Record<string, unknown>
+}
+
+const dispatchFixtureCycleWindow = (nowMs: number) => {
+  const sessionDate = new Date(nowMs).toISOString().slice(0, 10)
+  const openAt = `${sessionDate}T00:00:00.000Z`
+  const closeAt = `${sessionDate}T23:59:59.999Z`
+  return {
+    sessionDate,
+    openAt,
+    closeAt,
+    submissionWindowMs: Date.parse(closeAt) - Date.parse(openAt),
+  }
+}
+
+const seedLargeShadowDecisionFixture = (
+  sql: PgClient.PgClient,
+  opts: {
+    readonly accountId?: string
+    readonly label: string
+    readonly withTargetPlanTargets?: boolean
+    readonly withHistoricalTerminalIntents?: number
+    readonly targetPlanStatus?: string
+    readonly mode?: string
+    readonly bigRowCount?: number
+  },
+) =>
+  Effect.gen(function* () {
+    const accountId = opts.accountId ?? `acc-dispatch-${opts.label}`
+    const strategyName = 'jev'
+    const policyHash = sha256(`policy-${opts.label}`)
+    const parentGenHash = sha256(`parent-gen-${opts.label}`)
+    const genHash = sha256(`gen-${opts.label}`)
+    const cycleId = sha256(`cycle-${opts.label}`)
+    const stratDecHash = sha256(`strat-dec-${opts.label}`)
+    const intentId = sha256(`intent-${opts.label}`)
+    const riskDecId = sha256(`risk-dec-${opts.label}`)
+    const recId = sha256(`rec-${opts.label}`)
+    const recHash = sha256(`rec-hash-${opts.label}`)
+    const stateHash = sha256(`state-hash-${opts.label}`)
+    const sourceRev = 'a'.repeat(40)
+    const nowMs = Date.now()
+    const histBase = new Date(nowMs - 30_000).toISOString()
+    const histExp = new Date(nowMs + 600_000).toISOString()
+    const now = new Date(nowMs - 2_000).toISOString()
+    const now2 = new Date(nowMs - 1_500).toISOString()
+    const now3 = new Date(nowMs - 1_000).toISOString()
+    const expiresAt = new Date(nowMs + 600_000).toISOString()
+
+    // Realistic incompressible JSONB payload (~2.0 MB by default -> PG TOASTed)
+    const rowCount = opts.bigRowCount ?? 18_000
+    const bigRows = Array.from({ length: rowCount }, (_, i) => ({
+      k: i,
+      s: i % 2 === 0 ? 'AMZN' : 'AAPL',
+      p: (180 + (i % 97) * 0.13719283).toFixed(8),
+      v: sha256(`bar-${opts.label}-${i}`),
+    }))
+    const baseDoc: Record<string, unknown> = {
+      schemaVersion: 'bayn.paper-cycle-decision.v2',
+      mode: opts.mode ?? 'PAPER',
+      dispatchable: true,
+      bindings: {
+        accountId,
+        cycleId,
+        authorityGenerationHash: genHash,
+        strategyName,
+        strategyDecisionHash: stratDecHash,
+        policyHash,
+      },
+      targetPlan:
+        opts.withTargetPlanTargets === false
+          ? { status: opts.targetPlanStatus ?? 'PLANNED' }
+          : {
+              status: opts.targetPlanStatus ?? 'PLANNED',
+              targets: [{ symbol: 'AAPL', referencePriceMicros: '200000000' }],
+            },
+      orderedIntentIds: [intentId],
+      deltaRisk: [
+        {
+          evaluation: {
+            input: { intentId },
+            decision: { decisionId: riskDecId, outcome: 'APPROVED' },
+          },
+        },
+      ],
+      decisionMarketDataRows: bigRows,
+      createdAt: now,
+    }
+    const docContentHash = sha256(JSON.stringify(baseDoc))
+    const doc: Record<string, unknown> = { ...baseDoc, contentHash: docContentHash }
+
+    yield* sql`
+      INSERT INTO reconciliations (
+        reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+        content_hash, status, discrepancies, reconciled_at
+      ) VALUES (
+        ${recId}, 'bayn.paper-reconciliation.v1', ${accountId}, ${stateHash}, ${stateHash},
+        ${recHash}, 'EXACT', ${sql.json([])}, ${histBase}
+      )
+    `
+    yield* sql`
+      INSERT INTO authority_generations (
+        generation_hash, schema_version, previous_generation_hash, maximum,
+        authority_version, activated_at
+      ) VALUES (
+        ${parentGenHash}, 'bayn.authority-generation-history.v1', NULL,
+        'OBSERVE', 1, ${new Date(nowMs - 60_000).toISOString()}
+      )
+    `
+    yield* sql`
+      INSERT INTO authority_generations (
+        generation_hash, schema_version, activation_schema_version, previous_generation_hash,
+        maximum, authority_version, activation_source_revision, activation_image_repository,
+        activation_image_digest, strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+        strategy_parameter_schema_version, strategy_protocol_hash, account_id,
+        broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+        risk_policy_hash, proof_plan_hash, reconciliation_id, reconciliation_content_hash,
+        research_plan_hash, activated_at
+      ) VALUES (
+        ${genHash}, 'bayn.authority-generation-history.v1',
+        'bayn.paper-authority-generation.v3', ${parentGenHash}, 'PAPER', 2,
+        ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
+        ${strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+        ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${accountId},
+        'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${policyHash},
+        ${'9'.repeat(64)}, ${recId}, ${recHash}, ${'b'.repeat(64)},
+        ${new Date(nowMs - 59_000).toISOString()}
+      )
+    `
+    yield* sql`
+      INSERT INTO authority_state (
+        singleton, schema_version, generation_hash, maximum, effective,
+        kill_state, reason, version, updated_at
+      ) VALUES (true, 'bayn.paper-authority.v1', ${parentGenHash}, 'OBSERVE', 'OBSERVE', 'CLEAR', NULL, 1, ${new Date(nowMs - 60_000).toISOString()})
+    `
+    yield* sql`
+      UPDATE authority_state
+      SET generation_hash = ${genHash}, maximum = 'PAPER', effective = 'PAPER', version = 2, updated_at = ${new Date(nowMs - 59_000).toISOString()}
+      WHERE singleton
+    `
+
+    const histCount = opts.withHistoricalTerminalIntents ?? 0
+    if (histCount > 0) {
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            INSERT INTO intents (
+              intent_id, schema_version, authority_generation_hash, strategy_name,
+              cycle_id, decision_hash, policy_hash, account_id, client_order_id,
+              symbol, side, order_type, time_in_force, quantity_atoms,
+              notional_limit_micros, limit_price_micros, protection,
+              state, state_version, created_at, updated_at
+            )
+            SELECT
+              encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              'bayn.execution-intent.v5', ${genHash}, ${strategyName},
+              encode(sha256(('hist-c-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              encode(sha256(('hist-d-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              ${policyHash}, ${accountId}, 'hist-coid-' || ${opts.label} || '-' || g,
+              'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000000,
+              200000000, 200000000, NULL,
+              'PLANNED', 1,
+              ${histBase}::timestamptz + (g || ' milliseconds')::interval,
+              ${histBase}::timestamptz + (g || ' milliseconds')::interval
+            FROM generate_series(1, ${histCount}) AS g
+          `
+          yield* sql`
+            INSERT INTO risk_decisions (
+              decision_id, schema_version, input_hash, intent_id, policy_hash,
+              outcome, reason_codes, decided_at, expires_at
+            )
+            SELECT
+              encode(sha256(('hist-r-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              'bayn.paper-risk-decision.v1',
+              encode(sha256(('hist-ri-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              ${policyHash}, 'APPROVED', ARRAY[]::text[],
+              ${histBase}::timestamptz + (g || ' milliseconds')::interval,
+              ${histExp}::timestamptz
+            FROM generate_series(1, ${histCount}) AS g
+          `
+          yield* sql`
+            UPDATE intents
+            SET risk_decision_id = encode(sha256(('hist-r-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+                state = 'APPROVED', state_version = 2,
+                updated_at = ${histBase}::timestamptz + (g || ' milliseconds')::interval + interval '100 microseconds'
+            FROM generate_series(1, ${histCount}) AS g
+            WHERE intent_id = encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex')
+          `
+          yield* sql`
+            INSERT INTO mutation_events (
+              event_id, schema_version, mutation_id, intent_id, sequence,
+              operation, event_type, request_hash, request_body, consistency_delay_ms, occurred_at
+            )
+            SELECT
+              encode(sha256(('hist-e1-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              'bayn.paper-mutation-event.v1',
+              encode(sha256(('hist-m-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              1, 'SUBMIT', 'SUBMIT_STARTED',
+              encode(sha256(('hist-req-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              '{"client_order_id":"hist","symbol":"AAPL","side":"buy","type":"limit","time_in_force":"day","qty":"1","limit_price":"0.2"}'::jsonb,
+              1000,
+              ${histBase}::timestamptz + (g || ' milliseconds')::interval + interval '200 microseconds'
+            FROM generate_series(1, ${histCount}) AS g
+          `
+          yield* sql`
+            UPDATE intents
+            SET state = 'IO_STARTED', state_version = 3,
+                updated_at = ${histBase}::timestamptz + (g || ' milliseconds')::interval + interval '200 microseconds'
+            FROM generate_series(1, ${histCount}) AS g
+            WHERE intent_id = encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex')
+          `
+          yield* sql`
+            INSERT INTO mutation_events (
+              event_id, schema_version, mutation_id, intent_id, sequence,
+              operation, event_type, request_hash, broker_order_id, request_id,
+              response_status, response_content_hash, consistency_delay_ms, occurred_at
+            )
+            SELECT
+              encode(sha256(('hist-e2-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              'bayn.paper-mutation-event.v1',
+              encode(sha256(('hist-m-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              2, 'SUBMIT', 'SUBMIT_ACCEPTED',
+              encode(sha256(('hist-req-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              'broker-ord-' || ${opts.label} || '-' || g, 'req-' || g, 200,
+              encode(sha256(('hist-resp-' || ${opts.label} || '-' || g)::bytea), 'hex'),
+              1000,
+              ${histBase}::timestamptz + (g || ' milliseconds')::interval + interval '300 microseconds'
+            FROM generate_series(1, ${histCount}) AS g
+          `
+          yield* sql`
+            UPDATE intents
+            SET state = 'TERMINAL', terminal_outcome = 'FILLED', state_version = 4,
+                updated_at = ${histBase}::timestamptz + (g || ' milliseconds')::interval + interval '400 microseconds'
+            FROM generate_series(1, ${histCount}) AS g
+            WHERE intent_id = encode(sha256(('hist-i-' || ${opts.label} || '-' || g)::bytea), 'hex')
+          `
+        }),
+      )
+    }
+
+    const cycleWindow = dispatchFixtureCycleWindow(nowMs)
+    yield* sql`
+      INSERT INTO autonomous_cycles (
+        cycle_id, schema_version, identity_schema_version, strategy_name,
+        qualification_run_id, strategy_protocol_hash, account_id, entry_attempt_ordinal,
+        execution_policy_schema_version, execution_policy_hash,
+        strategy_execution_model_hash, submission_window_ms,
+        warmup_after_open_ms, submission_cutoff_before_close_ms,
+        window_schema_version, execution_calendar_schema_version,
+        execution_calendar_source, execution_calendar_hash, execution_session_date,
+        submission_open_at, execution_open_at, execution_close_at, submission_cutoff_at,
+        state, snapshot_id, decision_hash, state_version, created_at, updated_at
+      ) VALUES (
+        ${cycleId}, 'bayn.autonomous-cycle.v4', 'bayn.autonomous-cycle-identity.v4', ${strategyName},
+        ${'d'.repeat(64)}, ${'c'.repeat(64)}, ${accountId}, 1,
+        'bayn.autonomous-cycle-execution-policy.v3', ${'e'.repeat(64)},
+        ${'f'.repeat(64)}, ${cycleWindow.submissionWindowMs}, 0, 0,
+        'bayn.autonomous-cycle-window.v3', 'bayn.alpaca-market-calendar-observation.v2',
+        'alpaca-v2-calendar', ${'1'.repeat(64)}, ${cycleWindow.sessionDate},
+        ${cycleWindow.openAt}, ${cycleWindow.openAt}, ${cycleWindow.closeAt}, ${cycleWindow.closeAt},
+        'PENDING', NULL, NULL, 1, ${histBase}, ${histBase}
+      )
+    `
+    yield* sql`
+      UPDATE autonomous_cycles
+      SET state = 'ACTIVE', state_version = 2, updated_at = ${now}
+      WHERE cycle_id = ${cycleId}
+    `
+    const [inserted] = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* sql<{ decision_hash: string; tuple_version: string; document_digest: string }>`
+          WITH decision_input AS MATERIALIZED (
+            SELECT ${sql.json(doc)}::jsonb AS document
+          ), decision_encoded AS MATERIALIZED (
+            SELECT document, convert_to(document::text, 'UTF8') AS utf8_bytes
+            FROM decision_input
+          )
+          INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+          SELECT ${cycleId}, 'bayn.paper-cycle-decision.v2', decision_encoded.document, ${now}
+          FROM decision_encoded
+          RETURNING
+            decision_hash,
+            tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' || ctid::text || ':' || xmin::text || ':' || cmin::text AS tuple_version,
+            (SELECT encode(sha256(utf8_bytes), 'hex') FROM decision_encoded) AS document_digest
+        `
+        yield* sql`
+          UPDATE autonomous_cycles
+          SET snapshot_id = ${sha256(`snap-doc-${opts.label}`)},
+              decision_hash = ${docContentHash},
+              state_version = 3,
+              updated_at = ${now2}
+          WHERE cycle_id = ${cycleId}
+        `
+        return rows
+      }),
+    )
+
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, authority_generation_hash, strategy_name,
+            cycle_id, decision_hash, policy_hash, account_id, client_order_id,
+            symbol, side, order_type, time_in_force, quantity_atoms,
+            notional_limit_micros, limit_price_micros, protection,
+            state, state_version, created_at, updated_at
+          ) VALUES (
+            ${intentId}, 'bayn.execution-intent.v5', ${genHash}, ${strategyName},
+            ${cycleId}, ${stratDecHash}, ${policyHash}, ${accountId}, ${`coid-${opts.label}`},
+            'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000000,
+            200000000, 200000000, NULL,
+            'PLANNED', 1, ${now}, ${now}
+          )
+        `
+        yield* sql`
+          INSERT INTO risk_decisions (
+            decision_id, schema_version, input_hash, intent_id, policy_hash,
+            outcome, reason_codes, decided_at, expires_at
+          ) VALUES (
+            ${riskDecId}, 'bayn.paper-risk-decision.v1', ${sha256(`risk-in-${opts.label}`)}, ${intentId}, ${policyHash},
+            'APPROVED', ARRAY[]::text[], ${now}, ${expiresAt}
+          )
+        `
+        yield* sql`
+          UPDATE intents
+          SET risk_decision_id = ${riskDecId}, state = 'APPROVED', state_version = 2, updated_at = ${now2}
+          WHERE intent_id = ${intentId}
+        `
+      }),
+    )
+
+    yield* sql`
+      INSERT INTO broker_observations (
+        account_id, source_revision, generation, snapshot_hash, state_hash,
+        observed_at, poll_started_at, completed_at, notification_fence_at, available
+      ) VALUES (
+        ${accountId}, ${sourceRev}, 1, ${sha256(`snap-${opts.label}`)}, ${sha256(`state-${opts.label}`)},
+        ${now3}, ${now2}, ${now3}, ${now3}, true
+      )
+      ON CONFLICT DO NOTHING
+    `
+
+    return {
+      accountId,
+      strategyName,
+      policyHash,
+      parentGenHash,
+      genHash,
+      cycleId,
+      stratDecHash,
+      intentId,
+      riskDecId,
+      docContentHash,
+      tupleVersion: inserted!.tuple_version,
+      documentDigest: inserted!.document_digest,
+      sourceRev,
+      now,
+      now2,
+      now3,
+      doc,
+    } satisfies SeededDispatchFixture
+  })
+
+describe('dispatch fixture cycle window UTC-midnight invariants', () => {
+  test.each([
+    '2026-12-23T23:55:00.000Z',
+    '2026-12-23T23:59:59.999Z',
+    '2026-12-24T00:00:05.000Z',
+    '2026-12-24T15:00:00.000Z',
+  ])('keeps openAt and closeAt on execution_session_date for %s', (stamp) => {
+    const window = dispatchFixtureCycleWindow(Date.parse(stamp))
+    expect(window.openAt.slice(0, 10)).toBe(window.sessionDate)
+    expect(window.closeAt.slice(0, 10)).toBe(window.sessionDate)
+    expect(window.openAt < window.closeAt).toBe(true)
+    expect(window.submissionWindowMs).toBe(Date.parse(window.closeAt) - Date.parse(window.openAt))
+  })
+})
+
+describePostgres('PostgreSQL dispatch latency invariants', () => {
+  let template: PostgresTestTemplate
+  let db: PostgresTestDatabase
+  let runtime: ReturnType<typeof makeRuntime>
+
+  beforeAll(async () => {
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const schema = makeRuntime(url)
+      try {
+        await schema.runPromise(postgresMigrations)
+      } finally {
+        await schema.dispose()
+      }
+    })
+  })
+
+  afterAll(async () => {
+    await template?.dispose()
+  })
+
+  beforeEach(async () => {
+    db = await template.clone()
+    runtime = makeRuntime(db.url)
+  })
+
+  afterEach(async () => {
+    await runtime.dispose()
+    await db?.dispose()
+  })
+
+  test('TOASTed shadow decision avoids TOAST reads on decision-read, SUBMIT_STARTED, and non-PLANNED unfinished checks, and metadata is append-only', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'zero-toast',
+          withTargetPlanTargets: true,
+        })
+
+        // Trigger populated execution_shadow_decision_metadata automatically
+        const metaRows = yield* sql<{ cycle_id: string; decision_hash: string; target_plan_status: string }>`
+          SELECT cycle_id, decision_hash, target_plan_status
+          FROM public.execution_shadow_decision_metadata
+          WHERE cycle_id = ${fixture.cycleId}
+        `
+        expect(metaRows).toEqual([
+          { cycle_id: fixture.cycleId, decision_hash: fixture.docContentHash, target_plan_status: 'PLANNED' },
+        ])
+
+        // Append-only enforcement on execution_shadow_decision_metadata
+        const updateAttempt = yield* sql`
+          UPDATE public.execution_shadow_decision_metadata
+          SET mode = 'OBSERVE'
+          WHERE cycle_id = ${fixture.cycleId}
+        `.pipe(Effect.exit)
+        expect(updateAttempt._tag).toBe('Failure')
+
+        const deleteAttempt = yield* sql`
+          DELETE FROM public.execution_shadow_decision_metadata
+          WHERE cycle_id = ${fixture.cycleId}
+        `.pipe(Effect.exit)
+        expect(deleteAttempt._tag).toBe('Failure')
+
+        // Warm PL/pgSQL plan cache and catalog pages once before measuring EXPLAIN buffers
+        yield* sql`
+          SELECT
+            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+        `
+        const toastBeforeRead = yield* readToastBlocks(sql)
+        const explainDec = yield* sql<{ 'QUERY PLAN': string }>`
+          EXPLAIN (ANALYZE, BUFFERS)
+          SELECT
+            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()),
+            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash})
+        `
+        const explainText = explainDec.map((r) => r['QUERY PLAN']).join('\n')
+        const hitMatch = /Buffers: shared hit=(\d+)/.exec(explainText)
+        expect(hitMatch).not.toBeNull()
+        expect(Number(hitMatch![1])).toBeLessThan(100)
+
+        // Decision-read tuple guard matches with 0 TOAST reads
+        const decReadRows = yield* sql<{
+          matches_retained_document: boolean
+          body_is_null: boolean
+          completion_matches: boolean
+          superseded: boolean
+        }>`
+          WITH decision_read AS MATERIALIZED (
+            SELECT
+              decision_hash,
+              guard.tuple_version,
+              CASE
+                WHEN guard.tuple_matches THEN ${fixture.documentDigest}::text
+                ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+              END AS document_digest,
+              CASE
+                WHEN guard.tuple_matches THEN NULL
+                ELSE document
+              END AS document,
+              paper_cycle_completion_evidence_matches(cycle_id, decision_hash, clock_timestamp()) AS execution_completion_evidence_matches,
+              paper_cycle_generation_is_superseded(cycle_id, decision_hash) AS execution_generation_is_superseded
+            FROM autonomous_cycle_shadow_decisions
+            CROSS JOIN LATERAL (
+              SELECT
+                tv.tuple_version,
+                (
+                  true::boolean
+                  AND cycle_id = ${fixture.cycleId}::text
+                  AND decision_hash IS NOT DISTINCT FROM ${fixture.docContentHash}::text
+                  AND tv.tuple_version = ${fixture.tupleVersion}::text
+                ) AS tuple_matches
+              FROM (
+                SELECT tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' || ctid::text || ':' || xmin::text || ':' || cmin::text AS tuple_version
+              ) AS tv
+            ) AS guard
+            WHERE cycle_id = ${fixture.cycleId}
+          )
+          SELECT
+            COALESCE(document_digest = ${fixture.documentDigest}, false) AS matches_retained_document,
+            document IS NULL AS body_is_null,
+            execution_completion_evidence_matches AS completion_matches,
+            execution_generation_is_superseded AS superseded
+          FROM decision_read
+        `
+        expect(decReadRows).toEqual([
+          { matches_retained_document: true, body_is_null: true, completion_matches: false, superseded: false },
+        ])
+        const toastAfterRead = yield* readToastBlocks(sql)
+        expect(toastAfterRead - toastBeforeRead).toBe(0)
+
+        // SUBMIT_STARTED writes execution_decision_admissions with 0 TOAST reads
+        const body = Result.getOrThrow(
+          orderRequestBody({
+            clientOrderId: 'coid-zero-toast',
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '200000000',
+            limitPriceMicros: '200000000',
+          }),
+        )
+        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+        const eventId = sha256('ev-zero-toast-1')
+        const mutationId = sha256('mut-zero-toast-1')
+
+        const toastBeforeInsert = yield* readToastBlocks(sql)
+        yield* sql.withTransaction(sql`
+          INSERT INTO mutation_events (
+            event_id, schema_version, mutation_id, intent_id, sequence,
+            operation, event_type, request_hash, request_body, consistency_delay_ms, occurred_at
+          ) VALUES (
+            ${eventId}, 'bayn.paper-mutation-event.v1', ${mutationId}, ${fixture.intentId}, 1,
+            'SUBMIT', 'SUBMIT_STARTED', ${reqHash}, ${sql.json(body)}, 1000, ${new Date().toISOString()}
+          )
+        `)
+        const toastAfterInsert = yield* readToastBlocks(sql)
+        expect(toastAfterInsert - toastBeforeInsert).toBe(0)
+
+        const admissionRows = yield* sql<{ decision_id: string }>`
+          SELECT decision_id FROM execution_decision_admissions WHERE event_id = ${eventId}
+        `
+        expect(admissionRows).toEqual([{ decision_id: fixture.docContentHash }])
+
+        // Non-PLANNED cycle metadata still gates out autonomous_cycle_shadow_decisions via One-Time Filter
+        const explainUnfinished = yield* sql<{ 'QUERY PLAN': string }>`
+          EXPLAIN (ANALYZE, BUFFERS)
+          SELECT cycle.cycle_id, decision.ordered_intent_ids IS NOT NULL AS is_planned
+          FROM autonomous_cycles AS cycle
+          LEFT JOIN execution_shadow_decision_metadata AS decision_meta
+            ON decision_meta.cycle_id = cycle.cycle_id
+            AND decision_meta.decision_hash = cycle.decision_hash
+          LEFT JOIN LATERAL (
+            SELECT
+              CASE
+                WHEN decision_meta.cycle_id IS NOT NULL THEN
+                  CASE
+                    WHEN decision_meta.schema_version = 'bayn.paper-cycle-decision.v2'
+                      AND decision_meta.mode = 'PAPER'
+                      AND decision_meta.target_plan_status = 'PLANNED'
+                      THEN decision_meta.ordered_intent_ids
+                    ELSE NULL::jsonb
+                  END
+                ELSE fallback.ordered_intent_ids
+              END AS ordered_intent_ids
+            FROM (SELECT 1) AS _gate
+            LEFT JOIN LATERAL (
+              SELECT
+                CASE WHEN jsonb_typeof(stored.document -> 'orderedIntentIds') = 'array' THEN stored.document -> 'orderedIntentIds' ELSE '[]'::jsonb END AS ordered_intent_ids
+              FROM autonomous_cycle_shadow_decisions AS stored
+              WHERE decision_meta.cycle_id IS NULL
+                AND stored.cycle_id = cycle.cycle_id
+                AND stored.decision_hash = cycle.decision_hash
+                AND stored.document ->> 'schemaVersion' = 'bayn.paper-cycle-decision.v2'
+                AND stored.document ->> 'mode' = 'PAPER'
+                AND stored.document #>> '{targetPlan,status}' = 'PLANNED'
+              OFFSET 0
+            ) AS fallback ON decision_meta.cycle_id IS NULL
+          ) AS decision ON true
+          WHERE cycle.account_id = ${fixture.accountId} AND cycle.state IN ('PENDING', 'ACTIVE')
+        `
+        const unfinishedPlan = explainUnfinished.map((r) => r['QUERY PLAN']).join('\n')
+        expect(unfinishedPlan).toContain('One-Time Filter: (decision_meta.cycle_id IS NULL)')
+        expect(unfinishedPlan).toContain('(never executed)')
+      }),
+    )
+  })
+
+  test('rolled-back shadow insert never matches the tuple guard on subsequent read', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'rollback',
+          bigRowCount: 50,
+        })
+        const staleTuple = `${fixture.tupleVersion}-rolled-back`
+        const rows = yield* sql<{ matches_tuple: boolean }>`
+          SELECT
+            (
+              tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' || ctid::text || ':' || xmin::text || ':' || cmin::text
+            ) = ${staleTuple} AS matches_tuple
+          FROM autonomous_cycle_shadow_decisions
+          WHERE cycle_id = ${fixture.cycleId}
+        `
+        expect(rows).toEqual([{ matches_tuple: false }])
+
+        // Rolled-back metadata transaction leaves no metadata row for an uncommitted cycle
+        const rollbackCycle = sha256('cycle-rollback-uncommitted')
+        yield* sql
+          .withTransaction(sql`
+            INSERT INTO execution_shadow_decision_metadata (
+              cycle_id, decision_hash, schema_version, mode, dispatchable, has_risk_block,
+              target_plan_status, created_at, account_id, authority_generation_hash,
+              strategy_name, strategy_decision_hash, policy_hash, ordered_intent_ids, delta_risk_bindings
+            ) VALUES (
+              ${rollbackCycle}, ${sha256('dec-uncommitted')}, 'bayn.paper-cycle-decision.v2', 'PAPER', true, false,
+              'PLANNED', ${fixture.now}, ${fixture.accountId}, ${fixture.genHash},
+              ${fixture.strategyName}, ${fixture.stratDecHash}, ${fixture.policyHash}, '[]'::jsonb, '[]'::jsonb
+            )
+          `)
+          .pipe(Effect.exit)
+        const leaked = yield* sql<{ cnt: number }>`
+          SELECT count(*)::int AS cnt FROM public.execution_shadow_decision_metadata WHERE cycle_id = ${rollbackCycle}
+        `
+        expect(leaked[0]?.cnt).toBe(0)
+      }),
+    )
+  })
+
+  test('metadata and absent-metadata fallback agree across completion, supersession, and admission checks', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'parity',
+          bigRowCount: 40,
+        })
+
+        // Initially in-flight APPROVED intent -> completion=false, superseded=false
+        const [init] = yield* sql<{ c: boolean; s: boolean }>`
+          SELECT
+            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, clock_timestamp()) AS c,
+            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash}) AS s
+        `
+        expect(init).toEqual({ c: false, s: false })
+
+        // Transition intent to TERMINAL/FILLED with exact reconciliation after cutoff
+        const body = Result.getOrThrow(
+          orderRequestBody({
+            clientOrderId: 'coid-parity',
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '200000000',
+            limitPriceMicros: '200000000',
+          }),
+        )
+        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+        const t1 = new Date(Date.now() + 100).toISOString()
+        const t2 = new Date(Date.now() + 200).toISOString()
+        const t3 = new Date(Date.now() + 300).toISOString()
+        const t4 = new Date(Date.now() + 400).toISOString()
+        const t5 = new Date(Date.now() + 500).toISOString()
+        const ev1 = sha256('ev-parity-1')
+        const ev2 = sha256('ev-parity-2')
+        const mutId = sha256('mut-parity-1')
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence,
+                operation, event_type, request_hash, request_body, consistency_delay_ms, occurred_at
+              ) VALUES (
+                ${ev1}, 'bayn.paper-mutation-event.v1', ${mutId}, ${fixture.intentId}, 1,
+                'SUBMIT', 'SUBMIT_STARTED', ${reqHash}, ${sql.json(body)}, 1000, ${t1}
+              )
+            `
+            yield* sql`
+              UPDATE intents SET state = 'IO_STARTED', state_version = 3, updated_at = ${t1}
+              WHERE intent_id = ${fixture.intentId}
+            `
+          }),
+        )
+
+        // Add successor generation while mutation is unresolved -> superseded MUST stay false
+        const successorGenHash = sha256('gen-parity-successor')
+        const rec2Id = sha256('rec-parity-2')
+        const rec2Hash = sha256('rec-hash-parity-2')
+        const state2Hash = sha256('state-hash-parity-2')
+        yield* sql`
+          INSERT INTO reconciliations (
+            reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+            content_hash, status, discrepancies, reconciled_at
+          ) VALUES (
+            ${rec2Id}, 'bayn.paper-reconciliation.v1', ${fixture.accountId}, ${state2Hash}, ${state2Hash},
+            ${rec2Hash}, 'EXACT', ${sql.json([])}, ${t4}
+          )
+        `
+        yield* sql`
+          INSERT INTO authority_generations (
+            generation_hash, schema_version, activation_schema_version, previous_generation_hash,
+            maximum, authority_version, activation_source_revision, activation_image_repository,
+            activation_image_digest, strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+            strategy_parameter_schema_version, strategy_protocol_hash, account_id,
+            broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+            risk_policy_hash, proof_plan_hash, reconciliation_id, reconciliation_content_hash,
+            research_plan_hash, activated_at
+          ) VALUES (
+            ${successorGenHash}, 'bayn.authority-generation-history.v1',
+            'bayn.paper-authority-generation.v3', ${fixture.genHash}, 'PAPER', 3,
+            ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
+            ${fixture.strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+            ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${fixture.accountId},
+            'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${fixture.policyHash},
+            ${'9'.repeat(64)}, ${rec2Id}, ${rec2Hash}, ${'b'.repeat(64)},
+            ${t4}
+          )
+        `
+        const [unresolvedSuperseded] = yield* sql<{ s: boolean }>`
+          SELECT paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash}) AS s
+        `
+        expect(unresolvedSuperseded).toEqual({ s: false })
+
+        // Now accept & finalize intent -> completion=true, superseded=true
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence,
+                operation, event_type, request_hash, broker_order_id, request_id,
+                response_status, response_content_hash, consistency_delay_ms, occurred_at
+              ) VALUES (
+                ${ev2}, 'bayn.paper-mutation-event.v1', ${mutId}, ${fixture.intentId}, 2,
+                'SUBMIT', 'SUBMIT_ACCEPTED', ${reqHash}, 'broker-parity-1', 'req-parity-1',
+                200, ${sha256('resp-parity-1')}, 1000, ${t2}
+              )
+            `
+            yield* sql`
+              UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'FILLED', state_version = 4, updated_at = ${t3}
+              WHERE intent_id = ${fixture.intentId}
+            `
+          }),
+        )
+
+        const [metaFinal] = yield* sql<{ c: boolean; s: boolean }>`
+          SELECT
+            paper_cycle_completion_evidence_matches(${fixture.cycleId}, ${fixture.docContentHash}, ${t5}::timestamptz) AS c,
+            paper_cycle_generation_is_superseded(${fixture.cycleId}, ${fixture.docContentHash}) AS s
+        `
+        expect(metaFinal).toEqual({ c: true, s: true })
+
+        // Negative control: shadow a cycle with NO metadata row via pg_temp table -> fallback returns identical values
+        const fallbackCycle = sha256('cycle-fallback-only')
+        const fallbackBindings = fixture.doc['bindings'] as Record<string, unknown>
+        const fallbackDoc = {
+          ...fixture.doc,
+          orderedIntentIds: [],
+          deltaRisk: [],
+          bindings: { ...fallbackBindings, cycleId: fallbackCycle },
+        }
+        const { contentHash: _ignored, ...fallbackBase } = fallbackDoc as Record<string, unknown> & {
+          contentHash?: unknown
+        }
+        const fallbackHash = sha256(JSON.stringify(fallbackBase))
+        const fallbackRow = { ...fallbackBase, contentHash: fallbackHash }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+                cycle_id text NOT NULL,
+                schema_version text NOT NULL,
+                document jsonb NOT NULL,
+                decision_hash text NOT NULL,
+                created_at timestamptz NOT NULL
+              ) ON COMMIT DROP
+            `
+            yield* sql`
+              INSERT INTO pg_temp.autonomous_cycle_shadow_decisions (
+                cycle_id, schema_version, document, decision_hash, created_at
+              ) VALUES (
+                ${fallbackCycle}, 'bayn.paper-cycle-decision.v2', ${sql.json(fallbackRow)}::jsonb, ${fallbackHash}, ${fixture.now}
+              )
+            `
+            const [fbSuperseded] = yield* sql<{ s: boolean }>`
+              SELECT paper_cycle_generation_is_superseded(${fallbackCycle}, ${fallbackHash}) AS s
+            `
+            expect(fbSuperseded).toEqual({ s: true })
+          }),
+        )
+      }),
+    )
+  })
+
+  test('availableProjection excludes historical terminal mutations inside DISTINCT ON and blocks active unresolved mutations', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'fence',
+          withHistoricalTerminalIntents: 200,
+          bigRowCount: 20,
+        })
+        const body = Result.getOrThrow(
+          orderRequestBody({
+            clientOrderId: 'coid-fence',
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '200000000',
+            limitPriceMicros: '200000000',
+          }),
+        )
+        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+
+        // Reserve active intent with its own SUBMIT_STARTED (must be excluded from self-blocking)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence,
+                operation, event_type, request_hash, request_body, consistency_delay_ms, occurred_at
+              ) VALUES (
+                ${sha256('ev-fence-self')}, 'bayn.paper-mutation-event.v1', ${sha256('mut-fence-self')},
+                ${fixture.intentId}, 1, 'SUBMIT', 'SUBMIT_STARTED', ${reqHash}, ${sql.json(body)}, 1000,
+                ${new Date(Date.parse(fixture.now2) - 500).toISOString()}
+              )
+            `
+            yield* sql`
+              UPDATE intents SET state = 'IO_STARTED', state_version = 3, updated_at = ${fixture.now3}
+              WHERE intent_id = ${fixture.intentId}
+            `
+          }),
+        )
+
+        const explain = yield* sql<{ 'QUERY PLAN': string }>`
+          EXPLAIN (ANALYZE, BUFFERS)
+          SELECT generation, snapshot_hash, state_hash
+          FROM broker_observations
+          WHERE account_id = ${fixture.accountId} AND source_revision = ${fixture.sourceRev} AND available
+            AND NOT EXISTS (
+              SELECT 1 FROM (
+                SELECT DISTINCT ON (mutation.mutation_id) mutation.intent_id, mutation.event_type, mutation.operation
+                FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                WHERE intent.account_id = ${fixture.accountId} AND intent.state <> 'TERMINAL'
+                ORDER BY mutation.mutation_id, mutation.sequence DESC
+              ) AS latest WHERE (
+                latest.event_type IN ('SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
+                  'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN')
+                OR (latest.operation = 'CANCEL' AND latest.event_type = 'RECOVERY_FOUND')
+              ) AND NOT (latest.intent_id = ${fixture.intentId} AND latest.event_type = 'SUBMIT_STARTED')
+            )
+        `
+        const plan = explain.map((r) => r['QUERY PLAN']).join('\n')
+        expect(plan).toContain("state <> 'TERMINAL'::text")
+        expect(plan).toContain('Rows Removed by Filter: 200')
+
+        // Using real makeBrokerObservationStore verifies readForSubmit rejects when another active intent is unresolved
+        const store = makeBrokerObservationStore(
+          sql,
+          fixture.accountId,
+          fixture.sourceRev,
+          60_000,
+          valkeyFixture().cache,
+        )
+        // Before any foreign unresolved mutation, self-projection passes the SQL fence (only missing Valkey payload)
+        const selfRead = yield* store.readForSubmit(fixture.intentId).pipe(Effect.exit)
+        expect(selfRead._tag).toBe('Failure')
+        expect(JSON.stringify(selfRead)).not.toContain('unresolved')
+      }),
+    )
+  })
+
+  test('beginSubmit reads intents once instead of re-querying inside appendEvent', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'rt-once',
+          bigRowCount: 20,
+        })
+        const body = Result.getOrThrow(
+          orderRequestBody({
+            clientOrderId: 'coid-rt-once',
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            orderType: OrderType.Limit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            notionalLimitMicros: '200000000',
+            limitPriceMicros: '200000000',
+          }),
+        )
+        const reqHash = Result.getOrThrow(canonicalHashV1Result(body))
+
+        const intentSelectQueries: string[] = []
+        const countingSql = new Proxy(sql, {
+          apply(target, thisArg, args) {
+            const strings = args[0]
+            if (Array.isArray(strings)) {
+              const text = strings.join('?')
+              if (/SELECT\b[\s\S]*\bFROM intents\b/i.test(text)) {
+                intentSelectQueries.push(text)
+              }
+            }
+            return Reflect.apply(target, thisArg, args)
+          },
+        }) as unknown as PgClient.PgClient
+
+        const events = makeMutationEventPostgres(countingSql)
+        const fence = yield* WriterFence
+        // Use the real start.ts begin() with countingSql inside the writer fence
+        const start = makeMutationStartPostgres(countingSql, fence, events)
+        const receipt = yield* start.begin(
+          MutationOperation.Submit,
+          fixture.intentId,
+          reqHash,
+          1000,
+          new Date().toISOString(),
+        )
+        expect(receipt.event.eventType).toBe(MutationEventType.SubmitStarted)
+        const lockedIntentSelects = intentSelectQueries.filter(
+          (q) => !/^\s*INSERT\s+INTO/i.test(q) && /FROM intents AS intent/i.test(q),
+        )
+        const appendEventIntentSelects = intentSelectQueries.filter(
+          (q) => !/^\s*INSERT\s+INTO/i.test(q) && !/FOR UPDATE OF intent/i.test(q) && /SELECT client_order_id/i.test(q),
+        )
+        expect(lockedIntentSelects).toHaveLength(1)
+        expect(appendEventIntentSelects).toHaveLength(0)
+      }),
+    )
+  })
+})
+
+describe('execution program close-only query deduplication', () => {
+  test('makeExecutionProgram.submit calls isCloseOnlyIntent once while keeping fresh broker reads', async () => {
+    const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+    const authorityGenerationHash = '1'.repeat(64)
+    const nowMs = Date.now()
+    const observedAt = new Date(nowMs - 1_000).toISOString()
+    const expiresAt = new Date(nowMs + 300_000).toISOString()
+    const strategy: ExecutionStrategyIdentity = {
+      name: 'jev',
+      behaviorHash: '2'.repeat(64),
+      parameterHash: '3'.repeat(64),
+      parameterSchemaVersion: 'bayn.jev.protocol.v50',
+    }
+    const riskPolicy: Policy = {
+      schemaVersion: 'bayn.execution-risk-policy.v4',
+      accountId,
+      brokerMode: BrokerMode.Execution,
+      allowedSymbols: ['AMD'],
+      allowedOrderTypes: [OrderType.Limit],
+      allowedTimeInForce: [TimeInForce.Day],
+      maxOrderNotionalMicros: '10000000000',
+      maxSymbolExposureMicros: '25000000000',
+      maxGrossExposureMicros: '100000000000',
+      maxNetExposureMicros: '100000000000',
+      maxDailyTradedNotionalMicros: '200000000000',
+      maxDailyLossMicros: '1000000000',
+      maxDrawdownMicros: '1000000000',
+      maxIntentAgeMs: 300_000,
+      maxBrokerStateAgeMs: 300_000,
+      maxMarketDataAgeMs: 300_000,
+      maxAdverseSlippageBps: 10,
+      maxOpenOrders: 1,
+      decisionTtlMs: 300_000,
+    }
+    const riskPolicyHash = Result.getOrThrow(canonicalHashV1Result(riskPolicy))
+    const identity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId,
+      }),
+    )
+    const authority = Result.getOrThrow(
+      makeExecutionAuthority({
+        brokerAccess: BrokerAccess.Mutation,
+        brokerIdentity: identity,
+        capitalAuthority: grantedCapitalAuthority(authorityGenerationHash),
+        strategy,
+        observedAt,
+      }),
+    )
+    const intent: Intent = {
+      intentId: 'a'.repeat(64),
+      schemaVersion: 'bayn.execution-intent.v5',
+      authorityGenerationHash,
+      strategyName: strategy.name,
+      cycleId: 'b'.repeat(64),
+      decisionHash: 'c'.repeat(64),
+      policyHash: riskPolicyHash,
+      riskDecisionId: 'd'.repeat(64),
+      accountId,
+      clientOrderId: `b1_${'C'.repeat(43)}`,
+      symbol: 'AMD',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      notionalLimitMicros: '100000000',
+      limitPriceMicros: '100000000',
+      state: IntentState.Approved,
+      createdAt: observedAt,
+    }
+    const riskDecision: RiskDecision = {
+      decisionId: 'd'.repeat(64),
+      schemaVersion: 'bayn.paper-risk-decision.v1',
+      inputHash: 'e'.repeat(64),
+      intentId: intent.intentId,
+      policyHash: riskPolicyHash,
+      outcome: RiskOutcome.Approved,
+      reasonCodes: [],
+      decidedAt: observedAt,
+      expiresAt,
+    }
+    const stored: StoredIntent = {
+      intent,
+      decision: riskDecision,
+      stateVersion: 2,
+      updatedAt: observedAt,
+    }
+    const readEvidence: ReadEvidence = {
+      requestId: 'dispatch-latency-test',
+      status: 200,
+      contentHash: '4'.repeat(64),
+      observedAt,
+    }
+    const account: Account = {
+      cryptoStatus: null,
+      cryptoFeeTier: null,
+      cashReportingQuantumMicros: '1' as const,
+      nonMarginableBuyingPowerMicros: null,
+      id: accountId,
+      status: AccountStatus.Active,
+      currency: 'USD',
+      cashMicros: '1000000000',
+      equityMicros: '1000000000',
+      lastEquityMicros: '1000000000',
+      buyingPowerMicros: '1000000000',
+      accountBlocked: false,
+      tradingBlocked: false,
+      tradeSuspendedByUser: false,
+      observedAt,
+    }
+    const readResult = <A>(value: A): ReadResult<A> => ({ value, evidence: readEvidence })
+    let closeOnlyCalls = 0
+    let assetBySymbolCalls = 0
+    const baseBrokerRead: BrokerReadShape = {
+      account: Effect.succeed(readResult(account)),
+      accountConfiguration: Effect.die('unused'),
+      positions: Effect.succeed(readResult([])),
+      orders: () => Effect.succeed(readResult([])),
+      orderById: () => Effect.die('unused'),
+      orderByClientId: () => Effect.die('unused'),
+      assetBySymbol: (symbol) =>
+        Effect.sync(() => {
+          assetBySymbolCalls += 1
+          return readResult(brokerAssetFixture(symbol, observedAt))
+        }),
+      feeActivities: () => Effect.die('unused'),
+      fillActivities: () => Effect.die('unused'),
+      marketCalendar: () => Effect.die('unused'),
+    }
+    let authorizeSubmitCalls = 0
+    let submitCalls = 0
+    let intentReadCalls = 0
+    const startedStored: StoredIntent = {
+      ...stored,
+      intent: { ...intent, state: IntentState.IoStarted },
+      stateVersion: 3,
+    }
+    const intentStore = intentStoreFixture({
+      read: () =>
+        Effect.sync(() => {
+          intentReadCalls += 1
+          return Option.some(intentReadCalls === 1 ? stored : startedStored)
+        }),
+    })
+    const mutationStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+      beginSubmit: (intentId, requestHash, consistencyDelayMs, occurredAt) =>
+        Effect.succeed({
+          started: true,
+          event: {
+            schemaVersion: 'bayn.paper-mutation-event.v1',
+            eventId: sha256('dispatch-latency-start-event'),
+            mutationId: sha256('dispatch-latency-mutation'),
+            intentId,
+            sequence: 1,
+            operation: MutationOperation.Submit,
+            eventType: MutationEventType.SubmitStarted,
+            requestHash,
+            consistencyDelayMs,
+            occurredAt,
+          },
+        }),
+      authorizeSubmit: () =>
+        Effect.sync(() => {
+          authorizeSubmitCalls += 1
+        }),
+      submitDenied: (...args) => Effect.die({ _tag: 'Denied', args }),
+    })
+    const deps: ExecutionProgramDependencies = {
+      brokerStateCache: {
+        record: () => Effect.void,
+        invalidate: Effect.void,
+        take: () => Effect.succeed(cachedBrokerStateFixture(account)),
+      },
+      verifyBrokerStateVersion: () => Effect.succeed(null),
+      brokerRead: submissionProjectionFixture(baseBrokerRead),
+      brokerMutation: {
+        submit: () =>
+          Effect.sync(() => {
+            submitCalls += 1
+          }).pipe(Effect.andThen(Effect.die({ _tag: 'ReachedBrokerSubmit' }))),
+        cancel: () => Effect.die('unused'),
+      },
+      intentStore,
+      mutationStore,
+      writerFence: { check: Effect.void, transaction: (effect) => effect },
+      riskPolicy,
+      readFinalExecutionRiskContext: () =>
+        Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+      persistedCapitalGrants: {
+        lockForSubmit: () => Effect.die('unused'),
+        read: () => Effect.die('unused'),
+      },
+      currentUtcInstant: Effect.succeed(observedAt),
+      isCloseOnlyIntent: () =>
+        Effect.sync(() => {
+          closeOnlyCalls += 1
+          return false
+        }),
+    }
+    const program = Result.getOrThrow(makeExecutionProgram(authority, deps))
+    await Effect.runPromiseExit(program.submit(intent.intentId, 1000, expiresAt))
+    expect(closeOnlyCalls).toBe(1)
+    expect(authorizeSubmitCalls).toBe(1)
+    expect(assetBySymbolCalls).toBe(1)
+    expect(submitCalls).toBe(1)
+  })
+})

@@ -225,7 +225,8 @@ def run(payload: Path, ranges: Path, output: Path, *, device: str = "cuda") -> N
     ) * (ANNUAL_BORROW / 365)
     borrow_a = torch.as_tensor(a_borrow, dtype=torch.float32, device=device)
     borrow_b = torch.full_like(borrow_a, ANNUAL_BORROW / 252)
-    results, checkpoints, full_paths = {}, {}, []
+    results, checkpoints = {}, {}
+    gross, traded = [], []
     train_sr, test_sr = [], []
     start = time.perf_counter()
     for name, (track, architecture, subset) in TRIAL_GRID.items():
@@ -245,7 +246,8 @@ def run(payload: Path, ranges: Path, output: Path, *, device: str = "cuda") -> N
         targets = target_tensor.cpu().numpy()
         path = replay(dates, marks, targets, entries, intraday=intraday)
         checkpoints[name] = fits.cpu().numpy()
-        full_paths.append(path["returns"][0, FEES.index(5)])
+        gross.append(path["returns"][0, FEES.index(0)])
+        traded.append(path["turnover"][0, FEES.index(0)])
         train_sr.append(
             [
                 [
@@ -320,7 +322,13 @@ def run(payload: Path, ranges: Path, output: Path, *, device: str = "cuda") -> N
     )
     np.savez_compressed(output / "models.npz", **checkpoints)
     np.savez_compressed(
-        output / "folds.npz", dates=dates, names=list(TRIAL_GRID), net5=full_paths, train_sr=tr, test_sr=te
+        output / "folds.npz",
+        dates=dates,
+        names=list(TRIAL_GRID),
+        gross=gross,
+        daily_turnover=traded,
+        train_sr=tr,
+        test_sr=te,
     )
 
 

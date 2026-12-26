@@ -1,7 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-- postgres-upgrade-backup.yaml
 - postgres-cluster.yaml
 - objectbucketclaim.yaml
 - synthesis-env-sealedsecret.yaml
@@ -11,4 +10,4 @@ resources:
 - networkpolicy.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/synthesis
-  digest: sha256:66db402d85ca18b022c5da4c4f34d8e7aeaae2386be41ac7dcb4e533374f8f10
+  digest: sha256:e54a5359547cb1790294e3f09a97bb3059ab76b96721010311036dd4c2f565fe

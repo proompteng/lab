@@ -945,4 +945,18 @@ Calculate Bayn daily drawdown metrics.`
       expect(msg).toContain('remove all HTML comments')
     })
   })
+
+  test('resolves Deployment MCP gateway configuration and suppresses deployment tool argument echoing', () => {
+    const config = resolveConfig({
+      AGENTS_DEPLOYMENT_MCP_URL: 'http://agents-deployment-mcp-gateway.agents.svc.cluster.local:8080/mcp',
+      AGENTS_DEPLOYMENT_MCP_TOKEN_PATH: '/var/run/secrets/agents/deployment-mcp/token',
+    })
+    expect(config.deploymentMcp).toEqual({
+      url: 'http://agents-deployment-mcp-gateway.agents.svc.cluster.local:8080/mcp',
+      tokenPath: '/var/run/secrets/agents/deployment-mcp/token',
+    })
+    expect(
+      formatToolExecutionSummary('deployment_sync_argo_application', { token: 'secret', application: 'saigak' }),
+    ).toBe('')
+  })
 })

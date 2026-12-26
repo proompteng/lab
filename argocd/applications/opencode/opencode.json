@@ -40,6 +40,21 @@
   },
   "mcp": {
     "servers": {
+      "agents-shell": {
+        "type": "local",
+        "command": [
+          "bun",
+          "/etc/opencode/agents-shell-bridge.mjs",
+          "http://agents-shell.agents.svc.cluster.local/mcp",
+          "/var/run/secrets/agents-shell/token"
+        ],
+        "timeout": {
+          "startup": 30000,
+          "catalog": 30000,
+          "execution": 1800000
+        },
+        "protocol": "legacy"
+      },
       "auto-ontology": {
         "type": "remote",
         "url": "https://auto-ontology-mcp.ide-newton.ts.net/mcp",

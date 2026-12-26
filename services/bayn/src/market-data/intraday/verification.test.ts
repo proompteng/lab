@@ -848,11 +848,42 @@ describe('immutable intraday market snapshot', () => {
     ).toMatchObject({ reason: 'request' })
   })
 
+  test('a matching hash cannot turn malformed provider sessions into a verified calendar', () => {
+    const material = Object.defineProperty({ ...calendarMaterial }, 'providerSessions', { value: {} })
+    const malformed = { ...material, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    expect(error(verifyIntradaySnapshotRequest({ ...request, calendar: malformed }))).toMatchObject({
+      reason: 'request',
+    })
+  })
+
+  test('caller-defined array methods cannot approve an empty regular session', () => {
+    const session = calendar.providerSessions[0]!
+    const providerSessions = [{ ...session, regularCloseAt: session.regularOpenAt }]
+    const forgedCopy = [...providerSessions]
+    Object.setPrototypeOf(forgedCopy, Object.assign([], { every: () => true }))
+    Object.setPrototypeOf(providerSessions, Object.assign([], { map: () => forgedCopy }))
+    const material = { ...calendarMaterial, providerSessions }
+    const forged = { ...material, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    expect(error(verifyIntradaySnapshotRequest({ ...request, calendar: forged }))).toMatchObject({ reason: 'request' })
+  })
+
+  test('each query binds its own range even when it reuses a verified calendar', () => {
+    const verified = success(verifyIntradaySnapshotRequest(request))
+    expect(success(verifyIntradaySnapshotRequest(verified))).toEqual(verified)
+    expect(
+      error(verifyIntradaySnapshotRequest({ ...verified, rangeStartAt: '2026-08-18T13:29:00.000Z' })),
+    ).toMatchObject({
+      reason: 'request',
+      message: 'intraday range must remain within the bound regular exchange session',
+    })
+  })
+
   test('detaches and freezes a verified request before asynchronous use', () => {
     const mutableCalendar = {
       ...request.calendar,
       requestedRange: { ...request.calendar.requestedRange },
       sessions: exchangeSessions(request.calendar).map((session) => ({ ...session })),
+      providerSessions: request.calendar.providerSessions.map((session) => ({ ...session })),
     }
     const mutableUniverse = [...request.universe]
     const mutableTopics = { ...request.sourceTopics }
@@ -869,6 +900,7 @@ describe('immutable intraday market snapshot', () => {
 
     mutableUniverse[0] = 'AAPL'
     mutableCalendar.sessions[0]!.openAt = '2026-08-18T14:30:00.000Z'
+    mutableCalendar.providerSessions[0]!.regularOpenAt = '2026-08-18T14:30:00.000Z'
     mutableTopics.quotes = 'changed.quotes'
     mutableWatermarks[0]!.inclusiveLastOffset = '999'
 
@@ -882,6 +914,8 @@ describe('immutable intraday market snapshot', () => {
     expect(Object.isFrozen(verified.calendar.requestedRange)).toBe(true)
     expect(Object.isFrozen(exchangeSessions(verified.calendar))).toBe(true)
     expect(Object.isFrozen(exchangeSessions(verified.calendar)[0])).toBe(true)
+    expect(Object.isFrozen(verified.calendar.providerSessions)).toBe(true)
+    expect(Object.isFrozen(verified.calendar.providerSessions[0])).toBe(true)
     expect(Object.isFrozen(verified.sourceTopics)).toBe(true)
     expect(Object.isFrozen(verified.archiveWatermarks)).toBe(true)
     expect(Object.isFrozen(verified.archiveWatermarks[0])).toBe(true)

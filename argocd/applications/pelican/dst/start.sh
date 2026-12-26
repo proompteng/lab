@@ -15,6 +15,16 @@ if ! grep -Eq '^[[:space:]]*offline_cluster[[:space:]]*=[[:space:]]*true[[:space
   fi
 fi
 
+# Keep Steam SDK libraries aligned after AUTO_UPDATE=1 patches SteamCMD or app 1007.
+for arch in 32 64; do
+  sdk_src="$root/steamcmd/linux${arch}/steamclient.so"
+  sdk_dst="$root/.steam/sdk${arch}/steamclient.so"
+  if [[ -f "$sdk_src" ]] && [[ ! -f "$sdk_dst" || "$sdk_src" -nt "$sdk_dst" ]]; then
+    mkdir -p "$(dirname "$sdk_dst")"
+    cp -f "$sdk_src" "$sdk_dst"
+  fi
+done
+
 runtime=$(mktemp -d /tmp/dst-console.XXXXXX)
 mkfifo "$runtime/master" "$runtime/caves"
 exec 3<>"$runtime/master" 4<>"$runtime/caves" 5<&0

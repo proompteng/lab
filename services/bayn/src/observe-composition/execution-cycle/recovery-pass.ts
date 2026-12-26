@@ -1,0 +1,466 @@
+import { Effect } from 'effect'
+
+import { withPassMarketCalendarRead } from '../../broker/alpaca/calendar-cache'
+import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
+import { CycleRunnerError, type CycleRunContext, type CycleRunResult } from '../../cycle/runner/model'
+import { advanceCyclePass, startCyclePass } from '../../cycle/runner/pass-continuation'
+import { runAutonomousCyclePass } from '../../cycle/runner/program'
+import { cycleDecisionStoreEvidence } from '../../cycle/store/decision-contract'
+import { CycleStore } from '../../cycle/store/model'
+import { AuthorityRestrictionStore } from '../../db/execution-store/contract'
+import type { BlockedCycleIntentStoreShape } from '../../execution/intents/blocked-cycle'
+import { executionMandateFailureRestrictionPrefix } from '../../execution/mandate'
+import { WriterFence } from '../../execution/writer-fence'
+import type { ReconciliationPassResult } from '../../reconciler'
+import type { Policy } from '../../risk'
+import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
+import { currentUtcInstant } from '../../time'
+import { protectedAccountAdmission } from '../account-admission'
+import {
+  selectUnboundCycleCandidate,
+  startMultiCycleScheduler,
+  stepMultiCycleScheduler,
+  waitingCandidateDescriptor,
+} from '../cycle-scheduler-machines'
+import type {
+  BoundExecutionCycleOutcome,
+  ExecutionCapability,
+  ObserveAutonomousCycleInput,
+  ObserveDecisionRuntime,
+  RecoveryFirstCyclePassResult,
+  RecoveryFirstRuntime,
+  RecoveryFirstWaitingCycleResult,
+} from '../model'
+import type { BoundMutationCycleOutcome } from '../mutation-decisions'
+import { mutationRunnerError } from '../mutation-interpreter'
+import { executeBoundExecutionCycle } from './bound-execution'
+import {
+  decideUnboundExecutionCycleTerminalization,
+  isPostMutationReconciliation,
+  mutationBound,
+  readBoundMutationDocument,
+  readUnfinishedMutationCycles,
+  recoverBoundExecutionContext,
+  type ExecutionReconciliation,
+} from './contracts'
+
+const terminalizeUnboundMutationCycle = (
+  cycle: AutonomousCycle,
+  reason: CycleTerminalReason.Authority | CycleTerminalReason.UnusedEntryExpired,
+  observedAt: string,
+): Effect.Effect<CycleRunResult, CycleRunnerError, CycleStore> =>
+  CycleStore.pipe(
+    Effect.flatMap((store) => store.block(cycle.identity.cycleId, reason, observedAt)),
+    Effect.mapError((cause) =>
+      mutationRunnerError({ message: 'expired execution cycle finalization failed', cause, failure: 'store' }),
+    ),
+    Effect.map((receipt) => ({
+      outcome: 'RECOVERED' as const,
+      action: 'BLOCKED' as const,
+      observedAt,
+      cycle: receipt.cycle,
+    })),
+  )
+
+export const terminalizeBlockedExecutionCycle = (
+  cycle: AutonomousCycle,
+  outcome: Extract<BoundMutationCycleOutcome, { readonly _tag: 'Block' }>,
+  authorityGenerationHash: string,
+  blockedIntents: BlockedCycleIntentStoreShape,
+): Effect.Effect<CycleRunResult, CycleRunnerError, CycleStore | AuthorityRestrictionStore | WriterFence> =>
+  Effect.gen(function* () {
+    const store = yield* CycleStore
+    const restrictionStore = yield* AuthorityRestrictionStore
+    const fence = yield* WriterFence
+    const restrictionReason = `bound cycle ${cycle.identity.cycleId} blocked: ${outcome.reason}`
+    const { cycleReceipt, intentReceipt } = yield* fence.transaction(
+      store.block(cycle.identity.cycleId, outcome.reason, outcome.observedAt).pipe(
+        Effect.mapError((cause) =>
+          mutationRunnerError({ message: 'blocked execution cycle finalization failed', cause, failure: 'store' }),
+        ),
+        Effect.tap(() =>
+          restrictionStore
+            .restrictAuthority(`${executionMandateFailureRestrictionPrefix} ${restrictionReason}`, outcome.observedAt)
+            .pipe(
+              Effect.mapError((cause) =>
+                mutationRunnerError({
+                  message: 'authority restriction failed after a bound execution cycle failure',
+                  cause: { subject: 'Bayn execution cycle loop', reason: restrictionReason, cause },
+                  failure: 'store',
+                }),
+              ),
+            ),
+        ),
+        Effect.bindTo('cycleReceipt'),
+        Effect.bind('intentReceipt', () =>
+          blockedIntents
+            .terminalizeUntouchedApproved({
+              authorityGenerationHash,
+              cycleId: cycle.identity.cycleId,
+              observedAt: outcome.observedAt,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                mutationRunnerError({
+                  message: 'untouched approved intents could not be terminalized with their blocked execution cycle',
+                  cause,
+                  failure: 'store',
+                }),
+              ),
+            ),
+        ),
+      ),
+    )
+    yield* Effect.logWarning('Bayn execution cycle terminalized with restricted mutation authority').pipe(
+      Effect.annotateLogs({
+        service: 'bayn',
+        cycleId: cycle.identity.cycleId,
+        terminalReason: outcome.reason,
+        blockedIntentCount: intentReceipt.blockedIntentCount,
+        expiredIntentCount: intentReceipt.expiredIntentCount,
+        terminalIntentCount: intentReceipt.terminalIntentCount,
+        observedAt: outcome.observedAt,
+      }),
+    )
+    return {
+      outcome: 'RECOVERED' as const,
+      action: 'BLOCKED' as const,
+      observedAt: outcome.observedAt,
+      cycle: cycleReceipt.cycle,
+    }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof CycleRunnerError
+        ? cause
+        : mutationRunnerError({ message: 'blocked execution cycle transaction failed', cause, failure: 'store' }),
+    ),
+  )
+
+const interpretBoundExecutionCycleOutcome = (
+  input: ObserveAutonomousCycleInput,
+  outcome: BoundExecutionCycleOutcome,
+  cycle: AutonomousCycle,
+  context: CycleRunContext<ObserveDecisionRuntime>,
+): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, CycleStore | ObserveDecisionRuntime> => {
+  switch (outcome._tag) {
+    case 'PostMutationReconciliation':
+      return Effect.succeed(outcome)
+    case 'RunCycle':
+      return runAutonomousCyclePass(context, cycle)
+    case 'Wait':
+      return Effect.succeed({
+        outcome: 'RECOVERED',
+        action: 'WAITING',
+        observedAt: outcome.observedAt,
+        cycle,
+        ...(outcome.readiness === undefined ? { waitReason: outcome.waitReason } : { readiness: outcome.readiness }),
+        ...(outcome.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: outcome.maximumHoldDueAt }),
+        ...(outcome.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: outcome.maximumHoldExitAt }),
+        ...(outcome.positionHold === undefined ? {} : { positionHold: outcome.positionHold }),
+        ...(outcome.maximumHoldEvaluatedAt === undefined
+          ? {}
+          : { maximumHoldEvaluatedAt: outcome.maximumHoldEvaluatedAt }),
+      })
+    case 'Block':
+      return input.blockedCycleIntentStore === undefined
+        ? Effect.fail(
+            mutationRunnerError({
+              message: 'blocked execution cycle terminalization store is unavailable',
+              failure: 'contract',
+            }),
+          )
+        : terminalizeBlockedExecutionCycle(cycle, outcome, input.authorityGenerationHash, input.blockedCycleIntentStore)
+    case 'Complete':
+      return Effect.gen(function* () {
+        const document = yield* readBoundMutationDocument(cycle)
+        const evidence = cycleDecisionStoreEvidence(document)
+        if (document.contentHash !== cycle.bindings.decisionHash || evidence === undefined)
+          return yield* mutationRunnerError({
+            message: 'cycle completion requires its exact durable decision evidence',
+            failure: 'contract',
+          })
+        const observedAt = yield* currentUtcInstant
+        if (!evidence.executionCompletionEvidenceMatches)
+          return {
+            outcome: 'RECOVERED' as const,
+            action: 'WAITING' as const,
+            observedAt,
+            cycle,
+            waitReason: 'COMPLETION_EVIDENCE_PENDING',
+          }
+        const store = yield* CycleStore
+        const receipt = yield* store.finish(cycle.identity.cycleId, CycleState.Completed, observedAt).pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({
+              message: 'completed execution cycle finalization failed',
+              cause,
+              failure: 'store',
+            }),
+          ),
+        )
+        return {
+          outcome: 'RECOVERED' as const,
+          action: 'COMPLETED' as const,
+          observedAt,
+          cycle: receipt.cycle,
+        }
+      })
+  }
+}
+
+const recoverBoundMutationCycle = (
+  input: ObserveAutonomousCycleInput,
+  policy: Policy,
+  cycle: AutonomousCycle,
+  context: CycleRunContext<ObserveDecisionRuntime>,
+  reconciliation: ExecutionReconciliation,
+  capability: ExecutionCapability,
+): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, RecoveryFirstRuntime> =>
+  readBoundMutationDocument(cycle).pipe(
+    Effect.flatMap((document) =>
+      document.mode === 'OBSERVE'
+        ? Effect.fail(
+            mutationRunnerError({
+              message: 'bound OBSERVE decisions are not executable after the intraday hard cutover',
+              failure: 'contract',
+            }),
+          )
+        : recoverBoundExecutionContext(
+            policy,
+            cycle,
+            document,
+            input.simulation,
+            strategyTradingProtocol(input.strategy).executionModel,
+          ).pipe(
+            Effect.flatMap((recovered) =>
+              executeBoundExecutionCycle(
+                input,
+                recovered.preparation,
+                recovered.policy,
+                cycle,
+                document,
+                reconciliation,
+                capability,
+              ),
+            ),
+            Effect.flatMap((outcome) => interpretBoundExecutionCycleOutcome(input, outcome, cycle, context)),
+          ),
+    ),
+  )
+
+const isPassiveHeldCycleResult = (
+  result: RecoveryFirstCyclePassResult,
+): result is RecoveryFirstWaitingCycleResult & { readonly waitReason: 'JEV_POSITION_HELD' } =>
+  !isPostMutationReconciliation(result) &&
+  result.outcome === 'RECOVERED' &&
+  result.action === 'WAITING' &&
+  result.waitReason === 'JEV_POSITION_HELD'
+
+const maximumHoldWakeAt = (result: {
+  readonly maximumHoldDueAt?: string
+  readonly maximumHoldExitAt?: string
+}): string | undefined => result.maximumHoldExitAt ?? result.maximumHoldDueAt
+
+export const earliestHeldResult = (
+  heldResults: readonly RecoveryFirstWaitingCycleResult[],
+): RecoveryFirstWaitingCycleResult | undefined =>
+  heldResults.reduce<RecoveryFirstWaitingCycleResult | undefined>((earliest, candidate) => {
+    if (earliest === undefined) return candidate
+    const candidateWakeAt = maximumHoldWakeAt(candidate)
+    if (candidateWakeAt === undefined) return earliest
+    const earliestWakeAt = maximumHoldWakeAt(earliest)
+    if (earliestWakeAt === undefined || candidateWakeAt < earliestWakeAt) {
+      return candidate
+    }
+    return earliest
+  }, undefined)
+
+export const mergeEarliestHeldTiming = (
+  result: RecoveryFirstWaitingCycleResult,
+  earliestHeld: RecoveryFirstWaitingCycleResult,
+): RecoveryFirstWaitingCycleResult => {
+  const earliestWakeAt = maximumHoldWakeAt(earliestHeld)
+  const resultWakeAt = maximumHoldWakeAt(result)
+  if (earliestWakeAt !== undefined && (resultWakeAt === undefined || earliestWakeAt < resultWakeAt)) {
+    const { maximumHoldExitAt: _previousExitAt, ...waitingResult } = result
+    return {
+      ...waitingResult,
+      maximumHoldCycleId: earliestHeld.maximumHoldCycleId ?? earliestHeld.cycle.identity.cycleId,
+      ...(earliestHeld.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: earliestHeld.maximumHoldDueAt }),
+      ...(earliestHeld.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: earliestHeld.maximumHoldExitAt }),
+      ...(earliestHeld.maximumHoldEvaluatedAt === undefined
+        ? {}
+        : { maximumHoldEvaluatedAt: earliestHeld.maximumHoldEvaluatedAt }),
+    }
+  }
+  return result
+}
+
+export const runRecoveryFirstCyclePass = (
+  input: ObserveAutonomousCycleInput,
+  policy: Policy,
+  context: CycleRunContext<ObserveDecisionRuntime>,
+  reconciliation: ExecutionReconciliation,
+  capability: ExecutionCapability,
+  preflight?: ReconciliationPassResult,
+  unfinished?: {
+    readonly cycle?: AutonomousCycle | undefined
+    readonly cycles?: readonly AutonomousCycle[]
+  },
+): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
+    const initialCycles =
+      unfinished === undefined
+        ? yield* readUnfinishedMutationCycles(context)
+        : unfinished.cycles !== undefined
+          ? unfinished.cycles
+          : unfinished.cycle === undefined
+            ? []
+            : [unfinished.cycle]
+    const boundCycles = initialCycles.filter(mutationBound)
+    const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
+
+    const concurrentRecovery = supportsConcurrentDisjointPositions(input.strategy) && boundCycles.length > 1
+    let scheduler = startMultiCycleScheduler()
+    const waitingById = new Map<string, RecoveryFirstWaitingCycleResult>()
+
+    for (const [index, boundCycle] of boundCycles.entries()) {
+      const resultId = `bound:${index}:${boundCycle.identity.cycleId}`
+      const boundResult = yield* recoverBoundMutationCycle(
+        input,
+        policy,
+        boundCycle,
+        context,
+        reconciliation,
+        capability,
+      )
+      if (!isPassiveHeldCycleResult(boundResult)) {
+        if (
+          isPostMutationReconciliation(boundResult) ||
+          boundResult.outcome === 'ALREADY_TERMINAL' ||
+          (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
+        ) {
+          scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+          return boundResult
+        }
+        if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {
+          waitingById.set(resultId, boundResult)
+          scheduler = stepMultiCycleScheduler(scheduler, {
+            type: 'BOUND_WAITING',
+            concurrentRecovery,
+            candidate: waitingCandidateDescriptor(boundResult, resultId),
+          })
+          if (scheduler.matches('DispatchBoundWaiting')) return boundResult
+          continue
+        }
+        scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+        return boundResult
+      }
+      waitingById.set(resultId, boundResult)
+      const holdWakeAt = maximumHoldWakeAt(boundResult)
+      scheduler = stepMultiCycleScheduler(scheduler, {
+        type: 'BOUND_HELD',
+        candidate: { id: resultId, ...(holdWakeAt === undefined ? {} : { holdWakeAt }) },
+      })
+    }
+
+    scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_SCAN_DONE' })
+    const earliestWakeResult =
+      scheduler.context.earliestWake === undefined ? undefined : waitingById.get(scheduler.context.earliestWake.id)
+    const earliestHeld =
+      scheduler.context.earliestHeld === undefined ? undefined : waitingById.get(scheduler.context.earliestHeld.id)
+    if (scheduler.matches('DispatchBoundWaiting')) {
+      const selected =
+        scheduler.context.selectedWaiting === undefined
+          ? undefined
+          : waitingById.get(scheduler.context.selectedWaiting.id)
+      if (selected !== undefined) {
+        return earliestWakeResult === undefined ? selected : mergeEarliestHeldTiming(selected, earliestWakeResult)
+      }
+    }
+    const concurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
+    const selectionObservedAt = yield* currentUtcInstant
+    const unboundSelection = selectUnboundCycleCandidate({
+      unboundCycles,
+      capability: capability._tag,
+      observedAt: selectionObservedAt,
+      decideTerminalization: decideUnboundExecutionCycleTerminalization,
+    })
+    scheduler = stepMultiCycleScheduler(scheduler, {
+      type: 'SELECT_UNBOUND',
+      hasExpiredUnbound: unboundSelection._tag === 'Expired',
+      hasActiveUnbound: unboundSelection._tag === 'Active',
+      concurrentMode,
+      mutationCapable: capability._tag === 'Mutation',
+    })
+    if (scheduler.matches('TerminalizeExpiredUnbound') && unboundSelection._tag === 'Expired') {
+      return yield* terminalizeUnboundMutationCycle(
+        unboundSelection.cycle,
+        unboundSelection.reason,
+        selectionObservedAt,
+      )
+    }
+    if (scheduler.matches('HoldBound') && earliestHeld !== undefined) {
+      return earliestHeld
+    }
+    if (scheduler.matches('WindowClosed')) {
+      return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt: selectionObservedAt }
+    }
+
+    let cycle = unboundSelection._tag === 'Active' ? unboundSelection.cycle : undefined
+    let pass = startCyclePass()
+    while (true) {
+      if (cycle !== undefined && mutationBound(cycle)) {
+        return yield* recoverBoundMutationCycle(input, policy, cycle, context, reconciliation, capability)
+      }
+      const observedAt = yield* currentUtcInstant
+      if (cycle !== undefined) {
+        const terminalReason = decideUnboundExecutionCycleTerminalization({
+          capability: capability._tag,
+          observedAt,
+          cycle,
+        })
+        if (terminalReason !== undefined)
+          return yield* terminalizeUnboundMutationCycle(cycle, terminalReason, observedAt)
+      }
+      if (capability._tag !== 'Mutation') return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt }
+      if (cycle === undefined) {
+        const protectedAdmission = protectedAccountAdmission(
+          preflight,
+          policy,
+          input.authorityGenerationHash,
+          observedAt,
+          concurrentMode,
+        )
+        if (protectedAdmission !== undefined) return earliestHeld ?? protectedAdmission
+      }
+      const result = yield* runAutonomousCyclePass(
+        context,
+        cycle,
+        concurrentMode ? { allowConcurrentAdmission: true } : undefined,
+      )
+      const continuation = advanceCyclePass(pass, result)
+      if (continuation._tag === 'RETURN') {
+        if (earliestHeld === undefined) return result
+        if (
+          result.outcome === 'WINDOW_CLOSED' ||
+          result.outcome === 'ALREADY_TERMINAL' ||
+          result.outcome === 'ALREADY_ACQUIRED'
+        ) {
+          return earliestHeld
+        }
+        if (result.outcome === 'RECOVERED' && result.action === 'WAITING') {
+          return mergeEarliestHeldTiming(result, earliestHeld)
+        }
+        return result
+      }
+      if (continuation._tag === 'INVALID_PROGRESS')
+        return yield* mutationRunnerError({
+          operation: 'recover-cycle',
+          message: `autonomous cycle pass reported ${continuation.progress} without advancing to execution`,
+          failure: 'contract',
+        })
+      pass = continuation.snapshot
+      cycle = continuation.cycle
+    }
+  }).pipe(withPassMarketCalendarRead)

@@ -11,11 +11,6 @@ resources:
   - upgrade/cassandra-4112-v2-backup.yaml
   - upgrade/cassandra-4112-backup.yaml
   - upgrade/elasticsearch-preparation.yaml
-  - upgrade/retained-rf3-snapshots.yaml
-  - upgrade/retained-31119-v2-snapshots.yaml
-  - upgrade/retained-31119-v3-snapshots.yaml
-  - upgrade/retained-31119-v4-snapshots.yaml
-  - upgrade/retained-31119-v5-snapshots.yaml
   - upgrade/cassandra-31119-backup.yaml
   - upgrade/cassandra-31119-rollout.yaml
   - load-balancer.yaml
@@ -109,7 +104,7 @@ patches:
     patch: |-
       - op: replace
         path: /metadata/name
-        value: temporal-schema-1-32-2
+        value: temporal-schema-1-33-0
       - op: remove
         path: /metadata/annotations/helm.sh~1hook
       - op: remove
@@ -193,7 +188,7 @@ helmCharts:
         storageClassName: rook-ceph-block
   - name: temporal
     repo: https://go.temporal.io/helm-charts
-    version: 1.8.0
+    version: 1.10.0
     releaseName: temporal
     namespace: temporal
     includeCRDs: true
@@ -250,23 +245,23 @@ helmCharts:
 images:
   - name: temporal-worker-runtime
     newName: mirror.gcr.io/temporalio/server
-    newTag: 1.32.2
-    digest: sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670
+    newTag: 1.33.0
+    digest: sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518
   - name: docker.elastic.co/elasticsearch/elasticsearch
     newTag: 8.19.26
     digest: sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d
   - name: mirror.gcr.io/temporalio/server
     newName: mirror.gcr.io/temporalio/server
-    newTag: 1.32.2
-    digest: sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670
+    newTag: 1.33.0
+    digest: sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518
   - name: mirror.gcr.io/temporalio/admin-tools
     newName: mirror.gcr.io/temporalio/admin-tools
-    newTag: 1.32.2
-    digest: sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754
+    newTag: 1.33.0
+    digest: sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f
   - name: mirror.gcr.io/temporalio/ui
     newName: mirror.gcr.io/temporalio/ui
-    newTag: 2.58.1
-    digest: sha256:ac3c13eddb4547d830991bb5eee93a5d97140134522b7297fdb2be1fe25ef925
+    newTag: 2.61.0
+    digest: sha256:182cf87609221e4629beb63e81642c04933b4527681f2ac0a669188e4cd2901a
 
 configMapGenerator:
   - name: temporal-cassandra-upgrade-scripts

@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: hermes
     app.kubernetes.io/component: gateway
-    app.kubernetes.io/version: v2026.9.24
+    app.kubernetes.io/version: v1.0.6
 spec:
   serviceName: hermes
   replicas: 1
@@ -27,7 +27,7 @@ spec:
       labels:
         app.kubernetes.io/name: hermes
         app.kubernetes.io/component: gateway
-        app.kubernetes.io/version: v2026.9.24
+        app.kubernetes.io/version: v1.0.6
     spec:
       serviceAccountName: hermes
       automountServiceAccountToken: true
@@ -54,7 +54,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: bootstrap
-          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283
+          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -155,7 +155,7 @@ spec:
               mountPath: /opt/github-auth
       containers:
         - name: hermes
-          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283
+          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
           imagePullPolicy: IfNotPresent
           workingDir: /opt/data/workspace/tuslagch/lab
           command:
@@ -204,6 +204,13 @@ spec:
             - name: API_SERVER_MODEL_NAME
               value: tuslagch
             - name: API_SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hermes-api-auth
+                  key: API_SERVER_KEY
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              value: tuslagch
+            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: hermes-api-auth
@@ -352,7 +359,7 @@ spec:
               mountPath: /opt/github-auth
               readOnly: true
         - name: dashboard
-          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283
+          image: registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
           imagePullPolicy: IfNotPresent
           workingDir: /opt/data/workspace/tuslagch/lab
           command:

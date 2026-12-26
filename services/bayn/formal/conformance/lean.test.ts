@@ -159,6 +159,8 @@ import {
 import { attachCycleDecisionStoreEvidence, cycleDecisionStoreEvidence } from '../../src/cycle/store/decision-contract'
 import {
   CycleDecisionDocumentSchema,
+  executionDecisionPlannerInput,
+  executionRiskState,
   type CycleDecisionDocument,
   type ExecutionDecisionDocument,
   type ObserveShadowDecisionDocument,
@@ -2350,7 +2352,12 @@ formal('pinned Lean executable conformance', () => {
       dispatchable: false,
       bindings: document.bindings,
       targetPlan: document.targetPlan,
-      deltaRisk: document.deltaRisk,
+      deltaRisk: document.deltaRisk.map(({ facts, ...risk }) => {
+        if (facts === undefined) return risk
+        const state = executionRiskState(facts.state, executionDecisionPlannerInput(document))
+        if (state === undefined) throw new Error('Missing planner orders for decision risk fixture')
+        return { ...risk, facts: { ...facts, state } }
+      }),
       createdAt: document.createdAt,
       submissionCutoffAt: document.submissionCutoffAt,
       expiresAt: document.expiresAt,

@@ -123,6 +123,7 @@ export type TengriCodexThread = {
   rawJson: string
   eventSequence: number
   itemEventSequences?: Record<string, number>
+  olderCursor?: string
 }
 
 export type TengriCodexTurn = {
@@ -172,9 +173,19 @@ export type AppPublication = Omit<PreparedApp, 'files'> & {
   publishedAt: string
 }
 
+export type SavedApp = {
+  build: PreparedApp
+  registrationId: string
+  port: number
+  path: string
+  snapshot: string
+  modifiedAt: string
+}
+
 export type AppPublications = {
   prepared: PreparedApp | null
   published: AppPublication[]
+  saved?: { entries: SavedApp[]; nextCursor: string; unavailableCount: number }
 }
 
 export type TengriPreviewSession = {
@@ -212,7 +223,7 @@ export type TengriAction =
   | { action: 'list-threads'; agentId: string; archived: boolean; cursor?: string }
   | { action: 'set-thread-archived'; agentId: string; threadId: string; archived: boolean }
   | ({ action: 'create-thread'; agentId: string } & TengriCodexOptions)
-  | { action: 'resume-thread'; agentId: string; threadId: string }
+  | { action: 'resume-thread'; agentId: string; threadId: string; cursor?: string }
   | ({
       action: 'send-turn'
       agentId: string
@@ -253,7 +264,12 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'get-app-publications'; agentId: string; preview?: { registrationId: string; port: number } }
+  | {
+      action: 'get-app-publications'
+      agentId: string
+      preview?: { registrationId: string; port: number }
+      saved?: { cursor: string }
+    }
   | {
       action: 'publish-app'
       agentId: string

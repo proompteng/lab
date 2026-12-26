@@ -378,6 +378,15 @@ const expected = {
   'arc-runner': {
     creationCriteria: 'single',
     images: [imageRepo('arc-runner')],
+    externalImages: [
+      {
+        repoURL: 'ghcr.io/actions/actions-runner',
+        imageSelectionStrategy: 'SemVer',
+        allowTagsRegexes: ['^2\\.[0-9]+\\.[0-9]+$'],
+        platform: 'linux/amd64',
+        cacheByTag: true,
+      },
+    ],
     apps: ['arc'],
     includePaths: [
       'nix/images/arc-runner.nix',
@@ -425,6 +434,8 @@ const expected = {
       'flake.lock',
       'flake.nix',
       'nix/images/hermes-toolchain.nix',
+      'nix/images/openresearch-cli.nix',
+      'nix/images/openresearch.json',
       'nix/packages.nix',
       'argocd/applications/hermes',
     ],
@@ -451,7 +462,6 @@ const expected = {
       'nix/images/jangar.nix',
       'nix/images/openai-codex-cli.nix',
       'argocd/applications/jangar',
-      'argocd/bootstrap/jangar',
     ],
   },
   torghut: {
@@ -492,7 +502,7 @@ const expected = {
       imageRepo('agents-codex-runner'),
       imageRepo('anypi'),
     ],
-    apps: ['agents', 'atuin'],
+    apps: ['agents', 'atuin', 'openresearch'],
     includePaths: [
       'packages/agent-contracts',
       'packages/codex',
@@ -509,6 +519,8 @@ const expected = {
       'nix/images/agents.nix',
       'patches/effect@4.1.4.patch',
       'nix/images/antigravity-cli.nix',
+      'nix/images/openresearch-cli.nix',
+      'nix/images/openresearch.json',
       'nix/images/openai-codex-cli.nix',
       'nix/images/agentrun-tools.nix',
       'nix/images/agentrun-bayn-uv.sh',
@@ -550,12 +562,7 @@ const expected = {
     creationCriteria: 'single',
     images: [imageRepo('buzz')],
     apps: ['buzz'],
-    includePaths: [
-      'third_party/buzz',
-      '.github/workflows/buzz-relay-build-push.yml',
-      'argocd/applications/buzz',
-      'argocd/bootstrap/buzz',
-    ],
+    includePaths: ['third_party/buzz', '.github/workflows/buzz-relay-build-push.yml', 'argocd/applications/buzz'],
   },
 } as const
 
@@ -639,7 +646,7 @@ describe('Kargo direct-push GitOps contract', () => {
   })
 
   it('uses the current Kargo patch and persists Argo resource health for Stage checks', () => {
-    expect(kargoHelmElement?.version).toBe('1.12.8')
+    expect(kargoHelmElement?.version).toBe('1.12.9')
     expect(kargoHelmValues.global.systemResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global.sharedResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global).not.toHaveProperty('clusterSecretsNamespace')
@@ -781,7 +788,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const freightGitRepo = 'freightGitRepo' in contract ? contract.freightGitRepo : gitRepo
       const warehouse = warehouseMap.get(stageName)
       const sourceFromImage = contract.creationCriteria === 'image-revision'
-      expect(warehouse).toBeDefined()
+      expect(warehouse?.kind).toBe('Warehouse')
       expect(warehouse?.metadata?.namespace).toBe(projectForStage(stageName))
       expect(warehouse?.spec?.interval).toBe('1m0s')
       expect(warehouse?.spec?.freightCreationPolicy).toBe('Automatic')
@@ -804,8 +811,9 @@ describe('Kargo direct-push GitOps contract', () => {
         }
       }
 
+      const externalImages = 'externalImages' in contract ? contract.externalImages : []
       const subscriptions = warehouse?.spec?.subscriptions as Array<Record<string, any>>
-      expect(subscriptions).toHaveLength(contract.images.length + (sourceFromImage ? 0 : 1))
+      expect(subscriptions).toHaveLength(contract.images.length + externalImages.length + (sourceFromImage ? 0 : 1))
       const git = subscriptions.find((subscription) => subscription.git)?.git
       if (sourceFromImage) {
         expect(git).toBeUndefined()
@@ -826,8 +834,11 @@ describe('Kargo direct-push GitOps contract', () => {
       const imageSubscriptions = subscriptions
         .filter((subscription) => subscription.image)
         .map((subscription) => subscription.image)
-      expect(imageSubscriptions.map((image) => image.repoURL)).toEqual(contract.images)
-      for (const image of imageSubscriptions) {
+      expect(imageSubscriptions.map((image) => image.repoURL)).toEqual([
+        ...contract.images,
+        ...externalImages.map((image) => image.repoURL),
+      ])
+      for (const image of imageSubscriptions.slice(0, contract.images.length)) {
         expect(image.imageSelectionStrategy).toBe(contract.imageStrategy ?? 'NewestBuild')
         expect(image.discoveryLimit).toBe(stageName === 'proompteng' ? 1 : 20)
         expect(image.strictSemvers).toBe(true)
@@ -843,6 +854,13 @@ describe('Kargo direct-push GitOps contract', () => {
         } else {
           expect(image.allowTagsRegexes).toEqual([contract.tagRegex ?? '^kargo-sha-[0-9a-f]{40}$'])
         }
+      }
+      for (const [index, expectedExternal] of externalImages.entries()) {
+        expect(imageSubscriptions[contract.images.length + index]).toMatchObject({
+          ...expectedExternal,
+          discoveryLimit: 20,
+          strictSemvers: true,
+        })
       }
     }
   })
@@ -925,7 +943,7 @@ describe('Kargo direct-push GitOps contract', () => {
     expect(publish.steps.at(-1)['continue-on-error']).toBeUndefined()
   })
 
-  it('pairs promoted Redis bootstrap selection with the matching publisher and Warehouse', () => {
+  it('pairs Buzz and Jangar publishers with their Warehouses after Redis 8 bootstrap retirement', () => {
     for (const [name, workflowPath] of [
       ['buzz', '.github/workflows/buzz-relay-build-push.yml'],
       ['jangar', '.github/workflows/jangar-build-push.yaml'],
@@ -935,7 +953,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const subscriptions = byName(warehouses).get(name)?.spec?.subscriptions as Array<Record<string, any>>
       const sourcePaths = subscriptions.find((subscription) => subscription.git)?.git?.includePaths
       expect(sourcePaths).toEqual(paths)
-      expect(sourcePaths).toContain(`argocd/bootstrap/${name}`)
+      expect(sourcePaths).not.toContain(`argocd/bootstrap/${name}`)
       expect(sourcePaths).toContain(`argocd/applications/${name}`)
       expect(applicationSetElements.find((element) => element.name === name)?.path).toBe(`argocd/applications/${name}`)
     }
@@ -976,6 +994,9 @@ describe('Kargo direct-push GitOps contract', () => {
       expect(vars.srcPath).toBe('./src')
       expect(vars.outPath).toBe('./out')
       for (const image of contract.images) expect(JSON.stringify(vars)).toContain(image)
+      if ('externalImages' in contract) {
+        for (const image of contract.externalImages) expect(JSON.stringify(vars)).toContain(image.repoURL)
+      }
 
       const requestedFreight = stage?.spec?.requestedFreight as Array<Record<string, any>>
       expect(requestedFreight).toHaveLength(1)
@@ -1175,6 +1196,23 @@ describe('Kargo direct-push GitOps contract', () => {
         ),
       ),
     )
+    const arcRunnerSteps = (stageMap.get('arc-runner')?.spec?.promotionTemplate?.spec?.steps ?? []) as Array<
+      Record<string, any>
+    >
+    const arcRunnerUpdate = arcRunnerSteps.find(
+      (candidate) =>
+        candidate.uses === 'yaml-update' && candidate.config?.path === './out/argocd/applications/arc/application.yaml',
+    )
+    for (const index of [1, 2, 3, 4, 5, 6]) {
+      expect(arcRunnerUpdate?.config?.updates).toContainEqual({
+        key: `spec.sources.${index}.helm.valuesObject.template.spec.initContainers.0.image`,
+        value: '${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}',
+      })
+      expect(arcRunnerUpdate?.config?.updates).toContainEqual({
+        key: `spec.sources.${index}.helm.valuesObject.template.spec.containers.0.image`,
+        value: '${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}',
+      })
+    }
     expectYamlUpdate('bumba', './out/argocd/applications/bumba/deployment.yaml', [
       'spec.template.spec.containers.0.env.6.value',
     ])

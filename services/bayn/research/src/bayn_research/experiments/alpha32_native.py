@@ -190,6 +190,7 @@ def study(tape: Tape, values: np.ndarray, device: str) -> tuple[dict, dict[str, 
     signals = native_signals(tape, values)
     paths = {}
     stats = {}
+    gross, traded = [], []
     scores = np.full((2, len(protocol.TRIALS), len(tape.dates)), np.nan)
     windows = generate_cpcv_splits(
         len(train), k_test_groups=3, purge_sessions=protocol.PURGE, embargo_sessions=protocol.EMBARGO
@@ -201,6 +202,8 @@ def study(tape: Tape, values: np.ndarray, device: str) -> tuple[dict, dict[str, 
         plan = build_plan(trial, signals, train, device)
         path = replay(tape, trial, plan, signals.sigma)
         paths[name] = path.returns[FIVE]
+        gross.append(path.returns[protocol.FEES.index(0)])
+        traded.append(path.turnover[protocol.FEES.index(0)])
         stats[name] = _summary(path, plan.weights, signals.sigma, plan.rebalance)
         top = int(np.argmax(np.abs(path.gross_contributions.sum(axis=0))))
         for tag, remove in (("ex_mstr", "MSTR"), ("ex_top1", protocol.STOCKS[top])):
@@ -284,6 +287,8 @@ def study(tape: Tape, values: np.ndarray, device: str) -> tuple[dict, dict[str, 
         "dates": tape.dates,
         "names": np.asarray(tuple(paths)),
         "net5": np.stack(list(paths.values())),
+        "gross": np.stack(gross),
+        "daily_turnover": np.stack(traded),
         "shrink_coefficients": coefficients,
         "fit_sharpe": fit_sr,
         "test_sharpe": test_sr,
