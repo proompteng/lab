@@ -810,10 +810,14 @@ class CompoundReplayConfig:
     borrow_bps_per_short_entry: float = 0.0
     request_cost_usd: float = 0.0
     max_symbol_usd_override: float | None = None
+    min_plan_target_bps: float = 0.0
+    normalize_positive_risk_multiplier: bool = False
 
     def __post_init__(self) -> None:
         if self.starting_equity_usd <= 0.0:
             raise ValueError("starting_equity_usd must be positive")
+        if not math.isfinite(self.min_plan_target_bps) or self.min_plan_target_bps < 0.0:
+            raise ValueError("min_plan_target_bps must be finite and non-negative")
         if self.slippage_bps_per_side < 0.0:
             raise ValueError("slippage_bps_per_side must be non-negative")
         if self.exit_mode not in ("v54_be20_45m", "unchoked_session", "close_trail_uncapped"):
@@ -1605,6 +1609,11 @@ def replay_compound_portfolio(
                 if p.stop_bps < cfg.min_plan_stop_bps:
                     skip_counts["PLAN_STOP_FLOOR"] += 1
                     continue
+                if cfg.min_plan_target_bps > 0.0 and (
+                    not math.isfinite(p.target_bps) or p.target_bps < cfg.min_plan_target_bps - 1e-12
+                ):
+                    skip_counts["PLAN_TARGET_FLOOR"] += 1
+                    continue
                 if any(pos.symbol == p.symbol for pos in open_positions) or any(
                     pe.symbol == p.symbol for pe in pending_entries
                 ):
@@ -1649,6 +1658,7 @@ def replay_compound_portfolio(
                 if not math.isfinite(mult) or mult <= 0.0:
                     skip_counts["META_VETO"] += 1
                     continue
+                eff_mult = 1.0 if cfg.normalize_positive_risk_multiplier else mult
                 if entry_gate_fn is not None and not entry_gate_fn(session_date, p):
                     skip_counts["TRADE_ANCHORED_ENTRY_V2"] += 1
                     continue
@@ -1657,11 +1667,11 @@ def replay_compound_portfolio(
                     base_score = p.composite_rank * rr_term
                 else:
                     base_score = p.p_min2 * min(2.0, p.raw_rr)
-                score = mult * base_score
+                score = eff_mult * base_score
                 # Match Jev's composite tie-break before support. Historical proposals
                 # only have stop distance as a proxy for modeled dollar loss.
                 key = (-score, -(p.composite_rank or 0.0), -p.p_min2, p.stop_bps, p.symbol, p.proposal_id)
-                ranked.append((key, mult, p))
+                ranked.append((key, eff_mult, p))
 
             ranked.sort(key=lambda item: item[0])
             for _, mult, p in ranked:
