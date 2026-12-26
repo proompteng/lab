@@ -73,7 +73,6 @@ import {
   type MarketSources,
 } from './raw-events'
 import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
-import type { StreamingVerifiedMarketSnapshot } from './snapshot'
 import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
@@ -383,9 +382,6 @@ export class KafkaMarketProjection extends Context.Service<
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>
-    readonly readSnapshot?: (
-      query: IntradaySnapshotQuery,
-    ) => Effect.Effect<StreamingVerifiedMarketSnapshot, KafkaMarketFailure | IntradaySnapshotFailure>
     readonly status: Effect.Effect<{
       readonly epoch: string
       readonly ready: boolean

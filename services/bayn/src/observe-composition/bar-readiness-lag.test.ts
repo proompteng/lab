@@ -67,9 +67,9 @@ const makeXenonV59Runtime = () =>
 
 test('flat Xenon v59 abstention finalizes instead of waiting past next bar when lease cannot cover next inference', async () => {
   const x = xenonEntryFixture(true, 1)
-  const session = regularEquitySessions(x.snapshot.manifest.calendar as Exclude<typeof x.snapshot.manifest.calendar, { readonly schedule: 'CONTINUOUS' }>).find(
-    (entry) => entry.date === x.draft.identity.executionSessionDate,
-  )!
+  const session = regularEquitySessions(
+    x.snapshot.manifest.calendar as Exclude<typeof x.snapshot.manifest.calendar, { readonly schedule: 'CONTINUOUS' }>,
+  ).find((entry) => entry.date === x.draft.identity.executionSessionDate)!
   const decidedAtMs = Date.parse(session.openAt) + 2 * 60_000 + 2_000 // m=1 close + 2s
   const decidedAt = utcInstantFromEpochMillis(decidedAtMs)
   const strategy = makeXenonV59Runtime()
@@ -78,10 +78,7 @@ test('flat Xenon v59 abstention finalizes instead of waiting past next bar when 
   const runAbstention = async (options: { readonly cycleCreatedAtMs: number; readonly coHeld: boolean }) => {
     const draft = nativeJevCycleDraft(
       candidateJevProtocolV59Document,
-      x.snapshot.manifest.calendar as Exclude<
-        typeof x.snapshot.manifest.calendar,
-        { readonly schedule: 'CONTINUOUS' }
-      >,
+      x.snapshot.manifest.calendar as Exclude<typeof x.snapshot.manifest.calendar, { readonly schedule: 'CONTINUOUS' }>,
       accountId,
       generationHash,
     )

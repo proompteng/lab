@@ -17,11 +17,6 @@ import {
   type KafkaMarketProjection,
 } from './kafka'
 import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday/model'
-import {
-  ownStreamingSnapshotPayload,
-  type StreamingSnapshotPayload,
-  type StreamingVerifiedMarketSnapshot,
-} from './snapshot'
 
 export type ProjectionStatus = Effect.Success<KafkaMarketProjection['Service']['status']>
 
@@ -47,7 +42,6 @@ type ProjectionWorkerOperation =
   | { readonly operation: 'cancel' }
   | { readonly operation: 'entry-feature'; readonly query: IntradaySnapshotQuery }
   | { readonly operation: 'read'; readonly query: IntradaySnapshotQuery }
-  | { readonly operation: 'snapshot'; readonly query: IntradaySnapshotQuery }
 export type ProjectionWorkerRequest =
   | (ProjectionWorkerOperation & { readonly id: number })
   | { readonly operation: 'memory-ack' }
@@ -61,12 +55,6 @@ export type ProjectionWorkerResponse =
       readonly _tag: 'Read'
       readonly id: number
       readonly value: KafkaProjectionRead
-      readonly status: ProjectionStatus
-    }
-  | {
-      readonly _tag: 'Snapshot'
-      readonly id: number
-      readonly value: StreamingSnapshotPayload
       readonly status: ProjectionStatus
     }
   | { readonly _tag: 'Checked'; readonly id: number; readonly status: ProjectionStatus }
@@ -283,7 +271,7 @@ export const makeThreadedKafkaProjection = (
             Match.tag('Status', ({ value }) => {
               lastStatus = value
             }),
-            Match.tag('Read', 'Snapshot', 'Checked', ({ status }) => {
+            Match.tag('Read', 'Checked', ({ status }) => {
               lastStatus = status
             }),
             Match.orElse(() => {}),
@@ -440,27 +428,6 @@ export const makeThreadedKafkaProjection = (
                 : Effect.fail(unavailable('Kafka projection returned the wrong response')),
         ),
       )
-    const readSnapshot = (query: IntradaySnapshotQuery) =>
-      request({ operation: 'snapshot', query }).pipe(
-        Effect.flatMap(
-          (reply): Effect.Effect<StreamingVerifiedMarketSnapshot, KafkaMarketFailure | IntradaySnapshotFailure> =>
-            reply._tag === 'SnapshotFailure'
-              ? Effect.fail(
-                  new IntradaySnapshotFailure({
-                    reason: reply.reason,
-                    message: reply.message,
-                    cause: reply.cause,
-                    ...(reply.facts === undefined ? {} : { facts: reply.facts }),
-                    ...(reply.ingestionDelayDirection === undefined
-                      ? {}
-                      : { ingestionDelayDirection: reply.ingestionDelayDirection }),
-                  }),
-                )
-              : reply._tag === 'Snapshot'
-                ? Effect.fromResult(ownStreamingSnapshotPayload(reply.value, { clone: false }))
-                : Effect.fail(unavailable('Kafka projection returned the wrong response')),
-        ),
-      )
     return {
       startWakeups: (publish: (event: MarketChangedWakeup) => Effect.Effect<void, KafkaMarketFailure>) =>
         Effect.gen(function* () {
@@ -542,7 +509,6 @@ export const makeThreadedKafkaProjection = (
           ),
         ),
       read,
-      readSnapshot,
       status: request({ operation: 'status' }).pipe(
         Effect.flatMap((reply) =>
           reply._tag === 'Status'

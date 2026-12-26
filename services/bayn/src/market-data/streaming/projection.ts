@@ -8,6 +8,7 @@ import {
 import type { NativeMarketFeature } from '../features/native-feature'
 import { sameBarMarketValues } from '../intraday/bar-publication'
 import { sha256 } from '../../hash'
+import { freezeEvidence, isFrozenEvidence } from '../../immutable-evidence'
 import { Result, Schema } from 'effect'
 import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
@@ -394,7 +395,9 @@ const incorporateDecodedRecord = (
     return reject(state, record, availableAtMs, 'availability')
   switch (event.kind) {
     case RawMarketEventKind.Bar: {
-      const bar = Object.isFrozen(event.value) ? event.value : Object.freeze({ ...event.value })
+      const bar = isFrozenEvidence(event.value)
+        ? event.value
+        : freezeEvidence(Object.isFrozen(event.value) ? event.value : { ...event.value })
       const existing = state.bars.get(bar.symbol) ?? []
       const newest = existing[0]
       const cmpNewest = newest === undefined ? 1 : compareIntradayInstants(bar.eventAt, newest.value.eventAt)

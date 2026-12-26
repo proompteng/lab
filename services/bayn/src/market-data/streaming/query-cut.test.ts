@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { sha256 } from '../../hash'
+import { canonicalCollectionHashesV1Result, canonicalHashV1Result, sha256 } from '../../hash'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
@@ -10,7 +10,7 @@ import type { KafkaProjectionCut } from './kafka'
 import { incorporateMarketRecord } from './projection'
 import { compactStreamingProjection } from './query-cut'
 import { reproduceStreamingSnapshot } from './replay'
-import { constructStreamingSnapshot } from './snapshot'
+import { constructStreamingSnapshot, isOwnedMarketSnapshot } from './snapshot'
 import { emptyWebullProjection } from './webull-projection'
 
 const equivalent = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) => {
@@ -343,14 +343,39 @@ test('canonical encoding cache preserves exact hashes for frozen bars and never 
   )
 
   const mutableBars = new Map(
-    [...baseBars].map(([symbol, history]) => [symbol, history.map((entry) => ({ ...entry, value: { ...entry.value } }))]),
+    [...baseBars].map(([symbol, history]) => [
+      symbol,
+      history.map((entry) => ({ ...entry, value: { ...entry.value } })),
+    ]),
   )
   const firstMutableEntry = mutableBars.get('AAPL')?.[0]
   if (firstMutableEntry === undefined) throw new Error('Expected mutable AAPL bar')
   const mutableCut = { ...fixture.cut, projection: { ...fixture.cut.projection, bars: mutableBars } }
   const beforeMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
+  const originalVolume = beforeMutation.bars.find((bar) => bar.symbol === 'AAPL')?.volume
   ;(firstMutableEntry.value as { volume: number }).volume = firstMutableEntry.value.volume + 1
+  // Post-call mutation of caller-owned unfrozen input cannot mutate the owned snapshot.
+  expect(beforeMutation.bars.find((bar) => bar.symbol === 'AAPL')?.volume).toBe(originalVolume)
   const afterMutation = Result.getOrThrow(constructStreamingSnapshot(mutableCut, fixture.query))
   expect(afterMutation.manifest.barsContentHash).not.toBe(beforeMutation.manifest.barsContentHash)
   expect(afterMutation.manifest.contentHash).not.toBe(beforeMutation.manifest.contentHash)
+
+  // Tampered price on a snapshot copy loses owned identity and fails replay verification.
+  const firstBar = beforeMutation.bars[0]!
+  const tampered = {
+    ...beforeMutation,
+    bars: [{ ...firstBar, close: firstBar.close + 1 }, ...beforeMutation.bars.slice(1)],
+  }
+  expect(isOwnedMarketSnapshot(beforeMutation)).toBe(true)
+  expect(isOwnedMarketSnapshot(tampered)).toBe(false)
+  const rows = Result.getOrThrow(persistIntradayRecordRows(tampered))
+  expect(Result.isFailure(reproduceStreamingSnapshot(tampered.manifest, rows))).toBe(true)
+
+  // Shared-context collection hashing matches whole-array and per-item canonical hashes bit-for-bit.
+  const collection = Result.getOrThrow(canonicalCollectionHashesV1Result(beforeMutation.bars))
+  expect(collection.collectionHash).toBe(Result.getOrThrow(canonicalHashV1Result(beforeMutation.bars)))
+  expect(collection.itemHashes.get(firstBar)).toBe(Result.getOrThrow(canonicalHashV1Result(firstBar)))
+  const invalid = canonicalCollectionHashesV1Result([{ ok: 1 }, { bad: Number.NaN }])
+  expect(Result.isFailure(invalid)).toBe(true)
+  if (Result.isFailure(invalid)) expect(invalid.failure.path).toBe('$[1].bad')
 })

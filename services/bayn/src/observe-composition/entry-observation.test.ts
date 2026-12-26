@@ -1698,7 +1698,9 @@ test('Xenon v59 entry with readXenonWindow loads snapshot exactly once after eli
             Effect.andThen(reads.accountConfiguration),
           ),
           assetBySymbol: (symbol, purpose) =>
-            Effect.sync(() => events.push(`asset:${symbol}`)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
+            Effect.sync(() => events.push(`asset:${symbol}`)).pipe(
+              Effect.andThen(reads.assetBySymbol(symbol, purpose)),
+            ),
         }),
         Effect.provideService(CandidateObservationStore, {
           record: () => Effect.die('unexpected write'),
@@ -1774,5 +1776,76 @@ test('Xenon v59 entry with readXenonWindow loads snapshot exactly once after eli
   expect(stale.outcome).toMatchObject({
     _tag: 'Failure',
     failure: { _tag: 'JevAwaitingEvidence', readiness: DecisionReadinessReason.SnapshotStale },
+  })
+})
+
+test('observeNativeEntry rejects a snapshot cut whose sessionDate or calendar differs from sessionContext', async () => {
+  const x = xenonEntryFixture(true, 2)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const nowMs = Date.parse(x.snapshot.manifest.observedAt)
+  const xenonHistory = x.observation.payload.xenonHistory
+  if (xenonHistory === undefined) throw new Error('Expected Xenon history fixture')
+  const runtime = makeXenonV58Runtime(candidateJevProtocolV59Document)
+  const reads = shortEntryBrokerReads(x.portfolio.brokerState.account, x.snapshot.manifest.observedAt)
+
+  const runMismatch = (snapshot: typeof x.snapshot) =>
+    Effect.runPromise(
+      TestClock.setTime(nowMs).pipe(
+        Effect.andThen(
+          observeNativeEntry({
+            strategy: runtime,
+            query: x.query,
+            observation: {
+              cycleId: x.draft.identity.cycleId,
+              authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+              protocol: candidateJevProtocolV59Document,
+              portfolio: { ...x.portfolio, concurrentDisjointPositions: true as const },
+            },
+            calendar,
+            sessionDate: x.draft.identity.executionSessionDate,
+            observedAt: x.snapshot.manifest.observedAt,
+            admissionExpiresAt: nowMs + 60_000,
+            loadSnapshot: () => Effect.succeed(snapshot),
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          account: reads.account,
+          accountConfiguration: reads.accountConfiguration,
+          assetBySymbol: reads.assetBySymbol,
+        }),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(Layer.succeed(XenonHistorySource, { load: () => Effect.succeed(xenonHistory) })),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+  const wrongDate = await runMismatch({
+    ...x.snapshot,
+    manifest: { ...x.snapshot.manifest, sessionDate: '2099-01-01' as typeof x.draft.identity.executionSessionDate },
+  })
+  expect(wrongDate).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevContractError', message: 'Jev signal snapshot differs from its session context' },
+  })
+
+  const wrongCalendar = await runMismatch({
+    ...x.snapshot,
+    manifest: {
+      ...x.snapshot.manifest,
+      calendar: { ...x.snapshot.manifest.calendar, normalizedResponseHash: '0'.repeat(64) },
+    },
+  })
+  expect(wrongCalendar).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevContractError', message: 'Jev signal snapshot differs from its session context' },
   })
 })

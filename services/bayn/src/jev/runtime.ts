@@ -79,7 +79,7 @@ import {
   type XenonWindowFill,
 } from '../observe-composition/candidate-observation'
 import { makeOwnedJevObservation } from './observation'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevInferenceWorkStore } from './inference-work'
 import {
   adverseQuotePrices,
@@ -413,6 +413,13 @@ export const loadNativeEntryObservation = <E, R>(
       preloadedSnapshot === undefined || loadEligibility !== undefined ? yield* loadSnapshot : preloadedSnapshot
     if (snapshot.manifest.rangeEndAt !== rangeEndAt)
       return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
+    if (
+      sessionContext !== undefined &&
+      (snapshot.manifest.sessionDate !== sessionContext.sessionDate ||
+        (snapshot.manifest.calendar !== sessionContext.calendar &&
+          !canonicalJsonEqualV1(snapshot.manifest.calendar, sessionContext.calendar)))
+    )
+      return yield* new JevContractError({ message: 'Jev signal snapshot differs from its session context' })
     const staleSymbols = jevStalePricingSymbols(snapshot)
     if (staleSymbols.length > 0)
       return yield* new JevAwaitingEvidence({
