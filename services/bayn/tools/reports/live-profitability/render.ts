@@ -117,7 +117,8 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
           : []),
         ...(session.xenonAttribution !== undefined
           ? (() => {
-              const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution
+              const { byPhase, concentration, fees, jevFilter, p2SingleLegShadow, cancellations } =
+                session.xenonAttribution
               const phaseRow = (label: string, p: typeof byPhase.morningOverlay) =>
                 `| ${label} | ${money(p.grossRealizedMicros)} | ${p.fills} | ${p.filledEntries} / ${p.canceledZeroFillEntries} / ${p.expiredZeroFillEntries} | ${p.uniqueSignals} (${p.entries}) | ${money(p.tradedNotionalMicros)} |`
               const unhedged = byPhase.openingBasket.unhedgedOpeningLegs
@@ -149,6 +150,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 `- **Concentration:** ${concText}.`,
                 `- **Fees & later settlement:** ${feeText}.`,
                 `- **Jev filter (matched decisions):** ${jevText}.`,
+                ...(p2SingleLegShadow === undefined
+                  ? []
+                  : [
+                      `- **P2 single-leg shadow (${p2SingleLegShadow.basis}):** ${p2SingleLegShadow.retainedEntries} retained / ${p2SingleLegShadow.droppedEntries} dropped (${p2SingleLegShadow.revisitedFilledWindowDroppedEntries} revisiting filled window, ${p2SingleLegShadow.droppedFilledEntries} filled${p2SingleLegShadow.droppedSymbols.length === 0 ? '' : `: ${p2SingleLegShadow.droppedSymbols.join(', ')}`}); actual gross $${money(p2SingleLegShadow.actualGrossRealizedMicros)}, dropped fills gross $${money(p2SingleLegShadow.droppedActualGrossRealizedMicros)}, matched counterfactual gross $${money(p2SingleLegShadow.matchedCounterfactualGrossRealizedMicros)} (delta $${money(p2SingleLegShadow.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(p2SingleLegShadow.matchedCounterfactualDirectFeesSavedMicros)})${p2SingleLegShadow.unevaluatedV59Entries > 0 || p2SingleLegShadow.unattributedDroppedFilledEntries > 0 ? `; unevaluated v59 entries: ${p2SingleLegShadow.unevaluatedV59Entries}, unattributed dropped fills: ${p2SingleLegShadow.unattributedDroppedFilledEntries}` : ''}.`,
+                    ]),
                 `- **Entry order cancellations:** ${cancelText}.`,
               ]
             })()

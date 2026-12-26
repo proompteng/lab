@@ -16,6 +16,7 @@ import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evide
 import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-assessments'
 import {
   decodeJevResponse,
+  isPreparedJevRequestObject,
   JevContractError,
   JevFailure,
   JevInferenceSchema,
@@ -182,15 +183,58 @@ export const decodeEntryHandoff = (source: EntrySource, input: unknown) =>
     )
   })
 
+const XenonV59ReadyHandoffEnvelopeSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.entry-handoff.v6'),
+  requestId: Sha256Schema,
+  inputHash: Sha256Schema,
+  visualRequestHash: Sha256Schema,
+  recordedAt: UtcInstantSchema,
+  disposition: Schema.Struct({
+    status: Schema.Literal('READY'),
+    jevRequest: Schema.Unknown,
+    jevRequestHash: Sha256Schema,
+  }),
+  handoffHash: Sha256Schema,
+})
+const decodeXenonV59ReadyHandoffEnvelope = Schema.decodeUnknownResult(
+  XenonV59ReadyHandoffEnvelopeSchema,
+  strictParseOptions,
+)
+
 const decodeXenonV59EntryHandoff = (
   source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
   input: unknown,
   inputHash: string,
 ) =>
   Result.gen(function* () {
+    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
+    const maybeReady =
+      typeof input === 'object' &&
+      input !== null &&
+      'disposition' in input &&
+      typeof input.disposition === 'object' &&
+      input.disposition !== null &&
+      'status' in input.disposition &&
+      input.disposition.status === 'READY' &&
+      'jevRequest' in input.disposition &&
+      isPreparedJevRequestObject(input.disposition.jevRequest, built.jevRequestHash)
+    if (maybeReady) {
+      const handoff = yield* decodeXenonV59ReadyHandoffEnvelope(input)
+      const { handoffHash, ...material } = handoff
+      if (
+        handoff.requestId !== source.requestId ||
+        handoff.inputHash !== inputHash ||
+        handoff.visualRequestHash !== built.chartHash ||
+        handoff.recordedAt < source.observedAt ||
+        handoff.disposition.jevRequestHash !== built.jevRequestHash ||
+        !isPreparedJevRequestObject(handoff.disposition.jevRequest, built.jevRequestHash) ||
+        handoffHash !== (yield* canonicalHashV1Result(material))
+      )
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      return handoff as typeof XenonV59EntryHandoffSchema.Type
+    }
     const handoff = yield* Schema.decodeUnknownResult(XenonV59EntryHandoffSchema, strictParseOptions)(input)
     const { handoffHash, ...material } = handoff
-    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
     if (
       handoff.requestId !== source.requestId ||
       handoff.inputHash !== inputHash ||

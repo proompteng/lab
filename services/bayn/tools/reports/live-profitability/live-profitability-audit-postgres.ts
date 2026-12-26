@@ -21,6 +21,7 @@ import {
   JevSourceExclusion,
   usablePreparedJevBatchInferences,
 } from '@/src/jev/batch'
+import { decideJevEntryWithPostInferencePolicy } from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
 import { JevResolutionStatus } from '@/src/jev/resolution'
@@ -273,6 +274,8 @@ interface V59DecisionAuditContext {
   readonly activeBySymbol: ReadonlyMap<string, V59XenonFilterDecision | null>
   readonly usableBySymbol: ReadonlySet<string>
   readonly basketDroppedReasons: Readonly<Record<string, string>>
+  readonly p2SingleLegShadow: Result.Result.Success<ReturnType<typeof decideJevEntryWithPostInferencePolicy>> | null
+  readonly hasFilledP2InWindow: boolean
   readonly fullOrders: readonly XenonPlannedEnterOrder[]
   readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['observation']
   readonly plan: Result.Result.Success<ReturnType<typeof reproduceJevTradingSignalBatchEvidence>>['plan']
@@ -281,6 +284,8 @@ interface V59DecisionAuditContext {
     Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>['featureContexts'][number]
   >
 }
+
+const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
 
 const extractXenonV59DecisionAudit = (
   cycleId: string,
@@ -430,6 +435,29 @@ const extractXenonV59DecisionAudit = (
     equityMicros,
     ...(reconciled ? { reconciledFills: filledSet } : {}),
   })
+  const hasFilledP2InWindow = ordersForBasket.some(
+    (order) =>
+      isP2MidTag(order.tag) &&
+      (reconciled
+        ? filledSet.has(order.symbol) && heldDirectionBySymbol.get(order.symbol) === order.side
+        : filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
+  )
+  const p2SingleLegShadowResult =
+    target.evidence.batchResult === undefined
+      ? null
+      : decideJevEntryWithPostInferencePolicy(
+          {
+            observation: target.evidence.observation,
+            batchPlan: target.evidence.batchPlan,
+            batchResult: target.evidence.batchResult,
+            decidedAt: target.decidedAt,
+          },
+          { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+        )
+  const p2SingleLegShadow =
+    p2SingleLegShadowResult !== null && Result.isSuccess(p2SingleLegShadowResult)
+      ? p2SingleLegShadowResult.success
+      : null
 
   const jevEvaluations: AuditJevEvaluation[] = []
   for (const order of ordersForBasket) {
@@ -458,6 +486,19 @@ const extractXenonV59DecisionAudit = (
       barCloseAt,
       decidedAt: target.decidedAt,
       ...(requestHash === undefined ? {} : { requestHash }),
+      ...(p2SingleLegShadow === null
+        ? {}
+        : {
+            p2SingleLegShadowSelected:
+              p2SingleLegShadow.selectedSymbols.includes(order.symbol) &&
+              (order.side === 'LONG'
+                ? (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) > 0
+                : (p2SingleLegShadow.targetWeights[order.symbol] ?? 0) < 0),
+            ...(p2SingleLegShadow.postInferencePolicyHash === null
+              ? {}
+              : { p2SingleLegShadowPolicyHash: p2SingleLegShadow.postInferencePolicyHash }),
+            p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(order.tag) && hasFilledP2InWindow,
+          }),
     })
   }
 
@@ -466,6 +507,8 @@ const extractXenonV59DecisionAudit = (
     activeBySymbol,
     usableBySymbol,
     basketDroppedReasons: basketResult.droppedReasons,
+    p2SingleLegShadow,
+    hasFilledP2InWindow,
     fullOrders,
     observation,
     plan,
@@ -960,8 +1003,9 @@ const readDecisions = (
           sleeve = target.phase
         }
         const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+        let v59Context: V59DecisionAuditContext | null = null
         if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          const v59Context =
+          v59Context =
             sleeve === 'JEV_V59'
               ? extractXenonV59DecisionAudit(
                   document.bindings.cycleId,
@@ -1060,6 +1104,19 @@ const readDecisions = (
             ...(xenonTag === undefined ? {} : { xenonTag }),
             ...(barCloseAt === undefined ? {} : { barCloseAt }),
             ...(decidedAt === undefined ? {} : { decidedAt }),
+            ...(v59Context?.p2SingleLegShadow == null
+              ? {}
+              : {
+                  p2SingleLegShadowSelected:
+                    v59Context.p2SingleLegShadow.selectedSymbols.includes(leg.symbol) &&
+                    (leg.side === OrderSide.Buy
+                      ? (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) > 0
+                      : (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) < 0),
+                  ...(v59Context.p2SingleLegShadow.postInferencePolicyHash === null
+                    ? {}
+                    : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
+                  p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
+                }),
           })
         }
       }

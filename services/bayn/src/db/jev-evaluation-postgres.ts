@@ -28,7 +28,7 @@ export const insertJevEvaluationReceipts = (
       receipt_hash: receipt.receiptHash,
       payload: sql.json(receipt),
     })),
-  )} ON CONFLICT (request_id) DO NOTHING`
+  )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id`
 
 export const insertJevEvaluationResolutions = (
   sql: PgClient.PgClient,
