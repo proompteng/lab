@@ -198,6 +198,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         session,
         analyzedSession,
         episodes,
+        daily.strategyProtocol,
         options?.xenonMarket ?? (defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<unknown>),
       )
     : null
