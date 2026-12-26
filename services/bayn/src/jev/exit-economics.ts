@@ -528,3 +528,105 @@ export const jevExitEconomicsCandidates = Object.freeze({
     ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 50, trailBps: 50 },
   }),
 })
+
+export const XENON_DIRECTIONAL_WINNER_HOLD_TAGS = Object.freeze([
+  'F1_DIR_SEMI',
+  'F1_DIR_ETF',
+  'P2_MID_SEMI',
+  'P2_MID_ETF',
+] as const)
+export const XenonDirectionalWinnerHoldTagSchema = Schema.Literals(XENON_DIRECTIONAL_WINNER_HOLD_TAGS)
+export type XenonDirectionalWinnerHoldTag = typeof XenonDirectionalWinnerHoldTagSchema.Type
+
+export const isXenonDirectionalWinnerHoldTag = (tag: string): tag is XenonDirectionalWinnerHoldTag =>
+  (XENON_DIRECTIONAL_WINNER_HOLD_TAGS as readonly string[]).includes(tag)
+
+export const XenonDirectionalWinnerHoldPolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.xenon-directional-winner-hold-policy.v1'),
+  mode: Schema.Literal('EXTEND_PROFITABLE_DIRECTIONAL_TO_FLATTEN'),
+  eligibleTags: Schema.Array(XenonDirectionalWinnerHoldTagSchema).check(Schema.isMinLength(1)),
+  minimumFavorableBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  flattenBeforeCloseMinutes: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  preserveProtectiveStop: Schema.Literal(true),
+})
+export type XenonDirectionalWinnerHoldPolicy = typeof XenonDirectionalWinnerHoldPolicySchema.Type
+
+export const decodeXenonDirectionalWinnerHoldPolicy = Schema.decodeUnknownSync(
+  XenonDirectionalWinnerHoldPolicySchema,
+  strictParseOptions,
+)
+
+export const xenonDirectionalWinnerHoldPolicy: XenonDirectionalWinnerHoldPolicy = Object.freeze(
+  decodeXenonDirectionalWinnerHoldPolicy({
+    schemaVersion: 'bayn.xenon-directional-winner-hold-policy.v1',
+    mode: 'EXTEND_PROFITABLE_DIRECTIONAL_TO_FLATTEN',
+    eligibleTags: [...XENON_DIRECTIONAL_WINNER_HOLD_TAGS],
+    minimumFavorableBps: 0,
+    flattenBeforeCloseMinutes: 5,
+    preserveProtectiveStop: true,
+  }),
+)
+
+export const xenonDirectionalWinnerHoldPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(xenonDirectionalWinnerHoldPolicy),
+)
+
+export interface XenonWinnerHoldExtensionInput {
+  readonly tag: string
+  readonly side: JevExitEconomicsSide
+  readonly entryPriceMicros: bigint
+  readonly completedBarCloseMicros: bigint
+  readonly currentMinute: number
+  readonly flattenMinute: number
+  readonly alreadyExtended: boolean
+}
+
+export type XenonWinnerHoldExtensionReason =
+  | 'EXTEND_TO_FLATTEN'
+  | 'ALREADY_EXTENDED'
+  | 'AT_OR_PAST_FLATTEN'
+  | 'INVALID_PRICE'
+  | 'INELIGIBLE_TAG'
+  | 'NOT_PROFITABLE'
+
+export interface XenonWinnerHoldExtensionDecision {
+  readonly extendToFlatten: boolean
+  readonly reason: XenonWinnerHoldExtensionReason
+}
+
+/**
+ * Pure exact-BigInt, strictly causal, fail-closed decision for extending a profitable
+ * directional Xenon position from its nominal time exit (MAX_HOLD / P2_EXIT) to flattenMinute
+ * while leaving the original protective stop untouched and active.
+ */
+export const evaluateXenonWinnerHoldExtension = (
+  input: XenonWinnerHoldExtensionInput,
+  policy: XenonDirectionalWinnerHoldPolicy = xenonDirectionalWinnerHoldPolicy,
+): XenonWinnerHoldExtensionDecision => {
+  if (input.alreadyExtended) {
+    return { extendToFlatten: false, reason: 'ALREADY_EXTENDED' }
+  }
+  if (
+    !Number.isSafeInteger(input.currentMinute) ||
+    !Number.isSafeInteger(input.flattenMinute) ||
+    input.currentMinute < 0 ||
+    input.currentMinute >= input.flattenMinute
+  ) {
+    return { extendToFlatten: false, reason: 'AT_OR_PAST_FLATTEN' }
+  }
+  if (input.entryPriceMicros <= 0n || input.completedBarCloseMicros <= 0n) {
+    return { extendToFlatten: false, reason: 'INVALID_PRICE' }
+  }
+  if (!policy.eligibleTags.includes(input.tag as XenonDirectionalWinnerHoldTag)) {
+    return { extendToFlatten: false, reason: 'INELIGIBLE_TAG' }
+  }
+  const favorableMicros = signOf(input.side) * (input.completedBarCloseMicros - input.entryPriceMicros)
+  const meetsThreshold =
+    policy.minimumFavorableBps === 0
+      ? favorableMicros > 0n
+      : favorableMicros > 0n &&
+        favorableMicros * BPS_SCALE >= input.entryPriceMicros * BigInt(policy.minimumFavorableBps)
+  return meetsThreshold
+    ? { extendToFlatten: true, reason: 'EXTEND_TO_FLATTEN' }
+    : { extendToFlatten: false, reason: 'NOT_PROFITABLE' }
+}
