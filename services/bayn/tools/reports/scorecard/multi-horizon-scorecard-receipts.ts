@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 
-import { OrderSide, OrderStatus } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, TerminalOutcome } from '@/src/execution/contracts'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema as Count,
@@ -328,6 +328,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowSelected: Schema.optionalKey(Bool),
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Bool),
+  intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,

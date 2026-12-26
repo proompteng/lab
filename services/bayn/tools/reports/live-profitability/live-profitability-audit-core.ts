@@ -1,7 +1,13 @@
 import { Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
-import { OrderSide, OrderStatus, OrderType, type Fill as ContractFill } from '@/src/execution/contracts'
+import {
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TerminalOutcome,
+  type Fill as ContractFill,
+} from '@/src/execution/contracts'
 import { legacyFillSchemaVersion } from '@/src/execution/legacy-wire'
 import {
   defaultSessionReentryPolicy,
@@ -396,6 +402,19 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
                   ? EntrySkipReason.OrderCanceled
                   : undefined
           : undefined
+      const preSubmitIntentSkipReason: EntrySkipReason | undefined =
+        filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
+          ? entry.intentTerminalOutcome === TerminalOutcome.Expired
+            ? EntrySkipReason.WindowExpiry
+            : entry.intentTerminalOutcome === TerminalOutcome.Rejected
+              ? EntrySkipReason.BrokerRejected
+              : entry.intentTerminalOutcome === TerminalOutcome.Canceled
+                ? EntrySkipReason.OrderCanceled
+                : entry.intentTerminalOutcome === TerminalOutcome.Blocked
+                  ? EntrySkipReason.OtherUnfunded
+                  : undefined
+          : undefined
+      const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
       const firstOrder = orders[0]
       const firstFill = matched[0]
       const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
@@ -421,7 +440,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       }
       const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
       const includeSkipReason =
-        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || postSubmitSkipReason !== undefined
+        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
       const displaySlip = (reference: (fill: Fill) => string | null) => {
         const result = slippage(matched, reference)
         return result === null ? null : round(result)
@@ -435,7 +454,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         versusSignalBps: displaySlip(() => entry.signalMicros),
         versusReferenceBps: displaySlip(() => entry.referenceMicros),
         versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
-        ...(includeSkipReason && postSubmitSkipReason !== undefined ? { skipReason: postSubmitSkipReason } : {}),
+        ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
         ...(hasAnyLatency ? { latenciesMs } : {}),
       }
     })
@@ -858,11 +877,16 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         side: entry.side,
         xenonTag: entry.xenonTag ?? null,
         reason: entry.skipReason,
-        stage: 'POST_SUBMIT' as const,
+        stage: entry.orderIds.length === 0 ? ('PRE_SUBMIT' as const) : ('POST_SUBMIT' as const),
         plannedNotionalMicros,
         barCloseAt: entry.barCloseAt ?? null,
         decidedAt: entry.decidedAt ?? null,
-        detail: entry.collarMissed ? 'Outside-collar quote observed at submission' : null,
+        detail:
+          entry.orderIds.length === 0 && entry.intentTerminalOutcome != null
+            ? 'Intent terminated before broker order submission'
+            : entry.collarMissed
+              ? 'Outside-collar quote observed at submission'
+              : null,
       },
     ]
   })
@@ -1416,18 +1440,27 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           isP2MidTag(e.xenonTag) &&
           e.filledQuantityAtoms !== '0',
       )
-      const reentryDroppedFilledP2Windows = new Set(
-        reentryDroppedFilledP2Entries.flatMap((e) => (e.barCloseAt === undefined ? [] : [e.barCloseAt])),
+      const reentryDroppedFilledP2Windows = reentryDroppedFilledP2Entries.flatMap((e) =>
+        e.barCloseAt === undefined ? [] : [e.barCloseAt],
       )
       const reentryDroppedP2MissingWindow = reentryDroppedFilledP2Entries.some((e) => e.barCloseAt === undefined)
-      const p2ReentryWindowInteractionEntries = chronologicalV59.filter(
-        (e) =>
-          isP2MidTag(e.xenonTag) &&
-          e.p2SingleLegShadowSelected === false &&
-          e.p2SingleLegShadowRevisitedFilledWindow === true &&
-          (reentryDroppedP2MissingWindow ||
-            (e.barCloseAt !== undefined && reentryDroppedFilledP2Windows.has(e.barCloseAt))),
-      ).length
+      const p2WindowMatches = (revisitBarCloseAt: string, droppedBarCloseAt: string): boolean => {
+        if (compareIntradayInstants(revisitBarCloseAt, droppedBarCloseAt) === 0) return true
+        const ageNanos = intradayAgeNanos(revisitBarCloseAt, droppedBarCloseAt)
+        return ageNanos >= 0n && ageNanos <= millisecondsAsNanos(2 * 60_000)
+      }
+      const p2ReentryWindowInteractionEntries =
+        reentryDroppedFilledP2Entries.length === 0
+          ? 0
+          : chronologicalV59.filter(
+              (e) =>
+                isP2MidTag(e.xenonTag) &&
+                e.p2SingleLegShadowSelected === false &&
+                e.p2SingleLegShadowRevisitedFilledWindow === true &&
+                (reentryDroppedP2MissingWindow ||
+                  e.barCloseAt === undefined ||
+                  reentryDroppedFilledP2Windows.some((windowAt) => p2WindowMatches(e.barCloseAt!, windowAt))),
+            ).length
 
       const entryGrossById = new Map<string, bigint>()
       if (all.realizedMicros !== null && unattributedFills === 0) {
@@ -1508,9 +1541,19 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           }
         }
         const actualGross = BigInt(all.realizedMicros!)
-        const droppedGross = add(droppedFills.map((f) => BigInt(f.realizedMicros ?? '0')))
-        const avoidedLossGross = droppedGross < 0n ? -droppedGross : 0n
-        const foregoneGainGross = droppedGross > 0n ? droppedGross : 0n
+        const droppedGrossByEntry = new Map<string, bigint>()
+        for (const f of droppedFills) {
+          const ownerId = ownerEntryByFill.get(f.id)!.id
+          droppedGrossByEntry.set(ownerId, (droppedGrossByEntry.get(ownerId) ?? 0n) + BigInt(f.realizedMicros ?? '0'))
+        }
+        let droppedGross = 0n
+        let avoidedLossGross = 0n
+        let foregoneGainGross = 0n
+        for (const entryGross of droppedGrossByEntry.values()) {
+          droppedGross += entryGross
+          if (entryGross < 0n) avoidedLossGross += -entryGross
+          else if (entryGross > 0n) foregoneGainGross += entryGross
+        }
         const counterfactualGross = actualGross - droppedGross
         const directFeesSaved = add(droppedFills.map((f) => BigInt(f.feeMicros)))
         const retainedDirectFees = add(retainedFills.map((f) => BigInt(f.feeMicros)))
