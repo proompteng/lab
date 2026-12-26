@@ -966,3 +966,187 @@ def test_arrival_cannot_expand_receipt_quantity_after_favorable_price_move() -> 
         PortfolioEnvelopeConfig(starting_equity_usd=50_000),
     )
     assert result.filled_shares_total == 250
+
+
+def test_wait_for_tight_quote_recovers_wide_arrival_and_aborts_on_stop() -> None:
+    quotes = {
+        BASE_MS: _qb(BASE_MS, 99.875, 100.125, 500, 500),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.985, 100.015, 500, 500),
+    }
+    trades = {BASE_MS: _tb(BASE_MS, 100.0, 100.01, 99.99, 100.0, 1_000)}
+
+    # Default behavior rejects wide arrival immediately.
+    off_fill = simulate_entry_execution(
+        1, 100, 99.0, BASE_MS, quotes, trades, PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_spread_bps=15.0)
+    )
+    assert off_fill.filled_shares == 0
+    assert off_fill.arrival_rejected_reason == "ARRIVAL_SPREAD_EXCEEDS_CAP"
+
+    # Opt-in wait_for_tight_quote fills causally on bucket 1 once spread recovers <= 15bp.
+    on_fill = simulate_entry_execution(
+        1,
+        100,
+        99.0,
+        BASE_MS,
+        quotes,
+        trades,
+        PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_spread_bps=15.0, wait_for_tight_quote=True),
+    )
+    assert on_fill.filled_shares == 100
+    assert on_fill.avg_fill_price == pytest.approx(100.015)
+    assert on_fill.arrival_touch_price == pytest.approx(100.015)
+    assert on_fill.first_fill_ms == BASE_MS + 10_000
+
+    # Stop breach while waiting cancels with 0 fills before a later tight quote.
+    quotes_stop = {
+        BASE_MS: _qb(BASE_MS, 99.875, 100.125, 500, 500),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 98.90, 98.92, 500, 500),
+        BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.985, 100.015, 500, 500),
+    }
+    stop_fill = simulate_entry_execution(
+        1,
+        100,
+        99.0,
+        BASE_MS,
+        quotes_stop,
+        trades,
+        PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_spread_bps=15.0, wait_for_tight_quote=True),
+    )
+    assert stop_fill.filled_shares == 0
+    assert stop_fill.stop_invalidated_while_waiting is True
+    assert stop_fill.arrival_rejected_reason == "STOP_BREACHED_WAITING_QUOTE"
+    assert stop_fill.working_end_ms == BASE_MS + 10_000
+
+
+def test_wait_for_tight_quote_portfolio_reservation_causality() -> None:
+    p1 = _prop("first", symbol="NVDA", stop_px=99.0)
+    p2 = replace(_prop("second", symbol="AAPL", stop_px=99.0), cluster="TECH")
+    cands = {TEST_DATE: [(BASE_MS - 1_000, p1, 1.0), (BASE_MS + 6_000, p2, 1.0)]}
+    q_fill = {
+        ("NVDA", TEST_DATE): {
+            BASE_MS: _qb(BASE_MS, 99.80, 100.20, 500, 500),
+            BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.99, 100.01, 500, 500),
+        },
+        ("AAPL", TEST_DATE): {BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.99, 100.01, 500, 500)},
+    }
+    q_miss = {
+        ("NVDA", TEST_DATE): {BASE_MS: _qb(BASE_MS, 99.80, 100.20, 500, 500)},
+        ("AAPL", TEST_DATE): {BASE_MS + 10_000: _qb(BASE_MS + 10_000, 99.99, 100.01, 500, 500)},
+    }
+    bars = {("NVDA", TEST_DATE): _bars_from(31, 385, 100.0), ("AAPL", TEST_DATE): _bars_from(31, 385, 100.0)}
+    env = PortfolioEnvelopeConfig(starting_equity_usd=93_005.28, max_concurrent_positions=1)
+    cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_spread_bps=15.0, wait_for_tight_quote=True)
+
+    s_fill = replay_passive_queue_portfolio(
+        "fill", [TEST_DATE], cands, q_fill, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    s_miss = replay_passive_queue_portfolio(
+        "miss", [TEST_DATE], cands, q_miss, {}, bars, {TEST_DATE: 390}, None, cfg, env
+    )
+    assert s_fill.filled_orders == 1
+    assert s_miss.filled_orders == 0
+
+
+def test_early_inflection_uncapped_runner_vs_extended_target() -> None:
+    bars = _bars_from(31, 385, 100.0)
+    bars[32] = MinuteBar(101.0, 102.0, 100.9, 101.8, 10_000.0, 101.5)
+    for m in range(33, 386):
+        bars[m] = MinuteBar(105.0, 105.1, 104.9, 105.0, 10_000.0, 105.0)
+    env = PortfolioEnvelopeConfig(
+        use_breadth_flip_exit=False,
+        target_extension_multiplier=1.5,
+        early_inflection_setup_noul_ceiling=0.80,
+    )
+    p_early = replace(_prop("early", entry_px=100.0, stop_px=99.0, target_px=101.0), setup_noul=0.75)
+    p_ext = replace(_prop("ext", entry_px=100.0, stop_px=99.0, target_px=101.0), setup_noul=0.85)
+
+    px_e, _, _, rsn_e = _simulate_1m_exit(p_early, 100.0, BASE_MS + 5_000, bars, TEST_DATE, 390, env, 0.0, None)
+    px_x, _, _, rsn_x = _simulate_1m_exit(p_ext, 100.0, BASE_MS + 5_000, bars, TEST_DATE, 390, env, 0.0, None)
+    assert rsn_e == "TIME" and px_e == pytest.approx(105.0)
+    assert rsn_x == "TARGET" and px_x == pytest.approx(101.5)
+
+
+def test_borrow_and_request_cost_deduction_and_limit_overrides() -> None:
+    idle_date = "2026-11-27"
+    p_short = _prop("s", direction=-1, entry_px=100.0, stop_px=101.0, target_px=99.0)
+    p_long = _prop("l", direction=1, entry_px=100.0, stop_px=99.0, target_px=101.0)
+    quotes = {("NVDA", TEST_DATE): {BASE_MS: _qb(BASE_MS, 99.99, 100.01, 500, 500)}}
+    bars = {("NVDA", TEST_DATE): _bars_from(31, 385, 100.0)}
+    env_noborrow = PortfolioEnvelopeConfig(
+        starting_equity_usd=93_005.28,
+        max_symbol_usd_override=36_000.0,
+        risk_budget_bps_override=70.0,
+        borrow_bps_per_short_entry=0.0,
+        request_cost_usd=0.0,
+    )
+    env_cost = replace(env_noborrow, borrow_bps_per_short_entry=1.0, request_cost_usd=0.001)
+    assert env_cost.limits()[2] == pytest.approx(36_000.0)
+    assert env_cost.limits()[4] == pytest.approx(70.0)
+
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH", exit_slip_bps=0.0)
+    reqs = {TEST_DATE: 100, idle_date: 50}
+    s0 = replay_passive_queue_portfolio(
+        "s0",
+        [TEST_DATE, idle_date],
+        {TEST_DATE: [(BASE_MS - 1, p_short, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390, idle_date: 390},
+        None,
+        cfg,
+        env_noborrow,
+    )
+    s1 = replay_passive_queue_portfolio(
+        "s1",
+        [TEST_DATE, idle_date],
+        {TEST_DATE: [(BASE_MS - 1, p_short, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390, idle_date: 390},
+        None,
+        cfg,
+        env_cost,
+        request_counts_by_date=reqs,
+    )
+    l0 = replay_passive_queue_portfolio(
+        "l0",
+        [TEST_DATE, idle_date],
+        {TEST_DATE: [(BASE_MS - 1, p_long, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390, idle_date: 390},
+        None,
+        cfg,
+        env_noborrow,
+    )
+    l1 = replay_passive_queue_portfolio(
+        "l1",
+        [TEST_DATE, idle_date],
+        {TEST_DATE: [(BASE_MS - 1, p_long, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390, idle_date: 390},
+        None,
+        cfg,
+        env_cost,
+        request_counts_by_date=reqs,
+    )
+    expected_borrow = s1.filled_shares_total * 99.99 * 1e-4
+    assert s0.total_net_pnl_usd - s1.total_net_pnl_usd == pytest.approx(expected_borrow + 0.15, abs=1e-3)
+    assert l0.total_net_pnl_usd - l1.total_net_pnl_usd == pytest.approx(0.15, abs=1e-3)
+    assert s1.daily_pnls[1] == pytest.approx(-0.05)
+
+
+def test_default_flags_preserve_exact_baseline_behavior() -> None:
+    cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B")
+    env = PortfolioEnvelopeConfig()
+    assert cfg.wait_for_tight_quote is False
+    assert env.early_inflection_setup_noul_ceiling is None
+    assert env.borrow_bps_per_short_entry == 0.0
+    assert env.request_cost_usd == 0.0
+    assert env.max_symbol_usd_override is None
+    assert env.risk_budget_bps_override is None
