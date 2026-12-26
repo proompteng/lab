@@ -99,6 +99,8 @@ export interface ShadowChallengerComparisonRow {
   readonly cumulativeLiveNetMicros: string
   readonly cumulativeChallengerNetMicros: string
   readonly cumulativeExcessNetMicros: string
+  readonly netExcludingBestThreeMicros: string | null
+  readonly excessExcludingBestThreeMicros: string | null
   readonly meanDailyExcessBps: number | null
   readonly entryFillRateDelta: number | null
   readonly entryVsSignalSlippageDeltaBps: number | null
@@ -112,7 +114,7 @@ export interface ShadowChallengerComparisonRow {
 }
 
 export interface ProspectiveShadowComparisonReceipt {
-  readonly schemaVersion: 'bayn.prospective-shadow-comparison.v1'
+  readonly schemaVersion: 'bayn.prospective-shadow-comparison.v2'
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly cohortId: string
@@ -131,6 +133,7 @@ export interface SelfLearningSignal {
     | 'LATENCY_BUDGET_BREACH'
     | 'TAG_NEGATIVE_EXPECTANCY_WATCH'
     | 'XENON_REPLAY_DIVERGENCE'
+    | 'CHALLENGER_CONCENTRATION'
     | 'CHALLENGER_OUTPERFORMANCE_SIGNAL'
   readonly severity: SelfLearningSeverity
   readonly subject: string
@@ -154,6 +157,15 @@ const clampBigInt = (value: bigint, min: bigint, max: bigint): bigint => (value 
 const meanOrNull = (values: readonly number[]): number | null =>
   values.length === 0 ? null : Number((values.reduce((sum, v) => sum + v, 0) / values.length).toFixed(6))
 
+// Stress each series independently. The largest paired gains can occur on losing days.
+const excludingBestThree = (values: readonly bigint[]): bigint | null =>
+  values.length <= 3
+    ? null
+    : values
+        .toSorted((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+        .slice(3)
+        .reduce((sum, value) => sum + value, 0n)
+
 export const compareLiveVsShadowChallengers = (
   liveSessions: readonly LiveSessionSummaryForComparison[],
   challengerReceipts: readonly ShadowChallengerReceiptLike[],
@@ -168,6 +180,10 @@ export const compareLiveVsShadowChallengers = (
   { readonly _tag: 'ShadowComparisonError'; readonly message: string }
 > => {
   const sortedLive = liveSessions.toSorted((a, b) => compareCodePoint(a.date, b.date))
+  const duplicate = sortedLive.find((session, i) => session.date === sortedLive[i - 1]?.date)
+  if (duplicate !== undefined) {
+    return Result.fail({ _tag: 'ShadowComparisonError', message: `Repeated live session on ${duplicate.date}` })
+  }
   const byChallenger = new Map<string, Map<string, ShadowChallengerReceiptLike>>()
   const metaByChallenger = new Map<string, { strategyName: string; protocolSchemaVersion: string | null }>()
   for (const receipt of challengerReceipts) {
@@ -196,7 +212,7 @@ export const compareLiveVsShadowChallengers = (
   const challengerIds = [...byChallenger.keys()].sort()
   if (challengerIds.length === 0) {
     const material = {
-      schemaVersion: 'bayn.prospective-shadow-comparison.v1' as const,
+      schemaVersion: 'bayn.prospective-shadow-comparison.v2' as const,
       mode: 'shadow' as const,
       grantsLiveCapitalAuthority: false as const,
       cohortId: options?.cohortId ?? 'bayn.prospective-shadow-cohort.v1',
@@ -224,6 +240,8 @@ export const compareLiveVsShadowChallengers = (
       incompleteSessions: number
       cumulativeLiveNetMicros: bigint
       cumulativeChallengerNetMicros: bigint
+      dailyNet: bigint[]
+      dailyExcess: bigint[]
       excessBps: number[]
       fillRateDeltas: number[]
       entrySlipDeltas: number[]
@@ -238,6 +256,8 @@ export const compareLiveVsShadowChallengers = (
       incompleteSessions: 0,
       cumulativeLiveNetMicros: 0n,
       cumulativeChallengerNetMicros: 0n,
+      dailyNet: [],
+      dailyExcess: [],
       excessBps: [],
       fillRateDeltas: [],
       entrySlipDeltas: [],
@@ -280,6 +300,8 @@ export const compareLiveVsShadowChallengers = (
       stat.matchedSessions += 1
       stat.cumulativeLiveNetMicros += liveNet
       stat.cumulativeChallengerNetMicros += challengerNet
+      stat.dailyNet.push(challengerNet)
+      stat.dailyExcess.push(excessNet)
       stat.excessBps.push((Number(excessNet) / Number(liveEquity)) * 10_000)
       series.push({ promotionDiffMicros: excessReturnMicros, decayDiffMicros: excessReturnMicros })
 
@@ -314,9 +336,12 @@ export const compareLiveVsShadowChallengers = (
     const meta = metaByChallenger.get(id)!
     const stat = statsByChallenger.get(id)!
     const ebh = outcomeById.get(id)!
+    const net = excludingBestThree(stat.dailyNet)
+    const excess = excludingBestThree(stat.dailyExcess)
+    const resilient = net !== null && net > 0n && excess !== null && excess > 0n
     const status: ShadowChallengerComparisonRow['status'] = ebh.decayed
       ? 'DECAYED'
-      : ebh.qualified
+      : ebh.qualified && resilient
         ? 'PROMOTED_SIGNAL'
         : stat.matchedSessions === 0
           ? 'INSUFFICIENT_DATA'
@@ -330,6 +355,8 @@ export const compareLiveVsShadowChallengers = (
       cumulativeLiveNetMicros: stat.cumulativeLiveNetMicros.toString(),
       cumulativeChallengerNetMicros: stat.cumulativeChallengerNetMicros.toString(),
       cumulativeExcessNetMicros: (stat.cumulativeChallengerNetMicros - stat.cumulativeLiveNetMicros).toString(),
+      netExcludingBestThreeMicros: net?.toString() ?? null,
+      excessExcludingBestThreeMicros: excess?.toString() ?? null,
       meanDailyExcessBps: meanOrNull(stat.excessBps),
       entryFillRateDelta: meanOrNull(stat.fillRateDeltas),
       entryVsSignalSlippageDeltaBps: meanOrNull(stat.entrySlipDeltas),
@@ -344,7 +371,7 @@ export const compareLiveVsShadowChallengers = (
   })
 
   const material = {
-    schemaVersion: 'bayn.prospective-shadow-comparison.v1' as const,
+    schemaVersion: 'bayn.prospective-shadow-comparison.v2' as const,
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
     cohortId,
@@ -510,7 +537,22 @@ export const buildSelfLearningFeedbackReceipt = (input: {
   }
 
   for (const challenger of input.shadowComparison?.challengers ?? []) {
-    if (challenger.qualified && !challenger.decayed) {
+    for (const [metric, total, retained] of [
+      ['net', challenger.cumulativeChallengerNetMicros, challenger.netExcludingBestThreeMicros],
+      ['excess', challenger.cumulativeExcessNetMicros, challenger.excessExcludingBestThreeMicros],
+    ] as const) {
+      if (retained !== null && BigInt(total) > 0n && BigInt(retained) <= 0n) {
+        signals.push({
+          code: 'CHALLENGER_CONCENTRATION',
+          severity: 'WATCH',
+          subject: `challenger:${challenger.challengerId}:${metric}`,
+          observedValue: Number(retained) / 1_000_000,
+          threshold: 0,
+          recommendation: `Cumulative ${metric} turns nonpositive without its three best dates. Verify on fresh sessions.`,
+        })
+      }
+    }
+    if (challenger.status === 'PROMOTED_SIGNAL') {
       signals.push({
         code: 'CHALLENGER_OUTPERFORMANCE_SIGNAL',
         severity: 'INFO',

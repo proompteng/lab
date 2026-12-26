@@ -19,16 +19,14 @@ import {
 } from '@/src/forward-performance/prospective-shadow-challenger'
 import {
   simulateXenonParityShadow,
-  summarizeXenonV59PairedEvidence,
+  compareXenonSchedules,
+  type XenonScheduleComparison,
   xenonParityToShadowChallengerReceipt,
-  xenonV59ApprovedToShadowChallengerReceipt,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
   type XenonMinuteBar,
   type XenonParityShadowReceipt,
   type XenonShadowChallengerReceipt,
-  type XenonV59JevEvaluationObservation,
-  type XenonV59PairedEvidenceSummary,
 } from '@/src/forward-performance/xenon-parity-shadow'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { quantityScale } from '@/src/quantity'
@@ -40,12 +38,7 @@ import type {
   analyzeProfitability,
   ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import {
-  jevPrograms,
-  rollingXenonProgram,
-  xenonStrategyProtocols,
-  xenonV59Protocols,
-} from '@/tools/reports/scorecard/jev-cohort'
+import { jevPrograms, rollingXenonProgram, xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
 type AnalyzedAuditSession = ReturnType<typeof analyzeProfitability>['sessions'][number]
 import {
@@ -61,10 +54,9 @@ export const XENON_PARITY_SLIPPAGE_BPS = 2
 export const XENON_PARITY_FEE_BPS_PER_SIDE = 0
 export const xenonLiveSleeveId = 'xenon-v2d-live' as const
 export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
-export const xenonV59ApprovedChallengerId = 'xenon-v59-jev-approved-parity' as const
 
 const policyRule = {
-  version: 'bayn.xenon.shadow.v2',
+  version: 'bayn.xenon.shadow.v1',
   controlCohort: jevPrograms.JEV_V58.cohort,
   controlProtocol: jevPrograms.JEV_V58.strategyProtocol,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
@@ -113,9 +105,9 @@ export const xenonShadowCompoundingConfig: ShadowAdvisorConfig = {
 export type XenonParityMeasurement =
   | {
       readonly status: 'ok'
+      readonly scheduleComparison: XenonScheduleComparison | null
       readonly parity: XenonParityShadowReceipt
       readonly challenger: XenonShadowChallengerReceipt
-      readonly v59ApprovedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
 
@@ -185,7 +177,6 @@ export interface XenonShadowReport {
   readonly sessionsObserved: number
   readonly dayParity: XenonParityMeasurement
   readonly shadowComparison: ProspectiveShadowComparisonReceipt
-  readonly v59PairedSummary: XenonV59PairedEvidenceSummary | null
   readonly selfLearningFeedback: SelfLearningFeedbackReceipt
   readonly dayShadowSession: XenonShadowSessionOutcome
   readonly compounding: XenonShadowCompoundingOutcome
@@ -242,21 +233,9 @@ const vwapMicros = (units: bigint, quantityAtoms: bigint): string | null => {
   return Result.isSuccess(rounded) ? rounded.success.toString() : null
 }
 
-const signalMinuteFromBarClose = (
-  barCloseAt: string | undefined,
-  calendar: { readonly openMs: number; readonly totalMinutes: 210 | 390 } | null | undefined,
-): number | null => {
-  if (barCloseAt === undefined || calendar === null || calendar === undefined) return null
-  const closeMs = Date.parse(barCloseAt)
-  if (!Number.isFinite(closeMs)) return null
-  const minute = (closeMs - calendar.openMs) / 60_000 - 1
-  return Number.isInteger(minute) && minute >= 0 && minute < calendar.totalMinutes ? minute : null
-}
-
 export const extractXenonLiveLegs = (
   analyzed: AnalyzedAuditSession,
   episodes: readonly ClosedEpisode[],
-  calendar?: { readonly openMs: number; readonly totalMinutes: 210 | 390 } | null,
 ): readonly XenonLiveLegObservation[] => {
   const legs: XenonLiveLegObservation[] = []
   const closedEntryIds = new Set<string>()
@@ -283,7 +262,6 @@ export const extractXenonLiveLegs = (
       netPnlMicros: netPnl,
       feesMicros: totalFees.toString(),
       signalMicros: episode.entry.signalMicros,
-      signalMinute: signalMinuteFromBarClose(episode.entry.barCloseAt, calendar),
     })
   }
   // Surface any filled Xenon entry (JEV_V58 / JEV_V59) without a closed flat-to-flat episode so parity fails closed as INCOMPLETE.
@@ -302,42 +280,17 @@ export const extractXenonLiveLegs = (
       netPnlMicros: null,
       feesMicros: '0',
       signalMicros: entry.signalMicros,
-      signalMinute: signalMinuteFromBarClose(entry.barCloseAt, calendar),
     })
   }
   return legs
 }
 
-export const extractXenonLiveSkips = (
-  analyzed: AnalyzedAuditSession,
-  calendar?: { readonly openMs: number; readonly totalMinutes: 210 | 390 } | null,
-): readonly XenonLiveSkipObservation[] =>
+export const extractXenonLiveSkips = (analyzed: AnalyzedAuditSession): readonly XenonLiveSkipObservation[] =>
   (analyzed.skipAttribution?.legs ?? []).map((leg) => ({
     symbol: leg.symbol,
     side: leg.side === OrderSide.Buy ? 'LONG' : 'SHORT',
     tag: leg.xenonTag,
     reason: leg.reason,
-    signalMinute: signalMinuteFromBarClose(leg.barCloseAt ?? undefined, calendar),
-  }))
-
-export const extractXenonV59JevEvaluations = (
-  session: Pick<AuditSession, 'jevEvaluations'>,
-  calendar?: { readonly openMs: number; readonly totalMinutes: 210 | 390 } | null,
-): readonly XenonV59JevEvaluationObservation[] =>
-  (session.jevEvaluations ?? []).map((ev) => ({
-    id: ev.id,
-    decisionStatus: ev.decisionStatus,
-    symbol: ev.symbol,
-    side: ev.side === OrderSide.Buy ? 'LONG' : 'SHORT',
-    tag: ev.xenonTag,
-    admissionMode: ev.admissionMode,
-    usable: ev.usable,
-    activeAdmitted: ev.activeAdmitted,
-    activeReason: ev.activeReason,
-    convictionAdmitted: ev.convictionAdmitted,
-    convictionReason: ev.convictionReason,
-    basketDroppedReason: ev.basketDroppedReason,
-    signalMinute: signalMinuteFromBarClose(ev.barCloseAt, calendar),
   }))
 
 export const toLiveSessionSummaryForComparison = (analyzed: AnalyzedAuditSession): LiveSessionSummaryForComparison => ({
@@ -438,11 +391,11 @@ export const measureXenonParity = <E, R>(
   session: AuditSession,
   analyzed: AnalyzedAuditSession,
   episodes: readonly ClosedEpisode[],
+  strategyProtocol: string | null | undefined,
   readers: XenonParityMarketReaders<E, R> = defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<
     E,
     R
   >,
-  strategyProtocol?: string | null,
 ): Effect.Effect<XenonParityMeasurement, never, R> =>
   Effect.gen(function* () {
     const day = closedMarketDay(session)
@@ -467,19 +420,7 @@ export const measureXenonParity = <E, R>(
     for (const [symbol, series] of Object.entries(barsResult.success)) {
       if (series !== undefined) minuteBarsBySymbol[symbol] = series
     }
-    const calendarWindow = { openMs: day.openMs, totalMinutes: day.minutes }
-    const isV59 =
-      (strategyProtocol != null && xenonV59Protocols.includes(strategyProtocol)) ||
-      session.entries.some((entry) => entry.sleeve === jevPrograms.JEV_V59.cohort) ||
-      (session.skippedEntries?.some((skip) => skip.sleeve === jevPrograms.JEV_V59.cohort) ?? false) ||
-      (session.jevEvaluations?.length ?? 0) > 0
-    const protocolSchemaVersion: 'bayn.jev.protocol.v58' | 'bayn.jev.protocol.v59' = isV59
-      ? 'bayn.jev.protocol.v59'
-      : 'bayn.jev.protocol.v58'
-    const rollingEntries = strategyProtocol != null && rollingXenonProgram(strategyProtocol) !== undefined
-    const jevEvaluations = extractXenonV59JevEvaluations(session, calendarWindow)
-
-    const parityResult = simulateXenonParityShadow({
+    const input = {
       sessionDate: session.date,
       totalMinutes: day.minutes,
       openingEquityMicros: session.openingEquityMicros,
@@ -487,40 +428,24 @@ export const measureXenonParity = <E, R>(
       minuteBarsBySymbol,
       slippageBps: XENON_PARITY_SLIPPAGE_BPS,
       feeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
-      protocolSchemaVersion,
-      rollingEntries,
-      applyRegulatoryFees: true,
-      liveLegs: extractXenonLiveLegs(analyzed, episodes, calendarWindow),
-      liveSkips: extractXenonLiveSkips(analyzed, calendarWindow),
-      ...(jevEvaluations.length > 0 || isV59 ? { jevEvaluations } : {}),
-      liveEvidence: {
-        unverifiedDecisions: analyzed.evidence.unverifiedDecisions,
-        noAdmissibleCut: analyzed.controller.noAdmissibleCut,
-        controllerPasses: analyzed.controller.passes,
-      },
-    })
-    if (Result.isFailure(parityResult)) {
+      liveLegs: extractXenonLiveLegs(analyzed, episodes),
+      liveSkips: extractXenonLiveSkips(analyzed),
+    }
+    const parityResult =
+      rollingXenonProgram(strategyProtocol ?? null) === undefined
+        ? Result.map(simulateXenonParityShadow(input), (scheduled) => ({ scheduled, comparison: null }))
+        : compareXenonSchedules(input)
+    if (parityResult._tag === 'Failure') {
       return { status: 'unavailable' as const, reason: parityResult.failure.message }
     }
-    const challengerResult = xenonParityToShadowChallengerReceipt(parityResult.success)
+    const challengerResult = xenonParityToShadowChallengerReceipt(parityResult.success.scheduled)
     if (Result.isFailure(challengerResult)) {
       return { status: 'unavailable' as const, reason: challengerResult.failure.message }
     }
-    if (protocolSchemaVersion === 'bayn.jev.protocol.v59') {
-      const v59ChallengerResult = xenonV59ApprovedToShadowChallengerReceipt(parityResult.success)
-      if (Result.isFailure(v59ChallengerResult)) {
-        return { status: 'unavailable' as const, reason: v59ChallengerResult.failure.message }
-      }
-      return {
-        status: 'ok' as const,
-        parity: parityResult.success,
-        challenger: challengerResult.success,
-        v59ApprovedChallenger: v59ChallengerResult.success,
-      }
-    }
     return {
       status: 'ok' as const,
-      parity: parityResult.success,
+      parity: parityResult.success.scheduled,
+      scheduleComparison: parityResult.success.comparison,
       challenger: challengerResult.success,
     }
   })
@@ -603,12 +528,7 @@ export const learnXenonShadow = (
   }
 
   const challengers: readonly ShadowChallengerReceiptLike[] = [
-    ...(day.parity.status === 'ok'
-      ? [
-          day.parity.challenger,
-          ...(day.parity.v59ApprovedChallenger !== undefined ? [day.parity.v59ApprovedChallenger] : []),
-        ]
-      : []),
+    ...(day.parity.status === 'ok' ? [day.parity.challenger] : []),
     ...day.extraChallengers,
   ]
   const observationMaterial = {
@@ -629,15 +549,6 @@ export const learnXenonShadow = (
   const allParityReceipts = observations.flatMap((row) => (row.parity === null ? [] : [row.parity]))
   const comparisonResult = compareLiveVsShadowChallengers(allLiveSessions, allChallengers)
   if (Result.isFailure(comparisonResult)) return null
-  const hasV59Receipts = allParityReceipts.some(
-    (receipt) => receipt.protocolSchemaVersion === 'bayn.jev.protocol.v59' || receipt.v59ApprovalParity !== null,
-  )
-  let v59PairedSummary: XenonV59PairedEvidenceSummary | null = null
-  if (hasV59Receipts) {
-    const summaryResult = summarizeXenonV59PairedEvidence(allParityReceipts)
-    if (Result.isFailure(summaryResult)) return null
-    v59PairedSummary = summaryResult.success
-  }
   const feedbackResult = buildSelfLearningFeedbackReceipt({
     liveSessions: allLiveSessions,
     xenonParityReceipts: allParityReceipts,
@@ -704,7 +615,6 @@ export const learnXenonShadow = (
     sessionsObserved: observations.length,
     dayParity: day.parity,
     shadowComparison: comparisonResult.success,
-    v59PairedSummary,
     selfLearningFeedback: feedbackResult.success,
     dayShadowSession: day.shadowSession,
     compounding,

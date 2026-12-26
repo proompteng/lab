@@ -765,11 +765,15 @@ def simulate_compound_outcome(
                 is_stop = False
             break
 
-        # 3) Post-entry gap-through target.
+        # 3) Post-entry gap-through target (require one penny beyond the resting limit).
+        tgt_tick = 0.01
         if (
             m > m_ent
             and ext_tgt is not None
-            and ((d_sign == 1 and bar.open >= ext_tgt) or (d_sign == -1 and bar.open <= ext_tgt))
+            and (
+                (d_sign == 1 and bar.open >= ext_tgt + tgt_tick - 1e-12)
+                or (d_sign == -1 and bar.open <= ext_tgt - tgt_tick + 1e-12)
+            )
         ):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
@@ -790,8 +794,11 @@ def simulate_compound_outcome(
             _record_stop_collar(m, raw_px, cur_stop)
             break
 
-        # 5) Intrabar target touch (only for capped target modes).
-        if ext_tgt is not None and ((d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.low <= ext_tgt)):
+        # 5) Intrabar resting target fill (strict penny trade-through).
+        if ext_tgt is not None and (
+            (d_sign == 1 and bar.high >= ext_tgt + tgt_tick - 1e-12)
+            or (d_sign == -1 and bar.low <= ext_tgt - tgt_tick + 1e-12)
+        ):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "TARGET"
@@ -1048,6 +1055,11 @@ def _settle_open(
     return remaining, eq, cash, day_peak, halted, day_pnl
 
 
+_OutcomeCache = dict[
+    tuple[JevProposalRecord, int, CompoundReplayConfig, int, int], tuple[CompoundTradeOutcome | None, str | None]
+]
+
+
 def replay_compound_portfolio(
     proposals_by_date: Mapping[str, Sequence[JevProposalRecord]],
     eval_dates: Sequence[str],
@@ -1057,14 +1069,17 @@ def replay_compound_portfolio(
     *,
     flow_exhaustion_admitted: Mapping[tuple[str, str], bool] | None = None,
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
+    entry_gate_fn: Callable[[str, JevProposalRecord], bool] | None = None,
+    short_liquidity_gate_fn: Callable[[str, JevProposalRecord, int, float], bool] | None = None,
     exclude_symbol: str | None = None,
     only_direction: int | None = None,
     session_close_minutes_by_date: Mapping[str, int] | None = None,
-    outcome_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] | None = (
-        None
-    ),
+    outcome_cache: _OutcomeCache | None = None,
 ) -> CompoundReplayResult:
-    """Strict two-phase causal portfolio replay supporting all Wave 1 & Wave 2 levers."""
+    """Replay on a fixed tape. Entry gates see the proposal before ranking.
+    The short liquidity gate sees the funded whole-share order before submission.
+    Cache reuse requires the same market data and breadth snapshots.
+    """
     daily_pnl: dict[str, float] = {}
     all_trades: list[SimulatedTrade] = []
     incomplete_exits: list[IncompleteExit] = []
@@ -1148,7 +1163,15 @@ def replay_compound_portfolio(
                         continue
                     bars = rth_bars.get((pe.symbol, _sd))
                     entry_bar = bars.get(pe.entry_minute) if bars is not None else None
-                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
+                    # The full entry bar is not known at its open. Only completed bars can cap size.
+                    exec_prior_vol = pe.prior_bar_volume
+                    if cfg.entry_delay_bars > 0:
+                        prev_bar = bars.get(pe.entry_minute - 1) if bars is not None else None
+                        if prev_bar is None or prev_bar.volume <= 0.0:
+                            skip_counts["ZERO_PRIOR_BAR_VOLUME"] += 1
+                            continue
+                        exec_prior_vol = min(exec_prior_vol, prev_bar.volume)
+                    max_part_shares = math.floor(exec_prior_vol * cfg.max_participation_rate)
                     if entry_bar is not None and entry_bar.open > 0.0 and entry_bar.volume > 0.0:
                         est_fill_in = entry_bar.open * (1.0 + pe.direction * cfg.slippage_bps_per_side / BPS_SCALE)
                         plan_stop_dec_pre = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
@@ -1167,12 +1190,16 @@ def replay_compound_portfolio(
                         skip_counts["EXEC_NO_CAPACITY"] += 1
                         continue
 
+                    close_minute = (
+                        session_close_minutes_by_date.get(_sd, 390)
+                        if session_close_minutes_by_date is not None
+                        else 390
+                    )
                     cache_key = (
-                        _sd,
-                        pe.symbol,
+                        pe.proposal,
                         pe.entry_minute,
-                        pe.proposal.proposal_id,
-                        pe.direction,
+                        cfg,
+                        close_minute,
                         exit_shares if cfg.enable_passive_timed_exit else 0,
                     )
                     if outcome_cache is not None and cache_key in outcome_cache:
@@ -1189,11 +1216,7 @@ def replay_compound_portfolio(
                             cfg,
                             breadth_by_date_minute=breadth_by_date_minute,
                             target_shares=max(1, exit_shares),
-                            session_close_minute=(
-                                session_close_minutes_by_date.get(_sd, 390)
-                                if session_close_minutes_by_date is not None
-                                else 390
-                            ),
+                            session_close_minute=close_minute,
                         )
                         if outcome_cache is not None:
                             outcome_cache[cache_key] = (outcome, skip_reason)
@@ -1329,7 +1352,7 @@ def replay_compound_portfolio(
                 continue
 
             last_completed_m = math.floor(cur_t) - 1
-            ranked: list[tuple[tuple[float, float, float, str, str], float, JevProposalRecord]] = []
+            ranked: list[tuple[tuple[float, float, float, float, str, str], float, JevProposalRecord]] = []
             for p in by_t[cur_t]:
                 if p.stop_bps < cfg.min_plan_stop_bps:
                     skip_counts["PLAN_STOP_FLOOR"] += 1
@@ -1378,18 +1401,21 @@ def replay_compound_portfolio(
                 if not math.isfinite(mult) or mult <= 0.0:
                     skip_counts["META_VETO"] += 1
                     continue
+                if entry_gate_fn is not None and not entry_gate_fn(session_date, p):
+                    skip_counts["TRADE_ANCHORED_ENTRY_V2"] += 1
+                    continue
                 if p.composite_rank is not None:
                     rr_term = min(2.0, p.modeled_rr if p.modeled_rr is not None else p.raw_rr)
                     base_score = p.composite_rank * rr_term
                 else:
                     base_score = p.p_min2 * min(2.0, p.raw_rr)
                 score = mult * base_score
-                ranked.append(((score, p.p_min2, -p.stop_bps, p.symbol, p.proposal_id), mult, p))
+                # Match Jev's composite tie-break before support. Historical proposals
+                # only have stop distance as a proxy for modeled dollar loss.
+                key = (-score, -(p.composite_rank or 0.0), -p.p_min2, p.stop_bps, p.symbol, p.proposal_id)
+                ranked.append((key, mult, p))
 
-            if not ranked:
-                continue
-            ranked.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2], item[0][3], item[0][4]))
-
+            ranked.sort(key=lambda item: item[0])
             for _, mult, p in ranked:
                 if len(open_positions) + len(pending_entries) >= cfg.max_concurrent_positions:
                     break
@@ -1428,6 +1454,15 @@ def replay_compound_portfolio(
                 )
                 if planned_shares < 1:
                     skip_counts["PLANNED_SHARES_ZERO"] += 1
+                    continue
+
+                # Exact sizing-boundary short liquidity gate (uses replay's actual planned_shares).
+                if (
+                    p.direction == -1
+                    and short_liquidity_gate_fn is not None
+                    and not short_liquidity_gate_fn(session_date, p, planned_shares, planned_shares * p.entry_proxy_usd)
+                ):
+                    skip_counts["SHORT_LIQUIDITY_GATE"] += 1
                     continue
 
                 delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
@@ -1612,8 +1647,8 @@ def _run_compound_loso(
     symbols = sorted({p.symbol for d in eval_dates for p in proposals_by_date.get(d, ())})
     if not symbols:
         return {"symbolsTested": 0, "minSymbol": None, "minTotalUsd": 0.0, "minDailyUsd": 0.0, "minDeltaUsd": 0.0}
-    cand_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
-    ctrl_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
+    cand_cache: _OutcomeCache = {}
+    ctrl_cache: _OutcomeCache = {}
     totals: dict[str, float] = {}
     deltas: dict[str, float] = {}
     incomplete_symbols: list[str] = []
@@ -1673,7 +1708,7 @@ def _run_compound_permutation(
     n_draws: int = 1_000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
+    cache: _OutcomeCache = {}
     obs_res = replay_compound_portfolio(
         proposals_by_date,
         eval_dates,
