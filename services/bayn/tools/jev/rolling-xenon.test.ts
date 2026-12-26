@@ -341,3 +341,38 @@ test('the funded profit limit exits before a reversal, and simultaneous stop and
   expect(winner.trades[0]).toMatchObject({ exitMinute: 183, exit: 117.19, stopped: false })
   expect(run(95)).toMatchObject({ netUsd: null, observedNetUsd: null, skips: { unpriced: 1 } })
 })
+
+test('one fill per window retains later windows and uses the first funded fill without resizing', () => {
+  const plan = planWindows(session)
+  const { runs } = createRollingXenonStudy('bars')(plan)
+  expect(runs.onePerWindow.trades.map((t) => t.minute)).toEqual([45, 195])
+  expect(runs.onePerWindow.trades[0]).toEqual(runs.rolling.trades[0])
+  expect(runs.onePerWindow.turnover).toBeLessThan(runs.rolling.turnover)
+  const first = plan.windows[0]!
+  const unfunded = { ...first, signals: first.signals.map((s, i) => (i === 0 ? { ...s, notionalUsd: 0 } : s)) }
+  const result = replayRollingXenon({ ...plan, windows: [unfunded] }, 'one-per-window', 'bars')
+  expect(result.trades.map((t) => t.symbol)).toEqual([first.signals[1]!.symbol])
+  expect(result.skips['funding']).toBe(1)
+})
+
+test('the first partial fill closes the entire grace window, without charging for unneeded quotes', () => {
+  const plan = planWindows(session)
+  const window = plan.windows[0]!
+  const symbol = window.signals[0]!.symbol
+  const end = at(window.minute + 1)
+  const priced = planWindows(session, [
+    [
+      sessionDate,
+      window.minute,
+      symbol,
+      [end + 900, end + 950, 100.45, 100.46, 100, 100],
+      [end + 2300, end + 2400, 100.45, 100.46, 1, 1],
+    ],
+  ])
+  const isolated = { ...priced, windows: [window] }
+  const candidate = replayRollingXenon(isolated, 'one-per-window', 'quotes')
+  expect(candidate.trades.map((t) => t.shares)).toEqual([1])
+  expect(candidate.netUsd).not.toBeNull()
+  expect(replayRollingXenon(isolated, 'rolling', 'quotes').netUsd).toBeNull()
+  expect(replayRollingXenon({ ...isolated, book: new Map() }, 'one-per-window', 'quotes').netUsd).toBeNull()
+})

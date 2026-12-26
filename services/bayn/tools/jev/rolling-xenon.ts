@@ -144,7 +144,7 @@ export const planWindows = (session: Session, quotes: readonly QuoteRow[] = []) 
 type Plan = ReturnType<typeof planWindows>
 type Signal = Plan['windows'][number]['signals'][number]
 type Mode = 'bars' | 'quotes' | 'long-only'
-type Schedule = 'off' | 'fixed' | 'rolling' | 'first' | 'strong' | 'morning' | 'afternoon'
+type Schedule = 'off' | 'fixed' | 'rolling' | 'one-per-window' | 'first' | 'strong' | 'morning' | 'afternoon'
 const noonMinute = 150
 
 const entry = (plan: Plan, signal: Signal, minute: number, origin: number, mode: Mode) => {
@@ -369,9 +369,9 @@ export const replayRollingXenon = (plan: Plan, schedule: Schedule, mode: Mode, f
           gross: pnl,
           atr10Bps: signal.atr10Bps,
         })
-        if (mode !== 'bars') break
+        if (mode !== 'bars' || schedule === 'one-per-window') break
       }
-      if (incomplete || filled.size === signals.length) break
+      if (incomplete || filled.size === signals.length || (schedule === 'one-per-window' && filled.size > 0)) break
     }
     if (incomplete) break
   }
@@ -430,6 +430,7 @@ export const createRollingXenonStudy = (mode: Mode, valuationDate?: Session['ses
       off,
       fixed: run('fixed'),
       rolling,
+      onePerWindow: run('one-per-window'),
       first: run('first'),
       strong: run('strong'),
       morning: run('morning'),
