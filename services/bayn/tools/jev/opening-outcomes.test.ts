@@ -3,6 +3,7 @@ import type { V59XenonFilterDecision } from '../../src/jev/v59-xenon-jev-questio
 import { planXenonProtectiveBracket, usdToNotionalMicros } from '../../src/strategy/xenon-intraday-core/signals'
 import {
   openingLegDetail,
+  openingExcursion30m,
   openingLegMark,
   openingOutcome,
   openingBasketReport,
@@ -203,4 +204,41 @@ test('regression: duplicate minute bars and corrupted entry bars return INVALID_
     reason: 'INVALID_BAR',
     gapOpenMarkUsd: null,
   })
+})
+
+test('Jev guide labels distinguish neither, missed data, simultaneous touches and gap opens', () => {
+  const day = Array.from({ length: 34 }, (_, minute) => ({
+    symbol: 'NVDA',
+    minute,
+    open: 100,
+    close: 100,
+    high: 101,
+    low: 99,
+    volume: 40,
+  }))
+  const at = (minute: number, override: Partial<(typeof day)[number]>) =>
+    day.map((b) => (b.minute === minute ? { ...b, ...override } : b))
+  const result = (tape: typeof day) => openingExcursion30m(orders[0]!, 103, tape)
+  expect(result(day)).toBe('NEITHER')
+  expect(result(at(2, { high: 104 }))).toBe('NEITHER')
+  expect(result(at(33, { low: 96 }))).toBe('NEITHER')
+  expect(result(at(32, { high: 103 }))).toBe('FAVORABLE_FIRST')
+  expect(result(at(3, { low: 97 }))).toBe('STOP_FIRST')
+  expect(result(at(5, { high: 103, low: 97 }))).toBe('AMBIGUOUS')
+  expect(result(at(5, { open: 97, high: 103, low: 97 }))).toBe('STOP_FIRST')
+  expect(result(at(5, { open: 103, high: 103, low: 97 }))).toBe('FAVORABLE_FIRST')
+  expect(result(at(5, { low: 97 }).filter((b) => b.minute !== 4))).toBe('UNOBSERVED')
+  expect(result(at(5, { low: 97 }).filter((b) => b.minute !== 6))).toBe('STOP_FIRST')
+  expect(result([...day, day[5]!])).toBe('UNOBSERVED')
+  expect(result(at(5, { volume: 0 }))).toBe('UNOBSERVED')
+  expect(result(at(5, { high: 95 }))).toBe('UNOBSERVED')
+  const short = (tape: typeof day) =>
+    openingExcursion30m(
+      orders[1]!,
+      97,
+      tape.map((b) => ({ ...b, symbol: 'AAPL' })),
+    )
+  expect(short(at(3, { low: 97 }))).toBe('FAVORABLE_FIRST')
+  expect(short(at(3, { high: 103 }))).toBe('STOP_FIRST')
+  expect(short(at(3, { high: 103, low: 97 }))).toBe('AMBIGUOUS')
 })
