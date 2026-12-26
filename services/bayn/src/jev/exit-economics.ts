@@ -538,6 +538,9 @@ export const XENON_DIRECTIONAL_WINNER_HOLD_TAGS = Object.freeze([
 export const XenonDirectionalWinnerHoldTagSchema = Schema.Literals(XENON_DIRECTIONAL_WINNER_HOLD_TAGS)
 export type XenonDirectionalWinnerHoldTag = typeof XenonDirectionalWinnerHoldTagSchema.Type
 
+export const isXenonDirectionalWinnerHoldTag = (tag: string): tag is XenonDirectionalWinnerHoldTag =>
+  (XENON_DIRECTIONAL_WINNER_HOLD_TAGS as readonly string[]).includes(tag)
+
 export const XenonDirectionalWinnerHoldPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-directional-winner-hold-policy.v1'),
   mode: Schema.Literal('EXTEND_PROFITABLE_DIRECTIONAL_TO_FLATTEN'),

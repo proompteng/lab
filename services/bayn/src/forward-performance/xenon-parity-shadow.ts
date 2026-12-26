@@ -3,7 +3,11 @@ import { Result } from 'effect'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { compareCodePoint } from '../compare'
 import { canonicalHashV1Result } from '../hash'
-import { evaluateXenonWinnerHoldExtension, xenonDirectionalWinnerHoldPolicyHash } from '../jev/exit-economics'
+import {
+  evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
+  xenonDirectionalWinnerHoldPolicyHash,
+} from '../jev/exit-economics'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
 import { v52CandidateSymbols } from '../jev/v47-equity-policy'
 import { quantityScale } from '../quantity'
@@ -844,25 +848,37 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         continue
       }
       if (m >= pos.exitDeadlineMinute) {
-        if (winnerHoldExtension && finitePositive(bar.close)) {
-          const decision = evaluateXenonWinnerHoldExtension({
-            tag: pos.order.tag,
-            side: pos.order.side,
-            entryPriceMicros: pos.entryPriceMicros,
-            completedBarCloseMicros: toMicros(bar.close),
-            currentMinute: m,
-            flattenMinute,
-            alreadyExtended: pos.winnerExtended,
-          })
-          if (decision.extendToFlatten) {
-            openPositions.set(symbol, {
-              ...pos,
-              winnerExtended: true,
-              exitDeadlineMinute: flattenMinute,
+        if (winnerHoldExtension && !pos.winnerExtended && isXenonDirectionalWinnerHoldTag(pos.order.tag)) {
+          // Decide on the prior completed bar close (t = m) so a non-extended MAX_HOLD exit at bar[m].close
+          // (t = m + 1) is always priced strictly after the decision and matches the control mark.
+          const decisionMinute = m - 1
+          const decisionBar = decisionMinute >= pos.entryMinute ? barAt(symbol, decisionMinute) : null
+          if (decisionBar === null || !finitePositive(decisionBar.close)) {
+            coverageGaps.push(`MISSING_WINNER_HOLD_DECISION_BAR:${symbol}:m${decisionMinute}`)
+          } else {
+            const decision = evaluateXenonWinnerHoldExtension({
+              tag: pos.order.tag,
+              side: pos.order.side,
+              entryPriceMicros: pos.entryPriceMicros,
+              completedBarCloseMicros: toMicros(decisionBar.close),
+              currentMinute: decisionMinute,
+              flattenMinute,
+              alreadyExtended: pos.winnerExtended,
             })
-            extendedLegCount += 1
-            continue
+            if (decision.extendToFlatten) {
+              openPositions.set(symbol, {
+                ...pos,
+                winnerExtended: true,
+                exitDeadlineMinute: flattenMinute,
+              })
+              extendedLegCount += 1
+              continue
+            }
           }
+        }
+        if (!finitePositive(bar.close)) {
+          coverageGaps.push(`MISSING_EXIT_BAR:${symbol}:m${m}`)
+          continue
         }
         const closeMicros = toMicros(bar.close)
         const closed = closeSimPosition(
@@ -938,24 +954,28 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         const currBar = barAt(order.symbol, m)
         if (winnerHoldExtension && order.tag === 'P2_EXIT') {
           if (active.winnerExtended) continue
-          if (currBar !== null && finitePositive(currBar.close)) {
-            const decision = evaluateXenonWinnerHoldExtension({
-              tag: active.order.tag,
-              side: active.order.side,
-              entryPriceMicros: active.entryPriceMicros,
-              completedBarCloseMicros: toMicros(currBar.close),
-              currentMinute: m,
-              flattenMinute,
-              alreadyExtended: active.winnerExtended,
-            })
-            if (decision.extendToFlatten) {
-              openPositions.set(order.symbol, {
-                ...active,
-                winnerExtended: true,
-                exitDeadlineMinute: flattenMinute,
+          if (isXenonDirectionalWinnerHoldTag(active.order.tag)) {
+            if (currBar === null || !finitePositive(currBar.close)) {
+              coverageGaps.push(`MISSING_WINNER_HOLD_DECISION_BAR:${order.symbol}:m${m}`)
+            } else {
+              const decision = evaluateXenonWinnerHoldExtension({
+                tag: active.order.tag,
+                side: active.order.side,
+                entryPriceMicros: active.entryPriceMicros,
+                completedBarCloseMicros: toMicros(currBar.close),
+                currentMinute: m,
+                flattenMinute,
+                alreadyExtended: active.winnerExtended,
               })
-              extendedLegCount += 1
-              continue
+              if (decision.extendToFlatten) {
+                openPositions.set(order.symbol, {
+                  ...active,
+                  winnerExtended: true,
+                  exitDeadlineMinute: flattenMinute,
+                })
+                extendedLegCount += 1
+                continue
+              }
             }
           }
         }

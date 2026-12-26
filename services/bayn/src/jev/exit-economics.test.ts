@@ -15,6 +15,7 @@ import {
   decodeXenonDirectionalWinnerHoldPolicy,
   describeJevExitEconomicsPolicy,
   evaluateXenonWinnerHoldExtension,
+  isXenonDirectionalWinnerHoldTag,
   jevExitEconomicsCandidates,
   jevExitEconomicsControls,
   resolveEffectiveExitDeadlineMs,
@@ -751,6 +752,7 @@ describe('Xenon directional winner hold extension policy', () => {
 
   test('extends strictly profitable LONG and SHORT directional tags only', () => {
     for (const tag of XENON_DIRECTIONAL_WINNER_HOLD_TAGS) {
+      expect(isXenonDirectionalWinnerHoldTag(tag)).toBe(true)
       expect(
         evaluateXenonWinnerHoldExtension({
           tag,
@@ -801,6 +803,7 @@ describe('Xenon directional winner hold extension policy', () => {
     }
 
     for (const ineligibleTag of ['F1_MEGA_HEDGE', 'F3_W1A_L', 'F3_W1A_S', 'F3_W1B_ETF', 'UNKNOWN']) {
+      expect(isXenonDirectionalWinnerHoldTag(ineligibleTag)).toBe(false)
       expect(
         evaluateXenonWinnerHoldExtension({
           tag: ineligibleTag,

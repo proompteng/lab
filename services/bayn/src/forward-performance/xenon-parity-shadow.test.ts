@@ -1390,14 +1390,100 @@ describe('simulateXenonV59WinnerHoldShadow', () => {
     expect(BigInt(gapRes.legs[0]!.exitPriceMicros)).toBeLessThan(98_000_000n)
   })
 
-  test('preserves causality: modifying bars strictly after deadline cannot change extension trigger', () => {
-    const a = makeRollingWinnerFixture((m) => (m < 30 ? 100 : m <= 47 ? 100.2 : m <= 194 ? 100.8 : 101.2))
-    const b = makeRollingWinnerFixture((m) => (m < 30 ? 100 : m <= 47 ? 100.2 : m <= 194 ? 100.8 : 99.0))
-    expect(Result.getOrThrow(simulateXenonV59WinnerHoldShadow(a)).extendedLegCount).toBe(1)
-    expect(Result.getOrThrow(simulateXenonV59WinnerHoldShadow(b)).extendedLegCount).toBe(1)
+  test('preserves causality: MAX_HOLD uses bar[m-1].close and P2_EXIT uses bar[m].close strictly before exit mark', () => {
+    // 1. MAX_HOLD: profitable at m=193, underwater (above stop) at deadline bar m=194 -> still extends to EOD_FLATTEN.
+    const maxHoldExtend = makeRollingWinnerFixture((m) => {
+      if (m < 30) return 100
+      if (m <= 47) return 100.2
+      if (m <= 193) return 100.8
+      if (m === 194) return 99.8
+      return 101.2
+    })
+    const maxHoldExtendRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(maxHoldExtend))
+    expect(maxHoldExtendRes.challenger.status).toBe('MEASURED')
+    expect(maxHoldExtendRes.extendedLegCount).toBe(1)
+    expect(maxHoldExtendRes.legs[0]?.exitReason).toBe('EOD_FLATTEN')
+    expect(maxHoldExtendRes.legs[0]?.exitMinute).toBe(385)
+
+    // 2. MAX_HOLD: underwater at m=193, profitable at deadline bar m=194 -> does NOT extend, matches control exactly.
+    const maxHoldNoExtend = makeRollingWinnerFixture((m) => {
+      if (m < 30) return 100
+      if (m <= 47) return 100.2
+      if (m <= 193) return 99.8
+      return 100.8
+    })
+    const maxHoldNoExtendRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(maxHoldNoExtend))
+    expect(maxHoldNoExtendRes.challenger.status).toBe('MEASURED')
+    expect(maxHoldNoExtendRes.extendedLegCount).toBe(0)
+    expect(maxHoldNoExtendRes.legs[0]?.exitReason).toBe('MAX_HOLD')
+    expect(maxHoldNoExtendRes.legs[0]?.exitMinute).toBe(194)
+    expect(maxHoldNoExtendRes.netDeltaMicros).toBe('0')
+
+    // 3. Protective stop on deadline bar m=194 still fires STOP even when prior decision bar m=193 is profitable.
+    const stopOnDeadlineBase = makeRollingWinnerFixture(
+      (m) => {
+        if (m < 30) return 100
+        if (m <= 47) return 100.2
+        return 100.8
+      },
+      { lowAt: { 194: 98.0 } },
+    )
+    const stopOnDeadline = { ...stopOnDeadlineBase, jevEvaluations: stopOnDeadlineBase.jevEvaluations.slice(0, 1) }
+    const stopOnDeadlineRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(stopOnDeadline))
+    expect(stopOnDeadlineRes.challenger.status).toBe('MEASURED')
+    expect(stopOnDeadlineRes.extendedLegCount).toBe(0)
+    expect(stopOnDeadlineRes.legs[0]?.exitReason).toBe('STOP')
+    expect(stopOnDeadlineRes.legs[0]?.exitMinute).toBe(194)
+
+    // 4. P2_EXIT: rolling entry at m=195 (exitDeadline=344 > 329) decides on bar[329].close before bar[330].open.
+    const makeP2ExitFixture = (priceAt329: number, openAt330: number) => {
+      const base = makeRollingWinnerFixture(
+        (m) => {
+          if (m <= 180) return 100
+          if (m <= 197) return 100.2
+          if (m <= 329) return priceAt329
+          return 101.2
+        },
+        { openAt: { 330: openAt330 } },
+      )
+      const sessionOpenMs = Date.parse(base.sessionOpenAt)
+      return {
+        ...base,
+        jevEvaluations: [
+          makeEval(
+            'jev-p2-195',
+            { symbol: 'QQQ', side: 'LONG', tag: 'P2_MID_ETF', signalMinute: 195 },
+            {
+              activeAdmitted: true,
+              convictionAdmitted: true,
+              barCloseAt: new Date(sessionOpenMs + 196 * 60_000).toISOString(),
+            },
+          ),
+        ],
+      }
+    }
+    const p2Extend = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(makeP2ExitFixture(100.8, 99.8)))
+    expect(p2Extend.challenger.status).toBe('MEASURED')
+    expect(p2Extend.extendedLegCount).toBe(1)
+    expect(p2Extend.legs[0]?.exitReason).toBe('EOD_FLATTEN')
+    expect(p2Extend.legs[0]?.exitMinute).toBe(385)
+    expect(p2Extend.challenger.entryFillRate).toBeNull()
+    expect(p2Extend.challenger.entryVsReferenceMedianBps).toBeNull()
+    expect(p2Extend.challenger.mode).toBe('shadow')
+    expect(p2Extend.challenger.grantsLiveCapitalAuthority).toBe(false)
+
+    const p2NoExtendInput = makeP2ExitFixture(99.8, 100.8)
+    const p2Control = Result.getOrThrow(simulateXenonParityShadow(p2NoExtendInput))
+    const p2NoExtend = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(p2NoExtendInput, p2Control))
+    expect(p2NoExtend.challenger.status).toBe('MEASURED')
+    expect(p2NoExtend.extendedLegCount).toBe(0)
+    expect(p2NoExtend.legs[0]?.exitReason).toBe('P2_EXIT')
+    expect(p2NoExtend.legs[0]?.exitMinute).toBe(330)
+    expect(p2NoExtend.netDeltaMicros).toBe('0')
+    expect(Result.getOrThrow(simulateXenonParityShadow(p2NoExtendInput)).contentHash).toBe(p2Control.contentHash)
   })
 
-  test('fails closed on non-v59, missing/late Jev eval, and missing deadline bar; returns NO_FILLS on clean veto day', () => {
+  test('fails closed on non-v59, missing/late Jev eval, missing decision/deadline bar; returns NO_FILLS on clean veto day', () => {
     const base = rollingFixture(390, true)
     const nonV59 = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(base))
     expect(nonV59.challenger.status).toBe('INCOMPLETE')
@@ -1408,6 +1494,13 @@ describe('simulateXenonV59WinnerHoldShadow', () => {
     const missingEvalRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow({ ...missingEval, jevEvaluations: [] }))
     expect(missingEvalRes.challenger.status).toBe('INCOMPLETE')
     expect(missingEvalRes.challenger.netPnlMicros).toBeNull()
+
+    const gapAtDecision = makeRollingWinnerFixture((m) => (m < 30 ? 100 : m <= 46 ? 100.2 : 100.8), { gapMinute: 193 })
+    const gapDecisionRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(gapAtDecision))
+    expect(gapDecisionRes.challenger.status).toBe('INCOMPLETE')
+    expect(gapDecisionRes.challenger.netPnlMicros).toBeNull()
+    expect(gapDecisionRes.coverageGaps).toContain('MISSING_WINNER_HOLD_DECISION_BAR:QQQ:m193')
+    expect(gapDecisionRes.extendedLegCount).toBe(0)
 
     const gapAtDeadline = makeRollingWinnerFixture((m) => (m < 30 ? 100 : m <= 46 ? 100.2 : 100.8), { gapMinute: 194 })
     const gapRes = Result.getOrThrow(simulateXenonV59WinnerHoldShadow(gapAtDeadline))
