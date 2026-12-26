@@ -25,6 +25,7 @@ import {
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
   xenonV59CausalControlChallengerId,
+  xenonV59ReentryGatedToShadowChallengerReceipt,
   xenonV59WinnerHoldChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
@@ -68,6 +69,7 @@ export const xenonLiveSleeveId = 'xenon-v2d-live' as const
 export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
 export const xenonV59ApprovedChallengerId = 'xenon-v59-jev-approved-parity' as const
 export { xenonV59CausalControlChallengerId, xenonV59WinnerHoldChallengerId }
+export const xenonV59ReentryGatedChallengerId = 'xenon-v59-jev-reentry-gated-parity' as const
 
 const policyRule = {
   version: 'bayn.xenon.shadow.v2',
@@ -125,6 +127,7 @@ export type XenonParityMeasurement =
       readonly v59ApprovedChallenger?: XenonShadowChallengerReceipt
       readonly v59CausalControlChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59ReentryGatedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
 
@@ -538,6 +541,10 @@ export const measureXenonParity = <E, R>(
       if (Result.isFailure(v59ChallengerResult)) {
         return { status: 'unavailable' as const, reason: v59ChallengerResult.failure.message }
       }
+      const v59ReentryResult = xenonV59ReentryGatedToShadowChallengerReceipt(parityResult.success)
+      if (Result.isFailure(v59ReentryResult)) {
+        return { status: 'unavailable' as const, reason: v59ReentryResult.failure.message }
+      }
       const winnerHoldResult = simulateXenonV59WinnerHoldShadow(parityInput, parityResult.success)
       if (Result.isFailure(winnerHoldResult)) {
         return { status: 'unavailable' as const, reason: winnerHoldResult.failure.message }
@@ -550,6 +557,7 @@ export const measureXenonParity = <E, R>(
         v59ApprovedChallenger: v59ChallengerResult.success,
         v59CausalControlChallenger: winnerHoldResult.success.matchedControlChallenger,
         v59WinnerHoldChallenger: winnerHoldResult.success.challenger,
+        v59ReentryGatedChallenger: v59ReentryResult.success,
       }
     }
     return {
@@ -646,6 +654,7 @@ export const learnXenonShadow = (
           day.parity.v59ApprovedChallenger ?? day.parity.challenger,
           ...(day.parity.v59CausalControlChallenger !== undefined ? [day.parity.v59CausalControlChallenger] : []),
           ...(day.parity.v59WinnerHoldChallenger !== undefined ? [day.parity.v59WinnerHoldChallenger] : []),
+          ...(day.parity.v59ReentryGatedChallenger === undefined ? [] : [day.parity.v59ReentryGatedChallenger]),
         ]
       : []),
     ...day.extraChallengers,
