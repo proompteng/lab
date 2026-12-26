@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { candidateJevProtocolV59Document } from './protocol'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import {
   isXenonDecisionOrGraceMinute,
@@ -453,5 +454,145 @@ describe('v58 Xenon completed-minute signals', () => {
     expect(p2Continued.map((c) => c.order)).toEqual(origP2Entries.slice(1))
     expect(p2Continued.every((c) => c.signalMinute === 182 && c.originatingMinute === 180)).toBe(true)
     expect(Result.getOrThrow(xenonEntryOrders(fixture(183, true), { graceMinutes: 2 }))).toEqual([])
+  })
+
+  test('opt-in rollingOpportunityGate filters weak and capped rolling P2 baskets before Jev emission', () => {
+    const makeRollingObs = (minute: number, qqqJump: number, priorRangeBps = 200) => ({
+      protocol: candidateJevProtocolV59Document,
+      xenonHistory: priorDates.map((date) => ({
+        sessionDate: date,
+        symbols: Object.fromEntries(
+          v52CandidateSymbols.map((symbol) => [
+            symbol,
+            { close: 100, rangeBps: priorRangeBps, volume: symbol === 'QQQ' ? 20_000 : 10_000 },
+          ]),
+        ),
+      })),
+      portfolio: { brokerState: { account: { equityMicros: '92905770000' }, positions: [] } },
+      snapshot: {
+        manifest: { calendar, sessionDate, rangeStartAt: open, rangeEndAt: at(minute + 1) },
+        bars: v52CandidateSymbols.flatMap((symbol) =>
+          [0, 1, 15, 29, 45, 46, 150, 180].map((index) => {
+            const close = index >= 45 && symbol === 'QQQ' ? 100 + qqqJump : index >= 45 ? 100.5 : 100
+            return { symbol, final: true, eventAt: at(index), open: 100, close, volume: 500 }
+          }),
+        ),
+      },
+    })
+
+    // Weak signal: QQQ +0.05 = +5 bps < 0.05 * 200 bps = 10 bps
+    const weakObs = makeRollingObs(45, 0.05, 200)
+    const baselineWeak = Result.getOrThrow(xenonEntryOrdersWithFeatures(weakObs, { graceMinutes: 2 }))
+    expect(baselineWeak.length).toBeGreaterThan(0)
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(weakObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 0 },
+        }),
+      ),
+    ).toEqual([])
+    // Omitted option stays bit-identical to baseline
+    expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(weakObs, { graceMinutes: 2 }))).toEqual(baselineWeak)
+
+    // Strong signal: QQQ +0.20 = +20 bps >= 10 bps
+    const strongObs = makeRollingObs(45, 0.2, 200)
+    const baselineStrong = Result.getOrThrow(xenonEntryOrdersWithFeatures(strongObs, { graceMinutes: 2 }))
+    expect(baselineStrong.length).toBeGreaterThan(0)
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(strongObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 0 },
+        }),
+      ),
+    ).toEqual(baselineStrong)
+
+    // Session cap reached blocks 2nd P2 basket before Jev emission
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(strongObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 1 },
+        }),
+      ),
+    ).toEqual([])
+
+    // Grace continuation of an already-started basket is never disrupted
+    const firstLeg = baselineStrong[0]!.order
+    const graceObs = {
+      ...makeRollingObs(46, 0.2, 200),
+      xenonFilledSymbols: [firstLeg.symbol],
+      portfolio: {
+        brokerState: {
+          account: { equityMicros: '92905770000' },
+          positions: [held(firstLeg.symbol, firstLeg.side === 'SHORT')],
+        },
+      },
+    }
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(graceObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 1 },
+        }),
+      ).map((c) => c.order),
+    ).toEqual(baselineStrong.slice(1).map((c) => c.order))
+
+    // Opening (F1) and non-rolling fixed m=180 are untouched
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrders(fixture(1, true), {
+          rollingOpportunityGate: { completedP2Baskets: 1 },
+        }),
+      ),
+    ).toEqual(Result.getOrThrow(xenonEntryOrders(fixture(1, true))))
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrders(fixture(180, true), {
+          rollingOpportunityGate: { completedP2Baskets: 1 },
+        }),
+      ),
+    ).toEqual(Result.getOrThrow(xenonEntryOrders(fixture(180, true))))
+
+    // When IWM is the top ETF by historical dollar volume and tight equity omits the ETF leg,
+    // the gate still uses IWM's ATR10 (400 bps -> 20 bps threshold), not QQQ's (200 bps -> 10 bps).
+    const iwmTopSemiOnlyObs = {
+      protocol: candidateJevProtocolV59Document,
+      xenonHistory: priorDates.map((date) => ({
+        sessionDate: date,
+        symbols: Object.fromEntries(
+          v52CandidateSymbols.map((symbol) => [
+            symbol,
+            {
+              close: 100,
+              rangeBps: symbol === 'QQQ' ? 200 : 400,
+              volume: symbol === 'IWM' ? 50_000 : symbol === 'QQQ' ? 10_000 : 5_000,
+            },
+          ]),
+        ),
+      })),
+      portfolio: { brokerState: { account: { equityMicros: '20000000000' }, positions: [] } },
+      snapshot: {
+        manifest: { calendar, sessionDate, rangeStartAt: open, rangeEndAt: at(46) },
+        bars: v52CandidateSymbols.flatMap((symbol) =>
+          [0, 1, 15, 29, 45, 46].map((index) => {
+            const close = index >= 45 && symbol === 'IWM' ? 100.15 : index >= 45 ? 100.5 : 100
+            return { symbol, final: true, eventAt: at(index), open: 100, close, volume: 500 }
+          }),
+        ),
+      },
+    }
+    const iwmBaseline = Result.getOrThrow(xenonEntryOrdersWithFeatures(iwmTopSemiOnlyObs, { graceMinutes: 2 }))
+    expect(iwmBaseline.length).toBeGreaterThan(0)
+    expect(iwmBaseline.some((c) => c.order.tag === 'P2_MID_ETF')).toBe(false)
+    expect(
+      Result.getOrThrow(
+        xenonEntryOrdersWithFeatures(iwmTopSemiOnlyObs, {
+          graceMinutes: 2,
+          rollingOpportunityGate: { completedP2Baskets: 0 },
+        }),
+      ),
+    ).toEqual([])
   })
 })
