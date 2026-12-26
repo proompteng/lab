@@ -4,54 +4,6 @@ kind: Component
 # Empty-namespace first phase only. Select this component in the promoted application.
 
 patches:
-  - patch: |-
-      $patch: delete
-      apiVersion: snapshot.storage.k8s.io/v1
-      kind: VolumeSnapshot
-      metadata:
-        name: openwebui-redis-before-8-10-1
-  - patch: |-
-      $patch: delete
-      apiVersion: snapshot.storage.k8s.io/v1
-      kind: VolumeSnapshot
-      metadata:
-        name: open-webui-before-0-11-3
-  - patch: |-
-      $patch: delete
-      apiVersion: snapshot.storage.k8s.io/v1
-      kind: VolumeSnapshot
-      metadata:
-        name: open-webui-before-0-13-3
-  - patch: |-
-      $patch: delete
-      apiVersion: batch/v1
-      kind: Job
-      metadata:
-        name: jangar-openwebui-redis-8-10-1-v2-save
-  - patch: |-
-      $patch: delete
-      apiVersion: snapshot.storage.k8s.io/v1
-      kind: VolumeSnapshot
-      metadata:
-        name: jangar-openwebui-redis-8-10-1-v2-snapshot
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: PersistentVolumeClaim
-      metadata:
-        name: jangar-openwebui-redis-8-10-1-v2-rehearsal
-  - patch: |-
-      $patch: delete
-      apiVersion: v1
-      kind: ConfigMap
-      metadata:
-        name: jangar-openwebui-redis-8-10-1-v2-rehearsal
-  - patch: |-
-      $patch: delete
-      apiVersion: batch/v1
-      kind: Job
-      metadata:
-        name: jangar-openwebui-redis-8-10-1-v2-rehearsal
   - target:
       group: redis.redis.opstreelabs.in
       version: v1beta2
