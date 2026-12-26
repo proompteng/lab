@@ -1539,6 +1539,7 @@ def replay_passive_queue_portfolio(
                 reserved_risk = stop_dist * tgt_sh
             fill_attempts += 1
             tgt_sh_total += tgt_sh
+            entry_cfg = replace(cfg, min_effective_stop_bps=env.min_effective_stop_bps) if can_wait_quote else cfg
             fill = simulate_entry_execution(
                 d_sign,
                 tgt_sh,
@@ -1546,7 +1547,7 @@ def replay_passive_queue_portfolio(
                 arr_ms,
                 q_d,
                 t_d,
-                cfg,
+                entry_cfg,
                 reserved_notional_usd=reserved_notional,
                 reserved_risk_usd=reserved_risk,
             )

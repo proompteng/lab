@@ -1150,3 +1150,47 @@ def test_default_flags_preserve_exact_baseline_behavior() -> None:
     assert env.request_cost_usd == 0.0
     assert env.max_symbol_usd_override is None
     assert env.risk_budget_bps_override is None
+
+
+def test_wait_for_tight_quote_uses_portfolio_stop_floor_on_recovery() -> None:
+    # Long approved at $100 with $99 stop and 50bp envelope floor.
+    # Bucket 0 is wide (>15bp); bucket 1 recovers at ask=$99.21 (~21.17bp stop distance < 50bp).
+    key = ("NVDA", TEST_DATE)
+    p = _prop("floor_probe", entry_px=100.0, stop_px=99.0, target_px=101.0)
+    quotes = {
+        key: {
+            BASE_MS: _qb(BASE_MS, 99.80, 100.20, 500, 500),
+            BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.19, 99.21, 500, 500),
+        }
+    }
+    bars = {key: _bars_from(31, 385, 100.0)}
+    cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_spread_bps=15.0, wait_for_tight_quote=True)
+    env_50bp = PortfolioEnvelopeConfig(starting_equity_usd=93_005.28, min_effective_stop_bps=50.0)
+    env_15bp = PortfolioEnvelopeConfig(starting_equity_usd=93_005.28, min_effective_stop_bps=15.0)
+
+    s_50 = replay_passive_queue_portfolio(
+        "floor50",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_50bp,
+    )
+    s_15 = replay_passive_queue_portfolio(
+        "floor15",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env_15bp,
+    )
+    assert s_50.filled_orders == 0
+    assert s_15.filled_orders == 1
