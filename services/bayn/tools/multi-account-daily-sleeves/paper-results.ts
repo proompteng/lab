@@ -14,6 +14,7 @@ import { measurePressure } from './pressure'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import {
   buildXenonShadowDay,
+  collectXenonShadowChallengers,
   defaultXenonParityMarketReaders,
   isXenonV58Session,
   measureXenonParity,
@@ -202,17 +203,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         options?.xenonMarket ?? (defaultXenonParityMarketReaders as unknown as XenonParityMarketReaders<unknown>),
       )
     : null
-  const shadowChallengers = [
-    ...(receipts.shadowChallengers ?? []),
-    ...(xenonParity?.status === 'ok'
-      ? [
-          xenonParity.v59ApprovedChallenger ?? xenonParity.challenger,
-          ...(xenonParity.v59CausalControlChallenger !== undefined ? [xenonParity.v59CausalControlChallenger] : []),
-          ...(xenonParity.v59WinnerHoldChallenger !== undefined ? [xenonParity.v59WinnerHoldChallenger] : []),
-          ...(xenonParity.v59ReentryGatedChallenger === undefined ? [] : [xenonParity.v59ReentryGatedChallenger]),
-        ]
-      : []),
-  ]
+  const shadowChallengers = [...(receipts.shadowChallengers ?? []), ...collectXenonShadowChallengers(xenonParity)]
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
