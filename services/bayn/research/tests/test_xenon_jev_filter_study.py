@@ -730,11 +730,9 @@ def test_basket_policy_panel_reports_execution_unhedged_and_orphan_hedges() -> N
     assert r_f1["orphanHedgesEmitted"] == 1
 
 
-def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
+def test_generate_xenon_candidate_events_settles_f3_w1b_drop_after_m29() -> None:
     # Build 21 flat warmup sessions (so mac ~= 0 and F1 never fires -> F3_W1A fires on day 21)
-    # plus 1 active session where the F3_W1A_S short leg jumps sharply AFTER m=29.
-    # If F3_W1B_DROP properly settles at m=29 close, the dropped leg PnL matches m=29 close
-    # (near 0) rather than taking the post-m=29 adverse stop-out.
+    # The m=29 decision sells at the next open, before a sharp m=31 drop.
     sessions: list[SessionData] = []
     for d_idx in range(22):
         date_str = f"2026-10-{d_idx + 1:02d}" if d_idx < 21 else "2026-11-02"
@@ -751,10 +749,10 @@ def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
                     step = (s_idx - 8) * 0.0005
                     if m == 0:
                         px = base * (1.0 + step)
-                    elif m <= 29:
+                    elif m <= 30:
                         px = base * (1.0 + step + 0.0002 * m)
                     else:
-                        # Massive move after m=29 so full-hold exit diverges sharply from m=29 close
+                        # A retained leg remains exposed to the selloff.
                         px = base * (1.0 + step + 0.0002 * 29 - 0.04)
                 sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, 20_000.0)
             bars[sym] = sb
@@ -779,12 +777,13 @@ def test_generate_xenon_candidate_events_settles_f3_w1b_drop_at_m29() -> None:
     )
     m1_longs = [e for e in events if e.decision_minute == 1 and e.order.tag == "F3_W1A_L"]
     assert len(m1_longs) == 2
-    # Exactly one F3_W1A_L leg must be dropped at m=29 and settled near flat (~0 bps),
-    # whereas the retained leg suffers the post-m=29 -4% adverse drop (-300bp stop).
+    assert min(e.theo_exit_minute for e in m1_longs) == 30
+    assert min(e.bundle_exit_minute for e in m1_longs) == 30
+    # Only the retained leg suffers the adverse move.
     rets = sorted(e.theo_ret_bps for e in m1_longs)
     assert rets[0] < -200.0, f"Expected retained leg to hit stop after m=29, got {rets}"
-    assert abs(rets[1]) < 120.0, f"Expected F3_W1B_DROP leg to settle at m=29 close, got {rets}"
-    # Bundle side must also settle the dropped leg at m=29 close.
+    assert abs(rets[1]) < 120.0, f"Expected F3_W1B_DROP leg to settle at m=30 open, got {rets}"
+    # Bundle side must also settle the dropped leg at m=30 open.
     b_rets = sorted(e.bundle_ret_bps for e in m1_longs if e.bundle_filled)
     assert len(b_rets) == 2
     assert b_rets[0] < -200.0 and abs(b_rets[1]) < 120.0
@@ -897,7 +896,7 @@ def test_basket_policy_panel_recomputes_w1b_drop_after_filtering() -> None:
                     step = (s_idx - 8) * 0.0005
                     if m == 0:
                         px = base * (1.0 + step)
-                    elif m <= 29:
+                    elif m <= 30:
                         px = base * (1.0 + step + 0.0002 * m)
                     else:
                         px = base * (1.0 + step + 0.0002 * 29 - 0.04)
@@ -1469,3 +1468,44 @@ def test_regression_study_truncated_and_1share_exit_propagate_missing_valuation(
     assert all(
         e.bundle_valuation_missing and e.bundle_pnl_usd is None and e.bundle_exit_minute is None for e in m180_1sh
     )
+
+
+@pytest.mark.parametrize("resume", [180, 181, 390])
+def test_midday_replay_requires_morning_book_flat_at_decision(resume: int) -> None:
+    day = "2026-11-16"
+    bar = Bar1m(100.0, 100.1, 99.9, 100.0, 20_000.0)
+    bars = {
+        "NVDA": {m: bar for m in range(390) if m < 120 or m >= resume},
+        "QQQ": dict.fromkeys(range(390), bar),
+    }
+    session = SessionData(day, 1_763_299_200, 390, bars, {}, {}, {}, {})
+    events = [
+        XenonCandidateEvent(
+            date=day,
+            decision_minute=m,
+            basket_id=f"{day}:m{m}",
+            order=_make_order(sym, tag, "LONG"),
+            is_hft_date=False,
+            theo_filled=False,
+            theo_ret_bps=None,
+            theo_pnl_usd=None,
+            bundle_filled=False,
+            bundle_ret_bps=None,
+            bundle_pnl_usd=None,
+            proxy_admitted=True,
+        )
+        for m, sym, tag in [(1, "NVDA", "F1_DIR_SEMI"), (180, "QQQ", "P2_MID_ETF")]
+    ]
+
+    for allow_morning in (True, False):
+        result = _evaluate_basket_policy_panel(
+            events,
+            [day],
+            lambda ev, allow=allow_morning: allow or ev.decision_minute == 180,
+            mode="INDEPENDENT_PER_LEG",
+            use_bundle_pnl=True,
+            sessions_by_date={day: session},
+        )
+        # Rejecting the morning trade frees midday entry even with missing NVDA data.
+        assert result["filledOrders"] == (2 if allow_morning and resume == 180 else 1)
+        assert result["missingValuationOrders"] == int(allow_morning and resume == 390)

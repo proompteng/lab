@@ -1968,28 +1968,23 @@ def _simulate_scheduled_flatten_exit(
     shares: int,
     end_minute: int | None = None,
 ) -> tuple[float | None, int | None]:
-    """Causal forward volume-bounded liquidation starting at ``start_minute``.
-
-    Takes up to printed volume at ``start_minute`` close, then spills remaining shares
-    forward only to subsequent valid bars' opens up to ``flatten_min`` (never backwards).
-    Returns ``(None, None)`` when full ``shares`` cannot be evidenced.
-    """
+    """Sell or cover at observed opens after the completed decision bar, bounded by printed volume."""
     if shares <= 0:
         return None, None
     sb = session.bars.get(symbol, {})
     flatten_min = max(1, session.total_minutes - DEFAULT_XENON_POLICY.hard_flat_before_close_minutes)
     last_m = flatten_min if end_minute is None else min(flatten_min, end_minute)
-    if start_minute > last_m:
+    if start_minute >= last_m:
         return None, None
     remaining = shares
     notional_sum = 0.0
-    for m in range(start_minute, last_m + 1):
+    for m in range(start_minute + 1, last_m + 1):
         bar = sb.get(m)
         avail = _bar_available_shares(bar)
         if avail <= 0:
             continue
         assert bar is not None
-        px = bar.close if m == start_minute else bar.open
+        px = bar.open
         take = min(remaining, avail)
         notional_sum += take * px
         remaining -= take
@@ -2277,10 +2272,18 @@ def _eligible_trade_bucket_volume(
     limit_micros: int,
 ) -> int:
     """Bound eligible shares inside a 5s trade bucket when prints span both sides of ``limit_micros``."""
-    if tb.trade_count <= 0 or tb.volume <= 0 or tb.low_micros <= 0 or tb.high_micros < tb.low_micros:
-        return 0
     lo = tb.low_micros
     hi = tb.high_micros
+    vwap = tb.vwap_micros
+    if (
+        tb.trade_count <= 0
+        or tb.volume <= 0
+        or lo <= 0
+        or not lo <= tb.open_micros <= hi
+        or not lo <= tb.close_micros <= hi
+        or not lo <= vwap <= hi
+    ):
+        return 0
     vol = int(tb.volume)
     if side == "LONG":
         if lo > limit_micros:
@@ -2295,13 +2298,11 @@ def _eligible_trade_bucket_volume(
 
     if vol <= 1:
         return 1
-    vwap = tb.vwap_micros
-    valid_vwap = lo <= vwap <= hi
-    if tb.trade_count == 2 and valid_vwap:
+    if tb.trade_count == 2:
         span = hi - lo
         num = vol * (hi - vwap) if side == "LONG" else vol * (vwap - lo)
         return max(1, min(vol - 1, (num + span // 2) // span))
-    if tb.trade_count >= 3 and valid_vwap:
+    if tb.trade_count >= 3:
         bound = (
             (vol * (hi - vwap)) // (hi - limit_micros) if side == "LONG" else (vol * (vwap - lo)) // (limit_micros - lo)
         )
@@ -2380,19 +2381,9 @@ def _simulate_limit_fill_1m(
         if bar_end_s > expire_s:
             break
         bar = bars[m]
-        if not (
-            math.isfinite(bar.open)
-            and math.isfinite(bar.high)
-            and math.isfinite(bar.low)
-            and math.isfinite(bar.volume)
-            and bar.open > 0.0
-            and bar.low > 0.0
-            and bar.high >= bar.low
-            and bar.low <= bar.open <= bar.high
-            and bar.volume >= 1.0
-        ):
+        avail = _bar_available_shares(bar)
+        if avail == 0:
             continue
-        avail = math.floor(bar.volume)
         lo_m = usd_to_micros(bar.low)
         hi_m = usd_to_micros(bar.high)
         op_m = usd_to_micros(bar.open)
@@ -3335,6 +3326,7 @@ def run_xenon_replay(
             planner.on_session_end(closes=sc, range_bps=sr, volumes=sv)
             continue
         scored_dates_list.append(sess.date)
+        first_interval = len(filled_intervals)
         planner.on_session_start(equity_usd=equity_usd, total_minutes=sess.total_minutes)
         open_positions: list[XenonOpenPos] = []
         pos_exit_info: dict[str, tuple[int | None, float, Literal["LONG", "SHORT"], int, float | None, int]] = {}
@@ -3414,7 +3406,7 @@ def run_xenon_replay(
                             pnl_by_cost={},
                             valuation_missing=True,
                         )
-                    _open_positions[:] = [p for p in _open_positions if p.symbol != ex.symbol]
+                    # Keep the position reserved for the simultaneous rebalance until its exit is observable.
 
             if not enters:
                 return
@@ -3680,8 +3672,8 @@ def run_xenon_replay(
 
         # m = 29 (only when F1 did not fire)
         if not planner.f1_fired:
-            # Settle and prune m=1 positions that already exited strictly before m=29.
-            for sym_ex in [s_k for s_k, (ex_m0, *_rest) in pos_exit_info.items() if ex_m0 is not None and ex_m0 < 29]:
+            # Settle and prune m=1 positions that exited by the m=29 close.
+            for sym_ex in [s_k for s_k, (ex_m0, *_rest) in pos_exit_info.items() if ex_m0 is not None and ex_m0 <= 29]:
                 _ex_m0, ent_px, p_side, sh, ex_px, _rec_idx = pos_exit_info.pop(sym_ex)
                 pos_interval_idx.pop(sym_ex, None)
                 if ex_px is not None:
@@ -3745,7 +3737,12 @@ def run_xenon_replay(
                     )
         pos_exit_info.clear()
         pos_interval_idx.clear()
-        open_positions.clear()
+        # The midday planner requires a flat book. A later or unresolved exit is still open.
+        open_positions[:] = [
+            XenonOpenPos(iv.symbol, iv.side, iv.shares, iv.entry_price)
+            for iv in filled_intervals[first_interval:]
+            if iv.exit_minute is None or iv.exit_minute > policy.p2_mid_entry_minute
+        ]
 
         # m = 180 (P2_MID, only when flattenMin - 30 > 180, so skipped cleanly on 210m half-days)
         _, c150, _, val150 = _build_minute_arrays(sess, 150, excluded_symbols=excluded_symbols)
@@ -3754,7 +3751,7 @@ def run_xenon_replay(
         )
         orders_m180 = planner.on_bar(
             policy.p2_mid_entry_minute,
-            positions=[],
+            positions=open_positions,
             cm=c180,
             vm=v180,
             c150=c150,

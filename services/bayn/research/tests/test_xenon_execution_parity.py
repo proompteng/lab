@@ -1972,6 +1972,24 @@ def test_regression_exit_volume_bounds_liquidation_and_spills_or_marks_missing()
     assert _simulate_scheduled_flatten_exit(s_w1b_1sh, symbol="NVDA", start_minute=29, shares=153) == (None, None)
 
 
+def test_reject_impossible_entry_price_ranges() -> None:
+    price = 100_000_000
+    for side, vwap in (("LONG", 1), ("SHORT", 1_000_000_000)):
+        bad = TradeBucket5s(125, 1, price, price, price, price, 200, vwap, 0, 0)
+        good = TradeBucket5s(130, 1, price, price, price, price, 5, price, 0, 0)
+        assert _simulate_limit_fill_5s(
+            {125: bad, 130: good}, side=side, submit_s=121, limit_micros=price, requested_shares=199
+        ) == (True, price, 130, 5)
+        assert _simulate_limit_fill_1m(
+            {3: Bar1m(100, 100, 100, 110, 200)},
+            side=side,
+            submit_s=121,
+            expire_s=240,
+            limit_micros=price,
+            requested_shares=199,
+        ) == (False, None, None, 0)
+
+
 def test_regression_mixed_price_5s_bucket_bounds_eligible_volume() -> None:
     """Mixed-price 5s buckets must bound shares strictly using exact 2-trade split / Markov bound."""
     # Exact SMH 2026-11-30 v57_trade5 bucket: 2 trades, 80 shares (40 @ 449.24, 40 @ 449.56), vwap 449.40.
@@ -2026,3 +2044,18 @@ def test_regression_mixed_price_5s_bucket_bounds_eligible_volume() -> None:
     assert _simulate_limit_fill_5s(
         {170: tb_smh}, side="SHORT", submit_s=170, limit_micros=usd_to_micros(449.20), horizon_s=15, requested_shares=48
     ) == (True, usd_to_micros(449.40), 170, 48)
+
+
+def test_scheduled_drop_waits_for_later_opens_and_volume() -> None:
+    bars = {
+        29: Bar1m(101, 101, 101, 101, 500),
+        30: Bar1m(90, 93, 90, 93, 1),
+        31: Bar1m(89, 89, 89, 89, 0),
+        32: Bar1m(87, 89, 87, 89, 2),
+    }
+    sess, _ = _make_single_order_session(quotes_5s={}, trades_5s={}, bars_override=bars)
+    assert _simulate_scheduled_flatten_exit(sess, symbol="NVDA", start_minute=29, shares=3) == (88.0, 32)
+    assert _simulate_scheduled_flatten_exit(sess, symbol="NVDA", start_minute=29, shares=3, end_minute=30) == (
+        None,
+        None,
+    )

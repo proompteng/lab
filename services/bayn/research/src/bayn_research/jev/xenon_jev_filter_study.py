@@ -1625,6 +1625,7 @@ def generate_xenon_candidate_events(
 
     for sess in active:
         dates.append(sess.date)
+        first_event = len(events)
         planner.on_session_start(equity_usd=equity_usd, total_minutes=sess.total_minutes)
         o0, c0, _, val0 = _build_minute_arrays(sess, 0)
         planner.on_bar(0, o0=o0, c0=c0, val0=val0)
@@ -1644,7 +1645,7 @@ def generate_xenon_candidate_events(
             exited_syms = {
                 sym
                 for sym, (_idx, _ent, _sh, orig_exit_m) in meta_map.items()
-                if orig_exit_m is not None and orig_exit_m < minute
+                if orig_exit_m is not None and orig_exit_m <= minute
             }
             if not exited_syms:
                 return
@@ -1696,7 +1697,6 @@ def generate_xenon_candidate_events(
         def _settle_w1b_exits(
             exits: Sequence[XenonPlannedOrder],
             meta_map: dict[str, tuple[int, float, int, int | None]],
-            positions: list[XenonOpenPos],
             *,
             is_bundle: bool,
             minute: int = 29,
@@ -1705,13 +1705,12 @@ def generate_xenon_candidate_events(
             for ex in exits:
                 if ex.action != "EXIT":
                     continue
-                positions[:] = [p for p in positions if p.symbol != ex.symbol]
                 info = meta_map.pop(ex.symbol, None)
                 if info is None:
                     continue
                 ev_idx, ent_px, shares, orig_exit_m = info
-                # Only override if the opening leg had not already stopped out strictly before m=29.
-                if orig_exit_m is not None and orig_exit_m < minute:
+                # Only override if the opening leg had not already stopped out by the m=29 close.
+                if orig_exit_m is not None and orig_exit_m <= minute:
                     continue
                 ex_px, ex_m_actual = _simulate_scheduled_flatten_exit(
                     _sess,
@@ -1771,6 +1770,7 @@ def generate_xenon_candidate_events(
             planned: Sequence[XenonPlannedOrder],
             *,
             bundle_planned: Sequence[XenonPlannedOrder] | None = None,
+            theo_flat: bool = True,
             _sess: SessionData = sess,
             _is_hft: bool = is_hft,
             _open_pos_theo: list[XenonOpenPos] = open_pos_theo,
@@ -1814,7 +1814,9 @@ def generate_xenon_candidate_events(
                     equity_usd=equity_usd,
                 )
                 t_filled_sh = (
-                    t_leg.filled_shares if (t_leg.admitted and t_leg.filled and t_leg.filled_shares > 0) else 0
+                    t_leg.filled_shares
+                    if (theo_flat and t_leg.admitted and t_leg.filled and t_leg.filled_shares > 0)
+                    else 0
                 )
                 if t_leg.admitted and t_leg.entry_limit_price_micros is not None and t_leg.planned_shares > 0:
                     pending_theo_legs.append(
@@ -2048,7 +2050,7 @@ def generate_xenon_candidate_events(
                 if events[idx_ev].decision_minute == 1 and events[idx_ev].order.tag.startswith("F3_W1A_"):
                     events[idx_ev] = replace(events[idx_ev], w1b_d_am=d_am_m29)
 
-            # Prune opening positions that stopped out strictly before m=29 BEFORE planning m=29.
+            # Prune opening positions that stopped out by the m=29 close BEFORE planning m=29.
             _prune_exited_positions(open_pos_theo, m1_theo_meta, minute=29)
             orders_m29_theo = planner.on_bar(
                 29,
@@ -2059,7 +2061,7 @@ def generate_xenon_candidate_events(
                 val0=val0,
                 val_m=val29,
             )
-            _settle_w1b_exits(orders_m29_theo, m1_theo_meta, open_pos_theo, is_bundle=False)
+            _settle_w1b_exits(orders_m29_theo, m1_theo_meta, is_bundle=False)
 
             _prune_exited_positions(open_pos_for_bundle, m1_bundle_meta, minute=29)
             planner.w1b_done = False
@@ -2072,7 +2074,7 @@ def generate_xenon_candidate_events(
                 val0=val0,
                 val_m=val29,
             )
-            _settle_w1b_exits(orders_m29_bundle, m1_bundle_meta, open_pos_for_bundle, is_bundle=True)
+            _settle_w1b_exits(orders_m29_bundle, m1_bundle_meta, is_bundle=True)
             _eval_batch(29, orders_m29_theo, bundle_planned=orders_m29_bundle)
 
         open_pos_theo.clear()
@@ -2090,7 +2092,17 @@ def generate_xenon_candidate_events(
             val_m=val180,
             val150=val150,
         )
-        _eval_batch(DEFAULT_XENON_POLICY.p2_mid_entry_minute, orders_m180)
+        # Retain candidates for policies that filtered the morning trades. Each baseline can
+        # enter the midday phase only if its own earlier positions have all settled by now.
+        mid = DEFAULT_XENON_POLICY.p2_mid_entry_minute
+        morning = events[first_event:]
+        theo_flat = all(
+            not e.theo_filled or (e.theo_exit_minute is not None and e.theo_exit_minute <= mid) for e in morning
+        )
+        bundle_flat = all(
+            not e.bundle_filled or (e.bundle_exit_minute is not None and e.bundle_exit_minute <= mid) for e in morning
+        )
+        _eval_batch(mid, orders_m180, theo_flat=theo_flat, bundle_planned=None if bundle_flat else ())
 
         sc, sr, sv = _session_summary(sess)
         planner.on_session_end(closes=sc, range_bps=sr, volumes=sv)
@@ -2202,18 +2214,19 @@ def _evaluate_basket_policy_panel(
 
         res = apply_basket_hedge_policy(orders, decs, mode=mode, equity_usd=equity_usd)
         reexec_results: dict[str, tuple[float | None, float | None, int | None]] = {}
+        drop_exit_minutes: dict[str, int | None] = {}
 
         if use_bundle_pnl and sessions_by_date is not None and b_date in sessions_by_date:
             sess = sessions_by_date[b_date]
             # Feed mode is strictly exogenous (never consult full-day future quote presence).
             has_5s = b_date in hft_dates
-            if b_minute >= DEFAULT_XENON_POLICY.p2_mid_entry_minute:
-                open_pos_by_date[b_date] = []
-            else:
-                open_pos_by_date[b_date] = [
-                    (p, ex_m) for p, ex_m in open_pos_by_date[b_date] if ex_m is None or ex_m >= b_minute
-                ]
+            open_pos_by_date[b_date] = [
+                (p, ex_m) for p, ex_m in open_pos_by_date[b_date] if ex_m is None or ex_m > b_minute
+            ]
             open_pos = open_pos_by_date[b_date]
+            if b_minute == DEFAULT_XENON_POLICY.p2_mid_entry_minute and open_pos:
+                planned_orders -= len(orders)
+                continue
             exit_override = (
                 DEFAULT_XENON_POLICY.p2_mid_exit_minute
                 if b_minute == DEFAULT_XENON_POLICY.p2_mid_entry_minute
@@ -2349,6 +2362,7 @@ def _evaluate_basket_policy_panel(
                     m29_px, m29_m = _simulate_scheduled_flatten_exit(
                         sess, symbol=o.symbol, start_minute=29, shares=allowed
                     )
+                    drop_exit_minutes[o.symbol] = m29_m
                     if m29_px is not None and m29_m is not None:
                         m29_pnl = _compute_net_pnl(
                             side=o.side,
@@ -2410,7 +2424,7 @@ def _evaluate_basket_policy_panel(
                         )
                     )
                     is None
-                    or ex_m_chk >= 29
+                    or ex_m_chk > 29
                 )
             ]
             if len(opp_open) >= 2:
@@ -2418,7 +2432,8 @@ def _evaluate_basket_policy_panel(
                 w1b_drop_sym = opp_open[-1].order.symbol
                 if use_bundle_pnl and sessions_by_date is not None and b_date in open_pos_by_date:
                     open_pos_by_date[b_date] = [
-                        (p, ex_m) for p, ex_m in open_pos_by_date[b_date] if p.symbol != w1b_drop_sym
+                        (p, drop_exit_minutes[p.symbol] if p.symbol == w1b_drop_sym else ex_m)
+                        for p, ex_m in open_pos_by_date[b_date]
                     ]
 
         admitted_orders += len(res.admitted_orders)
