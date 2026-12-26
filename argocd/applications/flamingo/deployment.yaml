@@ -74,6 +74,7 @@ spec:
             - --max-num-batched-tokens
             - "8192"
             - --enable-prefix-caching
+            - --enable-prompt-tokens-details
             - --reasoning-parser
             - qwen3
             - --enable-auto-tool-choice
