@@ -23,9 +23,9 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -246,9 +246,10 @@ def load_sip_1m_bars(
 def load_jev_request_counts_by_date(
     path: Path,
     *,
-    symbols: frozenset[str] | None = None,
-    statuses: frozenset[str] = frozenset({"RECEIVED"}),
+    symbols: Collection[str] | None = None,
+    statuses: Collection[str] = frozenset({"RECEIVED"}),
     exclude_crypto: bool = True,
+    dates: Collection[str] | None = None,
     min_date: str | None = None,
     max_date: str | None = None,
 ) -> dict[str, int]:
@@ -257,40 +258,59 @@ def load_jev_request_counts_by_date(
     Preserves ``load_jev_receipts`` calendar semantics (uses ``jev_completed_at`` when present,
     falling back to ``observed_at`` for non-``RECEIVED`` statuses when explicitly requested),
     enforces unconditional ``META < 2022-06-09`` masking, deduplicates by ``request_id`` per date
-    so multi-proposal receipts are counted once, and never zero-fills unobserved dates.
+    so multi-proposal receipts are counted once, fails closed on missing required columns or
+    malformed/missing fields on matched rows, and never zero-fills unobserved dates.
     """
+    symbol_set = set(symbols) if symbols is not None else None
+    status_set = set(statuses)
+    date_set = set(dates) if dates is not None else None
     seen: dict[str, set[str]] = defaultdict(set)
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        for row in reader:
+        fieldnames = set(reader.fieldnames or ())
+        required_cols = {"request_id", "symbol", "jev_status"}
+        missing_cols = sorted(required_cols - fieldnames)
+        if missing_cols or not (fieldnames & {"jev_completed_at", "observed_at"}):
+            raise ValueError(
+                f"Receipt TSV missing required columns (missing={missing_cols}, "
+                "requires jev_completed_at or observed_at)"
+            )
+        for row_num, row in enumerate(reader, start=2):
             sym = (row.get("symbol") or "").strip()
             if not sym:
-                continue
+                raise ValueError(f"Receipt row {row_num} is missing symbol")
             if exclude_crypto and "/" in sym:
                 continue
-            if symbols is not None and sym not in symbols:
+            if symbol_set is not None and sym not in symbol_set:
                 continue
             status = (row.get("jev_status") or "").strip()
-            if status not in statuses:
-                continue
-            request_id = (row.get("request_id") or "").strip()
-            if not request_id:
+            if not status:
+                raise ValueError(f"Receipt row {row_num} for {sym!r} is missing jev_status")
+            if status not in status_set:
                 continue
             ts_raw = (row.get("jev_completed_at") or "").strip() or (row.get("observed_at") or "").strip()
             if not ts_raw:
-                continue
+                raise ValueError(f"Matched receipt row {row_num} for {sym!r} is missing jev_completed_at/observed_at")
+            norm = ts_raw[:-1] + "+00:00" if ts_raw.endswith("Z") else ts_raw
             try:
-                dt_ny = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(NY_TZ)
-            except ValueError:
-                continue
-            session_date = dt_ny.date().isoformat()
+                dt = datetime.fromisoformat(norm)
+            except ValueError as exc:
+                raise ValueError(f"Matched receipt row {row_num} for {sym!r} has invalid timestamp {ts_raw!r}") from exc
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            session_date = dt.astimezone(NY_TZ).date().isoformat()
             if is_symbol_masked(sym, session_date):
+                continue
+            if date_set is not None and session_date not in date_set:
                 continue
             if min_date is not None and session_date < min_date:
                 continue
             if max_date is not None and session_date > max_date:
                 continue
+            request_id = (row.get("request_id") or "").strip()
+            if not request_id:
+                raise ValueError(f"Matched receipt row {row_num} on {session_date} for {sym!r} is missing request_id")
             seen[session_date].add(request_id)
     return {d: len(rids) for d, rids in sorted(seen.items())}
 
@@ -319,7 +339,7 @@ def _resolve_request_counts_by_date(
             continue
         cnt = request_counts_by_date[d]
         if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
-            raise ValueError(f"request_counts_by_date[{d!r}] must be a non-negative int, got {cnt!r}")
+            raise ValueError(f"request_counts_by_date[{d!r}] must be a non-negative integer, got {cnt!r}")
         resolved[d] = cnt
     if missing_dates:
         uniq_missing = list(dict.fromkeys(missing_dates))
@@ -805,6 +825,7 @@ class CompoundReplayConfig:
     # Reg-T buying power multiplier: None uses exact #17456 cash/short-collateral mode;
     # 4.0 uses exact #17451 target-planner Reg-T BP mode (1.0x LONG + 1.5x SHORT).
     buying_power_multiplier: float | None = None
+    allow_intraday_profit_reuse: bool = True
     incomplete_exit_policy: IncompleteExitPolicy = "mark_incomplete"
     early_inflection_setup_noul_ceiling: float | None = None
     borrow_bps_per_short_entry: float = 0.0
@@ -1213,7 +1234,9 @@ def _compute_compound_headroom(
     cfg: CompoundReplayConfig,
     *,
     risk_multiplier: float = 1.0,
+    realized_losses: float = 0.0,
 ) -> tuple[float, float, float, float]:
+    spendable_eq = eq if cfg.allow_intraday_profit_reuse else max(0.0, cfg.starting_equity_usd + realized_losses)
     held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
     open_net = sum(p.direction * p.notional_usd for p in open_positions)
     same_dir_pending = sum(pe.notional_usd for pe in pending_entries if pe.direction == direction)
@@ -1230,7 +1253,7 @@ def _compute_compound_headroom(
         open_long = sum(p.notional_usd for p in open_positions if p.direction == 1)
         pending_long = sum(pe.notional_usd for pe in pending_entries if pe.direction == 1)
         bp_used = open_long + pending_long + total_short_collat
-        avail_bp = max(0.0, eq * cfg.buying_power_multiplier - bp_used)
+        avail_bp = max(0.0, spendable_eq * cfg.buying_power_multiplier - bp_used)
         funding_notional = avail_bp if direction == 1 else (avail_bp / cfg.short_collateral_ratio)
     else:
         # Exact #17456 cash + 150% short-collateral accounting.
@@ -1246,19 +1269,21 @@ def _compute_compound_headroom(
             else (available_cash / (cfg.short_collateral_ratio - 1.0) if direction == -1 else available_cash)
         )
 
-    rem_gross = max(0.0, eq * cfg.max_gross_weight - held_gross)
+    rem_gross = max(0.0, spendable_eq * cfg.max_gross_weight - held_gross)
     rem_net = (
-        max(0.0, eq * cfg.max_net_weight - open_net - same_dir_pending)
+        max(0.0, spendable_eq * cfg.max_net_weight - open_net - same_dir_pending)
         if direction == 1
-        else max(0.0, eq * cfg.max_net_weight + open_net - same_dir_pending)
+        else max(0.0, spendable_eq * cfg.max_net_weight + open_net - same_dir_pending)
     )
-    rem_risk = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
+    rem_risk = max(0.0, spendable_eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
 
     dd_bps = (day_peak - eq) / day_peak * BPS_SCALE if day_peak > 0.0 else 0.0
     throttle = max(0.0, 1.0 - dd_bps / cfg.hard_halt_drawdown_bps)
-    trade_risk_budget = min(eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier, rem_risk)
+    trade_risk_budget = min(spendable_eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier, rem_risk)
     max_sym_usd = (
-        cfg.max_symbol_usd_override if cfg.max_symbol_usd_override is not None else eq * cfg.max_position_weight
+        cfg.max_symbol_usd_override
+        if cfg.max_symbol_usd_override is not None
+        else spendable_eq * cfg.max_position_weight
     )
     notional_cap = min(max_sym_usd, rem_gross, rem_net, funding_notional)
     return trade_risk_budget, notional_cap, bp_used, total_short_collat
@@ -1274,17 +1299,23 @@ def _settle_open(
     day_pnl: float,
     last_stop_complete_min: dict[tuple[str, int], float],
     hard_halt_drawdown_bps: float,
-) -> tuple[list[_OpenPos], float, float, float, bool, float]:
+    *,
+    realized_losses: float = 0.0,
+    allow_intraday_profit_reuse: bool = True,
+) -> tuple[list[_OpenPos], float, float, float, bool, float, float]:
     closing = [p for p in open_positions if p.release_minute <= cur_t]
     remaining = [p for p in open_positions if p.release_minute > cur_t]
     for pos in sorted(closing, key=lambda x: x.release_minute):
         trade = pos.trade
         if trade is None:
             continue
+        if trade.net_pnl_usd < 0.0:
+            realized_losses += trade.net_pnl_usd
+        cash_delta = trade.net_pnl_usd if allow_intraday_profit_reuse else min(0.0, trade.net_pnl_usd)
         if trade.direction == 1:
-            cash += trade.notional_usd + trade.net_pnl_usd
+            cash += trade.notional_usd + cash_delta
         else:
-            cash += -trade.notional_usd + trade.net_pnl_usd
+            cash += -trade.notional_usd + cash_delta
         eq += trade.net_pnl_usd
         day_pnl += trade.net_pnl_usd
         if eq > day_peak:
@@ -1293,7 +1324,7 @@ def _settle_open(
             halted = True
         if trade.is_stop:
             last_stop_complete_min[(trade.symbol, trade.direction)] = pos.release_minute
-    return remaining, eq, cash, day_peak, halted, day_pnl
+    return remaining, eq, cash, day_peak, halted, day_pnl, realized_losses
 
 
 _OutcomeCache = dict[
@@ -1360,6 +1391,7 @@ def replay_compound_portfolio(
         eq = cfg.starting_equity_usd
         cash = cfg.starting_equity_usd
         day_peak = cfg.starting_equity_usd
+        realized_losses = 0.0
         halted = False
         day_net = 0.0
         open_positions: list[_OpenPos] = []
@@ -1382,7 +1414,7 @@ def replay_compound_portfolio(
             _sd: str = session_date,
             _last_stop: dict[tuple[str, int], float] = last_stop_complete_min,
         ) -> None:
-            nonlocal open_positions, pending_entries, eq, cash, day_peak, halted, day_net
+            nonlocal open_positions, pending_entries, eq, cash, day_peak, realized_losses, halted, day_net
             nonlocal timed_exit_count, passive_filled_timed_exits, stop_exit_count
             nonlocal fixed_collar_breaches, adaptive_collar_breaches
             while True:
@@ -1390,7 +1422,7 @@ def replay_compound_portfolio(
                 if not due:
                     break
                 next_exec_t = min(pe.entry_minute for pe in due)
-                open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
+                open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
                     float(next_exec_t),
                     open_positions,
                     eq,
@@ -1400,6 +1432,8 @@ def replay_compound_portfolio(
                     day_net,
                     _last_stop,
                     cfg.hard_halt_drawdown_bps,
+                    realized_losses=realized_losses,
+                    allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
                 )
                 batch = [pe for pe in pending_entries if pe.entry_minute == next_exec_t]
                 pending_entries = [pe for pe in pending_entries if pe.entry_minute != next_exec_t]
@@ -1585,7 +1619,7 @@ def replay_compound_portfolio(
             cur_t = decision_times[t_idx]
             t_idx += 1
             _execute_due_pending(cur_t)
-            open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
+            open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
                 cur_t,
                 open_positions,
                 eq,
@@ -1595,6 +1629,8 @@ def replay_compound_portfolio(
                 day_net,
                 last_stop_complete_min,
                 cfg.hard_halt_drawdown_bps,
+                realized_losses=realized_losses,
+                allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
             )
             if halted:
                 skip_counts["DAY_HALTED"] += 1
@@ -1696,6 +1732,7 @@ def replay_compound_portfolio(
                     day_peak,
                     cfg,
                     risk_multiplier=mult,
+                    realized_losses=realized_losses,
                 )
                 if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
                     skip_counts["NO_HEADROOM"] += 1
@@ -1743,7 +1780,7 @@ def replay_compound_portfolio(
                 )
 
         _execute_due_pending(math.inf)
-        open_positions, eq, cash, day_peak, halted, day_net = _settle_open(
+        open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
             math.inf,
             open_positions,
             eq,
@@ -1753,6 +1790,8 @@ def replay_compound_portfolio(
             day_net,
             last_stop_complete_min,
             cfg.hard_halt_drawdown_bps,
+            realized_losses=realized_losses,
+            allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
         )
         for pos in open_positions:
             if pos.trade is not None:
