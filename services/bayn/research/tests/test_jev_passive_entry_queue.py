@@ -1194,3 +1194,145 @@ def test_wait_for_tight_quote_uses_portfolio_stop_floor_on_recovery() -> None:
     )
     assert s_50.filled_orders == 0
     assert s_15.filled_orders == 1
+
+
+def test_wait_for_tight_quote_clamps_decision_reservation_after_concurrent_loss() -> None:
+    eq0 = 100_000.0
+    p_a = _prop("short_gap", symbol="AAPL", direction=-1, entry_px=100.0, stop_px=105.0, target_px=80.0, entry_min=30)
+    p_a = replace(p_a, cluster="C1", prior_bar_volume=100_000.0)
+    p_b = _prop("wait_long", symbol="MSFT", direction=1, entry_px=100.0, stop_px=80.0, target_px=140.0, entry_min=30)
+    p_b = replace(p_b, cluster="C2", prior_bar_volume=100_000.0)
+
+    ev_a = BASE_MS + 1_000  # arr=BASE_MS+5s, obs=BASE_MS+10s
+    ev_b = BASE_MS + 11_000  # arr=BASE_MS+15s, obs=BASE_MS+20s
+    quotes = {
+        ("AAPL", TEST_DATE): {
+            BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.00, 100.02, 10_000, 10_000),
+            BASE_MS + 10_000: _qb(BASE_MS + 10_000, 300.00, 300.02, 10_000, 10_000),
+        },
+        ("MSFT", TEST_DATE): {
+            # Missing arrival quote at BASE_MS+15s forces keep_decision_res=True; recovers at BASE_MS+20s.
+            BASE_MS + 20_000: _qb(BASE_MS + 20_000, 99.98, 100.00, 10_000, 10_000),
+        },
+    }
+    bars = {
+        ("AAPL", TEST_DATE): _bars_from(30, 385, 100.0),
+        ("MSFT", TEST_DATE): _bars_from(30, 385, 100.0),
+    }
+
+    class _TestEnv(PortfolioEnvelopeConfig):
+        def limits(self) -> tuple[float, float, float, float, float, float | None]:
+            return (eq0 * 2.0, eq0 * 2.0, eq0, 5000.0, 2500.0, None)
+
+    env = _TestEnv(
+        starting_equity_usd=eq0,
+        envelope="conservative_v6",
+        use_breadth_flip_exit=False,
+        hard_halt_drawdown_bps=5000.0,
+    )
+    cfg = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B", extra_aggressive_slip_bps=0.0, exit_slip_bps=0.0, wait_for_tight_quote=True
+    )
+    # Order A fills 100 sh short ($15k collateral -> $85k free for B at ev_b) and gaps out at $300.02 (-$20,002 loss).
+    # Order B must clamp from its decision-time 850 sh ($85k) down to remaining cash ($79,998 // $100 = 799 sh).
+    summary = replay_passive_queue_portfolio(
+        "clamp_res",
+        [TEST_DATE],
+        {TEST_DATE: [(ev_a, p_a, 0.02), (ev_b, p_b, 1.0)]},
+        quotes,
+        {},
+        bars,
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        env,
+    )
+    assert summary.filled_shares_total == 100 + 799
+
+
+def test_wait_for_tight_quote_enforces_entry_drift_collar_and_target_guard() -> None:
+    with pytest.raises(ValueError, match="max_entry_drift_bps"):
+        PassiveEntryConfig(mode="IOC_MULTISLICE_12B", max_entry_drift_bps=-1.0)
+
+    cfg_25 = PassiveEntryConfig(
+        mode="IOC_MULTISLICE_12B", extra_aggressive_slip_bps=0.0, wait_for_tight_quote=True, max_entry_drift_bps=25.0
+    )
+    q_drift = {
+        BASE_MS: _qb(BASE_MS, 99.50, 100.50, 1_000, 1_000),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.24, 100.26, 1_000, 1_000),
+    }
+    q_ok = {
+        BASE_MS: _qb(BASE_MS, 99.50, 100.50, 1_000, 1_000),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.18, 100.20, 1_000, 1_000),
+    }
+    q_past_tgt = {
+        BASE_MS: _qb(BASE_MS, 99.50, 100.50, 1_000, 1_000),
+        BASE_MS + 5_000: _qb(BASE_MS + 5_000, 100.48, 100.50, 1_000, 1_000),
+    }
+
+    with pytest.raises(ValueError, match="entry_proxy_usd"):
+        simulate_entry_execution(1, 100, 99.0, BASE_MS, q_drift, {}, cfg_25)
+
+    assert (
+        simulate_entry_execution(1, 100, 99.0, BASE_MS, q_drift, {}, cfg_25, entry_proxy_usd=100.0).filled_shares == 0
+    )
+    assert simulate_entry_execution(1, 100, 99.0, BASE_MS, q_ok, {}, cfg_25, entry_proxy_usd=100.0).filled_shares == 100
+    assert (
+        simulate_entry_execution(
+            1, 100, 99.0, BASE_MS, q_past_tgt, {}, cfg_25, entry_proxy_usd=100.0, target_price_usd=100.40
+        ).filled_shares
+        == 0
+    )
+
+    p = _prop("collar_probe", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=100.40, entry_min=30)
+    bars = {("NVDA", TEST_DATE): _bars_from(30, 385, 100.0)}
+    env = PortfolioEnvelopeConfig(starting_equity_usd=93_005.28, use_breadth_flip_exit=False)
+    for label, qs, expected in (("drift", q_drift, 0), ("ok", q_ok, 1), ("past_tgt", q_past_tgt, 0)):
+        s = replay_passive_queue_portfolio(
+            label,
+            [TEST_DATE],
+            {TEST_DATE: [(BASE_MS - 1_000, p, 1.0)]},
+            {("NVDA", TEST_DATE): qs},
+            {},
+            bars,
+            {TEST_DATE: 390},
+            None,
+            cfg_25,
+            env,
+        )
+        assert s.filled_orders == expected, label
+
+    # Default non-WTQ path enforces max_entry_drift_bps when explicitly configured.
+    cfg_nowtq_10 = PassiveEntryConfig(
+        mode="IOC_1SHOT_TOUCH", extra_aggressive_slip_bps=0.0, wait_for_tight_quote=False, max_entry_drift_bps=10.0
+    )
+    q_arr_drift = {BASE_MS: _qb(BASE_MS, 100.13, 100.15, 1_000, 1_000)}
+    f_nowtq = simulate_entry_execution(1, 100, 99.0, BASE_MS, q_arr_drift, {}, cfg_nowtq_10, entry_proxy_usd=100.0)
+    assert f_nowtq.filled_shares == 0
+    assert f_nowtq.arrival_rejected_reason == "ENTRY_PRICE_OUTSIDE_COLLAR"
+
+
+def test_wait_for_tight_quote_invalidates_on_arrival_bucket_trade_stop_breach() -> None:
+    quotes = {BASE_MS + 5_000: _qb(BASE_MS + 5_000, 99.98, 100.00, 1_000, 1_000)}
+    trades = {BASE_MS: _tb(BASE_MS, 99.80, 100.00, 98.50, 99.50, 500)}
+    cfg = PassiveEntryConfig(mode="IOC_MULTISLICE_12B", extra_aggressive_slip_bps=0.0, wait_for_tight_quote=True)
+
+    fill = simulate_entry_execution(1, 100, 99.0, BASE_MS, quotes, trades, cfg)
+    assert fill.filled_shares == 0
+    assert fill.stop_invalidated_while_waiting is True
+    assert fill.arrival_rejected_reason == "STOP_BREACHED_WAITING_QUOTE"
+
+    p = _prop("arr_trade_stop", symbol="NVDA", entry_px=100.0, stop_px=99.0, target_px=102.0, entry_min=30)
+    s = replay_passive_queue_portfolio(
+        "arr_trade_stop",
+        [TEST_DATE],
+        {TEST_DATE: [(BASE_MS - 1_000, p, 1.0)]},
+        {("NVDA", TEST_DATE): quotes},
+        {("NVDA", TEST_DATE): trades},
+        {("NVDA", TEST_DATE): _bars_from(30, 385, 100.0)},
+        {TEST_DATE: 390},
+        None,
+        cfg,
+        PortfolioEnvelopeConfig(starting_equity_usd=93_005.28, use_breadth_flip_exit=False),
+    )
+    assert s.filled_orders == 0
