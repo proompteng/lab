@@ -861,38 +861,23 @@ def _compute_noise_area_signal(
     return 0
 
 
-def _try_hft_entry(
+def _check_hft_pre_submission_anchor(
     *,
     sym: str,
     side: Literal["LONG", "SHORT"],
     sig_minute: int,
-    signal_close: float,
-    prior_1m_vol: float,
     notional_usd: float,
     sess_date: str,
     open_ms: int,
     q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]],
-    t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]],
-    enforce_short_gate: bool,
-    latency_ms: int = HFT_LATENCY_MS,
-    entry_delay_minutes: int = 0,
-) -> tuple[int, float, float | None, float | None] | str:
-    """Attempt executable 5s quote-crossing entry at decision + entry_delay_minutes + latency_ms."""
-    if latency_ms < HFT_ANCHOR_DELAY_MS:
-        raise ValueError(f"latency_ms must be >= {HFT_ANCHOR_DELAY_MS}, got {latency_ms}")
-    if entry_delay_minutes < 0:
-        raise ValueError(f"entry_delay_minutes must be >= 0, got {entry_delay_minutes}")
+) -> tuple[float, int] | str:
+    """Validate strictly pre-submission anchor quote at decision + HFT_ANCHOR_DELAY_MS."""
     decision_end_ms = open_ms + (sig_minute + 1) * 60_000
     anchor_ms = decision_end_ms + HFT_ANCHOR_DELAY_MS
-    exec_ms = decision_end_ms + entry_delay_minutes * 60_000 + latency_ms
     qp = q_panels.get((sym, sess_date))
-    tp = t_panels.get((sym, sess_date))
     anchor_q = _select_hft_quote(qp, anchor_ms, max_stale_ms=10_000)
-    exec_q = _select_hft_quote(qp, exec_ms, max_stale_ms=15_000)
     if anchor_q is None:
         return "hft-missing-anchor-quote"
-    if exec_q is None:
-        return "hft-missing-exec-quote"
 
     a_bid = anchor_q.last_bid_micros / 1_000_000.0
     a_ask = anchor_q.last_ask_micros / 1_000_000.0
@@ -907,7 +892,39 @@ def _try_hft_entry(
     anchor_px = a_ask if is_long else a_bid
     offset = HFT_ENTRY_LIMIT_OFFSET_BPS / 10_000.0
     limit_px = anchor_px * (1.0 + offset) if is_long else anchor_px * (1.0 - offset)
+    requested = int(notional_usd // limit_px)
+    if requested < 1:
+        return "hft-below-1-share"
+    return (limit_px, requested)
 
+
+def _execute_hft_submitted_order(
+    *,
+    sym: str,
+    side: Literal["LONG", "SHORT"],
+    sig_minute: int,
+    signal_close: float,
+    prior_1m_vol: float,
+    limit_px: float,
+    requested: int,
+    sess_date: str,
+    open_ms: int,
+    q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]],
+    t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]],
+    enforce_short_gate: bool,
+    latency_ms: int = HFT_LATENCY_MS,
+    entry_delay_minutes: int = 0,
+) -> tuple[int, float, float | None, float | None] | str:
+    """Execute an already-submitted HFT order at decision + entry_delay_minutes + latency_ms."""
+    decision_end_ms = open_ms + (sig_minute + 1) * 60_000
+    exec_ms = decision_end_ms + entry_delay_minutes * 60_000 + latency_ms
+    qp = q_panels.get((sym, sess_date))
+    tp = t_panels.get((sym, sess_date))
+    exec_q = _select_hft_quote(qp, exec_ms, max_stale_ms=15_000)
+    if exec_q is None:
+        return "hft-missing-exec-quote"
+
+    is_long = side == "LONG"
     e_bid = exec_q.last_bid_micros / 1_000_000.0
     e_ask = exec_q.last_ask_micros / 1_000_000.0
     e_mid = 0.5 * (e_bid + e_ask)
@@ -922,9 +939,6 @@ def _try_hft_entry(
     disp_depth = exec_q.last_ask_size if is_long else exec_q.last_bid_size
     if disp_depth < 1:
         return "hft-zero-depth"
-    requested = int(notional_usd // limit_px)
-    if requested < 1:
-        return "hft-below-1-share"
 
     if (not is_long) and enforce_short_gate:
         last_t = _select_hft_trade(tp, exec_ms, max_stale_ms=30_000)
@@ -952,6 +966,57 @@ def _try_hft_entry(
 
     shares = min(requested, int(disp_depth))
     return (shares, exec_px, exec_spread_bps, drift_bps)
+
+
+def _try_hft_entry(
+    *,
+    sym: str,
+    side: Literal["LONG", "SHORT"],
+    sig_minute: int,
+    signal_close: float,
+    prior_1m_vol: float,
+    notional_usd: float,
+    sess_date: str,
+    open_ms: int,
+    q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]],
+    t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]],
+    enforce_short_gate: bool,
+    latency_ms: int = HFT_LATENCY_MS,
+    entry_delay_minutes: int = 0,
+) -> tuple[int, float, float | None, float | None] | str:
+    """Attempt executable 5s quote-crossing entry at decision + entry_delay_minutes + latency_ms."""
+    if latency_ms < HFT_ANCHOR_DELAY_MS:
+        raise ValueError(f"latency_ms must be >= {HFT_ANCHOR_DELAY_MS}, got {latency_ms}")
+    if entry_delay_minutes < 0:
+        raise ValueError(f"entry_delay_minutes must be >= 0, got {entry_delay_minutes}")
+    anchor_res = _check_hft_pre_submission_anchor(
+        sym=sym,
+        side=side,
+        sig_minute=sig_minute,
+        notional_usd=notional_usd,
+        sess_date=sess_date,
+        open_ms=open_ms,
+        q_panels=q_panels,
+    )
+    if isinstance(anchor_res, str):
+        return anchor_res
+    limit_px, requested = anchor_res
+    return _execute_hft_submitted_order(
+        sym=sym,
+        side=side,
+        sig_minute=sig_minute,
+        signal_close=signal_close,
+        prior_1m_vol=prior_1m_vol,
+        limit_px=limit_px,
+        requested=requested,
+        sess_date=sess_date,
+        open_ms=open_ms,
+        q_panels=q_panels,
+        t_panels=t_panels,
+        enforce_short_gate=enforce_short_gate,
+        latency_ms=latency_ms,
+        entry_delay_minutes=entry_delay_minutes,
+    )
 
 
 def replay_arm_1m(
@@ -1426,13 +1491,16 @@ def replay_arm_1m(
                     }
 
             # 4. Execute planned orders (next-bar open in 1m mode, or 5s quote crossing in HFT mode).
-            entered_this_decision = 0
+            # In single_order_per_decision mode, consume the submission slot strictly after causal
+            # pre-submission checks and BEFORE reading any future fill bar or execution quote so a
+            # future miss/non-fill can never trigger a hindsight fallback to another leg at minute m.
+            submitted_this_decision = 0
             for o in planned:
                 if isinstance(o, XenonPlannedExitOrder):
                     if o.symbol in open_pos:
                         open_pos[o.symbol]["pending_exit"] = o.tag
                     continue
-                if single_order_per_decision and entered_this_decision >= 1:
+                if single_order_per_decision and submitted_this_decision >= 1:
                     continue
                 if (o.symbol, o.side) in stopped_sides:
                     if is_scored:
@@ -1492,20 +1560,39 @@ def replay_arm_1m(
                             p2_complete = False
                         rejections["delayed-past-exit"] += 1
                         continue
+                    # Pre-submission anchor check uses ONLY anchor_ms quote (no future exec_ms lookahead).
+                    hft_entry_attempts += 1
+                    anchor_res = _check_hft_pre_submission_anchor(
+                        sym=o.symbol,
+                        side=o.side,
+                        sig_minute=m,
+                        notional_usd=o.notional_usd,
+                        sess_date=sess.date,
+                        open_ms=open_ms,
+                        q_panels=q_panels,
+                    )
+                    if isinstance(anchor_res, str):
+                        rejections[anchor_res] += 1
+                        if sleeve_tag == "P2_ROLLING":
+                            p2_complete = False
+                        continue
+                    # Order is now submitted: consume the single-order slot before reading future execution state.
+                    submitted_this_decision += 1
+                    limit_px, requested = anchor_res
                     nb = sess.bars_by_sym.get(o.symbol, {}).get(entry_min)
                     if nb is None or nb.open <= 0:
                         if sleeve_tag == "P2_ROLLING":
                             p2_complete = False
                         rejections["missing-next-open"] += 1
                         continue
-                    hft_entry_attempts += 1
-                    res = _try_hft_entry(
+                    res = _execute_hft_submitted_order(
                         sym=o.symbol,
                         side=o.side,
                         sig_minute=m,
                         signal_close=sig_b.close if sig_b is not None else nb.open,
                         prior_1m_vol=sig_b.volume if sig_b is not None else 0.0,
-                        notional_usd=o.notional_usd,
+                        limit_px=limit_px,
+                        requested=requested,
                         sess_date=sess.date,
                         open_ms=open_ms,
                         q_panels=q_panels,
@@ -1535,6 +1622,8 @@ def replay_arm_1m(
                         if is_scored:
                             rejections["delayed-past-exit"] += 1
                         continue
+                    # Order is now submitted: consume the single-order slot before reading future entry bar.
+                    submitted_this_decision += 1
                     nb = sess.bars_by_sym.get(o.symbol, {}).get(entry_min)
                     if nb is None or nb.open <= 0:
                         if sleeve_tag == "P2_ROLLING":
@@ -1582,7 +1671,6 @@ def replay_arm_1m(
                     active_grace["filled_symbols"].add(o.symbol)
                     if all(fo.symbol in active_grace["filled_symbols"] for fo in active_grace["full_orders"]):
                         active_grace = None
-                entered_this_decision += 1
             if is_scored and len(open_pos) > sess_max_coexist:
                 sess_max_coexist = len(open_pos)
 
@@ -2953,8 +3041,11 @@ def _run_joint_omission_regime(
         joint = [j11[i] - j00[i] for i in paired_idx]
         sum_separate = [omit_roll[k] + omit_w1b[k] for k in range(len(paired_idx))]
         interaction = [joint[k] - sum_separate[k] for k in range(len(paired_idx))]
-        j11_vs_cash = [j11[i] for i in paired_idx]
         j11_vs_qqq = [j11[i] - bh[i] for i in paired_qqq_idx]
+        cell_vs_cash = {
+            cell: _compute_paired_delta_stats([cells[cell].daily_net(bps)[i] for i in paired_idx])
+            for cell in JOINT_OMISSION_CELLS
+        }
 
         paired_by_cost[f"{int(bps)}bp"] = {
             "omitRollingOnly": _compute_paired_delta_stats(omit_roll),
@@ -2964,7 +3055,8 @@ def _run_joint_omission_regime(
             "jointOmission": _compute_paired_delta_stats(joint),
             "sumOfSeparateOmissions": _compute_paired_delta_stats(sum_separate),
             "interaction": _compute_paired_delta_stats(interaction),
-            "j11VsCash": _compute_paired_delta_stats(j11_vs_cash),
+            "cellVsCash": cell_vs_cash,
+            "j11VsCash": cell_vs_cash["J11_OMIT_ROLLING_OMIT_W1B"],
             "j11VsQqqIntraday": _compute_paired_delta_stats(j11_vs_qqq),
         }
 
@@ -3225,14 +3317,7 @@ def _evaluate_survival_for_cadence(
         )
         c_net3_pair_d1 = pair[d1_key]["cells"][cell]["costSurface"]["3bp"]["netUsd"]
         qqq_net3_pair_d1 = pair[d1_key]["controls"]["CTRL_BUY_HOLD_QQQ_INTRADAY"]["costSurface"]["3bp"]["netUsd"]
-        if cell == "J11_OMIT_ROLLING_OMIT_W1B":
-            beats_cash_ci = pair[d1_key]["pairedContrasts"]["3bp"]["j11VsCash"]["ci95LowUsd"] > 0.0
-        else:
-            beats_cash_ci = (
-                c_net3_pair_d1 > 0.0
-                and pair[d1_key]["cells"][cell]["costSurface"]["3bp"]["sharpe"] > 0.0
-                and pair[d1_key]["cells"][cell]["costSurface"]["3bp"]["exTop5Usd"] > 0.0
-            )
+        beats_cash_ci = pair[d1_key]["pairedContrasts"]["3bp"]["cellVsCash"][cell]["ci95LowUsd"] > 0.0
         gates = {
             "zero_incomplete_sessions": zero_inc,
             "beats_j00_dev_delay0_3bp": (
@@ -3275,8 +3360,13 @@ def _evaluate_survival_for_cadence(
         key=lambda c: hft[hft45_key]["cells"][c]["costSurface"]["0bp"]["netUsd"],
     )
     j11_gates = per_policy_gates["J11_OMIT_ROLLING_OMIT_W1B"]
-    if "J11_OMIT_ROLLING_OMIT_W1B" in surviving:
+    best_surviving = (
+        max(surviving, key=lambda c: pair[d1_key]["cells"][c]["costSurface"]["3bp"]["netUsd"]) if surviving else None
+    )
+    if best_surviving == "J11_OMIT_ROLLING_OMIT_W1B":
         verdict = "JOINT_OMISSION_SURVIVES_LATE_COSTED"
+    elif best_surviving is not None:
+        verdict = f"{best_surviving}_SURVIVES_LATE_COSTED"
     elif (
         best_d1 == "J11_OMIT_ROLLING_OMIT_W1B"
         and j11_gates["beats_j00_dev_delay0_3bp"]
@@ -3291,6 +3381,7 @@ def _evaluate_survival_for_cadence(
     return {
         "verdict": verdict,
         "survivingStandalonePolicies": surviving,
+        "bestSurvivingPolicy": best_surviving,
         "bestPolicyAtDelay1m3bp729d": best_d1,
         "bestPolicyAtHft45s0bp": best_hft45,
         "perPolicyGates": per_policy_gates,

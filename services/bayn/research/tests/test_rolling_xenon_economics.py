@@ -7,6 +7,7 @@ import json
 import math
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -634,8 +635,8 @@ def _make_slot_reuse_session() -> list[XenonSessionData]:
         base = 100.0 + si * 5.0
         bmap: dict[int, MinuteBar] = {}
         for m in range(390):
-            # Force strong cross-sectional dispersion at bar 0/1 so F3_W1A enters cleanly (no prev_day => no F1).
-            if m <= 1:
+            # Force strong cross-sectional dispersion through m=14 so F3_W1A fills cleanly without a m=2 cliff.
+            if m <= 14:
                 px = base * (1.0 + (0.015 if si % 2 == 0 else -0.015))
                 hi = px * 1.001
                 lo = px * 0.999
@@ -950,7 +951,12 @@ def test_joint_omission_controls_survival_and_determinism() -> None:
     fake_reg = {
         "cells": {c: fake_bad_cell for c in JOINT_OMISSION_CELLS},
         "controls": {"CTRL_BUY_HOLD_QQQ_INTRADAY": fake_bad_cell},
-        "pairedContrasts": {"3bp": {"j11VsCash": {"ci95LowUsd": -5.0}}},
+        "pairedContrasts": {
+            "3bp": {
+                "cellVsCash": {c: {"ci95LowUsd": -5.0} for c in JOINT_OMISSION_CELLS},
+                "j11VsCash": {"ci95LowUsd": -5.0},
+            }
+        },
     }
     fake_panel = {
         "regimes": {
@@ -1106,3 +1112,223 @@ def test_v59_sequential_grace_three_leg_rolling_overlap_and_anti_chase() -> None
     assert {t.side for t in f3_trades} == {"LONG", "SHORT"}
     assert sorted(t.signal_minute for t in f3_trades) == [1, 2]
     assert all(t.originating_minute == 1 for t in f3_trades)
+
+
+def test_single_order_no_hindsight_fallback_on_future_miss() -> None:
+    """In single_order_per_decision mode, a future miss on leg #1 must NOT fall back to leg #2 at m=45."""
+    ds = "2026-03-03"
+
+    def _build_m45_session(
+        *,
+        drop_m46_sym: str | None = None,
+        gap_stop_m46_sym: str | None = None,
+    ) -> list[XenonSessionData]:
+        bars_by_sym: dict[str, dict[int, MinuteBar]] = {}
+        for si, sym in enumerate(XENON_CANDIDATE_SYMBOLS):
+            base = 100.0 + si * 5.0
+            bmap: dict[int, MinuteBar] = {}
+            for m in range(390):
+                if m == 46 and sym == drop_m46_sym:
+                    continue
+                if m <= 15:
+                    px = base
+                elif m <= 45:
+                    px = base * (1.0 + 0.0002 * (m - 15))
+                elif m == 46 and sym == gap_stop_m46_sym:
+                    # Gap down 5% past 150bp LONG stop at m=46 open -> invalid-bracket.
+                    px = base * 1.006 * 0.95
+                else:
+                    px = base * 1.006
+                bmap[m] = MinuteBar(open=px, high=px * 1.0005, low=px * 0.9995, close=px, volume=50_000.0, vwap=px)
+            bars_by_sym[sym] = bmap
+        return [XenonSessionData(date=ds, total_minutes=390, bars_by_sym=bars_by_sym)]
+
+    base_out = replay_arm_1m(
+        _build_m45_session(),
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=0,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    leg1_sym = next(t.symbol for t in base_out.trades if t.signal_minute == 45)
+
+    # 1. 1m invalid-bracket on leg #1 at m=46 -> NO fallback to leg #2 at m=45.
+    out_brk = replay_arm_1m(
+        _build_m45_session(gap_stop_m46_sym=leg1_sym),
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=0,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    assert out_brk.rejections.get("invalid-bracket", 0) >= 1
+    assert not any(t.signal_minute == 45 for t in out_brk.trades)
+
+    # 2. 1m missing-next-open on leg #1 at m=46 -> NO fallback to leg #2 at m=45.
+    out_miss = replay_arm_1m(
+        _build_m45_session(drop_m46_sym=leg1_sym),
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=0,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    assert out_miss.rejections.get("missing-next-open", 0) >= 1
+    assert not any(t.signal_minute == 45 for t in out_miss.trades)
+
+    # 3. HFT 5s future miss (missed-limit and zero-depth at +20s) after valid tight +2s anchor -> NO fallback at m=45.
+    sess_hft = _build_m45_session()
+    open_ms = _session_open_utc_ms(ds)
+
+    def _build_hft_panels(*, miss_mode: str) -> tuple[dict[Any, Any], dict[Any, Any]]:
+        qp: dict[tuple[str, str], dict[int, HftQuoteBucket5s]] = {}
+        tp: dict[tuple[str, str], dict[int, HftTradeBucket5s]] = {}
+        for sym in XENON_CANDIDATE_SYMBOLS:
+            for sm in range(45, 389):
+                cm = sess_hft[0].bars_by_sym[sym][sm].close
+                dec_ms = open_ms + (sm + 1) * 60_000
+                for off, is_exec in ((2_000, False), (20_000, True)):
+                    b_ms = (((dec_ms + off) - 5_000) // 5_000) * 5_000
+                    bid = cm * 0.9999
+                    ask = cm * 1.0001
+                    asz = 500
+                    if sm == 45 and is_exec and sym == leg1_sym:
+                        if miss_mode == "missed-limit":
+                            # Jump +30bp above the 10bp entry limit collar at +20s.
+                            bid = cm * 1.0029
+                            ask = cm * 1.0031
+                        elif miss_mode == "zero-depth":
+                            asz = 0
+                    qp.setdefault((sym, ds), {})[b_ms] = HftQuoteBucket5s(
+                        symbol=sym,
+                        bucket_start_ms=b_ms,
+                        last_bid_micros=round(bid * 1_000_000),
+                        last_ask_micros=round(ask * 1_000_000),
+                        last_bid_size=500,
+                        last_ask_size=asz,
+                        med_spread_bps=2.0,
+                        cks_ofi_shares=0,
+                        bucket_start_iso="",
+                        first_bid_micros=round(bid * 1_000_000),
+                        first_ask_micros=round(ask * 1_000_000),
+                    )
+                    tp.setdefault((sym, ds), {})[b_ms] = HftTradeBucket5s(
+                        symbol=sym,
+                        bucket_start_ms=b_ms,
+                        open_micros=round(cm * 1_000_000),
+                        high_micros=round(cm * 1.0001 * 1_000_000),
+                        low_micros=round(cm * 0.9999 * 1_000_000),
+                        close_micros=round(cm * 1_000_000),
+                        volume_shares=10_000,
+                        uptick_shares=5_000,
+                        downtick_shares=5_000,
+                        bucket_start_iso="",
+                    )
+        return qp, tp
+
+    for mode, expected_rej in (("missed-limit", "hft-missed-limit"), ("zero-depth", "hft-zero-depth")):
+        qp, tp = _build_hft_panels(miss_mode=mode)
+        out_h = replay_arm_1m(
+            sess_hft,
+            "A2_ROLLING_CURRENT",
+            include_opening=False,
+            single_order_per_decision=True,
+            grace_minutes=0,
+            q_panels=qp,
+            t_panels=tp,
+            equity_usd=CURRENT_EQUITY_USD,
+        )
+        assert out_h.rejections.get(expected_rej, 0) >= 1
+        assert not any(t.signal_minute == 45 for t in out_h.trades)
+
+    # 4. Under grace_minutes=2, a miss on leg #1 at m=45 still cannot fall back at m=45,
+    #    but the next causal tick m=46 retries the remaining basket leg cleanly.
+    qp_ml, tp_ml = _build_hft_panels(miss_mode="missed-limit")
+    out_g = replay_arm_1m(
+        sess_hft,
+        "A2_ROLLING_CURRENT",
+        include_opening=False,
+        single_order_per_decision=True,
+        grace_minutes=GRACE_MINUTES_V59,
+        q_panels=qp_ml,
+        t_panels=tp_ml,
+        equity_usd=CURRENT_EQUITY_USD,
+    )
+    assert out_g.rejections.get("hft-missed-limit", 0) >= 1
+    assert not any(t.signal_minute == 45 for t in out_g.trades)
+    assert any(t.originating_minute == 45 and t.signal_minute == 46 for t in out_g.trades)
+
+
+def test_survival_symmetric_bootstrap_ci_and_non_j11_winner() -> None:
+    """All cells use real bootstrap ci95LowUsd vs cash, and non-J11 winners never report NO_POLICY_SURVIVES."""
+
+    def _mk_cell(net3: float, net5: float = 50.0, net0: float = 150.0) -> dict[str, Any]:
+        return {
+            "incompleteSessionsCount": 0,
+            "costSurface": {
+                "0bp": {"netUsd": net0, "sharpe": 1.2, "exTop5Usd": 80.0},
+                "3bp": {"netUsd": net3, "sharpe": 1.0, "exTop5Usd": 50.0},
+                "5bp": {"netUsd": net5, "sharpe": 0.6, "exTop5Usd": 20.0},
+            },
+        }
+
+    def _mk_panels(*, j10_ci_low: float) -> dict[str, Any]:
+        cells = {
+            "J00_KEEP_ROLLING_KEEP_W1B": _mk_cell(10.0, net5=-10.0),
+            "J01_KEEP_ROLLING_OMIT_W1B": _mk_cell(20.0, net5=-5.0),
+            "J10_OMIT_ROLLING_KEEP_W1B": _mk_cell(200.0, net5=120.0, net0=250.0),
+            "J11_OMIT_ROLLING_OMIT_W1B": _mk_cell(50.0, net5=10.0, net0=90.0),
+        }
+        reg = {
+            "cells": cells,
+            "controls": {"CTRL_BUY_HOLD_QQQ_INTRADAY": _mk_cell(-50.0, net5=-100.0, net0=0.0)},
+            "pairedContrasts": {
+                "3bp": {
+                    "cellVsCash": {
+                        "J00_KEEP_ROLLING_KEEP_W1B": {"ci95LowUsd": -20.0},
+                        "J01_KEEP_ROLLING_OMIT_W1B": {"ci95LowUsd": -10.0},
+                        "J10_OMIT_ROLLING_KEEP_W1B": {"ci95LowUsd": j10_ci_low},
+                        "J11_OMIT_ROLLING_OMIT_W1B": {"ci95LowUsd": -5.0},
+                    },
+                    "j11VsCash": {"ci95LowUsd": -5.0},
+                }
+            },
+        }
+        panel = {
+            "regimes": {
+                "v59_seq_grace_delay_0m": reg,
+                "v59_seq_grace_delay_1m": reg,
+                "v59_seq_grace_hft_20s": reg,
+                "v59_seq_grace_hft_45s": reg,
+                "single_delay_0m": reg,
+                "single_delay_1m": reg,
+                "single_hft_20s": reg,
+                "single_hft_45s": reg,
+            }
+        }
+        return {
+            name: panel
+            for name in (
+                "DEV_SIP_1M_2024_2025",
+                "CHRON_TEST_SIP_1M_2026",
+                "PAIRED_SIP_1M_2024_2026",
+                "CHRON_TEST_IEX_1M_2026",
+                "CHRON_TEST_HFT_5S_2026",
+            )
+        }
+
+    # Case A: J10 has positive net/sharpe/exTop5, but real bootstrap CI lower bound <= 0 -> MUST FAIL gate.
+    surv_a = evaluate_joint_omission_survival(_mk_panels(j10_ci_low=-1.0))
+    assert surv_a["perPolicyGates"]["J10_OMIT_ROLLING_KEEP_W1B"]["beats_cash_729_delay1_3bp_ci_low_gt_0"] is False
+    assert surv_a["survivingStandalonePolicies"] == []
+    assert surv_a["bestSurvivingPolicy"] is None
+    assert surv_a["verdict"] == "NO_POLICY_SURVIVES"
+
+    # Case B: J10 clears bootstrap CI lower bound > 0 -> report J10 as survivor & verdict, never NO_POLICY_SURVIVES.
+    surv_b = evaluate_joint_omission_survival(_mk_panels(j10_ci_low=5.0))
+    assert surv_b["perPolicyGates"]["J10_OMIT_ROLLING_KEEP_W1B"]["beats_cash_729_delay1_3bp_ci_low_gt_0"] is True
+    assert surv_b["survivingStandalonePolicies"] == ["J10_OMIT_ROLLING_KEEP_W1B"]
+    assert surv_b["bestSurvivingPolicy"] == "J10_OMIT_ROLLING_KEEP_W1B"
+    assert surv_b["verdict"] == "J10_OMIT_ROLLING_KEEP_W1B_SURVIVES_LATE_COSTED"
+    assert surv_b["singleOrderControlProxy"]["verdict"] == "J10_OMIT_ROLLING_KEEP_W1B_SURVIVES_LATE_COSTED"
