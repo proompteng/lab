@@ -188,18 +188,18 @@ async fn relay_reader_cannot_send_a_key_or_a_subscription() {
 }
 
 fn ack() -> Value {
-    json!([{"T":"subscription","trades":SYMBOLS,"quotes":SYMBOLS,
-        "lulds":SYMBOLS,"statuses":SYMBOLS,"corrections":SYMBOLS,
-        "cancelErrors":SYMBOLS,"bars":[],"updatedBars":[],"dailyBars":[]}])
+    json!([{"T":"subscription","trades":STREAM_SYMBOLS,"quotes":STREAM_SYMBOLS,
+        "lulds":STREAM_SYMBOLS,"statuses":STREAM_SYMBOLS,"corrections":STREAM_SYMBOLS,
+        "cancelErrors":STREAM_SYMBOLS,"bars":[],"updatedBars":[],"dailyBars":[]}])
 }
 
 #[tokio::test]
 async fn only_data_is_recorded_and_faults_do_not_publish() {
     let session = Session::new("2026-12-28", 16).unwrap();
     let date = calendar(session.open).unwrap().0;
-    let symbols = SYMBOLS.map(String::from);
+    let symbols = STREAM_SYMBOLS.map(String::from);
     let id = session.open + 360 * SECOND + 123;
-    for good in [true, false] {
+    for (good, diagnostic) in [(true, false), (false, false), (true, true), (false, true)] {
         let clock = Cell::new(id);
         let view = Arc::new(Mutex::new(Status::default()));
         let dir = directory("capture");
@@ -212,13 +212,18 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
         let mut wire = IexWire::new(IEX_RELAY_URL, id, session, &symbols, &LOTS).unwrap();
         let (mut client, mut server) = pair().await;
         let sender = async {
-            send(&mut server, ack()).await;
+            send(&mut server, if diagnostic { limited_ack() } else { ack() }).await;
             let time = "2026-12-28T14:36:00.000000007Z";
             let frame = json!([
                 {"T":"s","S":"SPY","t":time,"z":"B","sc":"3","sm":"Resume","rc":"","rm":""},
                 {"T":"q","S":"SPY","t":time,"z":"B","c":["R"],"bx":"V","ax":"V","bp":100,"ap":100.01,"bs":200,"as":100}
             ]);
-            send(&mut server, frame).await;
+            let actual = if diagnostic {
+                json!([{"T":"q","S":"NVDA","t":time,"z":"C","c":["R"],"bx":"V","ax":"V","bp":100,"ap":100.01,"bs":200,"as":100}])
+            } else {
+                frame
+            };
+            send(&mut server, actual).await;
             // WebSocket Ping is answered only after the previous data is processed.
             server.send(Message::Ping(vec![1].into())).await.unwrap();
             assert!(matches!(
@@ -263,7 +268,30 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["frames"], 1);
         assert_eq!(lines[1]["received_ns"], id);
-        assert_eq!(lines[1]["frame"][1]["t"], "2026-12-28T14:36:00.000000007Z");
+        assert_eq!(
+            lines[1]["frame"][usize::from(!diagnostic)]["t"],
+            "2026-12-28T14:36:00.000000007Z"
+        );
+        if diagnostic {
+            assert_eq!(lines[0]["format"], "aranzal-iex-primary-1");
+            assert_eq!(lines[0]["replayable"], false);
+            let status = observer.status().snapshot(id);
+            assert_eq!(status["preflight"], "primary_only");
+            assert_eq!(status["preflight_reason"], "limited_coverage");
+            assert_eq!(status["observed"], 0);
+            for flag in [
+                "subscribed",
+                "capture_ready",
+                "warm",
+                "feed_ready",
+                "trading_enabled",
+                "orders_enabled",
+            ] {
+                assert_eq!(status[flag], false);
+            }
+        } else {
+            assert_eq!(lines[0]["format"], "aranzal-iex-1");
+        }
         fs::remove_file(&files[0]).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -344,7 +372,7 @@ async fn preflight_verifies_exact_roster_then_closes_without_recording() {
             assert_eq!(snapshot["preflight"], "passed");
             assert_eq!(
                 snapshot["ack_counts"],
-                json!({"quotes":16,"trades":16,"statuses":16,"lulds":16,"corrections":16,"cancelErrors":16})
+                json!({"quotes":14,"trades":14,"statuses":14,"lulds":14,"corrections":14,"cancelErrors":14})
             );
         } else {
             assert_eq!(snapshot["preflight"], "failed");
@@ -395,4 +423,49 @@ fn closed_probe_failure_can_recover_on_real_relay_ack() {
     assert_eq!(s.preflight_code, None);
     assert_eq!(s.snapshot(3)["feed_ready"], false);
     assert_eq!(s.snapshot(3)["transport"], "shared_iex");
+}
+
+fn limited_ack() -> Value {
+    json!([{
+        "T":"subscription", "quotes":["TSLA","GOOGL","META","AMZN","AAPL","MSFT","NVDA"],
+        "trades":["NVDA"],"statuses":[],"lulds":[],"corrections":["NVDA"],"cancelErrors":["NVDA"],
+        "bars":["AAPL","AMD","AMZN","AVGO","COHR","CRDO","GOOGL","INTC","IWM","LITE","META",
+                "MRVL","MSFT","MU","NFLX","NVDA","QQQ","SMH","SNDK","SPY","TSLA","WDC"]
+    }])
+}
+
+#[tokio::test]
+async fn restricted_preflight_and_capture_never_report_full_coverage() {
+    let at = 1_798_324_000_000_000_000;
+    let observer = Observer {
+        clock: || at,
+        view: Arc::new(Mutex::new(Status::default())),
+        directory: directory("restricted"),
+        recorder: None,
+    };
+    let (mut client, mut server) = pair().await;
+    observer.status().begin_probe();
+    send(&mut server, limited_ack()).await;
+    observer.probe(&mut client).await.unwrap();
+    let mut state = observer.status();
+    assert_eq!(state.snapshot(at)["preflight"], "primary_only");
+    assert_eq!(state.snapshot(at)["ack_counts"]["quotes"], 7);
+    assert!(!observer.directory.exists());
+    state.phase = "observing";
+    state.last_data = Some(at);
+    state.frames = 1;
+    let live = state.snapshot(at);
+    assert_eq!(live["diagnostic_capture_ready"], true);
+    assert_eq!(live["capture_ready"], false);
+    assert_eq!(live["subscribed"], false);
+    assert_eq!(
+        state.snapshot(at + 16 * SECOND)["diagnostic_capture_ready"],
+        false
+    );
+    state.reset_segment();
+    state
+        .acknowledged(&serde_json::to_vec(&ack()).unwrap(), at + 1)
+        .unwrap();
+    assert_eq!(state.snapshot(at + 1)["preflight"], "passed");
+    assert_eq!(state.snapshot(at + 1)["primary_only"], false);
 }

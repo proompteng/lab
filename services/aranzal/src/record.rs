@@ -43,24 +43,78 @@ impl Recorder {
         connection_id: u64,
         max_bytes: u64,
     ) -> io::Result<Self> {
+        Self::segment::<false>(
+            directory,
+            date,
+            close_hour,
+            symbols,
+            lot_sizes,
+            connection_id,
+            max_bytes,
+        )
+    }
+
+    /// Only accepts the diagnostic subset and cannot produce a replayable recording.
+    pub fn create_primary(
+        directory: &Path,
+        date: &str,
+        close_hour: u32,
+        symbols: &[String],
+        lot_sizes: &[Option<u32>],
+        connection_id: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
+        Self::segment::<true>(
+            directory,
+            date,
+            close_hour,
+            symbols,
+            lot_sizes,
+            connection_id,
+            max_bytes,
+        )
+    }
+
+    fn segment<const PRIMARY: bool>(
+        directory: &Path,
+        date: &str,
+        close_hour: u32,
+        symbols: &[String],
+        lot_sizes: &[Option<u32>],
+        connection_id: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
         let session = Session::new(date, close_hour)?;
-        if date.len() != 10
+        if (PRIMARY && symbols != crate::session::STREAM_SYMBOLS)
+            || date.len() != 10
             || !(10..=64).contains(&symbols.len())
             || symbols.len() != lot_sizes.len()
             || symbols.iter().any(|s| s.len() > 10)
         {
             return Err(io::Error::other("invalid capture metadata"));
         }
-        let source = Source::new(connection_id, session, symbols, lot_sizes);
-        let metadata = serde_json::json!({
-            "format": "aranzal-iex-1",
-            "feed": "iex",
-            "date": date,
-            "close_hour": close_hour,
-            "symbols": symbols,
-            "lot_sizes": lot_sizes,
-            "channels": ["quotes","trades","statuses","lulds","corrections","cancelErrors"]
-        })
+        let mut source = Source::new(connection_id, session, symbols, lot_sizes);
+        source.primary = PRIMARY;
+        let metadata = if PRIMARY {
+            serde_json::json!({
+                "format":"aranzal-iex-primary-1", "feed":"iex", "replayable":false,
+                "date":date,"close_hour":close_hour,"symbols": crate::iex_wire::PRIMARY_QUOTES,
+                "channels": {
+                    "quotes":crate::iex_wire::PRIMARY_QUOTES,
+                    "trades":["NVDA"],"corrections":["NVDA"],"cancelErrors":["NVDA"]
+                }
+            })
+        } else {
+            serde_json::json!({
+                "format": "aranzal-iex-1",
+                "feed": "iex",
+                "date": date,
+                "close_hour": close_hour,
+                "symbols": symbols,
+                "lot_sizes": lot_sizes,
+                "channels": ["quotes","trades","statuses","lulds","corrections","cancelErrors"]
+            })
+        }
         .to_string();
         // Padded decimal count can be replaced without moving any frame, including its LF.
         let header = format!("{PREFIX}{:20},{}\n", 0, &metadata[1..]);
@@ -78,7 +132,8 @@ impl Recorder {
                 remaining = budget(remaining, meta.len())?;
             }
         }
-        let final_path = directory.join(format!("{date}-{connection_id}.iex.jsonl"));
+        let suffix = if PRIMARY { "iex-primary" } else { "iex" };
+        let final_path = directory.join(format!("{date}-{connection_id}.{suffix}.jsonl"));
         let partial = final_path.with_extension("partial");
         if final_path.try_exists()? {
             return Err(io::Error::new(
@@ -113,6 +168,7 @@ impl Recorder {
         self.begin()?;
         if self.frames.checked_add(1) != Some(frame.seq)
             || frame.source.connection != self.source.connection
+            || frame.source.primary != self.source.primary
             || (self.frames == 0 && *frame.source != self.source)
         {
             return Err(io::Error::other("IEX capture discontinuity"));
@@ -451,6 +507,75 @@ mod tests {
                     .unwrap()
                     .starts_with(&format!("{PREFIX}{:20},", 0))
             );
+        }
+    }
+    #[test]
+    fn primary_is_not_replayable_and_cannot_cross_a_recorder_boundary() {
+        use crate::iex_wire::PRIMARY_FIXTURE;
+        use sha2::{Digest, Sha256};
+        let names = crate::session::STREAM_SYMBOLS.map(String::from);
+        let lots = [None; crate::session::STREAM_SYMBOLS.len()];
+        let quote = std::str::from_utf8(DATA)
+            .unwrap()
+            .replace("SPY", "AAPL")
+            .replace(r#""B""#, r#""C""#);
+        let wire = |primary: bool| {
+            let mut w = IexWire::new(
+                IEX_RELAY_URL,
+                1,
+                Session::new(DATE, 16).unwrap(),
+                &names,
+                &lots,
+            )
+            .unwrap();
+            if primary {
+                w.primary_ack(1, T, PRIMARY_FIXTURE).unwrap();
+            } else {
+                let full = json!([{"T":"subscription","quotes":names,"trades":names,"statuses":names,"lulds":names,"corrections":names,"cancelErrors":names}]);
+                assert!(w.push(1, T, full.to_string().as_bytes()).unwrap().is_none());
+            }
+            w
+        };
+        let dir = Temp::new();
+        let mut out =
+            Recorder::create_primary(&dir.0, DATE, 16, &names, &lots, 1, 1 << 20).unwrap();
+        let mut diag = wire(true);
+        out.append(&diag.push(1, T, quote.as_bytes()).unwrap().unwrap())
+            .unwrap();
+        let path = out.finish().unwrap();
+        assert_eq!(path, dir.0.join(format!("{DATE}-1.iex-primary.jsonl")));
+        let data = fs::read(path).unwrap();
+        let head: Value =
+            serde_json::from_slice(data.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(head["format"], "aranzal-iex-primary-1");
+        assert_eq!(head["replayable"], false);
+        assert_eq!(head["channels"]["trades"], json!(["NVDA"]));
+        assert_eq!(
+            head["channels"]["quotes"],
+            json!(crate::iex_wire::PRIMARY_QUOTES)
+        );
+        let hash = format!("{:x}", Sha256::digest(&data));
+        assert!(crate::iex::Capture::new(data.as_slice(), &hash).is_err());
+        for primary in [true, false] {
+            for late in [false, true] {
+                let dir = Temp::new();
+                let create = if primary {
+                    Recorder::create_primary
+                } else {
+                    Recorder::create
+                };
+                let mut out = create(&dir.0, DATE, 16, &names, &lots, 1, 1 << 20).unwrap();
+                let mut wrong = wire(!primary);
+                if late {
+                    let mut right = wire(primary);
+                    out.append(&right.push(1, T, quote.as_bytes()).unwrap().unwrap())
+                        .unwrap();
+                    assert!(wrong.push(1, T, quote.as_bytes()).unwrap().is_some());
+                }
+                let bad = wrong.push(1, T, quote.as_bytes()).unwrap().unwrap();
+                assert!(out.append(&bad).is_err());
+                assert!(out.finish().is_err());
+            }
         }
     }
 }
