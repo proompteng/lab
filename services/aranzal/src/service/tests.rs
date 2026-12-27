@@ -165,42 +165,25 @@ async fn send(ws: &mut Memory, value: Value) {
         .await
         .unwrap();
 }
-async fn request(ws: &mut Memory) -> Value {
-    serde_json::from_slice(&socket::receive(ws).await.unwrap().into_data()).unwrap()
-}
-
 #[tokio::test]
-async fn authentication_order_and_errors_over_duplex() {
-    let credentials = keypair();
-    for ok in [true, false] {
-        let (mut client, mut server) = pair().await;
-        let report = async {
-            send(&mut server, json!([{"T":"success","msg":"connected"}])).await;
-            let auth = request(&mut server).await;
-            assert_eq!(auth["action"], "auth");
-            assert!(auth["key"] == credentials.key && auth["secret"] == credentials.secret);
-            let msg = if ok {
-                json!([{"T":"success","msg":"authenticated"}])
-            } else {
-                json!([{"T":"error","code":402,"msg":"private provider error"}])
-            };
-            send(&mut server, msg).await;
-        };
-        let (r, ()) = tokio::join!(socket::authenticate(&mut client, &credentials), report);
-        assert_eq!(
-            r,
-            if ok {
-                Ok(())
-            } else {
-                Err(Fault::Provider(402))
-            }
+async fn relay_reader_cannot_send_a_key_or_a_subscription() {
+    let (mut client, mut peer) = pair().await;
+    let read = subscription_ack(&mut client);
+    let supply = async {
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                futures_util::StreamExt::next(&mut peer)
+            )
+            .await
+            .is_err()
         );
-    }
-    let (mut client, mut server) = pair().await;
-    send(&mut server, json!([{"T":"success","msg":"authenticated"}])).await;
+        send(&mut peer, ack()).await;
+    };
+    let (reply, ()) = tokio::join!(read, supply);
     assert_eq!(
-        socket::authenticate(&mut client, &credentials).await,
-        Err(Fault::Protocol)
+        serde_json::from_slice::<Value>(&reply.unwrap().into_data()).unwrap(),
+        ack()
     );
 }
 
@@ -226,12 +209,9 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
             directory: dir.clone(),
             recorder: None,
         };
-        let mut wire = IexWire::new(IEX_URL, id, session, &symbols, &LOTS).unwrap();
+        let mut wire = IexWire::new(IEX_RELAY_URL, id, session, &symbols, &LOTS).unwrap();
         let (mut client, mut server) = pair().await;
         let sender = async {
-            let sub = request(&mut server).await;
-            assert_eq!(sub["action"], "subscribe");
-            assert_eq!(sub["quotes"], json!(SYMBOLS));
             send(&mut server, ack()).await;
             let time = "2026-12-28T14:36:00.000000007Z";
             let frame = json!([
@@ -290,23 +270,25 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
 }
 
 #[tokio::test]
-async fn fixed_endpoint_starts_tls_before_any_http_or_auth() {
-    assert_eq!(IEX_URL, "wss://stream.data.alpaca.markets/v2/iex");
+async fn fixed_relay_endpoint_sends_no_provider_credentials() {
+    assert_eq!(
+        IEX_RELAY_URL,
+        "ws://torghut-ws.bayn.svc.cluster.local:8098/iex"
+    );
     let (client, mut peer) = duplex(8192);
-    let dial = tokio_tungstenite::client_async_tls(IEX_URL, client);
+    let dial = tokio_tungstenite::client_async(IEX_RELAY_URL, client);
     let inspect = async move {
-        // All bytes stay in this memory pipe. An untrusted peer never gets an
-        // HTTP upgrade or a credential exchange.
-        let mut head = [0; 5];
-        peer.read_exact(&mut head).await.unwrap();
-        assert_eq!(head[0], 22);
-        let mut hello = vec![0; u16::from_be_bytes([head[3], head[4]]) as usize];
-        peer.read_exact(&mut hello).await.unwrap();
-        let dns = b"stream.data.alpaca.markets";
-        assert!(hello.windows(dns.len()).any(|s| s == dns));
+        let mut request = [0u8; 8192];
+        let n = peer.read(&mut request).await.unwrap();
+        let text = std::str::from_utf8(&request[..n]).unwrap().to_lowercase();
+        assert!(text.starts_with("get /iex http/1.1\r\n"));
+        assert!(text.contains("host: torghut-ws.bayn.svc.cluster.local:8098"));
+        assert!(
+            !text.contains("authorization") && !text.contains("apca") && !text.contains("secret")
+        );
     };
-    let (r, ()) = tokio::join!(dial, inspect);
-    assert!(r.is_err());
+    let (result, ()) = tokio::join!(dial, inspect);
+    assert!(result.is_err());
 }
 
 #[tokio::test]
@@ -336,11 +318,6 @@ async fn preflight_verifies_exact_roster_then_closes_without_recording() {
         };
         let (mut client, mut peer) = pair().await;
         let sender = async {
-            let sub = request(&mut peer).await;
-            assert_eq!(sub["action"], "subscribe");
-            for k in ["trades", "quotes", "statuses", "lulds"] {
-                assert_eq!(sub[k], json!(SYMBOLS));
-            }
             send(&mut peer, reply).await;
             assert!(matches!(
                 futures_util::StreamExt::next(&mut peer).await,
@@ -398,7 +375,24 @@ fn occupied_preopen_stream_reserves_regular_hours_without_more_connections() {
         }
         assert_eq!(at, day.open + 60 * SECOND);
         if first == Fault::Provider(406) {
-            assert_eq!(minutes, [0, 1, 3, 7, 15, 31]);
+            assert_eq!(minutes, [0, 1, 3, 7, 90, 92]);
         }
     }
+}
+
+#[test]
+fn closed_probe_failure_can_recover_on_real_relay_ack() {
+    let mut s = Status::default();
+    s.begin_probe();
+    s.note_preflight(Err(Fault::Connect), 1);
+    assert_eq!(s.preflight_reason, Some("iex_relay_connect_failed"));
+    s.begin_probe();
+    s.acknowledged(&serde_json::to_vec(&ack()).unwrap(), 3)
+        .unwrap();
+    assert_eq!(s.preflight, "passed");
+    assert_eq!(s.preflight_ns, Some(3));
+    assert_eq!(s.preflight_reason, None);
+    assert_eq!(s.preflight_code, None);
+    assert_eq!(s.snapshot(3)["feed_ready"], false);
+    assert_eq!(s.snapshot(3)["transport"], "shared_iex");
 }

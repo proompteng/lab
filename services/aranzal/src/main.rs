@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod export;
 mod service;
 use aranzal::{
     MS, USD,
@@ -59,12 +60,26 @@ fn number<T: std::str::FromStr>(s: &str) -> io::Result<T> {
     s.parse().map_err(|_| io::Error::other("invalid argument"))
 }
 
+fn state_dir() -> std::path::PathBuf {
+    env::var_os("ARANZAL_STATE_DIR")
+        .unwrap_or_else(|| "/var/lib/aranzal".into())
+        .into()
+}
+
 fn main() -> io::Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|x| x == "capture") {
+        return export::run(&args[1..]);
+    }
     if args == ["serve"] {
         return service::serve();
     }
-    let usage = "aranzal serve | iex CAPTURE SHA256 OUT ARM HOLD rules|fitted|grid [MODEL] | replay CAPTURE SHA256 OUT USD DELAY_MS REPORT_MS 1|2 ARM HOLD rules|fitted|grid [MODEL]";
+    if let [command, date, kind] = args.as_slice()
+        && command == "history"
+    {
+        return service::history::run(date, kind);
+    }
+    let usage = "aranzal serve | history YYYY-MM-DD quotes|trades | capture DATE [CONNECTION] | iex CAPTURE SHA256 OUT ARM HOLD rules|fitted|grid [MODEL] | replay CAPTURE SHA256 OUT USD DELAY_MS REPORT_MS 1|2 ARM HOLD rules|fitted|grid [MODEL]";
     let [cmd, input, digest, out, tail @ ..] = args.as_slice() else {
         return Err(io::Error::other(usage));
     };

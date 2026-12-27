@@ -4,12 +4,14 @@ Aranzal is an Alpaca IEX paper research service. The deployed binary observes ma
 
 ```mermaid
 flowchart TB
-    AP["Alpaca Basic / IEX only<br/>SPY and 15 stocks"] --> WS["WebSocket / full JSON arrays<br/>Record receipt time before decoding"]
+    AP["Alpaca Basic / IEX only<br/>One provider connection"] --> F["Existing IEX forwarder<br/>Primary plan first, 28 total symbols"]
+    F --> K["Original subscriptions only<br/>Existing topics"]
+    F --> WS["Private WebSocket / SPY and 15 stocks<br/>Preserve selected events and delivery boundaries"]
     WS --> ACK{"All 6 channels<br/>acknowledged?"}
     ACK -- No --> STOP["Report provider error<br/>No fabricated session"]
     ACK -- Yes --> CHECK["Validate timestamps, venue and sequence"]
     CHECK --> OBS["Rust / single writer in memory<br/>Books, rolling statistics and peers"]
-    CHECK --> FILE["Private volume / 52 GiB limit<br/>Raw frames, 1 s checkpoints"]
+    CHECK --> FILE["Private volume / 52 GiB limit<br/>Filtered arrays, 1 s checkpoints"]
     OBS --> G{"Fresh books, status,<br/>SPY and 8 peers?"}
     G -- No --> WAIT["Keep recording<br/>No eligible decision"]
     G -- Yes --> STATE["64 inputs / 3 candidate signals<br/>Untrained control only"]
@@ -21,9 +23,9 @@ flowchart TB
 
 ## What makes a decision possible
 
-One Rust writer updates the final book, signed prints, rolling history and peer statistics in RAM. It timestamps an entire WebSocket delivery before decoding, processes every event in order, then evaluates each quoting stock at most once. It never executes Python, a database query or a remote model call inside the decision. The recorder streams the original data arrays to a private volume. Its buffered writes and checkpoints can affect subsequent receive latency.
+One Rust writer updates the final book, signed prints, rolling history and peer statistics in RAM. It timestamps an entire WebSocket delivery before decoding, processes every event in order, then evaluates each quoting stock at most once. It never executes Python, a database query or a remote model call inside the decision. The recorder writes each delivered array to a private volume. A single background sync certifies each flushed prefix. The writer waits for an outstanding sync at the next checkpoint and drains it before shutdown. Buffered writes and storage stalls can still add latency.
 
-The [IEX feed](https://docs.alpaca.markets/us/docs/about-market-data-api) covers one exchange. Local quote depth and simulated execution on that venue do not establish the national best price or [Alpaca paper fills](https://docs.alpaca.markets/us/docs/paper-trading). Startup requires exact subscription acknowledgments for quotes, trades, statuses, price bands, corrections and cancellations. Every new connection starts cold. Authentication and controls never enter a capture.
+The [IEX feed](https://docs.alpaca.markets/us/docs/about-market-data-api) covers one exchange. Local quote depth and simulated execution on that venue do not establish the national best price or [Alpaca paper fills](https://docs.alpaca.markets/us/docs/paper-trading). The forwarder authenticates once. The observer checks its real upstream acknowledgment for all 16 symbols on quotes, trades, statuses, price bands, corrections and cancellations. The primary subscription can include additional symbols and bars. The forwarder preserves the bytes and order of selected events within each delivery and suppresses empty arrays. The timestamp in a capture measures arrival at the observer, including forwarding delay. Every new connection starts cold. Authentication and controls never enter a capture.
 
 SPY serves as the benchmark. A stock requires an affirmative trading status, fresh quotes, current SPY, eight eligible peers and enough directional prints. An acknowledgment alone cannot establish trading status. A quiet or incomplete stream can produce zero decisions. Check status coverage before interpreting any counts. The published 2026–2028 calendar includes shortened days. New entries start six minutes after the open and stop five minutes before the close.
 
@@ -52,7 +54,9 @@ flowchart TB
 
 ## Running and checking the service
 
-`aranzal serve` reads the two required Alpaca paper credentials from the namespace-local Secret. It performs one subscription check outside the capture window and opens a fresh stream from 09:00 New York time through the scheduled close. A failed connection never substitutes another feed. [Provider code 406](https://docs.alpaca.markets/us/docs/streaming-market-data) indicates that the stream limit has been reached. Never evict another service to obtain a connection.
+The [Alpaca connection limit](https://docs.alpaca.markets/us/docs/streaming-market-data) applies at the provider. `aranzal serve` connects only to the private WebSocket at `torghut-ws.bayn.svc.cluster.local:8098/iex`. Kubernetes policies restrict access to the observer. The relay receives no key, subscription request or broker command. Aranzal checks for a complete paper configuration at startup. Its own paper credentials are only sent to Alpaca by the separate historical command.
+
+Outside the recording window a transport failure triggers a private probe once a minute until acknowledgment. The observer joins at 07:59 New York time to capture any early status changes. It still requires an explicit, current grant before using a symbol. There is no guarantee that the provider sends one. A disconnected client starts a new segment with empty state. Regular sessions follow the exchange calendar and early closes.
 
 | HTTP endpoint | What it establishes |
 | --- | --- |
@@ -60,9 +64,16 @@ flowchart TB
 | `/readyz` | Credentials are configured and there is no terminal service fault |
 | `/status` | Revision, subscription preflight, provider error, live frames, status grants, observation counts, model and order flags |
 
-Check `preflight` and `preflight_provider_code` even when readiness passes. During a session also check `subscribed`, `capture_ready`, `warm`, and the last frame and observation times. The observer always reports `model_loaded=false` and `orders_enabled=false`.
+Check `transport=shared_iex`, `preflight=passed` and the upstream `ack_counts` even when readiness passes. `authenticated=false` means this observer does not authenticate to the provider itself. During a session also check `subscribed`, `capture_ready`, `warm`, and the last frame and observation times. The observer always reports `model_loaded=false` and `orders_enabled=false`.
 
 One writer owns the capture directory at `/var/lib/aranzal/captures`. The limit is 52 GiB of files on a 64 GiB volume. A failed recording stays partial. Retain private segments with digests before any authorized cleanup. Never join across a disconnect. The regular session coverage check requires a first receipt by the open, a last receipt in the final second and no gap of 90 seconds or more. This checks received data only. An upstream omission can remain undetectable.
+
+## Research inputs
+
+Invoke these read-only modes directly with the installed binary and an authorized operator session. Use separate private files for binary stdout and the JSON receipt on stderr. Do not allocate a terminal. Require a successful exit, exact byte count and matching SHA-256 before publishing any output.
+
+- `aranzal capture YYYY-MM-DD` lists sealed connection IDs after the close. `aranzal capture YYYY-MM-DD CONNECTION` streams the selected file. A sealed segment can still be incomplete. Use the native replay coverage check before treating it as a full day.
+- `aranzal history YYYY-MM-DD quotes` and `aranzal history YYYY-MM-DD trades` fetch past regular sessions from the Alpaca IEX historical API. Run one at a time outside recording hours. Each returns gzip-compressed JSONL pages with per-symbol ordering. Check the decompressed digest, roster, dates and counts as well. The download has no venue status stream, original delivery boundaries or observer receipt times. Use it for exploratory studies only. It cannot substitute for a complete capture in training.
 
 ## Offline verification
 
