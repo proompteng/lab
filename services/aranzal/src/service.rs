@@ -9,10 +9,10 @@ mod tests;
 use aranzal::{
     Kind, SECOND,
     iex::FrameEngine,
-    iex_wire::{IEX_RELAY_URL, IexWire, WireError, subscribed},
+    iex_wire::{IEX_RELAY_URL, IexWire, WireError, primary_only, subscribed},
     model::{Arm, Gate},
     record::Recorder,
-    session::{SYMBOLS, Session, regular},
+    session::{STREAM_SYMBOLS, Session, regular},
 };
 use chrono::{DateTime, NaiveDate, Timelike};
 use chrono_tz::America::New_York;
@@ -36,7 +36,7 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const CAPTURE_BYTES: u64 = 52 << 30;
-const LOTS: [Option<u32>; SYMBOLS.len()] = [None; SYMBOLS.len()];
+const LOTS: [Option<u32>; STREAM_SYMBOLS.len()] = [None; STREAM_SYMBOLS.len()];
 const MAX_ATTEMPTS: u8 = 6;
 // Join just before 08:00 Eastern to record premarket status changes if
 // Alpaca forwards them. No grant is inferred just because the feed is quiet.
@@ -168,6 +168,7 @@ struct Status {
     preflight_reason: Option<&'static str>,
     preflight_code: Option<u16>,
     ack_counts: Value,
+    primary_only: bool,
     ack_ns: Option<u64>,
     day: String,
     session: Option<Session>,
@@ -221,14 +222,17 @@ impl Status {
             let entries = ack[field].as_array().ok_or(Fault::Subscription)?;
             counts.insert(field.to_string(), Value::from(entries.len()));
         }
+        self.primary_only = primary_only(raw);
         self.ack_counts = Value::Object(counts);
         self.ack_ns = Some(now);
-        if self.preflight == "failed" {
-            self.preflight = "pending";
-            self.preflight_reason = None;
-            self.preflight_code = None;
-        }
-        self.note_preflight(Ok(()), now);
+        self.preflight_ns = Some(now);
+        self.preflight_code = None;
+        self.preflight = if self.primary_only {
+            "primary_only"
+        } else {
+            "passed"
+        };
+        self.preflight_reason = self.primary_only.then_some("limited_coverage");
         Ok(())
     }
     fn reset_segment(&mut self) {
@@ -240,13 +244,14 @@ impl Status {
         self.stats = Value::Null;
     }
     fn snapshot(&self, now: u64) -> Value {
-        let live = self.phase == "observing";
+        let live = self.phase == "observing" && !self.primary_only;
         let recent = |at: Option<u64>| {
-            live && at
-                .and_then(|ts| now.checked_sub(ts))
-                .is_some_and(|age| age <= 15 * SECOND)
+            self.phase == "observing"
+                && at
+                    .and_then(|ts| now.checked_sub(ts))
+                    .is_some_and(|age| age <= 15 * SECOND)
         };
-        let feed_ready = recent(self.last_data);
+        let feed_ready = live && recent(self.last_data);
         let stats = &self.stats;
         let spy_confirmed = live && stats["spy_trading_confirmed"] == true;
         let confirmed = if live {
@@ -260,7 +265,8 @@ impl Status {
             "ready":self.ready(), "phase":self.phase, "reason":self.reason,
             "credentials_configured":self.configured, "feed":"iex","coverage":"single_venue",
             "transport":"shared_iex", "authenticated":false, "relay_connected":matches!(self.phase,"subscribing"|"subscribed"|"observing"),
-            "subscribed":matches!(self.phase,"subscribed"|"observing"),
+            "subscribed":!self.primary_only && matches!(self.phase,"subscribed"|"observing"),
+            "primary_only":self.primary_only,
             "feed_ready":feed_ready, "capture_ready":feed_ready && self.frames>0,
             "spy_trading_confirmed":spy_confirmed, "trading_confirmed":confirmed,
             "warm":feed_ready && recent(self.last_quote) && recent(self.last_observation) && spy_confirmed && confirmed>=10,
@@ -269,13 +275,15 @@ impl Status {
             "session_date":self.day, "session_open_ns":self.session.map(|s|s.open),
             "session_close_ns":self.session.map(|s|s.close),
             "connection_ns":self.connection, "late_start":self.connection.zip(self.session).is_some_and(|(t,s)|t>=s.open),
-            "symbols":SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
+            "symbols":STREAM_SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
             "last_frame_ns":self.last_data, "last_quote_ns":self.last_quote,
             "last_observation_ns":self.last_observation, "capture_limit_bytes":CAPTURE_BYTES,
             "sealed_segments":self.sealed, "partial_segments":self.partial,
             "messages":stats["messages"].as_u64().unwrap_or(0), "observed":stats["observed"].as_u64().unwrap_or(0),
             "eligible":stats["eligible"].as_u64().unwrap_or(0),
         });
+        status["diagnostic_capture_ready"] =
+            (self.primary_only && self.frames > 0 && recent(self.last_data)).into();
         status["preflight"] = self.preflight.into();
         status["preflight_ns"] = self.preflight_ns.into();
         status["preflight_reason"] = self.preflight_reason.into();
@@ -350,7 +358,7 @@ impl<C: Fn() -> u64> Observer<C> {
                 }
             }
             let current = session.filter(|s| in_window(*s, now));
-            if current.is_none() && self.status().preflight != "passed" {
+            if current.is_none() && !matches!(self.status().preflight, "passed" | "primary_only") {
                 self.status().begin_probe();
                 let result = match socket::connect().await {
                     Ok(mut ws) => self.probe(&mut ws).await,
@@ -427,12 +435,12 @@ impl<C: Fn() -> u64> Observer<C> {
         &self,
         ws: &mut WebSocketStream<S>,
     ) -> Result<(), Fault> {
-        let names = SYMBOLS.map(String::from);
+        let names = STREAM_SYMBOLS.map(String::from);
         let result = async {
             let response = subscription_ack(ws).await?;
             let at = (self.clock)();
             let raw = response.into_data();
-            if !subscribed(&raw, &names) {
+            if !subscribed(&raw, &names) && !primary_only(&raw) {
                 return Err(socket::reported(&raw, Fault::Subscription));
             }
             self.status().acknowledged(&raw, at)
@@ -456,7 +464,7 @@ impl<C: Fn() -> u64> Observer<C> {
             s.phase = "subscribing";
             s.connection = Some(connection);
         }
-        let symbols = SYMBOLS.map(String::from);
+        let symbols = STREAM_SYMBOLS.map(String::from);
         let mut wire = IexWire::new(IEX_RELAY_URL, connection, session, &symbols, &LOTS)?;
         let result = self
             .stream(&mut ws, &mut wire, connection, date, session, &symbols)
@@ -483,7 +491,10 @@ impl<C: Fn() -> u64> Observer<C> {
             return Ok(());
         }
         let bytes = raw.into_data();
-        if wire
+        let diagnostic = primary_only(&bytes);
+        if diagnostic {
+            wire.primary_ack(connection, ack, &bytes)?;
+        } else if wire
             .push(connection, ack, &bytes)
             .map_err(|e| socket::reported(&bytes, e.into()))?
             .is_some()
@@ -492,9 +503,17 @@ impl<C: Fn() -> u64> Observer<C> {
         }
         self.status().acknowledged(&bytes, ack)?;
         self.status().phase = "subscribed";
-        let gate = Gate::load("rules", &[], session, 120).map_err(|_| Fault::Engine)?;
-        let mut engine = FrameEngine::new(session, symbols.len(), gate, Arm::Union)
-            .map_err(|_| Fault::Engine)?;
+        // Partial coverage is an isolated recorder. It never constructs a decision engine.
+        let mut engine = if diagnostic {
+            None
+        } else {
+            let gate = Gate::load("rules", &[], session, 120).map_err(|_| Fault::Engine)?;
+            Some(
+                FrameEngine::new(session, symbols.len(), gate, Arm::Union)
+                    .map_err(|_| Fault::Engine)?,
+            )
+        };
+        let mut messages = 0_u64;
         let mut watchdog = interval(Duration::from_secs(1));
         watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last = Instant::now();
@@ -554,7 +573,9 @@ impl<C: Fn() -> u64> Observer<C> {
                 {
                     pending = Some(Checkpoint {
                         task: record.start_checkpoint().map_err(Fault::storage)?,
-                        stats: engine.stats(),
+                        stats: engine
+                            .as_ref()
+                            .map_or_else(|| json!({"messages":messages}), |e| e.stats()),
                         frames,
                         last_data,
                         last_quote,
@@ -572,8 +593,13 @@ impl<C: Fn() -> u64> Observer<C> {
                 let hour = DateTime::from_timestamp_nanos(session.close as i64)
                     .with_timezone(&New_York)
                     .hour();
+                let create = if diagnostic {
+                    Recorder::create_primary
+                } else {
+                    Recorder::create
+                };
                 self.recorder = Some(
-                    Recorder::create(
+                    create(
                         &self.directory,
                         &date.to_string(),
                         hour,
@@ -590,12 +616,16 @@ impl<C: Fn() -> u64> Observer<C> {
                 .ok_or(Fault::Storage)?
                 .append(&frame)
                 .map_err(Fault::storage)?;
-            let observed = engine.observed();
-            engine
-                .push(frame.seq, at, frame.events)
-                .map_err(|_| Fault::Engine)?;
-            if engine.observed() > observed {
-                last_observation = Some(at);
+            if let Some(engine) = &mut engine {
+                let observed = engine.observed();
+                engine
+                    .push(frame.seq, at, frame.events)
+                    .map_err(|_| Fault::Engine)?;
+                if engine.observed() > observed {
+                    last_observation = Some(at);
+                }
+            } else {
+                messages += frame.events.len() as u64;
             }
             last = Instant::now();
             frames = frame.seq;

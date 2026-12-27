@@ -4,11 +4,12 @@ Aranzal is an Alpaca IEX paper research service. The deployed binary observes ma
 
 ```mermaid
 flowchart TB
-    AP["Alpaca Basic / IEX only<br/>One provider connection"] --> F["Existing IEX forwarder<br/>Primary plan first, 28 total symbols"]
+    AP["Alpaca Basic / IEX only<br/>One provider connection"] --> F["Existing IEX forwarder<br/>Primary plan first, 26 total symbols"]
     F --> K["Original subscriptions only<br/>Existing topics"]
-    F --> WS["Private WebSocket / SPY and 15 stocks<br/>Preserve selected events and delivery boundaries"]
+    F --> WS["Private WebSocket / SPY and 13 stocks<br/>Preserve selected events and delivery boundaries"]
     WS --> ACK{"All 6 channels<br/>acknowledged?"}
-    ACK -- No --> STOP["Report provider error<br/>No fabricated session"]
+    ACK -- "Original plan and explicit 405" --> LIMITED["Separate diagnostic recorder<br/>Six quotes and NVDA prints only"]
+    ACK -- "Unverified" --> STOP["Stop segment"]
     ACK -- Yes --> CHECK["Validate timestamps, venue and sequence"]
     CHECK --> OBS["Rust / single writer in memory<br/>Books, rolling statistics and peers"]
     CHECK --> FILE["Private volume / 52 GiB limit<br/>Filtered arrays, 1 s checkpoints"]
@@ -25,7 +26,11 @@ flowchart TB
 
 One Rust writer updates the final book, signed prints, rolling history and peer statistics in RAM. It timestamps an entire WebSocket delivery before decoding, processes every event in order, then evaluates each quoting stock at most once. It never executes Python, a database query or a remote model call inside the decision. The recorder writes each delivered array to a private volume. A single background sync certifies each flushed prefix. The writer waits for an outstanding sync at the next checkpoint and drains it before shutdown. Buffered writes and storage stalls can still add latency.
 
-The [IEX feed](https://docs.alpaca.markets/us/docs/about-market-data-api) covers one exchange. Local quote depth and simulated execution on that venue do not establish the national best price or [Alpaca paper fills](https://docs.alpaca.markets/us/docs/paper-trading). The forwarder authenticates once. The observer checks its real upstream acknowledgment for all 16 symbols on quotes, trades, statuses, price bands, corrections and cancellations. The primary subscription can include additional symbols and bars. The forwarder preserves the bytes and order of selected events within each delivery and suppresses empty arrays. The timestamp in a capture measures arrival at the observer, including forwarding delay. Every new connection starts cold. Authentication and controls never enter a capture.
+The [IEX feed](https://docs.alpaca.markets/us/docs/about-market-data-api) covers one exchange. Local quote depth and simulated execution on that venue do not establish the national best price or [Alpaca paper fills](https://docs.alpaca.markets/us/docs/paper-trading). The forwarder authenticates once. The observer checks its real upstream acknowledgment for all 14 streaming symbols on quotes, trades, statuses, price bands, corrections and cancellations. The primary subscription can include additional symbols and bars. The forwarder preserves the bytes and order of selected events within each delivery and suppresses empty arrays. The timestamp in a capture measures arrival at the observer, including forwarding delay. Every new connection starts cold. Authentication and controls never enter a capture.
+
+The combined request covers 15 quote symbols and 14 trade symbols, including the primary TSLA quote. WMT and XOM remain historical controls only. The forwarder caps the union of names and the total of quote and trade channels independently. It requests the complete stream once, after the original acknowledgment. The provider decides coverage.
+
+If the supplement receives [error 405](https://docs.alpaca.markets/us/docs/streaming-market-data), the original subscriptions remain in effect. With the exact original acknowledgment, the relay can still deliver AAPL, AMZN, GOOGL, META, MSFT and NVDA quotes plus NVDA trades, corrections and cancellations. The observer reports `preflight=primary_only`, leaves the decision engine uninitialized, and stores a separate non-replayable diagnostic format. The upstream acknowledgment counts include TSLA, which the relay excludes from the downstream data. The `diagnostic_capture_ready` field measures this restricted recording. Subscription, full capture, feed and model readiness remain false.
 
 SPY serves as the benchmark. A stock requires an affirmative trading status, fresh quotes, current SPY, eight eligible peers and enough directional prints. An acknowledgment alone cannot establish trading status. A quiet or incomplete stream can produce zero decisions. Check status coverage before interpreting any counts. The published 2026–2028 calendar includes shortened days. New entries start six minutes after the open and stop five minutes before the close.
 
