@@ -113,6 +113,7 @@ test('queued revisions require the platform suites', () => {
         LANDING_RESULT: 'success',
         LANDING_EXPECTED: 'success',
         AGENTS_RESULT: 'success',
+        ARANZAL_RESULT: 'success',
         BAYN_RESULT: 'success',
         OFZ_RESULT: ofz,
         RELAY_RESULT: relay,

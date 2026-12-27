@@ -212,6 +212,15 @@ targets:
       - .github/ci/**
       - .github/actionlint.yaml
 
+  aranzal:
+    kind: delegated
+    workflow: aranzal-ci
+    paths:
+      - services/aranzal/**
+      - argocd/applications/aranzal/**
+      - .github/workflows/aranzal-ci.yml
+      - .github/scripts/aranzal-tests.lock
+
   codex:
     kind: delegated
     workflow: codex-ci
