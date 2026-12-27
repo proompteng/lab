@@ -152,7 +152,7 @@ spec:
                   ;;
                 aranzal|atuin|buzz|codex-devbox|froussard|glitchtip|jangar|keycloak|observability|ofz|opencode|openresearch|paperless|pelican|proompteng|restate|rook-ceph|saigak|temporal|traefik)
                   case "$namespace" in
-                  aranzal) expected_reviewed_policy_hash=4b43c3027aa855ccb636cae0ff85d7e2d5bae7dc1d6cde17e4ec408298cea6b9 ;;
+                  aranzal) expected_reviewed_policy_hash=d70bbd64b984d2f31af087100d57ab81d4a3b0304cccf9c821bca3aee5687918 ;;
                   atuin) expected_reviewed_policy_hash=45c179a388e5df90276a400081c46a7e6004e71d49961ff08e6bfee2c84bcd30 ;;
                   buzz) expected_reviewed_policy_hash=b098bf1bdd297ba7bc4cf5aed0f98807163e3de3ed9c2385d3beff73448bc7bd ;;
                   codex-devbox) expected_reviewed_policy_hash=cbed530fd151e4753b5d2f72a7aa29b167d2c61f40c605f9a8b8623995d842ef ;;

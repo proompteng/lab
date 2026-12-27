@@ -14,6 +14,44 @@ const access = [
 ]
 
 describe('Kargo release smoke verification', () => {
+  it('restricts the IEX relay to the Aranzal observer and preserves the existing probe ports', () => {
+    const ws = (file: string) => read(`argocd/applications/torghut/ws/${file}.yaml`)
+    const iex = ws('deployment')[0]!.spec.template.spec.containers[0]
+    const service = ws('service')[0]!.spec
+    const observer = { 'app.kubernetes.io/name': 'aranzal' }
+    const upstream = { app: 'torghut-ws' }
+    const peer = (namespace: string, matchLabels: Record<string, string>) => ({
+      namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } },
+      podSelector: { matchLabels },
+    })
+    const ports = [{ port: 8098, protocol: 'TCP' }]
+    const relay = { name: 'ARANZAL_IEX_RELAY', value: 'true' }
+    expect(iex.env).toContainEqual(relay)
+    expect(ws('sip-deployment')[0]!.spec.template.spec.containers[0].env).not.toContainEqual(relay)
+    expect(iex.ports).toContainEqual({ name: 'iex-relay', containerPort: 8098 })
+    expect(service.type ?? 'ClusterIP').toBe('ClusterIP')
+    expect(service.selector).toEqual(upstream)
+    expect(service.ports).toContainEqual({ name: 'iex-relay', port: 8098, targetPort: 'iex-relay' })
+    const ingress = ws('networkpolicy').find((policy) => policy.metadata.name === 'torghut-ws-iex-relay')!
+    expect(ingress.metadata.namespace).toBe('bayn')
+    expect(ingress.spec).toEqual({
+      podSelector: { matchLabels: upstream },
+      policyTypes: ['Ingress'],
+      ingress: [
+        {
+          ports: [
+            { port: 8080, protocol: 'TCP' },
+            { port: 9090, protocol: 'TCP' },
+          ],
+        },
+        { from: [peer('aranzal', observer)], ports },
+      ],
+    })
+    const egress = read('argocd/applications/aranzal/egress.yaml')[0]!.spec
+    expect(egress.podSelector).toEqual({ matchLabels: observer })
+    expect(egress.egress).toContainEqual({ to: [peer('bayn', upstream)], ports })
+  })
+
   it('checks the single Aranzal capture writer and its paper-only Secret', () => {
     const app = (name: string) => read(`argocd/applications/aranzal/${name}.yaml`)[0]!
     const deployment = app('deployment').spec
