@@ -129,7 +129,7 @@ const decodeAndVerifyPngBase64 = (
   return Result.succeed({ pngHash, assetKey: `${V59_XENON_CHART_ASSET_PREFIX}${pngHash}` })
 }
 
-const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record<string, V59XenonQuestion> => {
+const buildV59QuestionsUncached = (side: XenonDirection, reverseChoice: boolean): Record<string, V59XenonQuestion> => {
   const chartRef = '`chart`'
   const candRef = '`candidate`'
   const dirPhrase = side === 'LONG' ? 'upward long' : 'downward short'
@@ -366,6 +366,29 @@ const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record
   }
 }
 
+const memoizedV59Questions = new Map<string, Record<string, V59XenonQuestion>>()
+const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record<string, V59XenonQuestion> => {
+  const key = `${side}:${reverseChoice ? 'r' : 'f'}`
+  const existing = memoizedV59Questions.get(key)
+  if (existing !== undefined) return existing
+  const built = buildV59QuestionsUncached(side, reverseChoice)
+  const issues: SingleStageJaggednessLintIssue[] = []
+  lintSingleStageQuestions(
+    built,
+    {
+      maxQuestions: 32,
+      boxForbiddenDetail: 'v59 forbids Box questions',
+      choiceCompanionNouls: V59_CHOICE_COMPANION_NOULS,
+    },
+    issues,
+  )
+  if (issues.length > 0) {
+    throw new Error(`Static v59 question template failed jaggedness lint: ${issues.map((i) => i.code).join(', ')}`)
+  }
+  memoizedV59Questions.set(key, built)
+  return built
+}
+
 /**
  * Full TypeScript port of `lint_v59_xenon_jev_request` enforcing all `SINGLE_STAGE_JAGGEDNESS_RULES`,
  * zero `box` questions, verified `bayn_chart_image_<sha256>` asset binding, and companion
@@ -499,6 +522,7 @@ const finalizeV59Request = (
   rawRequest: unknown,
   assetKey: string,
   pngHash: string,
+  options?: { readonly includeWireOrder?: boolean },
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
     const decoded = yield* Schema.decodeUnknownResult(
@@ -518,21 +542,90 @@ const finalizeV59Request = (
     }
 
     const prepared = yield* prepareJevRequest(decoded)
-
+    const includeWireOrder = options?.includeWireOrder !== false
     // Preserve Choice option insertion order in wireBody so forward vs reversed probes never collide.
-    const wireBody = JSON.stringify(decoded)
-    const wireOrderHash = yield* canonicalHashV1Result({ wireBody }).pipe(
-      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
-    )
+    const wireBody = includeWireOrder ? JSON.stringify(decoded) : ''
+    const wireOrderHash = includeWireOrder
+      ? yield* canonicalHashV1Result({ wireBody }).pipe(
+          Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
+        )
+      : ''
 
     return {
-      request: decoded,
+      request: prepared.request as V59XenonJevRequest,
       requestHash: prepared.requestHash,
       canonicalHash: prepared.requestHash,
       policyHash: v59XenonJevPolicyHash,
       wireBody,
       wireOrderHash,
       questionCount: Object.keys(decoded.questions).length,
+      assetKey,
+      pngHash,
+    }
+  })
+
+/**
+ * Compact internal builder for the runtime candidate path (`v59-xenon-candidate-request.ts`).
+ * Skips redundant PNG re-decoding, static question template re-linting, and unused `wireBody` hashing,
+ * while still enforcing schema, state jaggedness lint, `state.chart` binding, and `prepareJevRequest`.
+ */
+export const buildV59XenonJevRequestCompact = (input: {
+  readonly features: XenonFeatureInputs
+  readonly pngBase64: string
+  readonly pngHash?: string
+}): Result.Result<
+  {
+    readonly request: V59XenonJevRequest
+    readonly requestHash: string
+    readonly assetKey: string
+    readonly pngHash: string
+  },
+  JevContractError
+> =>
+  Result.gen(function* () {
+    const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
+    const state = yield* buildXenonCandidateState(input.features, assetKey)
+    const stateIssues: SingleStageJaggednessLintIssue[] = []
+    const stateStrings = new Set<string>()
+    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
+    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `v59 Xenon Jev state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+        }),
+      )
+    }
+    checkSingleStageStateValue(state, '$.state', stateIssues, stateStrings, {
+      path: '$.state.chart',
+      value: assetKey,
+    })
+    if (state.chart !== assetKey) {
+      stateIssues.push({ code: 'assets', path: '$.state.chart', detail: 'Asset key must match state.chart' })
+    }
+    if (stateIssues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `v59 Xenon Jev request failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
+    }
+    const questions = buildV59Questions(input.features.side, false)
+    const rawRequest = {
+      model: V59_XENON_JEV_MODEL,
+      state,
+      questions,
+      assets: {
+        [assetKey]: {
+          type: 'image' as const,
+          format: 'png' as const,
+          data_base64: input.pngBase64,
+        },
+      },
+    }
+    const prepared = yield* prepareJevRequest(rawRequest)
+    return {
+      request: prepared.request as V59XenonJevRequest,
+      requestHash: prepared.requestHash,
       assetKey,
       pngHash,
     }

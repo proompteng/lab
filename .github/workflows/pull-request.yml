@@ -632,6 +632,12 @@ jobs:
     if: github.event_name == 'pull_request' && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.pr_affected || '{}').ofz == true
     uses: ./.github/workflows/ofz.yaml
 
+  aranzal:
+    name: Aranzal CI
+    needs: plan
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.delegated), 'aranzal-ci') }}
+    uses: ./.github/workflows/aranzal-ci.yml
+
   bayn:
     name: Bayn CI
     if: github.event_name == 'merge_group'
@@ -704,6 +710,7 @@ jobs:
       - oirat
       - signal-publisher
       - ofz-pr
+      - aranzal
       - bayn
       - ofz
       - relay
@@ -724,6 +731,7 @@ jobs:
           LANDING_RESULT: ${{ needs.landing.result }}
           LANDING_EXPECTED: ${{ (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.targets || '[]'), 'landing')) && 'success' || 'skipped' }}
           AGENTS_RESULT: ${{ github.event_name == 'merge_group' && needs.agents-full.result || needs.agents.result }}
+          ARANZAL_RESULT: ${{ needs.aranzal.result }}
           BAYN_RESULT: ${{ needs.bayn.result }}
           OFZ_RESULT: ${{ needs.ofz.result }}
           RELAY_RESULT: ${{ needs.relay.result }}
@@ -757,6 +765,7 @@ jobs:
             exit 1
           }
           require_delegated agents-ci "${AGENTS_RESULT}"
+          require_delegated aranzal-ci "${ARANZAL_RESULT}"
           require_delegated torghut-ci "${TORGHUT_RESULT}"
           if [[ "${FULL_VALIDATION}" == true && "${BAYN_RESULT}" != success ]]; then
             echo "Bayn validation failed: bayn=${BAYN_RESULT}" >&2

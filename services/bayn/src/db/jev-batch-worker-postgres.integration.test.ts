@@ -9,7 +9,7 @@ import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '.
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
 import { JevCandidatePlanStatus } from '../jev/batch'
-import { JevBatchStore, retainedJevBatchPreparation } from '../jev/batch-evaluation'
+import { JevBatchStore, evaluateAdmittedJevBatch, retainedJevBatchPreparation } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { executeJevInferenceWork, JevInferenceWorkStore } from '../jev/inference-work'
@@ -351,6 +351,71 @@ describeJevBatchPostgres((postgres) => {
             }).pipe(Effect.andThen(entryProviderFixture(successful).evaluate(...args))),
         }),
       ),
+    )
+  })
+
+  test('fresh batch admission, handoff commit, and completion avoid redundant readback and conflict queries', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const statements: string[] = []
+        const trackingSql = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const stmt = Reflect.apply(target, receiver, args)
+            if (Array.isArray(args[0]) && 'raw' in args[0]) {
+              statements.push(args[0].join('?').replaceAll(/\s+/g, ' ').trim())
+            }
+            return stmt
+          },
+        })
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        const { makeJevBatchStore } = yield* Effect.promise(() => import('./jev-batch-postgres'))
+        const { makeEntryInferenceJournal } = yield* Effect.promise(() => import('./entry-inference-postgres'))
+        const trackedBatches = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, trackingSql))
+        const trackedJournal = yield* makeEntryInferenceJournal.pipe(
+          Effect.provideService(PgClient.PgClient, trackingSql),
+        )
+
+        statements.length = 0
+        yield* beginRecordedJevBatch(trackedBatches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        // Fresh insert must not re-read jev_batch_plans or re-verify the freshly inserted snapshot reference.
+        expect(
+          statements.filter((s) => s.includes('FROM jev_batch_plans AS plan LEFT JOIN jev_batch_results')),
+        ).toEqual([])
+        expect(statements.filter((s) => s.includes('FROM streaming_snapshot_references'))).toEqual([])
+
+        statements.length = 0
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(
+          Effect.provideService(JevBatchStore, trackedBatches),
+          Effect.provideService(EntryInferenceJournal, trackedJournal),
+        )
+        expect(evaluated.result).not.toBeNull()
+        const handoffInserts = statements.filter((s) => s.includes('INSERT INTO jev_inference_handoffs'))
+        expect(handoffInserts.length).toBeGreaterThan(0)
+        for (const stmt of handoffInserts) {
+          expect(stmt).toContain('LEFT JOIN jev_inference_handoffs stored USING (request_id)')
+        }
+        expect(
+          statements.filter(
+            (s) =>
+              s.includes('FROM jev_inference_handoffs') &&
+              s.includes('handoff_hash') &&
+              !s.includes('INSERT INTO jev_inference_handoffs'),
+          ),
+        ).toEqual([])
+        expect(
+          statements.filter((s) =>
+            s.includes("LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'"),
+          ),
+        ).toEqual([])
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
 

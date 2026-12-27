@@ -48,3 +48,30 @@ spec:
               app.kubernetes.io/component: web
       ports:
         - {port: 8000, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: torghut-ws-iex-relay
+  namespace: bayn
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels:
+      app: torghut-ws
+  policyTypes: [Ingress]
+  ingress:
+    # Preserve the existing HTTP probes and metrics when enabling ingress isolation.
+    - ports:
+        - {port: 8080, protocol: TCP}
+        - {port: 9090, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aranzal
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aranzal
+      ports:
+        - {port: 8098, protocol: TCP}

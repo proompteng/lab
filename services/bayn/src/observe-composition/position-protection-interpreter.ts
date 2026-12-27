@@ -10,6 +10,7 @@ import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
 import { Effect, Option } from 'effect'
 
+import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
 import type { AutonomousCycle } from '../cycle/model'
 import {
@@ -1043,7 +1044,7 @@ export const advancePositionProtection = (request: {
             return {
               _tag: 'PostMutationReconciliation',
               cycle,
-              delayMs: 5_000,
+              delayMs: mutationConsistencyDelayMs,
               observedAt,
               protectionReleaseCycleId: cycle.identity.cycleId,
               logContext: {

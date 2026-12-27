@@ -7,6 +7,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { projectJevProviderDiagnostics, type JevProviderDiagnostics } from './provider-diagnostics'
 import {
+  authenticateJevResponse,
   decodeJevResponse,
   jevEndpoint,
   prepareJevRequest,
@@ -225,7 +226,7 @@ const pinnedJevClient = (
               responseHash,
               startedAt: utcInstantFromEpochMillis(started),
               completedAt: utcInstantFromEpochMillis(completed),
-              response: decoded,
+              response: authenticateJevResponse(requestHash, responseHash, decoded),
             }
           }).pipe(
             Effect.timeout(`${remainingMs} millis`),
