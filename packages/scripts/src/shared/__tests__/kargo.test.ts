@@ -218,6 +218,12 @@ const expected = {
       'argocd/applications/restate',
     ],
   },
+  aranzal: {
+    creationCriteria: 'image-revision',
+    images: [imageRepo('aranzal')],
+    apps: ['aranzal'],
+    includePaths: [],
+  },
   opencode: {
     creationCriteria: 'image-revision',
     images: [imageRepo('opencode')],
