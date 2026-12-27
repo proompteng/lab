@@ -73,6 +73,8 @@ targets:
       - argocd/applications/kargo/stages.yaml
       - argocd/applications/kube-router/**
       - argocd/applications/agents/atuin/server.yaml
+      - argocd/applications/aranzal/network-policy.yaml
+      - argocd/applications/aranzal/egress.yaml
       - argocd/applications/buzz/networkpolicy.yaml
       - argocd/applications/devbox/network-policy.yaml
       - argocd/applications/froussard/approval-networkpolicy.yaml
@@ -211,6 +213,15 @@ targets:
       - .github/actions/**
       - .github/ci/**
       - .github/actionlint.yaml
+
+  aranzal:
+    kind: delegated
+    workflow: aranzal-ci
+    paths:
+      - services/aranzal/**
+      - argocd/applications/aranzal/**
+      - .github/workflows/aranzal-ci.yml
+      - .github/scripts/aranzal-tests.lock
 
   codex:
     kind: delegated
