@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: traefik
+
+resources:
+  - k8s-proompteng-ai-certificate.yaml
+  - rgw-service.yaml
+  - openresearch.yaml
+  - traefik-h3.yaml
+helmCharts:
+  - name: traefik
+    repo: https://traefik.github.io/charts
+    version: 43.3.0
+    releaseName: traefik
+    namespace: traefik
+    includeCRDs: true
+    valuesFile: values.yaml
+
+images:
+  - name: docker.io/traefik
+    newName: mirror.gcr.io/library/traefik
+    newTag: v3.8.2
+    digest: sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267

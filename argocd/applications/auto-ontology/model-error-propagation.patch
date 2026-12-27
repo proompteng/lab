@@ -1,0 +1,28 @@
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -32,6 +32,10 @@
+ StepEvent = tuple[Literal["start", "end"], str, Dict[str, Any] | None]
+ 
+ 
++class UpstreamModelError(RuntimeError):
++    """Raised when the ReAct SQL episode failed on an upstream LLM error."""
++
++
+ def route_react(state: AgentState) -> str | None:
+     """A query is formatted, and a prediction or an information answer is
+     already the answer; anything else is reported as unanswerable."""
+@@ -39,6 +43,14 @@
+         return "format_and_respond"
+     if state.get("decision") in ("predicted", "information_answer"):
+         return None
++    path_state = state.get("path_state")
++    if (
++        isinstance(path_state, dict)
++        and path_state.get("react_end_reason") == "model_error"
++    ):
++        raise UpstreamModelError(
++            "Upstream LLM request failed during ReAct SQL execution (model_error)."
++        )
+     return "unconstructable_sql_response"
+ 
+ 

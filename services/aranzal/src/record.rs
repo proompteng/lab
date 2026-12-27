@@ -1,0 +1,332 @@
+//! One private JSONL capture per acknowledged IEX connection. Only an
+//! explicitly finished segment is published. Never append across reconnects.
+use crate::{
+    iex_wire::{Frame, Source},
+    session::Session,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+const PREFIX: &str = "{\"frames\":";
+fn budget(available: u64, bytes: u64) -> io::Result<u64> {
+    available
+        .checked_sub(bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "IEX capture budget exhausted"))
+}
+
+pub struct Recorder {
+    source: Source,
+    out: BufWriter<File>,
+    directory: File,
+    partial: PathBuf,
+    final_path: PathBuf,
+    remaining: u64,
+    frames: u64,
+    durable: u64,
+    failed: bool,
+}
+
+impl Recorder {
+    /// max_bytes covers all regular files in this dedicated single-writer directory.
+    pub fn create(
+        directory: &Path,
+        date: &str,
+        close_hour: u32,
+        symbols: &[String],
+        lot_sizes: &[Option<u32>],
+        connection_id: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
+        let session = Session::new(date, close_hour)?;
+        if date.len() != 10
+            || !(10..=64).contains(&symbols.len())
+            || symbols.len() != lot_sizes.len()
+            || symbols.iter().any(|s| s.len() > 10)
+        {
+            return Err(io::Error::other("invalid capture metadata"));
+        }
+        let source = Source::new(connection_id, session, symbols, lot_sizes);
+        let metadata = serde_json::json!({
+            "format": "aranzal-iex-1",
+            "feed": "iex",
+            "date": date,
+            "close_hour": close_hour,
+            "symbols": symbols,
+            "lot_sizes": lot_sizes,
+            "channels": ["quotes","trades","statuses","lulds","corrections","cancelErrors"]
+        })
+        .to_string();
+        // Padded decimal count can be replaced without moving any frame, including its LF.
+        let header = format!("{PREFIX}{:20},{}\n", 0, &metadata[1..]);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let lock = File::open(directory)?;
+        lock.try_lock()
+            .map_err(|_| io::Error::other("cannot lock IEX capture directory"))?;
+        let mut remaining = budget(max_bytes, header.len() as u64)?;
+        for entry in directory.read_dir()? {
+            let meta = entry?.metadata()?;
+            if meta.is_file() {
+                remaining = budget(remaining, meta.len())?;
+            }
+        }
+        let final_path = directory.join(format!("{date}-{connection_id}.iex.jsonl"));
+        let partial = final_path.with_extension("partial");
+        if final_path.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "IEX capture already exists",
+            ));
+        }
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&partial)?;
+        file.write_all(header.as_bytes())?;
+        file.sync_all()?;
+        lock.sync_all()?;
+        Ok(Self {
+            source,
+            out: BufWriter::new(file),
+            directory: lock,
+            partial,
+            final_path,
+            remaining,
+            frames: 0,
+            durable: 0,
+            failed: false,
+        })
+    }
+
+    /// Append only complete validated data deliveries. Errors permanently poison the segment.
+    pub fn append(&mut self, frame: &Frame<'_>) -> io::Result<()> {
+        self.begin()?;
+        if self.frames.checked_add(1) != Some(frame.seq)
+            || frame.source.connection != self.source.connection
+            || (self.frames == 0 && *frame.source != self.source)
+        {
+            return Err(io::Error::other("IEX capture discontinuity"));
+        }
+        self.remaining = budget(self.remaining, frame.line_len as u64)?;
+        frame.write_to(&mut self.out)?;
+        self.frames = frame.seq;
+        self.failed = false;
+        Ok(())
+    }
+    fn begin(&mut self) -> io::Result<()> {
+        if std::mem::replace(&mut self.failed, true) {
+            return Err(io::Error::other("stopped IEX recorder"));
+        }
+        Ok(())
+    }
+
+    /// Sync body first. The header count names the last fully checkpointed prefix.
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.begin()?;
+        if self.frames != self.durable {
+            self.out.flush()?;
+            let file = self.out.get_ref();
+            file.sync_data()?;
+            let mut count = [0; 20];
+            write!(&mut count[..], "{:20}", self.frames)?;
+            file.write_all_at(&count, PREFIX.len() as u64)?;
+            file.sync_data()?;
+            self.durable = self.frames;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Publish without overwriting any prior recording, even if another process created the name.
+    pub fn finish(mut self) -> io::Result<PathBuf> {
+        if self.frames == 0 {
+            return Err(io::Error::other("empty IEX capture"));
+        }
+        self.checkpoint()?;
+        fs::hard_link(&self.partial, &self.final_path)?;
+        self.directory.sync_all()?;
+        fs::remove_file(&self.partial)?;
+        self.directory.sync_all()?;
+        Ok(self.final_path)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        iex_wire::{IEX_URL, IexWire},
+        session::SYMBOLS,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+        time::SystemTime,
+    };
+
+    const DATE: &str = "2025-11-03";
+    const T: u64 = 1_762_180_200_123_456_789;
+    const DATA:&[u8]=br#"[{"T":"q","S":"SPY","t":"2025-11-03T14:30:00.123456789Z","z":"B","bp":502.345600,"ap":502.35,"bx":"V","ax":"V","bs":10,"as":20,"c":["R"]}]"#;
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let suffix = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "iex-record-{}-{suffix}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn writer(&self, id: u64, max: u64) -> io::Result<Recorder> {
+            Recorder::create(
+                &self.0,
+                DATE,
+                16,
+                &SYMBOLS.map(String::from),
+                &[None; SYMBOLS.len()],
+                id,
+                max,
+            )
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn ready(id: u64) -> IexWire {
+        let names = SYMBOLS.map(String::from);
+        let mut w = IexWire::new(
+            IEX_URL,
+            id,
+            Session::new(DATE, 16).unwrap(),
+            &names,
+            &[None; SYMBOLS.len()],
+        )
+        .unwrap();
+        let ack = json!([{"T":"subscription","quotes":names,"trades":names,"statuses":names,"lulds":names,"corrections":names,"cancelErrors":names}]);
+        assert!(w.push(id, T, ack.to_string().as_bytes()).unwrap().is_none());
+        w
+    }
+    fn append(out: &mut Recorder, wire: &mut IexWire, id: u64) -> io::Result<()> {
+        let frame = wire.push(id, T, DATA).unwrap().unwrap();
+        out.append(&frame)
+    }
+    #[test]
+    fn checkpoint_then_publish_complete_data_without_control_messages() {
+        let dir = Temp::new();
+        let mut out = dir.writer(1, 1 << 20).unwrap();
+        assert!(dir.writer(2, 1 << 20).is_err());
+        let mut wire = ready(1);
+        append(&mut out, &mut wire, 1).unwrap();
+        out.checkpoint().unwrap();
+        let p = out.partial.clone();
+        assert!(!out.final_path.exists());
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("\"frames\":                   1,"));
+        for _ in 1..10 {
+            append(&mut out, &mut wire, 1).unwrap();
+        }
+        let path = out.finish().unwrap();
+        assert_eq!(path, dir.0.join(format!("{DATE}-1.iex.jsonl")));
+        assert!(!p.exists());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let head: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(head["format"], "aranzal-iex-1");
+        assert_eq!(head["feed"], "iex");
+        assert_eq!(head["frames"], 10);
+        assert_eq!(head["symbols"], json!(SYMBOLS));
+        assert_eq!(head["channels"].as_array().unwrap().len(), 6);
+        assert_eq!(lines.clone().count(), 10);
+        for (i, line) in lines.enumerate() {
+            assert_eq!(
+                line,
+                format!(
+                    "{{\"seq\":{},\"received_ns\":{T},\"frame\":{}}}",
+                    i + 1,
+                    std::str::from_utf8(DATA).unwrap()
+                )
+            );
+        }
+        assert!(dir.writer(1, 1 << 20).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    #[test]
+    fn quota_includes_existing_file_and_errors_prohibit_publication() {
+        let dir = Temp::new();
+        let mut a = dir.writer(1, 1 << 20).unwrap();
+        append(&mut a, &mut ready(1), 1).unwrap();
+        let size = fs::metadata(a.finish().unwrap()).unwrap().len();
+        let mut b = dir.writer(2, 2 * size - 1).unwrap();
+        let path = b.final_path.clone();
+        assert_eq!(
+            append(&mut b, &mut ready(2), 2).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(b.checkpoint().is_err());
+        assert!(b.finish().is_err() && !path.exists());
+        assert!(dir.writer(3, 2 * size - 1).is_err());
+    }
+    #[test]
+    fn deny_replayed_or_discontinuous_connections_and_partial_reuse() {
+        let dir = Temp::new();
+        let mut out = dir.writer(1, 1 << 20).unwrap();
+        append(&mut out, &mut ready(1), 1).unwrap();
+        let p = out.partial.clone();
+        assert!(append(&mut out, &mut ready(1), 1).is_err());
+        assert!(out.finish().is_err() && p.exists());
+        assert!(dir.writer(1, 1 << 20).is_err());
+        let mut second = dir.writer(2, 1 << 20).unwrap();
+        assert!(append(&mut second, &mut ready(3), 3).is_err());
+        assert!(second.finish().is_err());
+    }
+    #[test]
+    fn first_frame_must_match_the_entire_header() {
+        let dir = Temp::new();
+        let mut out = Recorder::create(
+            &dir.0,
+            DATE,
+            13,
+            &SYMBOLS.map(String::from),
+            &[None; SYMBOLS.len()],
+            1,
+            1 << 20,
+        )
+        .unwrap();
+        assert!(append(&mut out, &mut ready(1), 1).is_err());
+        assert!(out.finish().is_err());
+        let mut names = SYMBOLS.map(String::from);
+        names.swap(1, 2);
+        let mut mismatch =
+            Recorder::create(&dir.0, DATE, 16, &names, &[None; SYMBOLS.len()], 2, 1 << 20).unwrap();
+        assert!(append(&mut mismatch, &mut ready(2), 2).is_err());
+    }
+    #[test]
+    fn publish_race_cannot_replace_an_existing_capture() {
+        let dir = Temp::new();
+        let mut out = dir.writer(1, 1 << 20).unwrap();
+        append(&mut out, &mut ready(1), 1).unwrap();
+        let path = out.final_path.clone();
+        fs::write(&path, b"existing").unwrap();
+        assert!(out.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+    }
+}

@@ -1,0 +1,188 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kafka
+resources:
+  - webull-market-data-topic.yaml
+  # Strimzi operator install (pinned to 1.4.0, vendored from strimzi/strimzi-kafka-operator@1.4.0)
+  - upstream/strimzi-1.4.0/010-ServiceAccount-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/020-ClusterRole-strimzi-cluster-operator-role.yaml
+  - upstream/strimzi-1.4.0/020-RoleBinding-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/021-ClusterRole-strimzi-cluster-operator-role.yaml
+  - upstream/strimzi-1.4.0/021-ClusterRoleBinding-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/022-ClusterRole-strimzi-cluster-operator-role.yaml
+  - upstream/strimzi-1.4.0/022-RoleBinding-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/023-ClusterRole-strimzi-cluster-operator-role.yaml
+  - upstream/strimzi-1.4.0/023-RoleBinding-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/030-ClusterRole-strimzi-kafka-broker.yaml
+  - upstream/strimzi-1.4.0/030-ClusterRoleBinding-strimzi-cluster-operator-kafka-broker-delegation.yaml
+  - upstream/strimzi-1.4.0/031-ClusterRole-strimzi-entity-operator.yaml
+  - upstream/strimzi-1.4.0/031-RoleBinding-strimzi-cluster-operator-entity-operator-delegation.yaml
+  - upstream/strimzi-1.4.0/033-ClusterRole-strimzi-kafka-client.yaml
+  - upstream/strimzi-1.4.0/033-ClusterRoleBinding-strimzi-cluster-operator-kafka-client-delegation.yaml
+  - upstream/strimzi-1.4.0/040-Crd-kafka.yaml
+  - upstream/strimzi-1.4.0/041-Crd-kafkaconnect.yaml
+  - upstream/strimzi-1.4.0/042-Crd-strimzipodset.yaml
+  - upstream/strimzi-1.4.0/043-Crd-kafkatopic.yaml
+  - upstream/strimzi-1.4.0/044-Crd-kafkauser.yaml
+  - upstream/strimzi-1.4.0/045-Crd-kafkanodepool.yaml
+  - upstream/strimzi-1.4.0/046-Crd-kafkabridge.yaml
+  - upstream/strimzi-1.4.0/047-Crd-kafkaconnector.yaml
+  - upstream/strimzi-1.4.0/048-Crd-kafkamirrormaker2.yaml
+  - upstream/strimzi-1.4.0/049-Crd-kafkarebalance.yaml
+  - upstream/strimzi-1.4.0/050-ConfigMap-strimzi-cluster-operator.yaml
+  - upstream/strimzi-1.4.0/060-Deployment-strimzi-cluster-operator.yaml
+  - strimzi-operator-watched-crb.yaml
+  - load-balancer.yaml
+  - ingressroute-kafka-ui-k8s-private.yaml
+  - strimzi-kafka-cluster.yaml
+  - nvme-storage.yaml
+  - kafka-codex-username-secret.yaml
+  - karapace.yaml
+  - torghut-ws-kafkauser.yaml
+  - bayn-kafkauser.yaml
+  - torghut-options-kafkauser.yaml
+  - torghut-hyperliquid-feed-kafkauser.yaml
+  - torghut-topics.yaml
+  - bayn-market-data-topics.yaml
+  - bayn-broker-notifications.yaml
+  - tempo-topic.yaml
+  - mimir-topic.yaml
+  - torghut-sim-topics.yaml
+  - torghut-options-topics.yaml
+  - torghut-hyperliquid-feed-topics.yaml
+patches:
+  # Make the operator watch all namespaces
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: strimzi-cluster-operator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: strimzi-cluster-operator
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: strimzi-cluster-operator
+                env:
+                  - name: STRIMZI_NAMESPACE
+                    value: "*"
+                    valueFrom: null
+  # Fix RBAC subjects namespace to match operator namespace
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRoleBinding
+      name: strimzi-cluster-operator
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: strimzi-cluster-operator
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRoleBinding
+      name: strimzi-cluster-operator-kafka-client-delegation
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: strimzi-cluster-operator-kafka-client-delegation
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRoleBinding
+      name: strimzi-cluster-operator-kafka-broker-delegation
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: strimzi-cluster-operator-kafka-broker-delegation
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: RoleBinding
+      name: strimzi-cluster-operator
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: strimzi-cluster-operator
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: RoleBinding
+      name: strimzi-cluster-operator-leader-election
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: strimzi-cluster-operator-leader-election
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: RoleBinding
+      name: strimzi-cluster-operator-entity-operator-delegation
+    patch: |-
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: strimzi-cluster-operator-entity-operator-delegation
+      subjects:
+        - kind: ServiceAccount
+          name: strimzi-cluster-operator
+          namespace: kafka
+helmCharts:
+  - name: kafka-ui
+    repo: https://kafbat.github.io/helm-charts
+    version: 1.6.6
+    releaseName: kafka-ui
+    namespace: kafka
+    valuesInline:
+      envs:
+        secretMappings:
+          KAFKA_PASSWORD:
+            name: user1
+            keyName: password
+      yamlApplicationConfig:
+        kafka:
+          clusters:
+            - name: kafka
+              bootstrapServers: kafka-kafka-bootstrap:9092
+              schemaRegistry: http://karapace:8081
+              defaultValueSerde: SchemaRegistry
+              properties:
+                security.protocol: SASL_PLAINTEXT
+                sasl.mechanism: SCRAM-SHA-512
+                sasl.jaas.config: 'org.apache.kafka.common.security.scram.ScramLoginModule required username="user1" password="${KAFKA_PASSWORD}";'
+        auth:
+          type: disabled
+        management:
+          health:
+            ldap:
+              enabled: false

@@ -1,0 +1,387 @@
+operatorNamespace: rook-ceph
+clusterName: rook-ceph
+
+pspEnable: false
+
+monitoring:
+  # Metrics are scraped directly from rook-ceph-mgr by the cluster Alloy.
+  # This cluster does not install the Prometheus Operator ServiceMonitor CRD.
+  enabled: false
+  createPrometheusRules: false
+
+cephImage:
+  repository: quay.io/ceph/ceph
+  # Pin the released Umbrella image index shared by the AMD64 and ARM64 nodes.
+  tag: v21.2.0@sha256:c9e6ed4ac3fcf67b28f38358bb9619dee4d1dfb96ddd4b9b583eee316a15f04d
+  allowUnsupported: false
+
+toolbox:
+  enabled: true
+  resources:
+    limits:
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+  priorityClassName: system-cluster-critical
+
+cephClusterSpec:
+  # Stop the major-version OSD rollout before it starts if any PG is not clean.
+  upgradeOSDRequiresHealthyPGs: true
+  security:
+    cephx:
+      # All daemon and client identities use AES256K after CSI key retirement.
+      allowedCiphers:
+        - aes256k
+      daemon:
+        # Rook rotates core daemon and child gateway keys during the patched
+        # Ceph rollout. Keep the completed generation stable during hardening.
+        keyRotationPolicy: KeyGeneration
+        keyGeneration: 2
+      csi:
+        # All RBD/CephFS consumers and CSI Secret references now use generation 3.
+        # Retire both prior AES generations without rotating the active key.
+        keyRotationPolicy: KeyGeneration
+        keyGeneration: 3
+        keepPriorKeyCountMax: 0
+        keyType: aes256k
+      rbdMirrorPeer:
+        # No CephBlockPool mirror peer is configured in this cluster. Rotate
+        # the unused bootstrap peer identity to AES256K so it does not remain
+        # an insecure client principal. If a legacy peer is added later, set
+        # this explicitly to aes before creating that peer.
+        keyRotationPolicy: KeyGeneration
+        keyGeneration: 2
+        keyType: aes256k
+  cephConfig:
+    global:
+      # This cluster currently runs OSDs on 2 hosts, so the default replicated pool size must be 2.
+      # Pools without an explicit size (e.g. `.mgr`) inherit these defaults.
+      osd_pool_default_size: "2"
+      osd_pool_default_min_size: "1"
+      mon_data_avail_warn: "15"
+      # Prefer msgr2 CRC mode and spread reads across both 100GbE OSD hosts rather than
+      # pinning clients to local spindles.
+      rbd_default_map_options: "ms_mode=prefer-crc,read_from_replica=balance"
+    mon:
+      # Refuse creation of insecure keys after the completed AES256K migration.
+      mon_auth_allow_insecure_key: "false"
+    rgw:
+      # STS is unused by this single-site object store. Keep it explicitly off
+      # so the pre-20.2.4 CBC token path cannot be re-enabled by default drift.
+      rgw_s3_auth_use_sts: "false"
+      # Disable per-request OMAP usage logging; Prometheus/Mimir already tracks S3 telemetry.
+      rgw_enable_usage_log: "false"
+      # Cache S3 bucket/object metadata in RGW RAM, suppress nonexistent-bucket log noise,
+      # and pre-shard new buckets across 32 index shards to avoid hot OMAP index bottlenecks.
+      rgw_cache_lru_size: "200000"
+      rgw_thread_pool_size: "256"
+      rgw_log_nonexistent_bucket: "false"
+      rgw_override_bucket_index_max_shards: "32"
+    osd:
+      bluestore_cache_autotune: "true"
+      # Enable async TRIM/discard so BlueFS trims freed WAL/SST extents on shared NVMe DBs
+      # without blocking foreground I/O; HDDs report discard unsupported and safely no-op.
+      bdev_enable_discard: "true"
+      bdev_async_discard_threads: "1"
+      # Cap concurrent RocksDB background flush/compaction jobs per OSD (4 -> 2) while 3 OSDs
+      # share consumer DRAM-less NVMe DBs; revisit after PLP U.2 DB migration.
+      bluestore_rocksdb_options_annex: "max_background_jobs=2"
+      # Favor application latency while retaining the built-in background scrub share.
+      osd_mclock_profile: "high_client_ops"
+      # Fallback for future HDD OSDs. Current OSDs have per-daemon measured overrides below.
+      osd_mclock_max_capacity_iops_hdd: "275"
+      # Seagate Exos X24 24TB sustained transfer rate (285 MB/s / 272 MiB/s).
+      # Keep the mClock HDD bandwidth model explicit so client/recovery QoS is not based on the conservative default.
+      osd_mclock_max_sequential_bandwidth_hdd: "285212672"
+      # 48 GiB target keeps the full ~28 GiB RocksDB metadata DB resident in RAM plus ~20 GiB
+      # BlueStore data cache per OSD while leaving headroom for future OSD expansion on both hosts.
+      osd_memory_target: "51539607552"
+      # Give BlueStore RocksDB onode cache 10% (4.8 GiB) instead of 4% (1.9 GiB) so metadata scans stay hot.
+      bluestore_cache_kv_onode_ratio: "0.10"
+      # Shard HDD OSDs across 3x2 threads (down from 5x2 while sharing consumer DRAM-less NVMe DBs)
+      # so RAM cache hits stay parallel without piling KV queues past 5s during bursts; restore 5 after PLP U.2 DB migration.
+      osd_op_num_shards_hdd: "3"
+      osd_op_num_threads_per_shard_hdd: "2"
+      # Add Messenger v2 epoll threads to feed the 8192-slot 100GbE rings on 128-384 thread hosts.
+      ms_async_op_threads: "5"
+      rocksdb_pin_l0_filter_and_index_blocks_in_cache: "true"
+      rocksdb_cache_index_and_filter_blocks_with_high_priority: "true"
+      # Automatically repair small scrub inconsistencies. Larger damage still requires operator review.
+      osd_scrub_auto_repair: "true"
+      osd_scrub_auto_repair_num_errors: "5"
+      # Step down from 3 to 2 (at most 2 local + 2 remote scrubs/HDD) paired with 14d deep-scrub
+      # on cold cephfs-data0 and 48 GiB OSD RAM so weekly scrub coverage keeps pace without 6-way HDD thrashing.
+      osd_max_scrubs: "2"
+      # Keep both bounds explicit when restoring the measured baseline from a runtime trial.
+      osd_scrub_chunk_min: "5"
+      osd_scrub_chunk_max: "5"
+      # Read common 4 MiB objects in one stride instead of eight separately scheduled reads.
+      osd_deep_scrub_stride: "4194304"
+      # Recurring backfill must not indefinitely postpone integrity checks.
+      osd_scrub_during_recovery: "true"
+      # Equal endpoints allow scrubs all day and overwrite the former 08:00-12:00
+      # restriction in Ceph's config store. Keep scrub intervals and debt alerts enabled.
+      osd_scrub_begin_hour: "0"
+      osd_scrub_end_hour: "0"
+      # mClock forces osd_scrub_sleep to zero. Keep no ineffective sleep override.
+    # Per-OSD mClock HDD IOPS capacity, measured with Ceph's documented 4 KiB OSD bench path on 2026-07-07.
+    osd.0:
+      osd_mclock_max_capacity_iops_hdd: "210"
+    osd.1:
+      osd_mclock_max_capacity_iops_hdd: "250"
+    osd.2:
+      osd_mclock_max_capacity_iops_hdd: "260"
+    osd.3:
+      osd_mclock_max_capacity_iops_hdd: "200"
+    osd.4:
+      osd_mclock_max_capacity_iops_hdd: "220"
+    osd.5:
+      osd_mclock_max_capacity_iops_hdd: "240"
+    mgr:
+      # Keep PG movement conservative during normal client operations and keep PG
+      # shard deviation tight without enabling read-primary balancing while pre-Reef clients exist.
+      target_max_misplaced_ratio: "0.03"
+      mgr/balancer/upmap_max_deviation: "1"
+
+  dataDirHostPath: /var/lib/rook
+
+  mon:
+    count: 3
+    # Run monitors across the available control-plane nodes. Turin replaces the old
+    # ampone/talos-192-168-1-203 control-plane slot.
+    allowMultiplePerNode: false
+
+  # Only Ceph monitors tolerate Ryzen's 1GbE compute-local taint (for 3-host quorum).
+  # Managers, OSDs, RGW, and MDS stay strictly on the 100GbE storage hosts (Altra and Turin).
+  placement:
+    mon:
+      tolerations:
+        - key: workload.proompteng.ai/compute-local
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: In
+                  values:
+                    - talos-192-168-1-85
+                    - talos-192-168-1-194
+                    - turin
+    mgr:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: network.proompteng.ai/100g
+                  operator: In
+                  values:
+                    - "true"
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app: rook-ceph-mgr
+            topologyKey: kubernetes.io/hostname
+    # Turin is a control-plane node with local OSD disks, so Rook needs the
+    # same taint tolerance for both the prepare job and the OSD daemons.
+    prepareosd:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+    osd:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+
+  mgr:
+    count: 2
+    allowMultiplePerNode: false
+    modules:
+      - name: stats
+        enabled: true
+      - name: balancer
+        enabled: true
+        settings:
+          # Keep capacity balancing active without pg-upmap-primary while kernel
+          # RBD clients still advertise pre-Reef/luminous feature bits.
+          balancerMode: upmap
+
+  dashboard:
+    enabled: true
+    ssl: false
+
+  network:
+    provider: multus
+    selectors:
+      cluster: rook-ceph/ceph-cluster-100g
+    addressRanges:
+      cluster:
+        - 10.100.0.0/24
+    connections:
+      encryption:
+        enabled: false
+      compression:
+        enabled: false
+      requireMsgr2: true
+
+  priorityClassNames:
+    mon: system-node-critical
+    osd: system-node-critical
+    mgr: system-cluster-critical
+
+  resources:
+    mgr:
+      # Managers hit the inherited 1Gi limit during replica recovery.
+      limits:
+        memory: 8Gi
+      requests:
+        cpu: 500m
+        memory: 1Gi
+    osd:
+      # 60Gi limit matches osd_memory_target=48Gi at Ceph's 0.80 cgroup-limit ratio.
+      limits:
+        memory: 60Gi
+      requests:
+        cpu: 1000m
+        memory: 48Gi
+
+  csi:
+    cephfs:
+      # The CSI-operator path sources per-cluster mount defaults from the CephCluster.
+      kernelMountOptions: "ms_mode=crc,read_from_replica=balance"
+    readAffinity:
+      # Disable local-host pinning so rbd_default_map_options (read_from_replica=balance)
+      # spreads reads across all six HDDs over the 100GbE fabric.
+      enabled: false
+      crushLocationLabels:
+        - kubernetes.io/hostname
+
+  storage:
+    # Scope OSDs to dedicated storage nodes
+    useAllNodes: false
+    useAllDevices: false
+    deviceFilter: ""
+    nodes:
+      - name: talos-192-168-1-85
+        config:
+          metadataDevice: /dev/disk/by-id/nvme-CT4000P3PSSD8_2402E88D0863
+        devices:
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA12R7C
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0LKW9
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0HS7E
+      - name: turin
+        devices:
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0NL5D
+            config:
+              metadataDevice: /dev/disk/by-id/nvme-KINGSTON_SNV3S1000G_50026B76878F0B27
+              databaseSizeMB: "300000"
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0MZ1M
+            config:
+              metadataDevice: /dev/ceph-10525ca6-66f7-48fd-a13a-7f7063dcc31b/osd-db-zxa0mz1m
+              databaseSizeMB: "300000"
+          - name: /dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0LVM9
+            config:
+              metadataDevice: /dev/ceph-10525ca6-66f7-48fd-a13a-7f7063dcc31b/osd-db-osd1
+              databaseSizeMB: "300000"
+
+  disruptionManagement:
+    managePodBudgets: true
+    osdMaintenanceTimeout: 30
+
+  healthCheck:
+    daemonHealth:
+      mon:
+        interval: 45s
+      osd:
+        interval: 60s
+      status:
+        interval: 60s
+
+# Disable chart-managed default block/filesystem classes to avoid duplicates.
+# Canonical classes are managed in storageclasses.yaml as:
+# - rook-ceph-block (RWO)
+# - rook-ceph-block-nbd-canary (RWO, non-default rbd-nbd proof lane)
+# - rook-cephfs (RWX, kernel-capable nodes only)
+# - rook-cephfs-fuse (RWX on Talos-compatible nodes)
+# - CephFilesystem details such as MDS resources
+cephBlockPools: []
+cephFileSystems: []
+
+cephObjectStores:
+  - name: objectstore
+    spec:
+      metadataPool:
+        failureDomain: host
+        replicated:
+          size: 2
+        parameters:
+          pg_num_min: "16"
+      dataPool:
+        failureDomain: host
+        replicated:
+          size: 2
+        parameters:
+          bulk: "true"
+          pg_num_min: "128"
+          compression_mode: "aggressive"
+          compression_algorithm: "lz4"
+      preservePoolsOnDelete: true
+      gateway:
+        port: 80
+        instances: 2
+        rgwConfig:
+          rgw_enable_usage_log: "false"
+          rgw_cache_lru_size: "200000"
+          rgw_thread_pool_size: "256"
+          rgw_log_nonexistent_bucket: "false"
+          rgw_override_bucket_index_max_shards: "32"
+        rgwCommandFlags:
+          rgw_frontends: "beast port=8080 tcp_nodelay=1"
+        priorityClassName: system-cluster-critical
+        placement:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: network.proompteng.ai/100g
+                      operator: In
+                      values:
+                        - "true"
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app: rook-ceph-rgw
+                    rgw: objectstore
+                topologyKey: kubernetes.io/hostname
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: "2"
+            memory: 3Gi
+    storageClass:
+      enabled: true
+      name: rook-ceph-bucket
+      reclaimPolicy: Retain
+      volumeBindingMode: Immediate
+      parameters:
+        region: us-east-1
+    ingress:
+      enabled: false
+    route:
+      enabled: false

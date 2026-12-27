@@ -1,0 +1,255 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+transformers:
+  - namespace-transformer.yaml
+resources:
+  - openresearch/colab.yaml
+  - openresearch/workloads.yaml
+  - openresearch/ingress.yaml
+  - agents-audit-ro-db-sealedsecret.yaml
+  - agents-ci-audit-writer-db-sealedsecret.yaml
+  - bayn-research-writer-db-sealedsecret.yaml
+  - ci-audit-db-access.yaml
+  - ci-audit-public-ca.yaml
+  - postgres-cluster.yaml
+  - memory-knowledge.yaml
+  - atuin-shared-sealedsecret.yaml
+  - command-history-relay.yaml
+  - codex-auth-master-externalsecret.yaml
+  - codex-auth-externalsecret.yaml
+  - codex-auth-refresher.yaml
+  - colab-mcp-adc-externalsecret.yaml
+  - workspace-cache-daemonset.yaml
+  - hf-router-token-sealedsecret.yaml
+  - agents-shell-tunnel-runtime-sealedsecret.yaml
+  - agents-shell-tunnel-deployment.yaml
+  - agents-shell-tunnel-networkpolicy.yaml
+  - agents-shell-openwebui-networkpolicy.yaml
+  - agents-shell-omni-externalsecret.yaml
+  - agents-shell-bmc-externalsecret.yaml
+  - agents-shell-paperless-secret.yaml
+  - codex-secretbinding.yaml
+  - codex-agent.yaml
+  - codex-smoke-agentprovider.yaml
+  - codex-smoke-agent.yaml
+  - codex-smoke-agent-system-prompt-configmap.yaml
+  - codex-smoke-implspec.yaml
+  - anypi-agentprovider.yaml
+  - anypi-agent.yaml
+  - provider-admission-certificate.yaml
+  - agy-ultra-admission.yaml
+  - agy-ultra-agent.yaml
+  - codex-agentprovider.yaml
+  - runner-steering-service.yaml
+  - agentrun-triage-rbac.yaml
+  - agentrun-triage-networkpolicy.yaml
+  - observability-query.yaml
+  - codex-agent-system-prompt-configmap.yaml
+  - codex-versioncontrolprovider.yaml
+  - codex-orchestrations.yaml
+  - codex-github-events-kafkasource.yaml
+  - sample-approvalpolicy.yaml
+  - sample-budget.yaml
+  - sample-signal.yaml
+  - agents-primitives-agentprovider.yaml
+  - agents-primitives-agent.yaml
+  - agents-primitives-memory.yaml
+  - agents-primitives-tool.yaml
+  - agents-primitives-toolrun.yaml
+  - agents-primitives-approvalpolicy.yaml
+  - agents-primitives-signal.yaml
+  - agents-primitives-signal-delivery.yaml
+  - agents-artifacts-objectbucketclaim.yaml
+  - agents-primitives-artifact.yaml
+  - agents-primitives-budget.yaml
+  - agents-primitives-workspace.yaml
+  - agents-primitives-orchestration.yaml
+  - agents-primitives-sub-orchestration.yaml
+  - agents-primitives-orchestrationrun.yaml
+  - ingressroute-agents-api.yaml
+  - tailscale-service.yaml
+  - tailscale-networkpolicy.yaml
+  - auto-ontology-mcp-token-sealedsecret.yaml
+  - ../../../docs/agents/ontology
+  - auto-ontology-networkpolicy.yaml
+  - colab-mcp-networkpolicy.yaml
+  - auto-ontology-db-networkpolicy.yaml
+  - auto-ontology-sync-cronjob.yaml
+  - ci-release-evidence-implspec.yaml
+  - fleet-observability-evidence-implspec.yaml
+  - health-probe-networkpolicy.yaml
+  - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
+  - alloy-configmap.yaml
+  - alloy-deployment.yaml
+replacements:
+  - source:
+      kind: Deployment
+      name: agents-controllers
+      fieldPath: spec.template.spec.containers.0.env.[name=AGENTS_AGENT_RUNNER_IMAGE].value
+    targets:
+      - select:
+          kind: DaemonSet
+          name: agents-workspace-cache
+        fieldPaths:
+          - spec.template.spec.containers.[name=refresh].image
+      - select:
+          kind: Deployment
+          name: openresearch
+        fieldPaths:
+          - spec.template.spec.containers.[name=dashboard].image
+  - source:
+      kind: Deployment
+      name: agents-controllers
+      fieldPath: spec.template.spec.containers.[name=agents-controllers].image
+    targets:
+      - select:
+          kind: CronJob
+          name: auto-ontology-sync
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sync].image
+  - source:
+      kind: SealedSecret
+      name: agents-shell-tunnel-runtime
+      fieldPath: spec.encryptedData.api-key
+    targets:
+      - select:
+          kind: Deployment
+          name: agents-shell-tunnel
+        fieldPaths:
+          - spec.template.metadata.annotations.[agents-shell.proompteng.ai/runtime-key-version]
+        options:
+          create: true
+patches:
+  - target:
+      kind: Deployment
+      name: agents-colab-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-colab-mcp-gateway
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: MCP_DEPLOYMENT_BINDINGS
+                    value: '{"openresearch":{"openresearch-colab":"openresearch"}}'
+  - target:
+      kind: Deployment
+      name: agents-memory-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-memory-mcp-gateway
+      spec:
+        template:
+          spec:
+            securityContext:
+              fsGroup: 1000
+            # Reach the SPIRE discovery service over the private TLS ingress.
+            hostAliases:
+              - ip: 100.100.244.181
+                hostnames: [oidc.proompteng.ai]
+            containers:
+              - name: gateway
+                ports:
+                  - name: history-relay
+                    containerPort: 8081
+                env:
+                  - name: AGENTS_ATUIN_RELAY
+                    value: enabled
+                  - name: AGENTS_ATUIN_HOME
+                    value: /var/lib/atuin
+                  - name: AGENTS_ATUIN_URL
+                    value: http://atuin.atuin.svc.cluster.local:8888
+                volumeMounts:
+                  - name: atuin
+                    mountPath: /var/lib/atuin
+                  - name: atuin-account
+                    mountPath: /var/run/secrets/atuin-account
+                    readOnly: true
+            volumes:
+              - name: atuin
+                emptyDir:
+                  sizeLimit: 1Gi
+              - name: atuin-account
+                secret:
+                  secretName: atuin-shared
+                  defaultMode: 0440
+  - target:
+      kind: Deployment
+      name: agents-shell
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-shell
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agents-shell
+                volumeMounts:
+                  - name: agent-run-submit
+                    mountPath: /var/run/secrets/agent-run-submit
+                    readOnly: true
+                  - name: omni
+                    mountPath: /var/run/secrets/agents-shell-omni
+                    readOnly: true
+                  - name: bmc
+                    mountPath: /var/run/secrets/agents-shell-bmc
+                    readOnly: true
+                  - name: paperless
+                    mountPath: /var/run/secrets/agents-shell-paperless
+                    readOnly: true
+            volumes:
+              - name: agent-run-submit
+                projected:
+                  defaultMode: 0440
+                  sources:
+                    - serviceAccountToken:
+                        audience: agents.proompteng.ai/agent-run-submit
+                        expirationSeconds: 600
+                        path: token
+              - name: omni
+                secret:
+                  secretName: agents-shell-omni
+                  defaultMode: 0400
+                  items:
+                    - key: talosconfig
+                      path: talosconfig
+              - name: bmc
+                secret:
+                  secretName: agents-shell-bmc
+                  defaultMode: 0440
+              - name: paperless
+                secret:
+                  secretName: agents-shell-paperless
+                  defaultMode: 0440
+helmGlobals:
+  chartHome: ../../../charts
+helmCharts:
+  - name: agents
+    releaseName: agents
+    namespace: agents
+    valuesFile: values.yaml
+    includeCRDs: true
+
+configMapGenerator:
+  - name: openresearch-compute
+    namespace: openresearch
+    files:
+      - orx-colab=openresearch/orx_colab.py
+  - name: agents-observability-query
+    files:
+      - nginx.conf=observability-query.nginx.conf
+  - name: agents-workspace-cache-refresh
+    files:
+      - refresh.sh=workspace-cache-refresh.sh
+  - name: agents-relay-targets
+    files:
+      - relay-targets.json

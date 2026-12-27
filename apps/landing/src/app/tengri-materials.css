@@ -1,0 +1,171 @@
+/* Keep the window body opaque. Only navigation and controls sample what is behind them. */
+.tengri-wallpaper {
+  background-image:
+    radial-gradient(ellipse 72% 100% at -15% 32%, #3088ff63, transparent 78%),
+    radial-gradient(ellipse 65% 60% at 98% 96%, #0cb7e651, transparent 75%),
+    radial-gradient(ellipse 75% 60% at 80% 0%, #5249f756, transparent 68%), url('/tengri/wallpaper.webp');
+}
+
+.tengri-window:is([data-app='tengri'], [data-app='finder'], [data-app='settings'])::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 1px 0 #ffffff59,
+    inset 0 -1px 0 #ffffff25,
+    inset 1px 0 0 #ffffff32,
+    inset -1px 0 0 #ffffff12;
+}
+.tengri-window[data-active='false']::after {
+  opacity: 0.6;
+}
+
+.tengri-rail {
+  background: var(--tengri-rail, #24242a);
+  border-color: #ffffff14;
+  backdrop-filter: var(--tengri-rail-filter, none);
+}
+
+.tengri-titlebar {
+  position: relative;
+  background: var(--tengri-titlebar, #2b2b30);
+}
+
+/* Leave room for the blur kernel outside each visible edge. In a short bar
+   or on a high-density display, clipping the sample to the bar itself can
+   leave readable text from other windows along its lower and right edges. */
+.tengri-titlebar,
+[data-chat-layout] > .tengri-rail,
+.tengri-dock-glass {
+  isolation: isolate;
+  overflow: clip;
+}
+[data-chat-layout] > .tengri-rail {
+  backdrop-filter: none;
+}
+.tengri-titlebar::before,
+[data-chat-layout] > .tengri-rail::before,
+.tengri-dock-glass::before {
+  content: '';
+  position: absolute;
+  inset: -80px;
+  z-index: -1;
+  pointer-events: none;
+  backdrop-filter: var(--tengri-rail-filter, none);
+}
+.tengri-dock-glass::before {
+  inset: -48px;
+  backdrop-filter: var(--tengri-dock-filter, none);
+}
+
+.tengri-menu-bar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--tengri-menubar, #1c1c22);
+  backdrop-filter: var(--tengri-rail-filter, none);
+}
+.tengri-popover {
+  background: var(--tengri-panel, #242428);
+  backdrop-filter: var(--tengri-panel-filter, none);
+}
+.tengri-dock-glass {
+  background: var(--tengri-dock, #323238);
+  border-color: #ffffff42;
+  box-shadow:
+    inset 0 1px 0 #ffffff80,
+    inset 0 -1px 0 #ffffff30,
+    inset 0 1px 5px #ffffff16,
+    0 6px 25px #0004;
+}
+
+.tengri-chat-sheet {
+  background: #101014;
+}
+
+/* The title controls and the chat actions share a row in a wide chat. */
+.tengri-window[data-app='tengri']:has([data-chat-layout]) > header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 84px;
+  height: 48px;
+  z-index: 10;
+  background: transparent;
+}
+.tengri-window[data-app='tengri']:has([data-chat-layout]) > header::before {
+  content: none;
+}
+.tengri-window[data-app='tengri']:has([data-chat-layout='sidebar']) > header {
+  width: 236px;
+}
+.tengri-window:has([data-chat-layout]) > header h2 {
+  clip-path: inset(50%);
+}
+[data-chat-layout='sidebar'] > .tengri-rail {
+  padding-top: 44px;
+}
+[data-chat-layout='collapsed'] > .tengri-chat-sheet > .tengri-chat-toolbar {
+  padding-left: 88px;
+}
+.tengri-capsule {
+  color: #dedee5;
+  background: linear-gradient(156deg, #ffffff19, #ffffff0c 40%, #ffffff0f 85%, #ffffff18);
+  border-radius: 999px;
+  box-shadow:
+    inset 0 1px 0 #ffffff2e,
+    inset 0 0 0 1px #ffffff0a,
+    0 2px 4px #0001;
+}
+.tengri-capsule:is(:enabled:hover, [aria-expanded='true']) {
+  background-color: #ffffff18;
+  color: #fff;
+}
+@media (prefers-contrast: no-preference) and (forced-colors: none) {
+  .tengri-transcript {
+    mask-image: linear-gradient(transparent, black 18px, black calc(100% - 14px), transparent);
+  }
+}
+.tengri-composer {
+  background-image: linear-gradient(160deg, #ffffff0b, transparent 58%, #ffffff04);
+  background-color: #202024;
+  box-shadow:
+    inset 0 1px 0 #ffffff2c,
+    inset 0 0 0 1px #ffffff15,
+    0 8px 24px #0003;
+}
+.tengri-composer:focus-within {
+  background-color: #25252a;
+}
+
+/* Portal menus inherit from the document as well. */
+@supports (backdrop-filter: blur(1px)) {
+  :root {
+    --tengri-rail:
+      radial-gradient(ellipse at left top, #b9d6ff23, transparent 52%),
+      linear-gradient(127deg, #93b6ff0d, transparent 50%, #ced3ed13), rgb(24 25 36 / 49%);
+    --tengri-rail-filter: blur(32px) saturate(210%) brightness(46%) contrast(80%);
+    --tengri-titlebar: linear-gradient(172deg, #ffffff14, transparent 80%), rgb(22 24 34 / 62%);
+    --tengri-menubar: rgb(16 16 22 / 43%);
+    --tengri-panel: linear-gradient(160deg, #ffffff09, transparent 44%), rgb(32 32 38 / 83%);
+    --tengri-panel-filter: blur(28px) saturate(155%);
+    --tengri-dock: linear-gradient(158deg, #ffffff35, transparent 32%, #ffffff09 65%, #ffffff36), #17182838;
+    --tengri-dock-filter: blur(18px) saturate(170%) brightness(120%);
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --tengri-rail: initial;
+    --tengri-rail-filter: initial;
+    --tengri-titlebar: initial;
+    --tengri-menubar: initial;
+    --tengri-panel: initial;
+    --tengri-panel-filter: initial;
+    --tengri-dock: initial;
+    --tengri-dock-filter: initial;
+  }
+}

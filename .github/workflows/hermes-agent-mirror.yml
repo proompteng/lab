@@ -1,0 +1,136 @@
+name: hermes-agent-mirror
+
+permissions:
+  contents: read
+  packages: read
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/hermes-agent-mirror.yml
+  workflow_dispatch: {}
+
+env:
+  SOURCE_REF: docker.io/nousresearch/hermes-agent@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b
+  SOURCE_INDEX_DIGEST: sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b
+  SOURCE_AMD64_DIGEST: sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
+  SOURCE_ARM64_DIGEST: sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba
+  SOURCE_PROVENANCE_LAYER_DIGEST: sha256:335f3a2a65fa826aa340cfe1ad023898c2a2a902a8de2cffefd0cbf365236a66
+  EXPECTED_SOURCE_REVISION: bfc3c81caa2837c53baa6930c3c9a458b1c0acc0
+  EXPECTED_BASE_VERSION: 1.0.6
+  TARGET_REF: registry.ide-newton.ts.net/lab/hermes-agent:v1.0.6-amd64
+
+jobs:
+  mirror:
+    if: github.ref == 'refs/heads/main'
+    runs-on: arc-arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Verify preinstalled OCI copy tool
+        run: skopeo --version
+
+      - name: Set up Docker Buildx
+        uses: ./.github/actions/setup-buildkit
+
+      - name: Verify pinned upstream release
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "$SOURCE_REF" > source-index.json
+          test "sha256:$(sha256sum source-index.json | cut -d ' ' -f1)" = "$SOURCE_INDEX_DIGEST"
+          jq -e --arg amd64 "$SOURCE_AMD64_DIGEST" --arg arm64 "$SOURCE_ARM64_DIGEST" '
+            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
+            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
+          ' source-index.json
+          docker buildx imagetools inspect --raw "docker.io/nousresearch/hermes-agent@$SOURCE_AMD64_DIGEST" > amd64-manifest.json
+          test "sha256:$(sha256sum amd64-manifest.json | cut -d ' ' -f1)" = "$SOURCE_AMD64_DIGEST"
+          jq -e --arg layer "$SOURCE_PROVENANCE_LAYER_DIGEST" '
+            any(.layers[]?; .digest == $layer)
+          ' amd64-manifest.json
+          crane blob "docker.io/nousresearch/hermes-agent@$SOURCE_PROVENANCE_LAYER_DIGEST" > provenance-layer.tar.gz
+          test "$(sha256sum provenance-layer.tar.gz | cut -d ' ' -f1)" = "${SOURCE_PROVENANCE_LAYER_DIGEST#sha256:}"
+          tar -xzOf provenance-layer.tar.gz etc/hermes/image-provenance.json > image-provenance.json
+          tar -xzOf provenance-layer.tar.gz opt/hermes/install-stamp.json > install-stamp.json
+          test "$(jq -er '.image' image-provenance.json)" = 'nousresearch/hermes-agent'
+          provenance_revision="$(jq -er '.revision' image-provenance.json)"
+          test "$provenance_revision" = "$EXPECTED_SOURCE_REVISION"
+          test "$(jq -er '.commit' install-stamp.json)" = "$EXPECTED_SOURCE_REVISION"
+          test "$(jq -er '.baseVersion' install-stamp.json)" = "$EXPECTED_BASE_VERSION"
+          test "$(jq -er '.source' install-stamp.json)" = 'ci'
+          test "$(jq -er '.dirty' install-stamp.json)" = 'false'
+          {
+            echo "source_revision=$provenance_revision"
+            echo "source_amd64_digest=$SOURCE_AMD64_DIGEST"
+            echo "source_arm64_digest=$SOURCE_ARM64_DIGEST"
+            echo "source_provenance_layer_digest=$SOURCE_PROVENANCE_LAYER_DIGEST"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a conflicting existing mirror tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          docker buildx imagetools inspect --raw "$TARGET_REF" > existing-target.json 2>existing-target.error
+          inspect_status=$?
+          set -e
+          if ((inspect_status == 0)); then
+            test "sha256:$(sha256sum existing-target.json | cut -d ' ' -f1)" = "$SOURCE_INDEX_DIGEST"
+          elif grep -Eiq 'manifest unknown|name unknown|status code: 404|404 Not Found|(^|:)[[:space:]]*not found[[:space:]]*$' existing-target.error; then
+            rm -f existing-target.json existing-target.error
+          else
+            cat existing-target.error >&2
+            exit "$inspect_status"
+          fi
+
+      - name: Copy complete immutable OCI index
+        shell: bash
+        run: |
+          set -euo pipefail
+          hermes_copy_policy="$(mktemp)"
+          trap 'rm -f "$hermes_copy_policy"' EXIT
+          # The exact upstream digest and embedded image provenance were checked above.
+          # Require that source repository and reject every other repository.
+          cat > "$hermes_copy_policy" <<'JSON'
+          {"default":[{"type":"reject"}],"transports":{"docker":{"docker.io/nousresearch/hermes-agent":[{"type":"insecureAcceptAnything"}]}}}
+          JSON
+          # The registry admits one blob writer. Concurrent Buildx copies wait
+          # behind that writer until their request bodies time out.
+          skopeo --policy "$hermes_copy_policy" copy \
+            --all --preserve-digests --image-parallel-copies 1 \
+            --src-tls-verify=true --dest-tls-verify=true \
+            "docker://$SOURCE_REF" "docker://$TARGET_REF"
+
+      - name: Verify mirrored release and platform manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "$TARGET_REF" > mirrored-index.json
+          test "sha256:$(sha256sum mirrored-index.json | cut -d ' ' -f1)" = "$SOURCE_INDEX_DIGEST"
+          jq -e --arg amd64 "$SOURCE_AMD64_DIGEST" --arg arm64 "$SOURCE_ARM64_DIGEST" '
+            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
+            any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
+          ' mirrored-index.json
+
+      - name: Summarize mirror
+        shell: bash
+        run: |
+          {
+            echo '### Hermes Agent OCI mirror complete'
+            echo
+            echo "- Source: $SOURCE_REF"
+            echo "- Source revision: ${{ steps.upstream.outputs.source_revision }}"
+            echo "- Source amd64 manifest: $SOURCE_AMD64_DIGEST"
+            echo "- Source arm64 manifest: $SOURCE_ARM64_DIGEST"
+            echo "- Source embedded provenance layer: $SOURCE_PROVENANCE_LAYER_DIGEST"
+            echo "- Target: $TARGET_REF"
+            echo '- Platforms: linux/amd64, linux/arm64'
+            echo '- The complete source index digest and platform manifests were preserved.'
+          } >> "$GITHUB_STEP_SUMMARY"

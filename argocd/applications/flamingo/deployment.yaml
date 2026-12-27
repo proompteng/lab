@@ -1,0 +1,158 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flamingo
+  namespace: flamingo
+  labels:
+    app.kubernetes.io/name: flamingo
+    app.kubernetes.io/component: model-server
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  progressDeadlineSeconds: 14400
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flamingo
+      app.kubernetes.io/component: model-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: flamingo
+        app.kubernetes.io/component: model-server
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/hostname: turin
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+          imagePullPolicy: IfNotPresent
+          args:
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --model
+            - local-inference-lab/Qwen3.8-Flash-Next-NVFP4
+            - --revision
+            - 6c01ac378d22f6652c9f392c87700496eca8e5dc
+            - --tokenizer-revision
+            - 6c01ac378d22f6652c9f392c87700496eca8e5dc
+            - --served-model-name
+            - qwen38-flash-next-flamingo
+            - --trust-remote-code
+            - --dtype
+            - bfloat16
+            - --max-model-len
+            - "262144"
+            - --gpu-memory-utilization
+            - "0.90"
+            - --kv-cache-dtype
+            - fp8
+            - --attention-config.indexer_kv_dtype
+            - fp8
+            - --safetensors-load-strategy
+            - eager
+            - --moe-backend
+            - marlin
+            - --engram-config
+            - '{"cpu_offload":true}'
+            - --max-num-seqs
+            - "8"
+            - --max-num-batched-tokens
+            - "8192"
+            - --enable-prefix-caching
+            - --reasoning-parser
+            - qwen3
+            - --enable-auto-tool-choice
+            - --tool-call-parser
+            - qwen3_coder
+            - --optimization-level
+            - "2"
+            - --middleware
+            - serving_identity.ServingIdentityMiddleware
+          env:
+            - name: PYTHONPATH
+              value: /opt/flamingo
+            - name: FLAMINGO_SERVING_IMAGE
+              value: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+            - name: VLLM_ENABLE_CUDA_COMPATIBILITY
+              value: "1"
+            - name: HF_HOME
+              value: /models/huggingface
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_CACHE_ROOT
+              value: /models/vllm
+            - name: VLLM_LOGGING_LEVEL
+              value: INFO
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            httpGet:
+              path: /v1/models
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 240
+          readinessProbe:
+            httpGet:
+              path: /v1/models
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 4
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "4"
+              memory: 96Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: 144Gi
+              nvidia.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: serving-identity
+              mountPath: /opt/flamingo
+              readOnly: true
+            - name: model-cache
+              mountPath: /models
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: serving-identity
+          configMap:
+            name: flamingo-serving-identity
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: flamingo-model-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi

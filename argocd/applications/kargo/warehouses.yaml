@@ -1,0 +1,1174 @@
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: app
+  namespace: app-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/app').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - apps/app
+          - packages/design
+          - nix/images/app.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/packages.nix
+          - flake.nix
+          - flake.lock
+          - bun.lock
+          - argocd/applications/app
+          - package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - nix/images/relativize-bun-cache.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+          - tsconfig.base.json
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/app
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: synthesis
+  namespace: synthesis-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/synthesis').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - apps/synthesis
+          - packages/design
+          - nix/images/synthesis.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/packages.nix
+          - flake.nix
+          - flake.lock
+          - bun.lock
+          - argocd/applications/synthesis
+          - package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - tsconfig.base.json
+          - nix/images/relativize-bun-cache.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/synthesis
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: docs
+  namespace: docs-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/docs').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - apps/docs
+          - packages/design
+          - nix/images/docs.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/packages.nix
+          - flake.nix
+          - flake.lock
+          - bun.lock
+          - argocd/applications/docs
+          - package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - tsconfig.base.json
+          - nix/images/relativize-bun-cache.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/docs
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: bumba
+  namespace: bumba-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/bumba').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - services/bumba
+          - packages/temporal-bun-sdk
+          - nix/images/bumba.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/images/bun-workspace-deps-source.nix
+          - nix/images/bun-workspace-deps-source.test.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+          - bun.lock
+          - glob:**/package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - argocd/applications/bumba
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/bumba
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: oirat
+  namespace: oirat-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/oirat').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - services/oirat
+          - packages/discord
+          - nix/images/oirat.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/images/bun-workspace-deps-source.nix
+          - nix/images/bun-workspace-deps-source.test.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+          - bun.lock
+          - glob:**/package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - argocd/applications/oirat
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/oirat
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: froussard
+  namespace: froussard-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/froussard').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - apps/froussard
+          - packages/agent-contracts
+          - packages/otel
+          - nix/images/froussard.nix
+          - nix/images/bun-workspace-service.nix
+          - nix/images/bun-workspace-deps-source.nix
+          - nix/images/bun-workspace-deps-source.test.sh
+          - nix/images/prune-bun-dependency-metadata.sh
+          - bun.lock
+          - glob:**/package.json
+          - bunfig.toml
+          - .npmrc
+          - patches
+          - argocd/applications/froussard
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/froussard
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: arc-runner
+  namespace: arc-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/arc-runner').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - nix/images/arc-runner.nix
+          - nix/cache-doctor.sh
+          - nix/oci-doctor.sh
+          - nix/oci-push.sh
+          - nix/toolchain-doctor.sh
+          - argocd/applications/arc
+          - flake.nix
+          - flake.lock
+          - nix/packages.nix
+          - nix/cache-push.sh
+          - nix/oci-inspect-archive.sh
+          - nix/oci-release-contract.sh
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/arc-runner
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: ghcr.io/actions/actions-runner
+        imageSelectionStrategy: SemVer
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^2\.[0-9]+\.[0-9]+$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: attic
+  namespace: attic-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/attic').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - nix/images/attic.nix
+          - nix/images/attic-stream-nars.patch
+          - docs/nix-cache.md
+          - docs/nix-oci-real-image-build-adoption-plan.md
+          - argocd/applications/attic
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/attic
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: headlamp
+  namespace: headlamp-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/headlamp').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - nix/verify-headlamp-image-assets.sh
+          - services/headlamp
+          - nix/images/headlamp.nix
+          - argocd/applications/headlamp
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/headlamp
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: hermes-toolchain
+  namespace: hermes-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/hermes-toolchain').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - flake.lock
+          - flake.nix
+          - nix/images/hermes-toolchain.nix
+          - nix/images/openresearch-cli.nix
+          - nix/images/openresearch.json
+          - nix/packages.nix
+          - argocd/applications/hermes
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/hermes-toolchain
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: jangar
+  namespace: jangar-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/jangar').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/jangar').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/jangar').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/jangar').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
+      imageFrom('registry.ide-newton.ts.net/lab/jangar').Annotations['ai.proompteng.github-actions-run-id']
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - services/jangar
+          - services/bumba
+          - packages/temporal-bun-sdk/src
+          - packages/temporal-bun-sdk/package.json
+          - packages/temporal-bun-sdk/tsconfig.json
+          - patches/effect@4.1.4.patch
+          - nix/images/jangar.nix
+          - nix/images/openai-codex-cli.nix
+          - argocd/applications/jangar
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/jangar
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: torghut
+  namespace: torghut-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/torghut').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/torghut').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-notebook').Tag == imageFrom('registry.ide-newton.ts.net/lab/torghut').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-notebook').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/torghut-notebook').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-notebook').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ta').Tag == imageFrom('registry.ide-newton.ts.net/lab/torghut').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ta').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/torghut-ta').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ta').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ws').Tag == imageFrom('registry.ide-newton.ts.net/lab/torghut').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ws').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/torghut-ws').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-ws').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/signal-publisher').Tag == imageFrom('registry.ide-newton.ts.net/lab/torghut').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/signal-publisher').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/signal-publisher').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/signal-publisher').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab'
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/torghut
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/torghut-notebook
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/torghut-ta
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/torghut-ws
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/signal-publisher
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: bilig
+  namespace: bilig-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - argocd/applications/bilig
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/bilig-app
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^[0-9a-f]{40}$'
+        platform: linux/arm64/v8
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: analysis
+  namespace: analysis-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - argocd/applications/analysis
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/analysis
+        imageSelectionStrategy: Digest
+        discoveryLimit: 20
+        strictSemvers: true
+        constraint: latest
+        platform: linux/arm64
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: agents
+  namespace: agents-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-controller').Annotations['ai.proompteng.github-actions-run-id'] ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-controller').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-shell').Annotations['ai.proompteng.github-actions-run-id'] ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-shell').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Annotations['ai.proompteng.github-actions-run-id'] ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Annotations['ai.proompteng.github-actions-run-id'] ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-controller').Tag ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-shell').Tag ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Tag ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Tag ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - packages/agent-contracts
+          - packages/codex
+          - packages/cx-tools
+          - packages/otel
+          - packages/scripts/src/agents/ontology-bundle-sql.ts
+          - packages/scripts/src/agents/update-values.ts
+          - packages/scripts/src/agents/sync-auto-ontology-bundle.ts
+          - packages/scripts/src/agents/sync-auto-ontology-bundle-core.ts
+          - packages/temporal-bun-sdk
+          - services/agents
+          - services/anypi
+          - charts/agents/crds
+          - nix/images/agents.nix
+          - patches/effect@4.1.4.patch
+          - nix/images/antigravity-cli.nix
+          - nix/images/openresearch-cli.nix
+          - nix/images/openresearch.json
+          - nix/images/openai-codex-cli.nix
+          - nix/images/agentrun-tools.nix
+          - nix/images/agentrun-bayn-uv.sh
+          - services/bayn/research/pyproject.toml
+          - services/bayn/research/uv.lock
+          - argocd/applications/agents
+          - docs/agents/ontology
+          - charts/agents
+        excludePaths:
+          - services/agents/agentctl
+          - 'glob:services/agents/Dockerfile*'
+          - 'glob:**/__tests__/**'
+          - 'glob:**/__snapshots__/**'
+          - 'glob:**/tests/**'
+          - 'glob:**/*.test.ts'
+          - 'glob:**/*.test.tsx'
+          - 'glob:**/*.spec.ts'
+          - 'glob:**/*.spec.tsx'
+          - 'glob:**/*.md'
+          - 'glob:**/*.mdx'
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/agents-controller
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/agents-control-plane
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/agents-shell
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/agents-codex-runner
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/anypi
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: buzz
+  namespace: buzz-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/buzz').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - third_party/buzz
+          - .github/workflows/buzz-relay-build-push.yml
+          - argocd/applications/buzz
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/buzz
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: forgejo
+  namespace: forgejo-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: imageFrom('registry.ide-newton.ts.net/lab/forgejo').Tag == 'kargo-sha-'
+      + commitFrom('git@github.com:proompteng/lab.git').ID
+  subscriptions:
+  - git:
+      repoURL: git@github.com:proompteng/lab.git
+      branch: main
+      commitSelectionStrategy: NewestFromBranch
+      discoveryLimit: 20
+      strictSemvers: true
+      includePaths:
+      - .github/workflows/forgejo-image-publish.yml
+      - scripts/forgejo
+      - argocd/applications/forgejo
+  - image:
+      repoURL: registry.ide-newton.ts.net/lab/forgejo
+      imageSelectionStrategy: NewestBuild
+      discoveryLimit: 20
+      strictSemvers: true
+      allowTagsRegexes:
+      - ^kargo-sha-[0-9a-f]{40}$
+      platform: linux/amd64
+      cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: bayn
+  namespace: bayn-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.revision'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.revision'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn').Annotations['ai.proompteng.github-actions-run-id'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-broker-feed').Annotations['ai.proompteng.github-actions-run-id'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-broker-feed').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.revision'] + '-run-' + imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn').Tag == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-broker-feed').Tag == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn').Annotations['org.opencontainers.image.revision'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn').Annotations['org.opencontainers.image.source'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.source'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-broker-feed').Annotations['org.opencontainers.image.revision'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/bayn-broker-feed').Annotations['org.opencontainers.image.source'] == imageFrom('registry.ide-newton.ts.net/lab/bayn-research').Annotations['org.opencontainers.image.source']
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/bayn
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/bayn-research
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/bayn-broker-feed
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: restate
+  namespace: restate-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/restate').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/restate').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/restate').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/restate').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
+      imageFrom('registry.ide-newton.ts.net/lab/restate').Annotations['ai.proompteng.github-actions-run-id']
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - .github/workflows/restate-images.yml
+          - packages/scripts/src/restate
+          - services/restate
+          - argocd/applications/restate
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/restate
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: devbox
+  namespace: devbox-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/codex-devbox').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/codex-devbox').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/codex-devbox').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/codex-devbox').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
+      imageFrom('registry.ide-newton.ts.net/lab/codex-devbox').Annotations['ai.proompteng.github-actions-run-id']
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - services/devbox
+          - packages/scripts/src/shared/cli.ts
+          - packages/scripts/src/shared/docker.ts
+          - argocd/applications/devbox
+          - .github/workflows/codex-devbox.yml
+          - flake.nix
+          - flake.lock
+          - nix/packages.nix
+          - nix/toolchain-doctor.sh
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/codex-devbox
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes: ['^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$']
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: temporal-worker
+  namespace: temporal-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/temporal-worker').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/temporal-worker').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/temporal-worker').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/temporal-worker').Tag == 'kargo-sha-' +
+      commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
+      imageFrom('registry.ide-newton.ts.net/lab/temporal-worker').Annotations['ai.proompteng.github-actions-run-id']
+  subscriptions:
+    - git:
+        repoURL: git@github.com:proompteng/lab.git
+        branch: main
+        commitSelectionStrategy: NewestFromBranch
+        discoveryLimit: 20
+        strictSemvers: true
+        includePaths:
+          - services/temporal-worker
+          - argocd/applications/temporal
+          - argocd/applicationsets/platform.yaml
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/temporal-worker
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: ofz
+  namespace: ofz-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] + '-run-' + imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.tengri-schema'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.tengri-schema'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/tengri').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/tengri').Annotations['org.opencontainers.image.revision'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/tengri').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/tengri').Annotations['ai.proompteng.tengri-schema'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.tengri-schema'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/nanoagent').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/nanoagent').Annotations['org.opencontainers.image.revision'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/nanoagent').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/nanoagent').Annotations['ai.proompteng.tengri-schema'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.tengri-schema'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/proompteng').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/proompteng').Annotations['org.opencontainers.image.revision'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/proompteng').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/proompteng').Annotations['ai.proompteng.tengri-schema'] == imageFrom('registry.ide-newton.ts.net/lab/ofz').Annotations['ai.proompteng.tengri-schema']
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/ofz
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/tengri
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/nanoagent
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/proompteng
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}$'
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: aranzal
+  namespace: aranzal-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/aranzal').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/aranzal').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/aranzal').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab'
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/aranzal
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - ^kargo-sha-[0-9a-f]{40}$
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: opencode
+  namespace: opencode-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/opencode').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/opencode').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/opencode').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab'
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/opencode
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - ^kargo-sha-[0-9a-f]{40}$
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: relay
+  namespace: relay-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/relay').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/relay').Annotations['org.opencontainers.image.revision'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/relay').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab'
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/relay
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - ^kargo-sha-[0-9a-f]{40}$
+        platform: linux/amd64
+        cacheByTag: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: torghut-webull-feed
+  namespace: torghut-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  interval: 1m0s
+  freightCreationPolicy: Automatic
+  freightCreationCriteria:
+    expression: >-
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['ai.proompteng.github-actions-run-id'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['ai.proompteng.github-actions-run-id'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['org.opencontainers.image.revision'] != nil &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['org.opencontainers.image.revision'] != '' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['org.opencontainers.image.source'] == 'https://github.com/proompteng/lab' &&
+      imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Tag == 'kargo-sha-' + imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['org.opencontainers.image.revision'] + '-run-' + imageFrom('registry.ide-newton.ts.net/lab/torghut-webull-feed').Annotations['ai.proompteng.github-actions-run-id']
+  subscriptions:
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/torghut-webull-feed
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - ^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$
+        platform: linux/amd64
+        cacheByTag: true

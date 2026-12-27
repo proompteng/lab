@@ -1,0 +1,9 @@
+{
+  "repository": "code.forgejo.org/forgejo/forgejo",
+  "version": "17.0.3",
+  "indexDigest": "sha256:e35dcbe7539384afe5e90c42bb2a59c03763cfd971c0e4c46691638fc9415bcd",
+  "platforms": {
+    "amd64": "sha256:08011e26b4cd9df0f2f4c3678cfe405576dfc926ff8d37d4d81dd2593d9a261c",
+    "arm64": "sha256:160a54133fb335aea5f722ad4b41fbab8a80dbbaba4750a87722e0623257aa95"
+  }
+}

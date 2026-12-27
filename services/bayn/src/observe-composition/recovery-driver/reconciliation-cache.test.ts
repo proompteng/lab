@@ -1,0 +1,121 @@
+import { describe, expect, test } from 'bun:test'
+import { Effect, Exit, Result } from 'effect'
+
+import { restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
+import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
+import { fixtureStreamingReference } from '../../testing/streaming-market-fixture'
+import type { IntradayMarketDataService } from '../../market-data/intraday/model'
+import type { CycleDecisionDocument } from '../../shadow-decision-contract'
+import { persistenceDocumentFixture } from '../../system-assessment/decision-persistence.test-support'
+import { verifyDecisionBindingEvidence } from './reconciliation-cache'
+
+const makeCapturingMarketData = () => {
+  const seenSnapshots: Parameters<IntradayMarketDataService['verifyReference']>[0][] = []
+  const marketData: IntradayMarketDataService = {
+    check: Effect.void,
+    loadSnapshot: () => Effect.die('Unexpected loadSnapshot'),
+    verifyReference: (snapshot) =>
+      Effect.sync(() => {
+        seenSnapshots.push(snapshot)
+      }).pipe(Effect.andThen(fixtureStreamingReference(snapshot))),
+  }
+  return { marketData, seenSnapshots }
+}
+
+const withObservation = (
+  document: CycleDecisionDocument,
+  observation: unknown,
+  bindings?: CycleDecisionDocument['bindings'],
+): CycleDecisionDocument => {
+  if (!('strategyDecision' in document) || !isProtectedEntryTarget(document.strategyDecision))
+    throw new Error('Expected protected entry target')
+  return {
+    ...document,
+    ...(bindings === undefined ? {} : { bindings }),
+    strategyDecision: {
+      ...document.strategyDecision,
+      evidence: {
+        ...document.strategyDecision.evidence,
+        observation,
+      },
+    },
+  } as CycleDecisionDocument
+}
+
+describe('verifyDecisionBindingEvidence identity parity', () => {
+  test('reuses verifiedObservationSnapshot only on exact identity match and matches cold document', async () => {
+    const coldDocument = await Effect.runPromise(persistenceDocumentFixture)
+    if (!isProtectedEntryTarget(coldDocument.strategyDecision)) throw new Error('Expected protected entry target')
+    const binding = coldDocument.bindings.decisionMarketData ?? coldDocument.bindings.executionMarketData
+    if (binding === undefined || binding.schemaVersion !== 'bayn.execution-market-data-binding.v3')
+      throw new Error('Expected streaming decisionMarketData binding')
+
+    const coldCapture = makeCapturingMarketData()
+    const coldEvidence = await Effect.runPromise(verifyDecisionBindingEvidence(coldCapture.marketData, coldDocument))
+    expect(coldCapture.seenSnapshots.length).toBeGreaterThanOrEqual(1)
+
+    // Restore via the production observation path to obtain an authentic frozen verified observation.
+    const restored = Result.getOrThrow(restoreJevObservation(coldDocument.strategyDecision.evidence.observation))
+    const verifiedSnapshot = verifiedObservationSnapshot(restored.observation)
+    expect(verifiedSnapshot).toBeDefined()
+    if (verifiedSnapshot === undefined) return
+
+    const warmDocument = withObservation(coldDocument, restored.observation)
+    const warmCapture = makeCapturingMarketData()
+    const warmEvidence = await Effect.runPromise(verifyDecisionBindingEvidence(warmCapture.marketData, warmDocument))
+    expect(warmEvidence).toEqual(coldEvidence)
+    expect(warmCapture.seenSnapshots[0]).toBe(verifiedSnapshot)
+  })
+
+  test('falls back and rejects tampered binding fields even when snapshotId, contentHash, and observedAt match', async () => {
+    const coldDocument = await Effect.runPromise(persistenceDocumentFixture)
+    if (!isProtectedEntryTarget(coldDocument.strategyDecision)) throw new Error('Expected protected entry target')
+    const binding = coldDocument.bindings.decisionMarketData
+    if (binding === undefined || binding.schemaVersion !== 'bayn.execution-market-data-binding.v3')
+      throw new Error('Expected streaming decisionMarketData binding')
+
+    const restored = Result.getOrThrow(restoreJevObservation(coldDocument.strategyDecision.evidence.observation))
+
+    // Tamper streaming.sequence while keeping snapshotId, contentHash, and observedAt unchanged.
+    const tamperedDocument = withObservation(coldDocument, restored.observation, {
+      ...coldDocument.bindings,
+      decisionMarketData: {
+        ...binding,
+        streaming: {
+          ...binding.streaming,
+          sequence: binding.streaming.sequence + 1,
+        },
+      },
+    })
+    const capture = makeCapturingMarketData()
+    const exit = await Effect.runPromiseExit(verifyDecisionBindingEvidence(capture.marketData, tamperedDocument))
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === 'Fail') {
+      expect(exit.cause.reasons[0].error.failure).toBe('contract')
+    }
+    expect(capture.seenSnapshots).toHaveLength(0)
+  })
+
+  test('falls back and rejects when decisionMarketDataRows differ from retained observation rows', async () => {
+    const coldDocument = await Effect.runPromise(persistenceDocumentFixture)
+    if (!isProtectedEntryTarget(coldDocument.strategyDecision)) throw new Error('Expected protected entry target')
+    const restored = Result.getOrThrow(restoreJevObservation(coldDocument.strategyDecision.evidence.observation))
+
+    // Clone and corrupt bars inside strategyDecision.evidence.observation.rows (breaks rows === retainedObservation.rows).
+    const mutatedRows = {
+      ...restored.observation.rows,
+      bars: restored.observation.rows.bars.slice(0, -1),
+    }
+    const tamperedDocument = withObservation(coldDocument, {
+      ...restored.observation,
+      rows: mutatedRows,
+    })
+    const capture = makeCapturingMarketData()
+    const exit = await Effect.runPromiseExit(verifyDecisionBindingEvidence(capture.marketData, tamperedDocument))
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === 'Fail') {
+      expect(exit.cause.reasons[0].error.failure).toBe('contract')
+    }
+    expect(capture.seenSnapshots).toHaveLength(0)
+  })
+})

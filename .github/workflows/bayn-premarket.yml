@@ -1,0 +1,80 @@
+name: BAYN premarket
+
+on:
+  schedule:
+    - cron: '45 8 * * 1-5'
+      timezone: America/New_York
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: arc-amd64
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+      session: ${{ steps.verify.outputs.session }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Verify the promoted images, market data, session and broker
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for app in bayn torghut; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/argocd/applications/$app/kustomization.yaml?ref=kargo/$app" \
+              >"$RUNNER_TEMP/$app.yaml"
+          done
+          bun services/bayn/scripts/bayn-readiness.mjs "$RUNNER_TEMP/bayn.yaml" "$RUNNER_TEMP/torghut.yaml" \
+            | tee "$RUNNER_TEMP/status.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r 'select(.status == "READY") | "revision=\(.revision)\nsession=\(.session)"' \
+            "$RUNNER_TEMP/status.json" >> "$GITHUB_OUTPUT"
+      - name: Report shadow calendar faults independently
+        if: always()
+        run: bun services/bayn/scripts/bayn-readiness.mjs --shadows | tee -a "$GITHUB_STEP_SUMMARY"
+
+  replay:
+    needs: preflight
+    if: needs.preflight.outputs.revision != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.preflight.outputs.revision }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.11.1
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn
+      - name: Replay the deployed BAYN revision with an isolated broker
+        env:
+          SESSION: ${{ needs.preflight.outputs.session }}
+        run: |
+          set -euo pipefail
+          bash services/bayn/scripts/test-market-data-replay.sh --session | tee "$RUNNER_TEMP/replay.log"
+          grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" >> "$GITHUB_STEP_SUMMARY"
+          echo '{"strategyEvidence":"SIMULATED_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            [[ $(date +%s) -lt $(TZ=America/New_York date -d "$SESSION 09:25" +%s) ]]
+          fi

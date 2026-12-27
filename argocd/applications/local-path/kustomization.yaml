@@ -1,0 +1,34 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The pinned upstream manifests already declare local-path-storage. A global
+# namespace also namespaces the cluster-scoped admission policies in Kustomize.
+resources:
+  - github.com/rancher/local-path-provisioner/deploy?ref=v0.0.39
+  - storageclass-ci-amd64.yaml
+  - storageclass-bayn-wal.yaml
+  - compute-local-admission.yaml
+  - bayn-ledger-retention.yaml
+images:
+  - name: docker.io/rancher/local-path-provisioner
+    newName: docker.io/rancher/local-path-provisioner
+    newTag: v0.0.39
+    digest: sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7
+patches:
+  - target:
+      kind: Namespace
+      name: local-path-storage
+    patch: |-
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: local-path-storage
+      $patch: delete
+  - target:
+      kind: ConfigMap
+      name: local-path-config
+      namespace: local-path-storage
+    path: patches/local-path-config.patch.yaml
+  - target:
+      kind: StorageClass
+      name: local-path
+    path: patches/local-path-storageclass.patch.yaml

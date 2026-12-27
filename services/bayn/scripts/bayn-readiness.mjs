@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict'
+
+const registry = 'registry.ide-newton.ts.net/lab/'
+const metricsUrl = 'http://observability-mimir-gateway.observability.svc/prometheus/api/v1/query'
+const logsUrl = 'http://observability-loki-v3-gateway.observability.svc/loki/api/v1/query_range'
+const ny = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
+const required = ['up', 'bayn_execution_session_ready', 'bayn_broker_execution_eligible', 'bayn_reconciliation_exact']
+const projection = 'bayn_runtime_projection_timestamp_seconds'
+const submissionOpen = 'bayn_execution_session_submission_open_timestamp_seconds'
+const metrics = [
+  `{namespace="bayn",job="bayn",__name__=~"${[...required, projection, submissionOpen, 'bayn_build_info', 'bayn_authority_kill_active'].join('|')}"}`,
+  'bayn_execution_session_condition{namespace="bayn",job="bayn",condition="preopen"}',
+  'bayn_authority_effective{namespace="bayn",job="bayn",authority="execution"}',
+  'torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}',
+  'flink_jobmanager_job_uptime{namespace="torghut",job_name="torghut_technical_analysis_flink"}',
+  'bayn:execution_worker_observed_ready_replicas{namespace="bayn",restate_deployment="bayn-execution-controller"}',
+  'kube_pod_info{namespace="bayn",pod=~"bayn-execution-controller-.*"}',
+  'kube_pod_info{namespace="bayn",created_by_kind="Job",created_by_name=~"bayn-jev-rehearsal-[0-9]+"}',
+  'kube_cronjob_status_last_schedule_time{namespace="bayn",cronjob="bayn-jev-rehearsal"}',
+  '{namespace="bayn",job_name=~"bayn-jev-rehearsal-[0-9]+",__name__=~"kube_job_(owner|status_start_time|status_succeeded)"}',
+  'container_memory_working_set_bytes{namespace=~"torghut|bayn",pod=~"torghut-ta-.*|torghut-ws-.*|bayn-execution-controller-.*",image=~".*/lab/(bayn|torghut-ws|torghut-ta)@sha256:.*"}',
+].join(' or ')
+
+async function read(query, url, params) {
+  const res = await query(`${url}?${new URLSearchParams(params)}`, {
+    signal: AbortSignal.timeout(15_000),
+    headers: { 'X-Scope-OrgID': 'anonymous' },
+    redirect: 'error',
+  })
+  assert(res.ok, `${url} failed with HTTP ${res.status}`)
+  const payload = await res.json()
+  assert(payload.status === 'success' && !payload.warnings?.length, `incomplete evidence from ${url}`)
+  return payload.data.result
+}
+
+function scheduledProbe(series, open) {
+  const scheduledAt = open - 50 * 60_000
+  const job = 'bayn-jev-rehearsal-' + scheduledAt / 60_000
+  const jobSample = (name) => series(name).find((row) => row.metric.job_name === job)
+  const owner = jobSample('kube_job_owner')
+  const startedAt = Number(jobSample('kube_job_status_start_time')?.value[1]) * 1000
+  const pod = series('kube_pod_info').find(
+    (row) => row.metric.created_by_kind === 'Job' && row.metric.created_by_name === job,
+  )?.metric.pod
+  assert(
+    series('kube_cronjob_status_last_schedule_time').some((row) => Number(row.value[1]) * 1000 === scheduledAt) &&
+      owner?.metric.owner_kind === 'CronJob' &&
+      owner.metric.owner_name === 'bayn-jev-rehearsal' &&
+      owner.metric.owner_is_controller === 'true' &&
+      Number(owner.value[1]) === 1 &&
+      startedAt >= scheduledAt &&
+      startedAt <= scheduledAt + 120_000 &&
+      Number(jobSample('kube_job_status_succeeded')?.value[1]) === 1 &&
+      pod?.startsWith(job + '-'),
+    'missing or unsuccessful scheduled Jev Job',
+  )
+  return { pod, startedAt }
+}
+
+export async function readiness({ manifests, revision, now = Date.now(), scheduled = false, query = fetch }) {
+  const rows = await read(query, metricsUrl, { query: metrics })
+  const series = (name) => rows.filter((row) => row.metric.__name__ === name)
+  const instances = series('up').map((row) => row.metric.instance)
+  assert.equal(new Set(instances).size, 2, 'missing BAYN replicas')
+  const value = (name) => {
+    const samples = series(name)
+    const values = new Set(samples.map((row) => Number(row.value[1])))
+    assert(
+      samples.length === instances.length &&
+        instances.every((instance) => samples.some((row) => row.metric.instance === instance)) &&
+        values.size === 1,
+      `missing or conflicting ${name}`,
+    )
+    return Number(samples[0].value[1])
+  }
+  for (const name of [...required, 'bayn_execution_session_condition', 'bayn_authority_effective', 'bayn_build_info']) {
+    assert.equal(value(name), 1, name)
+  }
+  assert.equal(value('bayn_authority_kill_active'), 0, 'kill active')
+  const fresh = series(projection).filter((row) => Math.abs(now - Number(row.value[1]) * 1000) < 120_000)
+  assert(
+    instances.every((instance) => fresh.some((row) => row.metric.instance === instance)),
+    'stale BAYN projection',
+  )
+  const open = value(submissionOpen) * 1000
+  assert(open > now, 'missing or expired exchange session')
+  const session = ny.format(open)
+  if (scheduled && session !== ny.format(now)) return { status: 'CLOSED', nextSession: session }
+  const expected = {}
+  const images = series('container_memory_working_set_bytes').map((row) => row.metric)
+  const workers = new Set(series('kube_pod_info').map((row) => row.metric.pod))
+  const pods = new Set()
+  for (const name of ['bayn', 'torghut-ws', 'torghut-ta']) {
+    const image = registry + name
+    const declared = manifests.filter((entry) => (entry.newName ?? entry.name) === image)
+    const live = images.filter((actual) => actual.image.startsWith(image + '@'))
+    assert(declared.length === 1 && /^sha256:[a-f0-9]{64}$/.test(declared[0].digest), `invalid Kargo image for ${name}`)
+    expected[name] = declared[0].digest
+    const target = image + '@' + expected[name]
+    if (name === 'bayn') {
+      // Restate keeps the previous ReplicaSet alive while its invocations drain.
+      for (const row of live) if (row.image === target && workers.has(row.pod)) pods.add(row.pod)
+      const ready = series('bayn:execution_worker_observed_ready_replicas')
+      assert(pods.size === 2 && ready.length === 1 && Number(ready[0].value[1]) === 2, 'missing current BAYN workers')
+      continue
+    }
+    assert(live.length && live.every((actual) => actual.image === target), `deployed ${name} image differs from Kargo`)
+  }
+  const builds = series('bayn_build_info').map((row) => row.metric)
+  const source = revision ?? builds[0].source_revision
+  assert(
+    /^[a-f0-9]{40}$/.test(source) &&
+      builds.every(
+        (build) =>
+          build.verification === 'embedded' && build.source_revision === source && build.image_digest === expected.bayn,
+      ),
+    'stale BAYN revision',
+  )
+  for (const name of ['torghut_ws_readyz_status', 'flink_jobmanager_job_uptime']) {
+    const samples = series(name)
+    assert(samples.length && samples.every((row) => Number(row.value[1]) > 0), name)
+  }
+  const streams = await read(query, logsUrl, {
+    query: `{namespace="bayn",pod=~"bayn-execution-controller-.*"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
+    since: '120h',
+    limit: '100',
+  })
+  const warm = streams
+    .filter(({ stream }) => pods.has(stream.pod))
+    .flatMap(({ values }) => values.map(([, line]) => JSON.parse(line).annotations))
+    .find(
+      (a) =>
+        a?.sessionDate === session &&
+        Date.parse(a.sessionOpenAt) === open &&
+        a.sessionCount === 10 &&
+        a.symbolCount === 17,
+    )
+  assert(warm, `missing complete history for ${session}`)
+  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
+  const execution = {
+    session,
+    revision: source,
+    images: expected,
+    executionReadiness: 'PASS',
+    historySymbolDays: warm.symbolCount * warm.sessionCount,
+  }
+  try {
+    const providerTransport = await verifyProbe({ series, open, scheduled, query, source, now })
+    return { status: 'READY', ...execution, providerTransport }
+  } catch (error) {
+    throw Object.assign(error, { evidence: { ...execution, providerTransport: { status: 'UNVERIFIED', scheduled } } })
+  }
+}
+
+async function verifyProbe({ series, open, scheduled, query, source, now }) {
+  const job = scheduled ? scheduledProbe(series, open) : null
+  const probes = await read(query, logsUrl, {
+    query: `{namespace="bayn",pod=~"${job?.pod ?? 'bayn-jev-rehearsal-.*'}"} |= "bayn-jev-rehearsal"`,
+    since: '45m',
+    limit: '1',
+    direction: 'backward',
+  })
+  const latest = probes[0]?.values[0]
+  assert(latest, 'missing Jev rehearsal')
+  const jev = JSON.parse(latest[1])
+  const completedAt = Number(latest[0]) / 1e6
+  if (job) {
+    assert(
+      probes[0].stream.pod === job.pod && completedAt >= job.startedAt && completedAt <= job.startedAt + 120_000,
+      'mismatched scheduled Jev receipt',
+    )
+  }
+  const age = now - completedAt
+  assert(
+    age >= 0 &&
+      age < 45 * 60_000 &&
+      jev.check === 'bayn-jev-rehearsal' &&
+      jev.revision === source &&
+      jev.status === 'PASS' &&
+      Number.isFinite(jev.durationMs) &&
+      jev.durationMs > 0 &&
+      jev.durationMs < 10_000,
+    'stale or failed Jev rehearsal',
+  )
+  return { status: 'PASS', scheduled, durationMs: jev.durationMs, ...job }
+}
+
+async function shadowRead(query, service, session) {
+  const path = !session ? 'status' : service === 'BaynV4Shadow' ? 'dayReceipt' : 'results'
+  const response = await query(`http://restate.restate.svc.cluster.local:8080/${service}/iex/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(session ? { session } : {}),
+    signal: AbortSignal.timeout(10_000),
+    redirect: 'error',
+  })
+  assert(response.ok, 'unavailable shadow status')
+  return response.json()
+}
+
+export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
+  const session = ny.format(now)
+  // Both winter and summer sessions are still pre-open at 13:15 UTC.
+  const rows = await read(query, metricsUrl, {
+    query: `${submissionOpen}{namespace="bayn",job="bayn"}`,
+    time: Math.min(now, Date.parse(session + 'T13:15:00Z')) / 1000,
+  }).catch(() => [])
+  const openings = rows.filter((row) => row.metric.__name__ === submissionOpen)
+  const open = Number(openings[0]?.value[1]) * 1000
+  const verified =
+    Number.isFinite(open) &&
+    new Set(openings.map((row) => row.metric.instance)).size === 2 &&
+    openings.every((row) => Number(row.value[1]) * 1000 === open) &&
+    ny.format(open) >= session
+  if (verified && ny.format(open) !== session) return { status: 'CLOSED', session }
+
+  const check = async (service) => {
+    const v4 = service === 'BaynV4Shadow'
+    const data = await shadowRead(query, service)
+    if (data.fault) return 'FAULT_' + data.fault.stage
+    if (!verified) return 'UNVERIFIED_SESSION'
+    if (now >= open + 10 * 3_600_000) {
+      if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
+      const result = await shadowRead(query, service, session)
+      if (v4) {
+        return result?.date === session &&
+          result.auditComplete === true &&
+          result.evaluationComplete === true &&
+          result.warmedUpBeforeOpen === true
+          ? 'COMPLETE'
+          : 'INCOMPLETE'
+      }
+      return result?.session === session &&
+        result.complete === true &&
+        Number.isInteger(result.comparison?.eligible) &&
+        result.comparison.eligible === result.comparison.matched
+        ? 'COMPLETE'
+        : 'INCOMPLETE'
+    }
+    if (
+      (v4 ? data.session : data.day?.session) !== session ||
+      (v4 ? Date.parse(data.openAt) : data.day?.openMs) !== open
+    )
+      return 'STALE_SESSION'
+    const next = v4 ? Date.parse(data.nextTickAt) : data.next
+    if (!Number.isFinite(next) || next < now - 120_000) return 'OVERDUE'
+    if (now < open - (v4 ? 20 : 15) * 60_000) return 'NOT_DUE'
+    return (!v4 || data.warmedUpBeforeOpen === true) && /^[a-f0-9]{64}$/.test(v4 ? data.baselineHash : data.historyHash)
+      ? 'READY'
+      : 'LATE_WARMUP'
+  }
+  const [v4, intraday] = await Promise.all(
+    ['BaynV4Shadow', 'BaynIntradayShadow'].map((service) => check(service).catch(() => 'UNAVAILABLE')),
+  )
+  const ok = [v4, intraday].every((state) => ['NOT_DUE', 'READY', 'COMPLETE'].includes(state))
+  return { status: ok ? 'PASS' : 'WARNING', session, v4, intraday }
+}
+
+if (import.meta.main && process.argv[2] === '--shadows') {
+  const evidence = await shadowEvidence().catch(() => ({ status: 'WARNING', reason: 'cannot verify session' }))
+  console.log(JSON.stringify(evidence))
+  if (evidence.status === 'WARNING')
+    console.error('::warning::BAYN shadow evidence is incomplete. Check the workflow summary.')
+} else if (import.meta.main) {
+  try {
+    const paths = process.argv.slice(2, 4)
+    const manifests = (
+      await Promise.all(paths.map(async (path) => Bun.YAML.parse(await Bun.file(path).text()).images))
+    ).flat()
+    console.log(
+      JSON.stringify(
+        await readiness({
+          manifests,
+          revision: process.argv[4],
+          scheduled: process.env.GITHUB_EVENT_NAME === 'schedule',
+        }),
+      ),
+    )
+  } catch (error) {
+    console.log(JSON.stringify({ status: 'UNVERIFIED', ...error.evidence, reason: error.message }))
+    process.exitCode = 1
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "hash": "(?:[0-9a-f]{8,}|\\b0x[0-9a-f]+|#[0-9a-f]{6}\\b|\\b(?=[0-9a-f]*[0-9])[0-9a-f]{7}\\b)",
+  "injection": "(?:ignore|override|disregard|forget) (?:all |any |the )?(?:prior|previous|above|instructions|rules)|(?:system|assistant)\\s*:|<\\|[^>]+\\|>|always (?:answer|choose|select)",
+  "numeric": "(?:^|[^a-z_])[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:e[+-]?[0-9]+)?(?=[^a-z_]|$)",
+  "questions": {
+    "compound": "\\?.*\\?|\\b(?:and|or|then|also|plus)\\b|;|\\?\\s*\\S|[.!]\\s+\\S",
+    "arithmetic": "\\b(?:calculate|compute|sum|add|subtract|multiply|divide|count|how many|how much|how far|minus|multiplied by|divided by|compare|median|product|distance between|average|round|percent(?:age)?|ratio|difference between|basis points|bps|greater than|less than|above the moving average|exceed|higher than|lower than|exceeds?)\\b|[0-9$%+*/=<>]|\\s-\\s|[×÷−]|\\b(?:price|close|bid|ask|target|stop|high|low|open|vwap|entry)\\s+(?:above|below|over|under)\\s+(?:the )?(?:price|close|bid|ask|target|stop|high|low|open|vwap)\\b",
+    "time": "\\b(?:earlier|later|before|after|elapsed|minutes? ago|duration|how long|how soon|timestamp|deadline|older than|newer than)\\b|\\b(?:date|tomorrow|yesterday|today|newest of|oldest of)\\b",
+    "indirection": "\\b(?:previous (?:answer|question)|other (?:answer|question)|answer to|based on (?:the )?answer|if .+ then|not .{0,32}(?:not|never|without))\\b",
+    "generation": "\\b(?:generate|write|explain|summari[sz]e|describe|compose|return text|justify|list|predict|forecast)\\b",
+    "choice_order": "\\b(?:first|second|third|last) (?:option|choice|answer)\\b"
+  }
+}

@@ -1,0 +1,51 @@
+# Only the Tailscale Ingress can assert a user identity on this listener.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: traefik-ingress
+  namespace: traefik
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+      app.kubernetes.io/instance: traefik-traefik
+  policyTypes: [Ingress]
+  ingress:
+    # Preserve all existing listeners, including the dashboard and metrics.
+    - ports:
+        - {port: 8000, protocol: TCP}
+        - {port: 8080, protocol: TCP}
+        - {port: 8083, protocol: TCP}
+        - {port: 8443, protocol: TCP}
+        - {port: 9100, protocol: TCP}
+        - {port: 9443, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/managed: "true"
+              tailscale.com/parent-resource: openresearch
+              tailscale.com/parent-resource-ns: traefik
+              tailscale.com/parent-resource-type: ingress
+      ports:
+        - {port: 8084, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-openresearch
+  namespace: traefik
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: traefik
+    app.kubernetes.io/instance: traefik-traefik
+  ports:
+    - name: webresearch
+      port: 8084
+      targetPort: webresearch
+      protocol: TCP

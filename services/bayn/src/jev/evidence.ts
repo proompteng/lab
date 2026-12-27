@@ -1,0 +1,353 @@
+import { Data, Result, Schema } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
+import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
+import { JevFailure } from './contract'
+import {
+  EntryInferenceInputSchema,
+  isPreparedEntryInferenceInput,
+  prepareEntryInferenceInput,
+  preparedEntryInferenceSource,
+  type EntryInferenceInput,
+  type PreparedEntryInferenceInput,
+  type PreparedEntryInferenceSource,
+} from './entry-inference-input'
+import {
+  EntryInferenceCompletionSchema,
+  decodeEntryInferenceCompletion,
+  decodePreparedEntryInferenceCompletion,
+  isAuthenticatedEntryInferenceCompletion,
+} from './entry-inference-evidence'
+
+const RequestBindingSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-evaluation-request.v3'),
+  cycleId: Sha256Schema,
+  authorityGenerationHash: Sha256Schema,
+  snapshotId: Sha256Schema,
+  symbol: SymbolSchema,
+  observedAt: UtcInstantSchema,
+  expiresAt: UtcInstantSchema,
+})
+const RequestMaterialSchema = Schema.Struct({
+  ...RequestBindingSchema.fields,
+  requestHash: Sha256Schema,
+  request: EntryInferenceInputSchema,
+})
+export const JevEvaluationRequestSchema = Schema.Struct({ ...RequestMaterialSchema.fields, requestId: Sha256Schema })
+export type JevEvaluationRequest = typeof JevEvaluationRequestSchema.Type
+
+export enum JevOutcome {
+  Completed = 'COMPLETED',
+  Failed = 'FAILED',
+}
+const ReceiptMaterialSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-evaluation-receipt.v3'),
+  requestId: Sha256Schema,
+  startedAt: UtcInstantSchema,
+  completedAt: UtcInstantSchema,
+  outcome: Schema.Union([
+    Schema.Struct({
+      status: Schema.Literal(JevOutcome.Completed),
+      completion: Schema.suspend(() => EntryInferenceCompletionSchema),
+    }),
+    Schema.Struct({ status: Schema.Literal(JevOutcome.Failed), failure: Schema.Enum(JevFailure) }),
+  ]),
+})
+export const JevEvaluationReceiptSchema = Schema.Struct({ ...ReceiptMaterialSchema.fields, receiptHash: Sha256Schema })
+export type JevEvaluationReceipt = typeof JevEvaluationReceiptSchema.Type
+
+// Diagnostic-only categories; never persisted into evidence or used to authorize entry.
+export enum JevAvailabilityReason {
+  InvalidEvidence = 'INVALID_EVIDENCE',
+  PolicyMismatch = 'POLICY_MISMATCH',
+  OutsideValidityWindow = 'OUTSIDE_VALIDITY_WINDOW',
+  IncompleteBatch = 'INCOMPLETE_BATCH',
+  InferenceIncomplete = 'INFERENCE_INCOMPLETE',
+  InferenceFailed = 'INFERENCE_FAILED',
+  NoUsableCandidates = 'NO_USABLE_CANDIDATES',
+  NotCommitted = 'NOT_COMMITTED',
+}
+export class JevEvidenceError extends Data.TaggedError('JevEvidenceError')<{
+  readonly message: string
+  readonly availabilityReason?: JevAvailabilityReason
+}> {}
+const invalid = (message: string, availabilityReason?: JevAvailabilityReason) =>
+  Result.fail(new JevEvidenceError({ message, ...(availabilityReason === undefined ? {} : { availabilityReason }) }))
+
+// Only a closed category is exposed: decoder messages may contain untrusted evidence.
+export const jevAvailabilityMessage = (reason: JevAvailabilityReason) => `Jev batch unavailable: ${reason}`
+const entrySource = (request: JevEvaluationRequest) => ({
+  requestId: request.requestId,
+  input: request.request,
+  observedAt: request.observedAt,
+  expiresAt: request.expiresAt,
+})
+
+const PreparedJevEvaluationRequestTypeId: unique symbol = Symbol('PreparedJevEvaluationRequest')
+
+export interface PreparedJevEvaluationRequest {
+  readonly [PreparedJevEvaluationRequestTypeId]: true
+  readonly request: JevEvaluationRequest
+  readonly input: PreparedEntryInferenceSource
+}
+
+const preparedJevEvaluationRequestFlag = createInternalFlag('bayn.jev.preparedJevEvaluationRequest')
+const preparedEvaluationRequestByRequestSlot = createInternalSlot<PreparedJevEvaluationRequest>(
+  'bayn.jev.preparedEvaluationRequestByRequest',
+)
+const verifiedEvaluationReceiptSlot = createInternalSlot<{
+  readonly requestId: string
+  readonly receipt: JevEvaluationReceipt
+}>('bayn.jev.verifiedEvaluationReceipt')
+
+export const isVerifiedJevEvaluationReceipt = (requestId: string, value: unknown): value is JevEvaluationReceipt => {
+  if (!isFrozenEvidence(value)) return false
+  const record = verifiedEvaluationReceiptSlot.get(value)
+  return record !== undefined && record.receipt === value && record.requestId === requestId
+}
+
+export const isPreparedJevEvaluationRequest = (value: unknown): value is PreparedJevEvaluationRequest =>
+  preparedJevEvaluationRequestFlag.has(value)
+
+const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, prepared: PreparedEntryInferenceInput) =>
+  Result.gen(function* () {
+    const source = yield* preparedEntryInferenceSource(prepared)
+    const expiresAtMs = parseUtcMillis(material.expiresAt)
+    const observedAtMs = parseUtcMillis(material.observedAt)
+    if (
+      material.symbol !== source.input.chartSource.symbol ||
+      source.input.chartSource.windowEndAt > material.observedAt ||
+      source.requestHash !== material.requestHash ||
+      expiresAtMs === undefined ||
+      observedAtMs === undefined ||
+      expiresAtMs - observedAtMs !== source.input.protocol.inferenceValidityMs
+    )
+      return yield* invalid('Entry evaluation request has a mismatched source, hash or original validity interval')
+    const request: JevEvaluationRequest = {
+      ...material,
+      request: source.input,
+      requestId: yield* canonicalHashV1Result(material),
+    }
+    const evaluation: PreparedJevEvaluationRequest = {
+      [PreparedJevEvaluationRequestTypeId]: true,
+      request,
+      input: source,
+    }
+    preparedJevEvaluationRequestFlag.mark(evaluation)
+    preparedEvaluationRequestByRequestSlot.attach(request, evaluation)
+    freezeEvidence(request)
+    return Object.freeze(evaluation)
+  })
+
+const invalidRequest = () =>
+  new JevEvidenceError({ message: 'Entry evaluation request is malformed or does not reproduce' })
+
+export const prepareJevEvaluationRequest = (
+  binding: typeof RequestBindingSchema.Type,
+  input: PreparedEntryInferenceInput,
+) => {
+  if (!isPreparedEntryInferenceInput(input)) return Result.fail(invalidRequest())
+  return Schema.decodeUnknownResult(
+    RequestBindingSchema,
+    strictParseOptions,
+  )(binding).pipe(
+    Result.flatMap((material) =>
+      sealJevEvaluationRequest({ ...material, request: input.input, requestHash: input.requestHash }, input),
+    ),
+    Result.mapError(invalidRequest),
+  )
+}
+
+export const makeJevEvaluationRequest = (input: unknown) =>
+  Result.gen(function* () {
+    const material = yield* Schema.decodeUnknownResult(RequestMaterialSchema, strictParseOptions)(input)
+    const prepared = yield* prepareEntryInferenceInput(material.request)
+    return (yield* sealJevEvaluationRequest(material, prepared)).request
+  }).pipe(Result.mapError(invalidRequest))
+
+export const decodePreparedJevEvaluationRequest = (input: unknown) => {
+  if (isFrozenEvidence(input)) {
+    const existing = preparedEvaluationRequestByRequestSlot.get(input)
+    if (existing !== undefined && existing.request === input) return Result.succeed(existing)
+  }
+  return Result.gen(function* () {
+    const { requestId, ...material } = yield* Schema.decodeUnknownResult(
+      JevEvaluationRequestSchema,
+      strictParseOptions,
+    )(input)
+    const prepared = yield* prepareEntryInferenceInput(material.request)
+    const evaluation = yield* sealJevEvaluationRequest(material, prepared)
+    if (evaluation.request.requestId !== requestId) return yield* invalid('Stored entry request identity differs')
+    return evaluation
+  }).pipe(
+    Result.mapError(() => new JevEvidenceError({ message: 'Stored entry request is malformed or does not reproduce' })),
+  )
+}
+
+export const decodeJevEvaluationRequest = (input: unknown) =>
+  Result.map(decodePreparedJevEvaluationRequest(input), ({ request }) => request)
+
+const PreparedCompletedReceiptMaterialSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-evaluation-receipt.v3'),
+  requestId: Sha256Schema,
+  startedAt: UtcInstantSchema,
+  completedAt: UtcInstantSchema,
+  outcome: Schema.Struct({
+    status: Schema.Literal(JevOutcome.Completed),
+    completion: Schema.Unknown,
+  }),
+})
+const decodePreparedCompletedReceiptMaterial = Schema.decodeUnknownResult(
+  PreparedCompletedReceiptMaterialSchema,
+  strictParseOptions,
+)
+const decodeReceiptMaterial = Schema.decodeUnknownResult(ReceiptMaterialSchema, strictParseOptions)
+
+const completionBinding = (request: JevEvaluationRequest) => ({
+  requestId: request.requestId,
+  observedAt: request.observedAt,
+  expiresAt: request.expiresAt,
+  inputHash: request.requestHash,
+})
+
+const sealJevEvaluationReceipt = (
+  request: JevEvaluationRequest,
+  material: typeof ReceiptMaterialSchema.Type,
+  prepared?: PreparedEntryInferenceSource,
+) =>
+  Result.gen(function* () {
+    if (
+      material.requestId !== request.requestId ||
+      material.startedAt < request.observedAt ||
+      material.completedAt < material.startedAt
+    )
+      return yield* invalid('Entry receipt has a mismatched request or regressed clock')
+    if (material.outcome.status === JevOutcome.Completed) {
+      const authenticated = isAuthenticatedEntryInferenceCompletion(
+        completionBinding(request),
+        material.outcome.completion,
+      )
+      const completion = authenticated
+        ? material.outcome.completion
+        : yield* (() => {
+            const source = entrySource(request)
+            const preparedInput =
+              prepared ??
+              (isFrozenEvidence(request) ? preparedEvaluationRequestByRequestSlot.get(request)?.input : undefined)
+            return preparedInput === undefined
+              ? decodeEntryInferenceCompletion(source, material.outcome.completion)
+              : decodePreparedEntryInferenceCompletion(source, preparedInput, material.outcome.completion)
+          })()
+      if (
+        completion.completedAt > material.completedAt ||
+        completion.handoff.recordedAt < material.startedAt ||
+        ('visual' in completion.handoff.disposition &&
+          completion.handoff.disposition.visual.startedAt < material.startedAt)
+      )
+        return yield* invalid('Entry receipt precedes its provider evidence or dispatch claim')
+    } else if (
+      material.outcome.failure === JevFailure.NotDispatched &&
+      (material.startedAt >= request.expiresAt || material.completedAt < request.expiresAt)
+    ) {
+      return yield* invalid('Undispatched entry evidence must prove expiry after a valid original claim')
+    }
+    const receipt: JevEvaluationReceipt = { ...material, receiptHash: yield* canonicalHashV1Result(material) }
+    verifiedEvaluationReceiptSlot.attach(receipt, { requestId: request.requestId, receipt })
+    return freezeEvidence(receipt)
+  })
+
+export const makeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) => {
+  if (
+    typeof input === 'object' &&
+    input !== null &&
+    'outcome' in input &&
+    typeof input.outcome === 'object' &&
+    input.outcome !== null &&
+    'status' in input.outcome &&
+    input.outcome.status === JevOutcome.Completed &&
+    'completion' in input.outcome &&
+    isAuthenticatedEntryInferenceCompletion(completionBinding(request), input.outcome.completion)
+  ) {
+    return decodePreparedCompletedReceiptMaterial(input).pipe(
+      Result.flatMap((envelope) => {
+        if (!isAuthenticatedEntryInferenceCompletion(completionBinding(request), envelope.outcome.completion))
+          return invalid('Entry receipt is malformed or does not reproduce')
+        return sealJevEvaluationReceipt(request, {
+          ...envelope,
+          outcome: { status: JevOutcome.Completed, completion: envelope.outcome.completion },
+        })
+      }),
+      Result.mapError(() => new JevEvidenceError({ message: 'Entry receipt is malformed or does not reproduce' })),
+    )
+  }
+  return decodeReceiptMaterial(input).pipe(
+    Result.flatMap((material) => sealJevEvaluationReceipt(request, material)),
+    Result.mapError(() => new JevEvidenceError({ message: 'Entry receipt is malformed or does not reproduce' })),
+  )
+}
+
+const decodeReceipt = (request: JevEvaluationRequest, input: unknown, prepared?: PreparedEntryInferenceSource) => {
+  if (isVerifiedJevEvaluationReceipt(request.requestId, input)) return Result.succeed(input)
+  return Result.gen(function* () {
+    const { receiptHash, ...material } = yield* Schema.decodeUnknownResult(
+      JevEvaluationReceiptSchema,
+      strictParseOptions,
+    )(input)
+    const receipt = yield* sealJevEvaluationReceipt(request, material, prepared)
+    if (receipt.receiptHash !== receiptHash) return yield* invalid('Stored entry receipt identity differs')
+    return receipt
+  }).pipe(
+    Result.mapError(() => new JevEvidenceError({ message: 'Stored entry receipt is malformed or does not reproduce' })),
+  )
+}
+
+export const decodeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) =>
+  decodeReceipt(request, input)
+
+export const decodePreparedJevEvaluationReceipt = (prepared: PreparedJevEvaluationRequest, input: unknown) =>
+  isPreparedJevEvaluationRequest(prepared)
+    ? decodeReceipt(prepared.request, input, prepared.input)
+    : invalid('Stored entry receipt is malformed or does not reproduce')
+
+export const entryInferenceAvailableAt = (
+  request: Pick<JevEvaluationRequest, 'expiresAt'> & {
+    readonly request: Pick<EntryInferenceInput, 'schemaVersion'>
+  },
+  receipt: JevEvaluationReceipt,
+  now: number,
+  expectedInputVersion: EntryInferenceInput['schemaVersion'],
+) => {
+  if (request.request.schemaVersion !== expectedInputVersion)
+    return invalid('Entry inference belongs to a different selection policy', JevAvailabilityReason.PolicyMismatch)
+  const completedAtMs = parseUtcMillis(receipt.completedAt)
+  const expiresAtMs = parseUtcMillis(request.expiresAt)
+  if (
+    !Number.isSafeInteger(now) ||
+    completedAtMs === undefined ||
+    expiresAtMs === undefined ||
+    now < completedAtMs ||
+    now >= expiresAtMs
+  )
+    return invalid(
+      'Entry receipt is unavailable or outside its original validity window',
+      JevAvailabilityReason.OutsideValidityWindow,
+    )
+  if (receipt.outcome.status !== JevOutcome.Completed)
+    return invalid(
+      'Entry inference did not complete and cannot authorize an order',
+      JevAvailabilityReason.InferenceIncomplete,
+    )
+  const completion = receipt.outcome.completion
+  if (
+    completion.handoff.disposition.status === 'VISUAL_FAILED' ||
+    completion.handoff.disposition.status === 'PREPARATION_FAILED' ||
+    completion.jev.status === 'FAILED' ||
+    completion.jev.status === 'NOT_DISPATCHED' ||
+    (completion.jev.status === 'OMITTED_BY_POLICY' && expectedInputVersion !== 'bayn.entry-ablation-input.v1')
+  )
+    return invalid('Entry inference failed and cannot authorize an order', JevAvailabilityReason.InferenceFailed)
+  return Result.succeed(completion)
+}

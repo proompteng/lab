@@ -1,0 +1,454 @@
+version: 1
+
+# Path ownership for the router matrix and path-only delegation. Reusable PR
+# services that need Bun dependency selection use the affected-inputs batch in
+# pull-request.yml instead of duplicating their paths here.
+targets:
+  planner:
+    kind: planner
+    paths: []
+
+  docs:
+    kind: validation
+    paths:
+      - apps/docs/**
+
+  landing:
+    kind: validation
+    paths:
+      - services/ofz/**
+      - proto/proompteng/authz/**
+      - apps/landing/**
+      - packages/design/**
+      - services/nanoagent/**
+      - services/tengri/**
+      - .github/workflows/tengri.yaml
+      - .github/scripts/install-tengri-chromium.mjs
+
+  app:
+    kind: validation
+    paths:
+      - apps/app/**
+
+  olden:
+    kind: validation
+    paths:
+      - apps/olden/**
+
+  cms:
+    kind: validation
+    paths:
+      - apps/cms/**
+
+  bonjour:
+    kind: validation
+    paths:
+      - services/bonjour/**
+
+  discord:
+    kind: validation
+    paths:
+      - packages/discord/**
+
+  kitty-krew:
+    kind: validation
+    paths:
+      - apps/kitty-krew/**
+
+  reviseur:
+    kind: validation
+    paths:
+      - apps/reviseur/**
+
+  root-scripts:
+    kind: validation
+    paths:
+      - .github/ci/impact-map.yml
+      - .github/ci/root-script-map.yml
+      - .github/workflows/pull-request.yml
+      - .github/workflows/hermes-agent-mirror.yml
+      - .github/workflows/forgejo-image-publish.yml
+      - argocd/applications/forgejo/upstream-image.json
+      - argocd/applications/hermes/**
+      - argocd/applications/kargo/stages.yaml
+      - argocd/applications/kube-router/**
+      - argocd/applications/agents/atuin/server.yaml
+      - argocd/applications/aranzal/network-policy.yaml
+      - argocd/applications/aranzal/egress.yaml
+      - argocd/applications/buzz/networkpolicy.yaml
+      - argocd/applications/devbox/network-policy.yaml
+      - argocd/applications/froussard/approval-networkpolicy.yaml
+      - argocd/applications/glitchtip/auto-ontology-db-networkpolicy.yaml
+      - argocd/applications/jangar/auto-ontology-db-networkpolicy.yaml
+      - argocd/applications/kargo/smoke-access.yaml
+      - argocd/applications/keycloak/network-policy.yaml
+      - argocd/applications/ofz/control-plane/network-policy.yaml
+      - argocd/applications/agents/openresearch/access/networkpolicy.yaml
+      - argocd/applications/traefik/openresearch.yaml
+      - argocd/applications/opencode/networkpolicy.yaml
+      - argocd/applications/opencode/research.yaml
+      - argocd/applications/paperless/network.yaml
+      - argocd/applications/pelican/networking.yaml
+      - argocd/applications/clickhouse-upgrade-acceptance/preparation.yaml
+      - argocd/applications/observability/grafana-upgrade-backup.yaml
+      - argocd/applications/postgres-upgrade-acceptance/base/preparation.yaml
+      - argocd/applications/postgres-upgrade-acceptance/base/recovery.yaml
+      - argocd/applications/postgres-upgrade-acceptance/base/three-source-recovery.yaml
+      - argocd/applications/proompteng/network-policy.yaml
+      - argocd/applications/proompteng/admin-network-policy.yaml
+      - argocd/applications/relay/network-policy.yaml
+      - argocd/applications/restate/networkpolicy.yaml
+      - argocd/applications/saigak/networkpolicy.yaml
+      - argocd/applications/temporal/upgrade/cassandra-31119-backup.yaml
+      - argocd/applications/temporal/upgrade/cassandra-4112-backup.yaml
+      - argocd/applications/temporal/upgrade/cassandra-4112-v2-backup.yaml
+      - argocd/applications/temporal/upgrade/cassandra-4112-v3-backup.yaml
+      - argocd/applications/temporal/upgrade/cassandra-509-backup.yaml
+      - argocd/applications/temporal/upgrade/elasticsearch-preparation.yaml
+      - argocd/applications/temporal/upgrade/**
+      - argocd/applications/tengri/network-policies.yaml
+      - argocd/applications/tengri/run-reader.yaml
+      - argocd/applications/observability/cluster-metrics-alloy-config.river
+      - argocd/applications/observability/cluster-metrics-alloy-deployment.yaml
+      - argocd/applications/observability/graf-mimir-rules.yaml
+      - argocd/applications/observability/kube-state-metrics-values.yaml
+      - argocd/applicationsets/platform.yaml
+      - docs/runbooks/hermes-production-rollout.md
+      - docs/runbooks/kube-router-network-policy-rollout.md
+      - scripts/**
+      - packages/scripts/src/ci/impact-router.ts
+      - packages/scripts/src/ci/__tests__/impact-router.test.ts
+      - argocd/applications/flamingo/**
+      - argocd/applications/agents/anypi*agentprovider.yaml
+      - argocd/applications/agents/values.yaml
+      - argocd/applications/bumba/deployment.yaml
+      - argocd/applications/jangar/deployment.yaml
+      - argocd/applications/jangar/openwebui-values.yaml
+      - argocd/applications/kubevirt/kustomization.yaml
+      - argocd/applications/saigak/**
+      - services/anypi/src/config*.ts
+      - services/bumba/src/activities/index.ts
+      - docs/agents/anypi.md
+      - docs/jangar/*flamingo*.md
+      - argocd/applications/openclaw/**
+      - .github/workflows/hermes-*.yml
+      - argocd/applications/clickhouse-upgrade-acceptance/**
+      - argocd/applications/postgres-upgrade-acceptance/**
+      - argocd/applications/*/postgres-upgrade-backup.yaml
+      - argocd/applications/*/postgres-cluster.yaml
+      - argocd/applications/coder/coder-cluster.yaml
+
+  sag:
+    kind: validation
+    paths:
+      - services/sag/**
+
+  shellcheck:
+    kind: validation
+    paths:
+      - '**/*.sh'
+
+  shared-compat:
+    kind: validation
+    paths:
+      - bun.lock
+      - flake.lock
+      - flake.nix
+      - package.json
+      - tsconfig.base.json
+      - nix/packages.nix
+      - nix/cache-push.sh
+      - nix/ci-*.sh
+      - nix/oci-*.sh
+      - nix/images/*.nix
+      - .github/actions/setup-nix-toolchain/**
+
+  design:
+    kind: validation
+    paths:
+      - packages/design/**
+
+  argo-lint:
+    kind: validation
+    paths:
+      - argocd/**/*.yaml
+      - argocd/**/*.river
+      - scripts/argo-lint.sh
+
+  kubeconform:
+    kind: validation
+    paths:
+      - .github/workflows/pull-request.yml
+      - .github/workflows/kubeconform.yml
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - services/ofz/test-ha-manifests.sh
+      - services/ofz/tests/ha_manifests.py
+      - scripts/cluster-upgrades/temporal_*.py
+      - argocd/applications/auto-ontology/*.cfg
+      - argocd/applications/auto-ontology/*.test.ts
+      - argocd/**/*.yaml
+      - argocd/**/*.yml
+      - argocd/**/*.river
+      - schemas/custom/**
+      - scripts/kubeconform.sh
+      - scripts/test-bayn-secret-file-mode.sh
+      - kubernetes/**/*.yaml
+      - kubernetes/**/*.yml
+
+  cdk8s:
+    kind: validation
+    paths:
+      - packages/k8s/**
+      - argocd/applications/*/generated/**
+      - argocd/applications/docs/**
+      - argocd/applications/analysis/**
+      - schemas/custom/**
+
+  workflow-lint:
+    kind: validation
+    paths:
+      - .github/workflows/**
+      - .github/actions/**
+      - .github/ci/**
+      - .github/actionlint.yaml
+
+  aranzal:
+    kind: delegated
+    workflow: aranzal-ci
+    paths:
+      - services/aranzal/**
+      - argocd/applications/aranzal/**
+      - .github/workflows/aranzal-ci.yml
+      - .github/scripts/aranzal-tests.lock
+
+  codex:
+    kind: delegated
+    workflow: codex-ci
+    paths:
+      - packages/codex/**
+
+  agents:
+    kind: delegated
+    workflow: agents-ci
+    exclude:
+      - '**/*.md'
+      - '**/*.mdx'
+      - services/agents/agentctl/**
+      - packages/codex/**/__tests__/**
+      - packages/codex/**/__snapshots__/**
+      - packages/codex/**/*.test.ts
+      - packages/codex/**/*.test.tsx
+      - packages/codex/**/*.spec.ts
+      - packages/codex/**/*.spec.tsx
+      - packages/cx-tools/**/__tests__/**
+      - packages/cx-tools/**/__snapshots__/**
+      - packages/cx-tools/**/*.test.ts
+      - packages/cx-tools/**/*.test.tsx
+      - packages/cx-tools/**/*.spec.ts
+      - packages/cx-tools/**/*.spec.tsx
+      - packages/otel/**/tests/**
+      - packages/otel/**/__snapshots__/**
+      - packages/otel/**/*.test.ts
+      - packages/otel/**/*.test.tsx
+      - packages/otel/**/*.spec.ts
+      - packages/otel/**/*.spec.tsx
+      - packages/temporal-bun-sdk/**/__tests__/**
+      - packages/temporal-bun-sdk/**/__snapshots__/**
+      - packages/temporal-bun-sdk/**/*.test.ts
+      - packages/temporal-bun-sdk/**/*.test.tsx
+      - packages/temporal-bun-sdk/**/*.spec.ts
+      - packages/temporal-bun-sdk/**/*.spec.tsx
+    paths:
+      - .github/workflows/agents-ci.yml
+      - docs/agents/ontology/**
+      - flake.lock
+      - flake.nix
+      - nix/images/agents.nix
+      - nix/images/bun-workspace-service.nix
+      - nix/images/relativize-bun-cache.sh
+      - patches/effect@4.1.4.patch
+      - nix/images/antigravity-cli.nix
+      - nix/images/openresearch-cli.nix
+      - nix/images/openresearch.json
+      - nix/images/openai-codex-cli.nix
+      - nix/images/agentrun-tools.nix
+      - nix/images/agentrun-bayn-uv.sh
+      - services/bayn/research/pyproject.toml
+      - services/bayn/research/uv.lock
+      - nix/packages.nix
+      - packages/agent-contracts/**
+      - packages/codex/**
+      - packages/cx-tools/**
+      - packages/otel/**
+      - packages/scripts/src/agents/**
+      - packages/scripts/src/shared/nix-oci-deploy.ts
+      - packages/temporal-bun-sdk/**
+      - services/agents/**
+      - charts/agents/**
+      - argocd/applications/agents/**
+      - argocd/applications/argo-workflows/**
+      - scripts/agents/**
+      - scripts/download_crd_schema.py
+
+  agentctl:
+    kind: delegated
+    workflow: agentctl-ci
+    paths:
+      - services/agents/agentctl/**
+      - docs/agents/agentctl-cli-design.md
+      - docs/agents/agentctl-release.md
+
+  orbit-salvage:
+    kind: delegated
+    workflow: orbit-salvage-ci
+    paths:
+      - apps/orbit-salvage/**
+      - .github/workflows/orbit-salvage-ci.yml
+      - .github/ci/impact-map.yml
+
+  ricochet-rush:
+    kind: delegated
+    workflow: ricochet-rush-ci
+    paths:
+      - apps/ricochet-rush/**
+      - .github/workflows/ricochet-rush-ci.yml
+      - .github/ci/impact-map.yml
+
+  golink:
+    kind: delegated
+    workflow: golink-ci
+    paths:
+      - services/golink/**
+      - packages/scripts/src/golink/**
+      - argocd/applications/golink/**
+
+  khoshut:
+    kind: delegated
+    workflow: khoshut-ci
+    paths:
+      - services/khoshut/**
+      - argocd/applications/khoshut/**
+
+  reestr:
+    kind: delegated
+    workflow: reestr-ci
+    paths:
+      - apps/reestr/**
+
+  schematic:
+    kind: delegated
+    workflow: schematic-ci
+    paths:
+      - packages/schematic/**
+
+  scripts:
+    kind: delegated
+    workflow: scripts-ci
+    paths:
+      - packages/scripts/**
+      - scripts/jangar/**
+      - argocd/root.yaml
+      - argocd/applications/argocd/**
+      - argocd/applications/observability/**
+      - argocd/applicationsets/**
+      - docs/torghut/ceph-migration.md
+      - docs/runbooks/rook-ceph-client-ops-performance.md
+      - docs/nix-enabled-app-build-performance-rollout-plan.md
+
+  synthesis:
+    kind: delegated
+    workflow: synthesis-ci
+    paths:
+      - apps/synthesis/**
+      - packages/scripts/src/synthesis/**
+      - argocd/applications/synthesis/**
+
+  temporal-bun-sdk:
+    kind: delegated
+    workflow: temporal-bun-sdk
+    paths:
+      - packages/temporal-bun-sdk/**
+      - packages/temporal-bun-sdk-example/**
+
+  torghut:
+    kind: delegated
+    workflow: torghut-ci
+    exclude:
+      - packages/scripts/src/torghut/__tests__/**
+      - packages/scripts/src/torghut/**/*.test.ts
+    paths:
+      - .github/workflows/torghut-ci.yml
+      - services/torghut/**
+      - packages/scripts/src/torghut/**
+      - packages/scripts/src/shared/cli.ts
+      - packages/scripts/src/shared/git.ts
+      - argocd/applications/torghut/**
+      - argocd/applications/torghut-options/**
+      - argocd/applications/torghut-hyperliquid-runtime/**
+
+  dorvud:
+    kind: delegated
+    workflow: dorvud-ci
+    paths:
+      - services/dorvud/**
+      - services/bayn/src/market-data/features/fixtures/**
+
+  otel:
+    kind: delegated
+    workflow: otel
+    paths:
+      - packages/otel/**
+
+  buf:
+    kind: delegated
+    workflow: buf-ci
+    paths:
+      - proto/**
+      - buf.work.yaml
+      - buf.gen.yaml
+
+  karapace:
+    kind: delegated
+    workflow: karapace-schema-sync
+    paths:
+      - proto/schema-subjects.json
+      - scripts/karapace/**
+
+  dernier:
+    kind: delegated
+    workflow: dernier-ci
+    paths:
+      - services/dernier/**
+      - argocd/applications/dernier/**
+
+  facteur:
+    kind: delegated
+    workflow: facteur-ci
+    paths:
+      - services/facteur/**
+
+  galette:
+    kind: delegated
+    workflow: galette-ci
+    paths:
+      - services/galette/**
+
+  graf:
+    kind: delegated
+    workflow: graf-service
+    paths:
+      - services/graf/**
+
+  headlamp:
+    kind: delegated
+    workflow: headlamp-ci
+    paths:
+      - services/headlamp/**
+
+  miel:
+    kind: delegated
+    workflow: miel-ci
+    paths:
+      - services/miel/**

@@ -1,0 +1,82 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: argocd
+resources:
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.7/manifests/ha/install.yaml
+  - base/ingressroute.yaml
+  - base/ingressroute-private.yaml
+  - base/kargo-dex-cors-middleware.yaml
+  - base/secrets.yaml
+  - base/argo-workflows-sso-sealedsecret.yaml
+  - alloy-rbac.yaml
+  - alloy-configmap.yaml
+  - alloy-deployment.yaml
+images:
+  - name: public.ecr.aws/docker/library/redis
+    newTag: 8.12.2-alpine
+    digest: sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+  - name: ghcr.io/dexidp/dex
+    newTag: v2.46.1
+    digest: sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+  - name: public.ecr.aws/docker/library/haproxy
+    newTag: 3.5.0-alpine
+    digest: sha256:74094db2855f3ed2186c22eefd87335c15f5b791497f1fc3d3a69fee97dfef09
+patches:
+  - target:
+      kind: StatefulSet
+      name: argocd-redis-ha-server
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: argocd-redis-ha-server
+      spec:
+        updateStrategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 1
+            partition: 0
+  - path: overlays/argocd-cm.yaml
+  - path: overlays/argocd-cmd-params-cm.yaml
+  - path: overlays/argocd-lovely-plugin.yaml
+    target:
+      kind: Deployment
+      name: argocd-repo-server
+  - path: overlays/argocd-server-deployment.yaml
+    target:
+      kind: Deployment
+      name: argocd-server
+  - path: overlays/argocd-repo-server-deployment.yaml
+    target:
+      kind: Deployment
+      name: argocd-repo-server
+  - path: overlays/argocd-repo-server-two-node-affinity.yaml
+    target:
+      kind: Deployment
+      name: argocd-repo-server
+  - path: overlays/argocd-redis-ha-haproxy-deployment.yaml
+    target:
+      kind: Deployment
+      name: argocd-redis-ha-haproxy
+  - path: overlays/argocd-redis-ha-haproxy-two-node-affinity.yaml
+    target:
+      kind: Deployment
+      name: argocd-redis-ha-haproxy
+  - path: overlays/argocd-application-controller-statefulset.yaml
+    target:
+      kind: StatefulSet
+      name: argocd-application-controller
+  - path: overlays/argocd-applicationset-controller-deployment.yaml
+    target:
+      kind: Deployment
+      name: argocd-applicationset-controller
+  - path: overlays/argocd-dex-server-deployment.yaml
+    target:
+      kind: Deployment
+      name: argocd-dex-server
+  - path: overlays/argocd-dex-network-policy.yaml
+    target:
+      kind: NetworkPolicy
+      name: argocd-dex-server-network-policy
+  - path: overlays/argocd-applicationset-crd.yaml

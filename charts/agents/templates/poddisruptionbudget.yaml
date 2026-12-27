@@ -1,0 +1,38 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agents.fullname" . }}
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+  {{- with .Values.podDisruptionBudget.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "agents.selectorLabels" . | nindent 6 }}
+  {{- include "agents.podDisruptionBudgetAvailability" .Values.podDisruptionBudget | nindent 2 }}
+{{- end }}
+
+{{- if and .Values.controllers.enabled .Values.controllers.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agents.fullname" . }}-controllers
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+  {{- with .Values.controllers.podDisruptionBudget.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "agents.controllersSelectorLabels" . | nindent 6 }}
+  {{- include "agents.podDisruptionBudgetAvailability" .Values.controllers.podDisruptionBudget | nindent 2 }}
+{{- end }}

@@ -1,0 +1,14 @@
+apiVersion: agents.proompteng.ai/v1alpha1
+kind: Agent
+metadata:
+  name: codex-agent
+spec:
+  providerRef:
+    name: codex
+  security:
+    allowedServiceAccounts: [codex-auto-ontology-runner]
+  defaults:
+    systemPromptRef:
+      kind: ConfigMap
+      name: codex-agent-system-prompt
+      key: system-prompt.md

@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: pelican
+
+resources:
+  - credentials.yaml
+  - panel.yaml
+  - wings.yaml
+  - networking.yaml
+
+configMapGenerator:
+  - name: pelican-bootstrap
+    files:
+      - bootstrap.php
+
+images:
+  - name: ghcr.io/pelican/panel
+    newTag: v1.0.0
+    digest: sha256:cda1dd6fd0382b7711d0c1ded756ee68575353254718804c9b289a0ab391971d

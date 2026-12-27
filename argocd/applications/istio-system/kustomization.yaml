@@ -1,0 +1,48 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: istio-system
+resources:
+  - ingress-class.yaml
+  - knative-local-gateway.yaml
+  - knative-local-gateway-rbac.yaml
+  - knative-local-gateway-deployment.yaml
+helmCharts:
+  - name: base
+    repo: https://blob.istio.io/istio-release/charts
+    version: 1.32.1
+    releaseName: istio-base
+    namespace: istio-system
+    includeCRDs: true
+    valuesInline:
+      defaultRevision: default
+  - name: istiod
+    repo: https://blob.istio.io/istio-release/charts
+    version: 1.32.1
+    releaseName: istiod
+    namespace: istio-system
+    valuesInline:
+      meshConfig:
+        trustDomain: proompteng.ai
+      pilot:
+        cni:
+          enabled: true
+      sidecarInjectorWebhook:
+        templates:
+          spire: |
+            spec:
+              initContainers:
+                - name: istio-proxy
+                  volumeMounts:
+                    - name: spire-sds
+                      mountPath: /var/run/secrets/workload-spiffe-uds
+                      readOnly: true
+              volumes:
+                - name: spire-sds
+                  csi:
+                    driver: csi.spiffe.io
+                    readOnly: true
+  - name: cni
+    repo: https://blob.istio.io/istio-release/charts
+    version: 1.32.1
+    releaseName: istio-cni
+    namespace: istio-system

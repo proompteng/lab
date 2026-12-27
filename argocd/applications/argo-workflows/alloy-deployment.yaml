@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argo-workflows-alloy
+  namespace: argo-workflows
+  labels:
+    app.kubernetes.io/name: argo-workflows-alloy
+    app.kubernetes.io/component: logging
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argo-workflows-alloy
+  template:
+    metadata:
+      annotations:
+        observability.proompteng.ai/alloy-config-sha256: 0021bff497de19d8a97efcba53474421a6417317d654ef9991830df64d13f273
+      labels:
+        app.kubernetes.io/name: argo-workflows-alloy
+        app.kubernetes.io/component: logging
+    spec:
+      serviceAccountName: argo-workflows-alloy
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.river
+          workingDir: /var/lib/alloy
+          ports:
+            - name: http-metrics
+              containerPort: 12345
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+            - name: data
+              mountPath: /var/lib/alloy
+      volumes:
+        - name: config
+          configMap:
+            name: argo-workflows-alloy
+            items:
+              - key: config.river
+                path: config.river
+        - name: data
+          emptyDir: {}

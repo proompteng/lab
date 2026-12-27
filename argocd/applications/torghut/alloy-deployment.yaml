@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: torghut-alloy
+  namespace: torghut
+  labels:
+    app.kubernetes.io/name: torghut-alloy
+    app.kubernetes.io/component: observability
+spec:
+  revisionHistoryLimit: 2
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: torghut-alloy
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/restartedAt: '2026-03-19T06:31:00Z'
+        torghut.proompteng.ai/alloy-config-sha256: 2503375f9a54511db4ee09bbf27202e1f6e846f983abdf1778241f0a0678b4ad
+      labels:
+        app.kubernetes.io/name: torghut-alloy
+        app.kubernetes.io/component: observability
+    spec:
+      serviceAccountName: torghut-alloy
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.river
+          ports:
+            - name: http-metrics
+              containerPort: 12345
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            # alloy image runs as UID 0; Kubernetes rejects runAsNonRoot=true.
+            runAsNonRoot: false
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+      volumes:
+        - name: config
+          configMap:
+            name: torghut-alloy
+            items:
+              - key: config.river
+                path: config.river

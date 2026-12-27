@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-alloy
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-alloy
+    app.kubernetes.io/component: observability
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-alloy
+  template:
+    metadata:
+      annotations:
+        observability.proompteng.ai/alloy-config-sha256: dac6163330f473d061c185790fd319703a271fcf86548d9c5a88c859dbde9142
+      labels:
+        app.kubernetes.io/name: argocd-alloy
+        app.kubernetes.io/component: observability
+    spec:
+      serviceAccountName: argocd-alloy
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.river
+          workingDir: /var/lib/alloy
+          ports:
+            - name: http-metrics
+              containerPort: 12345
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+            - name: data
+              mountPath: /var/lib/alloy
+      volumes:
+        - name: config
+          configMap:
+            name: argocd-alloy
+            items:
+              - key: config.river
+                path: config.river
+        - name: data
+          emptyDir: {}

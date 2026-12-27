@@ -1,0 +1,184 @@
+/* Keep the entire app selectable, including the divider and resize gutters
+   that normally overlap its edges. The surrounding window still owns z-order. */
+[data-window-id]:has([data-app-preview='true'] .layer) {
+  z-index: 21;
+}
+[data-app-preview]:has(.layer) {
+  z-index: 11;
+}
+.layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+.surface {
+  position: absolute;
+  cursor: crosshair;
+  padding: 0;
+  background: none;
+  border: none;
+  touch-action: none;
+}
+.surface:focus-visible {
+  outline: 2px solid #3597ff;
+  outline-offset: -2px;
+}
+.outline {
+  position: absolute;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 2px #2b90ff,
+    0 0 0 1px #ffffff4f;
+  background-color: rgb(52 148 255 / 0.12);
+}
+.pin {
+  pointer-events: none;
+  position: absolute;
+  translate: -50% -50%;
+  width: 23px;
+  height: 23px;
+  border-radius: 50% 50% 50% 5px;
+  background: #278bf6;
+  box-shadow:
+    0 0 0 1.5px white,
+    0 1px 6px #0004;
+}
+.tip,
+.editor {
+  position: absolute;
+  color: #fafafa;
+  background: #252527f7;
+  box-shadow:
+    inset 0 0 0 1px #ffffff1f,
+    0 4px 16px #0002,
+    0 14px 44px #0002;
+}
+.tip {
+  bottom: 16px;
+  left: 50%;
+  translate: -50% 0;
+  pointer-events: none;
+  width: max-content;
+  max-width: 90%;
+  border-radius: 26px;
+  padding: 9px 16px;
+  font-size: 13px;
+  line-height: 18px;
+  text-align: center;
+}
+.editor {
+  width: min(336px, 100% - 20px);
+  border-radius: 21px;
+  padding: 7px;
+  padding-left: 15px;
+  max-height: calc(100% - 20px);
+  overflow: auto;
+  transform-origin: top left;
+}
+.title,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.title {
+  color: #c9c9cc;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.editor textarea {
+  flex: 1;
+  width: 0;
+  resize: none;
+  field-sizing: content;
+  min-height: 34px;
+  max-height: 110px;
+  font-size: 14px;
+  line-height: 20px;
+  padding: 7px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+}
+.editor textarea::placeholder {
+  color: #b3b3ba;
+}
+.editor button {
+  background: none;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  transition:
+    scale 120ms ease-out,
+    background-color 120ms ease-out;
+}
+.editor button:focus-visible {
+  outline: 2px solid #80baff;
+  outline-offset: 1px;
+}
+.editor svg {
+  width: 16px;
+  height: 16px;
+}
+.editor .row button {
+  width: 34px;
+  height: 34px;
+  color: #19191c;
+  background-color: #f5f5f5;
+}
+.editor button:disabled {
+  opacity: 0.45;
+}
+.details {
+  margin: 4px 9px 5px 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: #d5d5db;
+  max-height: 92px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.details[role='alert'] {
+  color: #ffb8b7;
+}
+@media (hover: hover) {
+  .editor .title button:enabled:hover {
+    background-color: #ffffff18;
+  }
+  .editor .row button:enabled:hover {
+    background-color: white;
+  }
+}
+@media (pointer: coarse) {
+  .editor button {
+    height: 40px;
+    width: 40px;
+  }
+  .editor .row button {
+    height: 44px;
+    width: 44px;
+  }
+  .editor textarea {
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .editor,
+  .pin {
+    animation: appear 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .editor button:enabled:active {
+    scale: 0.95;
+  }
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.97);
+  }
+}

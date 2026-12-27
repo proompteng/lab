@@ -1,0 +1,26 @@
+# DISABLED PROPOSAL PATCH — DO NOT APPLY WITHOUT EXPLICIT OWNER APPROVAL.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ofz-api
+  namespace: ofz
+spec:
+  template:
+    spec:
+      containers:
+        - name: ofz-api
+          env:
+            - name: OFZ_EXECUTION_RESULT_KEY_FILE
+              value: /var/run/ofz/result-key/result_key
+          volumeMounts:
+            - name: result-key
+              mountPath: /var/run/ofz/result-key
+              readOnly: true
+      volumes:
+        - name: result-key
+          secret:
+            secretName: ofz-execution-result-key
+            items:
+              - key: result_key
+                path: result_key
+            defaultMode: 0440

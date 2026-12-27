@@ -1,0 +1,474 @@
+import { describe, expect, test } from 'bun:test'
+import type { PgClient } from '@effect/sql-pg'
+import { Cause, Deferred, Effect, Exit, Fiber, Logger, Result, Schema, type Tracer } from 'effect'
+import { TestClock } from 'effect/testing'
+
+import { BrokerReadErrorKind } from '../broker/alpaca/failures'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
+import {
+  ObservedBrokerSnapshotSchema,
+  ObservedBrokerStateSchema,
+  isValidObservedBrokerSnapshot,
+  isValidObservedBrokerState,
+  observedBrokerState,
+  type ObservedBrokerSnapshot,
+} from '../broker/alpaca/observed-snapshot'
+import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { strictParseOptions } from '../schemas'
+import { valkeyFixture } from '../testing/valkey-fixture'
+import { ValkeyCacheError } from '../valkey-cache'
+import { makeBrokerObservationStore } from './broker-observations'
+
+const accountId = 'materialization-test'
+const revision = 'a'.repeat(40)
+const at = '2026-11-17T15:00:00.000Z'
+const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
+
+const snapshotWithHistory = () => {
+  const snapshot = observedBrokerSnapshotFixture(accountId, at, at)
+  const { orders, fills, fees } = snapshot.snapshot.history
+  const [order] = orders.rows
+  const [fill] = fills
+  if (order === undefined || fill === undefined) throw new Error('Missing fixture history')
+  return {
+    ...snapshot,
+    snapshot: {
+      ...snapshot.snapshot,
+      history: {
+        orders: {
+          ...orders,
+          rows: Array.from({ length: 3_029 }, (_, i) => ({
+            ...order,
+            value: { ...order.value, brokerOrderId: `order-${i}`, clientOrderId: `client-order-${i}` },
+          })),
+        },
+        fills: Array.from({ length: 3_000 }, (_, i) => ({
+          ...fill,
+          value: { ...fill.value, activityId: `fill-${i}`, brokerOrderId: `order-${i}` },
+        })),
+        fees,
+      },
+    },
+  }
+}
+
+const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(at))
+    const valkey = valkeyFixture()
+    let snapshotKey = ''
+    let row = { generation: 1, snapshot_hash: '', state_hash: '', observedAt: at }
+    let fence: 'admitted' | 'pending' | 'rejected' = 'admitted'
+    let readBehavior: 'normal' | 'failed' | 'defect' | 'interrupted' | 'elapsed' = 'normal'
+    let readBarrier = Effect.void
+    let queries = 0
+    let reads = 0
+    const spans: Tracer.Span[] = []
+    const sql = ((strings: TemplateStringsArray) =>
+      Effect.sync(() => {
+        queries++
+        const query = strings.join('')
+        if (query.includes('SET generation = generation + 1, available = false')) {
+          fence = 'rejected'
+          return []
+        }
+        if (query.includes('AS "newerMutation"'))
+          return fence === 'pending'
+            ? [{ ...row, status: 'available', newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
+            : []
+        if (query.includes('SELECT generation, snapshot_hash, state_hash,'))
+          return fence === 'admitted' ? [{ ...row, postedCashFeeCount: 0 }] : []
+        throw new Error('Unexpected broker observation query in materialization fixture')
+      })) as unknown as PgClient.PgClient
+    const cache = {
+      ...valkey.cache,
+      getVersioned: (key: string, version?: symbol) =>
+        Effect.gen(function* () {
+          reads++
+          spans.push(yield* Effect.currentSpan.pipe(Effect.orDie))
+          yield* readBarrier
+          if (readBehavior === 'failed')
+            return yield* new ValkeyCacheError({ operation: 'get', message: 'fixture unavailable' })
+          if (readBehavior === 'defect') return yield* Effect.die('fixture defect')
+          if (readBehavior === 'interrupted') return yield* Effect.interrupt
+          if (readBehavior === 'elapsed') yield* TestClock.adjust('60 seconds')
+          return yield* valkey.cache.getVersioned(key, version)
+        }),
+    }
+    const store = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
+    const write = (snapshot: ObservedBrokerSnapshot) =>
+      Effect.gen(function* () {
+        const snapshotHash = hash(snapshot)
+        const state = { snapshotHash, state: observedBrokerState(snapshot) }
+        const stateHash = hash(state)
+        row = { generation: 1, snapshot_hash: snapshotHash, state_hash: stateHash, observedAt: snapshot.observedAt }
+        snapshotKey = `bayn:broker:snapshot:${hash({ accountId, sourceRevision: revision, hash: snapshotHash })}`
+        yield* cache.putAll([
+          { key: snapshotKey, value: JSON.stringify(snapshot), ttlMs: 300_000 },
+          {
+            key: `bayn:broker:state:${hash({ accountId, sourceRevision: revision, hash: stateHash })}`,
+            value: JSON.stringify(state),
+            ttlMs: 300_000,
+          },
+        ])
+      })
+    yield* write(snapshot)
+    return {
+      snapshot,
+      store,
+      write,
+      replaceBytes: (value: string) => cache.put({ key: snapshotKey, value, ttlMs: 300_000 }),
+      replaceClaimedHash: (claimedHash: string) => {
+        const original = valkey.values.get(snapshotKey)
+        if (original === undefined) throw new Error('Missing fixture snapshot')
+        row = { ...row, snapshot_hash: claimedHash }
+        const key = `bayn:broker:snapshot:${hash({ accountId, sourceRevision: revision, hash: claimedHash })}`
+        return cache.put({ key, value: original.value, ttlMs: 300_000 })
+      },
+      remove: () => cache.remove(snapshotKey),
+      setFence: (value: typeof fence) => {
+        fence = value
+      },
+      setReadBehavior: (value: typeof readBehavior) => {
+        readBehavior = value
+      },
+      setReadBarrier: (value: typeof readBarrier) => {
+        readBarrier = value
+      },
+      counts: () => ({ queries, reads }),
+      reused: () => spans.map((span) => span.attributes.get('bayn.broker.payload_decode_reused')),
+      transferred: () => spans.map((span) => span.attributes.get('bayn.broker.payload_transferred_bytes')),
+    }
+  })
+
+const run = <A, E>(effect: Effect.Effect<A, E>) =>
+  effect.pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([])), Effect.runPromise)
+
+describe('Broker snapshot materialization reuse', () => {
+  test('reuses a frozen 3,029-order and 3,000-fill decode across reconciliation passes', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture(snapshotWithHistory())
+        const first = (yield* f.store.readForReconciliation).observation
+        expect(first).toEqual(f.snapshot)
+        const history = first.snapshot.history
+        expect(history.orders.rows).toHaveLength(3_029)
+        expect(history.fills).toHaveLength(3_000)
+        expect(Reflect.set(first.snapshot.account.value, 'cashMicros', '0')).toBe(false)
+        expect(Reflect.set(history.orders.rows, 'length', 0)).toBe(false)
+        expect(Reflect.set(history.orders.rows[0]!.value, 'symbol', 'CHANGED')).toBe(false)
+        expect(Reflect.set(history.fills[0]!.value, 'priceAtoms', '0')).toBe(false)
+        expect((yield* f.store.readForReconciliation).observation).toBe(first)
+        expect(yield* f.store.read).toBe(first)
+        expect(f.counts()).toEqual({ queries: 3, reads: 3 })
+        expect(f.reused()).toEqual([false, true, true])
+        expect(f.transferred()).toEqual([Buffer.byteLength(JSON.stringify(first)), 0, 0])
+      }),
+    )
+  })
+
+  test.each([
+    'missing',
+    'invalid-json',
+    'extra-property',
+    'changed-content',
+    'wrong-hash',
+    'failed',
+    'defect',
+    'interrupted',
+  ] as const)('a warmed decode never supplies missing or invalid fresh evidence: %s', async (mode) => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* f.store.read
+        if (mode === 'missing') yield* f.remove()
+        if (mode === 'invalid-json') yield* f.replaceBytes(`[${JSON.stringify(f.snapshot).slice(1)}`)
+        if (mode === 'extra-property') yield* f.replaceBytes(JSON.stringify({ ...f.snapshot, extra: true }))
+        if (mode === 'wrong-hash') yield* f.replaceClaimedHash('b'.repeat(64))
+        if (mode === 'changed-content') {
+          yield* f.replaceBytes(
+            JSON.stringify(f.snapshot).replace('"cashMicros":"100000000000"', '"cashMicros":"100000000001"'),
+          )
+        }
+        if (mode === 'failed' || mode === 'defect' || mode === 'interrupted') f.setReadBehavior(mode)
+        const exit = yield* f.store.read.pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          expect(Cause.hasInterrupts(exit.cause)).toBe(mode === 'interrupted')
+          expect(Cause.hasDies(exit.cause)).toBe(mode === 'defect')
+          expect(Cause.hasFails(exit.cause)).toBe(mode !== 'defect' && mode !== 'interrupted')
+        }
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
+        if (mode !== 'failed' && mode !== 'defect' && mode !== 'interrupted') {
+          yield* f.write(f.snapshot)
+          expect(yield* f.store.read).toEqual(f.snapshot)
+          expect(f.reused()).toEqual([false, undefined, false])
+        }
+      }),
+    )
+  })
+
+  test('canonical-equivalent changed bytes require full verification again', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* f.store.read
+        yield* f.replaceBytes(` ${JSON.stringify(f.snapshot)}`)
+        expect(yield* f.store.read).toEqual(f.snapshot)
+        expect(yield* f.store.read).toEqual(f.snapshot)
+        expect(f.reused()).toEqual([false, false, true])
+      }),
+    )
+  })
+
+  test.each(['pending', 'rejected'] as const)('fresh %s fences still reject a warmed snapshot', async (fence) => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* f.store.read
+        f.setFence(fence)
+        const error = yield* f.store.read.pipe(Effect.flip)
+        expect(error.kind).toBe(
+          fence === 'pending' ? BrokerReadErrorKind.ObservationPending : BrokerReadErrorKind.Timeout,
+        )
+        expect(f.counts()).toEqual({ queries: 3, reads: fence === 'pending' ? 2 : 1 })
+      }),
+    )
+  })
+
+  test('age is checked again after a warm materialization crosses the original deadline', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* f.store.read
+        f.setReadBehavior('elapsed')
+        const error = yield* f.store.read.pipe(Effect.flip)
+        expect(error.message).toContain('stale-observation')
+        expect(f.reused()).toEqual([false, true])
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
+      }),
+    )
+  })
+
+  test.each(['account', 'chronology', 'future'] as const)(
+    'pure reuse cannot admit an invalid current %s binding',
+    async (reason) => {
+      await run(
+        Effect.gen(function* () {
+          const f = yield* fixture()
+          const snapshot =
+            reason === 'account'
+              ? observedBrokerSnapshotFixture('foreign-account', at)
+              : reason === 'chronology'
+                ? { ...f.snapshot, startedAt: '2026-11-17T15:00:00.001Z' }
+                : f.snapshot
+          yield* f.write(snapshot)
+          if (reason === 'future') yield* f.store.read
+          yield* TestClock.setTime(Date.parse(at) + (reason === 'future' ? -1 : 2))
+          const first = yield* f.store.read.pipe(Effect.flip)
+          const second = yield* f.store.read.pipe(Effect.flip)
+          expect(first.message).toContain(
+            reason === 'account'
+              ? 'account-mismatch'
+              : reason === 'chronology'
+                ? 'invalid-chronology'
+                : 'future-observation',
+          )
+          expect(second.message).toBe(first.message)
+          expect(f.reused()).toEqual(reason === 'future' ? [false, true, true] : [false, true])
+          const reads = reason === 'future' ? 3 : 2
+          expect(f.counts()).toEqual({ queries: reads, reads: reads })
+        }),
+      )
+    },
+  )
+
+  test('retains one entry per reader and shares the compact decode between state and submit reads', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* f.store.read
+        const changed = structuredClone(f.snapshot)
+        Object.assign(changed.snapshot.account.value, { cashMicros: '1' })
+        yield* f.write(changed)
+        expect(yield* f.store.read).toEqual(changed)
+        yield* f.write(f.snapshot)
+        const restored = yield* f.store.read
+        expect(restored).toEqual(f.snapshot)
+        const state = yield* f.store.readState
+        expect(state).toEqual(observedBrokerState(f.snapshot))
+        expect(Reflect.set(state.snapshot.account.value, 'cashMicros', '0')).toBe(false)
+        expect(yield* f.store.read).toBe(restored)
+        expect(yield* f.store.readForSubmit('b'.repeat(64))).toBe(state)
+        expect(f.reused()).toEqual([false, false, false, false, true, true])
+        expect(f.counts()).toEqual({ queries: 6, reads: 6 })
+      }),
+    )
+  })
+
+  test('invalidate rejects the fenced cut and evicts both decoded payloads before readmission', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const snapshot = yield* f.store.read
+        const state = yield* f.store.readState
+        yield* f.store.invalidate
+        expect((yield* Effect.flip(f.store.read)).observationFailure).toBe('NO_ADMISSIBLE_CUT')
+        expect((yield* Effect.flip(f.store.readState)).observationFailure).toBe('NO_ADMISSIBLE_CUT')
+        expect(f.counts().reads).toBe(2)
+        // Re-admit the exact same bytes to distinguish local eviction from the durable fence.
+        f.setFence('admitted')
+        expect(yield* f.store.read).not.toBe(snapshot)
+        expect(yield* f.store.readState).not.toBe(state)
+        expect(f.reused()).toEqual([false, false, false, false])
+        expect(f.counts().reads).toBe(4)
+      }),
+    )
+  })
+
+  test('a Valkey read in flight during invalidation cannot refill the decode cache', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const reading = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        f.setReadBarrier(Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+        const inFlight = yield* f.store.read.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(reading)
+        yield* f.store.invalidate
+        yield* Deferred.succeed(resume, undefined)
+        expect(yield* Fiber.join(inFlight)).toEqual(f.snapshot)
+        f.setFence('admitted')
+        expect(yield* f.store.read).toEqual(f.snapshot)
+        expect(f.reused()).toEqual([false, false])
+      }),
+    )
+  })
+
+  test('invalidation during a warm presence check forces byte verification before returning', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const warm = yield* f.store.read
+        const checking = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        f.setReadBarrier(Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+        const inFlight = yield* f.store.read.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(checking)
+        yield* f.store.invalidate
+        yield* Deferred.succeed(resume, undefined)
+        const verified = yield* Fiber.join(inFlight)
+        expect(verified).toEqual(warm)
+        expect(verified).not.toBe(warm)
+        f.setFence('admitted')
+        expect(yield* f.store.read).not.toBe(verified)
+        expect(f.counts().reads).toBe(4)
+      }),
+    )
+  })
+
+  test('oversized valid payloads still validate and are never retained', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const large = structuredClone(f.snapshot)
+        Object.assign(large.snapshot.account.evidence, { requestId: 'x'.repeat(8 * 1024 * 1024) })
+        yield* f.write(large)
+        expect(hash(yield* f.store.read)).toBe(hash(large))
+        expect(hash(yield* f.store.read)).toBe(hash(large))
+        expect(f.reused()).toEqual([false, false])
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
+      }),
+    )
+  })
+
+  test('fast snapshot/state validators match Effect Schema across valid and adversarial inputs', () => {
+    const validSnapshot = observedBrokerSnapshotFixture(accountId, at, at)
+    const validState = observedBrokerState(validSnapshot)
+    expect(isValidObservedBrokerSnapshot(validSnapshot)).toBe(true)
+    expect(isValidObservedBrokerState(validState)).toBe(true)
+
+    const schemaSnapshotOk = (value: unknown) =>
+      Result.isSuccess(Schema.decodeUnknownResult(ObservedBrokerSnapshotSchema, strictParseOptions)(value))
+    const schemaStateOk = (value: unknown) =>
+      Result.isSuccess(Schema.decodeUnknownResult(ObservedBrokerStateSchema, strictParseOptions)(value))
+
+    const schemaRejectedSnapshots: unknown[] = [
+      { ...validSnapshot, unexpected: true },
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.value, { extra: 1 })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.value, { cashMicros: 'not-micros' })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.evidence, { observedAt: '2025-02-29T15:00:00.000Z' })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.history, {
+          fees: [
+            {
+              value: {
+                accountId,
+                activityId: 'bad-fee',
+                date: '2026-11-17',
+                netAmountMicros: '-10000',
+                sourceCreatedAt: '2026-11-17T15:00:00.000000000Z',
+              },
+              evidence: validSnapshot.snapshot.account.evidence,
+            },
+          ],
+        })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        const firstOrder = clone.snapshot.history.orders.rows[0]
+        if (firstOrder !== undefined) {
+          Object.assign(firstOrder.value, {
+            legs: [firstOrder.value, firstOrder.value, firstOrder.value],
+          })
+        }
+        return clone
+      })(),
+    ]
+
+    for (const candidate of schemaRejectedSnapshots) {
+      expect(isValidObservedBrokerSnapshot(candidate)).toBe(false)
+      expect(schemaSnapshotOk(candidate)).toBe(false)
+    }
+
+    // Fast validator conservatively falls back to Effect Schema for proxies and lone surrogates.
+    expect(isValidObservedBrokerSnapshot(new Proxy(validSnapshot, {}))).toBe(false)
+    const surrogateSnapshot = structuredClone(validSnapshot)
+    Object.assign(surrogateSnapshot.snapshot.account.evidence, { requestId: '\ud800' })
+    expect(isValidObservedBrokerSnapshot(surrogateSnapshot)).toBe(false)
+    expect(schemaSnapshotOk(surrogateSnapshot)).toBe(true)
+
+    expect(isValidObservedBrokerState({ ...validState, unexpected: 1 })).toBe(false)
+    expect(schemaStateOk({ ...validState, unexpected: 1 })).toBe(false)
+  })
+
+  test('canonical-encoded Valkey bytes pass direct sha256 verification and reject tampering', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const canonical = Result.getOrThrow(canonicalJsonWithHashV1Result(f.snapshot))
+        expect(sha256(canonical.body)).toBe(canonical.hash)
+        yield* f.replaceBytes(canonical.body)
+        expect(yield* f.store.read).toEqual(f.snapshot)
+        const tampered = canonical.body.replace('"cashMicros":"100000000000"', '"cashMicros":"100000000002"')
+        yield* f.replaceBytes(tampered)
+        const failed = yield* f.store.read.pipe(Effect.flip)
+        expect(failed.message).toContain('content hash changed')
+      }),
+    )
+  })
+})

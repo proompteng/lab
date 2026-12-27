@@ -1,0 +1,597 @@
+replicaCount: 1
+image:
+  repository: registry.ide-newton.ts.net/lab/agents-controller
+  tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
+  digest: sha256:b59b29243f205c545692839ad12270b8ce34add55e25b360f82e8780490b2374
+  pullPolicy: IfNotPresent
+imagePolicy:
+  requireDigest: true
+nodeSelector: {}
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+controlPlane:
+  image:
+    repository: registry.ide-newton.ts.net/lab/agents-control-plane
+    tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
+    digest: sha256:37c7a3ca4db11869e2cd296dfc0fee88256cc4ec1611e1bc6a1344ae8d432aa3
+  env:
+    vars:
+      AGENTS_DB_POOL_MAX: "16"
+      AGENTS_SUBMISSION_AUDIENCE: agents.proompteng.ai/agent-run-submit
+      MCP_DEPLOYMENT_BINDINGS: '{"agents":{"agents-shell":"agents-shell"}}'
+      AGENTS_RELAY_TARGETS_FILE: /etc/agents-relay/relay-targets.json
+      AGENTS_CONTROL_PLANE_CACHE_ENABLED: "true"
+      AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
+      AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
+      AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
+      AGENTS_SOURCE_HEAD_SHA: 1cabb3c79880542f44f4a7195cb938879df3f648
+      AGENTS_GITOPS_REVISION: 1cabb3c79880542f44f4a7195cb938879df3f648
+      AGENTS_SOURCE_CI_RUN_ID: "33289102899"
+      AGENTS_SOURCE_CI_CONCLUSION: success
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:37c7a3ca4db11869e2cd296dfc0fee88256cc4ec1611e1bc6a1344ae8d432aa3
+      AGENTS_SERVING_BUILD_COMMIT: 1cabb3c79880542f44f4a7195cb938879df3f648
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:37c7a3ca4db11869e2cd296dfc0fee88256cc4ec1611e1bc6a1344ae8d432aa3
+runner:
+  image:
+    repository: registry.ide-newton.ts.net/lab/agents-codex-runner
+    tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
+    digest: sha256:7b8a41fa0b957323dff2f0df427a3535dac944c67caf0048861a435ecf1f52ab
+autoOntologyMcpGateway:
+  enabled: true
+mcpAdditionalRunnerBindings:
+  agents:
+    agy-ultra: agy-ultra
+memoryKnowledge:
+  enabled: true
+
+memoryMcpGateway:
+  enabled: true
+  namespaces: [agents, synthesis]
+  researchWriterSecretRef:
+    name: bayn-research-writer-db
+    key: fqdn-uri
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atuin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: atuin
+      ports:
+        - port: 8888
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: bayn
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: bayn-db
+              cnpg.io/instanceRole: primary
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: saigak
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saigak
+      ports:
+        - port: 11434
+          protocol: TCP
+        - port: 11436
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - &runner-kubernetes-service
+      to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - port: 443
+          protocol: TCP
+    # kube-router can also see the translated target of the Kubernetes Service.
+    - &runner-kubernetes-servers
+      to:
+        - ipBlock:
+            cidr: 100.100.244.141/32
+        - ipBlock:
+            cidr: 100.100.244.142/32
+        - ipBlock:
+            cidr: 100.100.244.190/32
+      ports:
+        - port: 6443
+          protocol: TCP
+  runnerEgress:
+    # Retain model, artifact and other workload connectivity. Do not open the Agents API,
+    # its ingress proxies, direct observability writers, or the Auto Ontology backend.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [agents, auto-ontology, observability, tailscale, traefik]
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents-auto-ontology-mcp-gateway
+                  - agents-colab-mcp-gateway
+                  - agents-linear-mcp-gateway
+                  - agents-observability-query
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+      ports:
+        - port: 8092
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+      ports:
+        - port: 8091
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+    - *runner-kubernetes-service
+    - *runner-kubernetes-servers
+colabMcpGateway:
+  enabled: true
+  quotaProject: proompteng
+  maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  # Shared Google user: upload bursts repeatedly got 429 on the eighth execution.
+  executeCodePerMinute: 7
+linearMcpGateway:
+  enabled: false
+  replicaCount: 2
+  oauthSecretName: linear-mcp-oauth
+  databaseSecret:
+    name: agents-db-app
+    key: uri
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+agentsShell:
+  enabled: true
+  image:
+    repository: registry.ide-newton.ts.net/lab/agents-shell
+    tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
+    digest: sha256:003865da3f34421485d009efb803dec1554be0296aa4d5b6e96ce203d6d4d548
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    automountServiceAccountToken: true
+  env:
+    vars:
+      MCP_DEPLOYMENT_BINDINGS: '{"openresearch":{"openresearch-colab":"openresearch"},"opencode":{"opencode":"opencode"}}'
+      AGENTS_SHELL_DEPLOYMENT_ROLES: '{"system:serviceaccount:openresearch:openresearch-colab":"admin","system:serviceaccount:opencode:opencode":"admin"}'
+      AGENTS_SHELL_INTEGRATIONS: memory,kubernetes,infrastructure,bmc,paperless,agent-runs,diagnostics,ontology
+      AGENTS_SUBMISSION_TOKEN_PATH: /var/run/secrets/agent-run-submit/token
+      AGENTS_SHELL_RESOURCE: https://agents-shell.proompteng.ai/mcp
+      AGENTS_SHELL_OAUTH_ISSUER: https://auth.proompteng.ai/realms/platform
+      AGENTS_SHELL_ALLOWED_EMAILS: greg@proompteng.ai
+      AGENTS_SHELL_ALLOWED_USERNAMES: greg
+      AGENTS_SHELL_ALLOWED_K8S_NAMESPACES: ""
+      AGENTS_SHELL_AUDIT_LOG_PATH: ""
+      AGENTS_SHELL_DEFAULT_TIMEOUT_SECONDS: "60"
+      AGENTS_SHELL_MAX_TIMEOUT_SECONDS: "1800"
+      AGENTS_SHELL_DEFAULT_OUTPUT_BYTES: "20000"
+      AGENTS_SHELL_MAX_OUTPUT_BYTES: "1048576"
+      AGENTS_SHELL_MAX_CONCURRENT_JOBS: "4"
+      AGENTS_SHELL_ENABLE_K8S_APPLY: "true"
+      AGENTS_SHELL_GIT_USER_NAME: Greg Konush
+      AGENTS_SHELL_GIT_USER_EMAIL: 12027037+gregkonush@users.noreply.github.com
+      AGENTS_SHELL_PAPERLESS_URL: http://paperless.paperless.svc.cluster.local:8000
+      AGENTS_SHELL_PAPERLESS_TOKEN_FILE: /var/run/secrets/agents-shell-paperless/token
+      AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES: "268435456"
+      OMNI_ENDPOINT: https://nuc.ide-newton.ts.net:443
+      TALOSCONFIG: /var/run/secrets/agents-shell-omni/talosconfig
+    secrets:
+      - name: GITHUB_TOKEN
+        secretName: github-token
+        key: token
+      - name: GH_TOKEN
+        secretName: github-token
+        key: token
+      - name: OMNI_SERVICE_ACCOUNT_KEY
+        secretName: agents-shell-omni
+        key: service-account-key
+      - name: SIDEROV1_SERVICE_ACCOUNT_KEY
+        secretName: agents-shell-omni
+        key: service-account-key
+  rbac:
+    create: true
+    clusterAdmin: true
+    extraReadNamespaces:
+      - torghut
+  ingressRoute:
+    enabled: true
+    host: agents-shell.proompteng.ai
+    entryPoints:
+      - web
+      - websecure
+  networkPolicy:
+    enabled: true
+    ingressNamespaces:
+      - traefik
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  workspace:
+    root: /workspace
+    repository: proompteng/lab
+    origin: https://github.com/proompteng/lab.git
+    checkoutPath: /workspace/lab
+    baseBranch: main
+    volumeMode: emptyDir
+    size: 20Gi
+    bootstrap:
+      enabled: true
+      depth: 0
+      tokenSecret:
+        name: github-token
+        key: token
+agentRuntime:
+  native:
+    rerunOrchestration: codex-rerun
+    rerunOrchestrationNamespace: agents
+argocdHooks:
+  enabled: true
+  image:
+    repository: alpine/k8s
+    tag: 1.30.11
+    digest: sha256:aff9e683cf3950861a806b89404c5d5b4f8d6d4ab527c6da567df71b4cd4f970
+  postSync:
+    enabled: true
+  smoke:
+    agentRun:
+      apiVersion: agents.proompteng.ai/v1alpha1
+      kind: AgentRun
+      metadata:
+        name: codex-smoke
+      spec:
+        agentRef:
+          name: codex-smoke-agent
+        implementationSpecRef:
+          name: codex-smoke-implspec
+        goal:
+          objective: Verify Codex app-server runner protocol, status, artifact collection, and the promoted runner image without
+            external side effects.
+          tokenBudget: 8000
+        runtime:
+          type: workflow
+          config:
+            serviceAccountName: argo-workflows-workflow
+            backoffLimit: 0
+        ttlSecondsAfterFinished: 1800
+        workflow:
+          steps:
+            - name: smoke
+              timeoutSeconds: 900
+              parameters:
+                stage: implementation
+        parameters:
+          repository: proompteng/lab
+          base: main
+          head: codex/agents-smoke
+          issueNumber: swarm-codex-smoke
+          issueTitle: Codex app-server smoke validation
+          objective: verify deterministic app-server runner protocol and the promoted runner image without VCS or external model
+            calls
+        secrets:
+          - codex-auth
+    additionalAgentRuns:
+      - apiVersion: agents.proompteng.ai/v1alpha1
+        kind: AgentRun
+        metadata:
+          name: agents-primitives-agentrun
+        spec:
+          agentRef:
+            name: agents-primitives-agent
+          ttlSecondsAfterFinished: 600
+          implementation:
+            inline:
+              summary: Run the agents primitives smoke implementation
+              text: Execute the sample implementation for the agents primitives workflow.
+          runtime:
+            type: workflow
+          workflow:
+            steps:
+              - name: implementation
+                timeoutSeconds: 600
+                parameters:
+                  stage: implementation
+          parameters:
+            repository: proompteng/lab
+            base: main
+            head: codex/issue-2425-6cedebf4
+            stage: implementation
+controllers:
+  restate:
+    serviceName: restate
+    serviceNamespace: restate
+    requestIdentityKeys:
+      - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+    managedEnabled: true
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: registry.ide-newton.ts.net/lab/agents-controller
+    tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
+    digest: sha256:b59b29243f205c545692839ad12270b8ce34add55e25b360f82e8780490b2374
+  autoscaling:
+    enabled: false
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      memory: "4Gi"
+  env:
+    vars:
+      AGENTS_STEERING_RUNNER_PORT: "8091"
+      AGENTS_STEERING_RUNNER_URL: http://agents-runner-steering.agents.svc.cluster.local:8091
+      AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH: /var/lib/agents-workspace-cache
+      AGENTS_DB_POOL_MAX: "24"
+swarm:
+  enabled: true
+  coordination:
+    enabled: true
+    replicaCount: 1
+    runnerEgress: false
+    monitor:
+      enabled: true
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    registerValidatingWebhook: true
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
+resources:
+  requests:
+    cpu: 200m
+    memory: 512Mi
+readinessProbe:
+  timeoutSeconds: 5
+controller:
+  admissionPolicy:
+    secrets:
+      blocked: [agents-db-app, atuin-shared, auto-ontology-mcp-token, bayn-research-writer-db]
+  defaultWorkload:
+    nodeSelector: {}
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values:
+                    - talos-192-168-1-194
+    topologySpreadConstraints:
+      - maxSkew: 4
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchExpressions:
+            - key: agents.proompteng.ai/agent-run
+              operator: Exists
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "4Gi"
+        ephemeral-storage: "8Gi"
+      limits:
+        memory: "32Gi"
+        ephemeral-storage: "48Gi"
+  namespaces:
+    - agents
+    - synthesis
+  concurrency:
+    perNamespace: 112
+    perAgent: 96
+    cluster: 160
+    uncappedAgents: [agents/agy-ultra]
+  queue:
+    perNamespace: 400
+    perRepo: 400
+    cluster: 1000
+  rate:
+    perNamespace: 240
+    perRepo: 120
+    cluster: 600
+  agentRunRetentionSeconds: 604800
+  agentRunRetentionMaxDeletesPerNamespace: 250
+  agentRunRetentionZeroTtlMaxSeconds: 604800
+  jobTtlSeconds: 1800
+  jobTtlSecondsAfterFinished: 1800
+  runtimeDebrisCleanup:
+    mode: delete
+    orphanPodRetentionSeconds: 3600
+    maxDeletesPerNamespace: 100
+  logRetentionSeconds: 604800
+  authSecret:
+    name: codex-auth
+    key: auth.json
+    mountPath: /root/.codex
+orchestrationController:
+  namespaces:
+    - agents
+    - synthesis
+supportingController:
+  namespaces:
+    - agents
+    - synthesis
+rbac:
+  clusterScoped: true
+  extraRules:
+    # The steering endpoint authenticates projected Pod tokens and checks operator RBAC.
+    - apiGroups: [authentication.k8s.io]
+      resources: [tokenreviews]
+      verbs: [create]
+    - apiGroups: [authorization.k8s.io]
+      resources: [subjectaccessreviews]
+      verbs: [create]
+    - apiGroups:
+        - apiextensions.k8s.io
+      resources:
+        - customresourcedefinitions
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - ""
+      resources:
+        - endpoints
+        - services
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - discovery.k8s.io
+      resources:
+        - endpointslices
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - apps
+      resources:
+        - deployments
+      verbs:
+        - get
+        - list
+        - watch
+database:
+  secretRef:
+    name: agents-db-app
+    key: uri
+agentComms:
+  enabled: true
+  nats:
+    url: nats://nats.nats.svc.cluster.local:4222
+    userSecret:
+      name: nats-agents-credentials
+      usernameKey: username
+      passwordKey: password
+grpc:
+  enabled: true
+  port: 50051
+  servicePort: 50051
+  serviceType: ClusterIP
+env:
+  vars:
+    AGENTS_GRPC_ENABLED: "true"
+    AGENTS_ATUIN_ENABLED: "true"
+    AGENTS_GRPC_HOST: 0.0.0.0
+    AGENTS_GRPC_PORT: "50051"
+    AGENTS_GITHUB_REPOS_ALLOWED: proompteng/lab
+    AGENTS_MEMORY_DB_POOL_MAX: "2"
+    PGQUERY_TIMEOUT_MS: "90000"
+    AGENTS_CONTROLLER_REPO_CONCURRENCY_OVERRIDES: "{}"
+    AGENTS_ARTIFACTS_ENDPOINT: http://rook-ceph-rgw-objectstore.rook-ceph.svc:80
+    AGENTS_ARTIFACTS_BUCKET: agents-artifacts
+    OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+    AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
+    AGENTS_HINDSIGHT_BANK: agents
+    AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS: "4000"
+    OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
+    OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11436/v1
+    OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
+    OPENAI_EMBEDDING_DIMENSION: "4096"
+    OPENAI_EMBEDDING_TIMEOUT_MS: "120000"
+  secrets:
+    - name: GITHUB_TOKEN
+      secretName: github-token
+      key: token
+    - name: AGENTS_HINDSIGHT_API_KEY
+      secretName: agents-hindsight-auth
+      key: api-key
+envFromSecretRefs: []
+
+extraVolumes:
+  - name: relay-targets
+    volume:
+      configMap:
+        name: agents-relay-targets
+extraVolumeMounts:
+  - name: relay-targets
+    mountPath: /etc/agents-relay
+
+telemetry:
+  otlpEndpoint: http://observability-tempo-distributor.observability.svc.cluster.local:4318
+  runnerTracingEnabled: true

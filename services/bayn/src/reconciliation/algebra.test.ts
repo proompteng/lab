@@ -1,0 +1,1513 @@
+import { describe, expect, test } from 'bun:test'
+
+import { DateTime, Result } from 'effect'
+
+import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
+import { prepareCashSettlement } from '../accounting/cash-settlement'
+import { prepareFeeAccrual, type FeeAccrual } from '../accounting/fee-accrual'
+import type { AccountingTransaction } from '../accounting/schema'
+import { planAccountingReceipt } from '../execution/store-decisions'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { MutationEventType } from '../execution/mutations/model'
+import { canonicalHashV1Result } from '../hash'
+import {
+  AccountStatus,
+  Authority,
+  DiscrepancyKind,
+  IntentState,
+  KillState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  ReconciliationStatus,
+  TerminalOutcome,
+  TimeInForce,
+  type AccountSnapshot,
+  type AccountingReceipt,
+  type Fill,
+  type Order,
+  type Position,
+} from '../execution/contracts'
+import {
+  canonicalAccountingReceiptMaterial,
+  compareOpeningCash,
+  decideReconciliation,
+  projectIntentExpectations,
+  reconciliationAlgebraFailureDetails,
+  riskContextFromRow,
+  validateReconciliationReadback,
+  makeAccountingReceiptVerifier,
+  makeAccountingHistoryVerifier,
+  type ReconciliationAlgebraFailure,
+  type RiskContextRow,
+} from './algebra'
+
+const sqlTimestamp = (value: string): Date => DateTime.toDateUtc(DateTime.makeUnsafe(value))
+const invalidSqlTimestamp = (): Date => {
+  const value = Object.create(Date.prototype) as Date
+  Object.defineProperty(value, 'getTime', { value: () => Number.NaN })
+  return value
+}
+
+const successOf = <A>(result: Result.Result<A, ReconciliationAlgebraFailure>): A => {
+  expect(Result.isSuccess(result)).toBe(true)
+  if (Result.isFailure(result)) throw new Error(`expected success, received ${result.failure._tag}`)
+  return result.success
+}
+
+const failureOf = <A>(result: Result.Result<A, ReconciliationAlgebraFailure>): ReconciliationAlgebraFailure => {
+  expect(Result.isFailure(result)).toBe(true)
+  if (Result.isSuccess(result)) throw new Error('expected failure')
+  return result.failure
+}
+
+const hash = (value: string): string => Result.getOrThrow(canonicalHashV1Result({ value }))
+const accountId = 'paper-account'
+const openingObservedAt = '2026-07-22T15:29:59.000Z'
+const observedAt = '2026-07-22T15:30:00.000Z'
+const reconciledAt = '2026-07-22T15:30:01.000Z'
+const tigerBeetle = { clusterId: 1n, ledger: 1 }
+
+const fill: Fill = {
+  schemaVersion: 'bayn.fill.v2',
+  accountId,
+  fillId: 'fill-1',
+  brokerOrderId: 'broker-order-1',
+  clientOrderId: 'bayn-order-1',
+  intentId: hash('intent-1'),
+  symbol: 'NVDA',
+  side: OrderSide.Buy,
+  quantityAtoms: '1000000000',
+  priceAtoms: '100000000000',
+  feeMicros: '0',
+  occurredAt: observedAt,
+}
+
+const preparedResult = prepareAccounting(hash('broker-event-1'), fill, { quantityAtoms: '0', costMicros: '0' }, 1)
+if (Result.isFailure(preparedResult)) {
+  throw new Error(`accounting fixture failed: ${preparedResult.failure._tag}`)
+}
+const prepared = preparedResult.success
+const postedMicros = prepared.ledger.transfers.reduce((sum, transfer) => sum + transfer.amount, 0n).toString()
+const receiptMaterial = {
+  schemaVersion: 'bayn.paper-accounting-receipt.v1' as const,
+  ...(fill.intentId === undefined ? {} : { intentId: fill.intentId }),
+  brokerEventId: prepared.transaction.brokerEventId,
+  tigerBeetleClusterId: tigerBeetle.clusterId.toString(),
+  tigerBeetleLedger: tigerBeetle.ledger,
+  accountIds: prepared.ledger.accounts.map((account) => account.id.toString()),
+  transferIds: prepared.ledger.transfers.map((transfer) => transfer.id.toString()),
+  debitMicros: postedMicros,
+  creditMicros: postedMicros,
+}
+const receipt: AccountingReceipt = {
+  ...receiptMaterial,
+  receiptId: hash('receipt-1'),
+  contentHash: Result.getOrThrow(canonicalHashV1Result(receiptMaterial)),
+  recordedAt: observedAt,
+}
+
+const account: AccountSnapshot = {
+  schemaVersion: 'bayn.paper-account-snapshot.v2',
+  cryptoFeeTier: null,
+  accountId,
+  status: AccountStatus.Active,
+  currency: 'USD',
+  cashMicros: '900000000',
+  equityMicros: '1000000000',
+  buyingPowerMicros: '900000000',
+  observedAt,
+}
+
+const fillPriceMicros = (BigInt(fill.priceAtoms) / 1000n).toString()
+
+const position: Position = {
+  schemaVersion: 'bayn.position.v2',
+  costBasisMicros: ((BigInt(fill.quantityAtoms) * BigInt(fillPriceMicros)) / 1_000_000_000n).toString(),
+  accountId,
+  symbol: fill.symbol,
+  quantityAtoms: fill.quantityAtoms,
+  averageEntryPriceMicros: fillPriceMicros,
+  marketPriceMicros: fillPriceMicros,
+  marketValueMicros: fillPriceMicros,
+  unrealizedPnlMicros: '0',
+  observedAt,
+}
+
+const order: Order = {
+  schemaVersion: 'bayn.order.v3',
+  accountId,
+  brokerOrderId: fill.brokerOrderId,
+  clientOrderId: fill.clientOrderId,
+  ...(fill.intentId === undefined ? {} : { intentId: fill.intentId }),
+  symbol: fill.symbol,
+  side: fill.side,
+  orderType: OrderType.Limit,
+  limitPriceMicros: fillPriceMicros,
+  timeInForce: TimeInForce.Day as const,
+  quantityAtoms: fill.quantityAtoms,
+  filledQuantityAtoms: fill.quantityAtoms,
+  status: OrderStatus.Filled,
+  observedAt,
+}
+
+const requestIntent = {
+  clientOrderId: fill.clientOrderId,
+  notionalLimitMicros: fillPriceMicros,
+  limitPriceMicros: fillPriceMicros,
+  orderType: OrderType.Limit,
+  quantityAtoms: fill.quantityAtoms,
+  side: fill.side,
+  symbol: fill.symbol,
+  timeInForce: TimeInForce.Day as const,
+} as const
+
+const currentSubmitRequestHash = Result.getOrThrow(
+  canonicalHashV1Result(Result.getOrThrow(orderRequestBody(requestIntent))),
+)
+const historicalGtcSubmitRequestHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    symbol: requestIntent.symbol,
+    qty: '1',
+    type: 'market',
+    side: 'buy',
+    time_in_force: 'gtc',
+    client_order_id: requestIntent.clientOrderId,
+    extended_hours: false,
+  }),
+)
+
+const intentRow = {
+  intent_id: fill.intentId ?? hash('missing-intent'),
+  client_order_id: fill.clientOrderId,
+  symbol: fill.symbol,
+  side: fill.side,
+  order_type: OrderType.Limit,
+  time_in_force: order.timeInForce,
+  quantity_atoms: fill.quantityAtoms,
+  notional_limit_micros: fillPriceMicros,
+  state: IntentState.Terminal,
+  terminal_outcome: TerminalOutcome.Filled,
+  broker_order_id: fill.brokerOrderId,
+  mutation_operation: MutationOperation.Submit,
+  mutation_event_type: MutationEventType.SubmitAccepted,
+  mutation_occurred_at: observedAt,
+  submit_request_hash: currentSubmitRequestHash,
+  submit_request_body: Result.getOrThrow(orderRequestBody(requestIntent)),
+} as const
+
+const comparisonInput = (status: AccountStatus = AccountStatus.Active): Parameters<typeof compareOpeningCash>[0] => {
+  const intentProjection = successOf(projectIntentExpectations([intentRow]))
+  const accounting = successOf(makeAccountingReceiptVerifier({ tigerBeetle })([prepared], [receipt]))
+  const durableFills = [
+    {
+      fillId: fill.fillId,
+      brokerOrderId: fill.brokerOrderId,
+      accounted: accounting.exactReceipts.get(prepared.transaction.brokerEventId) === true,
+    },
+  ]
+  const projectedPositions = [
+    {
+      symbol: position.symbol,
+      quantityAtoms: position.quantityAtoms,
+      costBasisMicros: prepared.transaction.costBasisMicros,
+    },
+  ]
+  return {
+    accountId,
+    openingCash: { cash_micros: '1000000000', observed_at: openingObservedAt },
+    transactions: [prepared.transaction],
+    fillExecutionTimes: new Map([[prepared.transaction.brokerEventId, `${observedAt.slice(0, -1)}000000Z`]]),
+    receipts: [receipt],
+    ledgerExact: true,
+    brokerFeeAccruals: [],
+    cashReportingOffsetMicros: '0',
+    cashSettlementDeltaMicros: '0',
+    brokerCashSettlements: [],
+    brokerFeeCashDeltaMicros: '0',
+    snapshot: {
+      cashReportingQuantumMicros: '1',
+      account: { ...account, status },
+      positions: [position],
+      positionsObservedAt: observedAt,
+      orders: [order],
+      ordersObservedAt: observedAt,
+      fills: [fill],
+      valuation: {
+        schemaVersion: 'bayn.paper-valuation.v1',
+        valuationId: hash('valuation-1'),
+        accountId,
+        sourceHash: hash('valuation-source'),
+        cashMicros: account.cashMicros,
+        longMarketValueMicros: position.marketValueMicros,
+        shortMarketValueMicros: '0',
+        equityMicros: account.equityMicros,
+        asOf: observedAt,
+      },
+      reconciledAt,
+    },
+    intents: intentProjection.intents,
+    durableFills,
+    projectedPositions,
+  }
+}
+
+const makeComparison = (status: AccountStatus = AccountStatus.Active) =>
+  successOf(compareOpeningCash(comparisonInput(status)))
+
+const emptyRiskRow = (): RiskContextRow => ({
+  trading_date: '2026-07-22',
+  authority_schema_version: null,
+  authority_generation_hash: null,
+  authority_maximum: null,
+  authority_effective: null,
+  authority_kill: null,
+  authority_reason: null,
+  authority_version: null,
+  authority_updated_at: null,
+  authority_observed_at: null,
+  daily_traded_notional_micros: '0',
+  day_start_equity_micros: '1000000000',
+  peak_equity_micros: '1000000000',
+})
+
+describe('PostgreSQL reconciliation algebra', () => {
+  test('posted per-fill cash rounding restores exact cash while an unexplained cent still blocks', () => {
+    const input = comparisonInput()
+    const preciseFill = { ...fill, symbol: 'BTC/USD', priceAtoms: '100004900000' }
+    const precise = Result.getOrThrow(
+      prepareAccounting(
+        hash('precise-crypto-fill'),
+        preciseFill,
+        { quantityAtoms: '0', costMicros: '0' },
+        tigerBeetle.ledger,
+      ),
+    )
+    const preciseReceipt = {
+      ...Result.getOrThrow(planAccountingReceipt(precise, tigerBeetle.clusterId.toString(), tigerBeetle.ledger)),
+      recordedAt: observedAt,
+    }
+    const settlement = Result.getOrThrow(
+      prepareCashSettlement(
+        {
+          schemaVersion: 'bayn.broker-cash-settlement.v1',
+          accountId,
+          transactionId: precise.transaction.transactionId,
+          transactionContentHash: precise.transaction.contentHash,
+          brokerEventId: precise.transaction.brokerEventId,
+          cashDeltaMicros: precise.transaction.cashDeltaMicros,
+          cashReportingQuantumMicros: '10000',
+          precisionAccountEventId: hash('cash-precision'),
+          observedAt,
+          occurredAt: observedAt,
+        },
+        tigerBeetle.ledger,
+      ),
+    )
+    const cash = (
+      BigInt(input.openingCash.cash_micros) +
+      BigInt(precise.transaction.cashDeltaMicros) +
+      BigInt(settlement.roundingDeltaMicros)
+    ).toString()
+    const precisePosition = {
+      ...position,
+      symbol: preciseFill.symbol,
+      costBasisMicros: precise.transaction.costBasisMicros,
+      averageEntryPriceMicros: '100004900',
+      marketPriceMicros: '100004900',
+      marketValueMicros: '100004900',
+    }
+    const snapshot = {
+      ...input.snapshot,
+      positions: [precisePosition],
+      fills: [preciseFill],
+      orders: [],
+      account: {
+        ...input.snapshot.account,
+        cashMicros: cash,
+        equityMicros: (BigInt(cash) + BigInt(precisePosition.marketValueMicros)).toString(),
+      },
+      valuation: {
+        ...input.snapshot.valuation,
+        cashMicros: cash,
+        longMarketValueMicros: precisePosition.marketValueMicros,
+        equityMicros: (BigInt(cash) + BigInt(precisePosition.marketValueMicros)).toString(),
+      },
+    }
+    const preciseInput = {
+      ...input,
+      snapshot,
+      intents: [],
+      transactions: [precise.transaction],
+      receipts: [preciseReceipt],
+      projectedPositions: [
+        {
+          symbol: preciseFill.symbol,
+          quantityAtoms: preciseFill.quantityAtoms,
+          costBasisMicros: precise.transaction.costBasisMicros,
+        },
+      ],
+    }
+    const missing = successOf(compareOpeningCash(preciseInput))
+    expect(missing.comparison.metrics.cashDifferenceMicros).toBe(settlement.roundingDeltaMicros)
+    const fixedInput = {
+      ...preciseInput,
+      cashSettlementDeltaMicros: settlement.roundingDeltaMicros,
+      brokerCashSettlements: [settlement.data],
+    }
+    const fixed = successOf(compareOpeningCash(fixedInput))
+    expect(fixed.comparison.discrepancies).toEqual([])
+    expect(fixed.accountingHash).not.toBe(missing.accountingHash)
+    const extraCent = (BigInt(cash) + 10000n).toString()
+    const unexplained = successOf(
+      compareOpeningCash({
+        ...fixedInput,
+        snapshot: {
+          ...snapshot,
+          account: { ...snapshot.account, cashMicros: extraCent },
+          valuation: { ...snapshot.valuation, cashMicros: extraCent },
+        },
+      }),
+    )
+    expect(unexplained.comparison.metrics.cashDifferenceMicros).toBe('10000')
+    expect(unexplained.comparison.discrepancies.some((discrepancy) => discrepancy.kind === 'CASH')).toBe(true)
+  })
+
+  test('includes separate broker fee activities in exact cash and the accounting identity', () => {
+    const input = comparisonInput()
+    const cash = (BigInt(input.snapshot.account.cashMicros) - 230000n).toString()
+    const snapshot = {
+      ...input.snapshot,
+      account: { ...input.snapshot.account, cashMicros: cash },
+      valuation: { ...input.snapshot.valuation, cashMicros: cash },
+    }
+    const fees = ['-210000', '-10000', '-10000'].map((netAmountMicros, index) => ({
+      accountId,
+      activityId: `fee-${index}`,
+      date: '2026-07-22',
+      netAmountMicros,
+    }))
+    const missing = successOf(compareOpeningCash({ ...input, snapshot }))
+    const exact = successOf(compareOpeningCash({ ...input, snapshot, fees, brokerFeeCashDeltaMicros: '-230000' }))
+    expect(missing.comparison.discrepancies.some((item) => item.kind === 'CASH')).toBe(true)
+    expect(exact.comparison.discrepancies).toEqual([])
+    expect(exact.accountingHash).not.toBe(missing.accountingHash)
+  })
+
+  test('keeps fee cash discrepant until a later account observation reflects the same fees', () => {
+    const input = comparisonInput()
+    const beforeFees = successOf(compareOpeningCash(input))
+    expect(beforeFees.comparison.discrepancies).toEqual([])
+    const fees = ['-10000', '-5720000'].map((netAmountMicros, index) => ({
+      accountId,
+      activityId: `delayed-fee-${index}`,
+      date: '2026-07-22',
+      netAmountMicros,
+    }))
+    const compareObservation = (cashMicros: string, at: string) => {
+      const cashChange = BigInt(cashMicros) - BigInt(input.snapshot.account.cashMicros)
+      const equityMicros = (BigInt(input.snapshot.account.equityMicros) + cashChange).toString()
+      return successOf(
+        compareOpeningCash({
+          ...input,
+          fees: fees.map((fee) => ({ ...fee })),
+          brokerFeeCashDeltaMicros: '-5730000',
+          snapshot: {
+            ...input.snapshot,
+            account: { ...input.snapshot.account, cashMicros, equityMicros, observedAt: at },
+            valuation: { ...input.snapshot.valuation, cashMicros, equityMicros, asOf: at },
+            reconciledAt: at,
+          },
+        }),
+      )
+    }
+    const unchangedCash = input.snapshot.account.cashMicros
+    const arrival = compareObservation(unchangedCash, '2026-07-22T15:31:00.000Z')
+    expect(arrival.comparison.metrics.cashDifferenceMicros).toBe('5730000')
+    expect(arrival.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(arrival.accountingHash).not.toBe(beforeFees.accountingHash)
+
+    const repeated = compareObservation(unchangedCash, '2026-07-22T15:32:00.000Z')
+    expect(repeated.comparison.metrics.cashDifferenceMicros).toBe('5730000')
+    expect(repeated.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(repeated.accountingHash).toBe(arrival.accountingHash)
+
+    const debitedCash = (BigInt(unchangedCash) - 5730000n).toString()
+    const settled = compareObservation(debitedCash, '2026-07-22T15:33:00.000Z')
+    expect(settled.comparison.metrics.cashDifferenceMicros).toBe('0')
+    expect(settled.comparison.discrepancies).toEqual([])
+    expect(settled.accountingHash).toBe(arrival.accountingHash)
+
+    const shortDebit = compareObservation((BigInt(debitedCash) + 10000n).toString(), '2026-07-22T15:33:00.000Z')
+    expect(shortDebit.comparison.metrics.cashDifferenceMicros).toBe('10000')
+    expect(shortDebit.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(shortDebit.accountingHash).toBe(arrival.accountingHash)
+  })
+
+  test('rejects fee history that predates the opening cash baseline', () => {
+    const input = comparisonInput()
+    const result = compareOpeningCash({
+      ...input,
+      fees: [{ accountId, activityId: 'old-fee', date: '2026-07-01', netAmountMicros: '-230000' }],
+    })
+    expect(Result.isFailure(result)).toBe(true)
+    if (Result.isFailure(result))
+      expect(result.failure).toMatchObject({ _tag: 'BrokerFeePredatesOpeningCash', activityId: 'old-fee' })
+  })
+
+  test('projects intent uncertainty without Effects', () => {
+    const projection = successOf(
+      projectIntentExpectations([
+        {
+          ...intentRow,
+          state: IntentState.Acknowledged,
+          terminal_outcome: null,
+          mutation_operation: MutationOperation.Cancel,
+          mutation_event_type: MutationEventType.RecoveryFound,
+        },
+        intentRow,
+      ]),
+    )
+
+    expect(projection.unknownMutationCount).toBe(1)
+    expect(projection.intents[0]).toMatchObject({ intentId: fill.intentId, unknownSince: observedAt })
+    expect(projection.intents[1]?.unknownSince).toBeUndefined()
+  })
+
+  test('projects only the hash-bound recorded submit body without guessing a wire format', () => {
+    const limit = Result.getOrThrow(orderRequestBody(requestIntent))
+    const { limit_price: _limitPrice, ...terms } = limit
+    const market = { ...terms, type: 'market', extended_hours: false }
+    const recorded = [market, limit].map((body) => ({
+      ...intentRow,
+      submit_request_hash: Result.getOrThrow(canonicalHashV1Result(body)),
+      submit_request_body: body,
+    }))
+    const projection = successOf(projectIntentExpectations(recorded))
+    expect(projection.intents[0]).toMatchObject({
+      submittedOrderType: OrderType.Market,
+      submittedQuantityAtoms: fill.quantityAtoms,
+    })
+    expect(projection.intents[1]).toMatchObject({
+      submittedOrderType: OrderType.Limit,
+      submittedQuantityAtoms: fill.quantityAtoms,
+      submittedLimitPriceMicros: fillPriceMicros,
+    })
+    expect(Result.isFailure(projectIntentExpectations([{ ...intentRow, submit_request_body: undefined }]))).toBe(true)
+    expect(
+      Result.isFailure(projectIntentExpectations([{ ...intentRow, submit_request_body: { ...market, qty: '2' } }])),
+    ).toBe(true)
+  })
+
+  test('reads an explicitly recorded duration without reconstructing an executable request', () => {
+    const projection = successOf(
+      projectIntentExpectations([
+        {
+          ...intentRow,
+          time_in_force: TimeInForce.GoodUntilCanceled,
+          submit_request_hash: historicalGtcSubmitRequestHash,
+          submit_request_body: {
+            symbol: requestIntent.symbol,
+            qty: '1',
+            type: 'market',
+            side: 'buy',
+            time_in_force: 'gtc',
+            client_order_id: requestIntent.clientOrderId,
+            extended_hours: false,
+          },
+        },
+      ]),
+    )
+
+    expect(projection.intents).toHaveLength(1)
+    expect(projection.intents[0]).toMatchObject({
+      submittedOrderType: OrderType.Market,
+      submittedQuantityAtoms: fill.quantityAtoms,
+      timeInForce: TimeInForce.GoodUntilCanceled,
+    })
+  })
+
+  test('verifies ledger plans, receipt material, and exact accounting bindings', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const verification = successOf(verify([prepared], [receipt]))
+
+    expect(verification.plans).toEqual([prepared.ledger])
+    expect(verification.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(true)
+    expect(canonicalAccountingReceiptMaterial(receipt)).toEqual(receiptMaterial)
+    expect(Result.getOrThrow(canonicalHashV1Result(canonicalAccountingReceiptMaterial(receipt)))).toBe(
+      receipt.contentHash,
+    )
+
+    const inexact = successOf(verify([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }]))
+    expect(inexact.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(false)
+  })
+
+  test('rejects a changed receipt whose previous hash was verified', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const accounting = {
+      ...prepared,
+      ledger: { ...prepared.ledger, accounts: prepared.ledger.accounts.map((account) => ({ ...account })) },
+    }
+    const changed = { ...receipt, accountIds: [...receipt.accountIds] }
+    const brokerEventId = accounting.transaction.brokerEventId
+    const firstAccount = accounting.ledger.accounts[0]
+    if (firstAccount === undefined) throw new Error('The fixture must include a ledger account')
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(true)
+
+    firstAccount.id += 1n
+    changed.accountIds[0] = firstAccount.id.toString()
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(false)
+    expect(successOf(verify([accounting], [])).exactReceipts.get(brokerEventId)).toBe(false)
+  })
+
+  test('rejects duplicate receipt broker events before ledger planning', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const conflictingReceipt: AccountingReceipt = {
+      ...receipt,
+      receiptId: hash('duplicate-receipt'),
+      contentHash: hash('conflicting-receipt-content'),
+    }
+    const duplicateReceipts = [conflictingReceipt, receipt]
+    const failure = failureOf(verify([prepared], duplicateReceipts))
+
+    expect(failure).toEqual({
+      _tag: 'DuplicateReceiptBrokerEvent',
+      brokerEventId: prepared.transaction.brokerEventId,
+    })
+    expect(
+      failureOf(
+        verify(
+          [{ ...prepared, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } }],
+          duplicateReceipts,
+        ),
+      ),
+    ).toEqual(failure)
+    expect(reconciliationAlgebraFailureDetails(failure)).toEqual({
+      failure: 'invariant',
+      message: `duplicate accounting receipt broker event ${prepared.transaction.brokerEventId}`,
+      cause: failure,
+    })
+  })
+
+  test('verifies fill economics and the stored transaction once before receipt verification', () => {
+    const source = { transaction: prepared.transaction, fill, prior: { quantityAtoms: '0', costMicros: '0' } }
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    expect(successOf(verify([source]))).toEqual([prepared])
+    const { contentHash: _contentHash, ...changedMaterial } = { ...prepared.transaction, feeMicros: '1' }
+    for (const changed of [
+      { ...source, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } },
+      { ...source, fill: { ...fill, quantityAtoms: '2000000000' } },
+      { ...source, transaction: { ...prepared.transaction, ledgerPlanHash: hash('changed-ledger') } },
+      {
+        ...source,
+        transaction: {
+          ...changedMaterial,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(changedMaterial)),
+        },
+      },
+    ]) {
+      const failure = failureOf(verify([changed]))
+      expect(failure).toEqual({
+        _tag: 'AccountingTransactionMismatch',
+        transactionId: prepared.transaction.transactionId,
+        brokerEventId: prepared.transaction.brokerEventId,
+      })
+      expect(reconciliationAlgebraFailureDetails(failure).failure).toBe('invariant')
+    }
+  })
+
+  test('rejects tampering with every stored transaction field', () => {
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    for (const [field, value] of Object.entries(prepared.transaction)) {
+      const transaction = { ...prepared.transaction }
+      Object.defineProperty(transaction, field, {
+        value: /^[0-9a-f]{64}$/.test(value) ? hash(`tampered-${field}`) : `${value}-tampered`,
+        enumerable: true,
+      })
+      expect(failureOf(verify([{ transaction, fill, prior: { quantityAtoms: '0', costMicros: '0' } }]))._tag).toBe(
+        'AccountingTransactionMismatch',
+      )
+    }
+  })
+
+  test('retains detached inputs and immutable plans only for the last verified cut', () => {
+    const input = {
+      transaction: { ...prepared.transaction },
+      fill: { ...fill },
+      prior: { quantityAtoms: '0', costMicros: '0' },
+    }
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    const [first] = successOf(verify([input]))
+    expect(first).toBeDefined()
+    if (first === undefined) throw new Error('expected a verified accounting row')
+    expect(Reflect.set(first.ledger.transfers[0] ?? {}, 'amount', 0n)).toBe(false)
+
+    input.transaction.contentHash = hash('tampered-input')
+    expect(failureOf(verify([input]))._tag).toBe('AccountingTransactionMismatch')
+    const original = { ...input, transaction: prepared.transaction }
+    expect(successOf(verify([original]))[0]).toBe(first)
+    expect(successOf(verify([]))).toEqual([])
+    expect(successOf(verify([original]))[0]).not.toBe(first)
+  })
+
+  test('compares opening cash and binds the current fee accrual accounting identity', () => {
+    const result = makeComparison()
+
+    expect(result.accountingHash).toBe(
+      Result.getOrThrow(
+        canonicalHashV1Result({
+          schemaVersion: 'bayn.accounting-state.v4',
+          cashReportingQuantumMicros: '1',
+          accountId,
+          openingCash: { cash_micros: '1000000000', observed_at: openingObservedAt },
+          transactions: [prepared.transaction],
+          receipts: [receipt],
+          ledgerExact: true,
+          brokerFeeAccruals: [],
+          cashReportingOffsetMicros: '0',
+          cashSettlementDeltaMicros: '0',
+          brokerCashSettlements: [],
+          brokerFeeCashDeltaMicros: '0',
+        }),
+      ),
+    )
+    expect(result.comparison.discrepancies).toEqual([])
+    expect(result.comparison.metrics).toMatchObject({
+      accountingExact: true,
+      cashDifferenceMicros: '0',
+      positionDifferenceMicros: '0',
+      equityDifferenceMicros: '0',
+    })
+  })
+
+  test('cash reconciliation carries a witnessed reporting residual across a later buy without a cent tolerance', () => {
+    const input = comparisonInput()
+    const currentCash = '99796960000'
+    const compare = (offset: string, observedCash: string) =>
+      successOf(
+        compareOpeningCash({
+          ...input,
+          openingCash: { ...input.openingCash, cash_micros: '99796953702' },
+          transactions: [],
+          receipts: [],
+          intents: [],
+          durableFills: [],
+          projectedPositions: [],
+          cashReportingOffsetMicros: offset,
+          cashSettlementDeltaMicros: '0',
+          brokerCashSettlements: [],
+          snapshot: {
+            ...input.snapshot,
+            cashReportingQuantumMicros: '10000',
+            positions: [],
+            orders: [],
+            fills: [],
+            account: { ...input.snapshot.account, cashMicros: observedCash, equityMicros: observedCash },
+            valuation: {
+              ...input.snapshot.valuation,
+              cashMicros: observedCash,
+              equityMicros: observedCash,
+              longMarketValueMicros: '0',
+            },
+          },
+        }),
+      )
+    expect(compare('0', currentCash).comparison.metrics.cashDifferenceMicros).not.toBe('0')
+    expect(compare('3024', currentCash).comparison.metrics.cashDifferenceMicros).toBe('0')
+    expect(compare('3024', '99796970000').comparison.metrics.cashDifferenceMicros).not.toBe('0')
+    expect(compare('3024', currentCash).accountingHash).not.toBe(compare('0', currentCash).accountingHash)
+  })
+
+  test('returns exact accounting amount and canonicalization failures without throwing', () => {
+    const invalidOpeningCash = failureOf(
+      compareOpeningCash({
+        ...comparisonInput(),
+        openingCash: { cash_micros: '1000.5', observed_at: openingObservedAt },
+      }),
+    )
+    expect(invalidOpeningCash).toEqual({
+      _tag: 'AccountingAmountParseFailed',
+      source: 'opening-cash',
+      value: '1000.5',
+    })
+    expect(reconciliationAlgebraFailureDetails(invalidOpeningCash)).toEqual({
+      failure: 'invariant',
+      message: 'opening cash is not an integer micros value: 1000.5',
+      cause: invalidOpeningCash,
+    })
+
+    const invalidCashDelta = failureOf(
+      compareOpeningCash({
+        ...comparisonInput(),
+        transactions: [{ ...prepared.transaction, cashDeltaMicros: 'not-an-integer' }],
+      }),
+    )
+    expect(invalidCashDelta).toEqual({
+      _tag: 'AccountingAmountParseFailed',
+      source: 'transaction-cash-delta',
+      value: 'not-an-integer',
+      transactionId: prepared.transaction.transactionId,
+    })
+
+    const invalidAccountingHash = failureOf(
+      compareOpeningCash({
+        ...comparisonInput(),
+        accountId: '\ud800',
+      }),
+    )
+    expect(invalidAccountingHash).toMatchObject({
+      _tag: 'AccountingProjectionFailed',
+      operation: 'accounting-hash',
+      cause: {
+        _tag: 'CanonicalJsonFailure',
+        path: '$.accountId',
+        reason: 'invalid-unicode-surrogate',
+      },
+    })
+  })
+
+  test('rejects accounting before the opening snapshot and preserves typed comparison failures', () => {
+    const exact = makeComparison()
+    const predates = failureOf(
+      compareOpeningCash({
+        accountId,
+        fillExecutionTimes: new Map<string, string>(),
+        openingCash: { cash_micros: '1000000000', observed_at: '2026-07-22T15:30:00.001Z' },
+        transactions: [prepared.transaction],
+        receipts: [receipt],
+        ledgerExact: true,
+        brokerFeeAccruals: [],
+        cashReportingOffsetMicros: '0',
+        cashSettlementDeltaMicros: '0',
+        brokerCashSettlements: [],
+        brokerFeeCashDeltaMicros: '0',
+        snapshot: {
+          cashReportingQuantumMicros: '1',
+          account,
+          positions: [position],
+          positionsObservedAt: observedAt,
+          orders: [order],
+          ordersObservedAt: observedAt,
+          fills: [fill],
+          valuation: {
+            schemaVersion: 'bayn.paper-valuation.v1',
+            valuationId: hash('valuation-2'),
+            accountId,
+            sourceHash: hash('valuation-source-2'),
+            cashMicros: account.cashMicros,
+            longMarketValueMicros: position.marketValueMicros,
+            shortMarketValueMicros: '0',
+            equityMicros: account.equityMicros,
+            asOf: observedAt,
+          },
+          reconciledAt,
+        },
+        intents: [],
+        durableFills: [],
+        projectedPositions: [],
+      }),
+    )
+    expect(predates).toMatchObject({
+      _tag: 'AccountingPredatesOpeningCash',
+      transactionId: prepared.transaction.transactionId,
+    })
+
+    const duplicateComparison = failureOf(
+      compareOpeningCash({
+        accountId,
+        fillExecutionTimes: new Map<string, string>(),
+        openingCash: { cash_micros: '1000000000', observed_at: openingObservedAt },
+        transactions: [],
+        receipts: [],
+        ledgerExact: true,
+        brokerFeeAccruals: [],
+        cashReportingOffsetMicros: '0',
+        cashSettlementDeltaMicros: '0',
+        brokerCashSettlements: [],
+        brokerFeeCashDeltaMicros: '0',
+        snapshot: {
+          cashReportingQuantumMicros: '1',
+          account,
+          positions: [],
+          positionsObservedAt: observedAt,
+          orders: [order, order],
+          ordersObservedAt: observedAt,
+          fills: [],
+          valuation: {
+            schemaVersion: 'bayn.paper-valuation.v1',
+            valuationId: hash('valuation-3'),
+            accountId,
+            sourceHash: hash('valuation-source-3'),
+            cashMicros: account.cashMicros,
+            longMarketValueMicros: '0',
+            shortMarketValueMicros: '0',
+            equityMicros: account.cashMicros,
+            asOf: observedAt,
+          },
+          reconciledAt,
+        },
+        intents: [],
+        durableFills: [],
+        projectedPositions: [],
+      }),
+    )
+    expect(duplicateComparison).toMatchObject({
+      _tag: 'ReconciliationDecisionFailed',
+      error: {
+        _tag: 'DuplicateIdentity',
+        collection: 'broker-client-order',
+        identity: order.clientOrderId,
+      },
+    })
+    expect(reconciliationAlgebraFailureDetails(duplicateComparison)).toMatchObject({
+      failure: 'invariant',
+      message: `duplicate broker-client-order identity ${order.clientOrderId}`,
+      cause: {
+        _tag: 'DuplicateIdentity',
+        collection: 'broker-client-order',
+        identity: order.clientOrderId,
+      },
+    })
+    expect(exact.comparison.discrepancies).toEqual([])
+  })
+
+  test('ages discrepancies, builds deterministic identities, and validates readback', () => {
+    const mismatch = makeComparison(AccountStatus.Restricted)
+    const first = successOf(
+      decideReconciliation({
+        accountId,
+        comparison: mismatch.comparison,
+        previous: [],
+        reconciledAt,
+      }),
+    )
+    const nextObservedAt = '2026-07-22T15:30:02.000Z'
+    const ongoing = successOf(
+      decideReconciliation({
+        accountId,
+        comparison: mismatch.comparison,
+        previous: first.discrepancies,
+        reconciledAt: nextObservedAt,
+      }),
+    )
+    const firstDiscrepancy = first.discrepancies[0]
+    if (firstDiscrepancy === undefined) throw new Error('expected one reconciliation discrepancy')
+
+    expect(first.status).toBe(ReconciliationStatus.Discrepancy)
+    expect(first.discrepancies[0]).toMatchObject({
+      firstObservedAt: reconciledAt,
+      lastObservedAt: reconciledAt,
+    })
+    expect(ongoing.discrepancies[0]).toMatchObject({
+      discrepancyId: firstDiscrepancy.discrepancyId,
+      firstObservedAt: reconciledAt,
+      lastObservedAt: nextObservedAt,
+    })
+    expect(successOf(validateReconciliationReadback(first, first.contentHash))).toBeUndefined()
+    expect(failureOf(validateReconciliationReadback(first, hash('wrong-readback')))).toMatchObject({
+      _tag: 'StoredReconciliationMismatch',
+      reconciliationId: first.reconciliationId,
+      expectedContentHash: first.contentHash,
+    })
+    expect(
+      failureOf(
+        decideReconciliation({
+          accountId,
+          comparison: mismatch.comparison,
+          previous: [firstDiscrepancy, firstDiscrepancy],
+          reconciledAt: nextObservedAt,
+        }),
+      ),
+    ).toMatchObject({
+      _tag: 'DuplicateReconciliationDiscrepancy',
+      source: 'previous',
+      discrepancyId: firstDiscrepancy.discrepancyId,
+    })
+    expect(
+      failureOf(
+        decideReconciliation({
+          accountId,
+          comparison: {
+            ...mismatch.comparison,
+            discrepancies: [firstDiscrepancy, firstDiscrepancy],
+          },
+          previous: [],
+          reconciledAt: nextObservedAt,
+        }),
+      ),
+    ).toMatchObject({
+      _tag: 'DuplicateReconciliationDiscrepancy',
+      source: 'current',
+      discrepancyId: firstDiscrepancy.discrepancyId,
+    })
+
+    expect(
+      failureOf(
+        decideReconciliation({
+          accountId: '\ud800',
+          comparison: mismatch.comparison,
+          previous: [],
+          reconciledAt,
+        }),
+      ),
+    ).toMatchObject({
+      _tag: 'ReconciliationIdentityFailed',
+      operation: 'reconciliation-id',
+      cause: {
+        _tag: 'CanonicalJsonFailure',
+        path: '$.material.accountId',
+        reason: 'invalid-unicode-surrogate',
+      },
+    })
+  })
+
+  test('validates absent and complete authority risk context without Effects', () => {
+    expect(successOf(riskContextFromRow(emptyRiskRow(), 2))).toEqual({
+      tradingDate: '2026-07-22',
+      authority: null,
+      authorityObservedAt: null,
+      unknownMutationCount: 2,
+      dailyTradedNotionalMicros: '0',
+      dayStartEquityMicros: '1000000000',
+      peakEquityMicros: '1000000000',
+    })
+
+    const updatedAt = '2026-07-22T15:30:01.000Z'
+    const observedAuthorityAt = sqlTimestamp('2026-07-22T15:30:02.000Z')
+    const authority = successOf(
+      riskContextFromRow(
+        {
+          ...emptyRiskRow(),
+          authority_schema_version: 'bayn.paper-authority.v1',
+          authority_generation_hash: hash('authority-generation'),
+          authority_maximum: Authority.Observe,
+          authority_effective: Authority.Observe,
+          authority_kill: KillState.Clear,
+          authority_version: '1',
+          authority_updated_at: updatedAt,
+          authority_observed_at: observedAuthorityAt,
+        },
+        0,
+      ),
+    )
+    expect(authority).toMatchObject({
+      authority: {
+        generationHash: hash('authority-generation'),
+        maximum: Authority.Observe,
+        effective: Authority.Observe,
+        kill: KillState.Clear,
+        version: 1,
+        updatedAt,
+      },
+      authorityObservedAt: observedAuthorityAt.toISOString(),
+    })
+  })
+
+  test('returns closed risk-row, authority-decode, and timestamp failures', () => {
+    expect(
+      failureOf(
+        riskContextFromRow(
+          {
+            ...emptyRiskRow(),
+            authority_reason: 'orphaned reason',
+          },
+          0,
+        ),
+      ),
+    ).toMatchObject({
+      _tag: 'InvalidRiskContext',
+      reason: 'authority-evidence-without-state',
+    })
+    expect(
+      failureOf(
+        riskContextFromRow(
+          {
+            ...emptyRiskRow(),
+            authority_schema_version: 'bayn.paper-authority.v1',
+          },
+          0,
+        ),
+      ),
+    ).toMatchObject({
+      _tag: 'InvalidRiskContext',
+      reason: 'authority-state-incomplete',
+      details: {
+        missingFields: expect.arrayContaining(['authority_generation_hash', 'authority_observed_at']),
+      },
+    })
+
+    const invalidAuthority = failureOf(
+      riskContextFromRow(
+        {
+          ...emptyRiskRow(),
+          authority_schema_version: 'bayn.paper-authority.v1',
+          authority_generation_hash: hash('invalid-authority-generation'),
+          authority_maximum: Authority.Observe,
+          authority_effective: Authority.Execution,
+          authority_kill: KillState.Clear,
+          authority_version: '1',
+          authority_updated_at: '2026-07-22T15:30:01.000Z',
+          authority_observed_at: sqlTimestamp('2026-07-22T15:30:02.000Z'),
+        },
+        0,
+      ),
+    )
+    expect(invalidAuthority).toMatchObject({
+      _tag: 'AuthorityStateDecodeFailed',
+      cause: expect.anything(),
+    })
+    if (invalidAuthority._tag !== 'AuthorityStateDecodeFailed') {
+      throw new Error('expected authority-state decode failure')
+    }
+    const decodeDetails = reconciliationAlgebraFailureDetails(invalidAuthority)
+    expect(decodeDetails.failure).toBe('decode')
+    expect(decodeDetails.cause).toBe(invalidAuthority.cause)
+
+    const invalidTimestamp = failureOf(
+      riskContextFromRow(
+        {
+          ...emptyRiskRow(),
+          authority_schema_version: 'bayn.paper-authority.v1',
+          authority_generation_hash: hash('invalid-date-authority-generation'),
+          authority_maximum: Authority.Observe,
+          authority_effective: Authority.Observe,
+          authority_kill: KillState.Clear,
+          authority_version: '1',
+          authority_updated_at: '2026-07-22T15:30:01.000Z',
+          authority_observed_at: invalidSqlTimestamp(),
+        },
+        0,
+      ),
+    )
+    expect(invalidTimestamp).toMatchObject({
+      _tag: 'RiskContextTimestampFailed',
+      field: 'authority_observed_at',
+      epochMillis: Number.NaN,
+    })
+    expect(reconciliationAlgebraFailureDetails(invalidTimestamp)).toEqual({
+      failure: 'invariant',
+      message: 'reconciliation risk context timestamp authority_observed_at is invalid',
+      cause: invalidTimestamp,
+    })
+  })
+
+  test('compareOpeningCash frozen accounting cache preserves exact hashes and invalidates on any input change', () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (typeof value === 'object' && value !== null) {
+        for (const entry of Object.values(value)) deepFreeze(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+
+    const base = comparisonInput()
+    const frozenTransactions = deepFreeze(structuredClone(base.transactions))
+    const frozenReceipts = deepFreeze(structuredClone(base.receipts))
+    const fees = [
+      { accountId, activityId: 'cache-fee-1', date: '2026-07-22', netAmountMicros: '-10000' },
+      { accountId, activityId: 'cache-fee-2', date: '2026-07-22', netAmountMicros: '-20000' },
+    ]
+    const cashAfterFees = (BigInt(base.snapshot.account.cashMicros) - 30000n).toString()
+    const snapshot = {
+      ...base.snapshot,
+      account: { ...base.snapshot.account, cashMicros: cashAfterFees },
+      valuation: { ...base.snapshot.valuation, cashMicros: cashAfterFees },
+    }
+    const input = {
+      ...base,
+      snapshot,
+      transactions: [...frozenTransactions],
+      receipts: frozenReceipts,
+      fees,
+      brokerFeeCashDeltaMicros: '-30000',
+    }
+
+    const first = successOf(compareOpeningCash(input))
+    const second = successOf(compareOpeningCash({ ...input, transactions: [...frozenTransactions] }))
+    const uncachedReference = successOf(
+      compareOpeningCash({
+        ...input,
+        transactions: structuredClone(base.transactions),
+        receipts: structuredClone(base.receipts),
+      }),
+    )
+    expect(first).toEqual(uncachedReference)
+    expect(second).toEqual(uncachedReference)
+    expect(second.accountingHash).toBe(uncachedReference.accountingHash)
+
+    // Mutating an unfrozen fee in-place must recompute and never return the stale cached hash.
+    fees[0]!.netAmountMicros = '-15000'
+    const afterFeeMutation = successOf(compareOpeningCash(input))
+    expect(afterFeeMutation.accountingHash).not.toBe(first.accountingHash)
+
+    // Changing ledgerExact, openingCash, or adding an extra property must never hit the cache.
+    const ledgerDiscrepant = successOf(compareOpeningCash({ ...input, ledgerExact: false }))
+    expect(ledgerDiscrepant.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    const shiftedOpening = successOf(
+      compareOpeningCash({
+        ...input,
+        openingCash: { ...input.openingCash, cash_micros: (BigInt(input.openingCash.cash_micros) + 1n).toString() },
+      }),
+    )
+    expect(shiftedOpening.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    // Mutating an unfrozen transaction array element must never hit the frozen cache.
+    const unfrozenTxs = structuredClone(base.transactions)
+    const unfrozenFirst = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    Object.assign(unfrozenTxs[0]!, { feeMicros: '999' })
+    const unfrozenSecond = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    expect(unfrozenSecond.accountingHash).not.toBe(unfrozenFirst.accountingHash)
+  })
+
+  test('compareOpeningCash pre-indexed position cost anchors match across multi-symbol long, short, crypto, and permuted inputs', () => {
+    const multiAccount = 'multi-position-account'
+    const baseMs = Date.parse('2026-10-19T14:30:00.000Z')
+    const openingAt = '2026-10-19T13:30:00.000Z'
+    const openingCashMicros = 500_000_000_000n
+    const transactions: AccountingTransaction[] = []
+    const fills: Fill[] = []
+    const receipts: AccountingReceipt[] = []
+    const accruals: FeeAccrual[] = []
+    const fillExecutionTimes = new Map<string, string>()
+
+    let cash = openingCashMicros
+    const appendTrade = (
+      symbol: string,
+      side: OrderSide,
+      quantityAtoms: string,
+      priceAtoms: string,
+      prior: { quantityAtoms: string; costMicros: string },
+      step: number,
+      inventorySide = AccountingInventorySide.Long,
+      targetAccountId = multiAccount,
+    ) => {
+      const occurredAt = new Date(baseMs + step * 1000).toISOString()
+      const currentFill: Fill = {
+        schemaVersion: 'bayn.fill.v2',
+        accountId: targetAccountId,
+        fillId: `multi-fill-${fills.length}-${step}`,
+        brokerOrderId: `multi-order-${symbol}-${step}`,
+        clientOrderId: `multi-client-${symbol}-${step}`,
+        symbol,
+        side,
+        quantityAtoms,
+        priceAtoms,
+        feeMicros: '0',
+        occurredAt,
+      }
+      const brokerEventId = hash(`multi-event-${targetAccountId}-${symbol}-${step}`)
+      const item = Result.getOrThrow(prepareAccounting(brokerEventId, currentFill, prior, 1, inventorySide))
+      const itemReceipt: AccountingReceipt = {
+        ...Result.getOrThrow(planAccountingReceipt(item, '1', 1)),
+        recordedAt: occurredAt,
+      }
+      transactions.push(item.transaction)
+      if (targetAccountId === multiAccount) {
+        fills.push(currentFill)
+        receipts.push(itemReceipt)
+        cash += BigInt(item.transaction.cashDeltaMicros)
+      }
+      fillExecutionTimes.set(brokerEventId, `${occurredAt.slice(0, -1)}000000Z`)
+      return item.transaction
+    }
+
+    // 1. Closed historical symbol noise (not in projectedPositions)
+    const closedBuy = appendTrade(
+      'AMD',
+      OrderSide.Buy,
+      '2000000000',
+      '150000000000',
+      { quantityAtoms: '0', costMicros: '0' },
+      1,
+    )
+    appendTrade(
+      'AMD',
+      OrderSide.Sell,
+      '2000000000',
+      '151000000000',
+      {
+        quantityAtoms: closedBuy.quantityDeltaAtoms,
+        costMicros: closedBuy.costBasisDeltaMicros,
+      },
+      2,
+    )
+
+    // 2. Equity long (NVDA) with two opening prices + partial disposal whose rounded broker average differs by 1 micro
+    const nvda1 = appendTrade(
+      'NVDA',
+      OrderSide.Buy,
+      '1000000000',
+      '100000000000',
+      { quantityAtoms: '0', costMicros: '0' },
+      3,
+    )
+    const nvda2 = appendTrade(
+      'NVDA',
+      OrderSide.Buy,
+      '2000000000',
+      '100000001000',
+      {
+        quantityAtoms: nvda1.quantityDeltaAtoms,
+        costMicros: nvda1.costBasisDeltaMicros,
+      },
+      4,
+    )
+    const nvdaQty = BigInt(nvda1.quantityDeltaAtoms) + BigInt(nvda2.quantityDeltaAtoms)
+    const nvdaCost = BigInt(nvda1.costBasisDeltaMicros) + BigInt(nvda2.costBasisDeltaMicros)
+    const nvdaSell = appendTrade(
+      'NVDA',
+      OrderSide.Sell,
+      '1000000000',
+      '101000000000',
+      {
+        quantityAtoms: nvdaQty.toString(),
+        costMicros: nvdaCost.toString(),
+      },
+      5,
+    )
+    const nvdaRemQty = nvdaQty + BigInt(nvdaSell.quantityDeltaAtoms)
+    const nvdaRemCost = nvdaCost + BigInt(nvdaSell.costBasisDeltaMicros)
+
+    // 3. Equity short (AAPL) with partial cover
+    const aapl1 = appendTrade(
+      'AAPL',
+      OrderSide.Sell,
+      '3000000000',
+      '200000000000',
+      { quantityAtoms: '0', costMicros: '0' },
+      6,
+      AccountingInventorySide.Short,
+    )
+    const aaplCover = appendTrade(
+      'AAPL',
+      OrderSide.Buy,
+      '1000000000',
+      '199000000000',
+      { quantityAtoms: aapl1.quantityDeltaAtoms, costMicros: aapl1.costBasisDeltaMicros },
+      7,
+      AccountingInventorySide.Short,
+    )
+    const aaplRemQty = BigInt(aapl1.quantityDeltaAtoms) + BigInt(aaplCover.quantityDeltaAtoms)
+    const aaplRemCost = BigInt(aapl1.costBasisDeltaMicros) + BigInt(aaplCover.costBasisDeltaMicros)
+
+    // 4. Crypto (SOL/USD and BTC/USD) with COIN accruals plus an unrelated account accrual and symbol accrual
+    const buildCryptoCohort = (symbol: 'SOL/USD' | 'BTC/USD', stepBase: number) => {
+      const start = transactions.length
+      let q = 0n
+      let c = 0n
+      for (const [offset, qtyAtoms, pxAtoms] of [
+        [0, '94975780000', '105490000000'],
+        [1, '41550000000', '105410000000'],
+        [2, '45669658070', '105400000000'],
+      ] as const) {
+        const tx = appendTrade(
+          symbol,
+          OrderSide.Buy,
+          qtyAtoms,
+          pxAtoms,
+          { quantityAtoms: q.toString(), costMicros: c.toString() },
+          stepBase + offset,
+        )
+        q += BigInt(tx.quantityDeltaAtoms)
+        c += BigInt(tx.costBasisDeltaMicros)
+      }
+      const obsQty = (q - (q * 22n) / 10_000n).toString()
+      const obsCost = (c - (c * 22n) / 10_000n).toString()
+      const cohortAt = new Date(baseMs + (stepBase + 4) * 1000).toISOString()
+      const cohort = Result.getOrThrow(
+        prepareFeeAccrual(
+          {
+            schemaVersion: 'bayn.broker-fee-accrual.v1',
+            kind: 'COIN',
+            accountId: multiAccount,
+            symbol,
+            date: '2026-10-19',
+            cycleId: hash(`cycle-${symbol}`),
+            observedAt: cohortAt,
+            positionSnapshotId: hash(`snap-${symbol}`),
+            projectedQuantityAtoms: q.toString(),
+            observedQuantityAtoms: obsQty,
+            projectedCostMicros: c.toString(),
+            observedCostMicros: obsCost,
+            sourceTrades: transactions
+              .slice(start)
+              .map(({ transactionId, quantityAtoms, priceAtoms }) => ({ transactionId, quantityAtoms, priceAtoms }))
+              .sort((left, right) => left.transactionId.localeCompare(right.transactionId)),
+          },
+          1,
+        ),
+      )
+      accruals.push(cohort.data)
+      return { symbol, qty: BigInt(obsQty), cost: BigInt(obsCost) }
+    }
+    const sol = buildCryptoCohort('SOL/USD', 10)
+    const btc = buildCryptoCohort('BTC/USD', 20)
+
+    // Foreign-account transaction on NVDA (must never pollute multiAccount's NVDA anchor)
+    const foreignTx = appendTrade(
+      'NVDA',
+      OrderSide.Buy,
+      '9000000000',
+      '999000000000',
+      { quantityAtoms: '0', costMicros: '0' },
+      30,
+      AccountingInventorySide.Long,
+      'other-account',
+    )
+    const cashWithForeignDelta = cash + BigInt(foreignTx.cashDeltaMicros)
+
+    const endAt = new Date(baseMs + 40_000).toISOString()
+    const makePosition = (symbol: string, qty: bigint, cost: bigint, avgMicros: string): Position => ({
+      schemaVersion: 'bayn.position.v2',
+      accountId: multiAccount,
+      symbol,
+      quantityAtoms: qty.toString(),
+      averageEntryPriceMicros: avgMicros,
+      costBasisMicros: cost.toString(),
+      marketPriceMicros: avgMicros,
+      marketValueMicros: cost.toString(),
+      unrealizedPnlMicros: '0',
+      observedAt: endAt,
+    })
+
+    // NVDA rounded broker average across 1@100.000000 + 2@100.000001 = 100.000001 => 2 shares = 200.000002 (vs native 200.000001)
+    const nvdaReportedCost = 200_000_002n
+    const positions: Position[] = [
+      makePosition('AAPL', aaplRemQty, aaplRemCost, '200000000'),
+      makePosition('BTC/USD', btc.qty, btc.cost, '105450000'),
+      makePosition('NVDA', nvdaRemQty, nvdaReportedCost, '100000001'),
+      makePosition('SOL/USD', sol.qty, sol.cost, '105450000'),
+    ]
+    const longMv = btc.cost + nvdaReportedCost + sol.cost
+    const shortMv = aaplRemCost
+    const equity = cashWithForeignDelta + longMv + shortMv
+    const projectedPositions = [
+      { symbol: 'AAPL', quantityAtoms: aaplRemQty.toString(), costBasisMicros: aaplRemCost.toString() },
+      { symbol: 'BTC/USD', quantityAtoms: btc.qty.toString(), costBasisMicros: btc.cost.toString() },
+      { symbol: 'NVDA', quantityAtoms: nvdaRemQty.toString(), costBasisMicros: nvdaRemCost.toString() },
+      { symbol: 'SOL/USD', quantityAtoms: sol.qty.toString(), costBasisMicros: sol.cost.toString() },
+    ]
+
+    const baseInput: Parameters<typeof compareOpeningCash>[0] = {
+      accountId: multiAccount,
+      openingCash: { cash_micros: openingCashMicros.toString(), observed_at: openingAt },
+      transactions,
+      fillExecutionTimes,
+      fees: [],
+      brokerFeeAccruals: accruals,
+      brokerFeeCashDeltaMicros: '0',
+      cashReportingOffsetMicros: '0',
+      cashSettlementDeltaMicros: '0',
+      brokerCashSettlements: [],
+      receipts,
+      ledgerExact: true,
+      intents: [],
+      durableFills: fills.map(({ fillId, brokerOrderId }) => ({ fillId, brokerOrderId, accounted: true })),
+      projectedPositions,
+      snapshot: {
+        cashReportingQuantumMicros: '1',
+        account: {
+          schemaVersion: 'bayn.paper-account-snapshot.v2',
+          cryptoFeeTier: null,
+          accountId: multiAccount,
+          status: AccountStatus.Active,
+          currency: 'USD',
+          cashMicros: cashWithForeignDelta.toString(),
+          equityMicros: equity.toString(),
+          buyingPowerMicros: cashWithForeignDelta.toString(),
+          observedAt: endAt,
+        },
+        positions,
+        positionsObservedAt: endAt,
+        orders: [],
+        ordersObservedAt: endAt,
+        fills,
+        valuation: {
+          schemaVersion: 'bayn.paper-valuation.v1',
+          valuationId: hash('multi-val'),
+          accountId: multiAccount,
+          sourceHash: hash('multi-val-src'),
+          cashMicros: cashWithForeignDelta.toString(),
+          longMarketValueMicros: longMv.toString(),
+          shortMarketValueMicros: shortMv.toString(),
+          equityMicros: equity.toString(),
+          asOf: endAt,
+        },
+        reconciledAt: endAt,
+      },
+    }
+
+    const canonical = successOf(compareOpeningCash(baseInput))
+    expect(canonical.comparison.discrepancies).toEqual([])
+
+    // Permuted transactions, accruals, and projectedPositions preserve exact position reconciliation.
+    const permuted = successOf(
+      compareOpeningCash({
+        ...baseInput,
+        transactions: transactions.toReversed(),
+        brokerFeeAccruals: accruals.toReversed(),
+        projectedPositions: projectedPositions.toReversed(),
+      }),
+    )
+    expect(permuted.comparison.discrepancies).toEqual([])
+    expect(permuted.comparison.metrics).toEqual(canonical.comparison.metrics)
+
+    // Unexplained cost drift on multiple symbols produces identical discrepancies in deterministic order under permutations.
+    const driftedPositions = positions.map((pos) =>
+      pos.symbol === 'NVDA' || pos.symbol === 'SOL/USD'
+        ? { ...pos, costBasisMicros: (BigInt(pos.costBasisMicros) + 50n).toString() }
+        : pos,
+    )
+    const driftedCanonical = successOf(
+      compareOpeningCash({
+        ...baseInput,
+        snapshot: { ...baseInput.snapshot, positions: driftedPositions },
+      }),
+    )
+    const driftedPermuted = successOf(
+      compareOpeningCash({
+        ...baseInput,
+        transactions: transactions.toReversed(),
+        brokerFeeAccruals: accruals.toReversed(),
+        projectedPositions: projectedPositions.toReversed(),
+        snapshot: { ...baseInput.snapshot, positions: driftedPositions.toReversed() },
+      }),
+    )
+    expect(driftedCanonical.comparison.discrepancies.map((d) => d.identity).sort()).toEqual([
+      'NVDA:cost',
+      'SOL/USD:cost',
+    ])
+    expect(driftedPermuted.comparison.discrepancies).toEqual(driftedCanonical.comparison.discrepancies)
+    expect(driftedPermuted.comparison.metrics).toEqual(driftedCanonical.comparison.metrics)
+
+    // Duplicate projectedPosition symbols still fail with DuplicateIdentity even when pre-indexed.
+    const duplicateProjected = failureOf(
+      compareOpeningCash({
+        ...baseInput,
+        projectedPositions: [projectedPositions[0]!, projectedPositions[0]!],
+      }),
+    )
+    expect(duplicateProjected).toMatchObject({
+      _tag: 'ReconciliationDecisionFailed',
+      error: {
+        _tag: 'DuplicateIdentity',
+        collection: 'projected-position',
+        identity: 'AAPL',
+      },
+    })
+
+    // Missing transaction history for a projected symbol produces exact position discrepancies without throwing.
+    const absentSymbol = successOf(
+      compareOpeningCash({
+        ...baseInput,
+        projectedPositions: [
+          ...projectedPositions,
+          { symbol: 'MSFT', quantityAtoms: '1000000000', costBasisMicros: '400000000' },
+        ],
+      }),
+    )
+    expect(absentSymbol.comparison.discrepancies.map((d) => d.identity).sort()).toEqual(['MSFT:cost', 'MSFT:quantity'])
+  })
+})

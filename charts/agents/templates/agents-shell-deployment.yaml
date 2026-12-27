@@ -1,0 +1,258 @@
+{{- if .Values.agentsShell.enabled -}}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace -}}
+{{- $image := .Values.agentsShell.image | default dict -}}
+{{- $workspace := .Values.agentsShell.workspace -}}
+{{- $workspaceBootstrap := $workspace.bootstrap -}}
+{{- $workspaceVolumeMode := $workspace.volumeMode -}}
+{{- $env := .Values.agentsShell.env -}}
+{{- $workspaceEnv := dict
+  "AGENTS_SHELL_WORKSPACE_ROOT" $workspace.root
+  "AGENTS_SHELL_REPOSITORY" (required "agentsShell.workspace.repository is required" $workspace.repository)
+  "AGENTS_SHELL_ORIGIN" (required "agentsShell.workspace.origin is required" $workspace.origin)
+  "AGENTS_SHELL_CHECKOUT_PATH" (required "agentsShell.workspace.checkoutPath is required" $workspace.checkoutPath)
+  "AGENTS_SHELL_REPO_BASE_BRANCH" (required "agentsShell.workspace.baseBranch is required" $workspace.baseBranch)
+  "HOME" (printf "%s/.agents-shell/home" $workspace.root) -}}
+{{- if or (not (isAbs $workspace.root)) (eq $workspace.root "/") (ne (clean $workspace.root) $workspace.root)
+          (not (hasPrefix (printf "%s/" $workspace.root) $workspace.checkoutPath)) (ne (clean $workspace.checkoutPath) $workspace.checkoutPath) -}}
+{{- fail "agentsShell.workspace.checkoutPath must be a normalized path inside the absolute workspace root" -}}
+{{- end -}}
+{{- if and (eq $workspaceVolumeMode "emptyDir") (not $workspaceBootstrap.enabled) -}}
+{{- fail "agentsShell.workspace.bootstrap.enabled must be true with emptyDir" -}}
+{{- end -}}
+{{- range $key := list "AGENTS_SHELL_RESOURCE" "AGENTS_SHELL_OAUTH_ISSUER" -}}
+{{- $_ := required (printf "agentsShell.env.vars.%s is required" $key) (get $env.vars $key) -}}
+{{- end -}}
+{{- range $key := keys $workspaceEnv -}}
+{{- if hasKey $env.vars $key }}{{ fail (printf "set %s through agentsShell.workspace" $key) }}{{ end -}}
+{{- end -}}
+{{- range concat $env.secrets $env.config $env.extra -}}
+{{- if hasKey $workspaceEnv .name }}{{ fail (printf "set %s through agentsShell.workspace" .name) }}{{ end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents.agentsShellName" . }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+    app.kubernetes.io/component: agents-shell
+spec:
+  replicas: {{ .Values.agentsShell.replicaCount }}
+  {{- with .Values.agentsShell.deploymentStrategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agents.agentsShellSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents.agentsShellSelectorLabels" . | nindent 8 }}
+        {{- with .Values.agentsShell.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.agentsShell.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "agents.agentsShellServiceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.agentsShell.serviceAccount.automountServiceAccountToken }}
+      {{- if $image.pullSecrets }}
+      imagePullSecrets:
+        {{- range $image.pullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.agentsShell.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agentsShell.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agentsShell.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agentsShell.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.agentsShell.terminationGracePeriodSeconds }}
+      {{- if $workspaceBootstrap.enabled }}
+      initContainers:
+        - name: bootstrap-workspace
+          image: "{{ $image.repository }}:{{ $image.tag }}{{- if $image.digest }}@{{ $image.digest }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy }}
+          {{- with .Values.agentsShell.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: GIT_REPOSITORY
+              value: {{ $workspace.origin | quote }}
+            - name: GIT_BRANCH
+              value: {{ $workspace.baseBranch | quote }}
+            - name: GIT_TARGET_PATH
+              value: {{ $workspace.checkoutPath | quote }}
+            - name: AGENTS_SHELL_WORKSPACE_ROOT
+              value: {{ $workspace.root | quote }}
+            - name: AGENTS_SHELL_GIT_USER_NAME
+              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_NAME | default "" | quote }}
+            - name: AGENTS_SHELL_GIT_USER_EMAIL
+              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_EMAIL | default "" | quote }}
+            - name: GIT_DEPTH
+              {{- if hasKey $workspaceBootstrap "depth" }}
+              value: {{ $workspaceBootstrap.depth | quote }}
+              {{- else }}
+              value: "1"
+              {{- end }}
+            {{- with $workspaceBootstrap.tokenSecret }}
+            {{- if .name }}
+            - name: GIT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key | default "token" }}
+            {{- end }}
+            {{- end }}
+          command:
+            - /bin/bash
+            - -ec
+          args:
+            - |
+              set -euo pipefail
+
+              export HOME=/tmp/git-home
+              mkdir -p "${HOME}"
+              git check-ref-format --branch "${GIT_BRANCH}" >/dev/null
+              python3 - "${AGENTS_SHELL_WORKSPACE_ROOT}" "${GIT_TARGET_PATH}" <<'PY'
+              import sys
+              from pathlib import Path
+              root, target = map(Path, sys.argv[1:])
+              relative = target.relative_to(root)
+              if relative.parts[0] in (".agents-shell", "worktrees") or target.resolve() != root.resolve() / relative:
+                  sys.exit("checkout must use a dedicated directory inside the workspace")
+              PY
+              mkdir -p "$(dirname "${GIT_TARGET_PATH}")"
+
+              if [[ -n "${GIT_TOKEN:-}" ]]; then
+                umask 077
+                printf 'https://x-access-token:%s@github.com\n' "${GIT_TOKEN}" > /tmp/git-credentials
+                git config --global credential.helper 'store --file=/tmp/git-credentials'
+              fi
+
+              set --
+              if [[ "${GIT_DEPTH}" != "0" ]]; then
+                set -- --depth="${GIT_DEPTH}"
+              fi
+
+              if [[ -d "${GIT_TARGET_PATH}/.git" ]]; then
+                if [[ "$(git -C "${GIT_TARGET_PATH}" remote get-url --all origin)" != "${GIT_REPOSITORY}" ||
+                      "$(git -C "${GIT_TARGET_PATH}" remote get-url --push --all origin)" != "${GIT_REPOSITORY}" ]]; then
+                  echo "existing checkout origin does not match the configured repository" >&2
+                  exit 1
+                fi
+                if [[ "${GIT_DEPTH}" == "0" && "$(git -C "${GIT_TARGET_PATH}" rev-parse --is-shallow-repository)" == "true" ]]; then
+                  git -C "${GIT_TARGET_PATH}" fetch --unshallow origin "${GIT_BRANCH}"
+                else
+                  git -C "${GIT_TARGET_PATH}" fetch "$@" origin "${GIT_BRANCH}"
+                fi
+                changes="$(timeout 60s git -C "${GIT_TARGET_PATH}" status --porcelain)"
+                if [[ -z "${changes}" && "$(git -C "${GIT_TARGET_PATH}" branch --show-current)" == "${GIT_BRANCH}" ]]; then
+                  git -C "${GIT_TARGET_PATH}" merge --ff-only FETCH_HEAD
+                else
+                  echo "leaving dirty or non-base checkout intact" >&2
+                fi
+              else
+                git clone "$@" --branch="${GIT_BRANCH}" -- "${GIT_REPOSITORY}" "${GIT_TARGET_PATH}"
+              fi
+
+              git -C "${GIT_TARGET_PATH}" config user.name "${AGENTS_SHELL_GIT_USER_NAME}"
+              git -C "${GIT_TARGET_PATH}" config user.email "${AGENTS_SHELL_GIT_USER_EMAIL}"
+              rm -f /tmp/git-credentials
+          volumeMounts:
+            - name: workspace
+              mountPath: {{ $workspace.root | quote }}
+      {{- end }}
+      containers:
+        - name: agents-shell
+          image: "{{ $image.repository }}:{{ $image.tag }}{{- if $image.digest }}@{{ $image.digest }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy }}
+          {{- with .Values.agentsShell.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: AGENTS_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- range $name, $value := merge $workspaceEnv $env.vars }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- range .Values.agentsShell.env.secrets }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key | default "value" }}
+            {{- end }}
+            {{- range .Values.agentsShell.env.config }}
+            - name: {{ .name }}
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .configMapName }}
+                  key: {{ .key | default .name }}
+            {{- end }}
+            {{- range .Values.agentsShell.env.extra }}
+            - name: {{ .name }}
+              value: {{ .value | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          {{- if .Values.agentsShell.livenessProbe.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.agentsShell.livenessProbe.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.agentsShell.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.agentsShell.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.agentsShell.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.agentsShell.livenessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.agentsShell.readinessProbe.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.agentsShell.readinessProbe.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.agentsShell.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.agentsShell.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.agentsShell.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.agentsShell.readinessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.agentsShell.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: {{ $workspace.root | quote }}
+      volumes:
+        - name: workspace
+          {{- if eq $workspaceVolumeMode "emptyDir" }}
+          emptyDir: {}
+          {{- else if eq $workspaceVolumeMode "persistentVolumeClaim" }}
+          {{- if not .Values.agentsShell.workspace.enabled }}
+          {{- fail "agentsShell.workspace.enabled must be true when agentsShell.workspace.volumeMode is persistentVolumeClaim" }}
+          {{- end }}
+          persistentVolumeClaim:
+            claimName: {{ include "agents.agentsShellWorkspaceClaimName" . }}
+          {{- else }}
+          {{- fail "agentsShell.workspace.volumeMode must be either persistentVolumeClaim or emptyDir" }}
+          {{- end }}
+{{- end }}

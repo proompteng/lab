@@ -1,0 +1,282 @@
+import { Duration, Effect, Semaphore } from 'effect'
+
+import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
+import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
+import { CycleState, CycleTerminalReason } from '../../cycle/model'
+import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../../cycle/runner/calendar-decisions'
+import { CycleRunnerError, type CycleRunResult } from '../../cycle/runner/model'
+import { positionProtectionIntervalMs } from '../../jev/exit-policy'
+import { continuousExecutionPolicy } from '../../market-hours'
+import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../../operation-timeout'
+import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } from '../../telemetry'
+import { mutationCyclePassTimeoutError } from '../decision-builder'
+import type { RecoveryFirstCycleAdvance } from '../model'
+
+export const runRestateAdvanceWithinTimeout = <A, E, R>(
+  operationPermit: Semaphore.Semaphore,
+  lifecycleAdvance: Effect.Effect<A, E, R>,
+  timeoutMs: number,
+  onTimeout: (error: CycleRunnerError) => Effect.Effect<A, E, R>,
+  stage: 'bayn.execution.bounded-pass' | 'bayn.execution.generation-pass' = 'bayn.execution.bounded-pass',
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    const startedAt = yield* operationCurrentTimeMillis
+    const activeStages = (yield* ActiveExecutionStages) ?? new Map<symbol, ActiveExecutionStage>()
+    let interruptionRequestedAt = startedAt
+    return yield* operationPermit.withPermit(lifecycleAdvance).pipe(
+      withObservedStage(stage, { slowAfterMs: null }),
+      Effect.provideService(ActiveExecutionStages, activeStages),
+      operationTimeoutOrElse({
+        duration: Duration.millis(timeoutMs),
+        onDeadline: operationCurrentTimeMillis.pipe(
+          Effect.flatMap((requestedAt) => {
+            interruptionRequestedAt = requestedAt
+            return Effect.logWarning('Bayn execution pass interruption requested').pipe(
+              Effect.annotateLogs({
+                service: 'bayn',
+                stage,
+                timeoutMs,
+                executionElapsedMs: Math.max(0, requestedAt - startedAt),
+                activeStages: [...activeStages.values()].map(({ startedAt: stageStartedAt, ...stage }) => ({
+                  ...stage,
+                  elapsedMs: Math.max(0, requestedAt - stageStartedAt),
+                })),
+              }),
+            )
+          }),
+        ),
+        orElse: () =>
+          operationCurrentTimeMillis.pipe(
+            Effect.flatMap((finishedAt) =>
+              Effect.logError('Bayn execution pass deadline exceeded').pipe(
+                Effect.annotateLogs({
+                  service: 'bayn',
+                  stage,
+                  timeoutMs,
+                  elapsedMs: Math.max(0, finishedAt - startedAt),
+                  deadlineOverrunMs: Math.max(0, finishedAt - startedAt - timeoutMs),
+                  executionElapsedMs: Math.max(0, interruptionRequestedAt - startedAt),
+                  cancellationElapsedMs: Math.max(0, finishedAt - interruptionRequestedAt),
+                }),
+                Effect.andThen(
+                  onTimeout(mutationCyclePassTimeoutError(timeoutMs)).pipe(
+                    withObservedStage('bayn.execution.timeout-recovery', {
+                      slowAfterMs: 1_000,
+                      recordCompletion: true,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      }),
+    )
+  })
+
+export const recoveryFirstCycleNextDelayMs = (input: {
+  readonly reconciliationIntervalMs: number
+  readonly postMutationDelayMs?: number
+}): number => {
+  const cadence = input.reconciliationIntervalMs
+  return input.postMutationDelayMs === undefined
+    ? cadence
+    : Math.min(cadence, Math.max(mutationConsistencyDelayMs, input.postMutationDelayMs))
+}
+
+/** Protection reconciliation remains bounded even when its source stops publishing. */
+export const executionEvidenceContinuationDelayMs = (
+  result: CycleRunResult,
+  normalDelayMs: number,
+  observedAt: string,
+): number | undefined => {
+  if (
+    result.outcome !== 'RECOVERED' ||
+    result.action !== 'WAITING' ||
+    (result.waitReason !== 'CLOSE_QUOTE_PENDING' &&
+      result.waitReason !== 'JEV_POSITION_AWAITING_RECONCILIATION' &&
+      result.waitReason !== 'PROTECTION_PUBLICATION_PENDING')
+  )
+    return undefined
+  const remainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
+  return remainingMs > 0 ? Math.min(positionProtectionIntervalMs, normalDelayMs, remainingMs) : undefined
+}
+
+/** The expired attempt has ended; the next pass must revalidate a distinct attempt before the unchanged cutoff. */
+export const unusedEntryHandoffDelayMs = (
+  result: CycleRunResult,
+  normalDelayMs: number,
+  observedAt: string,
+): number | undefined => {
+  if (
+    result.outcome !== 'RECOVERED' ||
+    result.action !== 'BLOCKED' ||
+    result.cycle.state !== CycleState.Blocked ||
+    result.cycle.terminalReason !== CycleTerminalReason.UnusedEntryExpired ||
+    result.cycle.bindings.snapshotId !== undefined ||
+    result.cycle.bindings.decisionHash !== undefined
+  )
+    return undefined
+  const now = Date.parse(observedAt)
+  return now >= unusedEntryExpiresAt(result.cycle) && now < Date.parse(result.cycle.window.submissionCutoffAt)
+    ? Math.min(1, normalDelayMs)
+    : undefined
+}
+
+/** Price protection wakes independently of signal windows; the first-fill deadline still caps each wait. */
+export const maximumHoldContinuationDelayMs = (
+  result: CycleRunResult,
+  normalDelayMs: number,
+  observedAt: string,
+): number | undefined => {
+  if (result.outcome !== 'RECOVERED' || result.action !== 'WAITING' || result.maximumHoldDueAt === undefined)
+    return undefined
+  const dueAt = Date.parse(result.maximumHoldExitAt ?? result.maximumHoldDueAt)
+  const remainingMs = dueAt - Date.parse(observedAt)
+  const closeRemainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
+  if (!Number.isSafeInteger(remainingMs) || !Number.isSafeInteger(closeRemainingMs) || closeRemainingMs <= 0)
+    return undefined
+  if (remainingMs > 0) return Math.min(remainingMs, closeRemainingMs, normalDelayMs, positionProtectionIntervalMs)
+  // Slow management work may cross a deadline that was still future when evaluated. Recheck once; the next
+  // fresh management pass takes the maximum-hold exit path and cannot emit this pre-eligibility wait again.
+  const evaluatedAt = Date.parse(result.maximumHoldEvaluatedAt ?? '')
+  return evaluatedAt < dueAt && evaluatedAt <= Date.parse(observedAt) ? 1 : undefined
+}
+
+export enum ExecutionDeadlineReason {
+  Eligibility = 'Eligibility',
+  Expiry = 'Expiry',
+  Protection = 'Protection',
+  Close = 'Close',
+  FinancialFreshness = 'FinancialFreshness',
+  Recovery = 'Recovery',
+  UnknownMutation = 'UnknownMutation',
+  StateTransition = 'StateTransition',
+}
+
+export interface ExecutionAdvanceDeadline {
+  readonly at: string
+  readonly reason: ExecutionDeadlineReason
+}
+
+export type DecisionReadinessContinuationDelayFn = (
+  result: CycleRunResult,
+  normalDelayMs: number,
+  observedAt: string,
+) => number | undefined
+
+/** Stream events discover new work. Timers only discharge a previously established obligation. */
+export const computeExecutionAdvanceDeadline = (
+  advanced: RecoveryFirstCycleAdvance,
+  observedAt: string,
+  policy: {
+    readonly recoveryDelayMs: number
+    readonly financialFreshnessMs: number
+    readonly sessionCloseStartLeadMs: number
+  },
+  decisionReadinessDelayMs: DecisionReadinessContinuationDelayFn,
+): ExecutionAdvanceDeadline | undefined => {
+  const now = Date.parse(observedAt)
+  const deadlines: { readonly at: number; readonly reason: ExecutionDeadlineReason }[] = []
+  const add = (at: number, reason: ExecutionDeadlineReason) => {
+    if (Number.isSafeInteger(at)) deadlines.push({ at: Math.max(now + 1, at), reason })
+  }
+  const after = (delay: number, reason: ExecutionDeadlineReason) => add(now + Math.max(1, delay), reason)
+  // A post-mutation preflight can request its existing shorter continuation; the ordinary
+  // financial freshness cadence remains the upper bound when no earlier evidence arrives.
+  const brokerObservationDelayMs = Math.min(
+    advanced.nextDelayMs ?? policy.financialFreshnessMs,
+    policy.financialFreshnessMs,
+  )
+  if (!Number.isSafeInteger(now)) return undefined
+  if (advanced.nextWakeAt !== undefined) add(Date.parse(advanced.nextWakeAt), ExecutionDeadlineReason.Recovery)
+  if (advanced.observation.result === 'FAILURE') {
+    after(advanced.nextDelayMs ?? policy.recoveryDelayMs, ExecutionDeadlineReason.Recovery)
+  } else if (advanced.result === undefined) {
+    if (advanced.observation.waitReason === 'BROKER_OBSERVATION_PENDING')
+      after(brokerObservationDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+  } else {
+    const result = advanced.result
+    if (result.outcome === 'WINDOW_CLOSED' && result.closedEntryWindow !== undefined) {
+      const evidence = result.closedEntryWindow
+      const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
+      if (session !== undefined) {
+        const eligibleAt = firstIntradayObservationAtMs(session, evidence.executionPolicy)
+        if (eligibleAt > now) add(eligibleAt, ExecutionDeadlineReason.Eligibility)
+      }
+    } else if (result.outcome === 'ALREADY_TERMINAL' && result.readiness !== undefined) {
+      add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
+    } else if (result.outcome === 'ADMISSION_WAITING') {
+      const validUntil = Date.parse(result.admissionProtection.validUntil)
+      add(validUntil > now ? validUntil : now + policy.financialFreshnessMs, ExecutionDeadlineReason.FinancialFreshness)
+    } else if (result.outcome === 'ACQUIRED' || result.outcome === 'REACQUIRED') {
+      after(1, ExecutionDeadlineReason.StateTransition)
+    } else if (result.outcome === 'RECOVERED') {
+      const handoff = unusedEntryHandoffDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+      if (handoff !== undefined) after(handoff, ExecutionDeadlineReason.StateTransition)
+      if (result.action === 'ACTIVATED' || result.action === 'BOUND_DECISION')
+        after(1, ExecutionDeadlineReason.StateTransition)
+      if (result.action === 'WAITING') {
+        const cycle = result.cycle
+        const closeAt = Date.parse(cycle.window.executionCloseAt)
+        const bound = cycle.bindings.snapshotId !== undefined || cycle.bindings.decisionHash !== undefined
+        if (!bound && cycle.state === CycleState.Active)
+          add(unusedEntryExpiresAt(cycle), ExecutionDeadlineReason.Expiry)
+        const eligibility = decisionReadinessDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        if (eligibility !== undefined) after(eligibility, ExecutionDeadlineReason.Eligibility)
+        const hold = maximumHoldContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        if (hold !== undefined) after(hold, ExecutionDeadlineReason.Protection)
+        const protection = executionEvidenceContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
+        if (bound) {
+          const closeStartAt =
+            closeAt -
+            (cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+              ? continuousExecutionPolicy.closeRecoveryMs
+              : policy.sessionCloseStartLeadMs)
+          if (closeStartAt > now) add(closeStartAt, ExecutionDeadlineReason.Close)
+          if (closeAt > now) add(closeAt, ExecutionDeadlineReason.Close)
+        }
+        const reason = result.waitReason
+        if (reason === 'AWAITING_SUBMISSION_OPEN')
+          add(Date.parse(cycle.window.submissionOpenAt), ExecutionDeadlineReason.Eligibility)
+        if (reason === 'BROKER_OBSERVATION_PENDING')
+          after(brokerObservationDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+        if (
+          reason === 'JEV_POSITION_HELD' ||
+          reason === 'JEV_POSITION_AWAITING_RECONCILIATION' ||
+          reason === 'open-position' ||
+          reason === 'CLOSE_QUOTE_PENDING' ||
+          reason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
+          (reason !== undefined && reason.startsWith('PROTECTION_'))
+        )
+          after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
+        if (reason === 'POST_MUTATION_RECONCILIATION')
+          after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+        if (
+          reason === 'MUTATION_RECOVERY_BACKOFF' ||
+          reason === 'MUTATION_EVIDENCE_PENDING' ||
+          reason === 'COMPLETION_EVIDENCE_PENDING' ||
+          reason === 'unknown-mutation' ||
+          reason === 'unknown-order' ||
+          reason === 'intent-unsuccessful' ||
+          reason === 'intent-nonterminal'
+        )
+          after(advanced.nextDelayMs ?? policy.recoveryDelayMs, ExecutionDeadlineReason.UnknownMutation)
+        if (
+          reason === 'CLOSE_STORE_UNAVAILABLE' ||
+          reason === 'CLOSE_RECONCILIATION_PENDING' ||
+          reason === 'MUTATION_NOT_ADVANCED' ||
+          reason === 'accounting-inexact' ||
+          reason === 'reconciliation-not-later' ||
+          reason === 'reconciliation-not-exact'
+        )
+          after(advanced.nextDelayMs ?? policy.recoveryDelayMs, ExecutionDeadlineReason.Recovery)
+      }
+    }
+  }
+  const selected = deadlines.reduce<(typeof deadlines)[number] | undefined>(
+    (earliest, candidate) => (earliest === undefined || candidate.at < earliest.at ? candidate : earliest),
+    undefined,
+  )
+  return selected === undefined ? undefined : { at: new Date(selected.at).toISOString(), reason: selected.reason }
+}

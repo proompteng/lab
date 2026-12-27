@@ -1,0 +1,56 @@
+image:
+  repository: docker.io/rook/ceph
+  tag: v1.21.4@sha256:d31dd93b3a2d5c8132398b7f946fb9e9b5683d7e5bd72335ee6eb28dd9e6e3a4
+  pullPolicy: IfNotPresent
+
+crds:
+  enabled: true
+
+logLevel: INFO
+
+resources:
+  limits:
+    memory: 1Gi
+  requests:
+    cpu: 200m
+    memory: 256Mi
+
+nodeSelector: {}
+
+tolerations:
+  - key: workload.proompteng.ai/compute-local
+    operator: Equal
+    value: "true"
+    effect: NoSchedule
+  - key: "node-role.kubernetes.io/storage"
+    operator: Exists
+    effect: NoSchedule
+
+rbacEnable: true
+rbacAggregate:
+  enableOBCs: true
+
+pspEnable: false
+
+allowLoopDevices: false
+
+# RGW admin paths can exceed the chart default during HDD compaction/recovery.
+# Keep OBC provisioning fail-closed, but do not interrupt healthy admin lookups.
+cephCommandsTimeoutSeconds: "120"
+
+# Allow GitOps to manage artifact lifecycle through the bucket claim. Keep
+# custom bucket policies, ownership changes, and bucket-wide quotas disabled.
+obcAllowAdditionalConfigFields: "maxObjects,maxSize,bucketLifecycle"
+
+csi:
+  installCsiOperator: true
+  cephcsi:
+    repository: quay.io/cephcsi/cephcsi
+    tag: v3.18.2@sha256:55eac6e7afc3e48c545bb4f4686ddd068a9db9528726e1aed2babd85de861544
+  # Match the snapshot controller for the cluster's VolumeGroupSnapshot APIs.
+  snapshotter:
+    repository: registry.k8s.io/sig-storage/csi-snapshotter
+    tag: v8.7.1@sha256:b534b99edb61a5f95e297da8e2a133d36e27ad098e2f643393986e86f093d425
+
+# Rook v1.20 transfers CSI configuration ownership to the ceph-csi-drivers chart.
+# The existing live Driver and OperatorConfig behavior is preserved in csi-driver-values.yaml.

@@ -1,0 +1,213 @@
+import { brokerObservationPostgresFixture } from './broker-observation-postgres.test-support'
+import { mock } from 'bun:test'
+import { PgClient } from '@effect/sql-pg'
+import { Clock, Effect, Fiber, Layer, Logger, Metric } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
+
+import type { ApplicationPlan } from '../app'
+import * as actualHttp from '../broker/alpaca/http'
+import * as actualSession from '../broker/alpaca/session'
+import * as actualCapture from '../broker/alpaca/snapshot-cache'
+import * as actualPostgres from '../db/postgres-client'
+import * as actualProtectionReleaseDb from '../db/protection-release'
+import * as actualProtectionRelease from '../execution/protection-release'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
+import { BrokerEnvironment } from '../broker/identity'
+import { ValkeyCache } from '../valkey-cache'
+import { valkeyFixture } from '../testing/valkey-fixture'
+
+const mode = process.argv[2] ?? 'hung-disposal'
+const startIso = '2026-11-09T14:30:00.000Z'
+const events: string[] = []
+let acquisitions = 0
+let captures = 0
+let settlements = 0
+let publications = 0
+let startedAt = ''
+let generation = 0
+
+const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
+  Effect.gen(function* () {
+    const query = strings.join('')
+    if (query.includes('WITH eligible AS MATERIALIZED')) {
+      return [{ paidAtMs: (yield* Clock.currentTimeMillis) + 2_400 }]
+    }
+    if (query.includes('RETURNING broker_observations.generation')) {
+      generation++
+      startedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+      return [{ status: 'RESERVED', generation, startedAt, nextPollNotBeforeMs: Number(values.at(-2)) }]
+    }
+    if (query.includes('WITH failed AS')) {
+      settlements++
+      events.push('persistence.failed')
+    }
+    if (query.includes('WITH published AS')) {
+      publications++
+      return [{ account_id: 'test-account' }]
+    }
+    return []
+  })
+
+await mock.module('../db/postgres-client', () => ({
+  ...actualPostgres,
+  PostgresClientLive: () => Layer.succeed(PgClient.PgClient, brokerObservationPostgresFixture(sql)),
+}))
+
+await mock.module('../db/protection-release', () => ({
+  ...actualProtectionReleaseDb,
+  readProtectionReleaseReference: () => Effect.void,
+  readProtectionReleaseBasis: () =>
+    Effect.succeed({
+      acceptedAt: startIso,
+      command: {
+        accountId: 'test-account',
+        intentId: 'intent-1',
+        brokerOrderId: 'order-1',
+        requestedAt: startIso,
+      },
+      trigger: { cycleId: 'cycle-1' },
+    }),
+  recordProtectionReleaseProof: () => Effect.void,
+}))
+
+await mock.module('../execution/protection-release', () => ({
+  ...actualProtectionRelease,
+  readProtectionRelease: (read: { account: Effect.Effect<unknown, unknown> }) =>
+    read.account.pipe(Effect.ignore, Effect.as({ _tag: 'PendingProtectionRelease' as const })),
+}))
+
+await mock.module('../broker/alpaca/http', () => ({
+  ...actualHttp,
+  alpacaHttpLayer: () =>
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response('{"code":42910000,"message":"rate limited"}', {
+              status: 429,
+              headers: { 'retry-after': '45', 'x-request-id': 'probe-429' },
+            }),
+          ),
+        ),
+      ),
+    ),
+  make: () =>
+    Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      return {
+        account: http.get('https://paper-api.alpaca.markets/v2/account'),
+      } as unknown as Effect.Success<ReturnType<typeof actualHttp.make>>
+    }),
+}))
+
+await mock.module('../broker/alpaca/session', () => ({
+  ...actualSession,
+  layer: () =>
+    Layer.effect(
+      actualSession.BrokerSession,
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          acquisitions++
+          return { read: {} } as unknown as actualSession.BrokerSession['Service']
+        }),
+        () =>
+          Effect.suspend(() => {
+            events.push(`pool.dispose.start:${acquisitions}`)
+            if (mode === 'hung-disposal' && acquisitions === 1) {
+              // Simulate a permanently hung Undici ProxyAgent.destroy() socket!
+              return Effect.never
+            }
+            events.push(`pool.dispose.done:${acquisitions}`)
+            return Effect.void
+          }),
+      ),
+    ),
+}))
+
+await mock.module('../broker/alpaca/snapshot-cache', () => ({
+  ...actualCapture,
+  makeBrokerObservationCapture: () =>
+    Effect.succeed(() =>
+      Effect.gen(function* () {
+        captures++
+        if (mode === 'hung-disposal' && captures === 1) {
+          return yield* new BrokerReadError({
+            operation: 'positions',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic stalled socket',
+          })
+        }
+        return observedBrokerSnapshotFixture('test-account', startedAt)
+      }),
+    ),
+}))
+
+const { acquireBrokerObservationRuntime } = await import('./broker-observation-runtime')
+const result = await Effect.runPromise(
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(startIso))
+      const { runtime } = yield* acquireBrokerObservationRuntime({
+        config: {
+          operationTimeoutMs: mode === 'hung-disposal' ? 500 : 60_000,
+          alpaca: {
+            environment: BrokerEnvironment.Sandbox,
+            expectedAccountId: 'test-account',
+          },
+          build: { sourceRevision: 'b'.repeat(40) },
+        },
+      } as unknown as ApplicationPlan)
+      if (mode === 'hung-disposal') {
+        const firstFiber = yield* Effect.promise(() =>
+          runtime.poll(new AbortController().signal, { captureId: 'hung-1' }),
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        // Advance virtual time to let bounded pool disposal timeout (500ms) fire.
+        for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+        const failedRecordedBeforeDisposeTimeout = events.includes('persistence.failed')
+        yield* TestClock.adjust(500)
+        const first = yield* Fiber.join(firstFiber)
+        yield* TestClock.adjust(1_000)
+        const second = yield* Effect.promise(() => runtime.poll(new AbortController().signal, { captureId: 'hung-2' }))
+        return {
+          mode,
+          first: first.poll._tag,
+          second: second.poll._tag,
+          failedRecordedBeforeDisposeTimeout,
+          events,
+          settlements,
+          publications,
+          acquisitions,
+        }
+      }
+      // mode === 'probe-429': probeProtection gets 429 Retry-After=45s and MUST update shared budget!
+      const probe = yield* Effect.promise(() =>
+        runtime.probeProtection(new AbortController().signal, 'cycle-1', 'claim-1'),
+      )
+      const pollFiber = yield* Effect.promise(() =>
+        runtime.poll(new AbortController().signal, { captureId: 'after-probe-429' }),
+      ).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(44_999)
+      const capturesBeforeBackoffEnds = captures
+      yield* TestClock.adjust(1)
+      const pollResult = yield* Fiber.join(pollFiber)
+      return {
+        mode,
+        probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
+        capturesBeforeBackoffEnds,
+        capturesAfterBackoff: captures,
+        pollTag: pollResult.poll._tag,
+      }
+    }),
+  ).pipe(
+    Effect.provideService(ValkeyCache, valkeyFixture().cache),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
+    Effect.provide(Logger.layer([])),
+    Effect.provide(TestClock.layer()),
+  ),
+)
+process.stdout.write(`DISPOSAL_PROBE_RESULT=${JSON.stringify(result)}\n`)

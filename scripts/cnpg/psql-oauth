@@ -1,0 +1,88 @@
+#!/usr/bin/env perl
+# Transparent psql wrapper that turns libpq's OAuth 2.0 Device Flow prompt
+#   "Visit https://.../device and enter the code: XXXX-XXXX"
+# into a clickable URL with ?code=XXXX-XXXX so Keycloak prefills the
+# GitHub-style segmented device-code boxes automatically.
+#
+# stdin and stdout remain attached directly to the terminal (no PTY proxy).
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Spec;
+
+sub resolve_real_psql {
+    my $env_bin = $ENV{PSQL_REAL_BIN};
+    return $env_bin if defined $env_bin && length($env_bin) && -x $env_bin;
+
+    my $self = abs_path($0) // $0;
+
+    for my $cand ('/opt/homebrew/opt/libpq/bin/psql', '/usr/local/opt/libpq/bin/psql') {
+        next unless -x $cand;
+        my $real = abs_path($cand) // $cand;
+        return $cand if $real ne $self;
+    }
+
+    for my $dir (split /:/, ($ENV{PATH} // '')) {
+        next unless length $dir;
+        my $cand = File::Spec->catfile($dir, 'psql');
+        next unless -x $cand;
+        my $real = abs_path($cand) // $cand;
+        return $cand if $real ne $self;
+    }
+
+    die "psql-oauth: could not locate real psql binary (install libpq >= 18 or set PSQL_REAL_BIN)\n";
+}
+
+my $real_psql = resolve_real_psql();
+
+# Fast path: non-connection flags exec directly with zero overhead.
+for my $arg (@ARGV) {
+    if ($arg eq '-V' || $arg eq '--version' || $arg eq '-?' || $arg eq '--help') {
+        exec { $real_psql } $real_psql, @ARGV
+            or die "psql-oauth: exec $real_psql failed: $!\n";
+    }
+}
+
+pipe(my $err_rd, my $err_wr) or die "psql-oauth: pipe failed: $!\n";
+my $pid = fork();
+die "psql-oauth: fork failed: $!\n" unless defined $pid;
+
+if ($pid == 0) {
+    close $err_rd;
+    open(STDERR, '>&', $err_wr) or die "psql-oauth: dup2 stderr failed: $!\n";
+    close $err_wr;
+    exec { $real_psql } $real_psql, @ARGV
+        or do {
+            print STDERR "psql-oauth: exec $real_psql failed: $!\n";
+            exit 127;
+        };
+}
+
+close $err_wr;
+select(STDERR);
+$| = 1;
+
+for my $sig (qw(INT TERM HUP)) {
+    $SIG{$sig} = sub { kill $sig, $pid if $pid; };
+}
+
+while (my $line = <$err_rd>) {
+    if ($line =~ /^Visit (https:\/\/\S+) and enter the code: ([A-Za-z0-9-]+)\r?\n?$/) {
+        my ($url, $code) = ($1, $2);
+        my $sep = ($url =~ /\?/) ? '&' : '?';
+        print STDERR "Authorize in browser: ${url}${sep}code=${code}  (code: ${code})\n";
+    } else {
+        print STDERR $line;
+    }
+}
+close $err_rd;
+
+waitpid($pid, 0);
+my $status = $?;
+if ($status & 127) {
+    my $sig = $status & 127;
+    $SIG{$sig} = 'DEFAULT';
+    kill $sig, $$;
+    exit 128 + $sig;
+}
+exit($status >> 8);

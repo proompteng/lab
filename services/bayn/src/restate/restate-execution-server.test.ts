@@ -1,0 +1,816 @@
+import { decodeRestateRequestIdentityKeys } from './restate-identity'
+import { connect, createServer as createHttp2Server, type ClientHttp2Session } from 'node:http2'
+
+import { describe, expect, test } from 'bun:test'
+import { ConfigProvider, Effect, Fiber, Redacted, Result } from 'effect'
+
+import { restateServicePrefixConfig } from './execution-service-names'
+import { acquireRestateHttp2Server } from './restate-http2-server'
+import {
+  makeMarketChangePublisher,
+  makeRestateExecutionEndpointHandler,
+  marketHintDeferredMaxPaceMs,
+  marketHintPacingDelayMs,
+  marketHintSuppressedPaceMs,
+  parseMarketChangedAck,
+  publishMarketChange,
+  restateExecutionServerConfig,
+  withNativeStartupReadiness,
+} from './restate-execution-server'
+import { MarketChangeReason, marketChangedEventId } from '../execution/events'
+
+const controllerKey = 'a'.repeat(64)
+const planHash = 'b'.repeat(64)
+const sourceRevision = 'c'.repeat(40)
+const requestIdentityKey = 'publickeyv1_2G8dCQhArfvGpzPw5Vx2ALciR4xCLHfS5YaT93XjNxX9'
+const inactiveActivityRuntime = {
+  verify: () => {
+    throw new Error('discovery does not verify broker activities')
+  },
+  cursor: async () => ({
+    _tag: 'Accepted' as const,
+    receipt: {
+      cursor: null,
+      caughtUp: false,
+      replayFromId: null,
+      replayUntilId: null,
+      completionHash: null,
+      fillFeeComplete: true,
+      sourceRevision,
+    },
+  }),
+  record: async () => {
+    throw new Error('discovery does not record broker activities')
+  },
+  completeCatchup: async () => {
+    throw new Error('discovery does not record broker activity catchup')
+  },
+  heartbeat: async () => {
+    throw new Error('discovery does not record broker activity heartbeats')
+  },
+}
+
+test.each([400, 403, 404, 408, 412, 429, 503])(
+  'market hint HTTP %s keeps permanent rejection distinct from retryable ingress failures',
+  async (status) => {
+    const producerId = '11111111-1111-4111-8111-111111111111'
+    const event = {
+      schemaVersion: 'bayn.execution-wakeup.v1' as const,
+      _tag: 'MarketChanged' as const,
+      sourceRevision,
+      producerId,
+      sequence: 1,
+      reason: MarketChangeReason.Data,
+      eventId: marketChangedEventId(producerId, 1),
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const receiver = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              Bun.serve({ port: 0, fetch: () => new Response('untrusted response details', { status }) }),
+            ),
+            (server) => Effect.promise(() => server.stop(true)),
+          )
+          const result = yield* Effect.result(
+            publishMarketChange(
+              receiver.url.origin,
+              { controllerKey, sourceRevision, operationTimeoutMs: 1_000 },
+              event,
+              Redacted.make('fixture-token'),
+            ),
+          )
+          expect(Result.isFailure(result)).toBe(true)
+          if (Result.isFailure(result)) {
+            expect(result.failure.retryable).toBe(status === 400 || status === 403 ? false : undefined)
+            expect(result.failure.message).toBe(`market change registration returned HTTP ${status}`)
+            expect(String(result.failure)).not.toContain('untrusted response details')
+          }
+        }),
+      ),
+    )
+  },
+)
+
+test.each(['', 'sleeve-4'])('market hint transport preserves its payload for prefix %j', async (servicePrefix) => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const event = {
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence: 1,
+    reason: MarketChangeReason.Recovery,
+    eventId: marketChangedEventId(producerId, 1),
+  }
+  const received: Array<{ path: string; key: string | null; body: string }> = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              port: 0,
+              fetch: async (request) => {
+                received.push({
+                  path: new URL(request.url).pathname,
+                  key: request.headers.get('idempotency-key'),
+                  body: await request.text(),
+                })
+                return new Response('null')
+              },
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        yield* publishMarketChange(
+          receiver.url.origin,
+          { controllerKey, sourceRevision, servicePrefix, operationTimeoutMs: 1_000 },
+          event,
+          Redacted.make('fixture-token'),
+        )
+        yield* publishMarketChange(
+          receiver.url.origin,
+          { controllerKey, sourceRevision, servicePrefix, operationTimeoutMs: 1_000 },
+          event,
+          Redacted.make('fixture-token'),
+        )
+      }),
+    ),
+  )
+  expect(received).toEqual(
+    Array.from({ length: 2 }, () => ({
+      path: `/${servicePrefix === '' ? '' : `${servicePrefix}-`}BaynExecutionController/${controllerKey}/marketChanged`,
+      key: `bayn-market-hint-${event.eventId}`,
+      body: JSON.stringify(event),
+    })),
+  )
+})
+
+test('parseMarketChangedAck and marketHintPacingDelayMs enforce bounded phase-aligned pacing and legacy compatibility', () => {
+  const nowMs = Date.parse('2026-12-18T14:38:01.000Z')
+  expect(parseMarketChangedAck('')).toBeUndefined()
+  expect(parseMarketChangedAck('null')).toBeUndefined()
+  expect(parseMarketChangedAck('not-json')).toBeUndefined()
+  expect(parseMarketChangedAck('{"wake":"unknown"}')).toBeUndefined()
+  expect(parseMarketChangedAck('{"wake":"forwarded"}')).toEqual({ wake: 'forwarded' })
+  expect(parseMarketChangedAck('{"wake":"suppressed"}')).toEqual({ wake: 'suppressed' })
+  const eligibleFar = '2026-12-18T14:38:02.000Z'
+  const eligibleNear = '2026-12-18T14:38:01.045Z'
+  const eligiblePast = '2026-12-18T14:38:00.900Z'
+  expect(parseMarketChangedAck(JSON.stringify({ wake: 'deferred', marketEligibleAt: eligibleFar }))).toEqual({
+    wake: 'deferred',
+    marketEligibleAt: eligibleFar,
+  })
+  expect(marketHintPacingDelayMs(undefined, nowMs)).toBe(0)
+  expect(marketHintPacingDelayMs({ wake: 'forwarded' }, nowMs)).toBe(0)
+  expect(marketHintPacingDelayMs({ wake: 'suppressed' }, nowMs)).toBe(marketHintSuppressedPaceMs)
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligibleFar }, nowMs)).toBe(
+    marketHintDeferredMaxPaceMs,
+  )
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligibleNear }, nowMs)).toBe(45)
+  expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligiblePast }, nowMs)).toBe(0)
+})
+
+test('makeMarketChangePublisher paces deferred and suppressed Data hints outside the acceptance timeout', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence,
+    reason,
+    eventId: marketChangedEventId(producerId, sequence),
+  })
+  let mode: 'deferred' | 'suppressed' | 'forwarded' = 'suppressed'
+  let eligibleAtMs = 0
+  const calls: Array<{ sequence: number; reason: MarketChangeReason; at: number }> = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              port: 0,
+              fetch: async (request) => {
+                const body = (await request.json()) as { sequence: number; reason: MarketChangeReason }
+                calls.push({ sequence: body.sequence, reason: body.reason, at: Date.now() })
+                if (body.reason !== MarketChangeReason.Data) return Response.json({ wake: 'forwarded' })
+                if (mode === 'suppressed') return Response.json({ wake: 'suppressed' })
+                if (mode === 'deferred' && Date.now() < eligibleAtMs) {
+                  return Response.json({
+                    wake: 'deferred',
+                    marketEligibleAt: new Date(eligibleAtMs).toISOString(),
+                  })
+                }
+                return Response.json({ wake: 'forwarded' })
+              },
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        const cfg = { controllerKey, sourceRevision, operationTimeoutMs: 1_000 }
+        const token = Redacted.make('fixture-token')
+        const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
+
+        // Suppressed Data hint returns immediately well inside operationTimeoutMs=1000.
+        const t0 = Date.now()
+        yield* publish(makeEvent(1, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(Date.now() - t0).toBeLessThan(150)
+        // Burst during suppression is paced with zero extra HTTP calls.
+        yield* publish(makeEvent(2, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(1)
+
+        // Recovery hint bypasses suppression immediately and clears pacing.
+        yield* publish(makeEvent(3, MarketChangeReason.Recovery)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(2)
+        expect(calls[1]).toMatchObject({ sequence: 3, reason: MarketChangeReason.Recovery })
+
+        // Deferred Data hint returns immediately and flushes the latest conflated event at marketEligibleAt.
+        mode = 'deferred'
+        eligibleAtMs = Date.now() + 70
+        const tDeferred = Date.now()
+        yield* publish(makeEvent(4, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(Date.now() - tDeferred).toBeLessThan(50)
+        yield* publish(makeEvent(5, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls).toHaveLength(3)
+        // Wait for the background deferred flush to deliver sequence 5 at or after eligibleAtMs.
+        yield* Effect.sleep('120 millis')
+        expect(calls.length).toBeGreaterThanOrEqual(4)
+        const last = calls.at(-1)!
+        expect(last.sequence).toBe(5)
+        expect(last.at).toBeGreaterThanOrEqual(eligibleAtMs - 5)
+
+        // Direct publishMarketChange never sleeps even on suppressed responses.
+        mode = 'suppressed'
+        const tDirect = Date.now()
+        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(6, MarketChangeReason.Data), token).pipe(
+          Effect.timeout('200 millis'),
+        )
+        expect(Date.now() - tDirect).toBeLessThan(150)
+
+        // Hints arriving during cached suppression are retained and flushed once pacing expires
+        // if suppression clears mid-window.
+        const freshPublish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
+        const beforeSuppressed = calls.length
+        yield* freshPublish(makeEvent(7, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        yield* freshPublish(makeEvent(8, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        expect(calls.length).toBe(beforeSuppressed + 1)
+        mode = 'forwarded'
+        yield* Effect.sleep(`${marketHintSuppressedPaceMs + 150} millis`)
+        expect(calls.length).toBe(beforeSuppressed + 2)
+        expect(calls.at(-1)?.sequence).toBe(8)
+      }),
+    ),
+  )
+})
+
+test('stale Data response resolving after Recovery never clobbers post-Recovery pacing', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence,
+    reason,
+    eventId: marketChangedEventId(producerId, sequence),
+  })
+  const firstEntered = Promise.withResolvers<void>()
+  const releaseFirst = Promise.withResolvers<void>()
+  const received: Array<{ sequence: number; reason: MarketChangeReason }> = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              port: 0,
+              fetch: async (request) => {
+                const body = (await request.json()) as { sequence: number; reason: MarketChangeReason }
+                received.push({ sequence: body.sequence, reason: body.reason })
+                if (body.sequence === 1) {
+                  firstEntered.resolve()
+                  await releaseFirst.promise
+                  return Response.json({ wake: 'suppressed' })
+                }
+                return Response.json({ wake: 'forwarded' })
+              },
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        const cfg = { controllerKey, sourceRevision, operationTimeoutMs: 2_000 }
+        const token = Redacted.make('fixture-token')
+        const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
+
+        // Start Data#1 and hold its response in flight.
+        const slowData = yield* Effect.forkScoped(publish(makeEvent(1, MarketChangeReason.Data)))
+        yield* Effect.promise(() => firstEntered.promise)
+
+        // Control Recovery arrives and succeeds while Data#1 is still in flight.
+        yield* publish(makeEvent(2, MarketChangeReason.Recovery)).pipe(Effect.timeout('500 millis'))
+
+        // Now resolve stale Data#1 with { wake: 'suppressed' }.
+        releaseFirst.resolve()
+        yield* Fiber.await(slowData)
+
+        // Immediate Data#3 must NOT be suppressed/paced by stale Data#1.
+        yield* publish(makeEvent(3, MarketChangeReason.Data)).pipe(Effect.timeout('500 millis'))
+        expect(received.map((item) => item.sequence)).toEqual([1, 2, 3])
+      }),
+    ),
+  )
+})
+
+test('sync retryable Data error arms background retry while permanent 400 error does not', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence,
+    reason,
+    eventId: marketChangedEventId(producerId, sequence),
+  })
+  const calls: Array<{ sequence: number; status: number }> = []
+  let failSeq1Once = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              port: 0,
+              fetch: async (request) => {
+                const body = (await request.json()) as { sequence: number }
+                if (body.sequence === 1 && failSeq1Once) {
+                  failSeq1Once = false
+                  calls.push({ sequence: body.sequence, status: 503 })
+                  return new Response('temporary outage', { status: 503 })
+                }
+                if (body.sequence === 2) {
+                  calls.push({ sequence: body.sequence, status: 400 })
+                  return new Response('bad request', { status: 400 })
+                }
+                calls.push({ sequence: body.sequence, status: 200 })
+                return Response.json({ wake: 'forwarded' })
+              },
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        const cfg = { controllerKey, sourceRevision, operationTimeoutMs: 1_000 }
+        const token = Redacted.make('fixture-token')
+        const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
+
+        const retryableResult = yield* Effect.result(publish(makeEvent(1, MarketChangeReason.Data)))
+        expect(Result.isFailure(retryableResult)).toBe(true)
+        // Background pacer must retry sequence 1 automatically after marketHintDeferredMaxPaceMs.
+        yield* Effect.sleep(`${marketHintDeferredMaxPaceMs + 150} millis`)
+        expect(calls).toEqual([
+          { sequence: 1, status: 503 },
+          { sequence: 1, status: 200 },
+        ])
+
+        const permanentResult = yield* Effect.result(publish(makeEvent(2, MarketChangeReason.Data)))
+        expect(Result.isFailure(permanentResult)).toBe(true)
+        yield* Effect.sleep(`${marketHintDeferredMaxPaceMs + 100} millis`)
+        expect(calls).toEqual([
+          { sequence: 1, status: 503 },
+          { sequence: 1, status: 200 },
+          { sequence: 2, status: 400 },
+        ])
+      }),
+    ),
+  )
+})
+
+test('a hint from another local worker source is permanently rejected before network I/O', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const event = {
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision: 'd'.repeat(40),
+    producerId,
+    sequence: 1,
+    reason: MarketChangeReason.Data,
+    eventId: marketChangedEventId(producerId, 1),
+  }
+  const result = await Effect.runPromise(
+    Effect.result(
+      publishMarketChange(
+        'http://127.0.0.1:1',
+        { controllerKey, sourceRevision, operationTimeoutMs: 1_000 },
+        event,
+        Redacted.make('fixture-token'),
+      ),
+    ),
+  )
+  expect(result).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      message: 'market change differs from its local worker source',
+      retryable: false,
+    },
+  })
+})
+
+const connectSession = (origin: string): Promise<ClientHttp2Session> =>
+  new Promise((resolve, reject) => {
+    const session = connect(origin)
+    session.once('connect', () => resolve(session))
+    session.once('error', reject)
+  })
+
+const readDiscovery = (session: ClientHttp2Session): Promise<unknown> =>
+  new Promise((resolve, reject) => {
+    const request = session.request({
+      ':method': 'GET',
+      ':path': '/discover',
+      accept: 'application/vnd.restate.endpointmanifest.v4+json',
+    })
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk: string) => {
+      body += chunk
+    })
+    request.once('error', reject)
+    request.once('end', () => {
+      try {
+        resolve(JSON.parse(body) as unknown)
+      } catch (cause) {
+        reject(cause)
+      }
+    })
+    request.end()
+  })
+
+const readUnsignedDiscoveryStatus = (session: ClientHttp2Session, path = '/discover'): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const request = session.request({
+      ':method': 'GET',
+      ':path': path,
+      accept: 'application/vnd.restate.endpointmanifest.v4+json',
+    })
+    let status: number | undefined
+    request.once('response', (headers) => {
+      const candidate = headers[':status']
+      status = typeof candidate === 'number' ? candidate : undefined
+    })
+    request.on('data', () => undefined)
+    request.once('error', reject)
+    request.once('end', () =>
+      status === undefined ? reject(new Error('Restate endpoint omitted the HTTP status')) : resolve(status),
+    )
+    request.end()
+  })
+
+describe('native Restate execution server', () => {
+  test('each physical worker must warm before startup readiness, while broker transport remains available during recovery', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const warm = [false, false]
+          const clients: ClientHttp2Session[] = []
+          let delegated = 0
+          for (const index of [0, 1]) {
+            const server = createHttp2Server(
+              withNativeStartupReadiness(
+                (_request, response) => {
+                  delegated += 1
+                  response.writeHead(200).end()
+                },
+                async () => warm[index] === true,
+              ),
+            )
+            yield* acquireRestateHttp2Server(server, 0)
+            const address = server.address()
+            if (address === null || typeof address === 'string') throw new Error('No test TCP listener')
+            clients.push(
+              yield* Effect.acquireRelease(
+                Effect.promise(() => connectSession(`http://127.0.0.1:${address.port}`)),
+                (client) => Effect.sync(() => client.close()),
+              ),
+            )
+          }
+          const statuses = (path: string) =>
+            Promise.all(clients.map((client) => readUnsignedDiscoveryStatus(client, path)))
+          expect(yield* Effect.promise(() => statuses('/startup-ready'))).toEqual([503, 503])
+          expect(yield* Effect.promise(() => statuses('/broker-observation'))).toEqual([200, 200])
+          warm[0] = true
+          expect(yield* Effect.promise(() => statuses('/startup-ready'))).toEqual([200, 503])
+          warm[1] = true
+          expect(yield* Effect.promise(() => statuses('/startup-ready'))).toEqual([200, 200])
+          warm[0] = false
+          warm[1] = false
+          expect(yield* Effect.promise(() => statuses('/startup-ready'))).toEqual([200, 200])
+          expect(yield* Effect.promise(() => statuses('/broker-observation'))).toEqual([200, 200])
+          expect(delegated).toBe(4)
+        }),
+      ),
+    )
+  })
+
+  test('discovers separate execution, observation and projection owners with seven-day receipts', async () => {
+    const makeHandler = (prefix?: string) =>
+      makeRestateExecutionEndpointHandler(
+        {
+          controllerKey,
+          operationTimeoutMs: 30_000,
+          planHash,
+          sourceRevision,
+          ...(prefix === undefined ? {} : { servicePrefix: prefix }),
+        },
+        {
+          advance: () => Promise.reject(new Error('discovery must not advance execution')),
+          log: () => Promise.resolve(),
+          prepareActivation: () => Promise.resolve(),
+          projectState: () => Promise.resolve(),
+        },
+        'd'.repeat(64),
+        [],
+        { executeInference: async () => null, awaitDispatch: async () => ({ active: false }) },
+        {
+          activityRuntime: inactiveActivityRuntime,
+          runtime: {
+            probeProtection: async () => undefined,
+            recordNotification: async () => ({ covered: false }),
+            isNotificationCovered: async () => false,
+            isSourceNotificationCovered: async () => false,
+            isActivityHeartbeatCovered: async () => false,
+            project: async () => {
+              throw new Error('endpoint discovery does not project broker source events')
+            },
+            verifyNotification: () => {
+              throw new Error('discovery does not verify notifications')
+            },
+            invalidate: async () => undefined,
+            activate: () => Promise.resolve(),
+            poll: () =>
+              Promise.resolve({
+                poll: { _tag: 'Unavailable', nextPollNotBeforeMs: 0 },
+                startedAtMs: 0,
+                completedAtMs: 0,
+              }),
+          },
+          maxAgeMs: 60_000,
+          freshnessLeadMs: 30_000,
+        },
+      )
+
+    const discover = (prefix?: string) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const server = createHttp2Server(makeHandler(prefix))
+            yield* acquireRestateHttp2Server(server, 0)
+            const address = server.address()
+            if (address === null || typeof address === 'string') throw new Error('Restate test server did not bind TCP')
+            const client = yield* Effect.promise(() => connectSession(`http://127.0.0.1:${address.port}`))
+            const manifest = yield* Effect.promise(() => readDiscovery(client))
+            client.close()
+            return manifest
+          }),
+        ),
+      )
+
+    const discovery = await discover()
+    expect(JSON.stringify(await discover(''))).toBe(JSON.stringify(discovery))
+    const prefixed = JSON.stringify(await discover('sleeve-4'))
+    const names = [
+      'BaynExecutionController',
+      'BaynBrokerObservations',
+      'BaynBrokerSourceProjector',
+      'BaynBrokerActivities',
+      'BaynEntryInference',
+    ]
+    expect(prefixed).toBe(
+      names.reduce(
+        (manifest, name) => manifest.replace(`"name":"${name}"`, `"name":"sleeve-4-${name}"`),
+        JSON.stringify(discovery),
+      ),
+    )
+    const services =
+      (
+        discovery as {
+          readonly services?: readonly {
+            readonly name?: string
+            readonly handlers?: readonly {
+              readonly name?: string
+              readonly ty?: string
+              readonly ingressPrivate?: boolean
+              readonly idempotencyRetention?: number
+              readonly journalRetention?: number
+            }[]
+          }[]
+        }
+      ).services ?? []
+    expect(
+      services.map(({ name, handlers }) => ({ name, handlers: handlers?.map((handler) => handler.name) })),
+    ).toEqual([
+      {
+        name: 'BaynExecutionController',
+        handlers: [
+          'activate',
+          'rotate',
+          'tick',
+          'wake',
+          'marketChanged',
+          'deactivate',
+          'prepareActivation',
+          'status',
+          'health',
+          'activateDeployment',
+        ],
+      },
+      {
+        name: 'BaynBrokerObservations',
+        handlers: ['notify', 'reconcile', 'refresh', 'activate', 'capture', 'freshness', 'status'],
+      },
+      { name: 'BaynBrokerSourceProjector', handlers: ['project'] },
+      { name: 'BaynBrokerActivities', handlers: ['cursor', 'ingest', 'catchup', 'heartbeat'] },
+      { name: 'BaynEntryInference', handlers: ['watch', 'evaluate'] },
+    ])
+    expect(services[0]?.handlers?.find(({ name }) => name === 'prepareActivation')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: true,
+    })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'activateDeployment')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'wake')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'health')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: false,
+      idempotencyRetention: 0,
+      journalRetention: 0,
+    })
+    expect(services[2]?.handlers?.find(({ name }) => name === 'project')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+    })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'cursor')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: false,
+    })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'ingest')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+    })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'catchup')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+    })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'heartbeat')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
+    expect(services[4]?.handlers?.find(({ name }) => name === 'watch')).toMatchObject({ ingressPrivate: true })
+    expect(services[1]?.handlers?.find(({ name }) => name === 'refresh')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+    })
+    expect(
+      services[0]?.handlers
+        ?.filter(({ name }) => name !== 'activateDeployment' && name !== 'marketChanged' && name !== 'health')
+        .map(({ name, ingressPrivate }) => ({
+          name,
+          ingressPrivate,
+        })),
+    ).toEqual([
+      { name: 'activate', ingressPrivate: true },
+      { name: 'rotate', ingressPrivate: true },
+      { name: 'tick', ingressPrivate: true },
+      { name: 'wake', ingressPrivate: true },
+      { name: 'deactivate', ingressPrivate: true },
+      { name: 'prepareActivation', ingressPrivate: true },
+      { name: 'status', ingressPrivate: true },
+    ])
+  })
+
+  test('requires a bounded unique Restate request-identity key set', () => {
+    expect(decodeRestateRequestIdentityKeys(requestIdentityKey)).toMatchObject({ _tag: 'Success' })
+    expect(decodeRestateRequestIdentityKeys(`${requestIdentityKey},${requestIdentityKey}`)).toMatchObject({
+      _tag: 'Failure',
+    })
+    expect(decodeRestateRequestIdentityKeys('not-a-restate-key')).toMatchObject({ _tag: 'Failure' })
+  })
+
+  test('ignores retired legacy lifecycle configuration at the server boundary', async () => {
+    const configured = await Effect.runPromise(
+      restateExecutionServerConfig.pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({
+            BAYN_EXECUTION_ACTIVATION_TOKEN: Buffer.alloc(32, 7).toString('base64url'),
+            RESTATE_REQUEST_IDENTITY_KEYS: requestIdentityKey,
+            BAYN_LIFECYCLE_OWNER: 'RESTATE',
+            BAYN_LIFECYCLE_COMMAND_PORT: '8081',
+            BAYN_LIFECYCLE_CONTROLLER_KEY: '',
+            BAYN_LIFECYCLE_PREVIOUS_SOURCE_REVISION: 'not-a-revision',
+          }),
+        ),
+      ),
+    )
+
+    expect(configured).toMatchObject({
+      port: 9080,
+      requestIdentityKeys: requestIdentityKey,
+    })
+    expect(Object.keys(configured).sort()).toEqual([
+      'activationToken',
+      'ingressOrigin',
+      'port',
+      'requestIdentityKeys',
+      'servicePrefix',
+    ])
+  })
+
+  test('rejects an unsigned discovery request when request identity is configured', async () => {
+    const handler = makeRestateExecutionEndpointHandler(
+      { controllerKey, operationTimeoutMs: 30_000, planHash, sourceRevision },
+      {
+        advance: () => Promise.reject(new Error('unsigned discovery must not advance execution')),
+        log: () => Promise.resolve(),
+        prepareActivation: () => Promise.resolve(),
+        projectState: () => Promise.resolve(),
+      },
+      'd'.repeat(64),
+      [requestIdentityKey],
+      { executeInference: async () => null, awaitDispatch: async () => ({ active: false }) },
+      {
+        activityRuntime: inactiveActivityRuntime,
+        runtime: {
+          probeProtection: async () => undefined,
+          recordNotification: async () => ({ covered: false }),
+          isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
+          project: async () => {
+            throw new Error('endpoint discovery does not project broker source events')
+          },
+          verifyNotification: () => {
+            throw new Error('discovery does not verify notifications')
+          },
+          invalidate: async () => undefined,
+          activate: () => Promise.resolve(),
+          poll: () =>
+            Promise.resolve({
+              poll: { _tag: 'Unavailable', nextPollNotBeforeMs: 0 },
+              startedAtMs: 0,
+              completedAtMs: 0,
+            }),
+        },
+        maxAgeMs: 60_000,
+        freshnessLeadMs: 30_000,
+      },
+    )
+
+    const status = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = createHttp2Server(handler)
+          yield* acquireRestateHttp2Server(server, 0)
+          const address = server.address()
+          if (address === null || typeof address === 'string') throw new Error('Restate test server did not bind TCP')
+          const client = yield* Effect.promise(() => connectSession(`http://127.0.0.1:${address.port}`))
+          const responseStatus = yield* Effect.promise(() => readUnsignedDiscoveryStatus(client))
+          client.close()
+          return responseStatus
+        }),
+      ),
+    )
+
+    expect(status).toBe(401)
+  })
+})
+
+test('service prefix defaults to empty and rejects malformed path segments', async () => {
+  const read = (environment: Record<string, string>) =>
+    Effect.runPromise(
+      Effect.result(restateServicePrefixConfig).pipe(
+        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(environment)),
+      ),
+    )
+  expect(Result.getOrThrow(await read({}))).toBe('')
+  expect(Result.getOrThrow(await read({ BAYN_RESTATE_SERVICE_PREFIX: '' }))).toBe('')
+  expect(Result.getOrThrow(await read({ BAYN_RESTATE_SERVICE_PREFIX: 'sleeve-4' }))).toBe('sleeve-4')
+  for (const malformed of ['a/b', ' a', 'UPPER', 'é', 'x'.repeat(33)])
+    expect(Result.isFailure(await read({ BAYN_RESTATE_SERVICE_PREFIX: malformed }))).toBe(true)
+})

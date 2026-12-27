@@ -1,0 +1,63 @@
+.list {
+  container: files / inline-size;
+  min-height: 100%;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px 80px 140px;
+  align-items: center;
+  min-height: 22px;
+}
+
+button.columns:nth-child(odd):not(:hover, [aria-pressed='true']) {
+  background: rgb(255 255 255 / 3.5%);
+}
+
+.details {
+  display: none;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: rgb(255 255 255 / 65%);
+  font-size: 11px;
+}
+
+.columns[aria-pressed='true'] .details {
+  color: inherit;
+}
+
+/* Keep the sort headers and every row on the same tracks as the window resizes. */
+@container files (width < 650px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr) 170px 80px;
+    min-height: 32px;
+  }
+  .columns > :nth-child(4) {
+    display: none;
+  }
+}
+
+@container files (width < 500px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr) 80px;
+  }
+  .columns > :nth-child(2) {
+    display: none;
+  }
+  button.columns {
+    min-height: 46px;
+    font-size: 13px;
+    border-radius: 10px;
+  }
+  button.columns img {
+    width: 24px;
+    height: 24px;
+  }
+  .columns > :nth-child(3) {
+    border-right: none;
+  }
+  .details {
+    display: block;
+  }
+}

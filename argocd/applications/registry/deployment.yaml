@@ -1,0 +1,141 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Replace=true
+  name: registry
+  namespace: registry
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: registry
+  template:
+    metadata:
+      labels:
+        app: registry
+    spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
+      containers:
+        - name: registry
+          image: registry:3@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2
+          command: ["/bin/registry", "serve", "/etc/docker/registry/config.yml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          resources:
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+            requests:
+              cpu: "200m"
+              memory: "64Mi"
+          volumeMounts:
+            - name: registry-config
+              mountPath: /etc/docker/registry
+            - name: registry-data
+              mountPath: /var/lib/registry
+        - name: registry-proxy
+          image: haproxy:3.5.0-alpine@sha256:74094db2855f3ed2186c22eefd87335c15f5b791497f1fc3d3a69fee97dfef09
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 0007
+              if [ ! -f /control/freeze.map ]; then
+                printf 'freeze 0\n' > /control/freeze.map
+              fi
+              exec haproxy -W -db -f /usr/local/etc/haproxy/haproxy.cfg
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 99
+            runAsNonRoot: true
+            runAsUser: 99
+          resources:
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+          ports:
+            - name: registry-http
+              containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /v2/
+              port: registry-http
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: registry-http
+            failureThreshold: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: registry-http
+            failureThreshold: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: maintenance-control
+              mountPath: /control
+            - name: registry-proxy-config
+              mountPath: /usr/local/etc/haproxy/haproxy.cfg
+              subPath: haproxy.cfg
+              readOnly: true
+        - name: registry-maintenance
+          image: python:3.14-alpine@sha256:f6a589d43c42b9e7f7dc67a12d37132491f362859a5d750607710cc56da3bc72
+          command: ["sleep", "infinity"]
+          securityContext:
+            runAsGroup: 99
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          resources:
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+            requests:
+              cpu: "5m"
+              memory: "16Mi"
+          volumeMounts:
+            - name: registry-data
+              mountPath: /var/lib/registry
+            - name: cleanup-scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: maintenance-control
+              mountPath: /control
+      volumes:
+        - name: maintenance-control
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: cleanup-scripts
+          configMap:
+            name: registry-cleanup-scripts
+        - name: registry-config
+          configMap:
+            name: registry-config
+        - name: registry-data
+          persistentVolumeClaim:
+            claimName: registry-data
+        - name: registry-proxy-config
+          configMap:
+            name: registry-proxy
