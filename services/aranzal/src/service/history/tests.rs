@@ -186,6 +186,10 @@ fn bad_status_or_oversized_and_malformed_bodies_fail_without_echoing_input() {
         (200, repeated.into_bytes()),
         (
             200,
+            json!([null,{"SPY":[trade]},null]).to_string().into_bytes(),
+        ),
+        (
+            200,
             json!({"trades":{"SPY":[trade]}}).to_string().into_bytes(),
         ),
         (
@@ -310,4 +314,56 @@ fn request_budget_is_shared_by_all_workers_and_has_no_catch_up_burst() {
     assert_eq!(receipt["rows"], 16);
     assert!(start.elapsed() >= gap * 15);
     assert!(GAP * 134 >= Duration::from_secs(60));
+}
+
+#[test]
+fn history_rejects_foreign_venues_invalid_values_and_positional_rows_before_sealing() {
+    let run = |kind: &'static str, changes: Value| {
+        let base = row(kind, "2026-12-23T14:35:00Z");
+        let mut rows = vec![base; if kind == "quotes" { 1000 } else { 3 }];
+        let middle = rows.len() / 2;
+        match changes {
+            Value::Object(fields) => rows[middle].as_object_mut().unwrap().extend(fields),
+            other => rows[middle] = other,
+        }
+        let records = serde_json::to_string(&rows).unwrap();
+        let agent = fake(move |r| {
+            let name = symbol(r);
+            let body = format!(r#"{{"{kind}":{{"{name}":{records}}},"next_page_token":null}}"#);
+            (200, body.into_bytes())
+        });
+        download(&job(kind), &agent, &keys(), Duration::ZERO, io::sink())
+    };
+    for (kind, changes) in [
+        ("trades", json!({"x":"Q"})),
+        ("trades", json!({"p":-1})),
+        ("trades", json!({"p":0})),
+        ("trades", json!({"s":0})),
+        ("trades", json!({"z":"D"})),
+        (
+            "trades",
+            json!(["2026-12-23T14:35:00Z", "V", 100, 1, ["F"], "C", 5]),
+        ),
+        ("quotes", json!({"bx":"Q"})),
+        ("quotes", json!({"ax":"Q","ap":0,"as":0})),
+        ("quotes", json!({"ap":-1})),
+        ("quotes", json!({"bp":-1})),
+        ("quotes", json!({"bx":"","bp":0})),
+        ("quotes", json!({"ax":" ","as":0})),
+        ("quotes", json!({"z":"D"})),
+    ] {
+        assert_eq!(
+            run(kind, changes.clone()).unwrap_err().to_string(),
+            "history_incomplete",
+            "{kind} {changes}"
+        );
+    }
+    // Preserve empty sides and zero sizes as observations.
+    for changes in [
+        json!({"ax":"","ap":0,"as":0,"bx":" ","bp":0,"bs":0}),
+        json!({"bp":0,"bs":0}),
+        json!({"bp":0,"as":0}),
+    ] {
+        run("quotes", changes).unwrap();
+    }
 }
