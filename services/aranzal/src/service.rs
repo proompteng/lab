@@ -1,0 +1,671 @@
+//! Receive-only IEX observer. Each connection starts cold and owns one segment.
+//! A signal is a research observation. This binary has no order transport.
+mod http;
+mod socket;
+#[cfg(test)]
+mod tests;
+
+use aranzal::{
+    Kind, SECOND,
+    iex::FrameEngine,
+    iex_wire::{IEX_URL, IexWire, WireError, subscribed, subscription},
+    model::{Arm, Gate},
+    record::Recorder,
+    session::{SYMBOLS, Session, regular},
+};
+use chrono::{DateTime, NaiveDate, Timelike};
+use chrono_tz::America::New_York;
+use futures_util::SinkExt;
+use serde_json::{Value, json};
+use std::{
+    env,
+    ffi::OsString,
+    future, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+
+const CAPTURE_BYTES: u64 = 52 << 30;
+const LOTS: [Option<u32>; SYMBOLS.len()] = [None; SYMBOLS.len()];
+const MAX_ATTEMPTS: u8 = 6;
+const START_EARLY: u64 = 30 * 60 * SECOND;
+const IDLE: Duration = Duration::from_nanos(aranzal::session::MAX_IDLE_NS);
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+// The named paper secret is the source of authority. The prefix is an extra
+// rejection check. Do not derive Debug or serialize these credentials to status.
+struct Credentials {
+    key: String,
+    secret: String,
+}
+
+impl Credentials {
+    fn load(key: Option<OsString>, secret: Option<OsString>) -> Result<Option<Self>, &'static str> {
+        let (key, secret) = match (key, secret) {
+            (None, None) => return Ok(None),
+            (Some(k), Some(s)) => (k, s),
+            _ => return Err("incomplete_credentials"),
+        };
+        let clean = |s: OsString| {
+            s.into_string()
+                .ok()
+                .filter(|v| (1..=256).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_graphic()))
+                .ok_or("invalid_credentials")
+        };
+        let key = clean(key)?;
+        if !key.starts_with("PK") || key.len() <= 2 {
+            return Err("paper_key_required");
+        }
+        Ok(Some(Self {
+            key,
+            secret: clean(secret)?,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Connect,
+    AuthTimeout,
+    SubscriptionTimeout,
+    Disconnected,
+    Idle,
+    Provider(u16),
+    Subscription,
+    Protocol,
+    Calendar,
+    Clock,
+    Engine,
+    Storage,
+    Quota,
+}
+impl Fault {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connect => "iex_connect_failed",
+            Self::AuthTimeout => "auth_timeout",
+            Self::SubscriptionTimeout => "subscription_timeout",
+            Self::Disconnected => "disconnected",
+            Self::Idle => "no_data_timeout",
+            Self::Provider(401..=404) => "auth_rejected",
+            Self::Provider(405) => "symbol_limit",
+            Self::Provider(406) => "connection_limit",
+            Self::Provider(407) => "slow_client",
+            Self::Provider(409) => "iex_entitlement_required",
+            Self::Provider(410) => "unsupported_iex_subscription",
+            Self::Provider(_) => "provider_error",
+            Self::Subscription => "subscription_unverified",
+            Self::Protocol => "invalid_iex_frame",
+            Self::Calendar => "unsupported_calendar",
+            Self::Clock => "clock_error",
+            Self::Engine => "engine_error",
+            Self::Storage => "recorder_error",
+            Self::Quota => "capture_quota_reached",
+        }
+    }
+    fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Connect
+                | Self::AuthTimeout
+                | Self::Disconnected
+                | Self::Idle
+                | Self::SubscriptionTimeout
+                | Self::Provider(406 | 500)
+        )
+    }
+    fn storage(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::StorageFull {
+            Self::Quota
+        } else {
+            Self::Storage
+        }
+    }
+}
+impl From<WireError> for Fault {
+    fn from(e: WireError) -> Self {
+        match e {
+            WireError::Clock => Self::Clock,
+            WireError::Subscription => Self::Subscription,
+            WireError::Recorder => Self::Storage,
+            _ => Self::Protocol,
+        }
+    }
+}
+
+type View = Arc<Mutex<Status>>;
+
+#[derive(Default)]
+struct Status {
+    phase: &'static str,
+    reason: Option<&'static str>,
+    configured: bool,
+    preflight: &'static str,
+    preflight_ns: Option<u64>,
+    preflight_reason: Option<&'static str>,
+    preflight_code: Option<u16>,
+    ack_counts: Value,
+    ack_ns: Option<u64>,
+    day: String,
+    session: Option<Session>,
+    attempts: u8,
+    connection: Option<u64>,
+    frames: u64,
+    last_data: Option<u64>,
+    last_quote: Option<u64>,
+    last_observation: Option<u64>,
+    stats: Value,
+    sealed: u64,
+    partial: u64,
+}
+impl Status {
+    fn ready(&self) -> bool {
+        self.configured && self.phase != "blocked"
+    }
+    fn note_preflight(&mut self, result: Result<(), Fault>, now: u64) {
+        if self.preflight != "pending" {
+            return;
+        }
+        self.preflight_ns = Some(now);
+        self.preflight = if result.is_ok() { "passed" } else { "failed" };
+        if let Err(error) = result {
+            self.preflight_reason = Some(error.name());
+            if let Fault::Provider(code) = error {
+                self.preflight_code = Some(code);
+            }
+        }
+    }
+    // Keep whitelisted lengths only. No provider response bodies are published.
+    fn acknowledged(&mut self, raw: &[u8], now: u64) -> Result<(), Fault> {
+        let [ack]: [Value; 1] = serde_json::from_slice(raw).map_err(|_| Fault::Subscription)?;
+        let mut counts = serde_json::Map::new();
+        for field in [
+            "quotes",
+            "trades",
+            "statuses",
+            "lulds",
+            "corrections",
+            "cancelErrors",
+        ] {
+            let entries = ack[field].as_array().ok_or(Fault::Subscription)?;
+            counts.insert(field.to_string(), Value::from(entries.len()));
+        }
+        self.ack_counts = Value::Object(counts);
+        self.ack_ns = Some(now);
+        self.note_preflight(Ok(()), now);
+        Ok(())
+    }
+    fn reset_segment(&mut self) {
+        self.connection = None;
+        self.frames = 0;
+        self.last_data = None;
+        self.last_quote = None;
+        self.last_observation = None;
+        self.stats = Value::Null;
+    }
+    fn snapshot(&self, now: u64) -> Value {
+        let live = self.phase == "observing";
+        let recent = |at: Option<u64>| {
+            live && at
+                .and_then(|ts| now.checked_sub(ts))
+                .is_some_and(|age| age <= 15 * SECOND)
+        };
+        let feed_ready = recent(self.last_data);
+        let stats = &self.stats;
+        let spy_confirmed = live && stats["spy_trading_confirmed"] == true;
+        let confirmed = if live {
+            stats["trading_confirmed"].as_u64().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut status = json!({
+            "service":"aranzal", "mode":"paper_observer",
+            "revision":option_env!("LAB_GIT_SHA").unwrap_or("unknown"),
+            "ready":self.ready(), "phase":self.phase, "reason":self.reason,
+            "credentials_configured":self.configured, "feed":"iex","coverage":"single_venue",
+            "authenticated":matches!(self.phase,"subscribing"|"subscribed"|"observing"),
+            "subscribed":matches!(self.phase,"subscribed"|"observing"),
+            "feed_ready":feed_ready, "capture_ready":feed_ready && self.frames>0,
+            "spy_trading_confirmed":spy_confirmed, "trading_confirmed":confirmed,
+            "warm":feed_ready && recent(self.last_quote) && recent(self.last_observation) && spy_confirmed && confirmed>=10,
+            "model":"untrained_rules", "model_loaded":false,
+            "trading_enabled":false, "orders_enabled":false,
+            "session_date":self.day, "session_open_ns":self.session.map(|s|s.open),
+            "session_close_ns":self.session.map(|s|s.close),
+            "connection_ns":self.connection, "late_start":self.connection.zip(self.session).is_some_and(|(t,s)|t>=s.open),
+            "symbols":SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
+            "last_frame_ns":self.last_data, "last_quote_ns":self.last_quote,
+            "last_observation_ns":self.last_observation, "capture_limit_bytes":CAPTURE_BYTES,
+            "sealed_segments":self.sealed, "partial_segments":self.partial,
+            "messages":stats["messages"].as_u64().unwrap_or(0), "observed":stats["observed"].as_u64().unwrap_or(0),
+            "eligible":stats["eligible"].as_u64().unwrap_or(0),
+        });
+        status["preflight"] = self.preflight.into();
+        status["preflight_ns"] = self.preflight_ns.into();
+        status["preflight_reason"] = self.preflight_reason.into();
+        status["preflight_provider_code"] = self.preflight_code.into();
+        status["ack_counts"] = self.ack_counts.clone();
+        status["ack_ns"] = self.ack_ns.into();
+        status
+    }
+}
+
+struct Observer<C> {
+    clock: C,
+    view: View,
+    directory: PathBuf,
+    recorder: Option<Recorder>,
+}
+impl<C: Fn() -> u64> Observer<C> {
+    fn status(&self) -> std::sync::MutexGuard<'_, Status> {
+        self.view.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn seal(&mut self) -> Result<(), Fault> {
+        if let Some(record) = self.recorder.take() {
+            record.finish().map_err(Fault::storage)?;
+            self.status().sealed += 1;
+        }
+        Ok(())
+    }
+
+    // A failure never publishes the affected file. A new segment must receive
+    // fresh authentication, subscription, trading status, quotes and history.
+    fn interrupt(&mut self, reason: Fault) -> Fault {
+        if let Some(mut record) = self.recorder.take() {
+            self.status().partial += 1;
+            if !matches!(reason, Fault::Quota | Fault::Storage)
+                && let Err(e) = record.checkpoint()
+            {
+                return Fault::storage(e);
+            }
+        }
+        reason
+    }
+
+    async fn monitor(&mut self, credentials: Credentials) -> Result<(), Fault> {
+        let mut previous = 0;
+        loop {
+            let now = (self.clock)();
+            if now == 0 || now < previous {
+                return Err(Fault::Clock);
+            }
+            previous = now;
+            let (date, session) = calendar(now)?;
+            {
+                let mut view = self.status();
+                let day = date.to_string();
+                if view.day != day {
+                    view.day = day;
+                    view.attempts = 0;
+                    view.reason = None;
+                    view.session = session;
+                    view.reset_segment();
+                }
+            }
+            let current = session.filter(|s| in_window(*s, now));
+            if current.is_none() && self.status().preflight == "pending" {
+                self.status().phase = "preflight";
+                let result = match socket::connect(&credentials).await {
+                    Ok(mut ws) => self.probe(&mut ws).await,
+                    Err(e) => Err(e),
+                };
+                self.status().note_preflight(result, (self.clock)());
+                if let Err(fault) = result
+                    && !fault.transient()
+                {
+                    return Err(fault);
+                }
+                // A probe just before the window must not race an occupied stream.
+                if result == Err(Fault::Provider(406)) {
+                    self.status().phase = "market_closed";
+                    sleep(Duration::from_secs(60)).await;
+                }
+                // The session may have opened during the probe. Never run two
+                // connections at once or consume a scheduled attempt here.
+                continue;
+            }
+            let Some(session) = current else {
+                self.status().phase = "market_closed";
+                // After the startup check, wait for the next capture window.
+                // Recheck the calendar after a wall-clock correction.
+                let wait = session.map_or(3600 * SECOND, |s| {
+                    (s.open - START_EARLY)
+                        .checked_sub(now)
+                        .unwrap_or(3600 * SECOND)
+                });
+                sleep(Duration::from_nanos(wait.min(3600 * SECOND))).await;
+                continue;
+            };
+            if self.status().attempts >= MAX_ATTEMPTS {
+                self.status().phase = "attempts_exhausted";
+                sleep(Duration::from_nanos(session.close - now)).await;
+                continue;
+            }
+            let attempt = {
+                let mut view = self.status();
+                view.attempts += 1;
+                view.phase = "connecting";
+                view.reason = None;
+                view.reset_segment();
+                view.attempts
+            };
+            let result = self.connect(&credentials, date, session).await;
+            if let Err(fault) = result {
+                self.status().note_preflight(Err(fault), (self.clock)());
+            }
+            let Err(err) = result else {
+                self.seal()?;
+                continue;
+            };
+            let fault = self.interrupt(err);
+            if !fault.transient() {
+                return Err(fault);
+            }
+            self.status().reason = Some(fault.name());
+            if attempt < MAX_ATTEMPTS {
+                self.status().phase = "backoff";
+                sleep(retry_delay(fault, attempt, session, (self.clock)())).await;
+            }
+        }
+    }
+
+    // Closed-market startup validates the real subscription but creates
+    // neither a trading session nor a recorder and never reads a data batch.
+    async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        ws: &mut WebSocketStream<S>,
+    ) -> Result<(), Fault> {
+        let names = SYMBOLS.map(String::from);
+        let result = async {
+            let response = subscribe(ws, subscription(&names)).await?;
+            let at = (self.clock)();
+            let raw = response.into_data();
+            if !subscribed(&raw, &names) {
+                return Err(socket::reported(&raw, Fault::Subscription));
+            }
+            self.status().acknowledged(&raw, at)
+        }
+        .await;
+        let _ = timeout(Duration::from_secs(2), ws.close(None)).await;
+        result
+    }
+
+    async fn connect(
+        &mut self,
+        credentials: &Credentials,
+        date: NaiveDate,
+        session: Session,
+    ) -> Result<(), Fault> {
+        let mut ws = socket::connect(credentials).await?;
+        let connection = (self.clock)();
+        if connection >= session.close {
+            return Ok(());
+        }
+        if connection < session.open - START_EARLY {
+            return Err(Fault::Clock);
+        }
+        {
+            let mut s = self.status();
+            s.phase = "subscribing";
+            s.connection = Some(connection);
+        }
+        let symbols = SYMBOLS.map(String::from);
+        let mut wire = IexWire::new(IEX_URL, connection, session, &symbols, &LOTS)?;
+        let result = self
+            .stream(&mut ws, &mut wire, connection, date, session, &symbols)
+            .await;
+        wire.disconnect();
+        result
+    }
+
+    async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: &mut WebSocketStream<S>,
+        wire: &mut IexWire,
+        connection: u64,
+        date: NaiveDate,
+        session: Session,
+        symbols: &[String],
+    ) -> Result<(), Fault> {
+        let raw = subscribe(ws, wire.subscribe()).await?;
+        let ack = (self.clock)();
+        if ack < connection {
+            return Err(Fault::Clock);
+        }
+        if ack >= session.close {
+            return Ok(());
+        }
+        let bytes = raw.into_data();
+        if wire
+            .push(connection, ack, &bytes)
+            .map_err(|e| socket::reported(&bytes, e.into()))?
+            .is_some()
+        {
+            return Err(Fault::Subscription);
+        }
+        self.status().acknowledged(&bytes, ack)?;
+        self.status().phase = "subscribed";
+        let gate = Gate::load("rules", &[], session, 120).map_err(|_| Fault::Engine)?;
+        let mut engine = FrameEngine::new(session, symbols.len(), gate, Arm::Union)
+            .map_err(|_| Fault::Engine)?;
+        let mut watchdog = interval(Duration::from_secs(1));
+        watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last = Instant::now();
+        let mut frames = 0;
+        let mut last_data = None;
+        let mut last_quote = None;
+        let mut last_observation = None;
+        loop {
+            let received = tokio::select! {
+                biased;
+                _=watchdog.tick()=>None,
+                frame=socket::receive(ws)=>Some(frame),
+            };
+            // Stamp the completed message before decoding, file work or scoring.
+            let at = (self.clock)();
+            if at < last_data.unwrap_or(connection) {
+                return Err(Fault::Clock);
+            }
+            if at >= session.close {
+                return Ok(());
+            }
+            // Test deliveries too. A packet between watchdog ticks cannot
+            // bridge an idle gap that would invalidate replay coverage.
+            if last.elapsed() >= IDLE
+                || last_data.is_some_and(|t| at - t >= aranzal::session::MAX_IDLE_NS)
+            {
+                return Err(Fault::Idle);
+            }
+            let Some(received) = received else {
+                if let Some(record) = self.recorder.as_mut() {
+                    record.checkpoint().map_err(Fault::storage)?;
+                    let mut state = self.status();
+                    state.stats = engine.stats();
+                    state.frames = frames;
+                    state.last_data = last_data;
+                    state.last_quote = last_quote;
+                    state.last_observation = last_observation;
+                    state.phase = "observing";
+                }
+                continue;
+            };
+            let bytes = received?.into_data();
+            let frame = wire
+                .push(connection, at, &bytes)
+                .map_err(|e| socket::reported(&bytes, e.into()))?
+                .ok_or(Fault::Subscription)?;
+            if self.recorder.is_none() {
+                let hour = DateTime::from_timestamp_nanos(session.close as i64)
+                    .with_timezone(&New_York)
+                    .hour();
+                self.recorder = Some(
+                    Recorder::create(
+                        &self.directory,
+                        &date.to_string(),
+                        hour,
+                        symbols,
+                        &LOTS,
+                        connection,
+                        CAPTURE_BYTES,
+                    )
+                    .map_err(Fault::storage)?,
+                );
+            }
+            self.recorder
+                .as_mut()
+                .ok_or(Fault::Storage)?
+                .append(&frame)
+                .map_err(Fault::storage)?;
+            let observed = engine.observed();
+            engine
+                .push(frame.seq, at, frame.events)
+                .map_err(|_| Fault::Engine)?;
+            if engine.observed() > observed {
+                last_observation = Some(at);
+            }
+            last = Instant::now();
+            frames = frame.seq;
+            last_data = Some(at);
+            if frame
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, Kind::Quote(_)))
+            {
+                last_quote = Some(at);
+            }
+            if frames % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    payload: Vec<u8>,
+) -> Result<Message, Fault> {
+    timeout(Duration::from_secs(10), async {
+        let text = String::from_utf8(payload).map_err(|_| Fault::Protocol)?;
+        ws.send(Message::Text(text.into()))
+            .await
+            .map_err(|_| Fault::Disconnected)?;
+        socket::receive(ws).await
+    })
+    .await
+    .map_err(|_| Fault::SubscriptionTimeout)?
+}
+
+// An occupied stream is never displaced. Reserve the last connection for
+// regular hours even when a mixture of transport failures occurs pre-open.
+fn retry_delay(fault: Fault, attempt: u8, session: Session, now: u64) -> Duration {
+    let base = if fault == Fault::Provider(406) {
+        60
+    } else {
+        30
+    };
+    let backoff = Duration::from_secs(base << (attempt - 1));
+    if attempt == MAX_ATTEMPTS - 1 {
+        let reserve = (session.open + 60 * SECOND).saturating_sub(now);
+        return backoff.max(Duration::from_nanos(reserve));
+    }
+    backoff
+}
+fn in_window(session: Session, now: u64) -> bool {
+    (session.open - START_EARLY..session.close).contains(&now)
+}
+fn calendar(now: u64) -> Result<(NaiveDate, Option<Session>), Fault> {
+    let at = i64::try_from(now).map_err(|_| Fault::Clock)?;
+    let date = DateTime::from_timestamp_nanos(at)
+        .with_timezone(&New_York)
+        .date_naive();
+    Ok((date, regular(date).map_err(|_| Fault::Calendar)?))
+}
+
+async fn run(
+    listener: TcpListener,
+    credentials: Result<Option<Credentials>, &'static str>,
+    root: PathBuf,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let mut status = Status::default();
+    let active = match credentials {
+        Ok(Some(keys)) => {
+            status.configured = true;
+            status.phase = "starting";
+            status.preflight = "pending";
+            Some(keys)
+        }
+        Ok(None) => {
+            status.phase = "unconfigured";
+            status.preflight = "unconfigured";
+            status.reason = Some("missing_paper_credentials");
+            None
+        }
+        Err(reason) => {
+            status.phase = "blocked";
+            status.preflight = "unconfigured";
+            status.reason = Some(reason);
+            None
+        }
+    };
+    let view = Arc::new(Mutex::new(status));
+    let mut observer = Observer {
+        clock: now_ns,
+        view: view.clone(),
+        directory: root.join("captures"),
+        recorder: None,
+    };
+    let result = tokio::select! {
+        _=stop=>Ok(()),
+        r=http::listen(listener,view)=>r,
+        _=async {
+            if let Some(keys)=active && let Err(fault)=observer.monitor(keys).await {
+                let mut s=observer.status();
+                s.phase="blocked";
+                s.reason=Some(fault.name());
+            }
+            future::pending::<()>().await
+        }=>unreachable!(),
+    };
+    observer
+        .seal()
+        .map_err(|_| io::Error::other("capture finalization failed"))?;
+    result
+}
+
+pub fn serve() -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let stop = async move {
+                tokio::select! { _=terminate.recv()=>{}, _=interrupt.recv()=>{} }
+            };
+            let keys = Credentials::load(
+                env::var_os("APCA_API_KEY_ID"),
+                env::var_os("APCA_API_SECRET_KEY"),
+            );
+            let state =
+                env::var_os("ARANZAL_STATE_DIR").unwrap_or_else(|| "/var/lib/aranzal".into());
+            let listener = TcpListener::bind(("0.0.0.0", 8080)).await?;
+            run(listener, keys, PathBuf::from(state), stop).await
+        })
+}
