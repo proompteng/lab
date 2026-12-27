@@ -165,58 +165,41 @@ async fn send(ws: &mut Memory, value: Value) {
         .await
         .unwrap();
 }
-async fn request(ws: &mut Memory) -> Value {
-    serde_json::from_slice(&socket::receive(ws).await.unwrap().into_data()).unwrap()
-}
-
 #[tokio::test]
-async fn authentication_order_and_errors_over_duplex() {
-    let credentials = keypair();
-    for ok in [true, false] {
-        let (mut client, mut server) = pair().await;
-        let report = async {
-            send(&mut server, json!([{"T":"success","msg":"connected"}])).await;
-            let auth = request(&mut server).await;
-            assert_eq!(auth["action"], "auth");
-            assert!(auth["key"] == credentials.key && auth["secret"] == credentials.secret);
-            let msg = if ok {
-                json!([{"T":"success","msg":"authenticated"}])
-            } else {
-                json!([{"T":"error","code":402,"msg":"private provider error"}])
-            };
-            send(&mut server, msg).await;
-        };
-        let (r, ()) = tokio::join!(socket::authenticate(&mut client, &credentials), report);
-        assert_eq!(
-            r,
-            if ok {
-                Ok(())
-            } else {
-                Err(Fault::Provider(402))
-            }
+async fn relay_reader_cannot_send_a_key_or_a_subscription() {
+    let (mut client, mut peer) = pair().await;
+    let read = subscription_ack(&mut client);
+    let supply = async {
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                futures_util::StreamExt::next(&mut peer)
+            )
+            .await
+            .is_err()
         );
-    }
-    let (mut client, mut server) = pair().await;
-    send(&mut server, json!([{"T":"success","msg":"authenticated"}])).await;
+        send(&mut peer, ack()).await;
+    };
+    let (reply, ()) = tokio::join!(read, supply);
     assert_eq!(
-        socket::authenticate(&mut client, &credentials).await,
-        Err(Fault::Protocol)
+        serde_json::from_slice::<Value>(&reply.unwrap().into_data()).unwrap(),
+        ack()
     );
 }
 
 fn ack() -> Value {
-    json!([{"T":"subscription","trades":SYMBOLS,"quotes":SYMBOLS,
-        "lulds":SYMBOLS,"statuses":SYMBOLS,"corrections":SYMBOLS,
-        "cancelErrors":SYMBOLS,"bars":[],"updatedBars":[],"dailyBars":[]}])
+    json!([{"T":"subscription","trades":STREAM_SYMBOLS,"quotes":STREAM_SYMBOLS,
+        "lulds":STREAM_SYMBOLS,"statuses":STREAM_SYMBOLS,"corrections":STREAM_SYMBOLS,
+        "cancelErrors":STREAM_SYMBOLS,"bars":[],"updatedBars":[],"dailyBars":[]}])
 }
 
 #[tokio::test]
 async fn only_data_is_recorded_and_faults_do_not_publish() {
     let session = Session::new("2026-12-28", 16).unwrap();
     let date = calendar(session.open).unwrap().0;
-    let symbols = SYMBOLS.map(String::from);
+    let symbols = STREAM_SYMBOLS.map(String::from);
     let id = session.open + 360 * SECOND + 123;
-    for good in [true, false] {
+    for (good, diagnostic) in [(true, false), (false, false), (true, true), (false, true)] {
         let clock = Cell::new(id);
         let view = Arc::new(Mutex::new(Status::default()));
         let dir = directory("capture");
@@ -226,19 +209,21 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
             directory: dir.clone(),
             recorder: None,
         };
-        let mut wire = IexWire::new(IEX_URL, id, session, &symbols, &LOTS).unwrap();
+        let mut wire = IexWire::new(IEX_RELAY_URL, id, session, &symbols, &LOTS).unwrap();
         let (mut client, mut server) = pair().await;
         let sender = async {
-            let sub = request(&mut server).await;
-            assert_eq!(sub["action"], "subscribe");
-            assert_eq!(sub["quotes"], json!(SYMBOLS));
-            send(&mut server, ack()).await;
+            send(&mut server, if diagnostic { limited_ack() } else { ack() }).await;
             let time = "2026-12-28T14:36:00.000000007Z";
             let frame = json!([
                 {"T":"s","S":"SPY","t":time,"z":"B","sc":"3","sm":"Resume","rc":"","rm":""},
                 {"T":"q","S":"SPY","t":time,"z":"B","c":["R"],"bx":"V","ax":"V","bp":100,"ap":100.01,"bs":200,"as":100}
             ]);
-            send(&mut server, frame).await;
+            let actual = if diagnostic {
+                json!([{"T":"q","S":"NVDA","t":time,"z":"C","c":["R"],"bx":"V","ax":"V","bp":100,"ap":100.01,"bs":200,"as":100}])
+            } else {
+                frame
+            };
+            send(&mut server, actual).await;
             // WebSocket Ping is answered only after the previous data is processed.
             server.send(Message::Ping(vec![1].into())).await.unwrap();
             assert!(matches!(
@@ -283,30 +268,55 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["frames"], 1);
         assert_eq!(lines[1]["received_ns"], id);
-        assert_eq!(lines[1]["frame"][1]["t"], "2026-12-28T14:36:00.000000007Z");
+        assert_eq!(
+            lines[1]["frame"][usize::from(!diagnostic)]["t"],
+            "2026-12-28T14:36:00.000000007Z"
+        );
+        if diagnostic {
+            assert_eq!(lines[0]["format"], "aranzal-iex-primary-1");
+            assert_eq!(lines[0]["replayable"], false);
+            let status = observer.status().snapshot(id);
+            assert_eq!(status["preflight"], "primary_only");
+            assert_eq!(status["preflight_reason"], "limited_coverage");
+            assert_eq!(status["observed"], 0);
+            for flag in [
+                "subscribed",
+                "capture_ready",
+                "warm",
+                "feed_ready",
+                "trading_enabled",
+                "orders_enabled",
+            ] {
+                assert_eq!(status[flag], false);
+            }
+        } else {
+            assert_eq!(lines[0]["format"], "aranzal-iex-1");
+        }
         fs::remove_file(&files[0]).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }
 
 #[tokio::test]
-async fn fixed_endpoint_starts_tls_before_any_http_or_auth() {
-    assert_eq!(IEX_URL, "wss://stream.data.alpaca.markets/v2/iex");
+async fn fixed_relay_endpoint_sends_no_provider_credentials() {
+    assert_eq!(
+        IEX_RELAY_URL,
+        "ws://torghut-ws.bayn.svc.cluster.local:8098/iex"
+    );
     let (client, mut peer) = duplex(8192);
-    let dial = tokio_tungstenite::client_async_tls(IEX_URL, client);
+    let dial = tokio_tungstenite::client_async(IEX_RELAY_URL, client);
     let inspect = async move {
-        // All bytes stay in this memory pipe. An untrusted peer never gets an
-        // HTTP upgrade or a credential exchange.
-        let mut head = [0; 5];
-        peer.read_exact(&mut head).await.unwrap();
-        assert_eq!(head[0], 22);
-        let mut hello = vec![0; u16::from_be_bytes([head[3], head[4]]) as usize];
-        peer.read_exact(&mut hello).await.unwrap();
-        let dns = b"stream.data.alpaca.markets";
-        assert!(hello.windows(dns.len()).any(|s| s == dns));
+        let mut request = [0u8; 8192];
+        let n = peer.read(&mut request).await.unwrap();
+        let text = std::str::from_utf8(&request[..n]).unwrap().to_lowercase();
+        assert!(text.starts_with("get /iex http/1.1\r\n"));
+        assert!(text.contains("host: torghut-ws.bayn.svc.cluster.local:8098"));
+        assert!(
+            !text.contains("authorization") && !text.contains("apca") && !text.contains("secret")
+        );
     };
-    let (r, ()) = tokio::join!(dial, inspect);
-    assert!(r.is_err());
+    let (result, ()) = tokio::join!(dial, inspect);
+    assert!(result.is_err());
 }
 
 #[tokio::test]
@@ -336,11 +346,6 @@ async fn preflight_verifies_exact_roster_then_closes_without_recording() {
         };
         let (mut client, mut peer) = pair().await;
         let sender = async {
-            let sub = request(&mut peer).await;
-            assert_eq!(sub["action"], "subscribe");
-            for k in ["trades", "quotes", "statuses", "lulds"] {
-                assert_eq!(sub[k], json!(SYMBOLS));
-            }
             send(&mut peer, reply).await;
             assert!(matches!(
                 futures_util::StreamExt::next(&mut peer).await,
@@ -367,7 +372,7 @@ async fn preflight_verifies_exact_roster_then_closes_without_recording() {
             assert_eq!(snapshot["preflight"], "passed");
             assert_eq!(
                 snapshot["ack_counts"],
-                json!({"quotes":16,"trades":16,"statuses":16,"lulds":16,"corrections":16,"cancelErrors":16})
+                json!({"quotes":14,"trades":14,"statuses":14,"lulds":14,"corrections":14,"cancelErrors":14})
             );
         } else {
             assert_eq!(snapshot["preflight"], "failed");
@@ -398,7 +403,69 @@ fn occupied_preopen_stream_reserves_regular_hours_without_more_connections() {
         }
         assert_eq!(at, day.open + 60 * SECOND);
         if first == Fault::Provider(406) {
-            assert_eq!(minutes, [0, 1, 3, 7, 15, 31]);
+            assert_eq!(minutes, [0, 1, 3, 7, 90, 92]);
         }
     }
+}
+
+#[test]
+fn closed_probe_failure_can_recover_on_real_relay_ack() {
+    let mut s = Status::default();
+    s.begin_probe();
+    s.note_preflight(Err(Fault::Connect), 1);
+    assert_eq!(s.preflight_reason, Some("iex_relay_connect_failed"));
+    s.begin_probe();
+    s.acknowledged(&serde_json::to_vec(&ack()).unwrap(), 3)
+        .unwrap();
+    assert_eq!(s.preflight, "passed");
+    assert_eq!(s.preflight_ns, Some(3));
+    assert_eq!(s.preflight_reason, None);
+    assert_eq!(s.preflight_code, None);
+    assert_eq!(s.snapshot(3)["feed_ready"], false);
+    assert_eq!(s.snapshot(3)["transport"], "shared_iex");
+}
+
+fn limited_ack() -> Value {
+    json!([{
+        "T":"subscription", "quotes":["TSLA","GOOGL","META","AMZN","AAPL","MSFT","NVDA"],
+        "trades":["NVDA"],"statuses":[],"lulds":[],"corrections":["NVDA"],"cancelErrors":["NVDA"],
+        "bars":["AAPL","AMD","AMZN","AVGO","COHR","CRDO","GOOGL","INTC","IWM","LITE","META",
+                "MRVL","MSFT","MU","NFLX","NVDA","QQQ","SMH","SNDK","SPY","TSLA","WDC"]
+    }])
+}
+
+#[tokio::test]
+async fn restricted_preflight_and_capture_never_report_full_coverage() {
+    let at = 1_798_324_000_000_000_000;
+    let observer = Observer {
+        clock: || at,
+        view: Arc::new(Mutex::new(Status::default())),
+        directory: directory("restricted"),
+        recorder: None,
+    };
+    let (mut client, mut server) = pair().await;
+    observer.status().begin_probe();
+    send(&mut server, limited_ack()).await;
+    observer.probe(&mut client).await.unwrap();
+    let mut state = observer.status();
+    assert_eq!(state.snapshot(at)["preflight"], "primary_only");
+    assert_eq!(state.snapshot(at)["ack_counts"]["quotes"], 7);
+    assert!(!observer.directory.exists());
+    state.phase = "observing";
+    state.last_data = Some(at);
+    state.frames = 1;
+    let live = state.snapshot(at);
+    assert_eq!(live["diagnostic_capture_ready"], true);
+    assert_eq!(live["capture_ready"], false);
+    assert_eq!(live["subscribed"], false);
+    assert_eq!(
+        state.snapshot(at + 16 * SECOND)["diagnostic_capture_ready"],
+        false
+    );
+    state.reset_segment();
+    state
+        .acknowledged(&serde_json::to_vec(&ack()).unwrap(), at + 1)
+        .unwrap();
+    assert_eq!(state.snapshot(at + 1)["preflight"], "passed");
+    assert_eq!(state.snapshot(at + 1)["primary_only"], false);
 }

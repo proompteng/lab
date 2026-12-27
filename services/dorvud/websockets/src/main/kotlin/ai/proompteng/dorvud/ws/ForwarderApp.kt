@@ -150,11 +150,16 @@ internal fun providerMarketDataIdleRequiresReconnect(
   marketHolidays: Set<LocalDate>,
   equityFeed: EquityFeed?,
   idleTimeoutMs: Long,
+  sharedIex: Boolean = false,
 ): Boolean {
   if (subscribedAt == null || (marketType != AlpacaMarketType.CRYPTO && equityFeed != EquityFeed.Iex)) return false
   if (!marketDataFreshnessGateActive(marketSessionState(now, marketType, marketHolidays), equityFeed, now)) return false
   val lastProviderOrSubscriptionAt = maxOf(subscribedAt, lastProviderMarketDataAt ?: subscribedAt)
-  return now.toEpochMilli() - lastProviderOrSubscriptionAt.toEpochMilli() >= idleTimeoutMs
+  if (now.toEpochMilli() - lastProviderOrSubscriptionAt.toEpochMilli() < idleTimeoutMs) return false
+  if (!sharedIex || equityFeed != EquityFeed.Iex) return true
+  // An observer-only frame may precede the first primary event. Do not count closed hours as idle.
+  val since = now.minusMillis(idleTimeoutMs)
+  return marketDataFreshnessGateActive(marketSessionState(since, marketType, marketHolidays), equityFeed, since)
 }
 
 internal fun alpacaBarsBackfillUrl(config: ForwarderConfig): String =
@@ -778,7 +783,7 @@ class ForwarderApp(
             relay?.disconnected()
             return emptyList()
           }
-          if (authOk) relay?.offer(frame, elements)
+          if (authOk) relay?.offer(frame, elements, share?.pending == true)
           val messages: List<JsonElement> =
             if (elements is JsonArray) elements.toList() else listOf(elements)
           val decoded =
@@ -1195,6 +1200,7 @@ class ForwarderApp(
               marketHolidays = config.optionsMarketHolidays,
               equityFeed = feed.config.equityFeed,
               idleTimeoutMs = config.marketDataReadIdleTimeoutMs,
+              sharedIex = share != null,
             )
           ) {
             error("alpaca websocket feed=${feed.config.feed} received no provider market data for ${config.marketDataReadIdleTimeoutMs}ms")

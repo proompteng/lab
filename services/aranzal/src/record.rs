@@ -9,6 +9,7 @@ use std::{
     io::{self, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::mpsc,
 };
 
 const PREFIX: &str = "{\"frames\":";
@@ -27,6 +28,7 @@ pub struct Recorder {
     remaining: u64,
     frames: u64,
     durable: u64,
+    pending: Option<mpsc::Receiver<io::Result<u64>>>,
     failed: bool,
 }
 
@@ -41,24 +43,78 @@ impl Recorder {
         connection_id: u64,
         max_bytes: u64,
     ) -> io::Result<Self> {
+        Self::segment::<false>(
+            directory,
+            date,
+            close_hour,
+            symbols,
+            lot_sizes,
+            connection_id,
+            max_bytes,
+        )
+    }
+
+    /// Only accepts the diagnostic subset and cannot produce a replayable recording.
+    pub fn create_primary(
+        directory: &Path,
+        date: &str,
+        close_hour: u32,
+        symbols: &[String],
+        lot_sizes: &[Option<u32>],
+        connection_id: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
+        Self::segment::<true>(
+            directory,
+            date,
+            close_hour,
+            symbols,
+            lot_sizes,
+            connection_id,
+            max_bytes,
+        )
+    }
+
+    fn segment<const PRIMARY: bool>(
+        directory: &Path,
+        date: &str,
+        close_hour: u32,
+        symbols: &[String],
+        lot_sizes: &[Option<u32>],
+        connection_id: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
         let session = Session::new(date, close_hour)?;
-        if date.len() != 10
+        if (PRIMARY && symbols != crate::session::STREAM_SYMBOLS)
+            || date.len() != 10
             || !(10..=64).contains(&symbols.len())
             || symbols.len() != lot_sizes.len()
             || symbols.iter().any(|s| s.len() > 10)
         {
             return Err(io::Error::other("invalid capture metadata"));
         }
-        let source = Source::new(connection_id, session, symbols, lot_sizes);
-        let metadata = serde_json::json!({
-            "format": "aranzal-iex-1",
-            "feed": "iex",
-            "date": date,
-            "close_hour": close_hour,
-            "symbols": symbols,
-            "lot_sizes": lot_sizes,
-            "channels": ["quotes","trades","statuses","lulds","corrections","cancelErrors"]
-        })
+        let mut source = Source::new(connection_id, session, symbols, lot_sizes);
+        source.primary = PRIMARY;
+        let metadata = if PRIMARY {
+            serde_json::json!({
+                "format":"aranzal-iex-primary-1", "feed":"iex", "replayable":false,
+                "date":date,"close_hour":close_hour,"symbols": crate::iex_wire::PRIMARY_QUOTES,
+                "channels": {
+                    "quotes":crate::iex_wire::PRIMARY_QUOTES,
+                    "trades":["NVDA"],"corrections":["NVDA"],"cancelErrors":["NVDA"]
+                }
+            })
+        } else {
+            serde_json::json!({
+                "format": "aranzal-iex-1",
+                "feed": "iex",
+                "date": date,
+                "close_hour": close_hour,
+                "symbols": symbols,
+                "lot_sizes": lot_sizes,
+                "channels": ["quotes","trades","statuses","lulds","corrections","cancelErrors"]
+            })
+        }
         .to_string();
         // Padded decimal count can be replaced without moving any frame, including its LF.
         let header = format!("{PREFIX}{:20},{}\n", 0, &metadata[1..]);
@@ -76,7 +132,8 @@ impl Recorder {
                 remaining = budget(remaining, meta.len())?;
             }
         }
-        let final_path = directory.join(format!("{date}-{connection_id}.iex.jsonl"));
+        let suffix = if PRIMARY { "iex-primary" } else { "iex" };
+        let final_path = directory.join(format!("{date}-{connection_id}.{suffix}.jsonl"));
         let partial = final_path.with_extension("partial");
         if final_path.try_exists()? {
             return Err(io::Error::new(
@@ -101,6 +158,7 @@ impl Recorder {
             remaining,
             frames: 0,
             durable: 0,
+            pending: None,
             failed: false,
         })
     }
@@ -110,6 +168,7 @@ impl Recorder {
         self.begin()?;
         if self.frames.checked_add(1) != Some(frame.seq)
             || frame.source.connection != self.source.connection
+            || frame.source.primary != self.source.primary
             || (self.frames == 0 && *frame.source != self.source)
         {
             return Err(io::Error::other("IEX capture discontinuity"));
@@ -124,21 +183,66 @@ impl Recorder {
         if std::mem::replace(&mut self.failed, true) {
             return Err(io::Error::other("stopped IEX recorder"));
         }
+        self.settle(false)
+    }
+
+    fn settle(&mut self, wait: bool) -> io::Result<()> {
+        if let Some(done) = &self.pending {
+            let result = if wait {
+                done.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                done.try_recv()
+            };
+            match result {
+                Ok(durable) => self.durable = durable?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(_) => return Err(io::Error::other("IEX checkpoint stopped")),
+            }
+            self.pending = None;
+        }
         Ok(())
     }
 
-    /// Sync body first. The header count names the last fully checkpointed prefix.
+    pub fn dirty(&self) -> bool {
+        self.frames != self.durable
+    }
+
+    /// Freeze the prefix. The appender retains the cursor, quota and frame sequence.
+    /// The task signals completion. Its result remains here even if the service is cancelled.
+    pub fn start_checkpoint(&mut self) -> io::Result<tokio::task::JoinHandle<()>> {
+        self.begin()?;
+        if self.pending.is_some() {
+            return Err(io::Error::other("overlapping IEX checkpoints"));
+        }
+        let pool = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        self.out.flush()?;
+        let file = self.out.get_ref().try_clone()?;
+        let frames = self.frames;
+        // A one-slot result survives cancellation of the task handle. Finalization
+        // can drain it synchronously without running the socket event loop.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let task = pool.spawn_blocking(move || {
+            let _ = tx.send(sync_prefix(&file, frames));
+        });
+        self.pending = Some(rx);
+        self.failed = false;
+        Ok(task)
+    }
+
+    pub fn complete_checkpoint(&mut self) -> io::Result<()> {
+        self.begin()?;
+        self.settle(true)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// A synchronous checkpoint or shutdown first drains any outstanding prefix.
     pub fn checkpoint(&mut self) -> io::Result<()> {
         self.begin()?;
-        if self.frames != self.durable {
+        self.settle(true)?;
+        if self.dirty() {
             self.out.flush()?;
-            let file = self.out.get_ref();
-            file.sync_data()?;
-            let mut count = [0; 20];
-            write!(&mut count[..], "{:20}", self.frames)?;
-            file.write_all_at(&count, PREFIX.len() as u64)?;
-            file.sync_data()?;
-            self.durable = self.frames;
+            self.durable = sync_prefix(self.out.get_ref(), self.frames)?;
         }
         self.failed = false;
         Ok(())
@@ -154,14 +258,32 @@ impl Recorder {
         self.directory.sync_all()?;
         fs::remove_file(&self.partial)?;
         self.directory.sync_all()?;
-        Ok(self.final_path)
+        Ok(std::mem::take(&mut self.final_path))
     }
 }
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        // Wait for outstanding I/O before releasing the single-writer directory lock.
+        let _ = self.settle(true);
+    }
+}
+
+fn sync_prefix(file: &File, frames: u64) -> io::Result<u64> {
+    // Newer body bytes can also reach disk. Only name the already flushed prefix.
+    file.sync_data()?;
+    let mut count = [0; 20];
+    write!(&mut count[..], "{frames:20}")?;
+    file.write_all_at(&count, PREFIX.len() as u64)?;
+    file.sync_data()?;
+    Ok(frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        iex_wire::{IEX_URL, IexWire},
+        iex_wire::{IEX_RELAY_URL, IexWire},
         session::SYMBOLS,
     };
     use serde_json::{Value, json};
@@ -210,7 +332,7 @@ mod tests {
     fn ready(id: u64) -> IexWire {
         let names = SYMBOLS.map(String::from);
         let mut w = IexWire::new(
-            IEX_URL,
+            IEX_RELAY_URL,
             id,
             Session::new(DATE, 16).unwrap(),
             &names,
@@ -328,5 +450,132 @@ mod tests {
         fs::write(&path, b"existing").unwrap();
         assert!(out.finish().is_err());
         assert_eq!(fs::read(&path).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn deferred_count_never_advertises_concurrent_appends_and_finish_drains() {
+        let dir = Temp::new();
+        let mut out = dir.writer(1, 1 << 20).unwrap();
+        let mut wire = ready(1);
+        append(&mut out, &mut wire, 1).unwrap();
+        let ready = out.start_checkpoint().unwrap();
+        // Spill many more buffers while the worker owns only the first count.
+        for _ in 1..512 {
+            append(&mut out, &mut wire, 1).unwrap();
+        }
+        ready.await.unwrap();
+        out.complete_checkpoint().unwrap();
+        let partial = fs::read_to_string(&out.partial).unwrap();
+        assert!(partial.starts_with(&format!("{PREFIX}{:20},", 1)));
+        assert!(partial.lines().count() > 2);
+        // Session cancellation can drop the notification before the worker completes.
+        drop(out.start_checkpoint().unwrap());
+        append(&mut out, &mut wire, 1).unwrap();
+        let body = fs::read_to_string(out.finish().unwrap()).unwrap();
+        assert!(body.starts_with(&format!("{PREFIX}{:20},", 513)));
+        assert_eq!(body.lines().count(), 514);
+        for (n, line) in body.lines().skip(1).enumerate() {
+            let value: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value["seq"], n + 1);
+            assert_eq!(value["received_ns"], T);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_deferred_count_write_poisoning_survives_notification_loss() {
+        for cancel in [false, true] {
+            let dir = Temp::new();
+            let mut out = dir.writer(1, 1 << 20).unwrap();
+            let mut wire = ready(1);
+            append(&mut out, &mut wire, 1).unwrap();
+            out.out.flush().unwrap();
+            // A read-only descriptor cannot publish the count.
+            out.out = BufWriter::new(File::open(&out.partial).unwrap());
+            let (partial, published) = (out.partial.clone(), out.final_path.clone());
+            let done = out.start_checkpoint().unwrap();
+            if cancel {
+                drop(done);
+            } else {
+                done.await.unwrap();
+                assert!(out.complete_checkpoint().is_err());
+                assert!(append(&mut out, &mut wire, 1).is_err());
+            }
+            assert!(out.finish().is_err());
+            assert!(!published.exists());
+            assert!(
+                fs::read_to_string(partial)
+                    .unwrap()
+                    .starts_with(&format!("{PREFIX}{:20},", 0))
+            );
+        }
+    }
+    #[test]
+    fn primary_is_not_replayable_and_cannot_cross_a_recorder_boundary() {
+        use crate::iex_wire::PRIMARY_FIXTURE;
+        use sha2::{Digest, Sha256};
+        let names = crate::session::STREAM_SYMBOLS.map(String::from);
+        let lots = [None; crate::session::STREAM_SYMBOLS.len()];
+        let quote = std::str::from_utf8(DATA)
+            .unwrap()
+            .replace("SPY", "AAPL")
+            .replace(r#""B""#, r#""C""#);
+        let wire = |primary: bool| {
+            let mut w = IexWire::new(
+                IEX_RELAY_URL,
+                1,
+                Session::new(DATE, 16).unwrap(),
+                &names,
+                &lots,
+            )
+            .unwrap();
+            if primary {
+                w.primary_ack(1, T, PRIMARY_FIXTURE).unwrap();
+            } else {
+                let full = json!([{"T":"subscription","quotes":names,"trades":names,"statuses":names,"lulds":names,"corrections":names,"cancelErrors":names}]);
+                assert!(w.push(1, T, full.to_string().as_bytes()).unwrap().is_none());
+            }
+            w
+        };
+        let dir = Temp::new();
+        let mut out =
+            Recorder::create_primary(&dir.0, DATE, 16, &names, &lots, 1, 1 << 20).unwrap();
+        let mut diag = wire(true);
+        out.append(&diag.push(1, T, quote.as_bytes()).unwrap().unwrap())
+            .unwrap();
+        let path = out.finish().unwrap();
+        assert_eq!(path, dir.0.join(format!("{DATE}-1.iex-primary.jsonl")));
+        let data = fs::read(path).unwrap();
+        let head: Value =
+            serde_json::from_slice(data.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(head["format"], "aranzal-iex-primary-1");
+        assert_eq!(head["replayable"], false);
+        assert_eq!(head["channels"]["trades"], json!(["NVDA"]));
+        assert_eq!(
+            head["channels"]["quotes"],
+            json!(crate::iex_wire::PRIMARY_QUOTES)
+        );
+        let hash = format!("{:x}", Sha256::digest(&data));
+        assert!(crate::iex::Capture::new(data.as_slice(), &hash).is_err());
+        for primary in [true, false] {
+            for late in [false, true] {
+                let dir = Temp::new();
+                let create = if primary {
+                    Recorder::create_primary
+                } else {
+                    Recorder::create
+                };
+                let mut out = create(&dir.0, DATE, 16, &names, &lots, 1, 1 << 20).unwrap();
+                let mut wrong = wire(!primary);
+                if late {
+                    let mut right = wire(primary);
+                    out.append(&right.push(1, T, quote.as_bytes()).unwrap().unwrap())
+                        .unwrap();
+                    assert!(wrong.push(1, T, quote.as_bytes()).unwrap().is_some());
+                }
+                let bad = wrong.push(1, T, quote.as_bytes()).unwrap().unwrap();
+                assert!(out.append(&bad).is_err());
+                assert!(out.finish().is_err());
+            }
+        }
     }
 }

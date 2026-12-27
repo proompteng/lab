@@ -10,13 +10,17 @@ internal class IexSharing(
 ) {
   private val plan = primary.mapValues { it.value.toSet() }
   private var requested = false
-  private var pending = false
+  var pending = false
+    private set
 
   fun afterPrimaryAck(): Map<String, List<String>>? {
     if (requested) return null
     requested = true
     val names = IexRelay.symbols
     if ((names + plan.values.flatten()).size > 30) return null
+    val quotes = names + plan["quotes"].orEmpty()
+    val trades = names + plan["trades"].orEmpty()
+    if (quotes.size + trades.size > 30) return null
     pending = true
     return listOf("trades", "quotes", "statuses", "lulds")
       .associateWith { (names - plan[it].orEmpty()).toList() }

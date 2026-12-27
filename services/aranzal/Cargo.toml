@@ -6,6 +6,8 @@ rust-version = "1.90"
 publish = false
 
 [dependencies]
+flate2 = "1"
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

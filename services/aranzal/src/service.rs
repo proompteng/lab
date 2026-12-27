@@ -1,5 +1,6 @@
 //! Receive-only IEX observer. Each connection starts cold and owns one segment.
 //! A signal is a research observation. This binary has no order transport.
+pub mod history;
 mod http;
 mod socket;
 #[cfg(test)]
@@ -8,13 +9,14 @@ mod tests;
 use aranzal::{
     Kind, SECOND,
     iex::FrameEngine,
-    iex_wire::{IEX_URL, IexWire, WireError, subscribed, subscription},
+    iex_wire::{IEX_RELAY_URL, IexWire, WireError, primary_only, subscribed},
     model::{Arm, Gate},
     record::Recorder,
-    session::{SYMBOLS, Session, regular},
+    session::{STREAM_SYMBOLS, Session, regular},
 };
 use chrono::{DateTime, NaiveDate, Timelike};
 use chrono_tz::America::New_York;
+#[cfg(test)]
 use futures_util::SinkExt;
 use serde_json::{Value, json};
 use std::{
@@ -34,9 +36,11 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const CAPTURE_BYTES: u64 = 52 << 30;
-const LOTS: [Option<u32>; SYMBOLS.len()] = [None; SYMBOLS.len()];
+const LOTS: [Option<u32>; STREAM_SYMBOLS.len()] = [None; STREAM_SYMBOLS.len()];
 const MAX_ATTEMPTS: u8 = 6;
-const START_EARLY: u64 = 30 * 60 * SECOND;
+// Join just before 08:00 Eastern to record premarket status changes if
+// Alpaca forwards them. No grant is inferred just because the feed is quiet.
+const START_EARLY: u64 = 91 * 60 * SECOND;
 const IDLE: Duration = Duration::from_nanos(aranzal::session::MAX_IDLE_NS);
 
 fn now_ns() -> u64 {
@@ -55,6 +59,13 @@ struct Credentials {
 }
 
 impl Credentials {
+    fn from_env() -> Result<Option<Self>, &'static str> {
+        Self::load(
+            env::var_os("APCA_API_KEY_ID"),
+            env::var_os("APCA_API_SECRET_KEY"),
+        )
+    }
+
     fn load(key: Option<OsString>, secret: Option<OsString>) -> Result<Option<Self>, &'static str> {
         let (key, secret) = match (key, secret) {
             (None, None) => return Ok(None),
@@ -81,7 +92,6 @@ impl Credentials {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Connect,
-    AuthTimeout,
     SubscriptionTimeout,
     Disconnected,
     Idle,
@@ -97,8 +107,7 @@ enum Fault {
 impl Fault {
     fn name(self) -> &'static str {
         match self {
-            Self::Connect => "iex_connect_failed",
-            Self::AuthTimeout => "auth_timeout",
+            Self::Connect => "iex_relay_connect_failed",
             Self::SubscriptionTimeout => "subscription_timeout",
             Self::Disconnected => "disconnected",
             Self::Idle => "no_data_timeout",
@@ -122,7 +131,6 @@ impl Fault {
         matches!(
             self,
             Self::Connect
-                | Self::AuthTimeout
                 | Self::Disconnected
                 | Self::Idle
                 | Self::SubscriptionTimeout
@@ -160,6 +168,7 @@ struct Status {
     preflight_reason: Option<&'static str>,
     preflight_code: Option<u16>,
     ack_counts: Value,
+    primary_only: bool,
     ack_ns: Option<u64>,
     day: String,
     session: Option<Session>,
@@ -177,6 +186,14 @@ impl Status {
     fn ready(&self) -> bool {
         self.configured && self.phase != "blocked"
     }
+    fn begin_probe(&mut self) {
+        self.phase = "preflight";
+        self.preflight = "pending";
+        self.preflight_ns = None;
+        self.preflight_reason = None;
+        self.preflight_code = None;
+    }
+
     fn note_preflight(&mut self, result: Result<(), Fault>, now: u64) {
         if self.preflight != "pending" {
             return;
@@ -205,9 +222,17 @@ impl Status {
             let entries = ack[field].as_array().ok_or(Fault::Subscription)?;
             counts.insert(field.to_string(), Value::from(entries.len()));
         }
+        self.primary_only = primary_only(raw);
         self.ack_counts = Value::Object(counts);
         self.ack_ns = Some(now);
-        self.note_preflight(Ok(()), now);
+        self.preflight_ns = Some(now);
+        self.preflight_code = None;
+        self.preflight = if self.primary_only {
+            "primary_only"
+        } else {
+            "passed"
+        };
+        self.preflight_reason = self.primary_only.then_some("limited_coverage");
         Ok(())
     }
     fn reset_segment(&mut self) {
@@ -219,13 +244,14 @@ impl Status {
         self.stats = Value::Null;
     }
     fn snapshot(&self, now: u64) -> Value {
-        let live = self.phase == "observing";
+        let live = self.phase == "observing" && !self.primary_only;
         let recent = |at: Option<u64>| {
-            live && at
-                .and_then(|ts| now.checked_sub(ts))
-                .is_some_and(|age| age <= 15 * SECOND)
+            self.phase == "observing"
+                && at
+                    .and_then(|ts| now.checked_sub(ts))
+                    .is_some_and(|age| age <= 15 * SECOND)
         };
-        let feed_ready = recent(self.last_data);
+        let feed_ready = live && recent(self.last_data);
         let stats = &self.stats;
         let spy_confirmed = live && stats["spy_trading_confirmed"] == true;
         let confirmed = if live {
@@ -238,8 +264,9 @@ impl Status {
             "revision":option_env!("LAB_GIT_SHA").unwrap_or("unknown"),
             "ready":self.ready(), "phase":self.phase, "reason":self.reason,
             "credentials_configured":self.configured, "feed":"iex","coverage":"single_venue",
-            "authenticated":matches!(self.phase,"subscribing"|"subscribed"|"observing"),
-            "subscribed":matches!(self.phase,"subscribed"|"observing"),
+            "transport":"shared_iex", "authenticated":false, "relay_connected":matches!(self.phase,"subscribing"|"subscribed"|"observing"),
+            "subscribed":!self.primary_only && matches!(self.phase,"subscribed"|"observing"),
+            "primary_only":self.primary_only,
             "feed_ready":feed_ready, "capture_ready":feed_ready && self.frames>0,
             "spy_trading_confirmed":spy_confirmed, "trading_confirmed":confirmed,
             "warm":feed_ready && recent(self.last_quote) && recent(self.last_observation) && spy_confirmed && confirmed>=10,
@@ -248,13 +275,15 @@ impl Status {
             "session_date":self.day, "session_open_ns":self.session.map(|s|s.open),
             "session_close_ns":self.session.map(|s|s.close),
             "connection_ns":self.connection, "late_start":self.connection.zip(self.session).is_some_and(|(t,s)|t>=s.open),
-            "symbols":SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
+            "symbols":STREAM_SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
             "last_frame_ns":self.last_data, "last_quote_ns":self.last_quote,
             "last_observation_ns":self.last_observation, "capture_limit_bytes":CAPTURE_BYTES,
             "sealed_segments":self.sealed, "partial_segments":self.partial,
             "messages":stats["messages"].as_u64().unwrap_or(0), "observed":stats["observed"].as_u64().unwrap_or(0),
             "eligible":stats["eligible"].as_u64().unwrap_or(0),
         });
+        status["diagnostic_capture_ready"] =
+            (self.primary_only && self.frames > 0 && recent(self.last_data)).into();
         status["preflight"] = self.preflight.into();
         status["preflight_ns"] = self.preflight_ns.into();
         status["preflight_reason"] = self.preflight_reason.into();
@@ -263,6 +292,16 @@ impl Status {
         status["ack_ns"] = self.ack_ns.into();
         status
     }
+}
+
+// Status must describe only the durable prefix, even while appends continue.
+struct Checkpoint {
+    task: tokio::task::JoinHandle<()>,
+    stats: Value,
+    frames: u64,
+    last_data: Option<u64>,
+    last_quote: Option<u64>,
+    last_observation: Option<u64>,
 }
 
 struct Observer<C> {
@@ -285,7 +324,7 @@ impl<C: Fn() -> u64> Observer<C> {
     }
 
     // A failure never publishes the affected file. A new segment must receive
-    // fresh authentication, subscription, trading status, quotes and history.
+    // fresh upstream subscription, trading status, quotes and history.
     fn interrupt(&mut self, reason: Fault) -> Fault {
         if let Some(mut record) = self.recorder.take() {
             self.status().partial += 1;
@@ -298,7 +337,7 @@ impl<C: Fn() -> u64> Observer<C> {
         reason
     }
 
-    async fn monitor(&mut self, credentials: Credentials) -> Result<(), Fault> {
+    async fn monitor(&mut self) -> Result<(), Fault> {
         let mut previous = 0;
         loop {
             let now = (self.clock)();
@@ -319,9 +358,9 @@ impl<C: Fn() -> u64> Observer<C> {
                 }
             }
             let current = session.filter(|s| in_window(*s, now));
-            if current.is_none() && self.status().preflight == "pending" {
-                self.status().phase = "preflight";
-                let result = match socket::connect(&credentials).await {
+            if current.is_none() && !matches!(self.status().preflight, "passed" | "primary_only") {
+                self.status().begin_probe();
+                let result = match socket::connect().await {
                     Ok(mut ws) => self.probe(&mut ws).await,
                     Err(e) => Err(e),
                 };
@@ -331,10 +370,15 @@ impl<C: Fn() -> u64> Observer<C> {
                 {
                     return Err(fault);
                 }
-                // A probe just before the window must not race an occupied stream.
-                if result == Err(Fault::Provider(406)) {
+                // The reader and its relay may be promoted in either order. This
+                // private probe never takes an extra Alpaca connection.
+                if result.is_err() {
                     self.status().phase = "market_closed";
-                    sleep(Duration::from_secs(60)).await;
+                    let next = (self.clock)();
+                    let delay = session
+                        .filter(|s| next < s.close)
+                        .map_or(60 * SECOND, |s| (s.open - START_EARLY).saturating_sub(next));
+                    sleep(Duration::from_nanos(delay.min(60 * SECOND))).await;
                 }
                 // The session may have opened during the probe. Never run two
                 // connections at once or consume a scheduled attempt here.
@@ -365,7 +409,7 @@ impl<C: Fn() -> u64> Observer<C> {
                 view.reset_segment();
                 view.attempts
             };
-            let result = self.connect(&credentials, date, session).await;
+            let result = self.connect(date, session).await;
             if let Err(fault) = result {
                 self.status().note_preflight(Err(fault), (self.clock)());
             }
@@ -385,18 +429,18 @@ impl<C: Fn() -> u64> Observer<C> {
         }
     }
 
-    // Closed-market startup validates the real subscription but creates
+    // Closed-market startup checks the real shared subscription but creates
     // neither a trading session nor a recorder and never reads a data batch.
     async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         ws: &mut WebSocketStream<S>,
     ) -> Result<(), Fault> {
-        let names = SYMBOLS.map(String::from);
+        let names = STREAM_SYMBOLS.map(String::from);
         let result = async {
-            let response = subscribe(ws, subscription(&names)).await?;
+            let response = subscription_ack(ws).await?;
             let at = (self.clock)();
             let raw = response.into_data();
-            if !subscribed(&raw, &names) {
+            if !subscribed(&raw, &names) && !primary_only(&raw) {
                 return Err(socket::reported(&raw, Fault::Subscription));
             }
             self.status().acknowledged(&raw, at)
@@ -406,13 +450,8 @@ impl<C: Fn() -> u64> Observer<C> {
         result
     }
 
-    async fn connect(
-        &mut self,
-        credentials: &Credentials,
-        date: NaiveDate,
-        session: Session,
-    ) -> Result<(), Fault> {
-        let mut ws = socket::connect(credentials).await?;
+    async fn connect(&mut self, date: NaiveDate, session: Session) -> Result<(), Fault> {
+        let mut ws = socket::connect().await?;
         let connection = (self.clock)();
         if connection >= session.close {
             return Ok(());
@@ -425,8 +464,8 @@ impl<C: Fn() -> u64> Observer<C> {
             s.phase = "subscribing";
             s.connection = Some(connection);
         }
-        let symbols = SYMBOLS.map(String::from);
-        let mut wire = IexWire::new(IEX_URL, connection, session, &symbols, &LOTS)?;
+        let symbols = STREAM_SYMBOLS.map(String::from);
+        let mut wire = IexWire::new(IEX_RELAY_URL, connection, session, &symbols, &LOTS)?;
         let result = self
             .stream(&mut ws, &mut wire, connection, date, session, &symbols)
             .await;
@@ -443,7 +482,7 @@ impl<C: Fn() -> u64> Observer<C> {
         session: Session,
         symbols: &[String],
     ) -> Result<(), Fault> {
-        let raw = subscribe(ws, wire.subscribe()).await?;
+        let raw = subscription_ack(ws).await?;
         let ack = (self.clock)();
         if ack < connection {
             return Err(Fault::Clock);
@@ -452,7 +491,10 @@ impl<C: Fn() -> u64> Observer<C> {
             return Ok(());
         }
         let bytes = raw.into_data();
-        if wire
+        let diagnostic = primary_only(&bytes);
+        if diagnostic {
+            wire.primary_ack(connection, ack, &bytes)?;
+        } else if wire
             .push(connection, ack, &bytes)
             .map_err(|e| socket::reported(&bytes, e.into()))?
             .is_some()
@@ -461,9 +503,17 @@ impl<C: Fn() -> u64> Observer<C> {
         }
         self.status().acknowledged(&bytes, ack)?;
         self.status().phase = "subscribed";
-        let gate = Gate::load("rules", &[], session, 120).map_err(|_| Fault::Engine)?;
-        let mut engine = FrameEngine::new(session, symbols.len(), gate, Arm::Union)
-            .map_err(|_| Fault::Engine)?;
+        // Partial coverage is an isolated recorder. It never constructs a decision engine.
+        let mut engine = if diagnostic {
+            None
+        } else {
+            let gate = Gate::load("rules", &[], session, 120).map_err(|_| Fault::Engine)?;
+            Some(
+                FrameEngine::new(session, symbols.len(), gate, Arm::Union)
+                    .map_err(|_| Fault::Engine)?,
+            )
+        };
+        let mut messages = 0_u64;
         let mut watchdog = interval(Duration::from_secs(1));
         watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last = Instant::now();
@@ -471,11 +521,33 @@ impl<C: Fn() -> u64> Observer<C> {
         let mut last_data = None;
         let mut last_quote = None;
         let mut last_observation = None;
+        let mut pending = None::<Checkpoint>;
+        let mut paused = false;
         loop {
             let received = tokio::select! {
                 biased;
+                result = async {
+                    match &mut pending {
+                        Some(cp) => (&mut cp.task).await,
+                        None => future::pending().await,
+                    }
+                } => {
+                    result.map_err(|_| Fault::Storage)?;
+                    self.recorder.as_mut().ok_or(Fault::Storage)?
+                        .complete_checkpoint().map_err(Fault::storage)?;
+                    let cp = pending.take().ok_or(Fault::Storage)?;
+                    paused = false;
+                    let mut state = self.status();
+                    state.stats = cp.stats;
+                    state.frames = cp.frames;
+                    state.last_data = cp.last_data;
+                    state.last_quote = cp.last_quote;
+                    state.last_observation = cp.last_observation;
+                    state.phase = "observing";
+                    continue;
+                }
                 _=watchdog.tick()=>None,
-                frame=socket::receive(ws)=>Some(frame),
+                frame=socket::receive(ws), if !paused =>Some(frame),
             };
             // Stamp the completed message before decoding, file work or scoring.
             let at = (self.clock)();
@@ -493,15 +565,22 @@ impl<C: Fn() -> u64> Observer<C> {
                 return Err(Fault::Idle);
             }
             let Some(received) = received else {
-                if let Some(record) = self.recorder.as_mut() {
-                    record.checkpoint().map_err(Fault::storage)?;
-                    let mut state = self.status();
-                    state.stats = engine.stats();
-                    state.frames = frames;
-                    state.last_data = last_data;
-                    state.last_quote = last_quote;
-                    state.last_observation = last_observation;
-                    state.phase = "observing";
+                if pending.is_some() {
+                    // Slow storage gets at most one interval of additional appends.
+                    paused = true;
+                } else if let Some(record) = self.recorder.as_mut()
+                    && record.dirty()
+                {
+                    pending = Some(Checkpoint {
+                        task: record.start_checkpoint().map_err(Fault::storage)?,
+                        stats: engine
+                            .as_ref()
+                            .map_or_else(|| json!({"messages":messages}), |e| e.stats()),
+                        frames,
+                        last_data,
+                        last_quote,
+                        last_observation,
+                    });
                 }
                 continue;
             };
@@ -514,8 +593,13 @@ impl<C: Fn() -> u64> Observer<C> {
                 let hour = DateTime::from_timestamp_nanos(session.close as i64)
                     .with_timezone(&New_York)
                     .hour();
+                let create = if diagnostic {
+                    Recorder::create_primary
+                } else {
+                    Recorder::create
+                };
                 self.recorder = Some(
-                    Recorder::create(
+                    create(
                         &self.directory,
                         &date.to_string(),
                         hour,
@@ -532,12 +616,16 @@ impl<C: Fn() -> u64> Observer<C> {
                 .ok_or(Fault::Storage)?
                 .append(&frame)
                 .map_err(Fault::storage)?;
-            let observed = engine.observed();
-            engine
-                .push(frame.seq, at, frame.events)
-                .map_err(|_| Fault::Engine)?;
-            if engine.observed() > observed {
-                last_observation = Some(at);
+            if let Some(engine) = &mut engine {
+                let observed = engine.observed();
+                engine
+                    .push(frame.seq, at, frame.events)
+                    .map_err(|_| Fault::Engine)?;
+                if engine.observed() > observed {
+                    last_observation = Some(at);
+                }
+            } else {
+                messages += frame.events.len() as u64;
             }
             last = Instant::now();
             frames = frame.seq;
@@ -556,19 +644,12 @@ impl<C: Fn() -> u64> Observer<C> {
     }
 }
 
-async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+async fn subscription_ack<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
-    payload: Vec<u8>,
 ) -> Result<Message, Fault> {
-    timeout(Duration::from_secs(10), async {
-        let text = String::from_utf8(payload).map_err(|_| Fault::Protocol)?;
-        ws.send(Message::Text(text.into()))
-            .await
-            .map_err(|_| Fault::Disconnected)?;
-        socket::receive(ws).await
-    })
-    .await
-    .map_err(|_| Fault::SubscriptionTimeout)?
+    timeout(Duration::from_secs(10), socket::receive(ws))
+        .await
+        .map_err(|_| Fault::SubscriptionTimeout)?
 }
 
 // An occupied stream is never displaced. Reserve the last connection for
@@ -580,9 +661,16 @@ fn retry_delay(fault: Fault, attempt: u8, session: Session, now: u64) -> Duratio
         30
     };
     let backoff = Duration::from_secs(base << (attempt - 1));
-    if attempt == MAX_ATTEMPTS - 1 {
-        let reserve = (session.open + 60 * SECOND).saturating_sub(now);
-        return backoff.max(Duration::from_nanos(reserve));
+    if attempt >= MAX_ATTEMPTS - 2 {
+        let next = if attempt == MAX_ATTEMPTS - 2 {
+            session.open - 60 * SECOND
+        } else {
+            session.open + 60 * SECOND
+        };
+        let reserve = next.saturating_sub(now);
+        if now < session.open {
+            return Duration::from_nanos(reserve.max(SECOND));
+        }
     }
     backoff
 }
@@ -609,19 +697,20 @@ async fn run(
             status.configured = true;
             status.phase = "starting";
             status.preflight = "pending";
-            Some(keys)
+            drop(keys);
+            true
         }
         Ok(None) => {
             status.phase = "unconfigured";
             status.preflight = "unconfigured";
             status.reason = Some("missing_paper_credentials");
-            None
+            false
         }
         Err(reason) => {
             status.phase = "blocked";
             status.preflight = "unconfigured";
             status.reason = Some(reason);
-            None
+            false
         }
     };
     let view = Arc::new(Mutex::new(status));
@@ -635,7 +724,7 @@ async fn run(
         _=stop=>Ok(()),
         r=http::listen(listener,view)=>r,
         _=async {
-            if let Some(keys)=active && let Err(fault)=observer.monitor(keys).await {
+            if active && let Err(fault)=observer.monitor().await {
                 let mut s=observer.status();
                 s.phase="blocked";
                 s.reason=Some(fault.name());
@@ -659,13 +748,8 @@ pub fn serve() -> io::Result<()> {
             let stop = async move {
                 tokio::select! { _=terminate.recv()=>{}, _=interrupt.recv()=>{} }
             };
-            let keys = Credentials::load(
-                env::var_os("APCA_API_KEY_ID"),
-                env::var_os("APCA_API_SECRET_KEY"),
-            );
-            let state =
-                env::var_os("ARANZAL_STATE_DIR").unwrap_or_else(|| "/var/lib/aranzal".into());
+            let keys = Credentials::from_env();
             let listener = TcpListener::bind(("0.0.0.0", 8080)).await?;
-            run(listener, keys, PathBuf::from(state), stop).await
+            run(listener, keys, super::state_dir(), stop).await
         })
 }
