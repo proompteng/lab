@@ -1,11 +1,11 @@
-//! One authenticated Alpaca IEX connection. The caller verifies TLS, supplies
-//! the final URL and fresh connection identity, and timestamps each complete
-//! decompressed message before parsing. A dropped frame ends the segment.
+//! One segment of the private IEX relay. Check the actual upstream
+//! subscription before accepting its ordered, roster-filtered deliveries.
+//! A gap or disconnect invalidates the segment.
 use crate::{Event, SECOND, alpaca::Decoder, session::Session};
 use serde::Deserialize;
 use std::{fmt, io::Write};
 
-pub const IEX_URL: &str = "wss://stream.data.alpaca.markets/v2/iex";
+pub const IEX_RELAY_URL: &str = "ws://torghut-ws.bayn.svc.cluster.local:8098/iex";
 const MAX_LINE: usize = 2 << 20;
 const FIXED: usize = b"{\"seq\":,\"received_ns\":,\"frame\":}\n".len();
 
@@ -38,7 +38,7 @@ struct Ack<'a> {
     corrections: Vec<&'a str>,
     cancel_errors: Vec<&'a str>,
     #[serde(default, rename = "bars")]
-    _bars: [(); 0],
+    bars: Vec<&'a str>,
     #[serde(default, rename = "dailyBars")]
     _daily: [(); 0],
     #[serde(default, rename = "updatedBars")]
@@ -46,20 +46,8 @@ struct Ack<'a> {
     #[serde(default, rename = "imbalances")]
     _imbalances: [(); 0],
 }
-/// Encode a market-data request for a validated roster, including a controls-only preflight.
-pub fn subscription(names: &[String]) -> Vec<u8> {
-    serde_json::json!({
-        "action": "subscribe",
-        "quotes": names,
-        "trades": names,
-        "statuses": names,
-        "lulds": names,
-    })
-    .to_string()
-    .into_bytes()
-}
-
-/// Match a complete subscription ACK without manufacturing an exchange session.
+/// Accept the primary IEX bar coverage while requiring the full observer
+/// roster on each of its six channels. No wildcard, duplicate or over-limit ACK.
 pub fn subscribed(bytes: &[u8], symbols: &[String]) -> bool {
     if bytes.len() > MAX_LINE || !(10..=64).contains(&symbols.len()) || symbols[0] != "SPY" {
         return false;
@@ -79,25 +67,38 @@ pub fn subscribed(bytes: &[u8], symbols: &[String]) -> bool {
     };
     let mut expected: Vec<_> = symbols.iter().map(String::as_str).collect();
     expected.sort_unstable();
-    a.tag == "subscription"
-        && !expected.contains(&"*")
-        && expected.windows(2).all(|w| w[0] != w[1])
-        && [
-            a.quotes,
-            a.trades,
-            a.statuses,
-            a.lulds,
-            a.corrections,
-            a.cancel_errors,
-        ]
-        .into_iter()
-        .all(|mut names| {
-            if names.len() != expected.len() {
-                return false;
-            }
-            names.sort_unstable();
-            names == expected
-        })
+    let channels = [
+        a.quotes,
+        a.trades,
+        a.statuses,
+        a.lulds,
+        a.corrections,
+        a.cancel_errors,
+    ];
+    let mut union = std::collections::BTreeSet::new();
+    if a.tag != "subscription"
+        || expected.contains(&"*")
+        || expected.windows(2).any(|w| w[0] == w[1])
+    {
+        return false;
+    }
+    for names in channels.iter().chain(std::iter::once(&a.bars)) {
+        let unique: std::collections::BTreeSet<_> = names.iter().copied().collect();
+        if unique.len() != names.len()
+            || names.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 16
+                    || !s.bytes().all(|c| c.is_ascii_uppercase() || c == b'.')
+            })
+        {
+            return false;
+        }
+        union.extend(unique);
+    }
+    union.len() <= 30
+        && channels
+            .iter()
+            .all(|v| expected.iter().all(|s| v.contains(s)))
 }
 
 enum Phase {
@@ -143,7 +144,7 @@ impl IexWire {
         symbols: &[String],
         lot_sizes: &[Option<u32>],
     ) -> Result<Self, WireError> {
-        if endpoint != IEX_URL {
+        if endpoint != IEX_RELAY_URL {
             return Err(WireError::Source);
         }
         if !(10..=64).contains(&symbols.len()) {
@@ -165,10 +166,6 @@ impl IexWire {
             last: 0,
             seq: 0,
         })
-    }
-    /// The trade subscription includes corrections and cancelErrors. Verify both in the response.
-    pub fn subscribe(&self) -> Vec<u8> {
-        subscription(&self.source.symbols)
     }
     /// Call on any gap, disconnect, overflow or change in connection or session.
     pub fn disconnect(&mut self) {
@@ -272,7 +269,7 @@ impl Frame<'_> {
 mod tests {
     use crate::{
         Kind, SECOND,
-        iex_wire::{IEX_URL, IexWire, WireError},
+        iex_wire::{IEX_RELAY_URL, IexWire, WireError},
         session::Session,
     };
     use serde_json::{Value, json};
@@ -308,7 +305,7 @@ mod tests {
         json!([{"T":"subscription","quotes":names(),"trades":list,"statuses":names(),"lulds":names(),"corrections":names(),"cancelErrors":names(),"bars":[],"dailyBars":[],"updatedBars":[]}])
     }
     fn ready() -> IexWire {
-        let mut s = build(IEX_URL, &names()).unwrap();
+        let mut s = build(IEX_RELAY_URL, &names()).unwrap();
         assert!(
             s.push(ID, OPEN, ack().to_string().as_bytes())
                 .unwrap()
@@ -336,32 +333,46 @@ mod tests {
         }
         let mut n = names();
         n.swap(0, 1);
-        assert_eq!(build(IEX_URL, &n).err(), Some(WireError::Roster));
+        assert_eq!(build(IEX_RELAY_URL, &n).err(), Some(WireError::Roster));
         n.swap(0, 1);
         n[9] = n[8].clone();
-        assert_eq!(build(IEX_URL, &n).err(), Some(WireError::Roster));
-        assert_eq!(build(IEX_URL, &n[..9]).err(), Some(WireError::Roster));
+        assert_eq!(build(IEX_RELAY_URL, &n).err(), Some(WireError::Roster));
+        assert_eq!(build(IEX_RELAY_URL, &n[..9]).err(), Some(WireError::Roster));
         n.truncate(1);
         n.extend((1..65).map(|i| format!("A{i}")));
-        assert!(build(IEX_URL, &n[..64]).is_ok());
-        assert_eq!(build(IEX_URL, &n).err(), Some(WireError::Roster));
+        assert!(build(IEX_RELAY_URL, &n[..64]).is_ok());
+        assert_eq!(build(IEX_RELAY_URL, &n).err(), Some(WireError::Roster));
     }
     #[test]
-    fn request_has_only_required_market_data_actions() {
-        let request: Value =
-            serde_json::from_slice(&build(IEX_URL, &names()).unwrap().subscribe()).unwrap();
-        assert_eq!(
-            request,
-            json!({"action":"subscribe","quotes":names(),"trades":names(),"statuses":names(),"lulds":names()})
+    fn shared_ack_requires_full_roster_without_accepting_wildcards_or_duplicates() {
+        let roster = names();
+        let mut union = ack();
+        union[0]["bars"] = json!(["SPY", "IWM", "TSLA"]);
+        union[0]["quotes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("TSLA"));
+        assert!(super::subscribed(union.to_string().as_bytes(), &roster));
+        for bad in [
+            json!(["*"]),
+            json!(["SPY", "SPY"]),
+            json!([""]),
+            json!(["x"]),
+        ] {
+            union[0]["bars"] = bad;
+            assert!(!super::subscribed(union.to_string().as_bytes(), &roster));
+        }
+        union[0]["bars"] = json!(
+            (b'A'..=b'Z')
+                .map(|i| format!("MORE{}", char::from(i)))
+                .collect::<Vec<_>>()
         );
+        assert!(!super::subscribed(union.to_string().as_bytes(), &roster));
     }
+
     #[test]
     fn preflight_uses_the_same_contract_without_opening_a_session() {
         let roster = names();
-        assert_eq!(
-            super::subscription(&roster),
-            build(IEX_URL, &roster).unwrap().subscribe()
-        );
         let reply = ack().to_string();
         assert!(super::subscribed(reply.as_bytes(), &roster));
         assert!(!super::subscribed(reply.as_bytes(), &[]));
@@ -380,7 +391,7 @@ mod tests {
     fn require_one_complete_ack_on_every_channel() {
         let bad = |a: Value| {
             reject(
-                build(IEX_URL, &names()).unwrap(),
+                build(IEX_RELAY_URL, &names()).unwrap(),
                 ID,
                 OPEN,
                 a.to_string().as_bytes(),
@@ -404,7 +415,7 @@ mod tests {
                 bad(a);
             }
         }
-        for channel in ["bars", "updatedBars", "dailyBars", "imbalances", "news"] {
+        for channel in ["updatedBars", "dailyBars", "imbalances", "news"] {
             let mut a = ack();
             a[0][channel] = json!(["SPY"]);
             bad(a);
@@ -421,7 +432,7 @@ mod tests {
         ]]));
         bad(json!([{"T":"success","msg":"authenticated"}]));
         reject(
-            build(IEX_URL, &names()).unwrap(),
+            build(IEX_RELAY_URL, &names()).unwrap(),
             ID,
             RX,
             DATA.as_bytes(),
