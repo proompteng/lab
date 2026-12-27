@@ -8,6 +8,13 @@ use std::io;
 pub const MAX_IDLE_NS: u64 = 90 * SECOND;
 
 /// Index zero is a reference. No income, news or live account fields are used.
+/// Fixed capture roster. The original feed adds TSLA quotes, giving 29 quote/trade pairs.
+pub const STREAM_SYMBOLS: [&str; 14] = [
+    "SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM",
+    "BAC", "CVX",
+];
+
+/// Fixed REST research cohort, including the two historical controls.
 pub const SYMBOLS: [&str; 16] = [
     "SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM",
     "BAC", "WMT", "XOM", "CVX",
