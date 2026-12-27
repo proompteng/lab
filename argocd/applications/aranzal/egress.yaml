@@ -24,6 +24,16 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: bayn
+          podSelector:
+            matchLabels:
+              app: torghut-ws
+      ports:
+        - port: 8098
+          protocol: TCP
     # The runtime fixes the TLS host and path. NetworkPolicy only restricts IPs and ports.
     - to:
         - ipBlock:
