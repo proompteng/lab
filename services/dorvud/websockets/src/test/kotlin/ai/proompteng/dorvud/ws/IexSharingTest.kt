@@ -17,16 +17,19 @@ class IexSharingTest {
   fun extraCoverageIsAdditiveAndBounded() {
     val sharing = IexSharing(plan)
     val want = IexRelay.symbols
-    assertEquals(16, want.size)
-    assertEquals(28, (want + bars).size)
+    assertEquals(14, want.size)
+    assertEquals(26, (want + bars).size)
     val additions = requireNotNull(sharing.afterPrimaryAck())
     assertEquals(setOf("trades", "quotes", "statuses", "lulds"), additions.keys)
+    assertEquals(29, (want + quotes).size + (want + trades).size)
+    assertNull(IexSharing(plan + ("trades" to trades + listOf("IWM", "QQQ"))).afterPrimaryAck())
+    assertTrue(sharing.pending)
     assertEquals(want - quotes, additions.getValue("quotes").toSet())
     assertEquals(want - trades, additions.getValue("trades").toSet())
     assertEquals(want, additions.getValue("statuses").toSet())
     assertEquals(want, additions.getValue("lulds").toSet())
     assertNull(sharing.afterPrimaryAck())
-    assertNull(IexSharing(plan + ("bars" to bars + listOf("ONE", "TWO", "THREE"))).afterPrimaryAck())
+    assertNull(IexSharing(plan + ("bars" to bars + listOf("ONE", "TWO", "THREE", "FOUR", "FIVE"))).afterPrimaryAck())
   }
 
   @Test

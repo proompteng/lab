@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import mu.KotlinLogging
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -33,7 +34,35 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class IexRelay {
   companion object {
     val symbols: Set<String> =
-      setOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "WMT", "XOM", "CVX")
+      setOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "CVX")
+
+    private val logger = KotlinLogging.logger {}
+    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "TSLA")
+    private val primaryBars =
+      setOf(
+        "AAPL",
+        "AMD",
+        "AMZN",
+        "AVGO",
+        "COHR",
+        "CRDO",
+        "GOOGL",
+        "INTC",
+        "IWM",
+        "LITE",
+        "META",
+        "MRVL",
+        "MSFT",
+        "MU",
+        "NFLX",
+        "NVDA",
+        "QQQ",
+        "SMH",
+        "SNDK",
+        "SPY",
+        "TSLA",
+        "WDC",
+      )
 
     private const val MAX_BYTES = 2 * 1024 * 1024
     private val channels = setOf("quotes", "trades", "statuses", "lulds", "corrections", "cancelErrors")
@@ -49,11 +78,12 @@ internal class IexRelay {
       ).mapValues { (_, keys) -> keys + setOf("T", "S", "t", "z") }
     private val skipped = setOf("b", "d", "u", "i")
     private val parser = JsonFactory().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-    private val ticker = Regex("[A-Z0-9][A-Z0-9.\\-]{0,19}|\\*")
+    private val ticker = Regex("[A-Z0-9][A-Z0-9.\\-]{0,19}")
   }
 
   private var server: ApplicationEngine? = null
   private val lock = Any()
+  private var primary: ByteArray? = null
   private var acknowledgement: ByteArray? = null
   private var subscriber: Subscriber? = null
 
@@ -77,6 +107,7 @@ internal class IexRelay {
   internal class Subscriber(
     val ack: ByteArray,
     private val job: Job,
+    val diagnostic: Boolean,
   ) {
     val pending = Channel<ByteArray>(256)
     private val bytes = AtomicInteger()
@@ -96,7 +127,7 @@ internal class IexRelay {
   internal fun attach(job: Job): Subscriber? =
     synchronized(lock) {
       if (subscriber != null) return null
-      Subscriber(acknowledgement ?: return null, job).also { subscriber = it }
+      Subscriber(acknowledgement ?: return null, job, diagnostic = primary != null).also { subscriber = it }
     }
 
   private fun detach(client: Subscriber) {
@@ -140,6 +171,7 @@ internal class IexRelay {
     val prior =
       synchronized(lock) {
         acknowledgement = null
+        primary = null
         subscriber.also { subscriber = null }
       }
     prior?.revoke()
@@ -149,14 +181,16 @@ internal class IexRelay {
   fun offer(
     frame: Frame,
     elements: JsonElement,
+    pending: Boolean = false,
   ) {
     try {
       require((frame is Frame.Text || frame is Frame.Binary) && frame.fin && frame.data.size <= MAX_BYTES)
       val records = elements as JsonArray
       require(records.isNotEmpty())
       val first = records.first() as JsonObject
-      if (first.string("T") == "subscription") {
-        require(records.size == 1 && complete(first))
+      val kind = first.string("T")
+      if (kind == "subscription" || kind == "error" && pending && first["code"] == JsonPrimitive(405)) {
+        require(records.size == 1)
         val raw = frame.data.copyOf()
         require(Json.parseToJsonElement(raw.decodeToString(throwOnInvalidSequence = true)) == records)
         parser.createParser(raw).use {
@@ -164,7 +198,26 @@ internal class IexRelay {
           it.skipChildren()
           require(it.nextToken() == null)
         }
-        synchronized(lock) { acknowledgement = raw }
+        if (kind == "error") {
+          require(first.keys == setOf("T", "code", "msg"))
+          first.string("msg")
+          // A rejected addition preserves the primary subscriptions. Never forward the error.
+          val available =
+            synchronized(lock) {
+              require(acknowledgement == null)
+              acknowledgement = primary
+              primary != null
+            }
+          logger.warn {
+            "IEX relay supplemental_code=405 diagnostic_quotes=${if (available) 6 else 0} diagnostic_trades=${if (available) 1 else 0}"
+          }
+        } else {
+          val complete = coverage(first)
+          if (!complete || synchronized(lock) { primary != null }) disconnected()
+          synchronized(lock) {
+            if (complete) acknowledgement = raw else primary = raw
+          }
+        }
         return
       }
       val target = synchronized(lock) { subscriber }
@@ -177,7 +230,7 @@ internal class IexRelay {
         }
         return
       }
-      val payload = filter(frame.data, records) ?: return
+      val payload = filter(frame.data, records, target.diagnostic) ?: return
       if (!target.enqueue(payload)) detach(target)
     } catch (_: Exception) {
       // Never echo an upstream frame or let a relay failure stop primary ingestion.
@@ -187,26 +240,61 @@ internal class IexRelay {
 
   private fun JsonObject.string(key: String): String = (get(key) as JsonPrimitive).also { require(it.isString) }.content
 
-  private fun complete(ack: JsonObject): Boolean {
-    if (!ack.keys.containsAll(channels)) return false
+  // Only a complete ACK or the exact pre-existing primary plan can be retained.
+  private fun coverage(ack: JsonObject): Boolean {
+    require(ack.keys.containsAll(channels))
+    val plan = mutableMapOf<String, Set<String>>()
     for ((key, value) in ack) {
       if (key == "T") continue
-      if (key !in channels && key !in extraChannels) return false
+      require(key in channels || key in extraChannels)
       val names = mutableSetOf<String>()
       for (entry in value as JsonArray) {
-        if (entry !is JsonPrimitive || !entry.isString || !ticker.matches(entry.content) || !names.add(entry.content)) return false
+        require(
+          entry is JsonPrimitive && entry.isString && ticker.matches(entry.content) && names.add(entry.content),
+        )
       }
-      if (key in channels && !names.containsAll(symbols)) return false
+      if (key in extraChannels && key != "bars") require(names.isEmpty())
+      plan[key] = names
     }
-    return true
+    val quotes = plan.getValue("quotes")
+    val trades = plan.getValue("trades")
+    val bars = plan["bars"].orEmpty()
+    val count =
+      plan.values
+        .flatten()
+        .toSet()
+        .size
+    require(count <= 30 && quotes.size + trades.size <= 30)
+    val complete = channels.all { plan.getValue(it).containsAll(symbols) }
+    if (!complete) {
+      require(bars == primaryBars && quotes == primaryQuotes && trades == setOf("NVDA"))
+      require(plan["corrections"] == trades && plan["cancelErrors"] == trades)
+      require(plan.getValue("statuses").isEmpty() && plan.getValue("lulds").isEmpty())
+    }
+    logger.info {
+      "IEX relay ack unique=$count bars=${bars.size} trades=${trades.size} quotes=${quotes.size} full=$complete " +
+        "statuses=${plan.getValue("statuses").size} lulds=${plan.getValue("lulds").size} " +
+        "corrections=${plan.getValue("corrections").size} cancelErrors=${plan.getValue("cancelErrors").size}"
+    }
+    return complete
   }
 
   // Confirm the raw slice belongs to the parsed symbol and type before it can leave the process.
-  private fun JsonParser.selected(record: JsonObject): Boolean {
+  private fun JsonParser.selected(
+    record: JsonObject,
+    diagnostic: Boolean,
+  ): Boolean {
     val tag = record.string("T")
     val symbol = record.string("S")
     require(symbol.isNotEmpty() && (tag in fields || tag in skipped))
-    val allowed = if (symbol in symbols) fields[tag] else null
+    val admitted =
+      !diagnostic ||
+        when (tag) {
+          "q" -> symbol in primaryQuotes
+          "t", "c", "x" -> symbol == "NVDA"
+          else -> false
+        }
+    val allowed = if (admitted && symbol in symbols) fields[tag] else null
     var identity = 0
     while (nextToken() != JsonToken.END_OBJECT) {
       require(currentToken() == JsonToken.FIELD_NAME)
@@ -234,6 +322,7 @@ internal class IexRelay {
   private fun filter(
     data: ByteArray,
     records: JsonArray,
+    diagnostic: Boolean,
   ): ByteArray? {
     var out: ByteArrayOutputStream? = null
     parser.createParser(data).use { stream ->
@@ -241,7 +330,7 @@ internal class IexRelay {
       for (item in records) {
         require(stream.nextToken() == JsonToken.START_OBJECT)
         val start = stream.currentTokenLocation().byteOffset.toInt()
-        if (!stream.selected(item as JsonObject)) continue
+        if (!stream.selected(item as JsonObject, diagnostic)) continue
         val end = stream.currentTokenLocation().byteOffset.toInt() + 1
         if (out == null) out = ByteArrayOutputStream(data.size)
         out.write(if (out.size() == 0) '['.code else ','.code)

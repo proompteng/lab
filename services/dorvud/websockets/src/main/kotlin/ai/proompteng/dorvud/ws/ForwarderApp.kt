@@ -783,7 +783,7 @@ class ForwarderApp(
             relay?.disconnected()
             return emptyList()
           }
-          if (authOk) relay?.offer(frame, elements)
+          if (authOk) relay?.offer(frame, elements, share?.pending == true)
           val messages: List<JsonElement> =
             if (elements is JsonArray) elements.toList() else listOf(elements)
           val decoded =
