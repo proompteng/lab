@@ -122,7 +122,9 @@ impl Job {
             .limit(BODY_LIMIT)
             .read_to_vec()
             .map_err(network)?;
-        serde_json::from_slice(&bytes).map_err(|_| failed())
+        serde_json::from_slice::<Object<Page>>(&bytes)
+            .map(|Object(page)| page)
+            .map_err(|_| failed())
     }
 }
 
@@ -159,6 +161,22 @@ struct Quote {
     c: Option<Vec<char>>,
     z: char,
 }
+
+impl Quote {
+    fn checked_iex_time(&self) -> Option<&str> {
+        // Preserve zero-sided updates without treating them as executable depth.
+        let side = |venue: &str, price: f64, size: u64| match venue {
+            "V" => price.is_finite() && price >= 0.0,
+            "" | " " => price == 0.0 && size == 0,
+            _ => false,
+        };
+        (matches!(self.z, 'A'..='C')
+            && side(&self.bx, self.bp, self.bs)
+            && side(&self.ax, self.ap, self.r#as))
+        .then_some(&self.t)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Trade {
     t: String,
@@ -171,8 +189,40 @@ struct Trade {
     #[serde(skip_serializing_if = "Option::is_none")]
     i: Option<u64>,
 }
+
+impl Trade {
+    fn checked_iex_time(&self) -> Option<&str> {
+        (matches!(self.z, 'A'..='C')
+            && self.x == 'V'
+            && self.p.is_finite()
+            && self.p > 0.0
+            && self.s > 0)
+            .then_some(&self.t)
+    }
+}
+
+// Derived structs also accept positional arrays. Require named fields on pages and rows.
+#[derive(Serialize)]
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
 // A normal map would silently replace a duplicated symbol key.
-struct Records<T>(String, Vec<T>);
+struct Records<T>(String, Vec<Object<T>>);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Records<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -216,14 +266,14 @@ fn checked<T: Serialize>(
     symbol: &'static str,
     job: &Job,
     last: &mut u64,
-    stamp: impl Fn(&T) -> &str,
+    stamp: impl Fn(&T) -> Option<&str>,
 ) -> io::Result<Chunk> {
     let Records(name, records) = rows;
     if name != symbol || !(1..=10000).contains(&records.len()) {
         return Err(failed());
     }
-    for row in &records {
-        let t = stamp(row);
+    for Object(row) in &records {
+        let t = stamp(row).ok_or_else(failed)?;
         let at = DateTime::parse_from_rfc3339(t).map_err(|_| failed())?;
         let ns = at.timestamp_nanos_opt().ok_or_else(failed)? as u64;
         if !(20..=30).contains(&t.len())
@@ -286,10 +336,10 @@ fn download(
                 let page = job.page(agent, keys, symbol, token.as_deref())?;
                 let chunk = match (job.kind, page.quotes, page.trades) {
                     ("quotes", Some(rows), None) => {
-                        checked(rows, symbol, job, &mut last, |q| &q.t)?
+                        checked(rows, symbol, job, &mut last, Quote::checked_iex_time)?
                     }
                     ("trades", None, Some(rows)) => {
-                        checked(rows, symbol, job, &mut last, |p| &p.t)?
+                        checked(rows, symbol, job, &mut last, Trade::checked_iex_time)?
                     }
                     _ => return Err(failed()),
                 };

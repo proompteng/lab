@@ -17,6 +17,7 @@ class MarketDataChannelFreshnessTrackerTest {
       at: String,
       lastProviderAt: Instant? = lastMarketDataAt,
       feed: EquityFeed = EquityFeed.Iex,
+      shared: Boolean = false,
     ) = providerMarketDataIdleRequiresReconnect(
       subscribedAt = subscribedAt,
       lastProviderMarketDataAt = lastProviderAt,
@@ -25,6 +26,7 @@ class MarketDataChannelFreshnessTrackerTest {
       marketHolidays = emptySet(),
       equityFeed = feed,
       idleTimeoutMs = timeoutMs,
+      sharedIex = shared,
     )
 
     assertFalse(idleAt("2026-09-22T17:42:09Z"))
@@ -33,6 +35,15 @@ class MarketDataChannelFreshnessTrackerTest {
     assertTrue(idleAt("2026-09-22T17:38:25Z", null))
     assertFalse(idleAt("2026-09-22T17:42:10Z", feed = EquityFeed.DelayedSip))
     assertFalse(idleAt("2026-09-23T08:00:00Z"))
+
+    // A shared IEX connection may receive SPY for the observer before any primary quote.
+    assertTrue(idleAt("2026-12-28T13:00:00Z", null))
+    assertFalse(idleAt("2026-12-28T13:00:00Z", null, shared = true))
+    assertFalse(idleAt("2026-12-28T13:02:59.999Z", shared = true))
+    assertTrue(idleAt("2026-12-28T13:03:00Z", shared = true))
+    assertFalse(idleAt("2026-09-23T12:02:59.999Z", shared = true))
+    assertTrue(idleAt("2026-09-23T12:03:00Z", shared = true))
+    assertTrue(idleAt("2026-09-22T17:42:10Z", shared = true))
   }
 
   @Test

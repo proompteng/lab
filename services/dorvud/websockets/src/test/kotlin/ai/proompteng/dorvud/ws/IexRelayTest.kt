@@ -27,7 +27,7 @@ import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 class IexRelayTest {
   private val channels = listOf("quotes", "trades", "statuses", "lulds", "corrections", "cancelErrors")
   private val roster =
-    listOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "WMT", "XOM", "CVX")
+    listOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "CVX")
   private val quote =
     """{ "T":"q","S":"SPY","z":"B","bx":"V","ax":"V","bs":12,"as":25""" +
       ""","bp":501.120000,"ap":501.130000,"c":["R"],"t":"2026-01-05T14:30:00.000001234Z" }"""
@@ -71,6 +71,8 @@ class IexRelayTest {
     val invalid =
       listOf(
         ack().replace("quotes", "other"),
+        ack("quotes", roster + listOf("ONE", "TWO")),
+        ack("statuses", roster + (1..17).map { "OTHER$it" }),
         ack().replace("\"T\":", "\"msg\":\"private\",\"T\":"),
         ack().replace("\"T\":", "\"T\":\"error\",\"T\":"),
       )
@@ -100,7 +102,7 @@ class IexRelayTest {
     val correction =
       """{"T":"c","S":"JPM","t":"$time","z":"A","x":"V","oi":1,"ci":2""" +
         ""","op":100.010,"cp":100.02,"os":1,"cs":2,"oc":[" "],"cc":[" "]}"""
-    val cancel = """{"T":"x","S":"WMT","t":"$time","z":"C","x":"V","i":123,"p":5.00,"s":2,"a":"C","c":["@"]}"""
+    val cancel = """{"T":"x","S":"BAC","t":"$time","z":"A","x":"V","i":123,"p":5.00,"s":2,"a":"C","c":["@"]}"""
     val bar = """{"T":"b","S":"SPY","t":"$time","c":1.00}"""
     relay.accept("[$outside,$bar]")
     assertTrue(client.pending.tryReceive().isFailure)
@@ -160,6 +162,60 @@ class IexRelayTest {
     relay.disconnected()
     assertTrue(next.pending.tryReceive().isClosed)
     assertNull(relay.attach(Job()))
+  }
+
+  @Test
+  fun `only an explicit supplemental 405 exposes the exact primary subset`() {
+    val relay = IexRelay()
+    val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
+    val initial =
+      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","TSLA"],""" +
+        """"bars":${JsonArray(bars.map(::JsonPrimitive))},"corrections":["NVDA"],"cancelErrors":["NVDA"],"statuses":[],"lulds":[]}]"""
+    val declined = """[{"T":"error","code":405,"msg":"private"}]"""
+
+    fun refuse(raw: String = declined) = relay.offer(Frame.Text(raw), Json.parseToJsonElement(raw), pending = true)
+
+    relay.accept(initial)
+    assertNull(relay.attach(Job()))
+    relay.accept(declined)
+    assertNull(relay.attach(Job()))
+    for (wrong in listOf(initial.replace("NVDA", "JPM"), initial.replace("IWM", "MS"), initial.replace("TSLA", "BAC"))) {
+      relay.accept(wrong)
+      refuse()
+      assertNull(relay.attach(Job()))
+    }
+    for (wrong in listOf(declined.replace("405", "410"), declined.replace("}]", "},$trade]"))) {
+      relay.accept(initial)
+      refuse(wrong)
+      assertNull(relay.attach(Job()))
+    }
+    relay.accept(initial)
+    relay.disconnected()
+    refuse()
+    assertNull(relay.attach(Job()))
+    relay.accept(initial)
+    refuse()
+    val sub = assertNotNull(relay.attach(Job()))
+    assertTrue(sub.diagnostic)
+    assertEquals(initial, sub.ack.decodeToString())
+    val aapl = quote.replace("SPY", "AAPL")
+    val other = quote.replace("SPY", "TSLA")
+    val outsideTrade = trade.replace("NVDA", "AAPL")
+    val band = """{"T":"l","S":"NVDA"}"""
+    val cancel = """{"T":"x","S":"NVDA"}"""
+    val correction = """{"T":"c","S":"NVDA"}"""
+    relay.accept("[$quote,$trade,$band,$aapl,$outsideTrade,$other,$cancel,$correction]")
+    assertEquals(
+      "[$trade,$aapl,$cancel,$correction]",
+      sub.pending
+        .tryReceive()
+        .getOrThrow()
+        .decodeToString(),
+    )
+    relay.accept(ack())
+    assertTrue(sub.pending.tryReceive().isClosed)
+    assertFalse(assertNotNull(relay.attach(Job())).diagnostic)
+    relay.disconnected()
   }
 
   @Test
