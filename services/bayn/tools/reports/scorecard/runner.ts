@@ -268,7 +268,8 @@ export const readPaperDay = (session?: string, shadows?: DailyShadows) =>
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
-    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
+    const issue = auditRuntimeIssue()
+    if (issue !== null) return yield* scorecardError(issue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const audit = yield* readStandbyAudit(fs, intradayAccountId, date, shadows)
     return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }
