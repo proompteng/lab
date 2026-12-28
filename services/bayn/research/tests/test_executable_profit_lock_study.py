@@ -325,7 +325,7 @@ def test_fail_closed_and_markdown_rendering() -> None:
         epl._ceil_div_signed(1, 0)
 
 
-def test_bar_panel_includes_timed_exit_bar_only_for_close_filled_exits() -> None:
+def test_bar_panel_terminal_bar_handling_by_exit_reason() -> None:
     from types import SimpleNamespace
 
     bars = {
@@ -356,6 +356,35 @@ def test_bar_panel_includes_timed_exit_bar_only_for_close_filled_exits() -> None
     assert rat_time["triggers"] == 1
     assert rat_time["candidateDailyUsd"] == pytest.approx(100.0 - (140.0 + 140.5) * 200 * 0.0002, abs=0.01)
     assert time_panel["arms"]["BAR_MG50_75m_50"]["triggers"] == 0
+
+    stop_bars = {
+        "2026-12-28": {
+            "NVDA": {
+                74: SimpleNamespace(open=141.0, high=141.0, low=141.0, close=141.0),
+                75: SimpleNamespace(open=141.0, high=141.0, low=137.0, close=137.5),
+                76: SimpleNamespace(open=136.0, high=136.0, low=136.0, close=136.0),
+            }
+        }
+    }
+    stop_trade = (
+        "2026-12-28",
+        "NVDA",
+        1,
+        0,
+        75,
+        149,
+        140.0,
+        137.9,
+        200,
+        0.0,
+        "P2_MID_SEMI",
+        "STOP",
+    )
+    stop_panel = epl._eval_bar_panel("STOP_TEST", ["2026-12-28"], [stop_trade], stop_bars, bar_step=1)
+    rat_stop = stop_panel["arms"]["BAR_PROXY_RAT_50_75_50"]
+    assert rat_stop["triggers"] == 1
+    assert rat_stop["candidateDailyUsd"] == pytest.approx(100.0 - (140.0 + 140.5) * 200 * 0.0002, abs=0.01)
+    assert stop_panel["arms"]["BAR_MG50_75m_50"]["triggers"] == 0
 
     open_trade = (
         "2026-12-28",

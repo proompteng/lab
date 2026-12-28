@@ -440,7 +440,7 @@ def _eval_bar_panel(
             rf: float | None = None
             was_armed = False
             npx: float | None = None
-            xm_end = xm + bar_step if exit_reason in ("TIME", "FLATTEN") else xm
+            xm_end = xm + bar_step if exit_reason in ("TIME", "FLATTEN", "STOP") else xm
             for m in range(em, xm_end, bar_step):
                 b = bars.get(m)
                 if b is None or b.close <= 0.0:
