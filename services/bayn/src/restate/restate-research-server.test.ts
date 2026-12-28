@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
 
 import { formatResearchTerminalError } from './restate-research-server'
+import { researchCostCoverageSamples } from '../research-inference/telemetry'
 
 describe('formatResearchTerminalError', () => {
   test('preserves original Error cause, formatted message, and structured metadata', () => {
@@ -33,5 +34,69 @@ describe('formatResearchTerminalError', () => {
       causeName: 'string',
       causeMessage: 'raw string failure',
     })
+  })
+})
+
+describe('researchCostCoverageSamples', () => {
+  test('separates historical unpriced debt from active contract coverage while conserving totals', () => {
+    const samples = researchCostCoverageSamples({
+      unpriced: 69,
+      unallocated: 53,
+      unsuccessful: 16,
+      verified: 0,
+      activeVerified: 0,
+      activePending: 0,
+      activeUnpriced: 0,
+      activeUnallocated: 0,
+      activeUnsuccessful: 0,
+      lastUnpriced: 1792796387.371851,
+      pending: 0,
+      lag: 0,
+      ambiguous: 0,
+    })
+    expect(samples.byReason).toEqual([
+      { reason: 'missing_allocation', value: 53 },
+      { reason: 'incomplete', value: 16 },
+      { reason: 'unexplained', value: 0 },
+    ])
+    expect(samples.byContractStatus).toEqual([
+      { contract: 'active', status: 'verified_priced', value: 0 },
+      { contract: 'active', status: 'pending_priced', value: 0 },
+      { contract: 'active', status: 'unpriced', value: 0 },
+      { contract: 'historical', status: 'verified_priced', value: 0 },
+      { contract: 'historical', status: 'pending_priced', value: 0 },
+      { contract: 'historical', status: 'unpriced', value: 69 },
+    ])
+  })
+
+  test('reports mixed active and historical priced/unpriced receipts and unexplained gaps', () => {
+    const samples = researchCostCoverageSamples({
+      unpriced: 73,
+      unallocated: 54,
+      unsuccessful: 17,
+      verified: 6,
+      activeVerified: 5,
+      activePending: 2,
+      activeUnpriced: 4,
+      activeUnallocated: 1,
+      activeUnsuccessful: 1,
+      lastUnpriced: 1798000000,
+      pending: 3,
+      lag: 42,
+      ambiguous: 1,
+    })
+    expect(samples.byReason).toEqual([
+      { reason: 'missing_allocation', value: 54 },
+      { reason: 'incomplete', value: 17 },
+      { reason: 'unexplained', value: 2 },
+    ])
+    expect(samples.byContractStatus).toEqual([
+      { contract: 'active', status: 'verified_priced', value: 5 },
+      { contract: 'active', status: 'pending_priced', value: 2 },
+      { contract: 'active', status: 'unpriced', value: 4 },
+      { contract: 'historical', status: 'verified_priced', value: 1 },
+      { contract: 'historical', status: 'pending_priced', value: 1 },
+      { contract: 'historical', status: 'unpriced', value: 69 },
+    ])
   })
 })
