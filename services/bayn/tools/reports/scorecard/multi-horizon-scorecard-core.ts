@@ -1,6 +1,7 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
+import { instrumentMarket, MarketKind } from '@/src/instruments'
 import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday/time'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
@@ -386,8 +387,8 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
       ...input.orderChurn.map((row) => row.sessionDate),
     ]),
   ].sort()
-  const feeDates = [...new Set((input.postedFees ?? []).map((row) => row.sessionDate))].sort()
-  const observedDates = executionDates.length > 0 ? executionDates : feeDates
+  const feeDates = new Set((input.postedFees ?? []).map((row) => row.sessionDate))
+  const observedDates = executionDates.length > 0 ? executionDates : [...feeDates].sort()
   const allowSingleSessionFallback = executionDates.length <= 1
   const windowFilledIntentsByGroup = new Map<string, number>(
     (input.windowFilledIntents?.byStrategySymbol ?? []).map((row) => [
@@ -450,6 +451,7 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
   )
   let postedFeeDebitMicros: string | null = null
   let pendingPostedFeeCount: number | null = null
+  let unverifiedFeeDateCount: number | null = null
   let totalFeeMicros: string | null = null
   let avgTotalFeeBps: number | null = null
   if (input.postedFees !== undefined) {
@@ -459,8 +461,21 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
     const totalNotional = BigInt(baseSummary.totalNotionalMicros)
     postedFeeDebitMicros = postedFeeDebit.toString()
     pendingPostedFeeCount = pendingCount
+    // Activity counts can rule out coverage, but cannot establish a fee-to-fill link.
+    // Keep all observed costs at account level, including on equity/crypto overlap days.
+    const cryptoFills = new Map<ExecutionQualityFillSlippageRow['sessionDate'], number>()
+    for (const { sessionDate, symbol, fillCount } of input.fillSlippage) {
+      const count = instrumentMarket(symbol) === MarketKind.Crypto ? fillCount : 0
+      cryptoFills.set(sessionDate, (cryptoFills.get(sessionDate) ?? 0) + count)
+    }
+    unverifiedFeeDateCount =
+      input.postedFees.filter((row) => row.cryptoFeeCount !== cryptoFills.get(row.sessionDate)).length +
+      [...cryptoFills].filter(([date, count]) => count > 0 && !feeDates.has(date)).length
     totalFeeMicros = totalFee.toString()
-    avgTotalFeeBps = totalNotional > 0n ? (10_000 * Number(totalFee)) / Number(totalNotional) : null
+    avgTotalFeeBps =
+      totalNotional > 0n && pendingCount === 0 && unverifiedFeeDateCount === 0
+        ? (10_000 * Number(totalFee)) / Number(totalNotional)
+        : null
   }
   return {
     windowSessions: input.windowSessions,
@@ -471,6 +486,7 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
       ...baseSummary,
       postedFeeDebitMicros,
       pendingPostedFeeCount,
+      unverifiedFeeDateCount,
       totalFeeMicros,
       avgTotalFeeBps,
     },
@@ -952,6 +968,18 @@ const bp = (value: number | null) => (value === null ? '—' : value.toFixed(4))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(2)}%`)
 const ratio = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 
+const executionFees = (summary: NonNullable<Scorecard['executionQuality']>['summary']) => {
+  if (summary.totalFeeMicros === null) return `avg direct fill fee ${bp(summary.avgFillFeeBps)} bp (posted fees unread)`
+  const details = [`direct ${dollars(summary.totalFillFeeMicros)}`, `posted ${dollars(summary.postedFeeDebitMicros)}`]
+  if ((summary.pendingPostedFeeCount ?? 0) > 0) details.push(`${summary.pendingPostedFeeCount} pending`)
+  if ((summary.unverifiedFeeDateCount ?? 0) > 0)
+    details.push(
+      `${summary.unverifiedFeeDateCount} unverified fee date${summary.unverifiedFeeDateCount === 1 ? '' : 's'}`,
+    )
+  const rate = summary.avgTotalFeeBps === null ? 'fee rate unavailable' : `avg fee ${bp(summary.avgTotalFeeBps)} bp`
+  return `${rate} (${details.join(', ')})`
+}
+
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
   const { intraday, sessions, executionQuality } = scorecard
   const slips = intraday.slippage
@@ -959,11 +987,9 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     executionQuality === null
       ? []
       : [
-          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, ${
-            executionQuality.summary.totalFeeMicros !== null
-              ? `avg fee ${bp(executionQuality.summary.avgTotalFeeBps)} bp (direct ${dollars(executionQuality.summary.totalFillFeeMicros)}, posted ${dollars(executionQuality.summary.postedFeeDebitMicros)}${(executionQuality.summary.pendingPostedFeeCount ?? 0) > 0 ? `, ${executionQuality.summary.pendingPostedFeeCount} pending` : ''})`
-              : `avg direct fill fee ${bp(executionQuality.summary.avgFillFeeBps)} bp (posted fees unread)`
-          }, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
+          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, ${executionFees(
+            executionQuality.summary,
+          )}, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
         ]
   const xenonDiagLines =
     'xenonDiagnostics' in scorecard && scorecard.xenonDiagnostics !== undefined

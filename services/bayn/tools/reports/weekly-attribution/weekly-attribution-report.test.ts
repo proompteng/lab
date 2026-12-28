@@ -635,7 +635,9 @@ test('decodes scorecard execution quality summary with posted broker fee totals'
         windowSessions: 30,
         fillSlippage: [],
         orderChurn: [],
-        postedFees: [{ sessionDate: '2026-12-07', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 }],
+        postedFees: [
+          { sessionDate: '2026-12-07', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+        ],
       },
     }),
   )
@@ -643,6 +645,7 @@ test('decodes scorecard execution quality summary with posted broker fee totals'
   expect(decoded.executionQuality?.summary).toMatchObject({
     postedFeeDebitMicros: '2390000',
     pendingPostedFeeCount: 0,
+    unverifiedFeeDateCount: 1,
     totalFeeMicros: '2390000',
   })
   const report = Result.getOrThrow(buildWeeklyAttributionReport({ ...input, scorecard: decoded }))

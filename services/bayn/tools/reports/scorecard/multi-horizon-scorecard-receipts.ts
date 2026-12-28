@@ -570,6 +570,8 @@ export const ExecutionQualityPostedFeeRow = Schema.Struct({
   sessionDate: Date,
   postedFeeDebitMicros: Micros,
   pendingFeeCount: Count,
+  // A missing source time leaves the crypto activity count for a New York date unknown.
+  cryptoFeeCount: Schema.NullOr(Count),
 })
 export type ExecutionQualityPostedFeeRow = typeof ExecutionQualityPostedFeeRow.Type
 

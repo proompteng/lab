@@ -682,6 +682,7 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       replaceChurnRatio: null,
       postedFeeDebitMicros: null,
       pendingPostedFeeCount: null,
+      unverifiedFeeDateCount: null,
       totalFeeMicros: null,
       avgTotalFeeBps: null,
     },
@@ -1085,8 +1086,8 @@ test('includes session-level posted broker fees in execution quality totals and 
     },
   ]
   const postedFees = [
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0 },
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, cryptoFeeCount: 0 },
   ]
   const result = score({
     intraday: [],
@@ -1119,8 +1120,8 @@ test('includes session-level posted broker fees in execution quality totals and 
       fillSlippage: [{ ...fillSlippage[0], totalFillFeeMicros: '1000000', fillFeeBps: 0.04352 }],
       orderChurn: [],
       postedFees: [
-        { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 2 },
-        { sessionDate: '2026-12-25', postedFeeDebitMicros: '-500000', pendingFeeCount: 0 },
+        { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 2, cryptoFeeCount: 0 },
+        { sessionDate: '2026-12-25', postedFeeDebitMicros: '-500000', pendingFeeCount: 0, cryptoFeeCount: 0 },
       ],
     },
   })
@@ -1132,10 +1133,46 @@ test('includes session-level posted broker fees in execution quality totals and 
       totalFillFeeMicros: '1000000',
       postedFeeDebitMicros: '2000000',
       pendingPostedFeeCount: 2,
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
       totalFeeMicros: '3000000',
     },
   })
-  expect(renderScorecardMarkdown(combined)).toContain('(direct $1.00, posted $2.00, 2 pending)')
+  expect(renderScorecardMarkdown(combined)).toContain(
+    'fee rate unavailable (direct $1.00, posted $2.00, 2 pending, 1 unverified fee date)',
+  )
+
+  const missingSource = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 1,
+      fillSlippage: [fillSlippage[0]],
+      orderChurn: [],
+      postedFees: [{ ...postedFees[0], cryptoFeeCount: null }],
+    },
+  })
+  expect(missingSource.executionQuality?.summary).toMatchObject({
+    unverifiedFeeDateCount: 1,
+    totalFeeMicros: '2390000',
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(missingSource)).toContain(
+    'fee rate unavailable (direct $0.00, posted $2.39, 1 unverified fee date)',
+  )
+
+  const mixed = (cryptoFeeCount: number) =>
+    score({
+      intraday: [],
+      executionQuality: {
+        windowSessions: 1,
+        fillSlippage: [fillSlippage[0], { ...fillSlippage[0], symbol: 'BTC/USD' }],
+        orderChurn: [],
+        postedFees: [{ ...postedFees[0], cryptoFeeCount }],
+      },
+    }).executionQuality?.summary
+  expect(mixed(0)).toMatchObject({ totalFeeMicros: '2390000', unverifiedFeeDateCount: 1, avgTotalFeeBps: null })
+  expect(mixed(18)).toMatchObject({ totalFeeMicros: '2390000', unverifiedFeeDateCount: 1, avgTotalFeeBps: null })
+  expect(mixed(19)?.avgTotalFeeBps).toBeCloseTo((10_000 * 2_390_000) / (2 * 229_771_500_000), 10)
 
   const oneSessionWithDelayedFee = score({
     intraday: [],
@@ -1162,8 +1199,8 @@ test('includes session-level posted broker fees in execution quality totals and 
         },
       ],
       postedFees: [
-        { sessionDate: '2026-10-22', postedFeeDebitMicros: '144240000', pendingFeeCount: 0 },
-        { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0 },
+        { sessionDate: '2026-10-22', postedFeeDebitMicros: '144240000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+        { sessionDate: '2026-10-23', postedFeeDebitMicros: '150390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
       ],
     },
   })
@@ -1177,6 +1214,8 @@ test('includes session-level posted broker fees in execution quality totals and 
       ordersPerFilledIntent: 2,
       postedFeeDebitMicros: '294630000',
       totalFeeMicros: '294630000',
+      unverifiedFeeDateCount: 1,
+      avgTotalFeeBps: null,
     },
   })
   expect(renderScorecardMarkdown(oneSessionWithDelayedFee)).toContain('Execution quality (1/1 sessions):')
@@ -1204,8 +1243,8 @@ test('includes session-level posted broker fees in execution quality totals and 
           fillSlippage: [],
           orderChurn: [],
           postedFees: [
-            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
-            { sessionDate: '2026-12-23', postedFeeDebitMicros: '1730000', pendingFeeCount: 0 },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '1730000', pendingFeeCount: 0, cryptoFeeCount: 0 },
           ],
         },
       }),

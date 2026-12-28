@@ -78,10 +78,12 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
           expect(text).toContain('-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)')
           expect(text).toContain('FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at <= transaction_timestamp())')
           expect(text).toContain('FILTER (WHERE f.posted_at IS NULL OR f.posted_at > transaction_timestamp())')
-          expect(values).toEqual([accountId, '2026-12-23', '2026-12-24'])
+          const [query, params] = postgresQueryFixture()(parts, ...values).compile()
+          expect(query).toContain('account_id')
+          expect(params).toEqual([accountId, '2026-12-23', '2026-12-24', null])
           return Effect.succeed([
-            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
-            { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1 },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+            { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, cryptoFeeCount: 0 },
           ])
         }
         return Effect.die(`Unexpected query: ${text}`)
@@ -94,8 +96,8 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
   expect(queries.some((q) => q.text.includes("SET LOCAL statement_timeout = '25s'"))).toBe(true)
   expect(queries.some((q) => q.text.includes("SET LOCAL lock_timeout = '2s'"))).toBe(true)
   expect(executionQuality.postedFees).toEqual([
-    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
-    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1 },
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0, cryptoFeeCount: 0 },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1, cryptoFeeCount: 0 },
   ])
 
   const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality }))
@@ -106,8 +108,8 @@ test('readExecutionQuality reads account-scoped posted broker fees from broker_f
     pendingPostedFeeCount: 1,
     totalFeeMicros: '4120000',
   })
-  expect(scorecard.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
-  expect(renderScorecardMarkdown(scorecard)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12, 1 pending)')
+  expect(scorecard.executionQuality?.summary.avgTotalFeeBps).toBeNull()
+  expect(renderScorecardMarkdown(scorecard)).toContain('fee rate unavailable (direct $0.00, posted $4.12, 1 pending)')
 })
 
 test('readExecutionQuality supports unscoped reads, empty windows, and fee-settlement-only fallback', async () => {
@@ -123,7 +125,9 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
         }
         if (text.includes('FROM public.broker_fee_accounting AS f')) {
           expect(text).toContain('recent_fee_dates')
-          expect(values).toEqual(['2026-12-24', 30])
+          const [query, params] = postgresQueryFixture()(parts, ...values).compile()
+          expect(query).not.toContain('account_id')
+          expect(params).toEqual(['-infinity', '2026-12-24', 30])
           return Effect.succeed([])
         }
         return Effect.die(`Unexpected query: ${text}`)
@@ -156,8 +160,17 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
           expect(text).toContain('recent_fee_dates')
           expect(text).toContain("AT TIME ZONE 'America/New_York'")
           expect(text).toContain('f.first_observed_at <= transaction_timestamp()')
-          expect(values).toEqual(['2026-10-23', 30])
-          return Effect.succeed([{ sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0 }])
+          const [query, params] = postgresQueryFixture()(parts, ...values).compile()
+          expect(query).not.toContain('account_id')
+          expect(params).toEqual(['-infinity', '2026-10-23', 30])
+          return Effect.succeed([
+            {
+              sessionDate: '2026-10-23',
+              postedFeeDebitMicros: '218220000',
+              pendingFeeCount: 0,
+              cryptoFeeCount: 0,
+            },
+          ])
         }
         return Effect.die(`Unexpected query: ${text}`)
       },
@@ -166,7 +179,7 @@ test('readExecutionQuality supports unscoped reads, empty windows, and fee-settl
   )
   const feeOnly = await Effect.runPromise(readExecutionQuality(feeOnlySql, '2026-10-23'))
   expect(feeOnly.postedFees).toEqual([
-    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0 },
+    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0, cryptoFeeCount: 0 },
   ])
   const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: feeOnly }))
   expect(scorecard.executionQuality).toMatchObject({

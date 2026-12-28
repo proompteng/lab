@@ -69,6 +69,7 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
     ...ExecutionQualityMetrics,
     postedFeeDebitMicros: Schema.optionalKey(Money),
     pendingPostedFeeCount: Schema.optionalKey(Schema.NullOr(Count)),
+    unverifiedFeeDateCount: Schema.optionalKey(Schema.NullOr(Count)),
     totalFeeMicros: Schema.optionalKey(Money),
     avgTotalFeeBps: Schema.optionalKey(FiniteOrNull),
   }),
