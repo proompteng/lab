@@ -59,7 +59,8 @@ import { legacyCycleClosureSchemaVersion } from '../execution/legacy-wire'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
-import { JevPositionStore } from '../jev/portfolio'
+import { JevExitReason } from '../jev/exit'
+import { decodeJevPortfolio, JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
@@ -132,6 +133,7 @@ type Observation = {
   readonly portfolio?: () => ReturnType<JevFixture['makePortfolio']>
   readonly commits?: Intent[]
   readonly cancels?: string[]
+  readonly cancelLeg?: string
 }
 
 // Exercise the production interpreter under a test clock. A write without an explicit recorder fails the test.
@@ -149,7 +151,20 @@ const observe = (fx: ProtectionContext, options: Observation) => {
             Effect.sync(() => {
               if (!cancels) throw new Error('unexpected protection cancellation')
               cancels.push(`${intentId}:${brokerOrderId}`)
-              return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+              return {
+                _tag: 'Accepted' as const,
+                phase: 'Fresh' as const,
+                receipt: {
+                  command: {
+                    intentId,
+                    brokerOrderId: options.cancelLeg ?? brokerOrderId,
+                    accountId: cycle.identity.accountId,
+                    requestedAt: at,
+                  },
+                  requestHash: 'f'.repeat(64),
+                  evidence: { requestId: 'cancel', status: 204, contentHash: 'c'.repeat(64), observedAt: at },
+                },
+              }
             }),
         },
       }
@@ -534,6 +549,50 @@ const alphaResidual = async (accountId: string, untilClose = 60_000) => {
 }
 
 describe('protective exit and flat-at-close recovery', () => {
+  test('only a fresh cancellation of the exact held bracket retains its initial trigger', async () => {
+    const fx = await jevFixture(100, 100)
+    const qty = shares(100)
+    const at = utcInstantFromEpochMillis(Date.parse(fx.entryAt) + fx.plan.levels.maximumHoldingMinutes * 60_000)
+    const entry = fx.makeEntryOrder(at, OrderStatus.Filled, qty)
+    const children = ocoOrders(
+      fx.makeOcoIntent(qty, IntentState.Acknowledged, 'protect', fx.entryIntent.intentId),
+      'protect',
+      at,
+    ).map((o) => ({ ...o, parentBrokerOrderId: entry.brokerOrderId }))
+    const reconciliation = fx.makeRecon(at, [fx.makePosition(at)], [entry, ...children])
+    const cancels: string[] = []
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...fx.makePortfolio(fx.makeRecon(at, [fx.makePosition(at)], [entry]), qty),
+        brokerState: reconciliation.brokerState,
+        protectionIntentIds: [fx.entryIntent.intentId],
+      }),
+    )
+    if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected held position')
+    const options = { at, reconciliation, protective: [fx.terminalEntry], cancels, portfolio: () => portfolio }
+    const result = await run(fx, options)
+    expect(result).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      protectionReleaseCycleId: fx.cycle.identity.cycleId,
+      protectionExitOrigin: {
+        strategyProtocolHash: fx.cycle.identity.strategyProtocolHash,
+        entryDecisionHash: fx.document.contentHash,
+        entryId: fx.entryIntent.intentId,
+        parentId: entry.brokerOrderId,
+        brokerOrderId: 'protect-tp',
+        symbol: entry.symbol,
+        reason: JevExitReason.MaximumHold,
+        observedAt: at,
+        requestedAt: at,
+        acceptedAt: at,
+      },
+    })
+    const mismatch = await run(fx, { ...options, cancelLeg: 'other-leg' })
+    expect(mismatch._tag).toBe('PostMutationReconciliation')
+    expect(mismatch).not.toHaveProperty('protectionExitOrigin')
+    expect(cancels).toEqual(Array(2).fill(`${fx.entryIntent.intentId}:protect-tp`))
+  })
+
   test('Failure 1: terminal Acknowledged protection order respects consistencyDelayMs before RECOVER_SUBMIT', async () => {
     const fx = await jevFixture(200, 100)
     const partialAtoms = shares(100)
