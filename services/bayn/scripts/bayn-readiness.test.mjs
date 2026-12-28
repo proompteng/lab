@@ -89,7 +89,19 @@ function sample(sessionOpen = '2026-12-22T14:30:00Z', now = Date.parse(sessionOp
       : metrics
     return Response.json({ status: 'success', data: { result } })
   }
-  return { now, manifests, revision, metrics, history, stream, probe, rehearsal, query, scheduled: true }
+  return {
+    now,
+    manifests,
+    loadManifests: async () => manifests,
+    revision,
+    metrics,
+    history,
+    stream,
+    probe,
+    rehearsal,
+    query,
+    scheduled: true,
+  }
 }
 
 test('only a weekday 08:40 Eastern receipt for this exchange session can pass scheduled verification', async () => {
@@ -520,21 +532,39 @@ test('an unavailable or malformed Restate response never falls back to logs or a
   }
 })
 
-test('premarket workflow enables manual replay only for passed execution on a trusted revision', async () => {
+test('schedule and strict dispatch use identical gates, with diagnostics isolated from preopen evidence', async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
   )
   expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
-  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.permissions).toEqual({ contents: 'read' })
+  expect(workflow.on.workflow_dispatch.inputs.mode).toMatchObject({
+    type: 'choice',
+    required: true,
+    default: 'preopen',
+    options: ['preopen', 'diagnostic'],
+  })
+  expect(workflow.env.BAYN_PREMARKET_MODE).toBe("${{ github.event_name == 'schedule' && 'preopen' || inputs.mode }}")
+  expect(workflow.jobs.preflight.if).toBe("github.ref == 'refs/heads/main'")
+  expect(workflow.jobs.preflight['timeout-minutes']).toBe(23)
+  expect(workflow.jobs.replay['timeout-minutes']).toBe(20)
+  for (const job of Object.values(workflow.jobs)) {
+    expect(job.permissions).toBeUndefined()
+    expect(job.steps.find((step) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials']).toBe(false)
+  }
+  expect(workflow.jobs.replay.steps[0].with.ref).toBe('${{ needs.preflight.outputs.revision }}')
+  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostic'")
   expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
   expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
   const verifyRun = workflow.jobs.preflight.steps.find((step) => step.id === 'verify').run
-  const match = verifyRun.match(/jq -r --arg event "\$GITHUB_EVENT_NAME" '([\s\S]*?)' "\$RUNNER_TEMP\/status\.json"/)
+  const match = verifyRun.match(
+    /jq -ser --arg mode "\$BAYN_PREMARKET_MODE" --argjson code "\$status" '([\s\S]*?)' "\$RUNNER_TEMP\/status\.json"/,
+  )
   expect(match).not.toBeNull()
   const jqExpr = match[1]
-  const evalJq = (event, statusJson) => {
-    const res = Bun.spawnSync(['jq', '-r', '--arg', 'event', event, jqExpr], {
-      stdin: new TextEncoder().encode(JSON.stringify(statusJson)),
+  const evalJq = (mode, statusJson, code = 0, copies = 1) => {
+    const res = Bun.spawnSync(['jq', '-ser', '--arg', 'mode', mode, '--argjson', 'code', String(code), jqExpr], {
+      stdin: new TextEncoder().encode((JSON.stringify(statusJson) + '\n').repeat(copies)),
     })
     expect(res.exitCode).toBe(0)
     return Object.fromEntries(
@@ -559,60 +589,83 @@ test('premarket workflow enables manual replay only for passed execution on a tr
     providerTransport: { status: 'UNVERIFIED', scheduled: false },
     reason: 'missing Jev rehearsal',
   }
-  expect(evalJq('workflow_dispatch', unverifiedManual)).toEqual({
+  expect(evalJq('diagnostic', unverifiedManual)).toEqual({
     revision,
     session: '2026-12-28',
     execution_readiness: 'PASS',
     provider_transport: 'UNVERIFIED',
+    failed: 'true',
   })
-  expect(evalJq('schedule', unverifiedManual)).toEqual({
-    revision: '',
-    session: '',
-    execution_readiness: '',
-    provider_transport: '',
-  })
-  expect(
-    evalJq('schedule', { ...unverifiedManual, providerTransport: { status: 'UNVERIFIED', scheduled: true } }),
-  ).toEqual({
-    revision: '',
-    session: '',
-    execution_readiness: '',
-    provider_transport: '',
-  })
-  expect(evalJq('workflow_dispatch', { ...unverifiedManual, executionReadiness: 'FAIL' })).toEqual({
-    revision: '',
-    session: '',
-    execution_readiness: '',
-    provider_transport: '',
-  })
-  expect(evalJq('workflow_dispatch', { ...unverifiedManual, revision: 'untrusted' })).toEqual({
-    revision: '',
-    session: '',
-    execution_readiness: '',
-    provider_transport: '',
-  })
-
-  const ready = {
-    status: 'READY',
-    session: '2026-12-28',
-    revision,
-    executionReadiness: 'PASS',
-  }
-  for (const event of ['schedule', 'workflow_dispatch']) {
-    const providerTransport = { status: 'PASS', scheduled: event === 'schedule' }
-    expect(evalJq(event, { ...ready, providerTransport })).toEqual({
+  for (const bad of [
+    unverifiedManual,
+    { ...unverifiedManual, providerTransport: { status: 'UNVERIFIED', scheduled: true } },
+    { ...unverifiedManual, status: 'READY', providerTransport: { status: 'PASS', scheduled: false } },
+    { status: 'CLOSED' },
+    {},
+  ])
+    expect(evalJq('preopen', bad)).toEqual({ failed: 'true' })
+  for (const mode of ['diagnostic', 'preopen']) {
+    const ready = {
+      status: 'READY',
+      session: '2026-12-28',
+      revision,
+      executionReadiness: 'PASS',
+      providerTransport: { status: 'PASS', scheduled: mode === 'preopen' },
+    }
+    expect(evalJq(mode, ready, 1)).toEqual({ failed: 'true' })
+    expect(evalJq(mode, ready, 0, 2)).toEqual({ failed: 'true' })
+    expect(evalJq(mode, ready, 0, 0)).toEqual({ failed: 'true' })
+    expect(evalJq(mode, ready)).toEqual({
       revision,
       session: '2026-12-28',
       execution_readiness: 'PASS',
       provider_transport: 'PASS',
     })
+    for (const patch of [{ executionReadiness: 'FAIL' }, { revision: 'untrusted' }, { session: '' }]) {
+      expect(evalJq(mode, { ...ready, ...patch })).toEqual({ failed: 'true' })
+      expect(evalJq(mode, { ...unverifiedManual, ...patch })).toEqual({ failed: 'true' })
+    }
   }
-  expect(evalJq('schedule', { status: 'CLOSED', nextSession: '2026-12-28' })).toEqual({
-    revision: '',
-    session: '',
-    execution_readiness: '',
-    provider_transport: '',
-  })
+  expect(evalJq('preopen', { status: 'CLOSED', nextSession: '2026-12-28' })).toEqual({ closed: 'true' })
+})
+
+test('the actual replay finish step enforces 09:25 New York in winter and summer', async () => {
+  const workflow = Bun.YAML.parse(
+    await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
+  )
+  const replay = workflow.jobs.replay.steps.at(-1).run
+  const gate = replay.slice(replay.indexOf('if [[ "$BAYN_PREMARKET_MODE"'))
+  expect(gate).toContain('TZ=America/New_York date -d "$SESSION 09:25"')
+  for (const deadline of ['2026-12-22T14:25:00Z', '2026-07-01T13:25:00Z']) {
+    for (const delta of [-1, 0, 1]) {
+      const result = Bun.spawnSync(
+        [
+          'bash',
+          '-ec',
+          `
+        date() {
+          if [[ "$1" == "+%s" ]]; then echo "$NOW"
+          else command "${Bun.which('gdate') ?? 'date'}" "$@"
+          fi
+        }
+        ${gate}`,
+        ],
+        {
+          env: {
+            ...process.env,
+            BAYN_PREMARKET_MODE: 'preopen',
+            SESSION: deadline.slice(0, 10),
+            NOW: String(Date.parse(deadline) / 1000 + delta),
+            GITHUB_STEP_SUMMARY: '/dev/stdout',
+          },
+        },
+      )
+      expect(result.exitCode).toBe(delta < 0 ? 0 : 1)
+      const output = result.stdout.toString() + result.stderr.toString()
+      expect(output).toContain(delta < 0 ? 'SIMULATED_REPLAY_PASS' : 'MISSED_PREOPEN_DEADLINE')
+      if (delta >= 0) expect(output).not.toContain('SIMULATED_REPLAY_PASS')
+    }
+  }
 })
 
 test('shadow evidence accepts complete early-close rollovers and rejects unverified ones', async () => {
@@ -903,4 +956,99 @@ test('readinessWithRetry retries bounded transient flaps without relaxing strict
     }),
   ).rejects.toThrow(/deadline/)
   expect(deadlineSleeps).toEqual([25])
+})
+
+test('morning reconnect retries reload both manifests and all observations until fresh evidence arrives', async () => {
+  for (const recovery of ['2026-12-22T14:03:00Z', '2026-07-01T12:55:00Z']) {
+    const recovered = Date.parse(recovery)
+    const open = recovery.startsWith('2026-12') ? '2026-12-22T14:30:00Z' : '2026-07-01T13:30:00Z'
+    let now = Date.parse(open) - 45 * 60_000
+    const start = now
+    let promotions = 0
+    let observations = 0
+    let receipts = 0
+    const result = await readinessWithRetry({
+      scheduled: true,
+      clock: () => now,
+      loadManifests: async () => {
+        promotions++
+        return manifests
+      },
+      sleep: async (delay) => {
+        expect(delay).toBe(30_000)
+        now += delay
+      },
+      query: async (url) => {
+        const s = sample(open, now)
+        if (url.includes('mimir')) observations++
+        if (url === statusUrl) receipts++
+        if (now < recovered - 60_000)
+          s.metrics.find((r) => r.metric.__name__ === 'torghut_ws_readyz_status').value[1] = '0'
+        else if (now < recovered)
+          s.metrics.find((r) => r.metric.__name__ === 'torghut_ws_market_data_channel').value[1] = String(now - 180_001)
+        return s.query(url)
+      },
+    })
+    expect(result).toMatchObject({ status: 'READY', revision, providerTransport: { status: 'PASS', scheduled: true } })
+    expect(now).toBe(recovered)
+    expect(observations).toBe(1 + (recovered - start) / 30_000)
+    expect(promotions).toBe(observations)
+    expect(receipts).toBe(1)
+  }
+})
+
+test('a changed Kargo proof, stale replay inputs or the morning cutoff prevent a retry from qualifying', async () => {
+  const s = sample()
+  const ws = s.metrics.find((r) => r.metric.__name__ === 'torghut_ws_readyz_status')
+  ws.value[1] = '0'
+  let promotions = 0
+  await expect(
+    readinessWithRetry({
+      ...s,
+      loadManifests: async () => (++promotions === 1 ? manifests : manifests.slice(0, 2)),
+      sleep: async () => {
+        ws.value[1] = '1'
+      },
+    }),
+  ).rejects.toThrow(/torghut-ta/)
+  expect(promotions).toBe(2)
+
+  let now = Date.parse('2026-12-22T13:45:00Z')
+  const open = '2026-12-22T14:30:00Z'
+  const offline = async (url) => {
+    const row = sample(open, now)
+    row.metrics.find((r) => r.metric.__name__ === 'torghut_ws_readyz_status').value[1] = '0'
+    return row.query(url)
+  }
+  await expect(
+    readinessWithRetry({
+      scheduled: true,
+      loadManifests: async () => manifests,
+      query: offline,
+      clock: () => now,
+      sleep: async (delay) => {
+        now += delay
+      },
+    }),
+  ).rejects.toThrow(/torghut_ws_readyz_status/)
+  expect(iso(now)).toBe('2026-12-22T14:04:30.000Z')
+  await expect(readinessWithRetry(sample(open, Date.parse('2026-12-22T13:44:59Z')))).rejects.toThrow(/08:45/)
+})
+
+test('the final evidence read cannot overrun the open deadline, quote age or projection age', async () => {
+  for (const [initial, duration, reason] of [
+    ['2026-12-22T14:24:59Z', 1_000, /deadline/],
+    ['2026-12-22T13:45:00Z', 10, /IEX quote/],
+    ['2026-12-22T13:45:00Z', 105_000, /projection/],
+  ]) {
+    let now = Date.parse(initial)
+    const s = sample('2026-12-22T14:30:00Z', now)
+    if (duration === 10)
+      s.metrics.find((r) => r.metric.__name__ === 'torghut_ws_market_data_channel').value[1] = String(now - 180_000)
+    const query = async (url) => {
+      if (url === statusUrl) now += duration
+      return s.query(url)
+    }
+    await expect(readiness({ ...s, now: undefined, clock: () => now, query })).rejects.toThrow(reason)
+  }
 })

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 
 const registry = 'registry.ide-newton.ts.net/lab/'
 const metricsUrl = 'http://observability-mimir-gateway.observability.svc/prometheus/api/v1/query'
@@ -58,8 +60,18 @@ async function readSessionOpenAt(query, timeMs) {
   return open
 }
 
-export async function readiness({ manifests, revision, now = Date.now(), scheduled = false, query = fetch }) {
+class FeedPending extends Error {}
+
+export async function readiness({
+  manifests,
+  revision,
+  now: fixed,
+  clock = Date.now,
+  scheduled = false,
+  query = fetch,
+}) {
   const rows = await read(query, metricsUrl, { query: metrics })
+  const now = fixed ?? clock()
   const series = (name) => rows.filter((row) => row.metric.__name__ === name)
   const instances = series('up').map((row) => row.metric.instance)
   assert.equal(new Set(instances).size, 2, 'missing BAYN replicas')
@@ -78,11 +90,17 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     assert.equal(value(name), 1, name)
   }
   assert.equal(value('bayn_authority_kill_active'), 0, 'kill active')
-  const fresh = series(projection).filter((row) => Math.abs(now - Number(row.value[1]) * 1000) < 120_000)
-  assert(
-    instances.every((instance) => fresh.some((row) => row.metric.instance === instance)),
-    'stale BAYN projection',
-  )
+  const checkProjection = (at) => {
+    const fresh = series(projection).filter((row) => {
+      const age = at - Number(row.value[1]) * 1000
+      return age >= 0 && age < 120_000
+    })
+    assert(
+      instances.every((instance) => fresh.some((row) => row.metric.instance === instance)),
+      'stale BAYN projection',
+    )
+  }
+  checkProjection(now)
   const open = value(submissionOpen) * 1000
   assert(open > now, 'missing or expired exchange session')
   const session = ny.format(open)
@@ -128,10 +146,18 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       ),
     'stale BAYN revision',
   )
+  const flinkUptime = series('flink_jobmanager_job_uptime')
+  assert(
+    flinkUptime.length && flinkUptime.every((row) => Number.isFinite(Number(row.value[1])) && Number(row.value[1]) > 0),
+    'flink_jobmanager_job_uptime',
+  )
   const wsReady = series('torghut_ws_readyz_status')
+  if (wsReady.length === 1 && wsReady[0].metric.instance && wsReady[0].value[1] === '0')
+    throw new FeedPending('torghut_ws_readyz_status')
   assert(wsReady.length && wsReady.every((row) => Number(row.value[1]) === 1), 'torghut_ws_readyz_status')
-  if (scheduled) {
-    // A re-ack can reopen the WS warmup window before any new primary quote reaches Kafka.
+  const checkQuote = (at) => {
+    if (!scheduled) return
+    // A reconnect can precede the first new primary quote reaching Kafka.
     const quotes = series('torghut_ws_market_data_channel')
     const delivered = Number(quotes[0]?.value[1])
     assert(
@@ -140,16 +166,12 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
         quotes[0].metric.instance &&
         quotes[0].metric.instance === wsReady[0].metric.instance &&
         Number.isSafeInteger(delivered) &&
-        delivered <= now &&
-        now - delivered <= 180_000,
+        delivered <= at,
       'missing or stale IEX quote',
     )
+    if (at - delivered > 180_000) throw new FeedPending('missing or stale IEX quote')
   }
-  const flinkUptime = series('flink_jobmanager_job_uptime')
-  assert(
-    flinkUptime.length && flinkUptime.every((row) => Number.isFinite(Number(row.value[1])) && Number(row.value[1]) > 0),
-    'flink_jobmanager_job_uptime',
-  )
+  checkQuote(now)
   const podFilter = [...pods].toSorted().join('|')
   const streams = await read(query, logsUrl, {
     query: `{namespace="bayn",pod=~"${podFilter}"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
@@ -175,12 +197,19 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     executionReadiness: 'PASS',
     historySymbolDays: warm.symbolCount * warm.sessionCount,
   }
+  let providerTransport
   try {
-    const providerTransport = await verifyRehearsal({ open, scheduled, query, source, now })
-    return { status: 'READY', ...execution, providerTransport }
+    providerTransport = await verifyRehearsal({ open, scheduled, query, source, now })
   } catch (error) {
     throw Object.assign(error, { evidence: { ...execution, providerTransport: { status: 'UNVERIFIED', scheduled } } })
   }
+  // The history and receipt reads consume time. Bind the proof to completion as well as observation.
+  const finished = fixed ?? clock()
+  if (scheduled) assert(finished < open - 300_000, 'missed the 09:25 readiness deadline')
+  checkProjection(finished)
+  checkQuote(finished)
+  assert(finished - Date.parse(providerTransport.completedAt) < 45 * 60_000, 'stale Jev rehearsal')
+  return { status: 'READY', ...execution, providerTransport }
 }
 
 const isRetryableReadinessError = (error, scheduled) => {
@@ -197,21 +226,49 @@ const isRetryableReadinessError = (error, scheduled) => {
 }
 
 export async function readinessWithRetry({
-  attempts = 4,
-  delayMs = 15_000,
+  attempts,
+  delayMs,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   clock = Date.now,
+  loadManifests = promotedImages,
   ...options
 }) {
-  assert(Number.isInteger(attempts) && attempts >= 1, 'invalid retry attempts')
+  assert(attempts === undefined || (Number.isInteger(attempts) && attempts >= 1), 'invalid retry attempts')
   for (let attempt = 1; ; attempt++) {
     try {
-      return await readiness({ ...options, now: options.now ?? clock() })
+      // Refresh both Kargo branches and all runtime evidence together on every attempt.
+      const manifests = await loadManifests()
+      const result = await readiness({ ...options, manifests, clock })
+      if (options.scheduled && result.status === 'READY')
+        assert(nyClock.format(options.now ?? clock()) >= '08:45', 'before the 08:45 premarket check')
+      return result
     } catch (error) {
-      if (attempt >= attempts || !isRetryableReadinessError(error, options.scheduled === true)) throw error
-      await sleep(delayMs)
+      if (!isRetryableReadinessError(error, options.scheduled === true)) throw error
+      const now = options.now ?? clock()
+      const local = nyClock.format(now)
+      // Only a disconnected socket or an aging quote earns the longer preopen budget.
+      // Reserve the last 20 minutes for replay. Scrape and transport failures stay short.
+      const morning = options.scheduled && error instanceof FeedPending && local >= '08:45' && local < '09:05'
+      const delay = delayMs ?? (morning ? 30_000 : 15_000)
+      if (attempt >= (attempts ?? (morning ? 40 : 4))) throw error
+      if (morning && nyClock.format(now + delay) >= '09:05') throw error
+      await sleep(delay)
     }
   }
+}
+
+const run = promisify(execFile)
+async function promotedImages() {
+  const files = await Promise.all(
+    ['bayn', 'torghut'].map(async (app) => {
+      const path = `repos/${process.env.GITHUB_REPOSITORY}/contents/argocd/applications/${app}/kustomization.yaml?ref=kargo/${app}`
+      const { stdout } = await run('gh', ['api', '-H', 'Accept: application/vnd.github.raw+json', path], {
+        timeout: 15_000,
+      })
+      return Bun.YAML.parse(stdout).images
+    }),
+  )
+  return files.flat()
 }
 
 async function readRestate(query, path, body = {}) {
@@ -383,19 +440,12 @@ if (import.meta.main && process.argv[2] === '--shadows') {
     console.error('::warning::BAYN shadow evidence is incomplete. Check the workflow summary.')
 } else if (import.meta.main) {
   try {
-    const paths = process.argv.slice(2, 4)
-    const manifests = (
-      await Promise.all(paths.map(async (path) => Bun.YAML.parse(await Bun.file(path).text()).images))
-    ).flat()
-    console.log(
-      JSON.stringify(
-        await readinessWithRetry({
-          manifests,
-          revision: process.argv[4],
-          scheduled: process.env.GITHUB_EVENT_NAME === 'schedule',
-        }),
-      ),
+    const mode = process.env.BAYN_PREMARKET_MODE
+    assert(
+      mode === 'preopen' || (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && mode === 'diagnostic'),
+      'invalid premarket mode',
     )
+    console.log(JSON.stringify(await readinessWithRetry({ scheduled: mode === 'preopen' })))
   } catch (error) {
     console.log(JSON.stringify({ status: 'UNVERIFIED', ...error.evidence, reason: error.message }))
     process.exitCode = 1

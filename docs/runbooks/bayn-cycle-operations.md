@@ -386,13 +386,15 @@ Confirm the current Restate registration's label selector before comparing worke
   synthetic request through the existing proxy. A valid veto passes. A missing, late or ambiguous response
   does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from spending twice.
   The scheduled check requires a successful receipt for this session's slot within the past 45 minutes.
-  The deterministic replay uses a simulated broker. Readiness keeps strict `torghut_ws_readyz_status == 1`
-  and finite positive `flink_jobmanager_job_uptime`, with four read attempts 15 seconds apart for scrape lag.
-  After 13:15 UTC, scheduled `CLOSED` results must confirm two-replica agreement on the 13:15 UTC session open so
-  late runs after a trading day fail instead of falsely reporting `CLOSED`.
-  A manual (`workflow_dispatch`) rerun still fails `preflight` when provider transport is `UNVERIFIED` (requiring a
-  same-build probe within 45 minutes to pass and never erasing a missed schedule), while allowing the isolated session
-  replay to run when execution checks pass on a verified embedded revision.
+  If GitHub has not started the scheduled check by 08:45 New York time, dispatch the same strict check from main.
+  Run `gh workflow run bayn-premarket.yml --ref main -f mode=preopen` and verify its receipt and replay finish.
+  This consumes the existing receipt and uses a simulated broker. The dispatch cannot erase a missing scheduled run.
+  On a disconnected feed or stale IEX quote, the strict check refreshes both Kargo manifests and runtime evidence
+  every 30 seconds through 09:04. Other transient failures have up to four attempts 15 seconds apart. It requires
+  `torghut_ws_readyz_status == 1`, finite positive Flink uptime and a completed replay before 09:25.
+  After 13:15 UTC a scheduled `CLOSED` result requires two-replica agreement on the 13:15 UTC session open.
+  Use `-f mode=diagnostic` only for isolated troubleshooting. An unverified provider still fails preflight even
+  when the execution and deployed revision checks qualify for a diagnostic replay.
 - The BAYN shadow evidence workflow reports advisory warnings at 09:21 and 20:35 New York time.
   Check the premarket summary at 08:45 for earlier calendar faults. Check the shared `status` handlers for
   `BaynV4Shadow/iex` and `BaynIntradayShadow/iex` if a journal is late or a wake is overdue.
