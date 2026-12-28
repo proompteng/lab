@@ -357,6 +357,7 @@ const Entry = Schema.Struct({
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
+  riskRemainingAtSubmitStartMs: Schema.optionalKey(Finite),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
   filledQuantityAtoms: UnsignedMicros,

@@ -163,24 +163,23 @@ export interface DecodedFillFreeCancelTradeUpdate {
   }
 }
 
-export const decodeFillFreeCancelTradeUpdate = (
-  notificationJson: string,
-  expectedAccountId: string,
-): DecodedFillFreeCancelTradeUpdate | undefined => {
+export const decodeFillFreeCancelTradeUpdate = (notificationJson: string, expectedAccountId: string) => {
   const decodedNotification = Schema.decodeUnknownResult(
     Schema.fromJsonString(BrokerNotificationSchema),
     strictParseOptions,
   )(notificationJson)
-  if (Result.isFailure(decodedNotification)) return undefined
+  if (Result.isFailure(decodedNotification)) return Result.fail('cancel-notification' as const)
   const notification = decodedNotification.success
-  if (notification._tag !== 'TradeUpdate' || notification.session.accountId !== expectedAccountId) return undefined
+  if (notification._tag !== 'TradeUpdate' || notification.session.accountId !== expectedAccountId)
+    return Result.fail('cancel-session' as const)
   const decodedFrame = Schema.decodeUnknownResult(TradeUpdateFrameSchema, responseParseOptions)(notification.frameJson)
-  if (Result.isFailure(decodedFrame)) return undefined
+  if (Result.isFailure(decodedFrame)) return Result.fail('cancel-frame' as const)
   const { data } = decodedFrame.success
-  if (data.event !== 'canceled' && data.event !== 'pending_cancel') return undefined
-  if (data.execution_id !== undefined || data.price !== undefined || data.qty !== undefined) return undefined
+  if (data.event !== 'canceled' && data.event !== 'pending_cancel') return Result.fail('cancel-event' as const)
+  if (data.price !== undefined || data.qty !== undefined) return Result.fail('cancel-fill-fields' as const)
+  if (data.execution_id !== undefined) return Result.fail('cancel-execution-id' as const)
   const normalizedOrder = normalizeOrderResult(data.order, expectedAccountId, notification.receivedAt)
-  if (Result.isFailure(normalizedOrder)) return undefined
+  if (Result.isFailure(normalizedOrder)) return Result.fail('cancel-order' as const)
   const nativeOrder = normalizedOrder.success
   if (
     nativeOrder.status !== data.event ||
@@ -190,11 +189,11 @@ export const decodeFillFreeCancelTradeUpdate = (
     nativeOrder.replaces !== undefined ||
     nativeOrder.replacedBy !== undefined
   )
-    return undefined
+    return Result.fail('cancel-terms' as const)
   const orderType = alpacaOrderTypeToContract(nativeOrder.orderType)
   const timeInForce = alpacaTimeInForceToContract(nativeOrder.timeInForce)
-  if (orderType === undefined || timeInForce === undefined) return undefined
-  return {
+  if (orderType === undefined || timeInForce === undefined) return Result.fail('cancel-type' as const)
+  return Result.succeed<DecodedFillFreeCancelTradeUpdate>({
     brokerEvent: data.event,
     eventTimestamp: data.timestamp,
     receivedAt: notification.receivedAt,
@@ -213,7 +212,7 @@ export const decodeFillFreeCancelTradeUpdate = (
       ...(nativeOrder.updatedAt === undefined ? {} : { updatedAt: nativeOrder.updatedAt }),
       ...(nativeOrder.canceledAt === undefined ? {} : { canceledAt: nativeOrder.canceledAt }),
     },
-  }
+  })
 }
 
 export const projectBrokerTradeUpdate = (
