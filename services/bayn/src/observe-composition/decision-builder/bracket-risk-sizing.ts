@@ -10,6 +10,7 @@ import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
+import { reconciliationLastEquityMicros } from '../../reconciliation/broker-reconciler-program'
 import { divideUp } from '../../risk/account-protection'
 import { desiredQuantityAtoms } from '../../strategy/execution-model/fixed-point'
 import {
@@ -21,6 +22,7 @@ import {
 export interface BracketRiskAllocationInput {
   readonly allocationCapitalMicros: bigint
   readonly equityMicros: bigint
+  readonly lastEquityMicros?: string
   readonly protocolSchemaVersion: string
   readonly maxDailyLossMicros: string
   readonly maxDrawdownMicros: string
@@ -75,11 +77,15 @@ export const constrainAllocationCapitalByBracketRisk = (
   const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol({
     schemaVersion: input.protocolSchemaVersion,
   })
+  const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
+  const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
+  const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)
+  const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
   const budgets = jevBracketRiskBudgets({
     equityMicros: input.equityMicros,
     maxAggregateOpenRiskBps,
     maxDailyLossMicros: BigInt(input.maxDailyLossMicros),
-    dailyAnchorEquityMicros: BigInt(input.reconciliation.riskContext.dayStartEquityMicros),
+    dailyAnchorEquityMicros,
     maxDrawdownMicros: BigInt(input.maxDrawdownMicros),
     peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
   })

@@ -218,7 +218,7 @@ describe('constrainAllocationCapitalByBracketRisk', () => {
           accountBlocked: false,
           tradingBlocked: false,
           tradeSuspendedByUser: false,
-          cashReportingQuantumMicros: '1',
+          cashReportingQuantumMicros: '1' as const,
           cryptoStatus: null,
           nonMarginableBuyingPowerMicros: null,
           lastEquityMicros: '93005280000',
@@ -242,6 +242,111 @@ describe('constrainAllocationCapitalByBracketRisk', () => {
       budgets,
     )
     expect(Result.isSuccess(fence)).toBe(true)
+  })
+
+  test('uses max(dayStartEquityMicros, lastEquityMicros) when lastEquityMicros exceeds dayStartEquityMicros', () => {
+    // Overnight loss: dayStart ($90,000) < lastEquity ($93,005.28).
+    // With equity $89,092.75 and maxDailyLoss $4,000, true daily budget is $87.47 ($85.00 after NVDA $2.47 held).
+    // Using dayStart alone would falsely leave $3,090.28 and pass 43 shares ($506.97 risk) that fail the final fence.
+    const reconciliation = makeHeldReconciliation({
+      equityMicros: '89092750000',
+      dayStartEquityMicros: '90000000000',
+      peakEquityMicros: '93005280000',
+    })
+    const entryDecision = makeEntryDecision('QQQ', '677130000', '666680000', '665340000')
+    const baseInput = {
+      allocationCapitalMicros: 89_092_750_000n,
+      equityMicros: 89_092_750_000n,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59',
+      maxDailyLossMicros: '4000000000',
+      maxDrawdownMicros: '10000000000',
+      reconciliation,
+      entryDecision,
+      planningTargetWeights: { QQQ: 0.33 },
+      bidPriceMicros: { QQQ: '677100000' },
+      askPriceMicros: { QQQ: '677130000' },
+      maximumBuyQuantityAtoms: { QQQ: '100000000000' },
+      maximumSellQuantityAtoms: { QQQ: '0' },
+      entryLimitSlippageBps: 0,
+      precision,
+    }
+    const withoutLastEquity = constrainAllocationCapitalByBracketRisk(baseInput)
+    expect(Result.isSuccess(withoutLastEquity)).toBe(true)
+    expect(Result.getOrThrow(withoutLastEquity)).toBe(89_092_750_000n)
+
+    const withLastEquity = constrainAllocationCapitalByBracketRisk({
+      ...baseInput,
+      lastEquityMicros: '93005280000',
+    })
+    expect(Result.isSuccess(withLastEquity)).toBe(true)
+    const sizedCapital = Result.getOrThrow(withLastEquity)
+    expect(sizedCapital).toBeLessThan(89_092_750_000n)
+
+    const sizedQty = Result.getOrThrow(desiredQuantityAtoms(sizedCapital, 0.33, 677_130_000n, { precision }))
+    const oversizedQty = Result.getOrThrow(desiredQuantityAtoms(89_092_750_000n, 0.33, 677_130_000n, { precision }))
+    expect(sizedQty).toBe(7_000_000_000n)
+    expect(oversizedQty).toBe(43_000_000_000n)
+
+    const openOrders = reconciledOpenProtectionOrders(reconciliation)
+    if (openOrders === null) throw new Error('expected valid protection orders')
+    const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol({ schemaVersion: 'bayn.jev.protocol.v59' })
+    const budgets = jevBracketRiskBudgets({
+      equityMicros: 89_092_750_000n,
+      maxAggregateOpenRiskBps,
+      maxDailyLossMicros: 4_000_000_000n,
+      dailyAnchorEquityMicros: 93_005_280_000n,
+      maxDrawdownMicros: 10_000_000_000n,
+      peakEquityMicros: 93_005_280_000n,
+    })
+    const snapshot = {
+      account: {
+        ...reconciliation.brokerState.account,
+        id: reconciliation.brokerState.account.accountId,
+        status: 'ACTIVE' as never,
+        accountBlocked: false,
+        tradingBlocked: false,
+        tradeSuspendedByUser: false,
+        cashReportingQuantumMicros: '1' as const,
+        cryptoStatus: null,
+        nonMarginableBuyingPowerMicros: null,
+        lastEquityMicros: '93005280000',
+      },
+      positions: reconciliation.brokerState.positions.map((p) => ({
+        ...p,
+        assetId: 'asset-0',
+        exchange: AssetExchange.Nasdaq as const,
+        assetClass: AssetClass.UsEquity as const,
+        side: PositionSide.Long as const,
+      })),
+      openOrders,
+    }
+    const protection = {
+      _tag: 'Bracket' as const,
+      stopPriceMicros: '666680000',
+      stopLimitPriceMicros: '665340000',
+      profitLimitPriceMicros: '780000000',
+    }
+    expect(
+      Result.isSuccess(
+        validateBracketRisk(
+          snapshot,
+          { symbol: 'QQQ', quantityAtoms: sizedQty.toString(), limitPriceMicros: '677130000' },
+          protection,
+          budgets,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      validateBracketRisk(
+        snapshot,
+        { symbol: 'QQQ', quantityAtoms: oversizedQty.toString(), limitPriceMicros: '677130000' },
+        protection,
+        budgets,
+      ),
+    ).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'daily' },
+    })
   })
 
   test('abstains when remaining budget cannot fund 1 whole share, is exhausted, or protection is unverified', () => {
