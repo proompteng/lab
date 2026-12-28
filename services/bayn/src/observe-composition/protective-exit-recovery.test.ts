@@ -606,7 +606,7 @@ describe('protective exit and flat-at-close recovery', () => {
     const invalidCancel = await Effect.runPromise(
       Effect.result(coordinatorCancel(entryB.intent.intentId, 1_000)).pipe(
         withFixtureIntentStore({ read: () => Effect.succeed(Option.some(untouchedApprovedB)) }),
-        withFixtureMutationStore({ latest: () => Effect.succeed(undefined) }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
         Effect.provideService(BrokerMutation, { cancel: unexpected } as never),
         Effect.provideService(WriterFence, { transaction: <A, E, R>(eff: Effect.Effect<A, E, R>) => eff } as never),
       ),
@@ -767,9 +767,37 @@ describe('protective exit and flat-at-close recovery', () => {
     expect(settled).toEqual(submitted(fx, commits[0]!))
   })
 
-  test('Failure 4B: resumeResidualClose recovers interrupted close intent after OCO partial take-profit fill', async () => {
+  const sequences = [
+    'single',
+    'replacement-stop',
+    'replacement-target',
+    'overlap',
+    'unplanned-fill',
+    'reversed-time',
+  ] as const
+  test.each([...sequences])('recovers interrupted closes only for a verified %s sequence', async (scenario) => {
     const fx = await alphaResidual('prot-rec-oco-residual-acct')
-    const { raw, cycle, entryA, ocoIntent, t1, exitSideA, residualA, shortA, partialOcoParent, canceledOcoStop } = fx
+    const { raw, cycle, entryA, ocoIntent, t1, exitSideA, shortA, partialOcoParent, canceledOcoStop } = fx
+    const at = after(t1, 7_000)
+    const protective = [fx.filledA, fx.ocoRecord]
+    const orders = [partialOcoParent, canceledOcoStop]
+    const residualA = scenario === 'single' ? fx.residualA : fx.residualA - quantityScale
+    if (scenario !== 'single') {
+      const size = scenario === 'overlap' ? fx.qtyA : fx.residualA
+      const next: Intent = {
+        ...ocoIntent,
+        intentId: '5'.repeat(64),
+        clientOrderId: 'replacement-oco',
+        createdAt: scenario === 'reversed-time' ? after(ocoIntent.createdAt, -1) : after(t1, -30_000),
+        quantityAtoms: size.toString(),
+        notionalLimitMicros: ((size * BigInt(ocoIntent.limitPriceMicros)) / quantityScale).toString(),
+      }
+      protective.push({ ...fx.ocoRecord, intent: next })
+      const [profit, stop] = ocoOrders(next, 'replacement', t1, { status: OrderStatus.Canceled })
+      if (scenario === 'replacement-target')
+        orders.push({ ...profit, filledQuantityAtoms: quantityScale.toString() }, stop)
+      else orders.push(profit, { ...stop, filledQuantityAtoms: quantityScale.toString() })
+    }
     const authority = raw.reconciliation.riskContext.authority!
     const plannedClose = await Effect.runPromise(
       planExecutionIntent(
@@ -838,7 +866,11 @@ describe('protective exit and flat-at-close recovery', () => {
           notionalLimitMicros: closeIntent.notionalLimitMicros,
           evaluation: {
             ...entryA.riskBinding.evaluation,
-            decision: { ...entryA.riskBinding.evaluation.decision, intentId: closeIntent.intentId, expiresAt: t1 },
+            decision: {
+              ...entryA.riskBinding.evaluation.decision,
+              intentId: closeIntent.intentId,
+              expiresAt: cycle.window.executionCloseAt,
+            },
           },
         },
       ],
@@ -846,7 +878,7 @@ describe('protective exit and flat-at-close recovery', () => {
         ...plannerInputBase,
         brokerState: {
           ...raw.reconciliation.brokerState,
-          orders: [partialOcoParent, canceledOcoStop],
+          orders: scenario === 'unplanned-fill' ? orders.slice(2) : orders,
         },
       },
     }
@@ -856,20 +888,28 @@ describe('protective exit and flat-at-close recovery', () => {
       stateVersion: 2,
       updatedAt: t1,
     }
-    const protective = [fx.filledA, fx.ocoRecord]
     const byId = new Map([...protective, closeRecord].map((r) => [r.intent.intentId, r]))
     const result = await run(fx.context, {
-      at: t1,
-      reconciliation: fx.reconciliation(t1, residualA, [partialOcoParent, canceledOcoStop], {
-        intentId: closeIntent.intentId,
-      }),
+      at,
+      reconciliation: fx.reconciliation(
+        at,
+        residualA,
+        orders.map((o) => ({ ...o, observedAt: at })),
+        {
+          intentId: closeIntent.intentId,
+        },
+      ),
       protective,
       closeDue: true,
       committedClosure: fx.closure(closeDoc),
       read: (id) => Effect.succeed(Option.fromUndefinedOr(byId.get(id))),
-      submissions: [submitUnknownEvent(closeIntent, after(t1, -10_000))],
+      submissions: [submitUnknownEvent(closeIntent, after(t1, 1_000))],
     })
-    expect(result).toEqual(recovered(t1, closeIntent))
+    expect(result).toEqual(
+      scenario === 'overlap' || scenario === 'unplanned-fill' || scenario === 'reversed-time'
+        ? wait(at, 'PROTECTION_AWAITING_RECONCILIATION')
+        : recovered(at, closeIntent),
+    )
   })
 
   test('Failure 4C: raw OCO PendingCancel / Held parent waits cleanly when held and cancels when closeDue', async () => {

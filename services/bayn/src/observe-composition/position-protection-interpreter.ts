@@ -575,7 +575,6 @@ export const advancePositionProtection = (request: {
         pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })
         continue
       }
-      const priorExit = consumed[0]
       const inventory = short ? -quantityAtoms : quantityAtoms
       const workingPartial = consumed.some((o) => !terminal(o.status))
       const replacementProtected =
@@ -595,23 +594,19 @@ export const advancePositionProtection = (request: {
       if (
         request.closeDue &&
         request.committedClosure !== undefined &&
-        priorExit !== undefined &&
+        consumed.length > 0 &&
         !replacementProtected &&
         (exits.some((o) => !terminal(o.status)) ||
           reconciliation.riskContext.unknownMutationCount > 0 ||
           state.reconciliation.status !== 'EXACT') &&
-        terminal(priorExit.status)
+        consumed.every((order) => terminal(order.status))
       ) {
-        // Scope residual-close resumption to this symbol's consumed stops; fail closed if this symbol has >1 consumed stop.
-        if (consumed.length !== 1) {
-          pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })
-          continue
-        }
         const step = yield* resumeResidualClose({
           input,
           cycle,
           closure: yield* request.committedClosure,
-          exit: priorExit,
+          exits: consumed,
+          protective,
           facts: reconciliation,
           inventory,
           observedAt,
