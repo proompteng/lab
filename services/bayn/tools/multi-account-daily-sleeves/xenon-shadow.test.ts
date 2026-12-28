@@ -922,8 +922,6 @@ describe('xenon-shadow daily sleeves wiring', () => {
     )
     expect(pairedTwoDay).not.toBeNull()
     const suiteIds = new Set([
-      'xenon-v59-jev-alloc-edge-cash-shadow',
-      'xenon-v59-jev-alloc-edge-pure-shadow',
       'xenon-v59-jev-approved-causal-control',
       'xenon-v59-jev-p2-single-leg-shadow',
       'xenon-v59-jev-winner-hold-shadow',
@@ -933,12 +931,22 @@ describe('xenon-shadow daily sleeves wiring', () => {
       'xenon-v59-jev-retire-rolling-winner-protect-shadow',
     ])
     const suiteRows = pairedTwoDay!.report.shadowComparison.challengers.filter((c) => suiteIds.has(c.challengerId))
-    expect(suiteRows).toHaveLength(9)
+    expect(suiteRows).toHaveLength(7)
     for (const row of suiteRows) {
       expect(row.matchedSessions).toBe(suiteRows[0]!.matchedSessions)
       expect(row.incompleteSessions).toBe(suiteRows[0]!.incompleteSessions)
       expect(row.cumulativeLiveNetMicros).toBe(suiteRows[0]!.cumulativeLiveNetMicros)
     }
+    // AllocEdge pair stays isolated from the legacy suite so an unpaired F3 counterfactual gap
+    // on Day 1 never poisons the legacy/strong-rolling/retire-rolling arms.
+    const allocEdgeIds = new Set(['xenon-v59-jev-alloc-edge-cash-shadow', 'xenon-v59-jev-alloc-edge-pure-shadow'])
+    const allocEdgeRows = pairedTwoDay!.report.shadowComparison.challengers.filter((c) =>
+      allocEdgeIds.has(c.challengerId),
+    )
+    expect(allocEdgeRows).toHaveLength(2)
+    expect(allocEdgeRows[0]!.matchedSessions).toBe(allocEdgeRows[1]!.matchedSessions)
+    expect(allocEdgeRows[0]!.incompleteSessions).toBe(allocEdgeRows[1]!.incompleteSessions)
+    expect(allocEdgeRows[0]!.cumulativeLiveNetMicros).toBe(allocEdgeRows[1]!.cumulativeLiveNetMicros)
 
     expect(pairedTwoDay!.report.v59PairedSummary).toMatchObject({
       pairedMeasuredSessions: 2,
