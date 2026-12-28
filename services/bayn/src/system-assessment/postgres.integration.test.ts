@@ -124,6 +124,7 @@ import {
   SystemSourceRecordKind,
 } from './source-records'
 import {
+  migratePostgresSchemaWhere,
   resetAndMigratePostgresSchema,
   resetAndMigratePostgresSchemaWhere,
 } from '../testing/postgres-schema.test-support'
@@ -227,7 +228,8 @@ postgres('PostgreSQL prospective system qualification', () => {
   const role = `bayn_assessment_test_app_${crypto.randomUUID().replaceAll('-', '')}`
   let roleCreated = false
   let template: PostgresTestTemplate
-  let database: PostgresTestDatabase
+  let admissionTemplate: PostgresTestTemplate
+  let database: PostgresTestDatabase | undefined
   let runtime: ReturnType<typeof makeRuntime>
   let databaseObservedAt: string | undefined
   const retainedRegistration = (
@@ -251,19 +253,51 @@ postgres('PostgreSQL prospective system qualification', () => {
       candidate: ResearchStrategyEngine.Jev,
       incumbent: ResearchStrategyEngine.Jev,
     })
-  const restorePriorAdmission = (lastMigration: number) =>
-    runtime.runPromise(
+  const closeDatabase = async () => {
+    if (database === undefined) return
+    const current = database
+    database = undefined
+    databaseObservedAt = undefined
+    try {
+      await runtime.dispose()
+    } finally {
+      await current.dispose()
+    }
+  }
+  const openDatabase = async (source: PostgresTestTemplate) => {
+    await closeDatabase()
+    database = await source.clone()
+    runtime = makeRuntime(database.url)
+  }
+  const grantApplicationAccess = Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    yield* sql`GRANT USAGE ON SCHEMA public TO ${sql(role)}`
+    yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
+    yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
+  })
+  // The earliest registration schema predates application grants and all database-specific grants.
+  const admissionPrefix = 156
+  const restorePriorAdmission = async (lastMigration: number, access: 'application' | 'owner' = 'application') => {
+    if (lastMigration < admissionPrefix) throw new Error('Admission predecessor predates the shared migration prefix')
+    await openDatabase(admissionTemplate)
+    await runtime.runPromise(
       Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* resetAndMigratePostgresSchemaWhere((id) => id <= lastMigration)
-        yield* sql`GRANT USAGE ON SCHEMA public TO ${sql(role)}`
-        yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
-        yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
+        yield* migratePostgresSchemaWhere((id) => id <= lastMigration)
+        if (access === 'application') yield* grantApplicationAccess
         yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
         databaseObservedAt = yield* databaseNow
       }),
     )
+  }
   beforeAll(async () => {
+    admissionTemplate = await prepareClonedPostgres(testUrl, async (url) => {
+      const schema = makeRuntime(url)
+      try {
+        await schema.runPromise(resetAndMigratePostgresSchemaWhere((id) => id <= admissionPrefix))
+      } finally {
+        await schema.dispose()
+      }
+    })
     template = await prepareClonedPostgres(testUrl, async (url) => {
       const schema = makeRuntime(url)
       try {
@@ -273,9 +307,7 @@ postgres('PostgreSQL prospective system qualification', () => {
             yield* postgresMigrations
             yield* sql`CREATE ROLE ${sql(role)} NOLOGIN`
             roleCreated = true
-            yield* sql`GRANT USAGE ON SCHEMA public TO ${sql(role)}`
-            yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
-            yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
+            yield* grantApplicationAccess
           }),
         )
       } finally {
@@ -284,22 +316,19 @@ postgres('PostgreSQL prospective system qualification', () => {
     })
   }, 30000)
   beforeEach(async () => {
-    database = await template.clone()
-    runtime = makeRuntime(database.url)
+    await openDatabase(template)
     databaseObservedAt = await runtime.runPromise(
       initializeQualificationHistory(history, new Set([history.historySourceHash])).pipe(Effect.andThen(databaseNow)),
     )
   }, 30000)
-  afterEach(async () => {
-    try {
-      await runtime?.dispose()
-    } finally {
-      await database?.dispose()
-    }
-  })
+  afterEach(closeDatabase)
   afterAll(async () => {
     try {
-      await template?.dispose()
+      try {
+        await template?.dispose()
+      } finally {
+        await admissionTemplate?.dispose()
+      }
     } finally {
       if (roleCreated) {
         const admin = makeRuntime(testUrl)
@@ -801,13 +830,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   })
 
   test('the streaming controller migration preserves retained polling registrations and their exact history', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 195)
-        yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
-        databaseObservedAt = yield* databaseNow
-      }),
-    )
+    await restorePriorAdmission(195, 'owner')
     const financial = await runtime.runPromise(
       insertPriorRegistration(retainedRegistration(1, JevAcceptanceVersion.Current, retainedJevProtocolV40Document)),
     )
@@ -1383,13 +1406,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   })
 
   test('the window migration preserves existing registration bytes, hashes and attempt order', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 167)
-        yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
-        databaseObservedAt = yield* databaseNow
-      }),
-    )
+    await restorePriorAdmission(167, 'owner')
     const retained = withRegistrationCommitments({
       ...historicalRegistrationFixture(new Date(Date.parse(databaseObservedAt ?? '') - 1000).toISOString()),
       priorAttemptHash: testHash(history),
@@ -3914,13 +3931,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   }, 15_000)
 
   test('migration queues existing active evaluation sources without inventing historical witness times', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 156)
-        yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
-        databaseObservedAt = yield* databaseNow
-      }),
-    )
+    await restorePriorAdmission(156, 'owner')
     const { account, opens, registered } = await activeEvaluation(true)
     const source = sha256('evidence retained before migration 157')
     await runtime.runPromise(
