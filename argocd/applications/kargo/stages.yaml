@@ -1981,6 +1981,7 @@ spec:
         - uses: git-clone
           config:
             repoURL: ${{ vars.gitRepo }}
+            blobless: true
             author:
               name: Kargo
               email: kargo@proompteng.ai
@@ -1995,8 +1996,8 @@ spec:
             path: ${{ vars.outPath }}
         - uses: copy
           config:
-            inPath: ${{ vars.srcPath }}
-            outPath: ${{ vars.outPath }}
+            inPath: ${{ vars.srcPath }}/argocd/applications/bayn
+            outPath: ${{ vars.outPath }}/argocd/applications/bayn
         - uses: yaml-parse
           as: baynDeployment
           config:

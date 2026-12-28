@@ -6,7 +6,7 @@ metadata:
     app.kubernetes.io/name: bayn-db
     app.kubernetes.io/part-of: bayn
   annotations:
-    argocd.argoproj.io/sync-wave: "-8"
+    argocd.argoproj.io/sync-wave: "-6"
     argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
 spec:
   retentionPolicy: 14d

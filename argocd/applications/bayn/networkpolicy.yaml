@@ -187,7 +187,7 @@ kind: NetworkPolicy
 metadata:
   name: bayn-egress-proxy
   annotations:
-    argocd.argoproj.io/sync-wave: "-2"
+    argocd.argoproj.io/sync-wave: "-6"
   labels:
     app.kubernetes.io/name: bayn-egress-proxy
     app.kubernetes.io/part-of: bayn

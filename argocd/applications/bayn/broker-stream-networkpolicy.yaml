@@ -3,7 +3,7 @@ kind: NetworkPolicy
 metadata:
   name: bayn-broker-feed
   annotations:
-    argocd.argoproj.io/sync-wave: "-2"
+    argocd.argoproj.io/sync-wave: "-6"
 spec:
   podSelector:
     matchLabels:

@@ -43,7 +43,7 @@ export class RestateInvocationClientError extends Data.TaggedError('RestateInvoc
 export const restateInvocationMaximumResponseBytes = 16 * 1024
 export const restateInvocationAcceptTimeoutMs = 30_000
 export const restateInvocationOutputRequestTimeoutMs = 10_000
-export const restateInvocationCompletionPollIntervalMs = 3_000
+export const restateInvocationCompletionPollIntervalMs = 500
 
 export const restateInvocationCompletionMaximumAttempts = (
   completionWindowMs: number,

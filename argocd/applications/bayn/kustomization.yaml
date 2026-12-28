@@ -48,7 +48,7 @@ configMapGenerator:
       - config.alloy=telemetry.alloy
     options:
       annotations:
-        argocd.argoproj.io/sync-wave: "-4"
+        argocd.argoproj.io/sync-wave: "-6"
   - name: bayn-egress-proxy
     files:
       - squid.conf
