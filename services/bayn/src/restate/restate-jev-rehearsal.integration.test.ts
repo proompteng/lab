@@ -14,6 +14,7 @@ describeRestate('Jev premarket rehearsal on local always-replay Restate', () => 
     const url = ingress + '/BaynJevRehearsal'
     const daily = url + '/daily'
     let time = 0
+    let skewedDispatch = false
     let calls = 0
     let lostResult = false
     let attempted = 0
@@ -24,7 +25,13 @@ describeRestate('Jev premarket rehearsal on local always-replay Restate', () => 
         {
           sourceRevision,
           ingressOrigin: ingress,
-          now: () => time,
+          now: () => {
+            if (skewedDispatch) {
+              skewedDispatch = false
+              return time - 1_500
+            }
+            return time
+          },
           probe: async () => {
             calls++
             const startedAt = iso(time)
@@ -94,7 +101,9 @@ describeRestate('Jev premarket rehearsal on local always-replay Restate', () => 
           nextScheduledFor: scheduledFor,
         })
         expect(calls).toBe(0)
+        // Simulate an armed timer reaching a replacement pod with a slower clock.
         time = at
+        skewedDispatch = true
         for (let check = 0; check < 100; check++) {
           const observed = (yield* read) as { lastReceipt: { scheduledFor: string } | null }
           if (observed.lastReceipt?.scheduledFor === scheduledFor) break
