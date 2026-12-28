@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, ManagedRuntime, Redacted } from 'effect'
+import { Cause, Effect, Exit, ManagedRuntime, Redacted } from 'effect'
 
 export type PostgresTestDatabase = {
   readonly url: string
@@ -83,4 +83,33 @@ export const prepareClonedPostgres = async (
     clone: () => clone(template),
     dispose,
   }
+}
+
+export const withPostgresClone = <A, E>(
+  template: Promise<PostgresTestTemplate>,
+  use: (url: string) => Effect.Effect<A, E>,
+) =>
+  Effect.acquireUseRelease(
+    Effect.promise(async () => (await template).clone()),
+    ({ url }) => use(url),
+    (database) => Effect.promise(database.dispose),
+  )
+
+export const runPostgresTest = async <E>(
+  onTestFinished: (cleanup: () => Promise<void>, timeout: number) => void,
+  program: Effect.Effect<void, E>,
+) => {
+  const controller = new AbortController()
+  const completed = Effect.runPromiseExit(program, { signal: controller.signal })
+  // Bun stops awaiting the body on timeout. Wait for acquisition and teardown before the next test.
+  let settled = false
+  onTestFinished(async () => {
+    if (settled) return
+    controller.abort()
+    const result = await completed
+    if (Exit.isFailure(result) && !Cause.hasInterruptsOnly(result.cause)) throw Cause.squash(result.cause)
+  }, 30_000)
+  const result = await completed
+  settled = true
+  if (!controller.signal.aborted && Exit.isFailure(result)) throw Cause.squash(result.cause)
 }

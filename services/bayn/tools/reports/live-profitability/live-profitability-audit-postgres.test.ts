@@ -1867,13 +1867,30 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
     ),
   )
 
-  const { input } = await Effect.runPromise(
+  const { input, clocks } = await Effect.runPromise(
     readTimedProfitability(sql, reversed.account, [date], BrokerEnvironment.Sandbox),
   )
   const decoded = Result.getOrThrow(decodeAuditInput(input))
   const s = decoded.sessions[0]!
   const revEntry = s.entries.find((e) => e.id === revIntentId)!
   const admEntry = s.entries.find((e) => e.id === admIntentId)!
+  const bindings = clocks.get(date)!.entryBindings
+  for (const entry of [revEntry, admEntry]) {
+    const bound = s.jevEvaluations!.filter((e) => bindings.get(JSON.stringify([e.decisionHash, e.symbol])) === entry.id)
+    expect(bound).toHaveLength(1)
+    expect(bound[0]).toMatchObject({
+      symbol: entry.symbol,
+      side: entry.side,
+      xenonTag: entry.xenonTag,
+      decidedAt: entry.decidedAt,
+      decisionStatus: 'PLANNED',
+      usable: true,
+      activeAdmitted: true,
+      activeReason: null,
+      basketDroppedReason: null,
+      requestHash: expect.any(String),
+    })
+  }
   expect(revEntry.evidenceDriftShadow?.comparisonHash).toMatch(/^[0-9a-f]{64}$/)
   expect(revEntry.evidenceDriftShadow).toMatchObject({
     candidateId: v59EvidenceDriftP2ReversalShadowCandidate.candidateId,

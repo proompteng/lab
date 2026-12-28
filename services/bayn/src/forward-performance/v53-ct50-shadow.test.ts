@@ -147,6 +147,7 @@ const fixture = (size = 10) => {
   const { evidence } = analyzeProfitability(input, (episode) => episodes.push(episode)).sessions[0]!
   const session = { ...rawSession, flatToFlat: true, evidence }
   const clocks = {
+    entryBindings: new Map<string, string | null>(),
     strategyProtocol: candidateJevProtocolV53Identity.protocolHash,
     nextOpen: '2026-12-15T14:30:00.000Z',
     decisions: new Map(entries.map(({ id }) => [String(id), at(9)])),
