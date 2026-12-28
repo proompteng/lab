@@ -643,6 +643,8 @@ test('the actual replay finish step enforces 09:25 New York in winter and summer
           'bash',
           '-ec',
           `
+        GITHUB_STEP_SUMMARY=$(mktemp)
+        trap 'cat "$GITHUB_STEP_SUMMARY"; rm -f "$GITHUB_STEP_SUMMARY"' EXIT
         date() {
           if [[ "$1" == "+%s" ]]; then echo "$NOW"
           else command "${Bun.which('gdate') ?? 'date'}" "$@"
@@ -656,14 +658,14 @@ test('the actual replay finish step enforces 09:25 New York in winter and summer
             BAYN_PREMARKET_MODE: 'preopen',
             SESSION: deadline.slice(0, 10),
             NOW: String(Date.parse(deadline) / 1000 + delta),
-            GITHUB_STEP_SUMMARY: '/dev/stdout',
           },
         },
       )
       expect(result.exitCode).toBe(delta < 0 ? 0 : 1)
-      const output = result.stdout.toString() + result.stderr.toString()
-      expect(output).toContain(delta < 0 ? 'SIMULATED_REPLAY_PASS' : 'MISSED_PREOPEN_DEADLINE')
-      if (delta >= 0) expect(output).not.toContain('SIMULATED_REPLAY_PASS')
+      expect(JSON.parse(result.stdout.toString())).toEqual({
+        strategyEvidence: delta < 0 ? 'SIMULATED_REPLAY_PASS' : 'MISSED_PREOPEN_DEADLINE',
+      })
+      if (delta >= 0) expect(result.stderr.toString()).not.toContain('SIMULATED_REPLAY_PASS')
     }
   }
 })
