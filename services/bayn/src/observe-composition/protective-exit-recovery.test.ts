@@ -1465,6 +1465,31 @@ describe('protective exit and flat-at-close recovery', () => {
           )
         }
       }
+      // If the broker has not resized the 60-share stop, target and stop fills can settle
+      // the position while the stop is still working. Only a fully explained flat position qualifies.
+      const S = BrokerOrderStatus
+      for (const [filled, inventory] of [
+        [50, 0],
+        [49, 0],
+        [50, -1],
+      ] as const) {
+        const unresized = pair(canceled, 'rest', S.Canceled, S.PartiallyFilled, 10, filled, 60)
+        const orders = [fx.makeEntryOrder(at, OrderStatus.Filled, shares(100)), ...prior.orders, ...unresized.orders]
+        const positions = inventory === 0 ? [] : [fx.makePosition(at, shares(inventory))]
+        const cancels: string[] = []
+        const result = await run(fx, {
+          at,
+          reconciliation: fx.makeRecon(at, positions, orders, [prior.group, unresized.group]),
+          closeDue: true,
+          protective: [entry, old, canceled],
+          cancels,
+        })
+        if (filled === 50 && inventory === 0) expectCancellation(result, cancels, unresized.orders[1], at)
+        else {
+          expect(cancels).toEqual([])
+          expect(result).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+        }
+      }
     },
   )
 

@@ -126,10 +126,11 @@ const canReconcileExit = (
   // Only the original protective order may be canceled. A closing sale is never admitted here.
   if (inventory <= 0n)
     return (
-      disposals.length === 1 &&
       active.length === 1 &&
       active[0]?.status === OrderStatus.PartiallyFilled &&
-      BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms)
+      BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms) &&
+      // An unresized stop can still be working after its sibling and its own fills exhaust the last shares.
+      (disposals.length === 1 || (inventory === 0n && disposalRemainingAtoms(active[0], owned) === 0n))
     )
   return disposals.every((order) => {
     const remaining = disposalRemainingAtoms(order, owned)
