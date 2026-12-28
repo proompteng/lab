@@ -2,7 +2,11 @@ import { Effect } from 'effect'
 import type { JevPositionMark } from '@/src/cycle/runner/pass-observation'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { ceilDivSigned } from '@/src/fixed-point'
-import { intradayInstantNanos as ns, millisecondsAsNanos } from '@/src/market-data/intraday/time'
+import {
+  compareIntradayInstants,
+  intradayInstantNanos as ns,
+  millisecondsAsNanos,
+} from '@/src/market-data/intraday/time'
 import { quantityScale } from '@/src/quantity'
 import { isUtcSourceTimestamp } from '@/src/schemas'
 import type { AuditFill, AuditSession } from '@/tools/reports/live-profitability/evidence'
@@ -16,11 +20,12 @@ import type { AuditClocks } from '@/tools/reports/live-profitability/live-profit
 import type { PaperAudit } from './settled-paper'
 
 const policy = {
-  id: 'xenon-mature-giveback.v3',
+  id: 'xenon-mature-giveback.v5',
   basis: 'IEX_FULL_SIZE_GROSS_MARKS_BEFORE_FIRST_EXIT_FILL',
   grantsLiveCapitalAuthority: false,
   gainTickMs,
   gainMaxAgeMs,
+  sampledFloorSpansSeconds: [3, 15, 30],
   armBps: 30,
   minimumHoldMinutes: 75,
   givebackBpsOfPeak: 5_000,
@@ -85,17 +90,34 @@ export const replayPositionGains = (
   // This hindsight comparison is separate from the received quotes that can trigger a decision.
   const confirmedWindow = (from: bigint, until: bigint) => {
     let peak: Mark | null = null
-    let confirmedSamples = 0
+    const samples: { tick: bigint; at: string; gross: bigint }[] = []
     for (const q of quotes) {
       if (!q.stillDisplayed) continue
       const tick = ns(q.tickAt)
       if (tick < from || tick >= until) continue
-      confirmedSamples++
       const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
+      samples.push({ tick, at: q.tickAt, gross })
       if (peak === null || gross > BigInt(peak.grossMicros)) peak = { ...q, grossMicros: gross.toString() }
     }
+    const sampledFloors = policy.sampledFloorSpansSeconds.map((spanSeconds) => {
+      const span = millisecondsAsNanos(spanSeconds * 1_000)
+      const steps = Number(span / tickNs)
+      let best: { from: string; through: string; grossMicros: string } | null = null
+      for (let i = steps; i < samples.length; i++) {
+        const first = samples[i - steps]!
+        const last = samples[i]!
+        // Ticks are strictly increasing and grid-aligned. Any missing or withdrawn tick breaks the run.
+        if (last.tick - first.tick !== span) continue
+        let floor = first.gross
+        for (let j = i - steps + 1; j <= i; j++) if (samples[j]!.gross < floor) floor = samples[j]!.gross
+        if (best === null || floor > BigInt(best.grossMicros))
+          best = { from: first.at, through: last.at, grossMicros: floor.toString() }
+      }
+      return { spanSeconds, best }
+    })
     return {
-      confirmedSamples,
+      confirmedSamples: samples.length,
+      sampledFloors,
       peak,
       peakLessActualMicros: peak === null ? null : (BigInt(peak.grossMicros) - actual).toString(),
     }
@@ -365,6 +387,105 @@ export const measureExitTiming = (
   } as const
 }
 
+// A simultaneous mark uses only prices received at that tick. Later exchange updates can
+// qualify depth, never change the risk path. Every change in the open book starts a new path.
+export const measureJointExposure = (
+  episodes: readonly ClosedEpisode[],
+  grouped: ReadonlyMap<string, readonly GainQuote[]>,
+) => {
+  const legs = episodes
+    .map(({ entry, entered, exited }) => ({
+      id: entry.id,
+      symbol: entry.symbol,
+      sign: entry.side === OrderSide.Buy ? 1n : -1n,
+      qty: quantity(entered),
+      cost: tradedNotionalMicros(entered),
+      open: entered[0]!.at,
+      full: entered.at(-1)!.at,
+      reducing: exited[0]!.at,
+      flat: exited.at(-1)!.at,
+      quotes: new Map((grouped.get(entry.id) ?? []).map((q) => [ns(q.tickAt), q])),
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const cuts = [...new Set(legs.flatMap((l) => [l.open, l.full, l.reducing, l.flat]))].sort(compareIntradayInstants)
+  const windows = []
+  let partialFillTicks = 0
+  for (let i = 1; i < cuts.length; i++) {
+    const from = ns(cuts[i - 1]!)
+    const until = ns(cuts[i]!)
+    if (until <= from) continue
+    const held = legs.filter((l) => ns(l.open) <= from && ns(l.flat) >= until)
+    if (held.length < 2) continue
+    const possibleTicks = Number((until - 1n) / tickNs - from / tickNs)
+    if (held.some((l) => ns(l.full) > from || ns(l.reducing) < until)) {
+      partialFillTicks += possibleTicks
+      continue
+    }
+    if (new Set(held.map((l) => l.symbol)).size !== held.length)
+      return { status: 'UNAVAILABLE', reason: 'OVERLAPPING_SYMBOL' } as const
+    type Point = { at: string; grossMicros: string; fullSize: boolean; confirmed: boolean }
+    let peak: Point | null = null
+    let trough: Point | null = null
+    let maxDrawdown: { from: string; through: string; lossMicros: string } | null = null
+    let synchronizedTicks = 0,
+      fullSizeTicks = 0,
+      confirmedTicks = 0,
+      allLosingTicks = 0
+    ticks: for (const [tick, first] of held[0]!.quotes) {
+      if (tick <= from || tick >= until) continue
+      let gross = 0n
+      let losing = 0
+      let fullSize = true,
+        confirmed = true
+      for (const leg of held) {
+        const q = leg.quotes.get(tick)
+        if (q === undefined) continue ticks
+        const pnl = leg.sign * ((BigInt(q.priceMicros) * leg.qty) / quantityScale - leg.cost)
+        gross += pnl
+        if (pnl < 0n) losing++
+        if (BigInt(q.displayedShares) * quantityScale < leg.qty) fullSize = false
+        if (!q.stillDisplayed) confirmed = false
+      }
+      synchronizedTicks++
+      if (fullSize) fullSizeTicks++
+      if (fullSize && confirmed) confirmedTicks++
+      if (losing === held.length) allLosingTicks++
+      const point = { at: first.tickAt, grossMicros: gross.toString(), fullSize, confirmed: fullSize && confirmed }
+      if (peak !== null) {
+        const drop = BigInt(peak.grossMicros) - gross
+        if (maxDrawdown === null || drop > BigInt(maxDrawdown.lossMicros))
+          maxDrawdown = { from: peak.at, through: point.at, lossMicros: (drop > 0n ? drop : 0n).toString() }
+      }
+      if (peak === null || gross > BigInt(peak.grossMicros)) peak = point
+      if (trough === null || gross < BigInt(trough.grossMicros)) trough = point
+    }
+    const notional = (side: bigint) => held.reduce((sum, l) => sum + (l.sign === side ? l.cost : 0n), 0n).toString()
+    windows.push({
+      after: cuts[i - 1]!,
+      before: cuts[i]!,
+      entryIds: held.map((l) => l.id),
+      longEntryMicros: notional(1n),
+      shortEntryMicros: notional(-1n),
+      possibleTicks,
+      synchronizedTicks,
+      fullSizeTicks,
+      confirmedTicks,
+      allLosingTicks,
+      peak,
+      trough,
+      maxDrawdown,
+    })
+  }
+  const status = windows.some((w) => w.synchronizedTicks > 0)
+    ? 'OBSERVED'
+    : windows.length > 0
+      ? 'NO_SYNCHRONIZED_MARKS'
+      : partialFillTicks > 0
+        ? 'PARTIAL_ONLY'
+        : 'NO_OVERLAP'
+  return { status, basis: 'RECEIVED_IEX_EXIT_SIDE', partialFillTicks, windows } as const
+}
+
 export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGains')(function* (
   strategyProtocol: string | null,
   session: AuditSession,
@@ -427,9 +548,10 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   const positions = []
   for (const ep of episodes) {
     const exitTiming = measureExitTiming(ep, session, clocks)
+    const qty = quantity(ep.entered)
     const row = replayPositionGains(
       ep,
-      grouped.get(ep.entry.id) ?? [],
+      (grouped.get(ep.entry.id) ?? []).filter((q) => BigInt(q.displayedShares) * quantityScale >= qty),
       invalid ? null : holds.get(ep.entry.id),
       session.positionMarks,
       exitTiming.status === 'OBSERVED' ? exitTiming : undefined,
@@ -439,5 +561,11 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   }
   if (result._tag === 'Failure') return { ...unavailable(result.failure.reason), positions } as const
   const missing = positions.filter((row) => row.peak === null).length
-  return { ...identity, status: missing === 0 ? 'OBSERVED' : 'INCOMPLETE', missing, positions } as const
+  return {
+    ...identity,
+    status: missing === 0 ? 'OBSERVED' : 'INCOMPLETE',
+    missing,
+    positions,
+    jointExposure: measureJointExposure(episodes, grouped),
+  } as const
 })

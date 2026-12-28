@@ -701,6 +701,18 @@ describe('Jev timed-exit outage recovery and signaling', () => {
           delayMs: 1_000,
           observedAt: currentAt,
           protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+          protectionExitOrigin: {
+            strategyProtocolHash: f.baseCycle.identity.strategyProtocolHash,
+            entryDecisionHash: f.entryDecisionHash,
+            entryId: f.entryIntent.intentId,
+            parentId: f.entryOrder.brokerOrderId,
+            brokerOrderId: f.targetOrder.brokerOrderId,
+            symbol: f.entryOrder.symbol,
+            reason: JevExitReason.MaximumHold,
+            observedAt: currentAt,
+            requestedAt: currentAt,
+            acceptedAt: currentAt,
+          },
           logContext: {
             cycleId: f.baseCycle.identity.cycleId,
             intentId: f.protectionIntent.intentId,
@@ -795,6 +807,8 @@ describe('Jev timed-exit outage recovery and signaling', () => {
           expect(recovered.observation).toMatchObject({
             result: 'SUCCESS',
             waitReason: 'POST_MUTATION_RECONCILIATION',
+            protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+            protectionExitOrigin: { reason: JevExitReason.MaximumHold, requestedAt: currentAt, acceptedAt: currentAt },
           })
           expect(passCalls).toBe(2)
           expect(cancels).toBe(1)

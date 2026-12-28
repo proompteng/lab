@@ -121,6 +121,16 @@ eligible position independently, including when another position determines the 
 stays missing. The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
 by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
 
+`positionGains.jointExposure` starts a separate window whenever the set of held positions changes.
+It measures two or more fully entered positions strictly between fills. `partialFillTicks` counts skipped
+ticks inside partial entries or exits. Each window shows long and short entry notional and the gross
+gain or loss at simultaneous received IEX bids for longs and asks for shorts. `synchronizedTicks` requires
+a fresh quote for every leg at the same grid time. `allLosingTicks` counts when each leg was underwater.
+Shallow prices can measure exposure. Only `fullSizeTicks` had enough displayed shares across all legs,
+and `confirmedTicks` also passed the retrospective exchange check. Neither check changes the risk path.
+Peak and trough stay null without a simultaneous mark. Drawdown needs two marks and measures the largest
+decline from an earlier mark. Gaps can hide larger moves. These marks give no fill or hedge credit.
+
 For a verified original bracket release, `exitTiming` separates the exit request, canceled children, submission,
 first and final fills, observation and ledger availability. The request starts when Bayn records its cancellation
 command. The submit clock records an attempt. It cannot establish when a replacement was working at the broker.
@@ -131,6 +141,10 @@ is verified and `EXIT_REQUESTED` when only the command is verified. `beforeExit`
 before the split. `duringExit` runs from that time until the first fill, exclusive.
 A negative `peakLessActualMicros` means the actual gross close beat the
 best observed gross mark in that window. Missing marks stay null.
+In each window, `sampledFloors` shows the highest minimum gross across consecutive confirmed samples
+spanning 3, 15 and 30 seconds. A 15-second span requires six full-size observations. A missing or
+withdrawn quote breaks the run. Ties keep the earliest run. A null `best` means no complete run.
+The archive cannot establish continuous depth between samples or guarantee a fill.
 
 The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
 75 minutes. It stops forming new triggers at the verified split. It checks later marks at 3, 6, 12, 30 and
@@ -139,6 +153,12 @@ If exchange depth had already disappeared at that price, the estimate stays null
 a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
+
+`rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
+by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
+costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
+An unverified conviction decision makes the comparison unavailable. The controls overlap, so compare each
+one with the original result independently.
 
 When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
 only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
