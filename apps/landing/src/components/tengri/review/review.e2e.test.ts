@@ -194,6 +194,26 @@ test('opens a PR in Tengri, reads activity, checks, connected PRs and pins, and 
   expect(mock.calls('codex-run')).toHaveLength(0)
 })
 
+test('opening a thread in the compact panel preserves the file tree when expanded', async ({ page }) => {
+  const { pane, panel, open } = await setup(page)
+  await open()
+  await exactButton(panel, 'src/view.ts:5').click()
+  const tree = panel.getByRole('navigation', { name: 'Changed files' })
+  await expect(panel.locator('[data-new="5"][data-target]')).toBeVisible()
+  await expect(tree).toBeHidden()
+  await exactButton(pane, 'Expand preview').click()
+  await expect(tree).toBeVisible()
+  await exactButton(panel, 'Toggle file tree').click()
+  await expect(tree).toBeHidden()
+  await exactButton(pane, 'Show chat').click()
+  await exactButton(panel, 'Toggle file tree').click()
+  await exactButton(panel, 'Go to README.md').click()
+  await expect(tree).toBeHidden()
+  await exactButton(pane, 'Expand preview').click()
+  await expect(exactButton(panel, 'Switch to unified diff')).toBeVisible()
+  await expect(tree).toBeHidden()
+})
+
 test('renders aligned split and unified rows, context, inline threads and revision-aware viewed files', async ({
   page,
 }) => {

@@ -33,6 +33,8 @@ import { Button, copyText, Counts, External, Failure, Loading, type Location, Me
 import s from './diff.module.css'
 
 const noNotes: CommentThread[] = []
+const minWidthForDockedTree = 800
+
 function FilePatch({
   file,
   split,
@@ -211,7 +213,8 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
   const [search, setSearch] = useState(false)
   const [width, setWidth] = useState(0)
   const [sideBySide, setSideBySide] = useState<boolean>()
-  const [tree, setTree] = useState<boolean>()
+  const [dockedTree, setDockedTree] = useState<boolean>()
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const [wrap, setWrap] = useState(true)
   const [comments, setComments] = useState(true)
   const [collapsed, setCollapsed] = useState(new Set<string>())
@@ -229,8 +232,15 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
   const [value, save, storageError] = usePreference(storageKey(account, 'viewed:' + reviewKey(pr)))
   const prefix = pull.base.sha + ':' + pull.head.sha + ':'
   const viewed = useMemo(() => readViewed(value.startsWith(prefix) ? value.slice(prefix.length) : ''), [prefix, value])
-  const showTree = tree ?? width >= 990
-  const split = sideBySide ?? width - (showTree && width >= 800 ? 268 : 0) >= 680
+  // A thread can select a line before the first measurement. Dismissing
+  // the temporary drawer must never override the docked pane preference.
+  const compact = width < minWidthForDockedTree
+  const showTree = compact ? drawerOpen : (dockedTree ?? width >= 990)
+  const toggleTree = () => {
+    if (compact) setDrawerOpen(!drawerOpen)
+    else setDockedTree(!showTree)
+  }
+  const split = sideBySide ?? width - (showTree && !compact ? 268 : 0) >= 680
   const term = query.trim().toLowerCase()
   const results = useMemo(
     () =>
@@ -247,6 +257,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
     const el = root.current!
     const observer = new ResizeObserver(([e]) => {
       if (e.contentRect.width) setWidth(e.contentRect.width)
+      if (e.contentRect.width >= minWidthForDockedTree) setDrawerOpen(false)
     })
     observer.observe(el)
     return () => observer.disconnect()
@@ -277,7 +288,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
         return toggled(old, path)
       })
       reveal(path)
-      if (width < 800) setTree(false)
+      setDrawerOpen(false)
       setActive(path)
       requestAnimationFrame(() => {
         const panel = panels.current.get(path)
@@ -294,7 +305,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
         el.scrollIntoView({ block: el === panel ? 'start' : 'center', inline: 'nearest' })
       })
     },
-    [notice, width, reveal],
+    [notice, reveal],
   )
   const [resolved, setResolved] = useState<Location>()
   const focus = link?.hash ? (resolved?.hash === link.hash ? resolved : undefined) : link
@@ -366,7 +377,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
           searchRef.current?.focus()
         }
         if (e.key === 'Escape' && search) findOrClose(false)
-        else if (e.key === 'Escape' && showTree && width < 800) setTree(false)
+        else if (e.key === 'Escape' && drawerOpen) setDrawerOpen(false)
       }}
     >
       <div className={s.tools}>
@@ -392,7 +403,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
               checked: comments,
               select: () => setComments(!comments),
             },
-            { label: 'Changed files', icon: ListTree, checked: showTree, select: () => setTree(!showTree) },
+            { label: 'Changed files', icon: ListTree, checked: showTree, select: toggleTree },
           ]}
         />
         <span className={s.flex} />
@@ -402,7 +413,7 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
           </span>
         )}
         <Button label="Search diff" icon={Search} aria-pressed={search} onClick={() => findOrClose(!search)} />
-        <Button label="Toggle file tree" icon={PanelRight} aria-pressed={showTree} onClick={() => setTree(!showTree)} />
+        <Button label="Toggle file tree" icon={PanelRight} aria-pressed={showTree} onClick={toggleTree} />
       </div>
       {search && (
         <div className={s.tools}>
@@ -539,8 +550,13 @@ export function Diff({ focus: link, visible }: { focus?: Location; visible: bool
               )
             })}
           </div>
-          {showTree && width < 800 && (
-            <button type="button" className={s.dismiss} onClick={() => setTree(false)} aria-label="Close file tree" />
+          {showTree && compact && (
+            <button
+              type="button"
+              className={s.dismiss}
+              onClick={() => setDrawerOpen(false)}
+              aria-label="Close file tree"
+            />
           )}
           {showTree && <FileTree files={results} active={active} pick={pick} viewed={viewed} />}
         </div>
