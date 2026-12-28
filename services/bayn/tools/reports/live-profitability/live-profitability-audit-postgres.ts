@@ -2057,6 +2057,7 @@ export const readTimedProfitability = (
           clocks: {
             available,
             decisions: decisions.decisions,
+            entryBindings: decisions.entryBindings,
             v53ExitPlans: decisions.v53ExitPlans,
             nextOpen: decisions.nextOpen,
             strategyProtocol: decisions.strategyProtocol,
