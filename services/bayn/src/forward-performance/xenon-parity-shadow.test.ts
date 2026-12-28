@@ -2991,3 +2991,72 @@ describe('paired v59 attribution validity regressions', () => {
     expect(spoofSummary.verdict).toBe('NEGATIVE_OR_ZERO_INCREMENTAL_EDGE')
   })
 })
+
+test.each(['2026-12-14', '2027-01-04'])(
+  'allocates regulatory fees in fill order within each trajectory on %s',
+  (sessionDate) => {
+    const input = {
+      sessionDate,
+      totalMinutes: 390 as const,
+      openingEquityMicros: '93005280000',
+      priorHistory: makeFlatHistory(),
+      minuteBarsBySymbol: makeSyntheticBars(390),
+      slippageBps: 2,
+      applyRegulatoryFees: true,
+      protocolSchemaVersion: 'bayn.jev.protocol.v59' as const,
+      liveLegs: [],
+    }
+    const det = Result.getOrThrow(simulateXenonParityShadow(input))
+    const jevEvaluations = approveAllEvaluations(det).map((ev) =>
+      ['AAPL', 'GOOGL'].includes(ev.symbol)
+        ? { ...ev, decisionStatus: 'NO_TRADE' as const, activeAdmitted: false, activeReason: 'VETO' }
+        : ev,
+    )
+    const parity = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations }))
+    const gated = parity.v59ApprovalParity!
+    const reentry = gated.v59ReentryParity!
+    expect(parity.theoreticalLegs).toEqual(det.theoreticalLegs)
+    expect(gated.v59GatedTrajectoryLegCount).toBeLessThan(det.theoreticalLegCount)
+    expect(reentry.trajectoryLegCount).toBeGreaterThan(0)
+
+    for (const [legs, fees, net] of [
+      [det.theoreticalLegs, det.theoreticalFeesMicros, det.theoreticalNetPnlMicros],
+      [gated.v59GatedTrajectoryLegs, gated.v59GatedTrajectoryFeesMicros, gated.v59GatedTrajectoryNetPnlMicros],
+      [reentry.trajectoryLegs, reentry.trajectoryFeesMicros, reentry.trajectoryNetPnlMicros],
+    ] as const) {
+      const fills = legs
+        .flatMap((leg) => [
+          { leg, minute: leg.entryMinute, entry: true, price: leg.entryPriceMicros },
+          { leg, minute: leg.exitMinute, entry: false, price: leg.exitPriceMicros },
+        ])
+        .sort(
+          (a, b) =>
+            a.minute - b.minute || Number(b.entry) - Number(a.entry) || a.leg.symbol.localeCompare(b.leg.symbol),
+        )
+      const byLeg = new Map<XenonTheoreticalLeg, bigint>()
+      const ceilCent = (amount: bigint, unit = 10_000n) => ((amount + unit - 1n) / unit) * 10_000n
+      let sellMicros = 0n
+      let taf = 0n
+      let shares = 0n
+      let prior = 0n
+      for (const { leg, entry, price } of fills) {
+        const quantity = BigInt(leg.shares)
+        shares += quantity
+        if (entry === (leg.side === 'SHORT')) {
+          sellMicros += quantity * BigInt(price)
+          const perOrder = quantity * 195n
+          if (sessionDate === '2027-01-04') taf += perOrder > 9_790_000n ? 9_790_000n : perOrder
+        }
+        const total = ceilCent(sellMicros * 206n, 100_000_000_000n) + ceilCent(shares * 3n) + ceilCent(taf)
+        byLeg.set(leg, (byLeg.get(leg) ?? 0n) + total - prior)
+        prior = total
+      }
+      expect(BigInt(fees)).toBe(prior)
+      for (const leg of legs) {
+        expect(BigInt(leg.feesMicros)).toBe(byLeg.get(leg)!)
+        expect(BigInt(leg.netPnlMicros)).toBe(BigInt(leg.grossPnlMicros) - byLeg.get(leg)!)
+      }
+      expect(BigInt(net)).toBe(legs.reduce((total, leg) => total + BigInt(leg.grossPnlMicros), 0n) - prior)
+    }
+  },
+)

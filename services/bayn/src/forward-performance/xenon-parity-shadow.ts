@@ -22,7 +22,7 @@ import {
 } from '../jev/v59-rolling-opportunity-gate'
 import { v59P2SingleLegSelectionPolicyHash, type V59P2ConcentrationPolicy } from '../jev/v59-xenon-features'
 import { quantityScale } from '../quantity'
-import { calculateSessionFees } from '../strategy/execution-model/fees'
+import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import {
   defaultXenonFrozenRankingInputs,
@@ -410,6 +410,56 @@ interface PendingSimEntry {
 const plannedShares = (order: XenonPlannedEnterOrder): bigint =>
   order.notionalMicros / order.bracketMicros.entryLimitPriceMicros
 
+const regulatoryFill = (symbol: string, side: 'buy' | 'sell', shares: bigint, price: bigint): FeeInput => ({
+  symbol,
+  side,
+  quantityAtoms: shares * quantityScale,
+  notionalMicros: shares * price,
+})
+
+const regulatoryFees = (fills: readonly FeeInput[], date: string): Result.Result<bigint, XenonParityError> => {
+  const fees = calculateSessionFees(fills, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, date)
+  return Result.isFailure(fees)
+    ? Result.fail({
+        _tag: 'XenonParityError',
+        message: `Failed to compute regulatory fees on ${date}: ${fees.failure._tag}`,
+      })
+    : Result.succeed(fees.success.totalMicros)
+}
+
+// Each trajectory owns its fills. Charge the marginal session fee when a fill occurs,
+// so reentry sees the final net of each closed leg without looking ahead.
+const createTrajectoryFees = (date: string | null, bps: number) => {
+  const fills: FeeInput[] = []
+  let charged = 0n
+  const entryFees = new Map<string, bigint>()
+  const charge = (position: ActiveSimPosition, isEntry: boolean, price: bigint) => {
+    if (date === null) return Result.succeed(computeSideFeeMicros(position.shares * price, bps))
+    const buy = (position.order.side === 'LONG') === isEntry
+    fills.push(regulatoryFill(position.order.symbol, buy ? 'buy' : 'sell', position.shares, price))
+    const total = regulatoryFees(fills, date)
+    if (Result.isFailure(total)) return Result.fail(total.failure)
+    const delta = total.success - charged
+    charged = total.success
+    return Result.succeed(delta)
+  }
+  return {
+    enter: (position: ActiveSimPosition) => {
+      const fee = charge(position, true, position.entryPriceMicros)
+      if (Result.isSuccess(fee)) entryFees.set(position.order.symbol, fee.success)
+      return fee
+    },
+    close: (position: ActiveSimPosition, exitPrice: bigint): Result.Result<bigint, XenonParityError> => {
+      const entry = entryFees.get(position.order.symbol)
+      if (entry === undefined) {
+        return Result.fail({ _tag: 'XenonParityError', message: `Missing entry fee for ${position.order.symbol}` })
+      }
+      entryFees.delete(position.order.symbol)
+      return Result.map(charge(position, false, exitPrice), (exit) => entry + exit)
+    },
+  }
+}
+
 const closeSimPosition = (
   position: ActiveSimPosition,
   exitMinute: number,
@@ -417,8 +467,7 @@ const closeSimPosition = (
   exitBenchmarkMicros: bigint,
   exitReason: XenonTheoreticalLeg['exitReason'],
   slippageBps: number,
-  feeBpsPerSide: number,
-  sessionDateForRegulatoryFees: string | null,
+  fees: ReturnType<typeof createTrajectoryFees>,
 ): Result.Result<XenonTheoreticalLeg, XenonParityError> => {
   const isLong = position.order.side === 'LONG'
   const exitPriceMicros = applyAdverseSlippage(rawExitPriceMicros, !isLong, slippageBps)
@@ -428,40 +477,9 @@ const closeSimPosition = (
     ? (exitPriceMicros - position.entryPriceMicros) * position.shares
     : (position.entryPriceMicros - exitPriceMicros) * position.shares
 
-  let feesMicros: bigint
-  if (feeBpsPerSide > 0) {
-    feesMicros =
-      computeSideFeeMicros(entryNotionalMicros, feeBpsPerSide) + computeSideFeeMicros(exitNotionalMicros, feeBpsPerSide)
-  } else if (sessionDateForRegulatoryFees !== null) {
-    const qtyAtoms = position.shares * quantityScale
-    const entrySide: 'buy' | 'sell' = isLong ? 'buy' : 'sell'
-    const exitSide: 'buy' | 'sell' = isLong ? 'sell' : 'buy'
-    const feeResult = calculateSessionFees(
-      [
-        {
-          symbol: position.order.symbol,
-          side: entrySide,
-          quantityAtoms: qtyAtoms,
-          notionalMicros: entryNotionalMicros,
-        },
-        { symbol: position.order.symbol, side: exitSide, quantityAtoms: qtyAtoms, notionalMicros: exitNotionalMicros },
-      ],
-      intradayExecutionModel,
-      1_000_000n,
-      cryptoMaximumTakerFeeBps,
-      sessionDateForRegulatoryFees,
-    )
-    if (Result.isFailure(feeResult)) {
-      return Result.fail({
-        _tag: 'XenonParityError',
-        message: `Failed to compute regulatory fees for ${position.order.symbol} on ${sessionDateForRegulatoryFees}: ${feeResult.failure._tag}`,
-      })
-    }
-    feesMicros = feeResult.success.totalMicros
-  } else {
-    feesMicros = 0n
-  }
-
+  const fee = fees.close(position, exitPriceMicros)
+  if (Result.isFailure(fee)) return Result.fail(fee.failure)
+  const feesMicros = fee.success
   const netPnlMicros = grossPnlMicros - feesMicros
   const entryVsSignalBpsRaw =
     position.signalPriceMicros !== null && position.signalPriceMicros > 0n
@@ -793,7 +811,13 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
     },
   })
 
+  const fees = createTrajectoryFees(sessionDateForRegulatoryFees, feeBpsPerSide)
   const openPositions = new Map<string, ActiveSimPosition>()
+  const orderedPositions = () => {
+    const positions = [...openPositions.entries()]
+    if (sessionDateForRegulatoryFees !== null) positions.sort(([a], [b]) => compareCodePoint(a, b))
+    return positions
+  }
   const pendingEntries: PendingSimEntry[] = []
   const theoreticalLegs: XenonTheoreticalLeg[] = []
   const closedLegsBySymbol = new Map<string, XenonTheoreticalLeg[]>()
@@ -876,8 +900,16 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       pendingEntries.push(...remaining)
     }
 
+    // Opening fills precede exits. Break simultaneous ties by symbol, never basket rank.
+    const activePositions = orderedPositions()
+    for (const [, pos] of activePositions) {
+      if (pos.entryMinute !== m || pos.entryPriceSource !== 'NEXT_OPEN') continue
+      const fee = fees.enter(pos)
+      if (Result.isFailure(fee)) return Result.fail(fee.failure)
+    }
+
     // 1. Check stop, max-hold, and EOD flatten exits on active positions causally at minute m.
-    for (const [symbol, pos] of openPositions.entries()) {
+    for (const [symbol, pos] of activePositions) {
       if (m < pos.entryMinute) continue
       const bar = barAt(symbol, m)
       if (bar === null) {
@@ -897,8 +929,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
               fallbackMicros,
               'EOD_FLATTEN',
               input.slippageBps,
-              feeBpsPerSide,
-              sessionDateForRegulatoryFees,
+              fees,
             )
             if (Result.isFailure(closed)) return Result.fail(closed.failure)
             recordClosedLeg(closed.success)
@@ -925,8 +956,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           exitBenchmark,
           openingGapStopHit ? 'STOP' : pos.pendingExitReason,
           input.slippageBps,
-          feeBpsPerSide,
-          sessionDateForRegulatoryFees,
+          fees,
         )
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
         recordClosedLeg(closed.success)
@@ -945,16 +975,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           : barOpenMicros > stopMicros
             ? barOpenMicros
             : stopMicros
-        const closed = closeSimPosition(
-          pos,
-          m,
-          fillBase,
-          stopMicros,
-          'STOP',
-          input.slippageBps,
-          feeBpsPerSide,
-          sessionDateForRegulatoryFees,
-        )
+        const closed = closeSimPosition(pos, m, fillBase, stopMicros, 'STOP', input.slippageBps, fees)
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
         recordClosedLeg(closed.success)
         openPositions.delete(symbol)
@@ -962,16 +983,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
       if (m >= flattenMinute) {
         const closeMicros = toMicros(bar.close)
-        const closed = closeSimPosition(
-          pos,
-          m,
-          closeMicros,
-          closeMicros,
-          'EOD_FLATTEN',
-          input.slippageBps,
-          feeBpsPerSide,
-          sessionDateForRegulatoryFees,
-        )
+        const closed = closeSimPosition(pos, m, closeMicros, closeMicros, 'EOD_FLATTEN', input.slippageBps, fees)
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
         recordClosedLeg(closed.success)
         openPositions.delete(symbol)
@@ -1020,16 +1032,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           continue
         }
         const closeMicros = toMicros(bar.close)
-        const closed = closeSimPosition(
-          pos,
-          m,
-          closeMicros,
-          closeMicros,
-          'MAX_HOLD',
-          input.slippageBps,
-          feeBpsPerSide,
-          sessionDateForRegulatoryFees,
-        )
+        const closed = closeSimPosition(pos, m, closeMicros, closeMicros, 'MAX_HOLD', input.slippageBps, fees)
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
         recordClosedLeg(closed.success)
         openPositions.delete(symbol)
@@ -1173,16 +1176,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
           continue
         }
         coverageGaps.push(`EXIT_CLOSE_FALLBACK:${order.symbol}:m${m}`)
-        const closed = closeSimPosition(
-          active,
-          m,
-          exitBenchmark,
-          exitBenchmark,
-          reason,
-          input.slippageBps,
-          feeBpsPerSide,
-          sessionDateForRegulatoryFees,
-        )
+        const closed = closeSimPosition(active, m, exitBenchmark, exitBenchmark, reason, input.slippageBps, fees)
         if (Result.isFailure(closed)) return Result.fail(closed.failure)
         recordClosedLeg(closed.success)
         openPositions.delete(order.symbol)
@@ -1266,13 +1260,18 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
       }
       if (order.tag.startsWith('P2_MID')) enteredP2ThisMinute = true
     }
+    for (const [, pos] of orderedPositions()) {
+      if (pos.entryMinute !== m || pos.entryPriceSource !== 'SIGNAL_CLOSE_FALLBACK') continue
+      const fee = fees.enter(pos)
+      if (Result.isFailure(fee)) return Result.fail(fee.failure)
+    }
     if (enteredP2ThisMinute) {
       completedP2Baskets += 1
     }
   }
 
   // Close any remaining open positions at final available bar.
-  for (const [symbol, pos] of openPositions.entries()) {
+  for (const [symbol, pos] of orderedPositions()) {
     const fallbackClose = lastKnownClose.get(symbol)
     if (fallbackClose !== undefined && finitePositive(fallbackClose)) {
       coverageGaps.push(`FORCE_CLOSE_EOD:${symbol}`)
@@ -1284,8 +1283,7 @@ const runXenonCausalTrajectory = (params: TrajectoryParams): Result.Result<Traje
         fallbackMicros,
         'EOD_FLATTEN',
         input.slippageBps,
-        feeBpsPerSide,
-        sessionDateForRegulatoryFees,
+        fees,
       )
       if (Result.isFailure(closed)) return Result.fail(closed.failure)
       recordClosedLeg(closed.success)
@@ -2626,6 +2624,20 @@ const excludingBestSession = (values: readonly bigint[]): bigint | null => {
   return total - best
 }
 
+const pairedBookNet = (legs: readonly XenonTheoreticalLeg[], date: string | null) => {
+  if (date === null) return Result.succeed(legs.reduce((net, leg) => net + BigInt(leg.netPnlMicros), 0n))
+  const fills = legs.flatMap((leg) => {
+    const shares = BigInt(leg.shares)
+    const long = leg.side === 'LONG'
+    return [
+      regulatoryFill(leg.symbol, long ? 'buy' : 'sell', shares, BigInt(leg.entryPriceMicros)),
+      regulatoryFill(leg.symbol, long ? 'sell' : 'buy', shares, BigInt(leg.exitPriceMicros)),
+    ]
+  })
+  const gross = legs.reduce((sum, leg) => sum + BigInt(leg.grossPnlMicros), 0n)
+  return Result.map(regulatoryFees(fills, date), (fees) => gross - fees)
+}
+
 export const summarizeXenonV59PairedEvidence = (
   receipts: readonly XenonParityShadowReceipt[],
   options?: { readonly minPairedSessions?: number },
@@ -2722,11 +2734,26 @@ export const summarizeXenonV59PairedEvidence = (
       const contribution = -BigInt(cmp.theoreticalNetPnlMicros)
       incrementalBySymbol.set(cmp.symbol, (incrementalBySymbol.get(cmp.symbol) ?? 0n) + contribution)
     }
-    for (const leg of approval.v59GatedTrajectoryLegs) {
-      gatedDeltaBySymbol.set(leg.symbol, (gatedDeltaBySymbol.get(leg.symbol) ?? 0n) + BigInt(leg.netPnlMicros))
-    }
-    for (const leg of receipt.theoreticalLegs) {
-      gatedDeltaBySymbol.set(leg.symbol, (gatedDeltaBySymbol.get(leg.symbol) ?? 0n) - BigInt(leg.netPnlMicros))
+    // Replace one symbol at a time in canonical order. The deltas telescope to the
+    // session difference, and cent rounding never credits a symbol with identical fills.
+    let book = receipt.theoreticalLegs
+    const gated = approval.v59GatedTrajectoryLegs
+    const regulatoryDate =
+      receipt.feeBpsPerSide === 0 &&
+      (receipt.theoreticalFeesMicros !== '0' || approval.v59GatedTrajectoryFeesMicros !== '0')
+        ? receipt.sessionDate
+        : null
+    const initial = pairedBookNet(book, regulatoryDate)
+    if (Result.isFailure(initial)) return Result.fail(initial.failure)
+    let previousNet = initial.success
+    const symbols = new Set([...book, ...gated].map((leg) => leg.symbol))
+    for (const symbol of [...symbols].sort(compareCodePoint)) {
+      book = [...book.filter((leg) => leg.symbol !== symbol), ...gated.filter((leg) => leg.symbol === symbol)]
+      const net = pairedBookNet(book, regulatoryDate)
+      if (Result.isFailure(net)) return Result.fail(net.failure)
+      const delta = net.success - previousNet
+      gatedDeltaBySymbol.set(symbol, (gatedDeltaBySymbol.get(symbol) ?? 0n) + delta)
+      previousNet = net.success
     }
   }
 
