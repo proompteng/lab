@@ -56,6 +56,25 @@ const withOwnedWorkerEntryTarget = (
   }
 }
 
+const restoreSharedOrderArrays = (
+  request: DecisionConstructionRequest,
+  sharedOrderRiskIndices: readonly number[] | undefined,
+): DecisionConstructionRequest => {
+  if (sharedOrderRiskIndices === undefined || sharedOrderRiskIndices.length === 0) return request
+  const plannerOrders = request.input.plannerInput?.brokerState?.orders
+  const riskInputs = request.input.riskInputs
+  if (!Array.isArray(plannerOrders) || !Array.isArray(riskInputs)) return request
+  const restored = [...riskInputs]
+  for (const index of sharedOrderRiskIndices) {
+    const riskInput = restored[index]
+    if (riskInput === undefined || riskInput.state === undefined) continue
+    restored[index] = { ...riskInput, state: { ...riskInput.state, orders: plannerOrders } }
+  }
+  return request._tag === 'Observe'
+    ? { _tag: 'Observe', input: { ...request.input, riskInputs: restored } }
+    : { _tag: 'Execution', input: { ...request.input, riskInputs: restored } }
+}
+
 if (parentPort !== null) {
   const port = parentPort
   const requests = Effect.gen(function* () {
@@ -75,9 +94,12 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request, ownedEntryTarget }) => {
+        Effect.flatMap(({ id, request, ownedEntryTarget, sharedOrderRiskIndices }) => {
+          const withOrders = restoreSharedOrderArrays(request, sharedOrderRiskIndices)
           const prepared =
-            ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : { request, ownedTarget: undefined }
+            ownedEntryTarget === true
+              ? withOwnedWorkerEntryTarget(withOrders)
+              : { request: withOrders, ownedTarget: undefined }
           return constructDecision(prepared.request).pipe(
             Effect.flatMap((response) =>
               sampleRuntimeMemory.pipe(

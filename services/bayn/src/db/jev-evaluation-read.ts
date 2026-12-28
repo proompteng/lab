@@ -3,6 +3,7 @@ import { Effect, Schema } from 'effect'
 
 import { operationalError } from '../errors'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
+import { createBoundedLruMap, type BoundedLruMap } from '../lru'
 import {
   decodeJevEvaluationReceipt,
   decodeJevEvaluationRequest,
@@ -27,10 +28,60 @@ const ObservationRow = Schema.Struct({
   payload: Schema.Unknown,
   matching_request_ids: Schema.Array(Sha256Schema),
 })
+export interface VerifiedObservationTuple {
+  readonly contentHash: string
+  readonly tupleVersion: string
+  readonly pgSha256: string
+}
+
+const observationTuplesByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, VerifiedObservationTuple>>()
+const observationHashesByCycleByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, string>>()
+
+const observationTupleCacheFor = (sql: PgClient.PgClient) => {
+  let cache = observationTuplesByClient.get(sql)
+  if (cache === undefined) {
+    cache = createBoundedLruMap<string, VerifiedObservationTuple>(16)
+    observationTuplesByClient.set(sql, cache)
+  }
+  return cache
+}
+
+const cycleObservationCacheFor = (sql: PgClient.PgClient) => {
+  let cache = observationHashesByCycleByClient.get(sql)
+  if (cache === undefined) {
+    cache = createBoundedLruMap<string, string>(16)
+    observationHashesByCycleByClient.set(sql, cache)
+  }
+  return cache
+}
+
+export const getVerifiedObservationTuple = (
+  sql: PgClient.PgClient,
+  contentHash: string,
+): VerifiedObservationTuple | undefined => observationTupleCacheFor(sql).get(contentHash)
+
+export const getVerifiedObservationTupleForCycle = (
+  sql: PgClient.PgClient,
+  cycleId: string,
+): VerifiedObservationTuple | undefined => {
+  const contentHash = cycleObservationCacheFor(sql).get(cycleId)
+  return contentHash === undefined ? undefined : observationTupleCacheFor(sql).get(contentHash)
+}
+
+export const setVerifiedObservationTuple = (
+  sql: PgClient.PgClient,
+  entry: VerifiedObservationTuple,
+  cycleId?: string,
+): void => {
+  observationTupleCacheFor(sql).set(entry.contentHash, entry)
+  if (cycleId !== undefined) cycleObservationCacheFor(sql).set(cycleId, entry.contentHash)
+}
+
 const SealedObservationRow = Schema.Struct({
   content_hash: Sha256Schema,
   payload: Schema.NullOr(Schema.Unknown),
   observation_pg_sha256: Sha256Schema,
+  observation_tuple_version: Schema.String,
   seal_verified: Schema.Boolean,
   matching_request_ids: Schema.Array(Sha256Schema),
 })
@@ -146,6 +197,9 @@ export const requireJevCandidateObservations = (
       const useSingleSeal = sealEntries.length === 1
       const singleSealHash = useSingleSeal ? sealEntries[0]![0] : null
       const singleSealDigest = useSingleSeal ? sealEntries[0]![1] : null
+      const pinnedTuple = singleSealHash === null ? undefined : getVerifiedObservationTuple(sql, singleSealHash)
+      const singleSealTupleVersion =
+        pinnedTuple !== undefined && pinnedTuple.pgSha256 === singleSealDigest ? pinnedTuple.tupleVersion : null
       const sealedRows = yield* Schema.decodeUnknownEffect(
         Schema.Array(SealedObservationRow),
         strictParseOptions,
@@ -153,7 +207,15 @@ export const requireJevCandidateObservations = (
         yield* sql`
           WITH ${matchedObservations}, digested AS MATERIALIZED (
             SELECT observation.content_hash, observation.payload, matched.matching_request_ids,
-              encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex') AS pg_sha256
+              (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) AS observation_tuple_version,
+              CASE
+                WHEN ${singleSealHash}::text IS NOT NULL
+                  AND ${singleSealTupleVersion}::text IS NOT NULL
+                  AND observation.content_hash = ${singleSealHash}::text
+                  AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${singleSealTupleVersion}::text
+                THEN ${singleSealDigest}::text
+                ELSE encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex')
+              END AS pg_sha256
             FROM matched
             JOIN intraday_candidate_observations AS observation USING (content_hash)
           )
@@ -166,6 +228,7 @@ export const requireJevCandidateObservations = (
               ELSE observation.payload
             END AS payload,
             observation.pg_sha256 AS observation_pg_sha256,
+            observation.observation_tuple_version,
             (
               ${singleSealHash}::text IS NOT NULL
               AND observation.content_hash = ${singleSealHash}::text
@@ -180,6 +243,11 @@ export const requireJevCandidateObservations = (
         if (row.seal_verified && row.payload === null) {
           if (options?.verifiedObservationSeals?.get(row.content_hash) !== row.observation_pg_sha256)
             return yield* jevEvaluationReadError('Jev candidate observation seal differs from its committed identity')
+          setVerifiedObservationTuple(sql, {
+            contentHash: row.content_hash,
+            tupleVersion: row.observation_tuple_version,
+            pgSha256: row.observation_pg_sha256,
+          })
         } else {
           if (
             row.payload === null ||
@@ -189,6 +257,11 @@ export const requireJevCandidateObservations = (
               'Jev candidate observation content differs from its committed identity',
             )
           options?.onObservationSealVerified?.(row.content_hash, row.observation_pg_sha256)
+          setVerifiedObservationTuple(sql, {
+            contentHash: row.content_hash,
+            tupleVersion: row.observation_tuple_version,
+            pgSha256: row.observation_pg_sha256,
+          })
         }
         for (const requestId of row.matching_request_ids) matched.add(requestId)
       }

@@ -650,11 +650,13 @@ const executionMaterialIssues = (
     // Rehydrate before evaluate() runs the full StateSchema checks and reproduces every approval hash.
     if (
       risk.facts?.state.orders === 'PLANNER' &&
-      (!requiresDurableRiskFacts || !isProtectedEntryTarget(document.strategyDecision) || plannerInput === undefined)
+      (!requiresDurableRiskFacts ||
+        (!isProtectedEntryTarget(document.strategyDecision) && !isFlatExecutionTarget(document.strategyDecision)) ||
+        plannerInput === undefined)
     ) {
       issues.push({
         path: ['deltaRisk', index, 'facts', 'state', 'orders'],
-        issue: 'requires the verified entry planner order history',
+        issue: 'requires the verified planner order history',
       })
       continue
     }

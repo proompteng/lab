@@ -88,7 +88,12 @@ export const selectFundedXenonBasket = (
       }
       const inf = lookup(symbol)
       if (inf === undefined) {
-        entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+        const ctx = contextBySymbol.get(symbol)
+        const preExcludedForFunding =
+          ctx !== undefined && (yield* fundV59Order(observation, capacity, order, ctx)) === null
+        entryPlanRejections[symbol] = preExcludedForFunding
+          ? 'NO_FUNDED_CANDIDATES'
+          : 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
       const filterDecision = evaluateV59XenonJevFilter({

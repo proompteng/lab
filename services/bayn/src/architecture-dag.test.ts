@@ -266,6 +266,7 @@ describe('architecture DAG and layering invariants', () => {
       'db/cash-settlements.ts',
       'db/fee-accruals.ts',
       'db/intent-bindings.ts',
+      'db/jev-evaluation-read.ts',
       'hash.ts',
       'immutable-evidence.ts',
       'jev/chart-evidence.ts',

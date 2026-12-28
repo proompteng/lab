@@ -567,4 +567,49 @@ describeJevBatchPostgres((postgres) => {
       )
     },
   )
+
+  test('executeJevInferenceWork skips job-read before claim and falls back fail-closed on tuple tampering', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        const sql = yield* PgClient.PgClient
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const calls: string[] = []
+        const completed = yield* executeJevInferenceWork(plan.batchId).pipe(
+          Effect.provideService(JevInferenceWorkStore, {
+            ...work,
+            read: (jobId) =>
+              Effect.sync(() => {
+                calls.push('read')
+              }).pipe(Effect.andThen(work.read(jobId))),
+            claim: (jobId, controller) =>
+              Effect.sync(() => {
+                calls.push('claim')
+              }).pipe(Effect.andThen(work.claim(jobId, controller))),
+          }),
+        )
+        expect(completed?.status).toBe('Completed')
+        expect(calls).toEqual(['claim'])
+
+        const resumed = yield* work.resume(plan.cycleId, plan.authorityGenerationHash)
+        expect(resumed?.batchId).toBe(plan.batchId)
+        const loaded = yield* batches.read(plan.batchId)
+        expect(loaded?.result).not.toBeNull()
+
+        // Mutating either immutable table invalidates its MVCC tuple version and fails closed via fallback.
+        yield* sql`ALTER TABLE intraday_candidate_observations DISABLE TRIGGER intraday_candidate_observations_immutable`
+        yield* sql`UPDATE intraday_candidate_observations SET payload = payload || '{"sourceChanged": true}'::jsonb
+          WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations ENABLE TRIGGER intraday_candidate_observations_immutable`
+        expect(yield* work.resume(plan.cycleId, plan.authorityGenerationHash).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+        })
+        expect(yield* batches.read(plan.batchId).pipe(Effect.result)).toMatchObject({ _tag: 'Failure' })
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
 })

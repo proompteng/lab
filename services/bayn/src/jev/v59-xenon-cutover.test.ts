@@ -1926,4 +1926,53 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       failure: { _tag: 'JevContractError', observationCheck: 'SNAPSHOT' },
     })
   })
+
+  test('pre-excludes stopped-out LONG and unshortable SHORT candidates before Jev dispatch on live v59', async () => {
+    const base = makeV59Fixture({ trending: false, barVolume: 5_000, shortAllowed: true })
+    const legs = Result.getOrThrow(xenonEntryOrdersWithFeatures(base.owned.verified, { graceMinutes: 2 }))
+    const longSymbol = legs.find((l) => l.order.side === 'LONG')?.order.symbol
+    const shortSymbol = legs.find((l) => l.order.side === 'SHORT')?.order.symbol
+    expect(longSymbol).toBeDefined()
+    expect(shortSymbol).toBeDefined()
+
+    const portfolioWithLongCooldown = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: base.portfolio.brokerState,
+        sessionStoppedSides: [{ symbol: longSymbol!, side: 'LONG', stoppedAt: base.observedAt }],
+      }),
+    )
+    const eligibility = { ...base.observation.payload.equityShortEligibility! }
+    delete eligibility[shortSymbol!]
+    const obs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: base.draft.identity.cycleId,
+        authorityGenerationHash: 'c'.repeat(64),
+        portfolio: portfolioWithLongCooldown,
+        protocol: base.protocol,
+        snapshot: base.snapshot,
+        xenonHistory: base.observation.payload.xenonHistory!,
+        equityShortEligibility: eligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(makeOwnedJevObservation({ ...obs.payload, snapshot: base.snapshot }))
+    const expiresAt = new Date(Date.parse(base.observedAt) + base.protocol.inferenceValidityMs).toISOString()
+    const batch = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const longCandidate = batch.plan.candidates.find((c) => c.symbol === longSymbol)
+    const shortCandidate = batch.plan.candidates.find((c) => c.symbol === shortSymbol)
+    expect(longCandidate).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.PostStopCooldown,
+    })
+    expect(shortCandidate).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.DeterministicSignal,
+    })
+    const requestedSymbols = batch.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+    expect(requestedSymbols).not.toContain(longSymbol!)
+    expect(requestedSymbols).not.toContain(shortSymbol!)
+  })
 })

@@ -9,7 +9,7 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
-import { usesXenonVetoes } from './protocol-schema'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap } from './xenon-history'
 import { xenonEntryOrdersWithFeatures, type XenonCandidateFeatureContext } from './xenon-signals'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
@@ -1242,30 +1242,66 @@ const batchFromObservation = (
             symbol,
             postStopCooldownWindowForProtocol(protocol, snapshot.manifest.observedAt),
           )
-          const longBlocked = cooldownSides.includes('LONG')
-          const shortAvailable =
-            !cooldownSides.includes('SHORT') &&
-            equityClockSession(
-              snapshot.manifest.observedAt,
-              regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate),
-            ) === 'regular' &&
-            equityShortIsEligible(
+          if (xenonJevFilter && usesReconciledXenonBaskets(protocol) && xenonV59Context !== undefined) {
+            if (cooldownSides.includes(xenonV59Context.order.side)) {
+              candidates.push({
+                symbol,
+                status: JevCandidatePlanStatus.Excluded,
+                reason: JevEntryExclusion.PostStopCooldown,
+                message: 'Symbol is within its post-stop cooldown window for its planned direction',
+              })
+              continue
+            }
+          } else {
+            const longBlocked = cooldownSides.includes('LONG')
+            const shortAvailable =
+              !cooldownSides.includes('SHORT') &&
+              equityClockSession(
+                snapshot.manifest.observedAt,
+                regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate),
+              ) === 'regular' &&
+              equityShortIsEligible(
+                observation.equityShortEligibility?.[symbol],
+                observation.portfolio.brokerState.account.accountId,
+                symbol,
+                snapshot.manifest.observedAt,
+              )
+            if (longBlocked && !shortAvailable) {
+              candidates.push({
+                symbol,
+                status: JevCandidatePlanStatus.Excluded,
+                reason: JevEntryExclusion.PostStopCooldown,
+                message: usesTimedAlphaFilter(protocol)
+                  ? 'Symbol is within its post-stop cooldown window for all eligible directions'
+                  : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
+              })
+              continue
+            }
+          }
+        }
+        if (
+          xenonJevFilter &&
+          usesReconciledXenonBaskets(protocol) &&
+          xenonV59Context !== undefined &&
+          xenonV59Context.order.side === 'SHORT' &&
+          (equityClockSession(
+            snapshot.manifest.observedAt,
+            regularEquitySessionCloseAt(snapshot.manifest.calendar, snapshot.manifest.sessionDate),
+          ) !== 'regular' ||
+            !equityShortIsEligible(
               observation.equityShortEligibility?.[symbol],
               observation.portfolio.brokerState.account.accountId,
               symbol,
               snapshot.manifest.observedAt,
-            )
-          if (longBlocked && !shortAvailable) {
-            candidates.push({
-              symbol,
-              status: JevCandidatePlanStatus.Excluded,
-              reason: JevEntryExclusion.PostStopCooldown,
-              message: usesTimedAlphaFilter(protocol)
-                ? 'Symbol is within its post-stop cooldown window for all eligible directions'
-                : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
-            })
-            continue
-          }
+            ))
+        ) {
+          candidates.push({
+            symbol,
+            status: JevCandidatePlanStatus.Excluded,
+            reason: JevEntryExclusion.DeterministicSignal,
+            message: 'Xenon short candidate is not currently eligible for short sale',
+          })
+          continue
         }
         const quote = snapshot.latestQuotes[symbol]
         if (quote === undefined && deterministic)

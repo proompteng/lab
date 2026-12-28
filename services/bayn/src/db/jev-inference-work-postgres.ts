@@ -25,7 +25,11 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcDatabaseInstantSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeJevBatchStore } from './jev-batch-postgres'
-import { InferenceWorkPayloadPaths, jsonbText, jsonbTimestamptz } from './jsonb-paths'
+import {
+  getVerifiedObservationTupleForCycle,
+  setVerifiedObservationTuple,
+} from './jev-evaluation-read'
+import { InferenceWorkPayloadPaths, jsonbText, jsonbTimestamptz, jsonbValue } from './jsonb-paths'
 
 const WorkRow = Schema.Struct({
   batch_id: Sha256Schema,
@@ -49,6 +53,10 @@ const WorkClaimRow = Schema.Struct({
   plan: Schema.Unknown,
   source_matches: Schema.Boolean,
   source_seal: Schema.NullOr(Sha256Schema),
+  admission_deadline_at: Schema.NullOr(UtcDatabaseInstantSchema),
+  plan_tuple_version: Schema.String,
+  observation_tuple_version: Schema.String,
+  observation_bindings_match: Schema.Boolean,
   dispatches: Schema.Array(
     Schema.Struct({
       requestId: Sha256Schema,
@@ -295,12 +303,39 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
               FOR SHARE OF controller, authority
             )`
             }
-          RETURNING batch_id, dispatches, source_sha256
+          RETURNING batch_id, dispatches, source_sha256,
+            to_char(admission_deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS admission_deadline_at
         )
         SELECT claimed.dispatches, plan.payload AS plan, encode(claimed.source_sha256, 'hex') AS source_seal,
-          COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = claimed.source_sha256, false) AS source_matches
+          claimed.admission_deadline_at,
+          (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
+          (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) AS observation_tuple_version,
+          COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = claimed.source_sha256, false) AS source_matches,
+          (
+            observation.cycle_id = plan.cycle_id
+            AND observation.observed_at = ${jsonbTimestamptz('plan.payload', InferenceWorkPayloadPaths.observedAt)}
+            AND source."authorityGenerationHash" = plan.authority_generation_hash
+            AND source."observedAt" = ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)}
+            AND source.manifest->>'observedAt' = ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)}
+            AND source.manifest->>'snapshotId' = ${jsonbText('plan.payload', InferenceWorkPayloadPaths.snapshotId)}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(${jsonbValue('plan.payload', InferenceWorkPayloadPaths.candidates)}) AS candidate
+              WHERE candidate->>'status' = ${JevCandidatePlanStatus.Requested}
+                AND (
+                  NOT ((source.manifest->'candidateSymbols') ? (candidate->>'symbol'))
+                  OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(source.manifest->'candidateExclusions') AS excluded
+                    WHERE excluded->>'symbol' = candidate->>'symbol'
+                  )
+                )
+            )
+          ) AS observation_bindings_match
         FROM claimed JOIN jev_batch_plans AS plan USING (batch_id)
-        JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash`.pipe(
+        JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
+        CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
+          "authorityGenerationHash" text, "observedAt" text, manifest jsonb
+        )`.pipe(
           withObservedStage('bayn.jev.worker.source-seal', { dependency: 'postgresql' }),
         ),
       )
@@ -368,9 +403,24 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
           return dispatch
         }),
       ).pipe(withObservedStage('bayn.jev.worker.dispatch-replay'))
+      const job: JevInferenceJob = {
+        schemaVersion: 'bayn.jev-inference-job.v1',
+        jobId: plan.batchId,
+        batchId: plan.batchId,
+        cycleId: plan.cycleId,
+        authorityGenerationHash: plan.authorityGenerationHash,
+        expiresAt: plan.expiresAt,
+        ...(row.admission_deadline_at === null ? {} : { admissionDeadlineAt: Date.parse(row.admission_deadline_at) }),
+        status: 'Claimed',
+      }
       return {
+        job,
         admission: { plan, result: null, dispatches },
-        completionSource: makeClaimedJevSource(plan, row.source_seal),
+        completionSource: makeClaimedJevSource(plan, row.source_seal, {
+          planTupleVersion: row.plan_tuple_version,
+          observationTupleVersion: row.observation_tuple_version,
+          observationBindingsVerified: row.observation_bindings_match,
+        }),
       }
     }).pipe(Effect.mapError(failure), withObservedStage('bayn.jev.worker.claim'))
 
@@ -379,14 +429,35 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       const cycleId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(cycleInput)
       const generation = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(generationInput)
       const now = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+      const pinnedTuple = getVerifiedObservationTupleForCycle(sql, cycleId)
+      const pinnedHash = pinnedTuple?.contentHash ?? null
+      const pinnedTupleVersion = pinnedTuple?.tupleVersion ?? null
+      const pinnedDigest = pinnedTuple?.pgSha256 ?? null
       const rows = yield* Schema.decodeUnknownEffect(
         Schema.Array(
-          Schema.Struct({ batch_id: Sha256Schema, observation_hash: Sha256Schema, source_matches: Schema.Boolean }),
+          Schema.Struct({
+            batch_id: Sha256Schema,
+            observation_hash: Sha256Schema,
+            observation_tuple_version: Schema.String,
+            source_pg_sha256: Sha256Schema,
+            source_matches: Schema.Boolean,
+          }),
         ),
         strictParseOptions,
       )(
         yield* sql`SELECT work.batch_id, plan.observation_hash,
-          COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = work.source_sha256, false) AS source_matches
+          (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) AS observation_tuple_version,
+          encode(work.source_sha256, 'hex') AS source_pg_sha256,
+          CASE
+            WHEN ${pinnedHash}::text IS NOT NULL
+              AND ${pinnedTupleVersion}::text IS NOT NULL
+              AND ${pinnedDigest}::text IS NOT NULL
+              AND plan.observation_hash = ${pinnedHash}::text
+              AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedTupleVersion}::text
+              AND work.source_sha256 = decode(${pinnedDigest}::text, 'hex')
+            THEN true
+            ELSE COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = work.source_sha256, false)
+          END AS source_matches
         FROM jev_inference_work AS work JOIN jev_batch_plans AS plan USING (batch_id)
         JOIN jev_batch_results AS result USING (batch_id)
         JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
@@ -398,6 +469,15 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       const row = rows[0]
       if (row === undefined) return null
       if (!row.source_matches) return yield* failure('Completed inference differs from its admission source seal')
+      setVerifiedObservationTuple(
+        sql,
+        {
+          contentHash: row.observation_hash,
+          tupleVersion: row.observation_tuple_version,
+          pgSha256: row.source_pg_sha256,
+        },
+        cycleId,
+      )
       const loadSource = Effect.gen(function* () {
         const [source] = yield* Schema.decodeUnknownEffect(
           Schema.Tuple([Schema.Struct({ payload: Schema.Unknown })]),
