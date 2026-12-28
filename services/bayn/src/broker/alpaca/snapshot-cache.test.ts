@@ -3280,7 +3280,8 @@ test('retains order pagination hints through pending fees and session replacemen
       expect(calls.filter((call) => call.startsWith('orders:') && call.includes('"all"'))).toHaveLength(8)
       expect(calls.filter((call) => call === 'fees')).toHaveLength(2)
       expect(calls.filter((call) => call.startsWith('fills:'))).toHaveLength(2)
-      expect(Date.parse(recovered.completedAt) - startedAt).toBe(150)
+      // Both `before` and `after` overlap page 0 with the retained hints (50ms + 50ms = 100ms).
+      expect(Date.parse(recovered.completedAt) - startedAt).toBe(100)
 
       // A new head moves every boundary. The old hints must not skip a row or admit stale evidence.
       const inserted = {
@@ -3325,7 +3326,8 @@ test('retains order pagination hints through pending fees and session replacemen
       expect(fresh.map((row) => row.value.brokerOrderId)).toEqual(orders.map((row) => row.brokerOrderId))
       expect(fresh.every((row) => Date.parse(row.evidence.observedAt) >= resumedAt)).toBe(true)
       expect(allOrdersCalls).toBe(8)
-      expect(Date.parse(complete.completedAt) - resumedAt).toBe(150)
+      // Even after a shifted head + transport failure + restart, stable anchors keep both sweeps at 50ms each.
+      expect(Date.parse(complete.completedAt) - resumedAt).toBe(100)
     }),
   )
 })
