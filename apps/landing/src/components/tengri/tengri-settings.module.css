@@ -25,6 +25,11 @@
   padding-inline: 8px;
   gap: 8px;
 }
+.footer .review {
+  min-width: 44px;
+  justify-content: center;
+  color: #c4b5fd;
+}
 .footer svg,
 .nav svg {
   flex: none;

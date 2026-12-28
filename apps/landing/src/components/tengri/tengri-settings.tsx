@@ -151,13 +151,24 @@ export function useTengriSettings(props: Props) {
   }
 }
 
-export function SettingsButtons({ open }: { open: OpenSettings }) {
+export function SettingsButtons({ open, openReview }: { open: OpenSettings; openReview?: () => void }) {
   return (
     <div className={styles.footer}>
       <button type="button" onClick={() => open('apps')}>
         <LayoutGrid aria-hidden />
         Apps
       </button>
+      {openReview && (
+        <button
+          type="button"
+          aria-label="Code review"
+          title="Code review"
+          className={styles.review}
+          onClick={openReview}
+        >
+          <GitPullRequest aria-hidden />
+        </button>
+      )}
       <button type="button" aria-label="Tengri settings" title="Tengri settings" onClick={() => open('account')}>
         <Settings aria-hidden />
         Settings

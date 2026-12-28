@@ -2158,20 +2158,6 @@ function AgentChatView({
             <Plus className="size-4 text-blue-300" aria-hidden="true" />
             New chat
           </button>
-          {!side && (
-            <button
-              type="button"
-              aria-label="Code review"
-              title="Code review"
-              className="grid size-8 shrink-0 place-items-center rounded-lg text-violet-300 outline-none hover:bg-white/5 hover:text-violet-100 focus-visible:ring-2 focus-visible:ring-blue-400 active:bg-white/10 [@media(pointer:coarse)]:size-11"
-              onClick={() => {
-                setDrawerOpen(false)
-                preview.openReview()
-              }}
-            >
-              <GitPullRequest className="size-4" aria-hidden />
-            </button>
-          )}
         </div>
         <WorkspacePinnedResources
           userId={user.id}
@@ -2190,7 +2176,15 @@ function AgentChatView({
           onSelect={switchConversation}
           onArchived={setArchivedThread}
         />
-        {!side && <SettingsButtons open={settings.open} />}
+        {!side && (
+          <SettingsButtons
+            open={settings.open}
+            openReview={() => {
+              setDrawerOpen(false)
+              preview.openReview()
+            }}
+          />
+        )}
       </aside>
 
       <div
