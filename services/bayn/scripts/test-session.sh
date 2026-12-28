@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+session_group=${1-all}
+case "$#:$session_group" in
+  0:all|1:all|1:late|1:short) ;;
+  *)
+    echo 'Usage: test-session.sh [all|late|short]' >&2
+    exit 2
+    ;;
+esac
+
 cd "$(git rev-parse --show-toplevel)"
 dir=${BAYN_REPLAY_DIR:?}
 feed=services/bayn/scripts/replay-market-feed.sh
@@ -38,8 +48,12 @@ scenario() (
 # The late feed first replays 300 minutes of bars through both Flink jobs.
 # Allow a full extra minute for the historical technical features to catch up before
 # the last bars arrive on the clock. The final bar and decision cut stay fixed.
-scenario late 300 210
-scenario first 0 30
-scenario open 1 30
-scenario veto 1 30
-scenario missing 1 30
+if [[ "$session_group" == all || "$session_group" == late ]]; then
+  scenario late 300 210
+fi
+if [[ "$session_group" == all || "$session_group" == short ]]; then
+  scenario first 0 30
+  scenario open 1 30
+  scenario veto 1 30
+  scenario missing 1 30
+fi

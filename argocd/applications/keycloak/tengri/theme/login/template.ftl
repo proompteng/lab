@@ -15,7 +15,7 @@
     </#if>
     <title>${msg("tengriPageTitle")}</title>
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/fruit-pear.svg" />
+    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/cherries.svg" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
     <#if themeResources?? && themeResources.stylesCommon?has_content>
         <@themeResourceTags.renderStyles themeResources.stylesCommon url.resourcesCommonPath />
@@ -99,21 +99,20 @@
 <body class="tengri-login ${bodyClass}" data-page-id="login-${pageId}">
     <header class="tengri-menubar">
         <span class="tengri-brand">
-            <img src="${url.resourcesPath}/img/fruit-pear.svg" width="20" height="20" alt="" />
+            <img src="${url.resourcesPath}/img/cherries.svg" width="20" height="20" alt="" />
             Tengri
         </span>
-        <span>${msg("tengriWorkspace")}</span>
     </header>
     <main class="tengri-stage">
         <section class="tengri-window" aria-labelledby="kc-page-title">
             <div class="tengri-titlebar">
                 <span class="tengri-window-controls" aria-hidden="true"><span></span><span></span><span></span></span>
-                <span>${msg("tengriWindowTitle")}</span>
+                <span>${msg("tengriPageTitle")}</span>
             </div>
             <div class="tengri-window-body">
                 <header class="tengri-form-header">
                     <div class="tengri-mark" aria-hidden="true">
-                        <img src="${url.resourcesPath}/img/fruit-pear.svg" width="28" height="28" alt="" />
+                        <img src="${url.resourcesPath}/img/circle-user-round.svg" width="28" height="28" alt="" />
                     </div>
                     <h1 id="kc-page-title"><#nested "header"></h1>
                     <#if pageId == "webauthn-register">

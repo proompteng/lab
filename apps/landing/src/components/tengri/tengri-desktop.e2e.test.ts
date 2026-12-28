@@ -1029,14 +1029,24 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     .toMatchObject({
       model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
+      fastMode: false,
       text: 'Read the workspace',
     })
   expect(mock.calls('create-thread')[0]).toMatchObject({
     model: 'gpt-6.3-astra',
     reasoningEffort: 'high',
+    fastMode: false,
   })
+  await expect(exactButton(tengri, 'Stop response')).toBeEnabled()
   await expect(model).toBeDisabled()
-  await expect(reasoning).toBeDisabled()
+  await expect(reasoning).toBeEnabled()
+  await reasoning.click()
+  await expect(page.getByText('Applies to your next turn')).toBeVisible()
+  await expect(exactButton(page, 'GPT-6.3 Astra')).toBeDisabled()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
+  expect(mock.calls('send-turn')).toHaveLength(1)
+  expect(mock.calls('send-turn')[0]).toMatchObject({ fastMode: false, reasoningEffort: 'high' })
   const approvals = tengri.getByRole('combobox', { name: 'Approvals', exact: true })
   await expect(approvals).toBeEnabled()
   const approvalColor = await approvals.evaluate((element) => getComputedStyle(element).color)
@@ -1055,6 +1065,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await chooseEffort(page, reasoning, 'Persistent')
   await page.reload()
   await expect(reasoning).toHaveText('Persistent')
+  await expect(reasoning).toHaveAccessibleDescription('Fast mode on')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
@@ -1066,6 +1077,8 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await expect(slider).toBeVisible()
   await expect(slider).toHaveAttribute('max', '1')
   await expect(exactButton(page, 'Persistent')).toHaveCount(0)
+  await expect(exactButton(page, 'Fast mode')).toBeDisabled()
+  await expect(exactButton(page, 'Fast mode')).toHaveAttribute('aria-pressed', 'false')
   await slider.press('End')
   await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
   await slider.press('Home')
@@ -7092,6 +7105,9 @@ test('retains pasted images and text after a failed send and supports retry', as
   await expect(prompt).toHaveValue('Inspect this screenshot')
   await expect(page.getByRole('list', { name: 'Image attachments' }).getByRole('img')).toHaveCount(1)
   const original = mock.calls('send-turn')[0]
+  await page.getByRole('button', { name: /^Reasoning effort,/ }).click()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
   await chooseEffort(page, page.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await exactButton(page, 'Send message').click()
   await expect.poll(() => mock.calls('send-turn').length).toBe(2)
@@ -7099,7 +7115,9 @@ test('retains pasted images and text after a failed send and supports retry', as
   expect(retry.operationId).toBe(original?.operationId)
   expect(retry.model).toBe(original?.model)
   expect(retry.reasoningEffort).toBe(original?.reasoningEffort)
-  await expect(page.getByText('This retry uses the original message model and reasoning settings.')).toBeVisible()
+  expect(original?.fastMode).toBe(false)
+  expect(retry.fastMode).toBe(original?.fastMode)
+  await expect(page.getByText('This retry uses the original model, reasoning effort and speed.')).toBeVisible()
   await expect(page.getByRole('list', { name: 'Image attachments' })).toHaveCount(0)
 })
 
