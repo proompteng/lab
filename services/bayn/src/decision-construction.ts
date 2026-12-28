@@ -69,7 +69,12 @@ const stripSharedOrderArrays = (
   if (!isPlainRecord(input)) return { request }
   const plannerInput = getEnumerableDataProperty(input, 'plannerInput')
   const riskInputs = getEnumerableDataProperty(input, 'riskInputs')
-  if (!isPlainRecord(plannerInput) || !Array.isArray(riskInputs) || types.isProxy(riskInputs) || riskInputs.length === 0)
+  if (
+    !isPlainRecord(plannerInput) ||
+    !Array.isArray(riskInputs) ||
+    types.isProxy(riskInputs) ||
+    riskInputs.length === 0
+  )
     return { request }
   const brokerState = getEnumerableDataProperty(plannerInput, 'brokerState')
   if (!isPlainRecord(brokerState)) return { request }

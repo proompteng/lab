@@ -25,10 +25,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcDatabaseInstantSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeJevBatchStore } from './jev-batch-postgres'
-import {
-  getVerifiedObservationTupleForCycle,
-  setVerifiedObservationTuple,
-} from './jev-evaluation-read'
+import { getVerifiedObservationTupleForCycle, setVerifiedObservationTuple } from './jev-evaluation-read'
 import { InferenceWorkPayloadPaths, jsonbText, jsonbTimestamptz, jsonbValue } from './jsonb-paths'
 
 const WorkRow = Schema.Struct({
@@ -335,9 +332,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
         CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
           "authorityGenerationHash" text, "observedAt" text, manifest jsonb
-        )`.pipe(
-          withObservedStage('bayn.jev.worker.source-seal', { dependency: 'postgresql' }),
-        ),
+        )`.pipe(withObservedStage('bayn.jev.worker.source-seal', { dependency: 'postgresql' })),
       )
       const row = rows[0]
       if (row === undefined) return null

@@ -339,7 +339,10 @@ const normalizeValidatedOrderTimes = (
       const submittedAt = row.value.submittedAt
       if (submittedAt === undefined) {
         return yield* Result.fail(
-          paginationFailure('OrderSubmittedAtMissing', `Alpaca order ${row.value.brokerOrderId} is missing submitted_at`),
+          paginationFailure(
+            'OrderSubmittedAtMissing',
+            `Alpaca order ${row.value.brokerOrderId} is missing submitted_at`,
+          ),
         )
       }
       times.push(yield* normalizeTimestamp('order-timestamp', row.value.brokerOrderId, submittedAt))
@@ -871,15 +874,7 @@ export function readBrokerSnapshotOnce(
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
-    const after = yield* readHistory(
-      read,
-      afterUntil,
-      paperActivities,
-      pages,
-      readFees,
-      true,
-      pageHints !== undefined,
-    )
+    const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true, pageHints !== undefined)
     const { history, historyHash } = yield* Effect.fromResult(
       decideStableHistoryWithHash(before, after.history, beforeHash),
     )

@@ -293,12 +293,12 @@ const sameOrderFields = (left: Order, right: Order): boolean => {
  */
 export const internVerifiedFrozenOrders = (orders: readonly Order[]): readonly Order[] => {
   if (!Array.isArray(orders) || types.isProxy(orders) || orders.length === 0) return orders
-  const interned = new Array<Order>(orders.length)
+  const interned: Order[] = []
   for (let index = 0; index < orders.length; index++) {
     const order = orders[index]!
     const cached = verifiedFrozenOrderCache.get(order.brokerOrderId)
     if (cached !== undefined && sameOrderFields(cached, order)) {
-      interned[index] = cached
+      interned.push(cached)
       continue
     }
     const frozenOrder = freezeEvidence(structuredClone(order))
@@ -307,7 +307,7 @@ export const internVerifiedFrozenOrders = (orders: readonly Order[]): readonly O
       registerFrozenOrderCanonicalJson(frozenOrder, encoded.success)
     }
     verifiedFrozenOrderCache.set(frozenOrder.brokerOrderId, frozenOrder)
-    interned[index] = frozenOrder
+    interned.push(frozenOrder)
   }
   return freezeEvidence(interned)
 }
