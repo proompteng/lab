@@ -31,8 +31,10 @@ removed. The worker hosts:
 - `BaynIntradayShadow` — pure market-data intraday shadow evaluation (`iex`).
 - `BaynV4Shadow` — pure intraday Jev shadow evaluation.
 
-`bayn-intraday-shadow` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
-requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
+`bayn-intraday-shadow` uses the existing Alpaca data configuration and verifies incoming Restate requests using
+`RESTATE_REQUEST_IDENTITY_KEYS`. It does not mount `bayn-db-app`. The evening review reads archived IEX quotes
+from Torghut ClickHouse using `bayn-clickhouse-auth` through `BAYN_GAIN_CLICKHOUSE_*` for `positionGains`.
+That read adds no model calls or order submissions. Query current receipts and schedule state via the read-only shared
 handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
 
 The two retired daily sleeve receipt claims preserve historical evidence. Keep them unmounted with
