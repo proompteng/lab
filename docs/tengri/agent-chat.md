@@ -22,9 +22,11 @@ signed GitHub subject and the server-owned `MicroVM` owner hash.
 ## User flow
 
 1. The desktop opens the Tengri window for the active microVM.
-2. The BFF reads the guest's Codex account state. If the user is not authenticated, it also reads any active
-   ChatGPT device-code login from Nanoagent. A browser reconnect keeps the same code and original expiry; only an
-   explicit restart invalidates that attempt.
+2. The BFF reads the guest's Codex account state without forcing a token refresh. **Retry** appears after two
+   seconds and cancels the previous check. Each login status read has a seven-second gRPC deadline and a
+   nine-second browser deadline. A timeout on the initial check leaves the user on the retry screen. If Codex reports a signed-out
+   account, Tengri looks for an active ChatGPT device login in Nanoagent. Reconnecting or retrying preserves
+   the original device code and expiry. Only an explicit restart invalidates that attempt.
 3. Nanoagent persists the resulting Codex login under the PVC-backed user home. Tengri does not inject or share an
    `OPENAI_API_KEY`.
 4. The first message creates a thread. The browser keeps the selected thread ID in `tengri-thread:${agentId}`;

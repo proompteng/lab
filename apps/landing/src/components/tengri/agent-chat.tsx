@@ -300,6 +300,7 @@ function AgentChatView({
   const [recoveryFailed, setRecoveryFailed] = useState(false)
   const [interrupting, setInterrupting] = useState(false)
   const [loginBusy, setLoginBusy] = useState(false)
+  const [slowLoginCheck, setSlowLoginCheck] = useState(false)
   const [resolvingApprovals, setResolvingApprovals] = useState<Set<string>>(() => new Set())
   const [error, setError] = useState<string | Error>('')
   const [connectionNotice, setConnectionNotice] = useState(false)
@@ -338,6 +339,7 @@ function AgentChatView({
   const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
   const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   const accountRefreshGeneration = useRef(0)
+  const initialLoginCheck = useRef<AbortController | null>(null)
   const completedTurns = useRef(new Set<string>())
   const clientTurnIds = useRef(new Map<string, string>())
   const loginIdRef = useRef('')
@@ -754,14 +756,24 @@ function AgentChatView({
     [agentId, refreshAccount],
   )
 
-  const refreshAccountAndRecoverLogin = useCallback(
-    async (signal?: AbortSignal) => {
+  const refreshAccountAndRecoverLogin = useCallback(async () => {
+    initialLoginCheck.current?.abort()
+    const controller = new AbortController()
+    initialLoginCheck.current = controller
+    const { signal } = controller
+    setError('')
+    setSlowLoginCheck(false)
+    const timer = window.setTimeout(() => {
+      if (!signal.aborted) setSlowLoginCheck(true)
+    }, 2_000)
+    try {
       const next = await refreshAccount(signal)
-      if (next && !next.authenticated && !signal?.aborted) await recoverLogin(signal)
-      return next
-    },
-    [recoverLogin, refreshAccount],
-  )
+      if (next && !next.authenticated && !signal.aborted) await recoverLogin(signal)
+    } finally {
+      window.clearTimeout(timer)
+      if (initialLoginCheck.current === controller) initialLoginCheck.current = null
+    }
+  }, [recoverLogin, refreshAccount])
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -787,9 +799,8 @@ function AgentChatView({
   }, [active, compactDrawerOpen, replayRecovering, submitting, threadId, threadReady])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void refreshAccountAndRecoverLogin(controller.signal)
-    return () => controller.abort()
+    void refreshAccountAndRecoverLogin()
+    return () => initialLoginCheck.current?.abort()
   }, [refreshAccountAndRecoverLogin])
 
   useEffect(() => {
@@ -1837,6 +1848,7 @@ function AgentChatView({
   }
 
   async function startLogin() {
+    initialLoginCheck.current?.abort()
     setLoginBusy(true)
     setError('')
     try {
@@ -2009,11 +2021,18 @@ function AgentChatView({
   if (!account) {
     return (
       <div className="grid h-full place-items-center bg-zinc-950 p-8">
-        {error ? (
-          <div className="max-w-sm text-center">
+        <div className="max-w-sm text-center">
+          {error ? (
             <p className="text-copy-14 text-red-200" role="alert">
               {errorMessage}
             </p>
+          ) : (
+            <div className="flex items-center gap-2 text-label-14 text-zinc-400" role="status">
+              <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Checking
+              Codex login…
+            </div>
+          )}
+          {error || slowLoginCheck ? (
             <button
               type="button"
               className="mt-4 rounded-xl bg-white/9 px-4 py-2 text-label-12 text-white/76 outline-none transition-colors hover:bg-white/13 focus-visible:ring-2 focus-visible:ring-blue-400 motion-reduce:transition-none"
@@ -2021,13 +2040,8 @@ function AgentChatView({
             >
               Retry
             </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 text-label-14 text-zinc-400" role="status">
-            <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Checking
-            Codex login…
-          </div>
-        )}
+          ) : null}
+        </div>
       </div>
     )
   }
@@ -2045,7 +2059,10 @@ function AgentChatView({
             busy={loginBusy}
             error={errorMessage}
             login={login}
-            onRefresh={() => void refreshAccount()}
+            onRefresh={() => {
+              initialLoginCheck.current?.abort()
+              void refreshAccount()
+            }}
             onStart={() => void startLogin()}
           />
           {!side && <SettingsButtons open={settings.open} />}

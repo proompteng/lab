@@ -390,6 +390,12 @@ impl GuestClient {
     pub async fn codex_call(&self, method: &str, params: Value) -> Result<Value, GuestError> {
         Ok(self.rpc.codex_call(method, params).await?.result)
     }
+    pub async fn codex_account(&self) -> Result<Value, GuestError> {
+        // A status read runs on every chat mount and during device login. Let
+        // app-server manage expiry instead of forcing a refresh on each read.
+        self.codex_call("account/read", serde_json::json!({"refreshToken": false}))
+            .await
+    }
     pub async fn codex_login(&self) -> Result<CodexLoginSnapshot, GuestError> {
         self.rpc.codex_login().await
     }
