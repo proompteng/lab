@@ -904,7 +904,7 @@ describe('xenon-parity-shadow', () => {
     expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(gapSim1)).netPnlMicros).toBeNull()
   })
 
-  test('regression Codex P2 #3: selects terminal Jev evaluation by decidedAt, not lexicographic ID hash', () => {
+  test('locks the first timely Jev approval in decision order and flags contradictory retries', () => {
     const history = makeFlatHistory()
     const bars = makeSyntheticBars(390)
     const openAt = '2026-12-21T14:30:00.000Z'
@@ -962,7 +962,7 @@ describe('xenon-parity-shadow', () => {
     expect(lateApprove.v59ApprovalParity!.vetoedCount).toBe(0)
     expect(lateApprove.v59ApprovalParity!.approvedCount).toBe(det.theoreticalLegs.length)
 
-    // Reverse: 'zzz-early' (approval at +100ms) vs 'aaa-late' (veto at +400ms) -> MUST select later veto.
+    // A later veto cannot withdraw the admission while it awaits the next opening print.
     const lateVeto = Result.getOrThrow(
       simulateXenonParityShadow({
         sessionDate: '2026-12-21',
@@ -995,7 +995,13 @@ describe('xenon-parity-shadow', () => {
         liveLegs: [],
       }),
     )
-    expect(lateVeto.v59ApprovalParity!.vetoedCount).toBe(1)
+    const locked = lateVeto.v59ApprovalParity!
+    expect(locked.vetoedCount).toBe(0)
+    expect(locked.approvedCount).toBe(det.theoreticalLegCount)
+    expect(locked.v59GatedTrajectoryLegs).toEqual(lateApprove.v59ApprovalParity!.v59GatedTrajectoryLegs)
+    expect(locked.v59GatedCoverageGaps).toContain('LATE_JEV_DECISION:aaa-late')
+    expect(locked.pairedEvidenceStatus).toBe('PARTIAL_OR_UNVERIFIED')
+    expect(Result.getOrThrow(xenonV59ApprovedToShadowChallengerReceipt(lateVeto)).netPnlMicros).toBeNull()
   })
 
   test('regression Codex P2 #4 & negative controls: single-symbol concentration, always-approve, no-signal, causality', () => {
@@ -1184,6 +1190,44 @@ const rollingFixture = (totalMinutes: 210 | 390, drift: boolean) => {
     liveLegs: [],
   } as const
 }
+
+test('a missing execution open cannot create a signal-close fill, fees or measured comparison', () => {
+  const input = { ...rollingFixture(210, true), rollingEntries: true, applyRegulatoryFees: true }
+  const leg = Result.getOrThrow(simulateXenonParityShadow(input)).theoreticalLegs[0]!
+  const bars = input.minuteBarsBySymbol
+  for (const bad of [null, { ...bars[leg.symbol]![leg.entryMinute]!, open: 0 }]) {
+    const broken = bars[leg.symbol]!.map((bar, m) => (m === leg.entryMinute ? bad : bar))
+    const timed = {
+      ...input,
+      minuteBarsBySymbol: { ...bars, [leg.symbol]: broken },
+      jevEvaluations: [makeEval('instant', leg, { decisionDelayMs: 0 })],
+    }
+    const receipt = Result.getOrThrow(simulateXenonParityShadow(timed))
+    const gap = `MISSING_ENTRY_BAR:${leg.symbol}:m${leg.entryMinute}`
+    expect(receipt.coverageGaps).toContain(gap)
+    expect(receipt.theoreticalLegs).toEqual([])
+    expect(receipt.theoreticalFeesMicros).toBe('0')
+    expect(receipt.v59ApprovalParity!.v59GatedCoverageGaps).toContain(gap)
+    expect(receipt.v59ApprovalParity!.v59GatedTrajectoryLegs).toEqual([])
+    const suite = Result.getOrThrow(simulateXenonV59CausalShadowSuite(timed, receipt))
+    expect(suite.matchedControlChallenger.status).toBe('INCOMPLETE')
+    expect(suite.matchedControlChallenger.netPnlMicros).toBeNull()
+  }
+})
+
+test('a nanosecond after the signal close needs a later open, even when another approval confirms it', () => {
+  const input = { ...rollingFixture(390, true), rollingEntries: true, sessionOpenAt: '2026-12-21T14:30:00Z' }
+  const leg = Result.getOrThrow(simulateXenonParityShadow(input)).theoreticalLegs[0]!
+  const ev = makeEval('first', leg, {
+    barCloseAt: '2026-12-21T15:16:00Z',
+    decidedAt: '2026-12-21T15:16:00.000000001Z',
+    decisionDelayMs: null,
+  })
+  const retry = { ...ev, id: 'retry', decidedAt: '2026-12-21T15:17:00.000000001Z' }
+  const receipt = Result.getOrThrow(simulateXenonParityShadow({ ...input, jevEvaluations: [retry, ev] }))
+  expect(receipt.v59ApprovalParity!.v59GatedTrajectoryLegs[0]!.entryMinute).toBe(47)
+  expect(receipt.v59ApprovalParity!.v59GatedCoverageGaps).toEqual([])
+})
 
 for (const n of [210, 390] as const) {
   test(`anchors MAX_HOLD to the entry mark across Jev minute boundaries on a ${n}-minute day`, () => {
