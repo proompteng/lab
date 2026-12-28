@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { readiness, shadowEvidence } from './bayn-readiness.mjs'
+import { readiness, readinessWithRetry, shadowEvidence } from './bayn-readiness.mjs'
 
 const image = 'registry.ide-newton.ts.net/lab/'
 const digest = 'sha256:' + 'a'.repeat(64)
@@ -503,4 +503,185 @@ test('shadow evidence accepts complete early-close rollovers and rejects unverif
     v4: 'STALE_SESSION',
     intraday: 'STALE_SESSION',
   })
+})
+
+test('strict readyz=1 and finite Flink uptime reject NaN, non-1 values, and missing channels', async () => {
+  for (const badValue of ['0', 'NaN', 'Infinity', '2', '']) {
+    const s = sample()
+    const ws = s.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status')
+    ws.value[1] = badValue
+    // Even if partial gate/channel series look healthy (no quotes ever, missing US channels, stale Kafka), reject.
+    s.metrics.push(
+      {
+        metric: { __name__: 'torghut_ws_readyz_gate_status', gate: 'alpaca_ws' },
+        value: [s.now / 1000, '1'],
+      },
+      {
+        metric: { __name__: 'torghut_ws_readyz_gate_status', gate: 'kafka' },
+        value: [s.now / 1000, '1'],
+      },
+      {
+        metric: { __name__: 'torghut_ws_readyz_gate_status', gate: 'trade_updates' },
+        value: [s.now / 1000, '1'],
+      },
+      {
+        metric: { __name__: 'torghut_ws_market_data_channel', feed: 'iex', channel: 'bars', field: 'ready' },
+        value: [s.now / 1000, '1'],
+      },
+    )
+    await expect(readiness(s)).rejects.toThrow(/torghut_ws_readyz_status/)
+  }
+
+  const missingWs = sample()
+  missingWs.metrics.splice(
+    missingWs.metrics.findIndex((row) => row.metric.__name__ === 'torghut_ws_readyz_status'),
+    1,
+  )
+  await expect(readiness(missingWs)).rejects.toThrow(/torghut_ws_readyz_status/)
+
+  for (const badUptime of ['NaN', 'Infinity', '0']) {
+    const s = sample()
+    s.metrics.find((row) => row.metric.__name__ === 'flink_jobmanager_job_uptime').value[1] = badUptime
+    await expect(readiness(s)).rejects.toThrow(/flink_jobmanager_job_uptime/)
+  }
+})
+
+test('readinessWithRetry retries bounded transient flaps without relaxing strict checks or deadlines', async () => {
+  const sleepCalls = []
+  const sleep = async (ms) => {
+    sleepCalls.push(ms)
+  }
+
+  // Real torghut_ws_readyz_status flap recovers on attempt 3 with strict readyz=1.
+  let attempt = 0
+  const flap = sample()
+  const flapQuery = async (url) => {
+    if (!String(url).includes('loki')) {
+      attempt += 1
+      flap.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status').value[1] = attempt < 3 ? '0' : '1'
+    }
+    return flap.query(url)
+  }
+  const flapResult = await readinessWithRetry({ ...flap, query: flapQuery, attempts: 4, delayMs: 100, sleep })
+  expect(flapResult).toMatchObject({ status: 'READY' })
+  expect(attempt).toBe(3)
+  expect(sleepCalls).toEqual([100, 100])
+
+  // Persistent readyz=0 and NaN fail after all bounded attempts.
+  for (const bad of ['0', 'NaN']) {
+    const sleeps = []
+    const s = sample()
+    s.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status').value[1] = bad
+    await expect(
+      readinessWithRetry({
+        ...s,
+        attempts: 3,
+        delayMs: 50,
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        },
+      }),
+    ).rejects.toThrow(/torghut_ws_readyz_status/)
+    expect(sleeps).toEqual([50, 50])
+  }
+
+  // Scheduled probe still finishing/scraping at 08:45 retries and passes once receipt lands.
+  let probeReads = 0
+  const lateProbe = sample()
+  const probeQuery = async (url) => {
+    if (String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')) {
+      probeReads += 1
+      if (probeReads === 1) return Response.json({ status: 'success', data: { result: [] } })
+    }
+    return lateProbe.query(url)
+  }
+  const probeSleeps = []
+  expect(
+    await readinessWithRetry({
+      ...lateProbe,
+      query: probeQuery,
+      attempts: 3,
+      delayMs: 25,
+      sleep: async (ms) => {
+        probeSleeps.push(ms)
+      },
+    }),
+  ).toMatchObject({ status: 'READY' })
+  expect(probeReads).toBe(2)
+  expect(probeSleeps).toEqual([25])
+
+  // Manual missing Jev rehearsal fails immediately without retrying and preserves executionReadiness.
+  const manual = sample()
+  const manualSleeps = []
+  const manualQuery = async (url) => {
+    if (String(url).includes('loki') && String(url).includes('bayn-jev-rehearsal')) {
+      return Response.json({ status: 'success', data: { result: [] } })
+    }
+    return manual.query(url)
+  }
+  let manualError
+  try {
+    await readinessWithRetry({
+      ...manual,
+      scheduled: false,
+      query: manualQuery,
+      attempts: 4,
+      delayMs: 25,
+      sleep: async (ms) => {
+        manualSleeps.push(ms)
+      },
+    })
+  } catch (error) {
+    manualError = error
+  }
+  expect(manualError?.message).toBe('missing Jev rehearsal')
+  expect(manualError?.evidence?.executionReadiness).toBe('PASS')
+  expect(manualSleeps).toEqual([])
+
+  // Permanent failure (stale revision) fails immediately without retrying.
+  const permSleeps = []
+  await expect(
+    readinessWithRetry({
+      ...sample(),
+      revision: 'c'.repeat(40),
+      attempts: 4,
+      delayMs: 25,
+      sleep: async (ms) => {
+        permSleeps.push(ms)
+      },
+    }),
+  ).rejects.toThrow(/revision/)
+  expect(permSleeps).toEqual([])
+
+  // Advancing clock past the 09:25 ET deadline fails immediately without further retries.
+  const baseOpen = '2026-12-22T14:30:00Z'
+  const clocks = [Date.parse('2026-12-22T14:24:50Z'), Date.parse('2026-12-22T14:25:01Z')]
+  let clockIdx = 0
+  const deadlineSample = sample(baseOpen, clocks[0])
+  deadlineSample.metrics.find((row) => row.metric.__name__ === 'torghut_ws_readyz_status').value[1] = '0'
+  // Update sample timestamps to match the second clock so projection stays fresh on retry.
+  const deadlineQuery = async (url) => {
+    const currentNow = clocks[Math.min(Math.max(0, clockIdx - 1), clocks.length - 1)]
+    for (const row of deadlineSample.metrics) {
+      if (row.metric.__name__ === 'bayn_runtime_projection_timestamp_seconds') {
+        row.value[1] = String(currentNow / 1000 - 15)
+      }
+    }
+    return deadlineSample.query(url)
+  }
+  const deadlineSleeps = []
+  await expect(
+    readinessWithRetry({
+      ...deadlineSample,
+      query: deadlineQuery,
+      now: undefined,
+      clock: () => clocks[Math.min(clockIdx++, clocks.length - 1)],
+      attempts: 4,
+      delayMs: 25,
+      sleep: async (ms) => {
+        deadlineSleeps.push(ms)
+      },
+    }),
+  ).rejects.toThrow(/deadline/)
+  expect(deadlineSleeps).toEqual([25])
 })

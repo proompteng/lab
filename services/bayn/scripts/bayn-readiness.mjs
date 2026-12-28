@@ -121,6 +121,7 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     }
     return { status: 'CLOSED', nextSession: session }
   }
+  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
   const expected = {}
   const images = series('container_memory_working_set_bytes').map((row) => row.metric)
   const workers = new Set(series('kube_pod_info').map((row) => row.metric.pod))
@@ -151,10 +152,13 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       ),
     'stale BAYN revision',
   )
-  for (const name of ['torghut_ws_readyz_status', 'flink_jobmanager_job_uptime']) {
-    const samples = series(name)
-    assert(samples.length && samples.every((row) => Number(row.value[1]) > 0), name)
-  }
+  const wsReady = series('torghut_ws_readyz_status')
+  assert(wsReady.length && wsReady.every((row) => Number(row.value[1]) === 1), 'torghut_ws_readyz_status')
+  const flinkUptime = series('flink_jobmanager_job_uptime')
+  assert(
+    flinkUptime.length && flinkUptime.every((row) => Number.isFinite(Number(row.value[1])) && Number(row.value[1]) > 0),
+    'flink_jobmanager_job_uptime',
+  )
   const podFilter = [...pods].toSorted().join('|')
   const streams = await read(query, logsUrl, {
     query: `{namespace="bayn",pod=~"${podFilter}"} |~ "Xenon history (prewarmed|refreshed)" |= "${session}"`,
@@ -173,7 +177,6 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
         a.symbolCount === 17,
     )
   assert(warm, `missing complete history for ${session}`)
-  if (scheduled) assert(now < open - 300_000, 'missed the 09:25 readiness deadline')
   const execution = {
     session,
     revision: source,
@@ -186,6 +189,36 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
     return { status: 'READY', ...execution, providerTransport }
   } catch (error) {
     throw Object.assign(error, { evidence: { ...execution, providerTransport: { status: 'UNVERIFIED', scheduled } } })
+  }
+}
+
+const isRetryableReadinessError = (error, scheduled) => {
+  const message = error?.message ?? ''
+  return (
+    message === 'torghut_ws_readyz_status' ||
+    message === 'stale BAYN projection' ||
+    (scheduled && (message === 'missing or unsuccessful scheduled Jev Job' || message === 'missing Jev rehearsal')) ||
+    /failed with HTTP 5\d\d|incomplete evidence from|fetch failed/i.test(message) ||
+    error?.name === 'TimeoutError' ||
+    error?.name === 'AbortError'
+  )
+}
+
+export async function readinessWithRetry({
+  attempts = 4,
+  delayMs = 15_000,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  clock = Date.now,
+  ...options
+}) {
+  assert(Number.isInteger(attempts) && attempts >= 1, 'invalid retry attempts')
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readiness({ ...options, now: options.now ?? clock() })
+    } catch (error) {
+      if (attempt >= attempts || !isRetryableReadinessError(error, options.scheduled === true)) throw error
+      await sleep(delayMs)
+    }
   }
 }
 
@@ -308,7 +341,7 @@ if (import.meta.main && process.argv[2] === '--shadows') {
     ).flat()
     console.log(
       JSON.stringify(
-        await readiness({
+        await readinessWithRetry({
           manifests,
           revision: process.argv[4],
           scheduled: process.env.GITHUB_EVENT_NAME === 'schedule',
