@@ -774,12 +774,12 @@ stateDiagram-v2
     Sending --> Sending: SEND_CONTROL / beginControlSend
     Sending --> Sending: SEND_DATA / beginDataSend
     Sending --> Sending: CONTROL_SUCCEEDED [staleGeneration]
-    Sending --> Idle: CONTROL_SUCCEEDED / resetPacing
+    Sending --> Idle: CONTROL_SUCCEEDED / markRegistered, resetPacing
     Sending --> Sending: CONTROL_FAILED [staleGeneration]
     Sending --> Idle: CONTROL_FAILED / resetPacing
     Sending --> Sending: DATA_ACK [staleGeneration]
-    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / armPacingFromAck
-    Sending --> Idle: DATA_ACK / resetPacing
+    Sending --> PacedWaiting: DATA_ACK [hasPaceDelay] / markRegistered, armPacingFromAck
+    Sending --> Idle: DATA_ACK / markRegistered, resetPacing
     Sending --> Sending: DATA_FAILED [staleGeneration]
     Sending --> PacedWaiting: DATA_FAILED [isRetryableFailure] / armRetryBackoff
     Sending --> Idle: DATA_FAILED / resetPacing

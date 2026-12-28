@@ -17,6 +17,7 @@ start_postgres
 start_restate "$restate_name"
 run_required 120s services/bayn/src/restate/restate-broker-observations.integration.test.ts
 run_required 120s services/bayn/src/restate/restate-entry-inference.integration.test.ts
+run_required 60s services/bayn/src/restate/restate-jev-rehearsal.integration.test.ts
 run_required 60s services/bayn/tools/multi-account-daily-sleeves/intraday-shadow/runtime.integration.test.ts
 remove_owned "$restate_name"
 remove_owned "$postgres_name"

@@ -7,6 +7,11 @@ import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import {
+  JevPositionMarkSchema,
+  JevPositionMarksSchema,
+  type JevPositionMark,
+} from '@/src/cycle/runner/pass-observation'
 import { equityClockSession } from '@/src/equity-hours'
 import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
@@ -64,7 +69,12 @@ import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
-import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
+import {
+  StrictNonEmptyStringSchema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  strictParseOptions,
+} from '@/src/schemas'
 import {
   decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence,
   isSnapshotExecutionMarketDataBinding,
@@ -151,6 +161,7 @@ const ControllerRow = Schema.Struct({
   id: nullableId,
   at: Schema.NullOr(ControllerPass.fields.at),
   observation: ControllerRef,
+  positionEvidence: Schema.Unknown,
   expectedSession: Session.fields.expectedSession,
   inWindow: Schema.Boolean,
 })
@@ -1523,6 +1534,39 @@ const readDecisions = (
     }),
   )
 
+const decodePositionEvidence = Schema.decodeUnknownResult(
+  Schema.Struct({
+    result: Schema.Literal('SUCCESS'),
+    observedAt: UtcInstantSchema,
+    positionMarks: JevPositionMarksSchema,
+  }),
+  strictParseOptions,
+)
+const samePositionMark = Schema.toEquivalence(JevPositionMarkSchema)
+
+// Validate only the winning copy of each receipt. A malformed diagnostic invalidates
+// the day's quote sample without changing the sealed controller or ledger evidence.
+const readPositionMarks = (
+  passes: Iterable<{ readonly at: string; readonly positionEvidence: unknown }>,
+  startAt: string,
+): readonly JevPositionMark[] | null => {
+  const ticks = new Map<string, JevPositionMark>()
+  for (const { at, positionEvidence } of passes) {
+    const decoded = decodePositionEvidence(positionEvidence)
+    if (Result.isFailure(decoded) || decoded.success.observedAt > at) return null
+    for (const mark of decoded.success.positionMarks) {
+      if (before(mark.eventAt, startAt) || mark.observedAt > decoded.success.observedAt) return null
+      const key = `${mark.observedAt}:${mark.entryId}`
+      const prior = ticks.get(key)
+      if (prior !== undefined && !samePositionMark(prior, mark)) return null
+      ticks.set(key, mark)
+    }
+  }
+  return [...ticks.values()].sort(
+    (a, b) => a.observedAt.localeCompare(b.observedAt) || a.entryId.localeCompare(b.entryId),
+  )
+}
+
 const readController = (
   sql: PgClient.PgClient,
   date: string,
@@ -1532,6 +1576,7 @@ const readController = (
 ) =>
   Effect.gen(function* () {
     const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    const marked = new Map<string, { readonly at: string; readonly positionEvidence: unknown }>()
     let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
@@ -1552,13 +1597,16 @@ const readController = (
             controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
+            CASE WHEN last_pass->'positionMarks' IS NOT NULL THEN jsonb_build_object(
+              'result',last_pass->'result','observedAt',last_pass->'observedAt','positionMarks',last_pass->'positionMarks'
+            ) END AS "positionEvidence",
             coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
             coalesce(last_pass->>'waitReason'='CLOSE_MARKET_DATA_UNAVAILABLE',false) AS "closeMarketDataUnavailable",
             coalesce(last_pass->>'waitReason'='CLOSE_WINDOW_EXPIRED',false) AS "closeWindowExpired"
           FROM projected ORDER BY observation_id
         `.pipe(read(ControllerRow)),
       )
-      for (const { observation, id, at, inWindow, expectedSession: schedule, ...pass } of rows) {
+      for (const { observation, id, at, inWindow, positionEvidence, expectedSession: schedule, ...pass } of rows) {
         if (expected.get(observation.id) !== observation.version)
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
@@ -1575,6 +1623,8 @@ const readController = (
         if (id === null || at === null) continue
         // Later copies take precedence, including a copy whose completion is outside the session cut.
         passes.set(id, inWindow ? { at, ...pass } : null)
+        if (inWindow && positionEvidence !== null) marked.set(id, { at, positionEvidence })
+        else marked.delete(id)
       }
       if (expected.size > 0)
         return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
@@ -1582,6 +1632,7 @@ const readController = (
     return {
       expectedSession,
       controller: [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }])),
+      positionMarks: readPositionMarks(marked.values(), startAt.toISOString()),
     }
   })
 
@@ -2055,7 +2106,7 @@ export const readTimedProfitability = (
         const { observations, controllerRefs, available, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
-        const timing = yield* readController(sql, date, cut, controllerRefs, session.calendar)
+        const { positionMarks, ...timing } = yield* readController(sql, date, cut, controllerRefs, session.calendar)
         const marketSymbols = [
           ...new Set([
             'QQQ',
@@ -2068,6 +2119,8 @@ export const readTimedProfitability = (
         return {
           session: { ...session, ...timing, market },
           clocks: {
+            // Absence means no retained quotes. Null flags invalid evidence.
+            ...(positionMarks?.length === 0 ? {} : { positionMarks }),
             available,
             decisions: decisions.decisions,
             entryBindings: decisions.entryBindings,

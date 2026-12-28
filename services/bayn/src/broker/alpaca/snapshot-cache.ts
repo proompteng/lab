@@ -92,6 +92,19 @@ const sameProtectionLegTimestamp = (history: string | undefined, direct: string 
   )
 }
 
+/** Bind a nested broker read to the exact fill-free cancellation observed on the stream. */
+export const matchesUnfilledBracketCancel = (leg: Order, canceledAt: string): boolean =>
+  leg.status === OrderStatus.Canceled &&
+  leg.filledQuantityAtoms === '0' &&
+  leg.filledAt === undefined &&
+  leg.filledAveragePriceMicros === undefined &&
+  leg.expiredAt === undefined &&
+  leg.failedAt === undefined &&
+  leg.replacedAt === undefined &&
+  leg.replaces === undefined &&
+  leg.replacedBy === undefined &&
+  sameProtectionLegTimestamp(leg.canceledAt, canceledAt)
+
 const protectionLegMaterial = ({
   observedAt: _readClock,
   legs: _nested,

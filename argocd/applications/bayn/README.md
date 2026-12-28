@@ -18,6 +18,16 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
+## Jev premarket rehearsal
+
+The existing research worker hosts `BaynJevRehearsal/daily`. It uses the same provider, synthetic input and
+weekday 08:40 New York slot. Only a future slot can be armed. The read-only `status` handler returns the build,
+the next slot and the last receipt. Readiness checks that receipt independently of execution and replay.
+
+For the cutover, keep `BAYN_JEV_REHEARSAL_ENABLED` off until the old CronJob is absent and no Jobs are active.
+Enable it only on `bayn-research` through GitOps. During rollback disable the worker's probe first, verify it has
+drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
+
 ## Intraday shadow worker and scorecard
 
 `bayn-intraday-shadow` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the

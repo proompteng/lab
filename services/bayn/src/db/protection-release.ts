@@ -2,7 +2,11 @@ import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
-import { decodeFillFreeCancelTradeUpdate } from '../broker/trade-update-projection'
+import { matchesUnfilledBracketCancel } from '../broker/alpaca/snapshot-cache'
+import {
+  decodeFillFreeCancelTradeUpdate,
+  type DecodedFillFreeCancelTradeUpdate,
+} from '../broker/trade-update-projection'
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
 import {
   IntentState,
@@ -15,7 +19,11 @@ import {
 } from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
-import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
+import {
+  maximumRetainedProtections,
+  ProtectionCloseBasisSchema,
+  protectionCloseReducesPosition,
+} from '../execution/protection-close-basis'
 import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
@@ -129,7 +137,7 @@ const ProtectionReleaseEvidence = Schema.Struct({
 
 export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof ProtectionReleaseEvidence.Type) => {
   const { readback } = evidence
-  const retained = readback.retainedBracket
+  const retained = readback.retainedBrackets
   return Schema.decodeUnknownResult(
     ProtectionCloseBasisSchema,
     strictParseOptions,
@@ -144,13 +152,15 @@ export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof Pro
     ...(retained === undefined
       ? {}
       : {
-          retainedBracket: {
-            intentId: retained.intentId,
-            symbol: retained.root.value.symbol,
-            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === retained.root.value.symbol)
-              ?.quantityAtoms,
-            orderIds: readback.openOrders.value.map(({ brokerOrderId }) => brokerOrderId).sort(),
-          },
+          retainedBrackets: retained.map(({ intentId, root }) => ({
+            intentId,
+            symbol: root.value.symbol,
+            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === root.value.symbol)?.quantityAtoms,
+            orderIds: readback.openOrders.value
+              .filter((o) => o.symbol === root.value.symbol)
+              .map(({ brokerOrderId }) => brokerOrderId)
+              .sort(),
+          })),
         }),
     signedQuantityAtoms: evidence.postedFills
       .reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n)
@@ -251,6 +261,7 @@ const verifyPostReconciliationCancelEvents = (
     readonly command: typeof NativeProtectionCancelCommandSchema.Type
     readonly protectionIntent: CancelVerificationIntent
     readonly trigger: JevExitTarget
+    readonly readback?: typeof VerifiedProtectionReleaseSchema.Type
   },
 ) =>
   Effect.gen(function* () {
@@ -401,6 +412,7 @@ const verifyPostReconciliationCancelEvents = (
         AND s.recorded_at >= ${state.reconciliation.reconciledAt}::timestamptz
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PostReconciliationNotificationRows, strictParseOptions)))
 
+    const terminalCancels: DecodedFillFreeCancelTradeUpdate[] = []
     const verifyDecodedCancel = (notificationText: string | null) => {
       if (notificationText === null) return notification('notification-missing')
       const result = decodeFillFreeCancelTradeUpdate(notificationText, command.accountId)
@@ -425,6 +437,7 @@ const verifyPostReconciliationCancelEvents = (
         return notification('cancel-order-mismatch')
       const eventAtMs = parseUtcMillis(decoded.order.canceledAt ?? decoded.order.updatedAt ?? decoded.eventTimestamp)
       if (eventAtMs === undefined || eventAtMs < requestedMs || eventAtMs > nowMs) return notification('cancel-time')
+      if (decoded.brokerEvent === 'canceled') terminalCancels.push(decoded)
       return Result.succeed(decoded)
     }
 
@@ -461,6 +474,39 @@ const verifyPostReconciliationCancelEvents = (
 
     for (const pendingEventId of pendingOrderEventIds) {
       if (!backedPendingOrderEventIds.has(pendingEventId)) return brokerEvent('pending-unbacked')
+    }
+    // An execution ID is ambiguous unless the exact commanded take-profit and its unfilled
+    // stop were both canceled in the same group. Recheck the broker read at record and use.
+    const reported = terminalCancels.find((event) => event.bracketCancel?.executionId !== undefined)
+    if (reported?.bracketCancel !== undefined) {
+      const stop = allowedLegs.find((leg) => leg.orderType === OrderType.StopLimit)
+      if (
+        !isBracket ||
+        target.brokerOrderId !== reported.order.brokerOrderId ||
+        target.orderType !== OrderType.Limit ||
+        target.status !== OrderStatus.New ||
+        stop?.status !== OrderStatus.Pending ||
+        allowedLegs.length !== 2 ||
+        allowedLegs.some(
+          (leg) => leg.filledQuantityAtoms !== '0' || leg.quantityAtoms !== protectionIntent.quantityAtoms,
+        )
+      )
+        return notification('cancel-target')
+      const sibling = terminalCancels.find((event) => event.order.brokerOrderId === stop.brokerOrderId)
+      if (sibling?.bracketCancel === undefined) return notification('cancel-pair')
+      for (const event of terminalCancels) {
+        const cancel = event.bracketCancel
+        const expected =
+          event.order.brokerOrderId === stop.brokerOrderId ? sibling.bracketCancel : reported.bracketCancel
+        if (cancel?.groupId !== reported.bracketCancel.groupId) return notification('cancel-group')
+        if (cancel.executionId !== expected.executionId || cancel.canceledAt !== expected.canceledAt)
+          return notification('cancel-conflict')
+        if (input.readback !== undefined) {
+          const leg = input.readback.root.value.legs?.find((row) => row.brokerOrderId === event.order.brokerOrderId)
+          if (leg === undefined || !matchesUnfilledBracketCancel(leg, cancel.canceledAt))
+            return notification('cancel-readback')
+        }
+      }
     }
     return Result.succeed(allowedLegs.every((leg) => canceledLegIds.has(leg.brokerOrderId)))
   })
@@ -536,16 +582,24 @@ export const readProtectionReleaseBasis = (
     }
     const book = latch.trigger.evidence.portfolio.brokerState
     const openPositions = book.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
-    let retainedIntent: ProtectionReleaseBasis['retainedIntent']
-    if (openPositions.length > 1) {
-      // A second position is eligible only when its original bracket or OCO can be verified independently.
-      if (openPositions.length !== 2) return yield* reject('position-count')
-      const otherPosition = openPositions.find((position) => position.symbol !== stored.value.intent.symbol)
-      if (otherPosition === undefined) return yield* reject('sibling-position')
+    if (
+      openPositions.length < 1 ||
+      openPositions.length > 1 + maximumRetainedProtections ||
+      openPositions.length !== book.positions.length
+    )
+      return yield* reject('position-count')
+    if (
+      new Set(openPositions.map((position) => position.symbol)).size !== openPositions.length ||
+      !openPositions.some((position) => position.symbol === stored.value.intent.symbol)
+    )
+      return yield* reject('sibling-position')
+    const retainedIntents: ProtectionReleaseBasis['retainedIntents'][number][] = []
+    for (const otherPosition of openPositions) {
+      if (otherPosition.symbol === stored.value.intent.symbol) continue
       const otherWorking = book.orders.filter(
         (order) => order.symbol === otherPosition.symbol && isWorkingOrderStatus(order.status),
       )
-      // Only two unfilled sibling legs can pass the broker proof. Avoid reserving six reads for a known miss.
+      // Avoid charging the broker for any group that cannot pass the independent readback.
       const otherId = otherWorking[0]?.intentId
       if (
         otherWorking.length !== 2 ||
@@ -556,10 +610,13 @@ export const readProtectionReleaseBasis = (
       const other = yield* intents.read(otherId)
       if (
         Option.isNone(other) ||
+        other.value.intent.intentId !== otherId ||
+        other.value.intent.symbol !== otherPosition.symbol ||
+        other.value.intent.accountId !== accountId ||
         (!isBracketProtection(other.value.intent.protection) && !isOcoProtection(other.value.intent.protection))
       )
         return yield* reject('sibling-intent')
-      retainedIntent = other.value.intent
+      retainedIntents.push(other.value.intent)
     }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
@@ -579,7 +636,7 @@ export const readProtectionReleaseBasis = (
     return {
       ...latch,
       protectionIntent: stored.value.intent,
-      ...(retainedIntent === undefined ? {} : { retainedIntent }),
+      retainedIntents,
       postedFills,
       frontier: checked.frontier,
     } satisfies ProtectionReleaseBasis & { readonly frontier: ReleaseFrontier }
@@ -634,6 +691,7 @@ export const recordProtectionReleaseProof = (
         command,
         protectionIntent: basis.protectionIntent,
         trigger,
+        readback: verified,
       })
       if (cancelCheck._tag === 'Failure') {
         yield* annotateProtectionReleaseRecord('rejected', cancelCheck.failure.category)
@@ -748,6 +806,7 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
           protection: row.protection,
         },
         trigger: row.trigger,
+        readback: evidence.readback,
       })
       if (cancelCheck._tag === 'Failure') return undefined
       return yield* consume(evidence, row.trigger)

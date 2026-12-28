@@ -61,6 +61,7 @@ await mock.module('../db/protection-release', () => ({
   readProtectionReleaseBasis: () =>
     Effect.succeed({
       acceptedAt: startIso,
+      retainedIntents: [],
       command: {
         accountId: 'test-account',
         intentId: 'intent-1',

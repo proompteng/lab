@@ -1,7 +1,5 @@
-import { NodeRuntime } from '@effect/platform-node'
-import { Clock, Config, Effect, Exit, Layer, Logger } from 'effect'
+import { Effect, Exit, Layer, Logger, Redacted } from 'effect'
 
-import { embeddedBuildMetadata } from './build'
 import {
   computeCausalSessionVwap,
   computeXenonBoundedExcursionPrice,
@@ -77,34 +75,13 @@ export const rehearseJev = (client: Layer.Layer<JevClient, JevError>) =>
     ),
   )
 
-export const rehearsalReceipt = (
-  exit: Exit.Exit<Effect.Success<typeof openingInference>, unknown>,
-  durationMs: number,
-) => ({
-  check: 'bayn-jev-rehearsal',
-  revision: embeddedBuildMetadata?.sourceRevision,
-  status: Exit.isSuccess(exit) && durationMs > 0 && durationMs < budget ? 'PASS' : 'FAIL',
-  durationMs,
-  // Keep the synthetic probe separate from trading expenses. Missing usage has no known price.
-  usage: Exit.isSuccess(exit) ? exit.value.usage : null,
-})
+export type JevRehearsalUsage = Effect.Success<typeof openingInference>['usage']
 
-if (import.meta.main) {
-  const request = Effect.gen(function* () {
-    const key = yield* Config.Redacted('BAYN_JEV_API_KEY')
-    const layer = JevClientLive(key, budget).pipe(
-      Layer.provide(JevHttpClientLive('http://bayn-egress-proxy.bayn.svc.cluster.local:3131')),
-    )
-    return yield* rehearseJev(layer)
-  })
-  NodeRuntime.runMain(
-    Effect.gen(function* () {
-      const start = yield* Clock.currentTimeMillis
-      const exit = yield* Effect.exit(request)
-      const durationMs = (yield* Clock.currentTimeMillis) - start
-      const receipt = rehearsalReceipt(exit, durationMs)
-      console.log(JSON.stringify(receipt))
-      if (receipt.status !== 'PASS') return yield* Effect.fail('Jev premarket request failed or expired')
-    }),
-  )
+export const makeJevRehearsalProbe = (key: Redacted.Redacted<string>, proxy: string) => {
+  const client = JevClientLive(key, budget).pipe(Layer.provide(JevHttpClientLive(proxy)))
+  return async (signal: AbortSignal): Promise<JevRehearsalUsage | null> => {
+    const exit = await Effect.runPromiseExit(rehearseJev(client), { signal })
+    // Missing or rejected usage has no known price. Never return provider text or credentials to the journal.
+    return Exit.isSuccess(exit) ? exit.value.usage : null
+  }
 }
