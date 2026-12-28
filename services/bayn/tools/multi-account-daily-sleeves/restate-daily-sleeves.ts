@@ -149,6 +149,7 @@ const stateKeys = {
   openingDueAt: 'openingDueAt',
   openingCapture: 'openingCapture',
   latestScorecard: 'latestScorecard',
+  latestScorecardSessionDate: 'latestScorecardSessionDate',
   scorecardRefresh: 'scorecardRefresh',
   nextScheduledFor: 'nextScheduledFor',
   lastRunAt: 'lastRunAt',
@@ -215,8 +216,67 @@ const scorecardReceipts = async (ctx: restate.ObjectContext, sessionDate: string
   }
 }
 
+const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/
+const isIsoDate = (value: unknown): value is string => typeof value === 'string' && isoDatePattern.test(value)
+
+const scorecardSessionDate = (record: ScorecardRecord | null): string | null => {
+  if (record === null) return null
+  if (isIsoDate(record.intraday?.date)) return record.intraday.date
+  if (record.scorecard !== null && typeof record.scorecard === 'object' && 'sessions' in record.scorecard) {
+    const sessions = (record.scorecard as { readonly sessions?: unknown }).sessions
+    if (Array.isArray(sessions)) {
+      let maxDate: string | null = null
+      for (const entry of sessions) {
+        if (entry !== null && typeof entry === 'object' && 'date' in entry) {
+          const date = (entry as { readonly date?: unknown }).date
+          if (isIsoDate(date) && (maxDate === null || date > maxDate)) maxDate = date
+        }
+      }
+      if (maxDate !== null) return maxDate
+    }
+  }
+  if (isIsoDate(record.xenonShadowDay?.sessionDate)) return record.xenonShadowDay.sessionDate
+  if (isIsoDate(record.v4ShadowDay?.date)) return record.v4ShadowDay.date
+  if (isIsoDate(record.reentryDay?.date)) return record.reentryDay.date
+  if (record.pressureDay != null && 'open' in record.pressureDay) {
+    const openDate = record.pressureDay.open.slice(0, 10)
+    if (isIsoDate(openDate)) return openDate
+  }
+  return null
+}
+
+const isSupersededByNewerSession = async (
+  ctx: restate.ObjectContext,
+  sessionDate: string,
+  scheduledMs?: number,
+): Promise<boolean> => {
+  const [storedDate, latestScorecard] = await Promise.all([
+    ctx.get<string>(stateKeys.latestScorecardSessionDate),
+    ctx.get<ScorecardRecord>(stateKeys.latestScorecard),
+  ])
+  const recordDate = scorecardSessionDate(latestScorecard)
+  const latestDate =
+    latestScorecard === null
+      ? null
+      : isIsoDate(storedDate) && recordDate !== null
+        ? storedDate > recordDate
+          ? storedDate
+          : recordDate
+        : (recordDate ?? (isIsoDate(storedDate) ? storedDate : null))
+  if (latestDate !== null) return sessionDate < latestDate
+  if (scheduledMs === undefined) return false
+  // Pre-upgrade fallback when latestScorecard had no structured date and no latestScorecardSessionDate.
+  for (const timestamp of [await ctx.get<string>(stateKeys.lastRunAt), latestScorecard?.ranAt ?? null]) {
+    if (timestamp === null) continue
+    const ms = Date.parse(timestamp)
+    if (Number.isFinite(ms) && ms > scheduledMs && accountTradingDate(timestamp) > sessionDate) return true
+  }
+  return false
+}
+
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
   ctx.set(stateKeys.latestScorecard, record)
+  ctx.set(stateKeys.latestScorecardSessionDate, sessionDate)
   if (record.ok && record.intraday?.date === sessionDate) ctx.set('intraday:' + sessionDate, record.intraday)
   if (record.ok && record.xenonShadowDay?.sessionDate === sessionDate) {
     ctx.set('xenonShadowDay:' + sessionDate, record.xenonShadowDay)
@@ -276,6 +336,8 @@ const armScorecardRefresh = async (ctx: restate.ObjectContext) => {
   const now = await ctx.date.now()
   const lastRunAt = await ctx.get<string>(stateKeys.lastRunAt)
   if (lastRunAt === null || !(start <= Date.parse(lastRunAt) && Date.parse(lastRunAt) <= now)) return
+  const sessionDate = accountTradingDate(scheduledFor)
+  if (await isSupersededByNewerSession(ctx, sessionDate)) return
   const prior = await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)
   if (prior?.scheduledFor === scheduledFor) {
     const { retry, weekend, cutoff } = refreshWindow(start)
@@ -662,16 +724,18 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     )
       return { skipped: true }
 
+    const start = Date.parse(refresh.scheduledFor)
+    if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== refresh.scheduledFor)
+      return { skipped: true }
+    const sessionDate = accountTradingDate(refresh.scheduledFor)
+    if (await isSupersededByNewerSession(ctx, sessionDate)) return { skipped: true }
+
     const dueMs = Date.parse(refresh.dueAt)
     if (!Number.isFinite(dueMs) || dueMs - now > earlyDeliveryGraceMs) return { skipped: true }
     if (now < dueMs) now = await sleepUntilDue(ctx, dueMs)
 
-    const start = Date.parse(refresh.scheduledFor)
-    if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== refresh.scheduledFor)
-      return { skipped: true }
     const { retry, weekend, cutoff } = refreshWindow(start)
     if (now >= (Date.parse(refresh.dueAt) === weekend ? cutoff : start + 11 * hourMs)) return { skipped: true }
-    const sessionDate = accountTradingDate(refresh.scheduledFor)
     const receipts = await scorecardReceipts(ctx, sessionDate)
     const signal = ctx.request().attemptCompletedSignal
     const record = await ctx.run('refresh-scorecard', () => runtime.runScorecard(receipts, signal), {
@@ -715,15 +779,16 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const next = await armNextWeekdayRun(ctx)
     const lastMs = lastScheduledRun === null ? Number.NaN : Date.parse(lastScheduledRun)
     const nextAfterScheduledMs = Date.parse(nextWeekdayEveningRunMs(scheduledMs).scheduledFor)
+    const sessionDate = accountTradingDate(input.scheduledFor)
     if (
       lastScheduledRun === input.scheduledFor ||
       (Number.isFinite(lastMs) && scheduledMs <= lastMs) ||
-      now >= nextAfterScheduledMs
+      now >= nextAfterScheduledMs ||
+      (await isSupersededByNewerSession(ctx, sessionDate, scheduledMs))
     ) {
       return { skipped: true, scheduledFor: input.scheduledFor, next }
     }
     ctx.set(stateKeys.lastScheduledRun, input.scheduledFor)
-    const sessionDate = accountTradingDate(input.scheduledFor)
     const result = await executeDailySession(ctx, runtime, sessionDate)
     await armScorecardRefresh(ctx)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }

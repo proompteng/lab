@@ -1100,4 +1100,210 @@ describe('reporting worker recovery guards', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+
+  test('late Friday runScheduled cannot overwrite Monday manual runSession, while same-session evening rerun and settlement still proceed', async () => {
+    const monManualAt = '2026-12-21T17:00:00.000Z' // Mon Dec 21 12:00 EST
+    const monScheduledArrival = '2026-12-21T17:01:00.000Z' // Mon Dec 21 12:01 EST
+    const friSlot = '2026-12-19T01:20:00.000Z' // Fri Dec 18 20:20 EST
+    const monSlot = '2026-12-22T01:20:00.000Z' // Mon Dec 21 20:20 EST
+    const tueRefreshDue = '2026-12-22T10:20:00.000Z' // Tue Dec 22 05:20 EST
+    const makeCard = (date: IntradayResult['date'], ranAt: string, netMicros: string) => ({
+      ok: true,
+      ranAt,
+      scorecard: { schemaVersion: 'bayn.multi-horizon-scorecard.v1', sessions: [{ date, netMicros }] },
+      intraday: {
+        ...emptyDay(date, ranAt),
+        netRealizedMicros: netMicros,
+        overnightCash: { reconciledAt: ranAt, cashMicros: String(1_000_000 + Number(netMicros)) },
+      },
+    })
+    let call = 0
+    const mock = createMockContext(Date.parse(monManualAt))
+    const ctx = mock.ctx as unknown as restate.ObjectContext
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async ({ sessionDate }) => {
+        call += 1
+        if (call === 1) return makeCard(sessionDate as IntradayResult['date'], monManualAt, '1000000')
+        if (call === 2) return makeCard(sessionDate as IntradayResult['date'], monSlot, '2000000')
+        return makeCard(sessionDate as IntradayResult['date'], tueRefreshDue, '2000000')
+      },
+    })
+
+    await handlers.runSession(ctx)
+    const manualCard = mock.state.get('latestScorecard')
+    expect(mock.state.get('latestScorecardSessionDate')).toBe('2026-12-21')
+
+    // Late Friday scheduled delivery arriving Monday 12:01 ET must skip.
+    mock.setNow(Date.parse(monScheduledArrival))
+    const stale = await handlers.runScheduled(ctx, { scheduledFor: friSlot })
+    expect(stale.skipped).toBe(true)
+    expect(mock.runCalls).toHaveLength(1)
+    expect(mock.state.get('latestScorecard')).toEqual(manualCard)
+    expect(mock.state.get('lastRunAt')).toBe(monManualAt)
+    expect(mock.state.has('lastScheduledRun')).toBe(false)
+    expect(mock.state.get('nextScheduledFor')).toBe(monSlot)
+
+    // Same-session Monday 20:20 ET scheduled run must still run and arm overnight refresh.
+    mock.setNow(Date.parse(monSlot))
+    const evening = await handlers.runScheduled(ctx, { scheduledFor: monSlot })
+    expect(evening.skipped).toBe(false)
+    expect(mock.runCalls).toHaveLength(2)
+    expect(mock.state.get('lastScheduledRun')).toBe(monSlot)
+    expect(mock.state.get('latestScorecard')).toMatchObject({ ranAt: monSlot })
+    expect(mock.state.get('scorecardRefresh')).toMatchObject({
+      scheduledFor: monSlot,
+      dueAt: tueRefreshDue,
+      completedAt: null,
+    })
+
+    // Overnight settlement for the same Monday session must still settle.
+    mock.setNow(Date.parse(tueRefreshDue))
+    expect(await handlers.refreshScorecard(ctx, { scheduledFor: tueRefreshDue })).toEqual({
+      skipped: false,
+      sessionDate: '2026-12-21',
+      error: null,
+    })
+    expect(mock.state.get('intraday:2026-12-21')).toMatchObject({ netRealizedMicros: '2000000' })
+  })
+
+  test('pre-upgrade state without latestScorecardSessionDate still blocks late Friday runScheduled', async () => {
+    const monScheduledArrival = '2026-12-21T17:01:00.000Z'
+    const friSlot = '2026-12-19T01:20:00.000Z'
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => {
+        throw new Error('stale runScheduled must not execute')
+      },
+    })
+
+    // Case A: latestScorecard has scorecard.sessions[*].date (no intraday, no latestScorecardSessionDate, no lastScheduledRun).
+    const structured = createMockContext(Date.parse(monScheduledArrival), {
+      latestScorecard: {
+        ok: true,
+        ranAt: '2026-12-21T17:00:00.000Z',
+        scorecard: {
+          schemaVersion: 'bayn.multi-horizon-scorecard.v1',
+          sessions: [{ date: '2026-12-21', netMicros: '0' }],
+        },
+      },
+    })
+    expect(
+      (await handlers.runScheduled(structured.ctx as unknown as restate.ObjectContext, { scheduledFor: friSlot }))
+        .skipped,
+    ).toBe(true)
+    expect(structured.runCalls).toHaveLength(0)
+    expect(structured.state.has('lastScheduledRun')).toBe(false)
+
+    // Case B: failed manual runSession without structured date falls back to lastRunAt/ranAt trading date.
+    const failedManual = createMockContext(Date.parse(monScheduledArrival), {
+      lastRunAt: '2026-12-21T17:00:00.000Z',
+      latestScorecard: { ok: false, ranAt: '2026-12-21T17:00:00.000Z', error: 'standby unavailable' },
+    })
+    expect(
+      (await handlers.runScheduled(failedManual.ctx as unknown as restate.ObjectContext, { scheduledFor: friSlot }))
+        .skipped,
+    ).toBe(true)
+    expect(failedManual.runCalls).toHaveLength(0)
+    expect(failedManual.state.has('lastScheduledRun')).toBe(false)
+  })
+
+  test('armScorecardRefresh and refreshScorecard skip older sessions superseded by a newer latestScorecard', async () => {
+    const monSlot = '2026-12-15T01:20:00.000Z' // Mon Dec 14 20:20 EST
+    const monLastRun = '2026-12-15T01:20:20.000Z'
+    const tueManualAt = '2026-12-15T07:00:00.000Z' // Tue Dec 15 02:00 EST
+    const tueEnsureAt = '2026-12-15T08:00:00.000Z' // Tue Dec 15 03:00 EST
+    const refreshDue = '2026-12-15T10:20:00.000Z' // Tue Dec 15 05:20 EST
+    const tueCard = {
+      ok: true,
+      ranAt: tueManualAt,
+      scorecard: {
+        schemaVersion: 'bayn.multi-horizon-scorecard.v1',
+        sessions: [{ date: '2026-12-15', netMicros: '2000000' }],
+      },
+      intraday: { ...emptyDay('2026-12-15', tueManualAt), netRealizedMicros: '2000000' },
+    }
+
+    // Case A: ensureScheduled does not arm a Monday refresh after a manual Tuesday runSession.
+    const armMock = createMockContext(Date.parse(tueManualAt), {
+      lastScheduledRun: monSlot,
+      lastRunAt: monLastRun,
+      latestScorecard: { ok: true, ranAt: monLastRun, intraday: emptyDay('2026-12-14', monLastRun) },
+    })
+    const armHandlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => tueCard,
+    })
+    await armHandlers.runSession(armMock.ctx as unknown as restate.ObjectContext)
+    armMock.setNow(Date.parse(tueEnsureAt))
+    await armHandlers.ensureScheduled(armMock.ctx as unknown as restate.ObjectContext)
+    expect(armMock.state.has('scorecardRefresh')).toBe(false)
+    expect(armMock.sends.filter((s) => (s as { method: string }).method === 'refreshScorecard')).toHaveLength(0)
+
+    // Case B: pending Monday refreshScorecard skips when latestScorecard already holds Tuesday.
+    const refreshMock = createMockContext(Date.parse(refreshDue), {
+      lastScheduledRun: monSlot,
+      lastRunAt: monLastRun,
+      latestScorecard: tueCard,
+      scorecardRefresh: {
+        scheduledFor: monSlot,
+        lastRunAt: monLastRun,
+        dueAt: refreshDue,
+        completedAt: null,
+        error: null,
+      },
+    })
+    const refreshHandlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async () => {
+        throw new Error('stale refreshScorecard must not execute')
+      },
+    })
+    expect(
+      await refreshHandlers.refreshScorecard(refreshMock.ctx as unknown as restate.ObjectContext, {
+        scheduledFor: refreshDue,
+      }),
+    ).toEqual({ skipped: true })
+    expect(refreshMock.runCalls).toHaveLength(0)
+    expect(refreshMock.state.get('latestScorecard')).toEqual(tueCard)
+  })
+
+  test('delayed Friday runScheduled still runs on Monday when nothing newer has run', async () => {
+    const thuSlot = '2026-12-18T01:20:00.000Z' // Thu Dec 17 20:20 EST
+    const friSlot = '2026-12-19T01:20:00.000Z' // Fri Dec 18 20:20 EST
+    const monArrival = '2026-12-21T17:01:00.000Z' // Mon Dec 21 12:01 EST
+    const monSlot = '2026-12-22T01:20:00.000Z' // Mon Dec 21 20:20 EST
+    const friCard = {
+      ok: true,
+      ranAt: monArrival,
+      scorecard: {
+        schemaVersion: 'bayn.multi-horizon-scorecard.v1',
+        sessions: [{ date: '2026-12-18', netMicros: '0' }],
+      },
+      intraday: emptyDay('2026-12-18', monArrival),
+    }
+    const mock = createMockContext(Date.parse(monArrival), {
+      lastScheduledRun: thuSlot,
+      lastRunAt: '2026-12-18T01:20:20.000Z',
+      latestScorecard: { ok: true, ranAt: '2026-12-18T01:20:20.000Z', intraday: emptyDay('2026-12-17', thuSlot) },
+    })
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      readOpeningHistory: async () => null,
+      runScorecard: async ({ sessionDate }) => {
+        expect(sessionDate).toBe('2026-12-18')
+        return friCard
+      },
+    })
+    const res = await handlers.runScheduled(mock.ctx as unknown as restate.ObjectContext, { scheduledFor: friSlot })
+    expect(res.skipped).toBe(false)
+    expect(mock.state.get('lastScheduledRun')).toBe(friSlot)
+    expect(mock.state.get('latestScorecard')).toEqual(friCard)
+    expect(mock.state.get('latestScorecardSessionDate')).toBe('2026-12-18')
+    expect(mock.state.get('nextScheduledFor')).toBe(monSlot)
+  })
 })
