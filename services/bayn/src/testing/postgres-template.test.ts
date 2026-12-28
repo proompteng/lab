@@ -1,6 +1,12 @@
-import { expect, test } from 'bun:test'
+import { expect, onTestFinished, test } from 'bun:test'
+import { Effect } from 'effect'
 
-import { postgresCloneName } from './postgres-template.test-support'
+import {
+  postgresCloneName,
+  type PostgresTestDatabase,
+  runPostgresTest,
+  withPostgresClone,
+} from './postgres-template.test-support'
 
 test('nested PostgreSQL clones stay in the worker cleanup scope', () => {
   const prefix = `bayn_file_${'a'.repeat(32)}_`
@@ -19,4 +25,48 @@ test('standalone clones have independent names outside the worker cleanup scope'
   for (const name of ['bayn_test', 'bayn_file_local_test', `bayn_file_${'a'.repeat(32)}_other_test`]) {
     expect(postgresCloneName(new URL(`postgresql://localhost/${name}`))).toMatch(/^bayn_[a-f0-9]{32}_test$/)
   }
+})
+
+test('timeout waits for an opening clone and retires it before continuing', async () => {
+  const started = Promise.withResolvers<void>()
+  const opened = Promise.withResolvers<PostgresTestDatabase>()
+  const hook = Promise.withResolvers<() => Promise<void>>()
+  const events: string[] = []
+  const template = Promise.resolve({
+    clone: () => {
+      started.resolve()
+      return opened.promise
+    },
+    dispose: () => Promise.resolve(),
+  })
+  const program = withPostgresClone(template, () =>
+    Effect.sync(() => {
+      events.push('used')
+    }),
+  )
+  const body = runPostgresTest(hook.resolve, Effect.andThen(program, program))
+  await started.promise
+  const cleanup = (await hook.promise)()
+  opened.resolve({
+    url: 'unused',
+    clone: () => opened.promise,
+    dispose: async () => {
+      events.push('disposed')
+    },
+  })
+  await cleanup
+  expect(events).toEqual(['disposed'])
+  await body
+})
+
+test('test failures and independent interruptions still reject', async () => {
+  const error = new Error('body error')
+  const results = await Promise.allSettled([
+    runPostgresTest(onTestFinished, Effect.die(error)),
+    runPostgresTest(onTestFinished, Effect.interrupt),
+  ])
+  expect(results).toEqual([
+    { status: 'rejected', reason: error },
+    { status: 'rejected', reason: expect.any(Error) },
+  ])
 })
