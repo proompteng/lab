@@ -12,6 +12,14 @@ export type PostgresTestTemplate = {
   readonly dispose: () => Promise<void>
 }
 
+// The CI worker removes all databases under the file prefix even when Bun cannot run afterAll.
+// Match its 14-hex suffix to keep the complete name under PostgreSQL's 63-byte identifier limit.
+export const postgresCloneName = (parent: URL): string => {
+  const prefix = /^\/(bayn_file_[a-f0-9]{32}_)[a-f0-9]{14}_test$/.exec(parent.pathname)?.[1]
+  const id = crypto.randomUUID().replaceAll('-', '')
+  return prefix === undefined ? `bayn_${id}_test` : `${prefix}${id.slice(0, 14)}_test`
+}
+
 export const prepareClonedPostgres = async (
   testUrl: string,
   initialize: (url: string) => Promise<unknown>,
@@ -25,8 +33,7 @@ export const prepareClonedPostgres = async (
   )
     throw new Error('Database clones require a local PostgreSQL _test database')
 
-  const prefix = `bayn_${crypto.randomUUID().replaceAll('-', '')}`
-  const template = `${prefix}_template_test`
+  const template = postgresCloneName(url)
   const admin = ManagedRuntime.make(PgClient.layer({ url: Redacted.make(testUrl), maxConnections: 1 }))
   const databaseUrl = (name: string) => {
     const clone = new URL(url)
@@ -63,9 +70,8 @@ export const prepareClonedPostgres = async (
     }
     throw error
   }
-  let next = 0
   const clone = async (source: string): Promise<PostgresTestDatabase> => {
-    const database = `${prefix}_${next++}_test`
+    const database = postgresCloneName(url)
     await create(database, source)
     return {
       url: databaseUrl(database),
