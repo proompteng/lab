@@ -19,7 +19,11 @@ import {
 } from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
-import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
+import {
+  maximumRetainedProtections,
+  ProtectionCloseBasisSchema,
+  protectionCloseReducesPosition,
+} from '../execution/protection-close-basis'
 import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
@@ -133,7 +137,7 @@ const ProtectionReleaseEvidence = Schema.Struct({
 
 export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof ProtectionReleaseEvidence.Type) => {
   const { readback } = evidence
-  const retained = readback.retainedBracket
+  const retained = readback.retainedBrackets
   return Schema.decodeUnknownResult(
     ProtectionCloseBasisSchema,
     strictParseOptions,
@@ -148,13 +152,15 @@ export const deriveProtectionCloseBasis = (proofId: string, evidence: typeof Pro
     ...(retained === undefined
       ? {}
       : {
-          retainedBracket: {
-            intentId: retained.intentId,
-            symbol: retained.root.value.symbol,
-            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === retained.root.value.symbol)
-              ?.quantityAtoms,
-            orderIds: readback.openOrders.value.map(({ brokerOrderId }) => brokerOrderId).sort(),
-          },
+          retainedBrackets: retained.map(({ intentId, root }) => ({
+            intentId,
+            symbol: root.value.symbol,
+            signedQuantityAtoms: readback.positions.value.find((p) => p.symbol === root.value.symbol)?.quantityAtoms,
+            orderIds: readback.openOrders.value
+              .filter((o) => o.symbol === root.value.symbol)
+              .map(({ brokerOrderId }) => brokerOrderId)
+              .sort(),
+          })),
         }),
     signedQuantityAtoms: evidence.postedFills
       .reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n)
@@ -576,16 +582,24 @@ export const readProtectionReleaseBasis = (
     }
     const book = latch.trigger.evidence.portfolio.brokerState
     const openPositions = book.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
-    let retainedIntent: ProtectionReleaseBasis['retainedIntent']
-    if (openPositions.length > 1) {
-      // A second position is eligible only when its original bracket or OCO can be verified independently.
-      if (openPositions.length !== 2) return yield* reject('position-count')
-      const otherPosition = openPositions.find((position) => position.symbol !== stored.value.intent.symbol)
-      if (otherPosition === undefined) return yield* reject('sibling-position')
+    if (
+      openPositions.length < 1 ||
+      openPositions.length > 1 + maximumRetainedProtections ||
+      openPositions.length !== book.positions.length
+    )
+      return yield* reject('position-count')
+    if (
+      new Set(openPositions.map((position) => position.symbol)).size !== openPositions.length ||
+      !openPositions.some((position) => position.symbol === stored.value.intent.symbol)
+    )
+      return yield* reject('sibling-position')
+    const retainedIntents: ProtectionReleaseBasis['retainedIntents'][number][] = []
+    for (const otherPosition of openPositions) {
+      if (otherPosition.symbol === stored.value.intent.symbol) continue
       const otherWorking = book.orders.filter(
         (order) => order.symbol === otherPosition.symbol && isWorkingOrderStatus(order.status),
       )
-      // Only two unfilled sibling legs can pass the broker proof. Avoid reserving six reads for a known miss.
+      // Avoid charging the broker for any group that cannot pass the independent readback.
       const otherId = otherWorking[0]?.intentId
       if (
         otherWorking.length !== 2 ||
@@ -596,10 +610,13 @@ export const readProtectionReleaseBasis = (
       const other = yield* intents.read(otherId)
       if (
         Option.isNone(other) ||
+        other.value.intent.intentId !== otherId ||
+        other.value.intent.symbol !== otherPosition.symbol ||
+        other.value.intent.accountId !== accountId ||
         (!isBracketProtection(other.value.intent.protection) && !isOcoProtection(other.value.intent.protection))
       )
         return yield* reject('sibling-intent')
-      retainedIntent = other.value.intent
+      retainedIntents.push(other.value.intent)
     }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
@@ -619,7 +636,7 @@ export const readProtectionReleaseBasis = (
     return {
       ...latch,
       protectionIntent: stored.value.intent,
-      ...(retainedIntent === undefined ? {} : { retainedIntent }),
+      retainedIntents,
       postedFills,
       frontier: checked.frontier,
     } satisfies ProtectionReleaseBasis & { readonly frontier: ReleaseFrontier }

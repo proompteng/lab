@@ -655,7 +655,7 @@ export const acquireBrokerObservationRuntime = (
                 basis.command,
                 claimId,
                 maximumReadMs,
-                basis.retainedIntent !== undefined,
+                basis.retainedIntents.length,
               )
               if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
               const brokerBackoff = yield* Ref.make(0)

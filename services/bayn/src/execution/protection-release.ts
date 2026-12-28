@@ -29,6 +29,7 @@ import {
   type Intent,
 } from './contracts'
 import { NativeProtectionCancelCommandSchema, type NativeProtectionCancelCommand } from './intents/domain'
+import { maximumRetainedProtections } from './protection-close-basis'
 import { validateStablePositionSnapshot } from './mutation-authority'
 
 const terminalOrderStatuses = new Set([
@@ -42,7 +43,7 @@ export interface ProtectionReleaseBasis {
   readonly command: NativeProtectionCancelCommand
   readonly acceptedAt: string
   readonly protectionIntent: Intent
-  readonly retainedIntent?: Intent
+  readonly retainedIntents: readonly Intent[]
   readonly trigger: JevExitTarget
   readonly postedFills: readonly {
     readonly orderId: string
@@ -61,11 +62,13 @@ export const VerifiedProtectionReleaseSchema = Schema.TaggedStruct('VerifiedProt
   acceptedAt: UtcInstantSchema,
   checkedAt: UtcInstantSchema,
   root: BrokerOrderReadResultSchema,
-  retainedBracket: Schema.optionalKey(
-    Schema.Struct({
-      intentId: Sha256Schema,
-      root: BrokerOrderReadResultSchema,
-    }),
+  retainedBrackets: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        intentId: Sha256Schema,
+        root: BrokerOrderReadResultSchema,
+      }),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(maximumRetainedProtections)),
   ),
   account: ObservedBrokerStateSchema.fields.snapshot.fields.account,
   openOrders: ObservedBrokerStateSchema.fields.openOrders,
@@ -115,10 +118,11 @@ const currentOrder = (
 
 const verifiedRetainedProtection = (
   basis: ProtectionReleaseBasis,
+  intent: Intent,
   read: ReadResult<Order>,
 ): readonly [string, string] | undefined => {
-  const { retainedIntent: intent, command, trigger } = basis
-  if (intent === undefined || intent.protection === undefined) return undefined
+  const { command, trigger } = basis
+  if (intent.protection === undefined) return undefined
   const isBracket = isBracketProtection(intent.protection)
   const isOco = isOcoProtection(intent.protection)
   if (!isBracket && !isOco) return undefined
@@ -252,7 +256,7 @@ export const readProtectionRelease = (
   maximumObservationAgeMs: number,
 ) =>
   Effect.gen(function* () {
-    const { protectionIntent, retainedIntent, command, acceptedAt, trigger, postedFills } = basis
+    const { protectionIntent, retainedIntents, command, acceptedAt, trigger, postedFills } = basis
     const portfolio = trigger.evidence.portfolio
     const protection = protectionIntent.protection
     const state = portfolio.purpose === JevPurpose.Manage ? portfolio.brokerState : undefined
@@ -271,7 +275,13 @@ export const readProtectionRelease = (
       acceptedAt >= command.requestedAt
     const position = state?.positions.find((p) => p.symbol === protectionIntent.symbol)
     const postedInventory =
-      state?.positions.length === (retainedIntent === undefined ? 1 : 2) &&
+      retainedIntents.length <= maximumRetainedProtections &&
+      state?.positions.length === retainedIntents.length + 1 &&
+      (retainedIntents.length === 0 || portfolio.concurrentDisjointPositions === true) &&
+      new Set([protectionIntent.symbol, ...retainedIntents.map((intent) => intent.symbol)]).size ===
+        state.positions.length &&
+      new Set([command.intentId, ...retainedIntents.map((intent) => intent.intentId)]).size ===
+        state.positions.length &&
       position?.accountId === command.accountId &&
       BigInt(position.quantityAtoms) !== 0n &&
       postedFills.reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n) === BigInt(position.quantityAtoms)
@@ -281,7 +291,7 @@ export const readProtectionRelease = (
       !state.orders.some(
         (order) =>
           order.intentId !== command.intentId &&
-          (retainedIntent === undefined || order.intentId !== retainedIntent.intentId) &&
+          !retainedIntents.some((intent) => intent.intentId === order.intentId) &&
           ![
             OrderStatus.Filled,
             OrderStatus.Canceled,
@@ -308,7 +318,11 @@ export const readProtectionRelease = (
     const [root, retained] = yield* Effect.all(
       [
         read.orderByClientId(protectionIntent.clientOrderId),
-        retainedIntent === undefined ? Effect.void : read.orderByClientId(retainedIntent.clientOrderId),
+        Effect.forEach(
+          retainedIntents,
+          (intent) => read.orderByClientId(intent.clientOrderId).pipe(Effect.map((row) => ({ intent, root: row }))),
+          { concurrency: maximumRetainedProtections },
+        ),
       ],
       { concurrency: 2 },
     )
@@ -317,18 +331,25 @@ export const readProtectionRelease = (
       quantityAtoms: protectionIntent.quantityAtoms,
       protection,
     })
-    const retainedLegIds = retained === undefined ? undefined : verifiedRetainedProtection(basis, retained)
+    const retainedLegs = new Map<string, string>()
     const brokerGroup =
       Result.isSuccess(legs) &&
       root.value.clientOrderId === protectionIntent.clientOrderId &&
       root.evidence.observedAt >= acceptedAt &&
-      (retained === undefined || (retained.evidence.observedAt >= acceptedAt && retainedLegIds !== undefined))
+      retained.every(({ intent, root: row }) => {
+        if (row.evidence.observedAt < acceptedAt) return false
+        const ids = verifiedRetainedProtection(basis, intent, row)
+        if (ids === undefined || ids.some((id) => retainedLegs.has(id))) return false
+        for (const id of ids) retainedLegs.set(id, intent.symbol)
+        return true
+      })
     const group = Result.isSuccess(legs) ? [root.value, ...legs.success] : []
     const groupChecked = getNextSnapshot(protectionReleaseMachine, basisChecked, {
       type: 'CHECK_GROUP',
       brokerGroup,
       unchanged:
         known.length === group.length &&
+        group.every((order) => !retainedLegs.has(order.brokerOrderId)) &&
         group.some(
           (order) =>
             order.brokerOrderId === command.brokerOrderId &&
@@ -369,49 +390,39 @@ export const readProtectionRelease = (
     } = yield* Effect.all(
       {
         account: read.account,
-        openOrders: read.orders({ status: OrderCollection.Open, limit: retained === undefined ? 1 : ordersPageSize }),
+        openOrders: read.orders({ status: OrderCollection.Open, limit: retained.length === 0 ? 1 : ordersPageSize }),
         positions: read.positions,
       },
       { concurrency: 3 },
     )
     // Reuse normal reconciliation's exact nested/list comparison, including an
     // independent direct read for a held stop omitted from Alpaca's open filter.
+    const retainedRoots = retained.map((item) => item.root)
+    const lastRoot = retainedRoots.reduce(
+      (latest, row) => (row.evidence.observedAt > latest ? row.evidence.observedAt : latest),
+      root.evidence.observedAt,
+    )
     const openOrders =
-      retained === undefined
+      retained.length === 0
         ? listed
-        : yield* completeOpenOrders(
-            listed,
-            { rows: [retained], observedAt: retained.evidence.observedAt },
-            read.orderById,
-          )
+        : yield* completeOpenOrders(listed, { rows: retainedRoots, observedAt: lastRoot }, read.orderById)
     const checkedAtMs = yield* Clock.currentTimeMillis
-    const observedOpenIds = openOrders.value.map((order) => order.brokerOrderId).sort(compareCodePoint)
     const openOrdersMatch =
-      retainedLegIds === undefined
-        ? openOrders.value.length === 0
-        : retainedIntent !== undefined &&
-          openOrders.value.length === 2 &&
-          observedOpenIds[0] === retainedLegIds[0] &&
-          observedOpenIds[1] === retainedLegIds[1] &&
-          openOrders.value.every(
-            (order) => order.accountId === command.accountId && order.symbol === retainedIntent.symbol,
-          )
+      openOrders.value.length === retainedLegs.size &&
+      new Set(openOrders.value.map((order) => order.brokerOrderId)).size === retainedLegs.size &&
+      openOrders.value.every(
+        (order) => order.accountId === command.accountId && retainedLegs.get(order.brokerOrderId) === order.symbol,
+      )
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
-      fresh: [root, ...(retained === undefined ? [] : [retained]), account, openOrders, positions].every(
-        ({ evidence: { observedAt } }) => {
-          const observedAtMs = parseUtcMillis(observedAt)
-          if (observedAtMs === undefined) return false
-          const age = checkedAtMs - observedAtMs
-          return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
-        },
-      ),
+      fresh: [root, ...retainedRoots, account, openOrders, positions].every(({ evidence: { observedAt } }) => {
+        const observedAtMs = parseUtcMillis(observedAt)
+        if (observedAtMs === undefined) return false
+        const age = checkedAtMs - observedAtMs
+        return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
+      }),
       unchanged:
-        [account, openOrders, positions].every(
-          ({ evidence }) =>
-            evidence.observedAt >= root.evidence.observedAt &&
-            (retained === undefined || evidence.observedAt >= retained.evidence.observedAt),
-        ) &&
+        [account, openOrders, positions].every(({ evidence }) => evidence.observedAt >= lastRoot) &&
         account.value.observedAt === account.evidence.observedAt &&
         positions.value.every(
           (p) => p.observedAt === positions.evidence.observedAt && p.accountId === command.accountId,
@@ -435,11 +446,9 @@ export const readProtectionRelease = (
       acceptedAt,
       checkedAt: utcInstantFromEpochMillis(checkedAtMs),
       root,
-      ...(retained === undefined || retainedIntent === undefined
+      ...(retained.length === 0
         ? {}
-        : {
-            retainedBracket: { intentId: retainedIntent.intentId, root: retained },
-          }),
+        : { retainedBrackets: retained.map(({ intent, root }) => ({ intentId: intent.intentId, root })) }),
       account,
       openOrders,
       positions,

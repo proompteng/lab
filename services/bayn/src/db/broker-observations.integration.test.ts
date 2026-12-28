@@ -4661,7 +4661,7 @@ describePostgres('Durable per-account broker observations', () => {
             project: () => Promise.reject(new Error('unexpected project')),
             invalidate: () => runEffect(store.invalidate),
             probeProtection: async (_signal, _cycleId, claimId) => {
-              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, false))
+              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, 0))
               if (paidAtMs === undefined) return undefined
               observedPaidAtMs = paidAtMs
               await runEffect(store.settleProtectionRead(claimId, paidAtMs))

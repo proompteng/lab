@@ -63,6 +63,23 @@ fills, including protective legs. Compare the final closing fill's `source_times
 in UTC. An early fill can appear in a later snapshot. Treat any residual quantity or incomplete history as
 unresolved.
 
+### Confirm protection release before a close
+
+If a PAPER take-profit cancellation carries an execution ID, require both canceled bracket children in the
+same group. Verify the requested order, exact cancellation times, zero fills, current account and remaining
+quantity against a fresh broker read. Any contradiction, pending fill or other mutation invalidates the proof.
+A sale still requires the normal authority, risk, price, quantity and deadline checks.
+
+A close can leave up to three other protected positions. Verify each original bracket or OCO group, including
+a separate broker read for each held stop absent from the open list. Reserve headroom for ten reads and charge
+four plus two per retained group. The 1.8 second timeout and quota reserve still apply. Incomplete evidence
+requires full broker reconciliation.
+
+For migration, confirm no live close or stored proof depends on the former singular retained bracket field.
+Records without a retained position keep their original shape. Once a close has recorded a list of retained
+brackets, do not roll back its reader while the close is active. Reconcile the close on a revision that reads
+the proof first.
+
 ### Expired entry recovery during a reconciliation outage
 
 An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled
