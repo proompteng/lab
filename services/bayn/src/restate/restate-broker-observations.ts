@@ -330,7 +330,11 @@ export const makeBaynBrokerObservations = (
     currentState: State,
     cycleId: string,
     claimId: string,
-  ): Promise<{ readonly state: State; readonly probe: ProtectionReleaseProbeResult | null; readonly threw: boolean }> => {
+  ): Promise<{
+    readonly state: State
+    readonly probe: ProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  }> => {
     const request = ctx.request()
     let probe: ProtectionReleaseProbeResult | null = null
     let threw = false

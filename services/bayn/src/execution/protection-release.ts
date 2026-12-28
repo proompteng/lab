@@ -505,7 +505,9 @@ export const readProtectionRelease = (
         account.value.id === command.accountId &&
         account.value.cashMicros === state.account.cashMicros &&
         openOrdersMatch &&
-        openOrders.value.every((order) => order.observedAt >= lastRoot && Date.parse(order.observedAt) <= checkedAtMs) &&
+        openOrders.value.every(
+          (order) => order.observedAt >= lastRoot && Date.parse(order.observedAt) <= checkedAtMs,
+        ) &&
         Result.isSuccess(validateStablePositionSnapshot(state.positions, positions.value)),
     })
     if (!accountChecked.matches('DecodeReadback')) return { _tag: 'Unproven', reason: accountChecked.value } as const

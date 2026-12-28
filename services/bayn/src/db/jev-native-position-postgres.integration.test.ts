@@ -2811,7 +2811,9 @@ describeNativeJevPostgres((postgres) => {
                   yield* clock.adjust(delay)
                   if (stopArrives) {
                     yield* obsStore
-                      .recordNotification(makeCancel('4'.repeat(64), stopBrokerOrderId, 'stop-client', 'stop_limit', {}))
+                      .recordNotification(
+                        makeCancel('4'.repeat(64), stopBrokerOrderId, 'stop-client', 'stop_limit', {}),
+                      )
                       .pipe(Effect.orDie)
                   }
                 }),
