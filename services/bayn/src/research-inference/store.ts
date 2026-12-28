@@ -168,7 +168,8 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     Effect.map(([row]) => row),
   )
   const coverage = sql`WITH costs AS MATERIALIZED (
-      SELECT run_id, created_at, verified_at, payload->>'costPicoUsd' AS cost, payload->>'outcome' AS outcome
+      SELECT run_id, created_at, verified_at, payload->>'schemaVersion' AS schema_version,
+        payload->>'costPicoUsd' AS cost, payload->>'outcome' AS outcome
       FROM research_inference_receipts
     )
     SELECT
@@ -176,6 +177,13 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     count(*) FILTER (WHERE cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
       AND run.payload->>'costBasis' IS NULL)::int AS unallocated,
     count(*) FILTER (WHERE cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS unsuccessful,
+    count(*) FILTER (WHERE verified_at IS NOT NULL AND cost IS NOT NULL)::int AS verified,
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NOT NULL AND cost IS NOT NULL)::int AS "activeVerified",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NULL AND cost IS NOT NULL)::int AS "activePending",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL)::int AS "activeUnpriced",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
+      AND run.payload->>'costBasis' IS NULL)::int AS "activeUnallocated",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS "activeUnsuccessful",
     COALESCE(extract(epoch FROM max(costs.created_at) FILTER (WHERE cost IS NULL)), 0)::double precision AS "lastUnpriced",
     count(*) FILTER (WHERE verified_at IS NULL AND cost IS NOT NULL)::int AS pending,
     COALESCE(max(extract(epoch FROM statement_timestamp() - costs.created_at))
@@ -191,6 +199,12 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
             unpriced: Schema.Int,
             unallocated: Schema.Int,
             unsuccessful: Schema.Int,
+            verified: Schema.Int,
+            activeVerified: Schema.Int,
+            activePending: Schema.Int,
+            activeUnpriced: Schema.Int,
+            activeUnallocated: Schema.Int,
+            activeUnsuccessful: Schema.Int,
             lastUnpriced: Schema.Finite,
             pending: Schema.Int,
             lag: Schema.Finite,

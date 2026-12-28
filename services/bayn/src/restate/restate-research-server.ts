@@ -1,8 +1,10 @@
 import { OtlpMetrics, OtlpSerialization } from 'effect/observability'
 import {
+  researchCostCoverageSamples,
   researchHeartbeat,
   researchUnpriced,
   researchUnpricedReason,
+  researchReceiptsByCostStatus,
   researchLastUnpriced,
   researchPendingExpenses,
   researchExpenseLag,
@@ -115,24 +117,22 @@ export const researchServerProgram = Effect.gen(function* () {
       while (true) {
         yield* Metric.update(researchHeartbeat, (yield* Clock.currentTimeMillis) / 1000)
         yield* store.coverage.pipe(
-          Effect.flatMap((row) =>
-            Effect.all([
+          Effect.flatMap((row) => {
+            const samples = researchCostCoverageSamples(row)
+            return Effect.all([
               Metric.update(researchUnpriced, row.unpriced),
               Metric.update(researchLastUnpriced, row.lastUnpriced),
-              Metric.update(
-                Metric.withAttributes(researchUnpricedReason, { reason: 'missing_allocation' }),
-                row.unallocated,
+              ...samples.byReason.map(({ reason, value }) =>
+                Metric.update(Metric.withAttributes(researchUnpricedReason, { reason }), value),
               ),
-              Metric.update(Metric.withAttributes(researchUnpricedReason, { reason: 'incomplete' }), row.unsuccessful),
-              Metric.update(
-                Metric.withAttributes(researchUnpricedReason, { reason: 'unexplained' }),
-                row.unpriced - row.unallocated - row.unsuccessful,
+              ...samples.byContractStatus.map(({ contract, status, value }) =>
+                Metric.update(Metric.withAttributes(researchReceiptsByCostStatus, { contract, status }), value),
               ),
               Metric.update(researchPendingExpenses, row.pending),
               Metric.update(researchExpenseLag, row.lag),
               Metric.update(researchAmbiguous, row.ambiguous),
-            ]),
-          ),
+            ])
+          }),
           Effect.catch(() => Effect.logWarning('Bayn research expense coverage query unavailable')),
         )
         yield* Effect.sleep('30 seconds')
