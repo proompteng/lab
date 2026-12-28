@@ -33,6 +33,7 @@ import {
   xenonV59StrongRollingChallengerId,
   xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
+  xenonV59WinnerProtectChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
   type XenonMinuteBar,
@@ -84,6 +85,7 @@ export {
   xenonV59StrongRollingChallengerId,
   xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
+  xenonV59WinnerProtectChallengerId,
 }
 
 // v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms.
@@ -144,6 +146,7 @@ export type XenonParityMeasurement =
       readonly v59CausalControlChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59WinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegWinnerHoldChallenger?: XenonShadowChallengerReceipt
       readonly v59StrongRollingChallenger?: XenonShadowChallengerReceipt
       readonly v59StrongRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
@@ -177,6 +180,7 @@ export const collectXenonShadowChallengers = (
     ...(parity.v59CausalControlChallenger !== undefined ? [parity.v59CausalControlChallenger] : []),
     ...(parity.v59P2SingleLegChallenger !== undefined ? [parity.v59P2SingleLegChallenger] : []),
     ...(parity.v59WinnerHoldChallenger !== undefined ? [parity.v59WinnerHoldChallenger] : []),
+    ...(parity.v59WinnerProtectChallenger !== undefined ? [parity.v59WinnerProtectChallenger] : []),
     ...(parity.v59P2SingleLegWinnerHoldChallenger !== undefined ? [parity.v59P2SingleLegWinnerHoldChallenger] : []),
     ...(parity.v59StrongRollingChallenger !== undefined ? [parity.v59StrongRollingChallenger] : []),
     ...(parity.v59StrongRollingWinnerProtectChallenger !== undefined
@@ -646,6 +650,7 @@ export const measureXenonParity = <E, R>(
         v59CausalControlChallenger: suiteResult.success.matchedControlChallenger,
         v59P2SingleLegChallenger: suiteResult.success.p2SingleLegChallenger,
         v59WinnerHoldChallenger: suiteResult.success.winnerHoldChallenger,
+        v59WinnerProtectChallenger: suiteResult.success.winnerProtectChallenger,
         v59P2SingleLegWinnerHoldChallenger: suiteResult.success.p2SingleLegWinnerHoldChallenger,
         v59StrongRollingChallenger: suiteResult.success.strongRollingChallenger,
         v59StrongRollingWinnerProtectChallenger: suiteResult.success.strongRollingWinnerProtectChallenger,

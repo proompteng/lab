@@ -290,6 +290,7 @@ export interface XenonParityShadowReceipt {
 export const xenonV59CausalControlChallengerId = 'xenon-v59-jev-approved-causal-control' as const
 export const xenonV59P2SingleLegChallengerId = 'xenon-v59-jev-p2-single-leg-shadow' as const
 export const xenonV59WinnerHoldChallengerId = 'xenon-v59-jev-winner-hold-shadow' as const
+export const xenonV59WinnerProtectChallengerId = 'xenon-v59-jev-winner-protect-shadow' as const
 export const xenonV59P2SingleLegWinnerHoldChallengerId = 'xenon-v59-jev-p2-single-leg-winner-hold-shadow' as const
 export const xenonV59StrongRollingChallengerId = 'xenon-v59-jev-strong-rolling-1x-shadow' as const
 export const xenonV59StrongRollingWinnerProtectChallengerId =
@@ -308,6 +309,7 @@ export interface XenonShadowChallengerReceipt {
     | 'xenon-v59-jev-approved-causal-control'
     | 'xenon-v59-jev-p2-single-leg-shadow'
     | 'xenon-v59-jev-winner-hold-shadow'
+    | 'xenon-v59-jev-winner-protect-shadow'
     | 'xenon-v59-jev-p2-single-leg-winner-hold-shadow'
     | 'xenon-v59-jev-strong-rolling-1x-shadow'
     | 'xenon-v59-jev-strong-rolling-1x-winner-protect-shadow'
@@ -2152,6 +2154,7 @@ export interface XenonV59CausalShadowSuiteResult {
   readonly matchedControlChallenger: XenonShadowChallengerReceipt
   readonly p2SingleLegChallenger: XenonShadowChallengerReceipt
   readonly winnerHoldChallenger: XenonShadowChallengerReceipt
+  readonly winnerProtectChallenger: XenonShadowChallengerReceipt
   readonly p2SingleLegWinnerHoldChallenger: XenonShadowChallengerReceipt
   readonly strongRollingChallenger: XenonShadowChallengerReceipt
   readonly strongRollingWinnerProtectChallenger: XenonShadowChallengerReceipt
@@ -2164,14 +2167,17 @@ export interface XenonV59CausalShadowSuiteResult {
   readonly matchedControlLegs: readonly XenonTheoreticalLeg[]
   readonly p2SingleLegLegs: readonly XenonTheoreticalLeg[]
   readonly winnerHoldLegs: readonly XenonTheoreticalLeg[]
+  readonly winnerProtectLegs: readonly XenonTheoreticalLeg[]
   readonly p2SingleLegWinnerHoldLegs: readonly XenonTheoreticalLeg[]
   readonly strongRollingLegs: readonly XenonTheoreticalLeg[]
   readonly strongRollingWinnerProtectLegs: readonly XenonTheoreticalLeg[]
   readonly retireRollingWinnerProtectLegs: readonly XenonTheoreticalLeg[]
   readonly winnerHoldExtendedLegCount: number
+  readonly winnerProtectExtendedLegCount: number
   readonly combinedExtendedLegCount: number
   readonly strongRollingWinnerProtectExtendedLegCount: number
   readonly retireRollingWinnerProtectExtendedLegCount: number
+  readonly winnerProtectMatureGivebackExitCount: number
   readonly strongRollingWinnerProtectMatureGivebackExitCount: number
   readonly retireRollingWinnerProtectMatureGivebackExitCount: number
   readonly strongRollingBlockedWindows: number
@@ -2182,12 +2188,14 @@ export interface XenonV59CausalShadowSuiteResult {
   readonly controlNetPnlMicros: string | null
   readonly p2SingleLegNetPnlMicros: string | null
   readonly winnerHoldNetPnlMicros: string | null
+  readonly winnerProtectNetPnlMicros: string | null
   readonly p2SingleLegWinnerHoldNetPnlMicros: string | null
   readonly strongRollingNetPnlMicros: string | null
   readonly strongRollingWinnerProtectNetPnlMicros: string | null
   readonly retireRollingWinnerProtectNetPnlMicros: string | null
   readonly p2SingleLegNetDeltaMicros: string | null
   readonly winnerHoldNetDeltaMicros: string | null
+  readonly winnerProtectNetDeltaMicros: string | null
   readonly p2SingleLegWinnerHoldNetDeltaMicros: string | null
   readonly strongRollingNetDeltaMicros: string | null
   readonly strongRollingWinnerProtectNetDeltaMicros: string | null
@@ -2200,6 +2208,7 @@ type V59CausalShadowChallengerId =
   | typeof xenonV59CausalControlChallengerId
   | typeof xenonV59P2SingleLegChallengerId
   | typeof xenonV59WinnerHoldChallengerId
+  | typeof xenonV59WinnerProtectChallengerId
   | typeof xenonV59P2SingleLegWinnerHoldChallengerId
   | typeof xenonV59StrongRollingChallengerId
   | typeof xenonV59StrongRollingWinnerProtectChallengerId
@@ -2580,6 +2589,10 @@ export const simulateXenonV59CausalShadowSuite = (
         xenonV59WinnerHoldChallengerId,
         input.sessionDate,
       )
+      const winnerProtectChallenger = yield* buildIncompleteV59ChallengerReceipt(
+        xenonV59WinnerProtectChallengerId,
+        input.sessionDate,
+      )
       const p2SingleLegWinnerHoldChallenger = yield* buildIncompleteV59ChallengerReceipt(
         xenonV59P2SingleLegWinnerHoldChallengerId,
         input.sessionDate,
@@ -2600,6 +2613,7 @@ export const simulateXenonV59CausalShadowSuite = (
         matchedControlChallenger,
         p2SingleLegChallenger,
         winnerHoldChallenger,
+        winnerProtectChallenger,
         p2SingleLegWinnerHoldChallenger,
         strongRollingChallenger,
         strongRollingWinnerProtectChallenger,
@@ -2612,14 +2626,17 @@ export const simulateXenonV59CausalShadowSuite = (
         matchedControlLegs: [],
         p2SingleLegLegs: [],
         winnerHoldLegs: [],
+        winnerProtectLegs: [],
         p2SingleLegWinnerHoldLegs: [],
         strongRollingLegs: [],
         strongRollingWinnerProtectLegs: [],
         retireRollingWinnerProtectLegs: [],
         winnerHoldExtendedLegCount: 0,
+        winnerProtectExtendedLegCount: 0,
         combinedExtendedLegCount: 0,
         strongRollingWinnerProtectExtendedLegCount: 0,
         retireRollingWinnerProtectExtendedLegCount: 0,
+        winnerProtectMatureGivebackExitCount: 0,
         strongRollingWinnerProtectMatureGivebackExitCount: 0,
         retireRollingWinnerProtectMatureGivebackExitCount: 0,
         strongRollingBlockedWindows: 0,
@@ -2630,12 +2647,14 @@ export const simulateXenonV59CausalShadowSuite = (
         controlNetPnlMicros: null,
         p2SingleLegNetPnlMicros: null,
         winnerHoldNetPnlMicros: null,
+        winnerProtectNetPnlMicros: null,
         p2SingleLegWinnerHoldNetPnlMicros: null,
         strongRollingNetPnlMicros: null,
         strongRollingWinnerProtectNetPnlMicros: null,
         retireRollingWinnerProtectNetPnlMicros: null,
         p2SingleLegNetDeltaMicros: null,
         winnerHoldNetDeltaMicros: null,
+        winnerProtectNetDeltaMicros: null,
         p2SingleLegWinnerHoldNetDeltaMicros: null,
         strongRollingNetDeltaMicros: null,
         strongRollingWinnerProtectNetDeltaMicros: null,
@@ -2655,6 +2674,12 @@ export const simulateXenonV59CausalShadowSuite = (
     })
     const winnerHoldArm = yield* runV59CausalArm(ctx, {
       winnerHoldExtension: true,
+      p2ConcentrationPolicy: 'UNBOUNDED',
+    })
+    // Isolated current-entry winner-protection challenger (no rolling entry suppression).
+    const winnerProtectArm = yield* runV59CausalArm(ctx, {
+      winnerHoldExtension: true,
+      matureGivebackExit: true,
       p2ConcentrationPolicy: 'UNBOUNDED',
     })
     const combinedArm = yield* runV59CausalArm(ctx, {
@@ -2682,13 +2707,15 @@ export const simulateXenonV59CausalShadowSuite = (
     const legacyFourArmGaps = [
       ...new Set([...controlArm.gaps, ...p2SingleLegArm.gaps, ...winnerHoldArm.gaps, ...combinedArm.gaps]),
     ].sort()
+    const winnerProtectGaps = [...new Set([...legacyFourArmGaps, ...winnerProtectArm.gaps])].sort()
     const retireRollingGaps = [...new Set([...legacyFourArmGaps, ...retireRollingWinnerProtectArm.gaps])].sort()
     const strongRollingPairGaps = [
       ...new Set([...legacyFourArmGaps, ...strongRollingArm.gaps, ...strongRollingWinnerProtectArm.gaps]),
     ].sort()
     // Preserve strict 4-arm completeness for the legacy suite without letting counterfactual
-    // path-divergence gaps on strongRolling* poison unrelated arms.
+    // path-divergence gaps on winnerProtect / strongRolling* poison unrelated arms.
     const legacyIncomplete = isContextIncomplete(ctx, legacyFourArmGaps)
+    const winnerProtectIncomplete = isContextIncomplete(ctx, winnerProtectGaps)
     const retireRollingIncomplete = isContextIncomplete(ctx, retireRollingGaps)
     const strongRollingIncomplete = isContextIncomplete(ctx, strongRollingPairGaps)
 
@@ -2709,6 +2736,12 @@ export const simulateXenonV59CausalShadowSuite = (
       input.sessionDate,
       winnerHoldArm,
       legacyIncomplete,
+    )
+    const winnerProtectChallenger = yield* buildReceiptFromArm(
+      xenonV59WinnerProtectChallengerId,
+      input.sessionDate,
+      winnerProtectArm,
+      winnerProtectIncomplete,
     )
     const p2SingleLegWinnerHoldChallenger = yield* buildReceiptFromArm(
       xenonV59P2SingleLegWinnerHoldChallengerId,
@@ -2739,6 +2772,7 @@ export const simulateXenonV59CausalShadowSuite = (
       matchedControlChallenger,
       p2SingleLegChallenger,
       winnerHoldChallenger,
+      winnerProtectChallenger,
       p2SingleLegWinnerHoldChallenger,
       strongRollingChallenger,
       strongRollingWinnerProtectChallenger,
@@ -2751,14 +2785,17 @@ export const simulateXenonV59CausalShadowSuite = (
       matchedControlLegs: controlArm.sim.legs,
       p2SingleLegLegs: p2SingleLegArm.sim.legs,
       winnerHoldLegs: winnerHoldArm.sim.legs,
+      winnerProtectLegs: winnerProtectArm.sim.legs,
       p2SingleLegWinnerHoldLegs: combinedArm.sim.legs,
       strongRollingLegs: strongRollingArm.sim.legs,
       strongRollingWinnerProtectLegs: strongRollingWinnerProtectArm.sim.legs,
       retireRollingWinnerProtectLegs: retireRollingWinnerProtectArm.sim.legs,
       winnerHoldExtendedLegCount: winnerHoldArm.sim.extendedLegCount,
+      winnerProtectExtendedLegCount: winnerProtectArm.sim.extendedLegCount,
       combinedExtendedLegCount: combinedArm.sim.extendedLegCount,
       strongRollingWinnerProtectExtendedLegCount: strongRollingWinnerProtectArm.sim.extendedLegCount,
       retireRollingWinnerProtectExtendedLegCount: retireRollingWinnerProtectArm.sim.extendedLegCount,
+      winnerProtectMatureGivebackExitCount: winnerProtectArm.sim.matureGivebackExitCount,
       strongRollingWinnerProtectMatureGivebackExitCount: strongRollingWinnerProtectArm.sim.matureGivebackExitCount,
       retireRollingWinnerProtectMatureGivebackExitCount: retireRollingWinnerProtectArm.sim.matureGivebackExitCount,
       strongRollingBlockedWindows: strongRollingArm.sim.rollingGateStats?.blockedWindows ?? 0,
@@ -2769,6 +2806,7 @@ export const simulateXenonV59CausalShadowSuite = (
       controlNetPnlMicros: legacyIncomplete ? null : controlArm.net.toString(),
       p2SingleLegNetPnlMicros: legacyIncomplete ? null : p2SingleLegArm.net.toString(),
       winnerHoldNetPnlMicros: legacyIncomplete ? null : winnerHoldArm.net.toString(),
+      winnerProtectNetPnlMicros: winnerProtectIncomplete ? null : winnerProtectArm.net.toString(),
       p2SingleLegWinnerHoldNetPnlMicros: legacyIncomplete ? null : combinedArm.net.toString(),
       strongRollingNetPnlMicros: strongRollingIncomplete ? null : strongRollingArm.net.toString(),
       strongRollingWinnerProtectNetPnlMicros: strongRollingIncomplete
@@ -2779,6 +2817,7 @@ export const simulateXenonV59CausalShadowSuite = (
         : retireRollingWinnerProtectArm.net.toString(),
       p2SingleLegNetDeltaMicros: legacyIncomplete ? null : (p2SingleLegArm.net - controlArm.net).toString(),
       winnerHoldNetDeltaMicros: legacyIncomplete ? null : (winnerHoldArm.net - controlArm.net).toString(),
+      winnerProtectNetDeltaMicros: winnerProtectIncomplete ? null : (winnerProtectArm.net - controlArm.net).toString(),
       p2SingleLegWinnerHoldNetDeltaMicros: legacyIncomplete ? null : (combinedArm.net - controlArm.net).toString(),
       strongRollingNetDeltaMicros: strongRollingIncomplete ? null : (strongRollingArm.net - controlArm.net).toString(),
       strongRollingWinnerProtectNetDeltaMicros: strongRollingIncomplete

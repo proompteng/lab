@@ -280,3 +280,46 @@ def test_hft_overlay_applies_quote_crossing_and_depth_completeness() -> None:
     }
     assert jes._simulate_trade_exit_overlay(tr, sess, "wh_mg50", q_panels=q_thin) is None
     assert jes._simulate_trade_exit_overlay(tr, sess, "wh_mg50", q_panels={}) is None
+
+
+def test_mature_giveback_exact_140_boundary() -> None:
+    assert jes.evaluate_mature_giveback_exit(
+        tag="P2_MID_ETF",
+        side="LONG",
+        entry_price=140.00,
+        peak_completed_close=140.70,
+        completed_close=140.35,
+        hold_minutes=75,
+        current_minute=121,
+        flatten_minute=385,
+    ) == (True, "MATURE_GIVEBACK_TRIGGERED")
+
+
+def test_overlay_preserves_original_hft_quote_on_unchanged_stops() -> None:
+    for side, bar_px, actual_px in (("LONG", 97.0, 96.82), ("SHORT", 103.0, 103.18)):
+        tr = _make_trade(side=side, exit_minute=80, exit_price=actual_px, exit_reason="STOP")
+        bars = _flat_bars(100.0)
+        bars[80] = jes.rxe.MinuteBar(open=bar_px, high=bar_px, low=bar_px, close=bar_px, vwap=bar_px, volume=10_000.0)
+        sess = jes.XenonSessionData(date=tr.session_date, total_minutes=390, bars_by_sym={"QQQ": bars})
+        ms = jes._session_open_utc_ms(tr.session_date) + 81 * 60_000 + jes.rxe.HFT_LATENCY_MS - 5_000
+        bid_px = actual_px if side == "LONG" else actual_px - 0.02
+        ask_px = actual_px if side == "SHORT" else actual_px + 0.02
+        q_panels = {
+            ("QQQ", tr.session_date): {
+                ms: jes.rxe.HftQuoteBucket5s(
+                    symbol="QQQ",
+                    bucket_start_ms=ms,
+                    last_bid_micros=round(bid_px * 1_000_000),
+                    last_ask_micros=round(ask_px * 1_000_000),
+                    last_bid_size=110,
+                    last_ask_size=110,
+                    med_spread_bps=2.0,
+                    cks_ofi_shares=0.0,
+                    bucket_start_iso="",
+                    first_bid_micros=round(bid_px * 1_000_000),
+                    first_ask_micros=round(ask_px * 1_000_000),
+                )
+            }
+        }
+        for mode in ("base", "wh", "wh_mg50"):
+            assert jes._simulate_trade_exit_overlay(tr, sess, mode, q_panels=q_panels) == (actual_px, 80, "STOP")

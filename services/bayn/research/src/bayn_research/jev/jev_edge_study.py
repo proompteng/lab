@@ -213,7 +213,9 @@ def _simulate_trade_exit_overlay(
     entry_exec_ms = open_ms + tr.entry_minute * 60_000 + rxe.HFT_LATENCY_MS if use_hft else 0
 
     def _finalize(xp: float, xm: int, xr: str, stop_trigger_ms: int | None = None) -> tuple[float, int, str] | None:
-        if use_hft and (xm != orig_xm or xr != tr.exit_reason):
+        if xm == orig_xm and xr == tr.exit_reason:
+            return orig_xp, orig_xm, tr.exit_reason
+        if use_hft:
             if stop_trigger_ms is not None:
                 ex_ms = stop_trigger_ms + rxe.HFT_LATENCY_MS
             elif xr in ("STOP", "TIME", "FLATTEN"):
@@ -471,11 +473,13 @@ def _evaluate_panel(
         t_panels=t_panels,
     )
     c2, c0, c4 = set(a2.complete_dates()), set(a0.complete_dates()), set(a4.complete_dates())
-    dates = [d for d in a2.dates if d in c2 and d in c0 and d in c4]
+    baseline_dates = [d for d in a2.dates if d in c2 and d in c0 and d in c4]
+    baseline_incomplete = len(scored_dates) - len(baseline_dates)
 
     specs = (
         ("A2_ROLLING_CURRENT", a2, "base"),
         ("A2_WH_0BP", a2, "wh"),
+        ("A2_WH0_MG50", a2, "wh_mg50"),
         ("A0_RETIRE_OFF", a0, "base"),
         ("A0_WH_0BP", a0, "wh"),
         ("A0_WH0_MG50", a0, "wh_mg50"),
@@ -495,7 +499,7 @@ def _evaluate_panel(
         )
         series_by_label[lbl] = series
         overlay_incomplete |= inc
-    dates = [d for d in dates if d not in overlay_incomplete]
+    dates = [d for d in baseline_dates if d not in overlay_incomplete]
     base2 = np.array([series_by_label["A2_ROLLING_CURRENT"][2.0][d] for d in dates], dtype=float)
     base3 = np.array([series_by_label["A2_ROLLING_CURRENT"][3.0][d] for d in dates], dtype=float)
 
@@ -567,15 +571,17 @@ def _evaluate_panel(
                 meta_list=sub_meta,
             )
             s2, inc2_l = compute_overlay_daily_net(o2, smap, mode="base", q_panels=q_panels, t_panels=t_panels)
+            s2_mg, inc2m_l = compute_overlay_daily_net(o2, smap, mode="wh_mg50", q_panels=q_panels, t_panels=t_panels)
             s0_mg, inc0_l = compute_overlay_daily_net(o0, smap, mode="wh_mg50", q_panels=q_panels, t_panels=t_panels)
             s4, inc4_l = compute_overlay_daily_net(o4, smap, mode="base", q_panels=q_panels, t_panels=t_panels)
             s4_mg, inc4m_l = compute_overlay_daily_net(o4, smap, mode="wh_mg50", q_panels=q_panels, t_panels=t_panels)
-            loso_inc = inc2_l | inc0_l | inc4_l | inc4m_l
+            loso_inc = inc2_l | inc2m_l | inc0_l | inc4_l | inc4m_l
             c2_set, c0_set, c4_set = set(o2.complete_dates()), set(o0.complete_dates()), set(o4.complete_dates())
             cd = [d for d in o2.dates if d in c2_set and d in c0_set and d in c4_set and d not in loso_inc]
             loso_out[ex_sym] = {
                 "completePairedSessions": len(cd),
                 "A2_ROLLING_CURRENT": round(float(np.mean([s2[2.0][d] for d in cd])), 2) if cd else 0.0,
+                "A2_WH0_MG50": round(float(np.mean([s2_mg[2.0][d] for d in cd])), 2) if cd else 0.0,
                 "A0_WH0_MG50": round(float(np.mean([s0_mg[2.0][d] for d in cd])), 2) if cd else 0.0,
                 "A4_ROLLING_STRONG_1X": round(float(np.mean([s4[2.0][d] for d in cd])), 2) if cd else 0.0,
                 "A4_WH0_MG50": round(float(np.mean([s4_mg[2.0][d] for d in cd])), 2) if cd else 0.0,
@@ -585,6 +591,8 @@ def _evaluate_panel(
         "panel": panel_name,
         "scheduledSessions": len(scored_dates),
         "completePairedSessions": len(dates),
+        "baselineIncompleteSessions": baseline_incomplete,
+        "overlayIncompleteSessions": len(overlay_incomplete),
         "startDate": dates[0] if dates else None,
         "endDate": dates[-1] if dates else None,
         "arms": arms_out,
@@ -611,6 +619,7 @@ def render_proof(metrics: Mapping[str, Any]) -> str:
         lines.append("")
         lines.append(
             f"--- PANEL: {pname} (complete_paired={panel['completePairedSessions']}/{panel['scheduledSessions']},"
+            f" base_inc={panel['baselineIncompleteSessions']}, overlay_inc={panel['overlayIncompleteSessions']},"
             f" {panel['startDate']}..{panel['endDate']}) ---"
         )
         for lbl, row in panel["arms"].items():
@@ -632,6 +641,7 @@ def render_proof(metrics: Mapping[str, Any]) -> str:
             for ex_sym, lrow in panel["losoAt2bpUsdPerDay"].items():
                 lines.append(
                     f"    ex-{ex_sym:4s} (n={lrow['completePairedSessions']}): A2={lrow['A2_ROLLING_CURRENT']:+6.2f}"
+                    f" | A2_WH0_MG50={lrow['A2_WH0_MG50']:+6.2f}"
                     f" | A0_WH0_MG50={lrow['A0_WH0_MG50']:+6.2f}"
                     f" | A4={lrow['A4_ROLLING_STRONG_1X']:+6.2f}"
                     f" | A4_WH0_MG50={lrow['A4_WH0_MG50']:+6.2f}"

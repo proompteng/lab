@@ -3478,6 +3478,14 @@ describe('v59 strong-rolling and mature-giveback causal shadow arms', () => {
     // Retire-rolling blocks every P2 wave.
     expect(suite.retireRollingWinnerProtectLegs.filter((l) => l.tag.startsWith('P2_'))).toHaveLength(0)
 
+    // Isolated current-entry winner-protect challenger preserves post-m240 rolling waves while applying MATURE_GIVEBACK.
+    expect(suite.winnerProtectChallenger.challengerId).toBe('xenon-v59-jev-winner-protect-shadow')
+    expect(suite.winnerProtectLegs.some((l) => l.signalMinute > 240 && l.tag.startsWith('P2_'))).toBe(true)
+    expect(suite.winnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK').length).toBeGreaterThanOrEqual(1)
+    expect(suite.winnerProtectMatureGivebackExitCount).toBe(
+      suite.winnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK').length,
+    )
+
     // Mature-giveback triggers at m=121 close and fills strictly at m=122 open (100.85).
     const mgLegs = suite.strongRollingWinnerProtectLegs.filter((l) => l.exitReason === 'MATURE_GIVEBACK')
     expect(mgLegs.length).toBeGreaterThanOrEqual(1)
