@@ -12,7 +12,7 @@ import pytest
 
 from bayn_research.jev.compound_stack_w2 import CompoundReplayConfig
 from bayn_research.jev.hft_ofi_microstructure import _parse_utc_ms, load_hft_5s_morning_panels
-from bayn_research.jev.jev_metalabel_calibration import MetaLabelDecision, MinuteBar, SimulatedTrade
+from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord, MetaLabelDecision, MinuteBar, SimulatedTrade
 from bayn_research.jev.regt_scaling_stress import (
     DEFAULT_ACCOUNT1_EQUITY_USD,
     REQUIRED_METRICS_KEYS,
@@ -27,6 +27,7 @@ from bayn_research.jev.regt_scaling_stress import (
     format_proof_and_metrics,
     load_targeted_hft_5s_panels,
     make_dynamic_multiplier,
+    measure_empirical_gap_distribution,
     select_certified_v7_envelope,
 )
 
@@ -468,3 +469,59 @@ def test_certification_gate_selection_and_metrics_schema() -> None:
     loso_cert = select_certified_v7_envelope(loso_inc_fail, loso_inc_fail, specs, DEFAULT_ACCOUNT1_EQUITY_USD)
     assert not loso_cert["gatesByArm"]["V7_2.5X_CAPPED"]["loso14Positive"]
     assert CompoundReplayConfig().starting_equity_usd > 0.0
+
+
+def test_measure_empirical_gap_distribution_enforces_calendar_and_half_day() -> None:
+    d_half = "2026-12-24"
+    d_full = "2026-12-23"
+    d_holiday = "2026-12-25"
+    prop = JevProposalRecord(
+        proposal_id="gp1",
+        session_date=d_half,
+        decision_minute=10.5,
+        entry_minute=11,
+        symbol="NVDA",
+        cluster="SEMICONDUCTORS",
+        direction=1,
+        setup="SUPPORT_RECOVERY",
+        model_version="jev-1.14.0",
+        entry_proxy_usd=100.0,
+        stop_price_usd=95.0,
+        target_price_usd=110.0,
+        stop_bps=500.0,
+        target_bps=1000.0,
+        raw_rr=2.0,
+        spread_bps=2.0,
+        setup_noul=0.8,
+        stop_noul=0.8,
+        target_obstructed_noul=None,
+        p_min2=0.8,
+        prior_bar_volume=100_000.0,
+        dir_gap_bps=0.0,
+        qqq_align_bps=0.0,
+        pm_align_bps=0.0,
+        pm_range_bps=0.0,
+        pm_volume=0.0,
+        pm_break=1,
+        passes_v53_structural=True,
+        joint_confirm_sum=1.6,
+        stop_above_half=True,
+        modeled_rr=2.0,
+    )
+    bars = {m: _bar(100.0, 100.0, 100.05, 99.95, 100_000.0) for m in range(390)}
+    # A post-close crash at minute 220 on Dec 24 must NOT register as a replay stop-gap.
+    bars[220] = _bar(80.0, 80.0, 79.0, 81.0, 100_000.0)
+    cfg = CompoundReplayConfig(exit_mode="unchoked_session", max_holding_minutes=385, slippage_bps_per_side=0.0)
+
+    gap_ok = measure_empirical_gap_distribution(
+        {d_half: [prop]}, {("NVDA", d_half): bars}, [d_half], cfg, {}, {d_half: 210}
+    )
+    assert gap_ok["replayStopsCount"] == 0
+
+    for bad_map in ({}, {d_full: 390}, {d_half: 390}):
+        with pytest.raises(ValueError):
+            measure_empirical_gap_distribution({d_half: [prop]}, {("NVDA", d_half): bars}, [d_half], cfg, {}, bad_map)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        measure_empirical_gap_distribution({d_holiday: []}, {}, [d_holiday], cfg, {}, {d_holiday: 390})
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        measure_empirical_gap_distribution({d_full: [prop]}, {("NVDA", d_full): bars}, [d_full], cfg, {}, {d_full: 390})
