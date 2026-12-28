@@ -63,6 +63,81 @@ fn turn(id: &str, status: &str) -> Value {
     json!({"id": id, "items": [], "itemsView": "notLoaded", "status": status, "error": null})
 }
 
+fn selected_image() -> Option<CodexImageItem> {
+    Some(CodexImageItem {
+        turn_id: "turn-1".into(),
+        item_id: "photo".into(),
+    })
+}
+
+#[tokio::test]
+async fn a_generated_image_only_reads_its_neighbor_and_its_own_item() {
+    let photo = json!({"turnId":"turn-1","item":{"id":"photo","type":"imageGeneration","status":"completed","result":"image-bytes"}});
+    for previous in [json!([]), json!([item("turn-1", "before", "unrelated")])] {
+        let fixture = fixture(vec![
+            reply(1, resumed("paginated")),
+            reply(2, page(previous.clone(), Value::Null)),
+            reply(3, page(json!([photo]), json!("later"))),
+            reply(4, page(json!([turn("turn-1", "inProgress")]), Value::Null)),
+        ])
+        .await;
+        let pages = fixture
+            .client
+            .read_codex_thread("thread-one", "", selected_image())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(pages[1].snapshot.result["data"], json!([photo]));
+        assert_eq!(pages[1].snapshot.result["olderCursor"], Value::Null);
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let anchor = if previous == json!([]) {
+            Value::Null
+        } else {
+            json!({"type":"item","itemId":"before"})
+        };
+        for (idx, direction, cursor) in [
+            (1, "desc", json!({"type":"item","itemId":"photo"})),
+            (2, "asc", anchor),
+        ] {
+            assert_eq!(
+                requests[idx],
+                json!({"method":"thread/items/list","params":{
+                    "threadId":"thread-one","turnId":"turn-1","limit":1,"sortDirection":direction,"cursor":cursor
+                }})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn targeted_history_rejects_changed_missing_or_unrelated_images() {
+    for data in [
+        json!([]),
+        json!([item("turn-1", "photo", "not an image")]),
+        json!([{"turnId":"other","item":{"type":"imageGeneration","id":"photo","status":"completed"}}]),
+        json!([{"turnId":"turn-1","item":{"type":"imageGeneration","id":"other","status":"completed"}}]),
+        json!([{"turnId":"turn-1","item":{"type":"imageGeneration","id":"photo","status":"in_progress"}}]),
+    ] {
+        let fixture = fixture(vec![
+            reply(1, resumed("paginated")),
+            reply(2, page(json!([]), Value::Null)),
+            reply(3, page(data, Value::Null)),
+        ])
+        .await;
+        let pages = fixture
+            .client
+            .read_codex_thread("thread-one", "", selected_image())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(matches!(pages, Err(GuestError::InvalidCodexHistory(_))));
+    }
+}
+
 #[tokio::test]
 async fn newest_items_open_without_fetching_the_older_cursor_and_keep_their_sequence() {
     let fixture = fixture(vec![
@@ -96,7 +171,7 @@ async fn newest_items_open_without_fetching_the_older_cursor_and_keep_their_sequ
     .await;
     let pages = fixture
         .client
-        .read_codex_thread("thread-one", "")
+        .read_codex_thread("thread-one", "", None)
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -150,7 +225,7 @@ async fn legacy_threads_keep_the_atomic_full_snapshot_contract() {
     .await;
     let mut history = fixture
         .client
-        .read_codex_thread("thread-one", "")
+        .read_codex_thread("thread-one", "", None)
         .await
         .unwrap();
     let page = history.next().await.unwrap().unwrap();
@@ -219,7 +294,7 @@ async fn rejects_broken_page_contracts_without_returning_partial_history() {
         assert!(
             fixture
                 .client
-                .read_codex_thread("thread-one", "")
+                .read_codex_thread("thread-one", "", None)
                 .await
                 .unwrap()
                 .try_collect::<Vec<_>>()
@@ -242,7 +317,7 @@ async fn propagates_upstream_failure_and_does_not_fall_back_to_deprecated_hydrat
     assert!(matches!(
         fixture
             .client
-            .read_codex_thread("thread-one", "")
+            .read_codex_thread("thread-one", "", None)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -271,7 +346,7 @@ async fn restores_history_larger_than_one_message_in_separate_windows() {
     for (cursor, expected, next) in [("", "two", json!("older")), ("older", "one", Value::Null)] {
         let pages = fixture
             .client
-            .read_codex_thread("thread-one", cursor)
+            .read_codex_thread("thread-one", cursor, None)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -302,7 +377,7 @@ async fn rejects_a_cursor_that_does_not_advance() {
     assert!(matches!(
         fixture
             .client
-            .read_codex_thread("thread-one", "same")
+            .read_codex_thread("thread-one", "same", None)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -321,7 +396,10 @@ async fn rejects_mismatched_thread_identity_and_unknown_history_mode() {
         }
         let fixture = fixture(vec![reply(10, response)]).await;
         assert!(matches!(
-            fixture.client.read_codex_thread("thread-one", "").await,
+            fixture
+                .client
+                .read_codex_thread("thread-one", "", None)
+                .await,
             Err(GuestError::InvalidCodexHistory(_))
         ));
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -338,7 +416,7 @@ async fn does_not_fetch_history_ahead_of_the_reader_and_stops_on_drop() {
     .await;
     let mut history = fixture
         .client
-        .read_codex_thread("thread-one", "")
+        .read_codex_thread("thread-one", "", None)
         .await
         .unwrap();
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
