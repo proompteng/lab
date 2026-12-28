@@ -130,12 +130,20 @@ export const makeTimedExitTracker = Effect.gen(function* () {
             recoveredAfterDeadline: observedAt >= track.maximumHoldDueAt,
           }),
         )
-      if (
-        !isPostMutationReconciliation(result) &&
-        result.outcome === 'RECOVERED' &&
-        result.action === 'WAITING' &&
-        result.maximumHoldDueAt !== undefined
-      ) {
+      const waiting =
+        !isPostMutationReconciliation(result) && result.outcome === 'RECOVERED' && result.action === 'WAITING'
+      if (waiting && result.maximumHoldDueAt === undefined) {
+        // A terminal refresh can lose the broker view without repeating the original deadline.
+        if (result.waitReason === 'BROKER_OBSERVATION_PENDING') {
+          return yield* logObservationMiss(observedAt, result.waitReason, result.cycle.identity.cycleId)
+        }
+        if (
+          result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION' ||
+          result.waitReason === 'COMPLETION_EVIDENCE_PENDING'
+        )
+          return
+      }
+      if (waiting && result.maximumHoldDueAt !== undefined) {
         const maximumHoldExitAt = result.maximumHoldExitAt ?? result.maximumHoldDueAt
         const maximumHoldCycleId = result.maximumHoldCycleId ?? result.cycle.identity.cycleId
         const previousTrack = tracks.get(maximumHoldCycleId)
@@ -150,7 +158,9 @@ export const makeTimedExitTracker = Effect.gen(function* () {
           phase: sameWindow ? previousTrack.phase : 'Watching',
         }
         yield* upsert(nextTrack)
-        if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
+        if (result.waitReason === 'BROKER_OBSERVATION_PENDING') {
+          yield* logObservationMiss(observedAt, result.waitReason, maximumHoldCycleId)
+        } else if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           yield* logObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE', maximumHoldCycleId)
         } else if (sameWindow) {
           const transition = transitionTimedExitPhase(nextTrack.phase, 'observe-healthy')
