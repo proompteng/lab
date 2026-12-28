@@ -62,24 +62,15 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
   return missing
 }
 
-const hasEvictedBarRevision = (
-  state: StreamingProjection,
-  symbols: readonly string[],
-  rangeStartAt: string,
-  rangeEndAt: string,
+const tickUnavailable = (
+  evictedThroughMs: number | undefined,
+  history: readonly ObservedMarketValue<unknown>[] | undefined,
   observedAtMs: number,
-): boolean => {
-  const startKey = canonicalBarMinuteKey(rangeStartAt)
-  const endKey = canonicalBarMinuteKey(rangeEndAt)
-  for (const symbol of symbols) {
-    const minutes = state.minimumBarRevisionObservationMs.get(symbol)
-    if (minutes === undefined) continue
-    for (const [minuteKey, evictedAtMs] of minutes) {
-      if (minuteKey >= startKey && minuteKey < endKey && evictedAtMs > observedAtMs) return true
-    }
-  }
-  return false
-}
+): boolean =>
+  evictedThroughMs !== undefined &&
+  (evictedThroughMs > observedAtMs ||
+    // Between an eviction and the next arrival, an absent tick is lost evidence, even for optional trades.
+    (history !== undefined && !history.some((entry) => observedWithin(entry, observedAtMs))))
 
 const hasEvictedObservation = (
   state: StreamingProjection,
@@ -87,35 +78,33 @@ const hasEvictedObservation = (
   symbols: readonly string[],
   observedAtMs: number,
 ): boolean => {
-  if (request.purpose === IntradaySnapshotPurpose.Liquidation) {
-    return symbols.some((symbol) => (state.minimumQuoteObservationMs.get(symbol) ?? 0) > observedAtMs)
-  }
-  if (state.minimumObservationMs <= observedAtMs) return false
-  if (state.minimumObservationMs > state.trackedMinimumObservationMs) return true
-  if (request.purpose === IntradaySnapshotPurpose.EntryPricing) {
-    return symbols.some(
-      (symbol) =>
-        (state.minimumQuoteObservationMs.get(symbol) ?? 0) > observedAtMs ||
-        (state.minimumTradeObservationMs.get(symbol) ?? 0) > observedAtMs,
+  const liquidation = request.purpose === IntradaySnapshotPurpose.Liquidation
+  const pricing = request.purpose === IntradaySnapshotPurpose.EntryPricing
+  const readsBars = !liquidation && !pricing
+  const readsTrades = request.purpose === undefined || pricing
+  const startKey = readsBars ? canonicalBarMinuteKey(request.rangeStartAt) : ''
+  const endKey = readsBars ? canonicalBarMinuteKey(request.rangeEndAt) : ''
+  for (const symbol of symbols) {
+    if (readsBars) {
+      const oldest = state.fullBarWindowStarts.get(symbol)
+      if (oldest !== undefined && oldest > startKey) return true
+      const revisions = state.minimumBarRevisionObservationMs.get(symbol)
+      if (revisions !== undefined && state.minimumObservationMs > observedAtMs) {
+        for (const [minuteKey, floor] of revisions) {
+          if (minuteKey >= startKey && minuteKey < endKey && floor > observedAtMs) return true
+        }
+      }
+      if (usesOptionalSpyBars(request, symbol)) continue
+    }
+    if (tickUnavailable(state.minimumQuoteObservationMs.get(symbol), state.quoteHistory.get(symbol), observedAtMs))
+      return true
+    if (
+      readsTrades &&
+      tickUnavailable(state.minimumTradeObservationMs.get(symbol), state.tradeHistory.get(symbol), observedAtMs)
     )
+      return true
   }
-  if (hasEvictedBarRevision(state, symbols, request.rangeStartAt, request.rangeEndAt, observedAtMs)) return true
-  if (
-    request.purpose === IntradaySnapshotPurpose.ProtectionExcursion ||
-    request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
-    request.purpose === IntradaySnapshotPurpose.PositionCheckpoint
-  ) {
-    return symbols.some(
-      (symbol) =>
-        !usesOptionalSpyBars(request, symbol) && (state.minimumQuoteObservationMs.get(symbol) ?? 0) > observedAtMs,
-    )
-  }
-  return symbols.some(
-    (symbol) =>
-      !usesOptionalSpyBars(request, symbol) &&
-      ((state.minimumQuoteObservationMs.get(symbol) ?? 0) > observedAtMs ||
-        (state.minimumTradeObservationMs.get(symbol) ?? 0) > observedAtMs),
-  )
+  return false
 }
 
 /** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */

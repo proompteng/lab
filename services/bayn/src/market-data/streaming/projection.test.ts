@@ -1520,6 +1520,60 @@ describe('streaming projection edge cases and adversarial invariants', () => {
     expect(observed.map((entry) => entry.value.sourceOffset)).toEqual(['0', '1'])
   })
 
+  test.each([0, 5])(
+    'a whole minute rolling out after %i corrections cannot look like a sparse IEX gap',
+    (revisions) => {
+      const excursion: IntradaySnapshotQuery = {
+        ...query,
+        purpose: IntradaySnapshotPurpose.ProtectionExcursion,
+        allowSparseExcursionBars: true,
+      }
+      const bar = (offset: number, at: number, high: number) =>
+        rawRecord('bars', offset, at, { o: 110, h: high, l: 95, c: 117, v: 123 })
+      const initial = incorporate([bar(1, start, 200), bar(2, start + 60_000, 150), quote], end + 2000)
+      const snapshot = Result.getOrThrow(constructStreamingSnapshot(cutFor(initial), excursion))
+      expect(snapshot.bars.map((entry) => entry.high)).toEqual([200, 150])
+      let state = initial
+      for (let index = 0; index < revisions; index++) {
+        state = incorporateMarketRecord(state, bar(3 + index, start, 190 - index), universe, end + 4000 + index)
+      }
+      if (revisions > 0) expect(Result.isFailure(selectStreamingInputs(state, excursion))).toBe(true)
+      const nextOpen = Date.parse('2026-09-14T13:30:00.000Z')
+      for (let index = 0; index < 390; index++) {
+        const at = nextOpen + index * 60_000
+        state = incorporateMarketRecord(state, bar(100 + index, at, 125), universe, at + 62_000)
+      }
+      expect(state.bars.get('AAPL')).toHaveLength(391)
+      expect(state.minimumBarRevisionObservationMs.has('AAPL')).toBe(false)
+      expect(constructStreamingSnapshot(cutFor(state), excursion)).toMatchObject({ failure: { reason: 'not-ready' } })
+      expect(Result.isFailure(compactStreamingProjection(cutFor(structuredClone(state)), excursion))).toBe(true)
+      const retained = { ...excursion, rangeStartAt: new Date(start + 60_000).toISOString() }
+      expect(Result.getOrThrow(constructStreamingSnapshot(cutFor(state), retained)).bars).toEqual(
+        snapshot.bars.slice(1),
+      )
+      expect(Result.getOrThrow(constructStreamingSnapshot(cutFor(initial), excursion))).toEqual(snapshot)
+    },
+  )
+
+  test('entry pricing rejects the gap between a discarded trade and the first retained arrival', () => {
+    const pricing = { ...query, purpose: IntradaySnapshotPurpose.EntryPricing }
+    let state = incorporate([quote, trade], end + 2000)
+    const next = (offset: number) =>
+      incorporateMarketRecord(
+        state,
+        rawRecord('trades', offset, end + 3000 + offset, { p: 131, s: 100 }),
+        universe,
+        end + 4000,
+      )
+    for (let offset = 2; offset <= 512; offset++) state = next(offset)
+    expect(Result.getOrThrow(constructStreamingSnapshot(cutFor(state), pricing)).trades[0]?.sourceOffset).toBe('1')
+    state = next(513)
+    expect(constructStreamingSnapshot(cutFor(state), pricing)).toMatchObject({ failure: { reason: 'not-ready' } })
+    expect(Result.isFailure(compactStreamingProjection(cutFor(state), pricing))).toBe(true)
+    const current = { ...pricing, observedAt: new Date(end + 4000).toISOString() }
+    expect(Result.getOrThrow(constructStreamingSnapshot(cutFor(state), current)).trades[0]?.sourceOffset).toBe('513')
+  })
+
   test('scoped eviction preserves decision cuts across prior-session bars and unrelated evictions while failing closed on read inputs', () => {
     const symbols = ['AAPL', 'MSFT']
     const multiUniverse: StreamingUniverse = {
@@ -1527,17 +1581,7 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       symbols,
       universeSymbolHash: sha256(symbols.join(',')),
     }
-    const baseBars = Array.from({ length: 30 }, (_, index) =>
-      rawRecord('bars', index, start + index * 60_000, {
-        o: 100 + index,
-        h: 102 + index,
-        l: 99 + index,
-        c: 101 + index,
-        v: 10.25,
-        vw: 100.5 + index,
-        n: 2,
-      }),
-    )
+    const baseBars = Array.from({ length: 30 }, (_, index) => barRecord(index))
     const decodedBars = baseBars.map((record) => {
       const decoded = Result.getOrThrow(decodeRawMarketRecord(record, multiUniverse))
       if (decoded.kind !== RawMarketEventKind.Bar) throw new Error('Expected bar')
@@ -1557,12 +1601,7 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       featureId: Result.getOrThrow(canonicalHashV1Result(multiMaterial)),
     }
     let state = emptyStreamingProjection('scoped-eviction')
-    for (const record of [
-      ...baseBars,
-      quote,
-      trade,
-      { topic: multiUniverse.topics.features, partition: 0, offset: '0', value: JSON.stringify(multiFeature) },
-    ]) {
+    for (const record of [...baseBars, quote, trade, { ...featureRecord, value: JSON.stringify(multiFeature) }]) {
       state = incorporateMarketRecord(state, record, multiUniverse, end + 3000)
     }
     const multiQuery: IntradaySnapshotQuery = {
@@ -1572,33 +1611,6 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       symbols: ['AAPL'],
       candidateSymbols: ['AAPL'],
       observedAt: new Date(end + 3000).toISOString(),
-    }
-    const multiCutFor = (projection: typeof state): KafkaProjectionCut => {
-      const positions = Object.values(multiUniverse.topics)
-        .sort()
-        .map((topic) => ({
-          topic,
-          partition: 0,
-          offset: String(BigInt(projection.offsets.get(`${topic}:0`) ?? '-1') + 1n),
-        }))
-      return {
-        projection,
-        positions,
-        bootstrap: {
-          schemaVersion: 'bayn.kafka-bootstrap.v1',
-          epoch: projection.epoch,
-          observedAtMs: end + 1000,
-          lowerTimestampMs: start - 5000,
-          timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
-          partitions: positions.map((position) => ({
-            topic: position.topic,
-            partition: position.partition,
-            logStartOffset: '0',
-            startOffset: '0',
-            endOffset: position.offset,
-          })),
-        },
-      }
     }
     const { candidateSymbols: _candidateSymbols, ...basePurposeQuery } = multiQuery
     const purposeQuery = (purpose: IntradaySnapshotPurpose): IntradaySnapshotQuery => ({
@@ -1640,8 +1652,8 @@ describe('streaming projection edge cases and adversarial invariants', () => {
     expect(priorBarState.minimumObservationMs).toBeGreaterThan(end + 3000)
     expect(hasObservedEntryFeature(priorBarState, multiQuery)).toBe(true)
     expect(Result.isSuccess(selectStreamingInputs(priorBarState, multiQuery))).toBe(true)
-    const priorSnapshot = Result.getOrThrow(constructStreamingSnapshot(multiCutFor(priorBarState), multiQuery))
-    expect(Result.isSuccess(compactStreamingProjection(multiCutFor(priorBarState), multiQuery))).toBe(true)
+    const priorSnapshot = Result.getOrThrow(constructStreamingSnapshot(cutFor(priorBarState), multiQuery))
+    expect(Result.isSuccess(compactStreamingProjection(cutFor(priorBarState), multiQuery))).toBe(true)
     expect(
       Result.getOrThrow(
         reproduceStreamingSnapshot(priorSnapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(priorSnapshot))),
@@ -1665,15 +1677,13 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       )
     }
     expect(hasObservedEntryFeature(msftEvictState, multiQuery)).toBe(true)
-    expect(Result.isSuccess(constructStreamingSnapshot(multiCutFor(msftEvictState), multiQuery))).toBe(true)
+    expect(Result.isSuccess(constructStreamingSnapshot(cutFor(msftEvictState), multiQuery))).toBe(true)
     for (const purpose of [
       IntradaySnapshotPurpose.ProtectionExcursion,
       IntradaySnapshotPurpose.BreadthRegime,
       IntradaySnapshotPurpose.PositionCheckpoint,
     ]) {
-      expect(Result.isSuccess(constructStreamingSnapshot(multiCutFor(msftEvictState), purposeQuery(purpose)))).toBe(
-        true,
-      )
+      expect(Result.isSuccess(constructStreamingSnapshot(cutFor(msftEvictState), purposeQuery(purpose)))).toBe(true)
     }
 
     // Same-symbol trade evictions leave bar-only purposes valid while Entry and EntryPricing fail closed.
@@ -1691,18 +1701,15 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       IntradaySnapshotPurpose.BreadthRegime,
       IntradaySnapshotPurpose.PositionCheckpoint,
     ]) {
-      expect(
-        Result.isSuccess(constructStreamingSnapshot(multiCutFor(aaplTradeEvictState), purposeQuery(purpose))),
-      ).toBe(true)
+      expect(Result.isSuccess(constructStreamingSnapshot(cutFor(aaplTradeEvictState), purposeQuery(purpose)))).toBe(
+        true,
+      )
     }
     expect(hasObservedEntryFeature(aaplTradeEvictState, multiQuery)).toBe(false)
-    expect(Result.isFailure(constructStreamingSnapshot(multiCutFor(aaplTradeEvictState), multiQuery))).toBe(true)
+    expect(Result.isFailure(constructStreamingSnapshot(cutFor(aaplTradeEvictState), multiQuery))).toBe(true)
     expect(
       Result.isFailure(
-        constructStreamingSnapshot(
-          multiCutFor(aaplTradeEvictState),
-          purposeQuery(IntradaySnapshotPurpose.EntryPricing),
-        ),
+        constructStreamingSnapshot(cutFor(aaplTradeEvictState), purposeQuery(IntradaySnapshotPurpose.EntryPricing)),
       ),
     ).toBe(true)
 
@@ -1721,10 +1728,14 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       IntradaySnapshotPurpose.BreadthRegime,
       IntradaySnapshotPurpose.PositionCheckpoint,
     ]) {
-      expect(
-        Result.isFailure(constructStreamingSnapshot(multiCutFor(aaplQuoteEvictState), purposeQuery(purpose))),
-      ).toBe(true)
+      expect(Result.isFailure(constructStreamingSnapshot(cutFor(aaplQuoteEvictState), purposeQuery(purpose)))).toBe(
+        true,
+      )
     }
+
+    expect(aaplQuoteEvictState.minimumObservationMs).toBeGreaterThan(Date.parse(multiQuery.observedAt))
+    expect(hasObservedEntryFeature(aaplQuoteEvictState, multiQuery)).toBe(false)
+    expect(Result.isFailure(selectStreamingInputs(aaplQuoteEvictState, multiQuery))).toBe(true)
 
     // In-window bar revision eviction still fails closed.
     let inWindowBarEvictState = state
@@ -1745,11 +1756,6 @@ describe('streaming projection edge cases and adversarial invariants', () => {
       )
     }
     expect(hasObservedEntryFeature(inWindowBarEvictState, multiQuery)).toBe(false)
-    expect(Result.isFailure(constructStreamingSnapshot(multiCutFor(inWindowBarEvictState), multiQuery))).toBe(true)
-
-    // Manual minimumObservationMs override above trackedMinimumObservationMs fails closed.
-    const manualOverride = { ...state, minimumObservationMs: end + 4000 }
-    expect(hasObservedEntryFeature(manualOverride, multiQuery)).toBe(false)
-    expect(Result.isFailure(selectStreamingInputs(manualOverride, multiQuery))).toBe(true)
+    expect(Result.isFailure(constructStreamingSnapshot(cutFor(inWindowBarEvictState), multiQuery))).toBe(true)
   })
 })

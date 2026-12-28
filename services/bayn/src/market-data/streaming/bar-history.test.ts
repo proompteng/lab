@@ -280,16 +280,16 @@ describe('bounded streaming bar history', () => {
     // then roll past 391 with a new newest minute (391) and revise an intermediate minute after eviction.
     const dropped = applyBar('AAPL', -1, 1, 100)
     expect(dropped.nextBars).toBe(dropped.prevBars)
-    // Externally cloned full-capacity history (uncached WeakMap entry) still drops without replacing state.bars.
+    // A cloned full-capacity history still drops old bars without replacing state.bars.
     const clonedHistory = state.bars.get('AAPL')!.slice()
     Object.freeze(clonedHistory)
     const clonedState = { ...state, bars: new Map(state.bars).set('AAPL', clonedHistory) }
-    const uncachedDropRecord = barRecordFor('AAPL', offset++, -2, 1, 100)
-    const uncachedDrop = incorporateMarketRecord(clonedState, uncachedDropRecord, multiUniverse, start + 2_000_000_000)
-    expect(uncachedDrop.bars).toBe(clonedState.bars)
+    const clonedDropRecord = barRecordFor('AAPL', offset++, -2, 1, 100)
+    const clonedDrop = incorporateMarketRecord(clonedState, clonedDropRecord, multiUniverse, start + 2_000_000_000)
+    expect(clonedDrop.bars).toBe(clonedState.bars)
     expect(
-      uncachedDrop.offsets.get(`${multiUniverse.topics.bars}:0`) ??
-        uncachedDrop.offsets.get(`${multiUniverse.topics.bars}:1`),
+      clonedDrop.offsets.get(`${multiUniverse.topics.bars}:0`) ??
+        clonedDrop.offsets.get(`${multiUniverse.topics.bars}:1`),
     ).toBeDefined()
     applyBar('AAPL', 391, 1, 101)
     applyBar('AAPL', 392, 1, 102)

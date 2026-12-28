@@ -3264,7 +3264,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
     }
   })
 
-  test('out-of-window historical bars past 391 retained minutes record ignored disposition and emit no Data hints', async () => {
+  test('historical bars preserve durable dispositions and only changes to retained bars wake readers', async () => {
     await program(
       Effect.gen(function* () {
         const rthOpen = Date.parse('2026-09-11T13:30:00.000Z')
@@ -3309,7 +3309,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
         )
         const transport = new FakeTransport()
         const bounds = positions('0').map((position) =>
-          position.topic === universe.topics.bars ? { ...position, offset: '401' } : position,
+          position.topic === universe.topics.bars ? { ...position, offset: '402' } : position,
         )
         transport.offsets = async (topics, timestamp) =>
           (timestamp === -1n ? bounds : positions('0')).filter((position) => topics.includes(position.topic))
@@ -3317,7 +3317,8 @@ describe('Kafka bootstrap and scoped consumption', () => {
         const captured: NativeArrivalObservation[] = []
         const reasons: MarketChangeReason[] = []
         const ready = yield* Deferred.make<void>()
-        for (const record of [...seedBars, ...droppedBars]) transport.send(record)
+        const retainedRevision = barRecord(401, rthOpen, availableMs)
+        for (const record of [...seedBars, ...droppedBars, droppedBars[9]!, retainedRevision]) transport.send(record)
         const projection = yield* makeKafkaMarketProjection(
           config,
           [universe],
@@ -3349,13 +3350,14 @@ describe('Kafka bootstrap and scoped consumption', () => {
           },
         )
         yield* Deferred.await(ready)
-        while (captured.length < 401) yield* Effect.yieldNow
-        expect(captured.slice(0, 391).every((item) => item.disposition === CaptureDisposition.Accepted)).toBe(true)
-        expect(captured.slice(391).every((item) => item.disposition === CaptureDisposition.Ignored)).toBe(true)
-        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(391)
+        while (captured.length < 403) yield* Effect.yieldNow
+        expect(captured.slice(0, 401).every((item) => item.disposition === CaptureDisposition.Accepted)).toBe(true)
+        expect(captured[401]).toMatchObject({ disposition: CaptureDisposition.Ignored, projectionSequence: 401 })
+        expect(captured[402]).toMatchObject({ disposition: CaptureDisposition.Accepted, projectionSequence: 402 })
+        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(392)
         const cut = yield* projection.read
-        expect(cut.projection.bars.get('AAPL')).toHaveLength(391)
-        expect(cut.projection.offsets.get(`${universe.topics.bars}:0`)).toBe('400')
+        expect(cut.projection.bars.get('AAPL')).toHaveLength(392)
+        expect(cut.projection.offsets.get(`${universe.topics.bars}:0`)).toBe('401')
       }),
     )
   })

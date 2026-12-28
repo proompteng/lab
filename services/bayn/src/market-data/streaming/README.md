@@ -104,17 +104,19 @@ disabled. Absent both `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` and `BAYN_NATIVE_ARRIV
 runs until worker shutdown. Historical research can use original delivery files that were exported from these tables,
 preserving consumer order, bytes, and availability times.
 
-The projection retains 391 equity bar minutes (121 for crypto), 512
-quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Out-of-window historical
-bars beyond the retained minute cap leave `bars` unchanged and report an ignored capture disposition without emitting
-a data wakeup. Discarded rejection cutoffs
-remain partition-specific: liquidation checks quote partitions, while entry and feature selection check all partitions.
-Windows that need the applicable discarded rejection history fail verification. Eviction cutoffs are scoped to the
-inputs each query reads: liquidation checks requested-symbol quote retention, `EntryPricing` checks requested-symbol
-quote and trade retention, bar-based purposes (`ProtectionExcursion`, `BreadthRegime`, `PositionCheckpoint`) check
-in-window bar revision retention and non-optional quote retention, and entry/decision cuts check in-window bar revision
-retention plus non-optional quote and trade retention. Raising `minimumObservationMs` directly past the reducer's
-tracked eviction floor still fails non-liquidation cuts closed.
+The projection retains 391 equity bar minutes (121 for crypto), four revisions per minute, 512 quote and trade updates
+each, and 64 feature revisions per symbol. Valid historical bars older than a full window advance the consumer offset
+and keep their accepted capture disposition for exact replay. They leave the retained bars unchanged and trigger no
+data wakeup. A query starting before the oldest minute in a full window cannot distinguish discarded observations
+from genuine IEX gaps. It fails verification even when sparse bars are allowed.
+
+Eviction checks follow the requested symbols and inputs. Liquidation requires quote history. Entry pricing checks
+quotes and trades. Protection, breadth and checkpoint queries check bar revisions within the requested range and
+non-optional quotes. Entry decisions also check trade history. An observation between a discarded tick and the first
+retained arrival cannot recover the original evidence. Unrelated evictions leave the cut usable.
+
+Rejections retain the latest 256 records per partition. Liquidation checks quote partitions, while entry and feature
+selection check all input partitions. A query overlapping discarded rejection history fails verification.
 Reassignment discards the old projection. One scoped supervisor owns the client. Connection attempts are bounded;
 after exhaustion it retries after a 30-second cooldown without waiting for a strategy read. Reads and status checks
 cannot launch a client. Scope closure cancels both consumption and scheduled reconnection, then closes the client.

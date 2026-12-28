@@ -71,13 +71,16 @@ export interface StreamingProjection {
   readonly sequence: number
   readonly sources: ReadonlyMap<string, StreamingUniverse>
   readonly offsets: ReadonlyMap<string, string>
+  /** Capture accepts valid bars even when they are too old to change the retained history. */
+  readonly lastUnretainedBarSequence: number
   readonly bars: ReadonlyMap<string, readonly ObservedBar[]>
   readonly quotes: ReadonlyMap<string, ObservedMarketValue<IntradayQuote>>
   readonly trades: ReadonlyMap<string, ObservedMarketValue<IntradayTrade>>
   readonly quoteHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayQuote>[]>
   readonly tradeHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayTrade>[]>
   readonly minimumObservationMs: number
-  readonly trackedMinimumObservationMs: number
+  /** Oldest minute once a symbol fills its retained window. Survives worker transfers and compact cuts. */
+  readonly fullBarWindowStarts: ReadonlyMap<string, string>
   readonly minimumQuoteObservationMs: ReadonlyMap<string, number>
   readonly minimumTradeObservationMs: ReadonlyMap<string, number>
   readonly minimumBarRevisionObservationMs: ReadonlyMap<string, ReadonlyMap<string, number>>
@@ -107,13 +110,14 @@ export const emptyStreamingProjection = (
   sequence: 0,
   sources: new Map(),
   offsets: new Map(),
+  lastUnretainedBarSequence: 0,
   bars: new Map(),
   quotes: new Map(),
   trades: new Map(),
   quoteHistory: new Map(),
   tradeHistory: new Map(),
   minimumObservationMs: 0,
-  trackedMinimumObservationMs: 0,
+  fullBarWindowStarts: new Map(),
   minimumQuoteObservationMs: new Map(),
   minimumTradeObservationMs: new Map(),
   minimumBarRevisionObservationMs: new Map(),
@@ -157,61 +161,36 @@ export const canonicalBarMinuteKey = (value: string): string => {
   return `${withoutZulu.slice(0, dot)}.${withoutZulu.slice(dot + 1).padEnd(9, '0')}Z`
 }
 
-const retainedBarMinuteCounts = new WeakMap<readonly ObservedBar[], number>()
-
-const rememberBarMinuteCount = (bars: readonly ObservedBar[], minutes: number): void => {
-  retainedBarMinuteCounts.set(bars, minutes)
-}
-
-const countDistinctBarMinutes = (bars: readonly ObservedBar[]): number => {
+const hasFullBarWindow = (bars: readonly ObservedBar[], limit: number): boolean => {
+  if (bars.length < limit) return false
   let count = 0
   let previousMinute: string | undefined
-  for (let index = 0; index < bars.length; index++) {
-    const eventAt = bars[index]!.value.eventAt
-    if (previousMinute === undefined || !sameIntradayInstant(eventAt, previousMinute)) {
-      count++
-      previousMinute = eventAt
-    }
+  for (const entry of bars) {
+    const { eventAt } = entry.value
+    if (previousMinute !== undefined && sameIntradayInstant(eventAt, previousMinute)) continue
+    if (++count === limit) return true
+    previousMinute = eventAt
   }
-  return count
+  return false
 }
 
-const recordBarRevisionEviction = (
-  previous: ReadonlyMap<string, ReadonlyMap<string, number>>,
-  symbol: string,
-  eventAt: string,
-  evictedAtMs: number,
-): ReadonlyMap<string, ReadonlyMap<string, number>> => {
-  const minuteKey = canonicalBarMinuteKey(eventAt)
-  const existing = previous.get(symbol)
-  const prior = existing?.get(minuteKey)
-  if (prior !== undefined && prior >= evictedAtMs) return previous
-  const nextSymbol = new Map(existing).set(minuteKey, Math.max(prior ?? 0, evictedAtMs))
-  return new Map(previous).set(symbol, nextSymbol)
-}
+const advanceFloor = (floors: ReadonlyMap<string, number>, key: string, instant: number | undefined) =>
+  instant !== undefined && instant > (floors.get(key) ?? -1) ? new Map(floors).set(key, instant) : floors
 
-const pruneBarRevisionEvictionsBefore = (
-  previous: ReadonlyMap<string, ReadonlyMap<string, number>>,
+const discardBarRevisionFloor = (
+  floors: StreamingProjection['minimumBarRevisionObservationMs'],
   symbol: string,
-  oldestMinuteKey: string,
-): ReadonlyMap<string, ReadonlyMap<string, number>> => {
-  const existing = previous.get(symbol)
-  if (existing === undefined || existing.size === 0) return previous
-  let hasStale = false
-  for (const key of existing.keys()) {
-    if (key < oldestMinuteKey) {
-      hasStale = true
-      break
-    }
+  minute: string | undefined,
+) => {
+  const prior = floors.get(symbol)
+  if (minute === undefined || prior === undefined || !prior.has(minute)) return floors
+  const next = new Map(floors)
+  if (prior.size === 1) next.delete(symbol)
+  else {
+    const retained = new Map(prior)
+    retained.delete(minute)
+    next.set(symbol, retained)
   }
-  if (!hasStale) return previous
-  const nextSymbol = new Map<string, number>()
-  for (const [key, value] of existing) {
-    if (key >= oldestMinuteKey) nextSymbol.set(key, value)
-  }
-  const next = new Map(previous)
-  if (nextSymbol.size === 0) next.delete(symbol)
-  else next.set(symbol, nextSymbol)
   return next
 }
 
@@ -471,6 +450,9 @@ const incorporateDecodedRecord = (
         ? event.value
         : freezeEvidence(Object.isFrozen(event.value) ? event.value : { ...event.value })
       const existing = state.bars.get(bar.symbol) ?? []
+      const fullWindowStart = state.fullBarWindowStarts.get(bar.symbol)
+      if (fullWindowStart !== undefined && compareIntradayInstants(bar.eventAt, fullWindowStart) < 0)
+        return { ...state, lastUnretainedBarSequence: sequence }
       const newest = existing[0]
       const cmpNewest = newest === undefined ? 1 : compareIntradayInstants(bar.eventAt, newest.value.eventAt)
       const newerMinute = cmpNewest > 0
@@ -493,14 +475,6 @@ const incorporateDecodedRecord = (
         }
       }
       if (current !== undefined && compareBarRevisions(bar, current.value) <= 0) return state
-      const maximumMinutes = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
-      if (
-        current === undefined &&
-        groupStart === existing.length &&
-        retainedBarMinuteCounts.get(existing) === maximumMinutes
-      ) {
-        return state
-      }
       const firstPublication =
         current !== undefined && sameBarMarketValues(current.value, bar)
           ? (current.firstPublication ?? {
@@ -517,13 +491,6 @@ const incorporateDecodedRecord = (
         recordHash: sha256(record.value),
         ...(firstPublication === undefined ? {} : { firstPublication }),
       }
-      // A new minute cannot evict a revision, and below this bound it cannot evict a minute.
-      if (newerMinute && existing.length < maximumMinutes) {
-        const priorMinutes = retainedBarMinuteCounts.get(existing) ?? countDistinctBarMinutes(existing)
-        const bars = [revision, ...existing]
-        rememberBarMinuteCount(bars, priorMinutes + 1)
-        return { ...state, bars: new Map(state.bars).set(bar.symbol, bars) }
-      }
       // Updating an existing minute never increases the retained minute count; splice only its revision group.
       if (current !== undefined) {
         let groupEnd = groupStart + 1
@@ -533,20 +500,16 @@ const incorporateDecodedRecord = (
         const groupCount = groupEnd - groupStart
         const bars = existing.slice()
         let minimumObservationMs = state.minimumObservationMs
-        let trackedMinimumObservationMs = state.trackedMinimumObservationMs
         let minimumBarRevisionObservationMs = state.minimumBarRevisionObservationMs
         if (groupCount < 4) {
           bars.splice(groupStart, 0, revision)
         } else {
           const evictedAtMs = existing[groupStart + 2]!.availableAtMs
           minimumObservationMs = Math.max(minimumObservationMs, evictedAtMs)
-          trackedMinimumObservationMs = Math.max(trackedMinimumObservationMs, evictedAtMs)
-          minimumBarRevisionObservationMs = recordBarRevisionEviction(
-            minimumBarRevisionObservationMs,
-            bar.symbol,
-            bar.eventAt,
-            evictedAtMs,
-          )
+          const prior = minimumBarRevisionObservationMs.get(bar.symbol)
+          const minutes = advanceFloor(prior ?? new Map(), canonicalBarMinuteKey(bar.eventAt), evictedAtMs)
+          if (minutes !== prior)
+            minimumBarRevisionObservationMs = new Map(minimumBarRevisionObservationMs).set(bar.symbol, minutes)
           if (groupCount === 4) {
             bars[groupStart + 3] = existing[groupStart + 2]!
             bars[groupStart + 2] = existing[groupStart + 1]!
@@ -563,84 +526,31 @@ const incorporateDecodedRecord = (
             )
           }
         }
-        const existingMinutes = retainedBarMinuteCounts.get(existing)
-        if (existingMinutes !== undefined) rememberBarMinuteCount(bars, existingMinutes)
         return {
           ...state,
           minimumObservationMs,
-          trackedMinimumObservationMs,
           minimumBarRevisionObservationMs,
           bars: new Map(state.bars).set(bar.symbol, bars),
         }
       }
-      // Histories are already sorted and bounded by this reducer. Merge the new
-      // minute without sorting or mutating an earlier projection's history.
-      const bars: ObservedBar[] = []
-      let minimumObservationMs = state.minimumObservationMs
-      let trackedMinimumObservationMs = state.trackedMinimumObservationMs
-      let minimumBarRevisionObservationMs = state.minimumBarRevisionObservationMs
-      let incoming = true
-      let index = 0
-      let previousMinute: string | undefined
-      let minutes = 0
-      let retainedMinutes = 0
-      let revisions = 0
-      let earliestRetainedAtMs = availableAtMs
-      let inserted = false
-      let evictedExisting = false
-      while (incoming || index < existing.length) {
-        const prior = existing[index]
-        let entry: ObservedBar
-        if (incoming && (prior === undefined || index === groupStart)) {
-          entry = revision
-          incoming = false
-        } else if (prior !== undefined) {
-          entry = prior
-          index++
-        } else break
-        // Recorded timestamps may have three fractional digits; raw rows have nine.
-        if (previousMinute === undefined || !sameIntradayInstant(entry.value.eventAt, previousMinute)) {
-          if (++minutes > maximumMinutes) {
-            if (entry !== revision || index < existing.length) evictedExisting = true
-            break
-          }
-          previousMinute = entry.value.eventAt
-          retainedMinutes = minutes
-          revisions = 0
-        }
-        if (revisions++ < 4) {
-          bars.push(entry)
-          earliestRetainedAtMs = entry.availableAtMs
-          if (entry === revision) inserted = true
-        } else {
-          if (entry !== revision) evictedExisting = true
-          minimumObservationMs = Math.max(minimumObservationMs, earliestRetainedAtMs)
-          trackedMinimumObservationMs = Math.max(trackedMinimumObservationMs, earliestRetainedAtMs)
-          minimumBarRevisionObservationMs = recordBarRevisionEviction(
-            minimumBarRevisionObservationMs,
-            bar.symbol,
-            entry.value.eventAt,
-            earliestRetainedAtMs,
-          )
-        }
+      // A new minute added to a full window displaces the entire oldest revision group.
+      const bars = newerMinute ? [revision, ...existing] : existing.slice()
+      if (!newerMinute) bars.splice(groupStart, 0, revision)
+      const limit = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
+      if (fullWindowStart === undefined && !hasFullBarWindow(bars, limit))
+        return { ...state, bars: new Map(state.bars).set(bar.symbol, bars) }
+      if (fullWindowStart !== undefined) {
+        while (bars.length > 1 && sameIntradayInstant(bars[bars.length - 1]!.value.eventAt, fullWindowStart)) bars.pop()
       }
-      if (!inserted && !evictedExisting && bars.length === existing.length) {
-        rememberBarMinuteCount(existing, retainedMinutes)
-        return state
-      }
-      if (evictedExisting && bars.length > 0) {
-        minimumBarRevisionObservationMs = pruneBarRevisionEvictionsBefore(
-          minimumBarRevisionObservationMs,
-          bar.symbol,
-          canonicalBarMinuteKey(bars[bars.length - 1]!.value.eventAt),
-        )
-      }
-      rememberBarMinuteCount(bars, retainedMinutes)
+      const oldest = canonicalBarMinuteKey(bars[bars.length - 1]!.value.eventAt)
       return {
         ...state,
-        minimumObservationMs,
-        trackedMinimumObservationMs,
-        minimumBarRevisionObservationMs,
+        fullBarWindowStarts: new Map(state.fullBarWindowStarts).set(bar.symbol, oldest),
+        minimumBarRevisionObservationMs: discardBarRevisionFloor(
+          state.minimumBarRevisionObservationMs,
+          bar.symbol,
+          fullWindowStart,
+        ),
         bars: new Map(state.bars).set(bar.symbol, bars),
       }
     }
@@ -661,21 +571,12 @@ const incorporateDecodedRecord = (
           ? previousHistory[previousHistory.length - 512]
           : undefined
       const history = appendBoundedHistory(previousHistory, entry, 512)
-      let minimumQuoteObservationMs = state.minimumQuoteObservationMs
-      if (evicted !== undefined) {
-        const previousMin = minimumQuoteObservationMs.get(symbol)
-        const nextMin = Math.max(previousMin ?? 0, evicted.availableAtMs)
-        if (previousMin === undefined || nextMin !== previousMin) {
-          minimumQuoteObservationMs = new Map(minimumQuoteObservationMs).set(symbol, nextMin)
-        }
-      }
       return {
         ...state,
         hftOfi: incorporateStreamingQuote(state.hftOfi, event.value, availableAtMs),
         quoteHistory: new Map(state.quoteHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
-        trackedMinimumObservationMs: Math.max(state.trackedMinimumObservationMs, evicted?.availableAtMs ?? 0),
-        minimumQuoteObservationMs,
+        minimumQuoteObservationMs: advanceFloor(state.minimumQuoteObservationMs, symbol, evicted?.availableAtMs),
         quotes: new Map(state.quotes).set(symbol, entry),
       }
     }
@@ -695,21 +596,12 @@ const incorporateDecodedRecord = (
           ? previousHistory[previousHistory.length - 512]
           : undefined
       const history = appendBoundedHistory(previousHistory, entry, 512)
-      let minimumTradeObservationMs = state.minimumTradeObservationMs
-      if (evicted !== undefined) {
-        const previousMin = minimumTradeObservationMs.get(symbol)
-        const nextMin = Math.max(previousMin ?? 0, evicted.availableAtMs)
-        if (previousMin === undefined || nextMin !== previousMin) {
-          minimumTradeObservationMs = new Map(minimumTradeObservationMs).set(symbol, nextMin)
-        }
-      }
       return {
         ...state,
         hftOfi: incorporateStreamingTrade(state.hftOfi, event.value, availableAtMs),
         tradeHistory: new Map(state.tradeHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
-        trackedMinimumObservationMs: Math.max(state.trackedMinimumObservationMs, evicted?.availableAtMs ?? 0),
-        minimumTradeObservationMs,
+        minimumTradeObservationMs: advanceFloor(state.minimumTradeObservationMs, symbol, evicted?.availableAtMs),
         trades: new Map(state.trades).set(symbol, entry),
       }
     }
