@@ -323,3 +323,55 @@ def test_fail_closed_and_markdown_rendering() -> None:
     assert json.dumps(metrics, sort_keys=True)
     with pytest.raises(ValueError, match="strictly positive"):
         epl._ceil_div_signed(1, 0)
+
+
+def test_bar_panel_includes_timed_exit_bar_only_for_close_filled_exits() -> None:
+    from types import SimpleNamespace
+
+    bars = {
+        "2026-12-28": {
+            "NVDA": {
+                74: SimpleNamespace(open=141.0, high=141.0, low=141.0, close=141.0),
+                75: SimpleNamespace(open=141.0, high=141.0, low=100.0, close=100.0),
+                76: SimpleNamespace(open=90.0, high=90.0, low=90.0, close=90.0),
+            }
+        }
+    }
+    time_trade = (
+        "2026-12-28",
+        "NVDA",
+        1,
+        0,
+        75,
+        149,
+        140.0,
+        100.0,
+        200,
+        0.0,
+        "P2_MID_SEMI",
+        "TIME",
+    )
+    time_panel = epl._eval_bar_panel("TIME_TEST", ["2026-12-28"], [time_trade], bars, bar_step=1)
+    rat_time = time_panel["arms"]["BAR_PROXY_RAT_50_75_50"]
+    assert rat_time["triggers"] == 1
+    assert rat_time["candidateDailyUsd"] == pytest.approx(100.0 - (140.0 + 140.5) * 200 * 0.0002, abs=0.01)
+    assert time_panel["arms"]["BAR_MG50_75m_50"]["triggers"] == 0
+
+    open_trade = (
+        "2026-12-28",
+        "NVDA",
+        1,
+        0,
+        75,
+        149,
+        140.0,
+        141.0,
+        200,
+        0.0,
+        "P2_MID_SEMI",
+        "F3_W1B_DROP",
+    )
+    open_panel = epl._eval_bar_panel("OPEN_TEST", ["2026-12-28"], [open_trade], bars, bar_step=1)
+    rat_open = open_panel["arms"]["BAR_PROXY_RAT_50_75_50"]
+    assert rat_open["triggers"] == 0
+    assert rat_open["candidateDailyUsd"] == open_panel["arms"]["BASE"]["candidateDailyUsd"]

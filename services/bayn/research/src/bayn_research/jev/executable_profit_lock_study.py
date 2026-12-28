@@ -406,7 +406,7 @@ def _summarize_arm(
 def _eval_bar_panel(
     panel_name: str,
     dates: list[str],
-    trades: Sequence[tuple[str, str, int, int, int, int, float, float, int, float, str]],
+    trades: Sequence[tuple[str, str, int, int, int, int, float, float, int, float, str, str]],
     bars_lookup: Mapping[str, Mapping[str, Mapping[int, Any]]],
     *,
     bar_step: int,
@@ -425,7 +425,7 @@ def _eval_bar_panel(
         f_by = {d: 0.0 for d in dates}
         triggers = 0
         armed = 0
-        for dt, _sym, sign, em, xm, max_ex, epx, xpx, sh, fees, tag in trades:
+        for dt, _sym, sign, em, xm, max_ex, epx, xpx, sh, fees, tag, exit_reason in trades:
             if dt not in g_by:
                 continue
             bg = sign * (xpx - epx) * sh
@@ -440,7 +440,8 @@ def _eval_bar_panel(
             rf: float | None = None
             was_armed = False
             npx: float | None = None
-            for m in range(em, xm, bar_step):
+            xm_end = xm + bar_step if exit_reason in ("TIME", "FLATTEN") else xm
+            for m in range(em, xm_end, bar_step):
                 b = bars.get(m)
                 if b is None or b.close <= 0.0:
                     continue
@@ -452,6 +453,8 @@ def _eval_bar_panel(
                     if (sign == 1 and b.low <= fpx) or (sign == -1 and b.high >= fpx):
                         npx = fpx * (1.0 - sign * extra_stop_slip_bps / float(BPS_SCALE))
                         break
+                if m >= xm:
+                    break
                 ret = sign * (b.close / epx - 1.0) * float(BPS_SCALE)
                 if ret > pk:
                     pk = ret
@@ -527,9 +530,9 @@ def _eval_bar_panel(
 
 def _collect_5m_rolling_trades(
     sessions: Sequence[Any],
-) -> tuple[list[str], list[tuple[str, str, int, int, int, int, float, float, int, float, str]]]:
+) -> tuple[list[str], list[tuple[str, str, int, int, int, int, float, float, int, float, str, str]]]:
     dates: list[str] = []
-    trades: list[tuple[str, str, int, int, int, int, float, float, int, float, str]] = []
+    trades: list[tuple[str, str, int, int, int, int, float, float, int, float, str, str]] = []
     for sess in sessions:
         total_m = sess.total_minutes
         flatten_m = max(5, total_m - 5)
@@ -537,7 +540,7 @@ def _collect_5m_rolling_trades(
         open_pos: dict[str, dict[str, Any]] = {}
         stopped_sides: set[tuple[str, int]] = set()
         inc = False
-        sess_trades: list[tuple[str, str, int, int, int, int, float, float, int, float, str]] = []
+        sess_trades: list[tuple[str, str, int, int, int, int, float, float, int, float, str, str]] = []
         for m in range(0, total_m, 5):
             for sym in list(open_pos.keys()):
                 pos = open_pos[sym]
@@ -576,6 +579,7 @@ def _collect_5m_rolling_trades(
                             sh,
                             float(fees),
                             "P2_MID_SEMI" if sym != "QQQ" else "P2_MID_ETF",
+                            "STOP" if hit_stop else ("FLATTEN" if m >= flatten_m else "TIME"),
                         )
                     )
                     del open_pos[sym]
@@ -625,10 +629,10 @@ def _convert_1m_trades(
     sessions: Sequence[Any],
     out_trades: Sequence[TradeRecord],
     dates: Sequence[str],
-) -> list[tuple[str, str, int, int, int, int, float, float, int, float, str]]:
+) -> list[tuple[str, str, int, int, int, int, float, float, int, float, str, str]]:
     smap = {s.date: s for s in sessions}
     dset = set(dates)
-    converted: list[tuple[str, str, int, int, int, int, float, float, int, float, str]] = []
+    converted: list[tuple[str, str, int, int, int, int, float, float, int, float, str, str]] = []
     for tr in out_trades:
         if tr.session_date not in dset:
             continue
@@ -653,6 +657,7 @@ def _convert_1m_trades(
                 tr.shares,
                 tr.fees_usd,
                 tr.tag,
+                tr.exit_reason,
             )
         )
     return converted
