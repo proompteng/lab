@@ -82,7 +82,7 @@ import {
   maxShortSharesForMegaCapLiquidity,
   type ShortLiquidityGateDecision,
 } from './short-liquidity-gate'
-import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityFromNumber } from '../quantity'
 import {
   adaptiveStopCollarPolicyForProtocol,
@@ -985,16 +985,7 @@ export const selectJevEntryCandidates = (
               const displayedBidQuantityAtoms = Result.isSuccess(bidQty) ? bidQty.success : null
               const bidMicrosRes = priceNumberToMicros(quote.bidPrice, `bid for ${candidate.symbol}`, 'DOWN')
               const askMicrosRes = priceNumberToMicros(quote.askPrice, `ask for ${candidate.symbol}`, 'UP')
-              const snapshotObservedAt = observation.snapshot.manifest.observedAt
-              const quoteAgeNanos = intradayAgeNanos(snapshotObservedAt, quote.eventAt)
-              const quoteFresh =
-                quoteAgeNanos >= 0n &&
-                quoteAgeNanos <= millisecondsAsNanos(observation.snapshot.manifest.maximumQuoteAgeMs) &&
-                (quote.ingestedAt === undefined ||
-                  (compareIntradayInstants(quote.ingestedAt, snapshotObservedAt) <= 0 &&
-                    compareIntradayInstants(quote.ingestedAt, quote.eventAt) >= 0))
               const tightFreshQuoteConfirmed =
-                quoteFresh &&
                 Result.isSuccess(bidMicrosRes) &&
                 Result.isSuccess(askMicrosRes) &&
                 bidMicrosRes.success > 0n &&

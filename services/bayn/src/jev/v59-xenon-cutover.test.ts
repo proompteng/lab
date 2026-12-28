@@ -1776,108 +1776,57 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     ])
   })
 
-  test('tightFreshQuoteConfirmed fails closed on stale, future, or inverted-provenance quotes when no trade is present', async () => {
-    const base = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
-    const batch = await runV59BatchWithStubClient(base, (_symbol, req) => Effect.succeed(makeV59Response(req)))
-    const admittedTarget = Result.getOrThrow(
-      decideJevEntry({
-        observation: base.observation.payload,
-        batchPlan: batch.plan,
-        batchResult: batch.batchResult,
-        decidedAt: batch.decidedAt,
-      }),
-    )
-    const shortSymbol = admittedTarget.selectedSymbols.find((symbol) => {
-      const plan = admittedTarget.exitPolicy.plans[symbol]
-      return plan !== undefined && 'minimumEntryPriceMicros' in plan.levels
-    })
-    if (shortSymbol === undefined) throw new Error('Expected at least one selected SHORT symbol in v59 fixture')
-
-    const observedAt = base.snapshot.manifest.observedAt
-    const observedMs = Date.parse(observedAt)
-    const maxAgeMs = base.snapshot.manifest.maximumQuoteAgeMs
-    const baseQuote = base.snapshot.latestQuotes[shortSymbol]!
-    const tightQuote = {
-      ...baseQuote,
-      bidPrice: 100.19,
-      askPrice: 100.21,
-      bidSize: 1_000,
-      askSize: 1_000,
-      eventAt: new Date(observedMs - 1_000).toISOString(),
-      ingestedAt: new Date(observedMs - 1_000).toISOString(),
-    }
-
-    const withNoTradeAndQuote = (quote: typeof tightQuote) => ({
-      ...base.snapshot,
-      latestQuotes: { ...base.snapshot.latestQuotes, [shortSymbol]: quote },
-      quotes: base.snapshot.quotes.map((entry) => (entry.symbol === shortSymbol ? quote : entry)),
-      trades: base.snapshot.trades.filter((trade) => trade.symbol !== shortSymbol),
-    })
-
-    const inferences = Result.getOrThrow(
-      usableEntryBatchInferences(batch.plan, batch.batchResult, Date.parse(batch.decidedAt), JevBatchPlanVersion.V8),
-    )
-    const requestedCandidates = batch.plan.candidates.filter(
-      (candidate) =>
-        candidate.status === JevCandidatePlanStatus.Requested ||
-        candidate.reason === JevEntryExclusion.DeterministicSignal,
-    )
-
-    // Control: valid tight fresh quote passes both selectJevEntryCandidates and compileJevEntry without a trade.
-    const validSnap = withNoTradeAndQuote(tightQuote)
-    const validSelection = Result.getOrThrow(
-      selectJevEntryCandidates({ ...base.owned.verified, snapshot: validSnap }, inferences, requestedCandidates),
-    )
-    expect(validSelection.selected.map((entry) => entry.symbol)).toContain(shortSymbol)
-    expect(Result.isSuccess(compileJevEntry(admittedTarget, validSnap, validSnap))).toBe(true)
-
-    const badCases = [
-      {
-        label: 'stale quote',
-        quote: {
-          ...tightQuote,
-          eventAt: new Date(observedMs - maxAgeMs - 1).toISOString(),
-          ingestedAt: new Date(observedMs - maxAgeMs - 1).toISOString(),
-        },
-      },
-      {
-        label: 'future quote eventAt',
-        quote: {
-          ...tightQuote,
-          eventAt: new Date(observedMs + 1).toISOString(),
-          ingestedAt: new Date(observedMs + 1).toISOString(),
-        },
-      },
-      {
-        label: 'inverted quote ingestedAt < eventAt',
-        quote: {
-          ...tightQuote,
-          eventAt: new Date(observedMs - 1_000).toISOString(),
-          ingestedAt: new Date(observedMs - 1_001).toISOString(),
-        },
-      },
-      {
-        label: 'future quote ingestedAt > observedAt',
-        quote: {
-          ...tightQuote,
-          eventAt: new Date(observedMs - 1_000).toISOString(),
-          ingestedAt: new Date(observedMs + 1).toISOString(),
-        },
-      },
-    ]
-
-    for (const { label, quote } of badCases) {
-      const badSnap = withNoTradeAndQuote(quote)
-      const compiled = compileJevEntry(admittedTarget, badSnap, badSnap)
-      expect(Result.isFailure(compiled), `compileJevEntry should reject ${label}`).toBe(true)
-
-      const selected = Result.getOrThrow(
-        selectJevEntryCandidates({ ...base.owned.verified, snapshot: badSnap }, inferences, requestedCandidates),
+  test('waits for an admissible IEX cut when a producer timestamp is ahead of the Jev observation', async () => {
+    const f = makeV59Fixture()
+    const { snapshot, query, observedAt } = f
+    const load = (cut: typeof snapshot) =>
+      Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: f.observation.payload.authorityGenerationHash,
+            protocol: f.protocol,
+            portfolio: f.portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          snapshot.manifest.rangeEndAt,
+          Effect.succeed(cut),
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected observation write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          Effect.result,
+        ),
       )
-      expect(
-        selected.selected.map((entry) => entry.symbol),
-        `selectJevEntryCandidates should exclude ${label}`,
-      ).not.toContain(shortSymbol)
+
+    const future = observedAt.replace('Z', '000001Z')
+    const latestBar = snapshot.bars.findLast((bar) => bar.symbol === 'AAPL')
+    if (latestBar === undefined) throw new Error('Expected an AAPL bar')
+    for (const raw of [
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: future, ingestedAt: observedAt })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, eventAt: future, ingestedAt: observedAt })) },
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, ingestedAt: future })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, ingestedAt: future })) },
+      { bars: snapshot.bars.map((bar) => (bar === latestBar ? { ...bar, ingestedAt: future } : bar)) },
+    ]) {
+      const verified = streamingFixtureFromRaw({ ...snapshot, ...raw }, query).snapshot
+      expect(await load(verified)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', readiness: 'SNAPSHOT_STALE' },
+      })
     }
+    const onTime = streamingFixtureFromRaw(
+      {
+        ...snapshot,
+        quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: observedAt, ingestedAt: observedAt })),
+      },
+      query,
+    ).snapshot
+    expect(Result.isSuccess(await load(onTime))).toBe(true)
+    expect(await load({ ...snapshot })).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'JevContractError', observationCheck: 'SNAPSHOT' },
+    })
   })
 })
