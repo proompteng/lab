@@ -143,6 +143,7 @@ browser without entering a URL or checks for running apps again.
 - **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
 - **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
 - **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
+- **Code review** opens the GitHub review inbox. Paste a pull request link or enter `owner/repo#123`.
 - **Files** opens a reader alongside the conversation. Expand folders in **All files** or filter the
   workspace by name. Selecting a file opens it in a tab. Use the folder button to hide or reopen the tree.
   Read highlighted source, switch Markdown between source and preview, or inspect images and media.
@@ -151,6 +152,36 @@ browser without entering a URL or checks for running apps again.
 
 Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the **×** inside
 its tab. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+
+### Review a GitHub pull request
+
+Choose the **Code review** icon between **Apps** and **Settings**, use **+** in the right pane or click a GitHub pull request link in a
+message. Each pull request opens in its own tab. Links to a file, line, discussion or checks return to that
+location in the same tab. Use **… → Pin pull request** to keep a shortcut in the sidebar and inbox.
+
+- **Overview** shows the description, activity, reviewers, checks, labels and related pull requests.
+  Use the comment count to focus on discussion. Search or filter activity to find a decision or a commit.
+- **Diff** shows the changes side by side when there is room. Switch to a unified view, wrap lines or
+  open the file tree from the toolbar. Search filenames or patch text with Command+F or Ctrl+F while
+  focused in the diff. Expand gaps to read unchanged lines from the reviewed file. The checkbox marks
+  a file viewed on this device for the current base and head commits. A new revision resets those marks.
+- **Review with Codex** appends a review request with the commit ID to your chat draft. Edit it before
+  sending. Set reusable guidance under **Tengri settings → Code review** or with the gear in the inbox.
+  The review stays in chat. You decide what feedback to send to GitHub.
+
+Signed-in Tengri users can read public PRs without connecting a workspace account. Choose **Connect
+workspace GitHub** to see pull requests assigned to you or your team, your own open PRs, and private
+repositories you can access. This uses the existing GitHub CLI in a temporary workspace terminal. If needed,
+run `gh auth login` in **Terminal** with the same GitHub account you use for Tengri. Each request verifies
+that the accounts match. GitHub credentials stay in the workspace. Disconnect in the inbox or close the pane
+to end the connection.
+
+To post, use **Leave a comment**, the line comment control, **Reply** or **Submit review**. The last one
+lets eligible reviewers approve or request changes. Review decisions and new line comments check the
+head commit again before sending. If it changed, refresh and recheck the diff first. After an interrupted
+submission, check GitHub before sending again. Reactions and label actions also update GitHub.
+Unsent comments are kept in the open tab. Pins, viewed markers and instructions are saved in this
+browser for the current account and workspace.
 
 ### Develop Tengri inside Tengri
 
@@ -171,9 +202,11 @@ the same control again. Stop the development preview with Ctrl+C.
 
 To exercise real chat rendering with local sample history, start
 `bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
-Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Choose **Preview and publish**, **Build report**, **Interactive replies** or **Review a pull request** in the inner sidebar.
+The review example opens `studio/sunrise#42` with a discussion, a failed check and a two-file diff. Use it
+to check the review UI, including unsent replies, without a live repository or a GitHub CLI session.
 Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
-The special route and the three conversations exist only in this development mode. To inspect the
+The special route and these conversations exist only in this development mode. To inspect the
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.

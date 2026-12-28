@@ -347,7 +347,21 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
 })
 
 test('the scheduled refresh replaces the provisional result exactly once without changing the official ledger', async () => {
-  const { input, clocks } = fixture()
+  const { input, clocks, session } = fixture()
+  const entries: AuditSession['entries'] = session.entries.map((entry, i) => ({
+    ...entry,
+    evidenceDriftShadow: {
+      candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+      policyHash: '1'.repeat(64),
+      comparisonHash: String(i).repeat(64),
+      admitted: entry.id !== 'a',
+      rejectionKind: entry.id === 'a' ? 'SIGNAL_BAR_REVERSAL' : null,
+      rejectedSymbol: entry.id === 'a' ? entry.symbol : null,
+      observationAnchorKind: 'tight-quote-midpoint',
+      pricingAnchorKind: 'tight-quote-midpoint',
+      originatingSignalMinute: 46,
+    },
+  }))
   const scheduledFor = '2026-12-15T01:20:00.000Z'
   const due = overnightCash.reconciledAt
   let now = scheduledFor
@@ -371,7 +385,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
         scorePaperDay(
           receipts,
           {
-            input,
+            input: now === due ? { ...input, sessions: [{ ...session, entries }] } : input,
             clocks,
             daily: { intradayAccountId: '11111111-1234-4234-8123-000000000001', date, strategyProtocol },
             overnightCash: now === due ? overnightCash : null,
@@ -403,6 +417,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   })
   await handlers.runScheduled(ctx, { scheduledFor })
   const read = () => handlers.intradayResult(ctx, { session: date })
+  expect(await read()).not.toHaveProperty('evidenceDriftShadow')
   expect((await read())?.rollingClusterShadow).toMatchObject({ status: 'UNAVAILABLE', pairedDeltaMicros: null })
   now = due
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
@@ -415,6 +430,18 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect([...state.keys()].filter((k) => k.startsWith('intraday:'))).toEqual(['intraday:' + date])
   expect(await read()).toMatchObject({
     netRealizedMicros: '-260000',
+    evidenceDriftShadow: {
+      basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
+      policyHash: '1'.repeat(64),
+      evaluatedEntries: 5,
+      admittedUnfilledEntries: 3,
+      rejectedByKind: { SIGNAL_BAR_REVERSAL: 1 },
+      rejectedSymbols: ['SMH'],
+      actualGrossRealizedMicros: '0',
+      matchedCounterfactualGrossDeltaMicros: '4000000',
+      matchedCounterfactualDirectFeesSavedMicros: '30000',
+      unallocatedSessionPostedFeesMicros: '200000',
+    },
     rollingClusterShadow: {
       status: 'MEASURED',
       pairedDeltaMicros: '4030000',
