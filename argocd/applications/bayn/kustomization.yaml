@@ -54,10 +54,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:e9aec20faf324d81017715c5b1b188ef0658e52057324890e84f9a63d926b02c
+  digest: sha256:075f79bd3963c8ffa9d6c16bee9335a07bb58bea3acd0f04ec6a153755a5d923
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:ba675fae859fb6ac0cec056587d81752da4d7da15154826496c17ab2205bfeb4
+  digest: sha256:b0cae331ce2e469a37d7032a9023529fbec81e58bbcca5dbbcf8a77c49941b2d
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:2e3ac5ab556fb44ab6839bcd02f8c87221c92e69c9a851bb1a1a909d8e65ec73
+  digest: sha256:b3ba66e65d8e6b0b483c65675d95b1552873b2b5fec15e6c8d35d7e75452de7f

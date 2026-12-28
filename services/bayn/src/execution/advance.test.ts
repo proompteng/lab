@@ -9,6 +9,7 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import { withObservedStage } from '../telemetry'
 import { advanceExecutionOnce } from './advance'
+import { JevExitReason } from '../jev/exit'
 import { CycleState } from '../cycle/model'
 import { candidateObservationFixture } from '../testing/candidate-observation-fixture'
 
@@ -347,6 +348,48 @@ describe('advanceExecutionOnce', () => {
     )
     expect(holding).toMatchObject({ _tag: 'Waiting', observation })
     expect(settling.receiptHash).not.toBe(holding.receiptHash)
+  })
+
+  test('an accepted cancellation trace cannot alter the receipt or identify a different pass', async () => {
+    const observation = {
+      result: 'SUCCESS',
+      outcome: 'RECOVERED',
+      recoveryAction: 'WAITING',
+      waitReason: 'POST_MUTATION_RECONCILIATION',
+      observedAt: '2026-08-13T17:00:01.000Z',
+      protectionReleaseCycleId: 'c'.repeat(64),
+    } as const
+    const origin = {
+      strategyProtocolHash: 'd'.repeat(64),
+      entryDecisionHash: 'a'.repeat(64),
+      entryId: '1'.repeat(64),
+      brokerOrderId: 'tp',
+      parentId: 'parent',
+      symbol: 'NVDA',
+      reason: JevExitReason.MaximumHold,
+      observedAt: '2026-08-13T17:00:00.100Z',
+      requestedAt: '2026-08-13T17:00:00.150Z',
+      acceptedAt: '2026-08-13T17:00:00.250Z',
+    } as const
+    const traced = { ...observation, protectionExitOrigin: origin }
+    const original = await Effect.runPromise(advanceExecutionOnce(command, driver(observation)))
+    const recorded = await Effect.runPromise(advanceExecutionOnce(command, driver(traced)))
+    if (original.observation.result !== 'SUCCESS') throw new Error('Expected successful cancellation pass')
+    expect(recorded).toEqual({ ...original, observation: { ...original.observation, protectionExitOrigin: origin } })
+    const valid = Schema.is(RetainedAutonomousCyclePassObservationSchema)
+    expect(valid(original.observation)).toBe(true)
+    expect(valid(recorded.observation)).toBe(true)
+    const { protectionReleaseCycleId: _cycle, ...unbound } = traced
+    expect(valid(unbound)).toBe(false)
+    expect(valid({ ...traced, waitReason: 'JEV_POSITION_HELD' })).toBe(false)
+    for (const change of [
+      { reason: JevExitReason.ProtectionReleased },
+      { requestedAt: command.issuedAt },
+      { acceptedAt: origin.observedAt },
+      { acceptedAt: '2026-08-13T17:00:01.001Z' },
+      { brokerOrderId: origin.parentId },
+    ])
+      expect(valid({ ...traced, protectionExitOrigin: { ...origin, ...change } })).toBe(false)
   })
 
   test('concurrent hold marks cannot alter the execution receipt or include unseen prices', async () => {

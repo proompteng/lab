@@ -18,6 +18,9 @@ interface WorkflowJob {
     readonly matrix?: { readonly group?: readonly string[]; readonly shard?: readonly number[] }
   }
   readonly steps: readonly {
+    readonly id?: string
+    readonly 'timeout-minutes'?: number
+    readonly 'continue-on-error'?: boolean
     readonly if?: string
     readonly name?: string
     readonly uses?: string
@@ -40,19 +43,23 @@ const gate = required.steps.find((step) => step.name === 'Require every applicab
 if (gate?.run === undefined) throw new Error('Missing executable release gate')
 const command = gate.run
 
-test('Bayn integration shards bound the whole checkout and require a successful retry after failure', () => {
+test('every shallow Bayn validation checkout is bounded and requires a successful retry after failure', () => {
   const checkout = {
     uses: 'actions/checkout@v5',
     'timeout-minutes': 2,
     env: { GIT_HTTP_LOW_SPEED_LIMIT: '1024', GIT_HTTP_LOW_SPEED_TIME: '60' },
   }
-  for (const job of ['postgres-integration', 'ledger-integration']) {
-    const steps = workflow.jobs[job]?.steps
-    expect(steps?.slice(0, 2)).toEqual([
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name === 'changes' || name === 'required' || job.uses) continue
+    const steps = job.steps
+    expect(steps.slice(0, 2), name).toEqual([
       { ...checkout, id: 'checkout', 'continue-on-error': true },
       { ...checkout, name: 'Retry checkout', if: "steps.checkout.outcome != 'success'" },
     ])
-    expect(steps?.filter((step) => step.uses === checkout.uses)).toHaveLength(2)
+    expect(
+      steps.filter((step) => step.uses === checkout.uses),
+      name,
+    ).toHaveLength(2)
   }
 })
 
@@ -384,7 +391,7 @@ esac
       ])
       expect({ exit, stdout, stderr }).toEqual({ exit: 125, stdout: '', stderr: '' })
       const removed = (await readFile(join(directory, 'removed'), 'utf8')).trim().split('\n').filter(Boolean)
-      expect(removed).toEqual(expectedRemoved)
+      expect(removed).toEqual([...expectedRemoved])
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
@@ -453,15 +460,17 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
   expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3, 4])
 })
 
-test.each([
-  ['--unknown'],
-  ['--session', 'bogus'],
-  ['--session', ''],
-  ['--session', 'late', 'short'],
-  ['--session', 'first', 'open', 'veto', 'missing'],
-  ['--session', '--skip-build', 'late'],
-  ['late'],
-])('test-market-data-replay.sh rejects invalid arguments %j before invoking docker', async (...args) => {
+test.each(
+  [
+    ['--unknown'],
+    ['--session', 'bogus'],
+    ['--session', ''],
+    ['--session', 'late', 'short'],
+    ['--session', 'first', 'open', 'veto', 'missing'],
+    ['--session', '--skip-build', 'late'],
+    ['late'],
+  ].map((args) => ({ args })),
+)('test-market-data-replay.sh rejects invalid arguments %j before invoking docker', async ({ args }) => {
   const directory = await mkdtemp(join(tmpdir(), 'bayn-replay-args-'))
   try {
     const marker = join(directory, 'docker-called')
@@ -482,21 +491,22 @@ test.each([
   }
 })
 
-test.each([['bogus'], [''], ['late', 'short'], ['--build-only'], ['--skip-build', 'late'], ['--unknown']])(
-  'test-session.sh rejects invalid arguments %j',
-  async (...args) => {
-    const root = join(import.meta.dir, '../../../..')
-    const child = Bun.spawn(['bash', join(root, 'services/bayn/scripts/test-session.sh'), ...args], {
-      cwd: root,
-      env: { PATH: process.env.PATH ?? '' },
-      stdout: 'pipe',
-      stderr: 'pipe',
-    })
-    const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
-    expect(exit).toBe(2)
-    expect(stderr).toContain('Usage: test-session.sh')
-  },
-)
+test.each(
+  [['bogus'], [''], ['late', 'short'], ['--build-only'], ['--skip-build', 'late'], ['--unknown']].map((args) => ({
+    args,
+  })),
+)('test-session.sh rejects invalid arguments %j', async ({ args }) => {
+  const root = join(import.meta.dir, '../../../..')
+  const child = Bun.spawn(['bash', join(root, 'services/bayn/scripts/test-session.sh'), ...args], {
+    cwd: root,
+    env: { PATH: process.env.PATH ?? '' },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+  expect(exit).toBe(2)
+  expect(stderr).toContain('Usage: test-session.sh')
+})
 
 test('test-session.sh fixed groups partition all five scenarios without duplicates', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bayn-session-groups-'))
@@ -832,7 +842,7 @@ esac
         stderr: 'Kafka Server started\n'.repeat(expectedRemoved.length),
       })
       const removed = (await readFile(join(stateDir, 'removed'), 'utf8')).trim().split('\n').filter(Boolean)
-      expect(removed).toEqual(expectedRemoved)
+      expect(removed).toEqual([...expectedRemoved])
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
@@ -865,7 +875,7 @@ test('streaming failure suites have an isolated required job in exact-revision v
     readFileSync(join(import.meta.dir, '../../../../.github/workflows/bayn-build-push.yml'), 'utf8'),
   ) as {
     readonly jobs: { readonly validation: { readonly uses: string } }
-    readonly on: { readonly push: { readonly paths: readonly string[] } }
+    readonly on: { readonly push: { readonly paths: string[] } }
   }
   expect(publication.jobs.validation.uses).toBe('./.github/workflows/bayn-ci.yml')
   const filters = workflow.jobs.changes?.steps.find((step) => step.uses === './.github/actions/affected-inputs')?.with

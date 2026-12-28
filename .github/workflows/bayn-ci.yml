@@ -232,7 +232,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      # Git's low-speed timer cannot bound the whole checkout. Share one retry across shallow validation jobs.
+      - &checkout
+        uses: actions/checkout@v5
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        env: &git-http
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - &retry-checkout
+        name: Retry checkout
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@v5
+        timeout-minutes: 2
+        env: *git-http
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
@@ -286,7 +300,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -299,7 +314,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
@@ -338,7 +354,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           # 1.4.3 fixes callbacks outliving isolated file globals under --parallel.
@@ -381,7 +398,8 @@ jobs:
           - session-late
           - session-short
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -418,7 +436,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -466,21 +485,8 @@ jobs:
     env:
       BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
     steps:
-      # A trickling fetch can avoid Git's low-speed timer. Bound the entire action and retry it once.
-      - uses: actions/checkout@v5
-        id: checkout
-        timeout-minutes: 2
-        continue-on-error: true
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
-          GIT_HTTP_LOW_SPEED_TIME: '60'
-      - name: Retry checkout
-        if: steps.checkout.outcome != 'success'
-        uses: actions/checkout@v5
-        timeout-minutes: 2
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
-          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -525,7 +531,8 @@ jobs:
     env:
       BAYN_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -606,21 +613,8 @@ jobs:
     env:
       BAYN_LEDGER_CONTAINER_PREFIX: bayn-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:
-      # A trickling fetch can avoid Git's low-speed timer. Bound the entire action and retry it once.
-      - uses: actions/checkout@v5
-        id: checkout
-        timeout-minutes: 2
-        continue-on-error: true
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
-          GIT_HTTP_LOW_SPEED_TIME: '60'
-      - name: Retry checkout
-        if: steps.checkout.outcome != 'success'
-        uses: actions/checkout@v5
-        timeout-minutes: 2
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
-          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - *checkout
+      - *retry-checkout
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -790,7 +784,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+      - *retry-checkout
       - name: Set up Docker with platform manifest evidence
         uses: docker/setup-docker-action@v5
         with:
