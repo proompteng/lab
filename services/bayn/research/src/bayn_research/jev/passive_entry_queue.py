@@ -57,6 +57,7 @@ from bayn_research.jev.compound_stack_w2 import (
     precompute_causal_breadth,
     precompute_flow_exhaustion,
     resolve_session_close_minutes,
+    validate_session_close_minutes,
 )
 from bayn_research.jev.hft_ofi_microstructure import (
     EXPECTED_COMPOUND_MANIFEST_SHA256,
@@ -1142,6 +1143,13 @@ def evaluate_adverse_selection_cohort(
     q_dis_wait = 0
     nf = nu = incomplete = 0
 
+    for session_date, p, _ev_ms in items:
+        if p.session_date != session_date:
+            raise ValueError(
+                f"Proposal {p.proposal_id!r} has session_date={p.session_date!r} inside bucket {session_date!r}"
+            )
+    resolved_close_minutes = validate_session_close_minutes([sd for sd, _, _ in items], close_minutes)
+
     for session_date, p, ev_ms in items:
         arr_ms = compute_arrival_bucket_ms(ev_ms, latency_ms=cfg.latency_ms, bucket_ms=cfg.bucket_ms)
         q_d = quotes_by_sym_date.get((p.symbol, session_date), {})
@@ -1166,7 +1174,7 @@ def evaluate_adverse_selection_cohort(
             vwap_px = touch_px
 
         bars = rth_bars.get((p.symbol, session_date))
-        sess_close = close_minutes.get(session_date, 390)
+        sess_close = resolved_close_minutes[session_date]
         arr_close_ms = arr_ms + cfg.bucket_ms
         can_wait_quote = cfg.wait_for_tight_quote and cfg.mode in ("IOC_MULTISLICE_3B", "IOC_MULTISLICE_12B")
         enforce_target_guard = cfg.reject_entry_past_target or can_wait_quote
@@ -1423,6 +1431,20 @@ def replay_passive_queue_portfolio(
     eff_max_drift = max_entry_drift_bps if max_entry_drift_bps is not None else cfg.max_entry_drift_bps
     if eff_max_drift is not None and (not math.isfinite(eff_max_drift) or eff_max_drift < 0.0):
         raise ValueError("max_entry_drift_bps must be a finite non-negative number when set")
+    seen_dates: set[str] = set()
+    prev_date: str | None = None
+    for d in dates:
+        if d in seen_dates:
+            raise ValueError(f"dates contains duplicate session date {d!r}")
+        if prev_date is not None and d < prev_date:
+            raise ValueError(f"dates must be in chronological order ({prev_date!r} precedes {d!r})")
+        seen_dates.add(d)
+        prev_date = d
+    resolved_close_minutes = validate_session_close_minutes(dates, close_minutes)
+    for d in dates:
+        for _ev_ms, p, _mult in admitted_by_date.get(d, ()):
+            if p.session_date != d:
+                raise ValueError(f"Proposal {p.proposal_id!r} has session_date={p.session_date!r} inside bucket {d!r}")
     resolved_request_counts = _resolve_request_counts_by_date(dates, request_counts_by_date, env.request_cost_usd)
     max_gross, max_net, max_sym, max_open_risk_bps, risk_budget_bps, bp_mult = env.limits()
     eq0 = env.starting_equity_usd
@@ -1458,7 +1480,7 @@ def replay_passive_queue_portfolio(
             daily_pnls.append(-req_cost)
             continue
 
-        sess_close = close_minutes.get(d, 390)
+        sess_close = resolved_close_minutes[d]
         open_ms = _session_open_epoch_ms(d)
         realized = 0.0
         realized_losses = 0.0
@@ -2516,6 +2538,10 @@ def evaluate_undisplaced_matched_comparison(
             PassiveEntryConfig(mode="PASSIVE_JOIN_FIFO", wait_secs=60, exit_slip_bps=exit_slip_bps),
         ),
     ]
+    for d, p, _ev_ms in items:
+        if p.session_date != d:
+            raise ValueError(f"Proposal {p.proposal_id!r} has session_date={p.session_date!r} inside bucket {d!r}")
+    resolved_close_minutes = validate_session_close_minutes([d for d, _, _ in items], close_minutes)
     rows: list[dict[str, Any]] = []
     for lbl, cfg in specs:
         pnls: list[float] = []
@@ -2548,7 +2574,7 @@ def evaluate_undisplaced_matched_comparison(
                         fill.last_fill_ms,
                         rth_bars.get((p.symbol, d)),
                         d,
-                        close_minutes.get(d, 390),
+                        resolved_close_minutes[d],
                         eff_env,
                         exit_slip_bps,
                         None,
