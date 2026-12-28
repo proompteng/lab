@@ -3,7 +3,7 @@
 import { appendFileSync } from 'node:fs'
 
 import { repoRoot } from '../shared/cli'
-import { createOciIndex } from '../shared/oci'
+import { createOciIndexAsync } from '../shared/oci'
 
 const members = [
   { name: 'bayn', buildResult: 'BAYN_BUILD_RESULT', output: 'bayn_digest' },
@@ -26,6 +26,13 @@ const readCommand = (command: string, args: string[]): string => {
   return result.stdout.toString().trim()
 }
 
+const readCommandAsync = async (command: string, args: string[]): Promise<string> => {
+  const proc = Bun.spawn([command, ...args], { cwd: repoRoot, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+  const [exitCode, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()])
+  if (exitCode !== 0) throw new Error(`${command} ${args.join(' ')} failed with exit ${exitCode}`)
+  return stdout.trim()
+}
+
 const object = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an OCI object')
   return value as Record<string, unknown>
@@ -36,7 +43,7 @@ const digest = (value: string | undefined, reference: string): string => {
   return value
 }
 
-const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDigests => {
+const prepareBaynImageCohort = async (environment: NodeJS.ProcessEnv): Promise<BaynCohortDigests> => {
   if (
     environment.GITHUB_REPOSITORY !== 'proompteng/lab' ||
     environment.GITHUB_REF !== 'refs/heads/main' ||
@@ -57,78 +64,84 @@ const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDiges
   if (!timestamp) throw new Error('Bayn image cohort requires the source commit timestamp')
   const tag = `sha-${source}`
 
-  // Complete all six checks before creating even an undiscoverable preparation index.
-  const prepared = members.map((member) => {
-    const image = `${registry}/${member.name}`
-    const platforms = architectures.map((architecture) => {
-      const platformTag = `${image}:${tag}-${architecture}`
-      const platformDigest = digest(readCommand('crane', ['digest', platformTag]), platformTag)
-      const reference = `${image}@${platformDigest}`
-      const parsed: unknown = JSON.parse(readCommand('crane', ['config', reference]))
-      const config = object(parsed)
-      const labels = object(object(config.config).Labels)
-      if (config.os !== 'linux' || config.architecture !== architecture)
-        throw new Error(`Unexpected platform for ${reference}`)
-      if (
-        labels['org.opencontainers.image.revision'] !== source ||
-        labels['org.opencontainers.image.created'] !== timestamp
-      ) {
-        throw new Error(`Platform image does not match the source commit metadata: ${reference}`)
-      }
-      return { platform: `linux/${architecture}`, architecture, digest: platformDigest, reference }
-    })
-    return { member, image, platforms }
-  })
-
-  const outputs = new Map<string, string>()
-  for (const { member, image, platforms } of prepared) {
-    const result = createOciIndex({
-      image,
-      tag,
-      archTags: platforms.map((platform) => ({ platform: platform.platform, tag: platform.reference })),
-      annotations: {
-        'org.opencontainers.image.source': publisher,
-        'org.opencontainers.image.revision': source,
-        'ai.proompteng.github-actions-run-id': runId,
-        'ai.proompteng.github-actions-build-conclusion': 'success',
-      },
-      latest: false,
-      kargoTag: `kargo-sha-${source}-run-${runId}`,
-      deferKargoTag: true,
-    })
-    const indexDigest = digest(result.digest, image)
-    const reference = `${image}@${indexDigest}`
-    // Re-read by digest: a mutable preparation tag cannot substitute another child set between checks.
-    const manifest = object(JSON.parse(readCommand('crane', ['manifest', reference])))
-    const descriptors = manifest.manifests
-    if (!Array.isArray(descriptors) || descriptors.length !== platforms.length)
-      throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
-    // Do not use the general platform inspector here: it intentionally omits untyped descriptors.
-    const observed = descriptors.map((entry) => {
-      const descriptor = object(entry)
-      const platform = object(descriptor.platform)
-      return {
-        digest: descriptor.digest,
-        os: platform.os,
-        architecture: platform.architecture,
-        variant: platform.variant,
-      }
-    })
-    if (
-      platforms.some(
-        (expected) =>
-          observed.filter(
-            (actual) =>
-              actual.os === 'linux' &&
-              actual.architecture === expected.architecture &&
-              (actual.variant === undefined || actual.variant === '') &&
-              actual.digest === expected.digest,
-          ).length !== 1,
+  // Complete all six checks concurrently before creating even an undiscoverable preparation index.
+  const prepared = await Promise.all(
+    members.map(async (member) => {
+      const image = `${registry}/${member.name}`
+      const platforms = await Promise.all(
+        architectures.map(async (architecture) => {
+          const platformTag = `${image}:${tag}-${architecture}`
+          const platformDigest = digest(await readCommandAsync('crane', ['digest', platformTag]), platformTag)
+          const reference = `${image}@${platformDigest}`
+          const parsed: unknown = JSON.parse(await readCommandAsync('crane', ['config', reference]))
+          const config = object(parsed)
+          const labels = object(object(config.config).Labels)
+          if (config.os !== 'linux' || config.architecture !== architecture)
+            throw new Error(`Unexpected platform for ${reference}`)
+          if (
+            labels['org.opencontainers.image.revision'] !== source ||
+            labels['org.opencontainers.image.created'] !== timestamp
+          ) {
+            throw new Error(`Platform image does not match the source commit metadata: ${reference}`)
+          }
+          return { platform: `linux/${architecture}`, architecture, digest: platformDigest, reference }
+        }),
       )
-    )
-      throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
-    outputs.set(member.output, indexDigest)
-  }
+      return { member, image, platforms }
+    }),
+  )
+
+  const entries = await Promise.all(
+    prepared.map(async ({ member, image, platforms }) => {
+      const result = await createOciIndexAsync({
+        image,
+        tag,
+        archTags: platforms.map((platform) => ({ platform: platform.platform, tag: platform.reference })),
+        annotations: {
+          'org.opencontainers.image.source': publisher,
+          'org.opencontainers.image.revision': source,
+          'ai.proompteng.github-actions-run-id': runId,
+          'ai.proompteng.github-actions-build-conclusion': 'success',
+        },
+        latest: false,
+        kargoTag: `kargo-sha-${source}-run-${runId}`,
+        deferKargoTag: true,
+      })
+      const indexDigest = digest(result.digest, image)
+      const reference = `${image}@${indexDigest}`
+      // Re-read by digest: a mutable preparation tag cannot substitute another child set between checks.
+      const manifest = object(JSON.parse(await readCommandAsync('crane', ['manifest', reference])))
+      const descriptors = manifest.manifests
+      if (!Array.isArray(descriptors) || descriptors.length !== platforms.length)
+        throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
+      // Do not use the general platform inspector here: it intentionally omits untyped descriptors.
+      const observed = descriptors.map((entry) => {
+        const descriptor = object(entry)
+        const platform = object(descriptor.platform)
+        return {
+          digest: descriptor.digest,
+          os: platform.os,
+          architecture: platform.architecture,
+          variant: platform.variant,
+        }
+      })
+      if (
+        platforms.some(
+          (expected) =>
+            observed.filter(
+              (actual) =>
+                actual.os === 'linux' &&
+                actual.architecture === expected.architecture &&
+                (actual.variant === undefined || actual.variant === '') &&
+                actual.digest === expected.digest,
+            ).length !== 1,
+        )
+      )
+        throw new Error(`Prepared index does not contain the verified platform digests: ${reference}`)
+      return [member.output, indexDigest] as const
+    }),
+  )
+  const outputs = new Map<string, string>(entries)
   return {
     bayn_digest: digest(outputs.get('bayn_digest'), 'bayn'),
     research_digest: digest(outputs.get('research_digest'), 'bayn-research'),
@@ -136,10 +149,10 @@ const prepareBaynImageCohort = (environment: NodeJS.ProcessEnv): BaynCohortDiges
   }
 }
 
-export const writeBaynImageCohortOutputs = (environment: NodeJS.ProcessEnv) => {
+export const writeBaynImageCohortOutputs = async (environment: NodeJS.ProcessEnv): Promise<void> => {
   const output = environment.GITHUB_OUTPUT
   if (!output) throw new Error('Bayn image cohort preparation requires GITHUB_OUTPUT')
-  const digests = prepareBaynImageCohort(environment)
+  const digests = await prepareBaynImageCohort(environment)
   // Never expose a partial set to the verification/artifact/discovery steps.
   appendFileSync(
     output,
@@ -149,4 +162,4 @@ export const writeBaynImageCohortOutputs = (environment: NodeJS.ProcessEnv) => {
   )
 }
 
-if (import.meta.main) writeBaynImageCohortOutputs(process.env)
+if (import.meta.main) await writeBaynImageCohortOutputs(process.env)

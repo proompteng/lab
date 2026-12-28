@@ -40,8 +40,8 @@ const renderBaynBuildScript = (
   },
 ): string => {
   const bundled = research
-    ? 'src/restate/restate-research-server.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts src/verify-build-contract.ts'
-    : 'src/index.ts src/restate/restate-execution-server.ts src/restate/restate-execution-activate.ts src/market-data/streaming/market-projection-worker.ts src/decision-construction-worker.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts src/verify-build-contract.ts'
+    ? 'src/restate/restate-research-server.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts'
+    : 'src/index.ts src/restate/restate-execution-server.ts src/restate/restate-execution-activate.ts src/market-data/streaming/market-projection-worker.ts src/decision-construction-worker.ts src/forward-performance-command.ts src/forward-performance-verification-worker.ts'
   const helpCommands = research
     ? 'backtest-command research-command system-assessment-command jev-evaluation-command frozen-control-command control-study-command bayn-daily-scorecard'
     : 'backtest-command control-opening-command valkey-command'
@@ -134,9 +134,21 @@ if [[ "$*" == *"run test:production-runtime"* ]]; then
 fi
 if [[ "$*" == *" build "* ]]; then
   [[ "\${BAYN_FAIL_STEP:-}" != bun-build ]] || { echo "synthetic bun-build failure" >&2; exit 14; }
-  mkdir -p services/bayn/dist
-  for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server restate-daily-sleeves-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard verify-build-contract; do
-    printf '// %s %s %s %s %s %s\\n' '${revision}' '${constants.strategyName}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' '${constants.strategyProtocolHash}' '${constants.executionRiskPolicyHash}' > "services/bayn/dist/\${name}.js"
+  mkdir -p services/bayn/dist/chunks
+  if [[ "$*" == *"src/verify-build-contract.ts"* ]]; then
+    printf '// %s %s %s %s %s %s\\n' '${revision}' '${constants.strategyName}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' '${constants.strategyProtocolHash}' '${constants.executionRiskPolicyHash}' > services/bayn/dist/verify-build-contract.js
+    exit 0
+  fi
+  printf '// shared chunk %s %s %s\\n' '${revision}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' > services/bayn/dist/chunks/shared-abc123.js
+  if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-missing-hash" ]]; then
+    printf '// shared chunk without expected hashes\\n' > services/bayn/dist/chunks/shared-abc123.js
+  fi
+  for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server restate-daily-sleeves-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard; do
+    if [[ "\${BAYN_FAIL_STEP:-}" == "chunk-missing-file" && "$name" == "index" ]]; then
+      printf 'import "./chunks/missing-deadbeef.js";\\n' > "services/bayn/dist/\${name}.js"
+    else
+      printf 'import "./chunks/shared-abc123.js";\\n' > "services/bayn/dist/\${name}.js"
+    fi
   done
   exit 0
 fi
@@ -192,6 +204,9 @@ if [[ "$2" == "--help" ]]; then
   fi
   exit 0
 fi
+if [[ "$1" == "-e" ]]; then
+  exec '${process.execPath}' "$@"
+fi
 echo "unexpected node args: $*" >&2
 exit 2
 `,
@@ -236,6 +251,13 @@ test.each([false, true])(
     expect(result.calls.some((call) => call.includes('run tsc:all'))).toBe(true)
     expect(result.calls.some((call) => call.includes('run tsc:production'))).toBe(true)
     expect(result.calls.some((call) => call.includes('run test:production-runtime'))).toBe(true)
+    expect(result.calls.some((call) => call.includes('--splitting') && call.includes('chunks/[name]-[hash].js'))).toBe(
+      true,
+    )
+    expect(result.calls.some((call) => call.includes('src/verify-build-contract.ts'))).toBe(true)
+    expect(
+      result.calls.some((call) => call.includes('src/verify-build-contract.ts') && !call.includes('--splitting')),
+    ).toBe(true)
     expect(result.calls.some((call) => call.includes('record-jev-compiler-dependencies.ts'))).toBe(true)
     expect(result.calls.some((call) => call.includes('verify-build-contract.js'))).toBe(true)
     expect(result.calls.some((call) => call.includes('compile-frozen-control.ts'))).toBe(research)
@@ -323,4 +345,33 @@ test('bayn-runtime-root.nix filters non-shipped research and colab paths while k
   // Verify the pinned jaggedness.json asset exists at its expected location in the repo.
   expect(readFileSync(join(root, researchAsset), 'utf8').length).toBeGreaterThan(0)
   expect(dirname(researchAsset)).toBe('services/bayn/research/src/bayn_research/jev')
+})
+
+test('bayn.nix split chunk closure verifier fails closed on missing chunks or missing hashes', () => {
+  const missingChunk = makeFixture(false).execute('chunk-missing-file')
+  expect(missingChunk.code).not.toBe(0)
+  expect(missingChunk.stderr + missingChunk.stdout).toContain('Missing imported bundle chunk')
+
+  const missingHash = makeFixture(false).execute('chunk-missing-hash')
+  expect(missingHash.code).not.toBe(0)
+  expect(missingHash.stderr + missingHash.stdout).toContain('missing expected string')
+})
+
+test('bayn.nix separates immutable bayn-runtime-deps from per-commit bayn-runtime-root', () => {
+  expect(baynNix).toContain('separateRuntimeDeps = true;')
+  expect(baynNix).toContain('maxLayers = 26;')
+  expect(baynNix).not.toContain('scripts/copy-runtime-dependencies.mjs')
+  expect(baynNix).toContain('cp -R "$TMPDIR/work/services/bayn/dist/chunks" "$out/app/services/bayn/dist/chunks"')
+  expect(runtimeRootNix).toContain('separateRuntimeDeps ? false,')
+  expect(runtimeRootNix).toContain('pname = "bayn-runtime-deps";')
+  expect(runtimeRootNix).toContain('path = repoRoot + "/services/bayn/scripts/copy-runtime-dependencies.mjs";')
+  expect(runtimeRootNix).toContain('chmod -R u+w "$out/app/services/bayn/node_modules"')
+  expect(runtimeRootNix).toContain(
+    'ln -s ${runtimeDeps}/app/services/bayn/node_modules "$out/app/services/bayn/node_modules"',
+  )
+  expect(runtimeRootNix).toContain('${lib.optionalString separateRuntimeDeps')
+  // runtimeDeps must never reference runtimeSource so source-only edits reuse the cached layer.
+  const runtimeDepsBlock = runtimeRootNix.match(/runtimeDeps = pkgs\.stdenvNoCC\.mkDerivation \{[\s\S]*?\n  \};/)?.[0]
+  expect(runtimeDepsBlock).toBeDefined()
+  expect(runtimeDepsBlock).not.toContain('runtimeSource')
 })

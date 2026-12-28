@@ -30,9 +30,17 @@ type Registry = {
   pinnedDescriptorMutation?: { image: string; kind: 'extra' | 'missing' | 'duplicate' }
 }
 
-const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<string, string> = {}) => {
+const run = async (
+  mutate: (registry: Registry) => void = () => {},
+  overrides: Record<string, string> = {},
+  options: { delayMs?: number } = {},
+) => {
   const directory = mkdtempSync(join(tmpdir(), 'bayn-cohort-preparation-'))
   const commands: string[][] = []
+  let activePreflights = 0
+  let maxConcurrentPreflights = 0
+  let activeIndexCreates = 0
+  let maxConcurrentIndexCreates = 0
   const registry: Registry = { tags: {}, configs: {}, indexDigests: {}, indexes: {}, checkout: source }
   for (const [member, name] of names.entries()) {
     registry.indexDigests[image(name)] = indexDigest(member)
@@ -49,7 +57,7 @@ const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<
     stderr: Buffer.alloc(0),
   })
   let unexpected: string[] | undefined
-  const spawn = ((command: string[]) => {
+  const handleCommand = (command: string[]) => {
     commands.push(command)
     const [tool, action, reference] = command
     if (tool === 'git' && action === 'rev-parse') return response(registry.checkout)
@@ -103,20 +111,64 @@ const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<
     }
     unexpected = command
     return response(undefined)
-  }) as typeof Bun.spawnSync
+  }
+
+  const spawnSync = ((command: string[]) => handleCommand(command)) as typeof Bun.spawnSync
+  const spawnAsyncImpl = async (command: string[]) => {
+    const isPreflight = command[0] === 'crane' && command[1] === 'digest'
+    const isIndexCreate = command[0] === 'regctl' && command[1] === 'index' && command[2] === 'create'
+    if (isPreflight) {
+      activePreflights += 1
+      maxConcurrentPreflights = Math.max(maxConcurrentPreflights, activePreflights)
+    }
+    if (isIndexCreate) {
+      activeIndexCreates += 1
+      maxConcurrentIndexCreates = Math.max(maxConcurrentIndexCreates, activeIndexCreates)
+    }
+    if (options.delayMs) await new Promise((resolve) => setTimeout(resolve, options.delayMs))
+    try {
+      const result = handleCommand(command)
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString().trim(),
+        stderr: result.stderr.toString().trim(),
+      }
+    } finally {
+      if (isPreflight) activePreflights -= 1
+      if (isIndexCreate) activeIndexCreates -= 1
+    }
+  }
+  const spawnAsync = ((command: string[]) => {
+    const promise = spawnAsyncImpl(command)
+    const streamFor = (pick: (r: { stdout: string; stderr: string }) => string) =>
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const text = pick(await promise)
+          if (text.length > 0) controller.enqueue(new TextEncoder().encode(text))
+          controller.close()
+        },
+      })
+    return {
+      exited: promise.then((r) => r.exitCode),
+      stdout: streamFor((r) => r.stdout),
+      stderr: streamFor((r) => r.stderr),
+    }
+  }) as unknown as typeof Bun.spawn
 
   // Keep the real index helper and output file. Fake only the external command boundary.
-  const spawnMock = spyOn(Bun, 'spawnSync').mockImplementation(spawn)
+  const spawnSyncMock = spyOn(Bun, 'spawnSync').mockImplementation(spawnSync)
+  const spawnMock = spyOn(Bun, 'spawn').mockImplementation(spawnAsync)
   const which = spyOn(Bun, 'which').mockImplementation((tool) =>
     tool === 'crane' || tool === 'regctl' ? `/fixture/${tool}` : null,
   )
-  oci.setSpawnSync(spawn)
+  oci.setSpawnSync(spawnSync)
+  oci.setSpawnAsync(spawnAsyncImpl)
   try {
     const output = join(directory, 'outputs')
     writeFileSync(output, 'existing_output=retained\n')
     let stderr = ''
     try {
-      writeBaynImageCohortOutputs({
+      await writeBaynImageCohortOutputs({
         GITHUB_REPOSITORY: 'proompteng/lab',
         GITHUB_REF: 'refs/heads/main',
         GITHUB_EVENT_NAME: 'push',
@@ -133,11 +185,20 @@ const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<
       stderr = error.message
     }
     if (unexpected) throw new Error(`Unexpected fixture command: ${unexpected.join(' ')}`)
-    return { exitCode: stderr ? 1 : 0, stderr, commands, output: readFileSync(output, 'utf8') }
+    return {
+      exitCode: stderr ? 1 : 0,
+      stderr,
+      commands,
+      output: readFileSync(output, 'utf8'),
+      maxConcurrentPreflights,
+      maxConcurrentIndexCreates,
+    }
   } finally {
+    spawnSyncMock.mockRestore()
     spawnMock.mockRestore()
     which.mockRestore()
     oci.setSpawnSync()
+    oci.setSpawnAsync()
     rmSync(directory, { recursive: true, force: true })
   }
 }
@@ -152,9 +213,11 @@ test('the CLI refuses to prepare a cohort without GITHUB_OUTPUT', () => {
 
 test.each(['push', 'workflow_dispatch'])(
   'preflights all six images and emits the three deferred indexes for %s',
-  (event) => {
-    const result = run(undefined, { GITHUB_EVENT_NAME: event })
+  async (event) => {
+    const result = await run(undefined, { GITHUB_EVENT_NAME: event }, { delayMs: 15 })
     expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.maxConcurrentPreflights).toBe(6)
+    expect(result.maxConcurrentIndexCreates).toBe(3)
     expect(result.output).toBe(
       `existing_output=retained\nbayn_digest=${indexDigest(0)}\nresearch_digest=${indexDigest(1)}\nbroker_feed_digest=${indexDigest(2)}\n`,
     )
@@ -167,7 +230,7 @@ test.each(['push', 'workflow_dispatch'])(
     const writes = result.commands.filter(([command]) => command === 'regctl')
     expect(writes).toHaveLength(3)
     for (const [member, name] of names.entries()) {
-      expect(writes[member]).toEqual([
+      expect(writes).toContainEqual([
         'regctl',
         'index',
         'create',
@@ -207,8 +270,8 @@ test.each(['push', 'workflow_dispatch'])(
 const rejectedBuilds = ['BAYN_BUILD_RESULT', 'RESEARCH_BUILD_RESULT', 'BROKER_FEED_BUILD_RESULT'].flatMap((key) =>
   ['failure', 'cancelled', 'skipped', ''].map((result) => [key, result] as const),
 )
-test.each(rejectedBuilds)('rejects terminal build proof %s=%s before any registry access', (key, value) => {
-  const result = run(undefined, { [key]: value })
+test.each(rejectedBuilds)('rejects terminal build proof %s=%s before any registry access', async (key, value) => {
+  const result = await run(undefined, { [key]: value })
   expect(result.exitCode).not.toBe(0)
   expect(result.commands).toEqual([])
   expect(result.output).toBe('existing_output=retained\n')
@@ -222,15 +285,15 @@ test.each([
   ['GITHUB_SHA', '1234'],
   ['GITHUB_RUN_ID', '0'],
   ['GITHUB_RUN_ID', ''],
-] as const)('rejects publication identity %s=%s', (key, value) => {
-  const result = run(undefined, { [key]: value })
+] as const)('rejects publication identity %s=%s', async (key, value) => {
+  const result = await run(undefined, { [key]: value })
   expect(result.exitCode).not.toBe(0)
   expect(result.commands).toEqual([])
   expect(result.output).toBe('existing_output=retained\n')
 })
 
-test('rejects a checkout different from the admitted source', () => {
-  const result = run((state) => {
+test('rejects a checkout different from the admitted source', async () => {
+  const result = await run((state) => {
     state.checkout = '2'.repeat(40)
   })
   expect(result.exitCode).not.toBe(0)
@@ -255,8 +318,8 @@ const invalidPlatforms = names.flatMap((name, member) =>
 )
 test.each(invalidPlatforms)(
   'rejects $name/$architecture $problem before preparing any index',
-  ({ name, member, architecture, arch, problem }) => {
-    const result = run((state) => {
+  async ({ name, member, architecture, arch, problem }) => {
+    const result = await run((state) => {
       const tag = `${image(name)}:sha-${source}-${architecture}`
       const reference = `${image(name)}@${childDigest(member, arch)}`
       switch (problem) {
@@ -295,8 +358,8 @@ test.each(invalidPlatforms)(
   },
 )
 
-test.each([...names])('index write failure for %s emits no partial outputs or discoverable tag', (name) => {
-  const result = run((state) => {
+test.each([...names])('index write failure for %s emits no partial outputs or discoverable tag', async (name) => {
+  const result = await run((state) => {
     state.failIndex = image(name)
   })
   expect(result.exitCode).not.toBe(0)
@@ -304,18 +367,21 @@ test.each([...names])('index write failure for %s emits no partial outputs or di
   expect(result.commands.every((command) => !command.includes('tag') && !command.includes('copy'))).toBe(true)
 })
 
-test.each([...names])('binds %s child proof to the immutable returned index instead of its mutable tag', (name) => {
-  const result = run((state) => {
-    state.corruptPinnedIndex = image(name)
-  })
-  expect(result.exitCode).not.toBe(0)
-  expect(result.stderr).toContain('Prepared index does not contain the verified platform digests')
-  expect(result.output).toBe('existing_output=retained\n')
-  expect(result.commands.every((command) => !command.includes('tag') && !command.includes('copy'))).toBe(true)
-})
+test.each([...names])(
+  'binds %s child proof to the immutable returned index instead of its mutable tag',
+  async (name) => {
+    const result = await run((state) => {
+      state.corruptPinnedIndex = image(name)
+    })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain('Prepared index does not contain the verified platform digests')
+    expect(result.output).toBe('existing_output=retained\n')
+    expect(result.commands.every((command) => !command.includes('tag') && !command.includes('copy'))).toBe(true)
+  },
+)
 
-test('rejects an invalid returned index digest without emitting cohort outputs', () => {
-  const result = run((state) => {
+test('rejects an invalid returned index digest without emitting cohort outputs', async () => {
+  const result = await run((state) => {
     state.indexDigests[image('bayn-broker-feed')] = 'sha256:invalid'
   })
   expect(result.exitCode).not.toBe(0)
@@ -325,8 +391,8 @@ test('rejects an invalid returned index digest without emitting cohort outputs',
 
 test.each(names.flatMap((name) => (['extra', 'missing', 'duplicate'] as const).map((kind) => ({ name, kind }))))(
   'rejects a $kind descriptor in the complete immutable $name index',
-  ({ name, kind }) => {
-    const result = run((state) => {
+  async ({ name, kind }) => {
+    const result = await run((state) => {
       state.pinnedDescriptorMutation = { image: image(name), kind }
     })
     expect(result.exitCode).not.toBe(0)

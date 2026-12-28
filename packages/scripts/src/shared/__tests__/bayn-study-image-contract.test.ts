@@ -212,3 +212,80 @@ test('the equity-screen wrapper invokes image Node and preserves pinned input ar
   expect(result.code).toBe(0)
   expect(result.stdout.trim().split('\n')).toEqual([`${path}/app/services/bayn/dist/equity-edge-screen.js`, ...args])
 })
+
+const makeSplitTradingArchive = (options: {
+  chunkBody?: string
+  includeChunk?: boolean
+  extraUnrelatedLayer?: boolean
+}) => {
+  const path = scratch()
+  const fs = join(path, 'rootfs')
+  const tarRoot = join(path, 'archive')
+  mkdirSync(tarRoot)
+  put(fs, 'bin/node', '#!/bin/sh\nexit 0\n', true)
+  const chunkContent =
+    options.chunkBody ??
+    'this.#connectController?.abort()\nthis.#connectWithSignal(retries, controller.signal)\nAbortSignal.any([withDefaults.signal, signal])\n'
+  if (options.includeChunk !== false) {
+    put(fs, 'app/services/bayn/dist/chunks/redis-abc123.js', chunkContent)
+  }
+  const commands = [
+    'index',
+    'restate-execution-server',
+    'restate-execution-activate',
+    'market-projection-worker',
+    'decision-construction-worker',
+    'forward-performance-command',
+    'forward-performance-verification-worker',
+    'control-opening-command',
+    'inference-cost-command',
+    'streaming-diagnostics-command',
+    'glitchtip-smoke-command',
+    'jev-rehearsal-command',
+    'valkey-command',
+    'backtest-command',
+  ]
+  for (const command of commands) {
+    put(
+      fs,
+      `app/services/bayn/dist/${command}.js`,
+      ['index', 'restate-execution-server', 'valkey-command'].includes(command)
+        ? 'import "./chunks/redis-abc123.js";\n'
+        : 'export const ok = true;\n',
+    )
+  }
+  for (const wrapper of ['inference-cost', 'forward-performance', 'control-opening']) {
+    put(fs, `bin/bayn-${wrapper}`, '#!/bin/sh\nexit 0\n', true)
+  }
+  put(fs, 'app/services/bayn/dist/jev-compiler-dependencies.json', '{}')
+  expect(run(['tar', '-cf', join(tarRoot, 'layer-app.tar'), '-C', fs, '.']).code).toBe(0)
+  const layers = ['layer-app.tar']
+  if (options.extraUnrelatedLayer) {
+    const unrelated = join(path, 'unrelated')
+    put(unrelated, 'nix/store/00000000000000000000000000000000-python-3.12/lib/marker.bin', 'x'.repeat(1024 * 64))
+    expect(run(['tar', '-cf', join(tarRoot, 'layer-unrelated.tar'), '-C', unrelated, '.']).code).toBe(0)
+    layers.unshift('layer-unrelated.tar')
+  }
+  put(tarRoot, 'manifest.json', JSON.stringify([{ Layers: layers }]))
+  const result = join(path, 'image.tar')
+  expect(run(['tar', '-cf', result, '-C', tarRoot, '.']).code).toBe(0)
+  return run(['bash', join(root, 'nix/verify-bayn-image-command.sh'), result, 'trading'], {
+    BAYN_VERIFY_ALLOW_NON_NIX_ARCHIVE: 'true',
+  })
+}
+
+test('trading verifier accepts split chunks containing Redis cancellation and skips unrelated layers', () => {
+  const result = makeSplitTradingArchive({ extraUnrelatedLayer: true })
+  expect(result.code, result.stderr).toBe(0)
+  expect(result.stdout).toContain('verified in archive')
+})
+
+test('trading verifier rejects a split bundle with a missing chunk or missing Redis cancellation', () => {
+  const missingChunk = makeSplitTradingArchive({ includeChunk: false })
+  expect(missingChunk.code).not.toBe(0)
+  expect(missingChunk.stderr).toContain('redis-abc123.js')
+
+  const missingNeedle = makeSplitTradingArchive({ chunkBody: 'export const broken = true;\n' })
+  expect(missingNeedle.code).not.toBe(0)
+  expect(missingNeedle.stderr).toContain('missing native Redis connection cancellation')
+})
