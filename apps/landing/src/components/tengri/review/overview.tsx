@@ -245,7 +245,7 @@ function ActivityEntry({ item, expand }: { item: Entry; expand: boolean }) {
 
 const filterNames = ['All activity', 'Comments', 'Reviews', 'Commits'] as const
 type Filter = (typeof filterNames)[number]
-function ActivityList({ commentsOnly }: { commentsOnly: boolean }) {
+function ActivityList({ commentsOnly, reviewId }: { commentsOnly: boolean; reviewId?: number }) {
   const { overview, submit } = useReview()
   const entries = useMemo(() => timeline(overview), [overview])
   const [filter, setFilter] = useState<Filter>('All activity')
@@ -323,8 +323,21 @@ function ActivityList({ commentsOnly }: { commentsOnly: boolean }) {
       <CommentBox placeholder="Leave a comment" send={(body) => submit({ kind: 'comment', body })} />
       <div className={s.timeline}>
         {filtered.map((item) => (
-          <div key={item.key} data-comment={item.event?.id}>
-            <ActivityEntry item={item} expand={!!q || commentsOnly || filter === 'Comments'} />
+          <div
+            key={item.key}
+            data-comment={item.kind === 'comment' ? item.event?.id : undefined}
+            data-review={item.kind === 'review' ? item.event?.id : undefined}
+            data-thread-review={item.thread?.note.pull_request_review_id}
+          >
+            <ActivityEntry
+              item={item}
+              expand={
+                !!q ||
+                commentsOnly ||
+                filter === 'Comments' ||
+                (reviewId !== undefined && item.kind === 'review' && item.event?.id === reviewId)
+              }
+            />
           </div>
         ))}
         {!filtered.length && (
@@ -584,6 +597,7 @@ function Related() {
 }
 
 export function ReviewOverview({
+  activityLink,
   checks,
   error,
   commentsOnly,
@@ -591,6 +605,7 @@ export function ReviewOverview({
   toggleChecks,
   container,
 }: {
+  activityLink: { key: number; reviewId?: number }
   checks?: ReviewCheck[]
   error: string
   commentsOnly: boolean
@@ -638,7 +653,7 @@ export function ReviewOverview({
             </p>
           ))}
           {!commentsOnly && <Description />}
-          <ActivityList commentsOnly={commentsOnly} />
+          <ActivityList key={activityLink.key} commentsOnly={commentsOnly} reviewId={activityLink.reviewId} />
         </div>
         <aside aria-label="Pull request details">
           <section>

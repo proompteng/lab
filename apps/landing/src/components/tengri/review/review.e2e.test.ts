@@ -70,6 +70,23 @@ test('Tengri settings share private review instructions with the inbox without s
   await expect(composerInput(win)).toHaveValue('Draft to keep')
 })
 
+test('a link to an approval with no summary reveals it even after filtering activity', async ({ page }) => {
+  const { pane, panel, win } = await setup(
+    page,
+    '[PR](https://github.com/studio/sunrise/pull/42) and [approval](https://github.com/studio/sunrise/pull/42#pullrequestreview-201).',
+  )
+  await exactButton(pane, 'Close preview').click()
+  await win.getByRole('link', { name: 'PR', exact: true }).click()
+  const approval = panel.locator('[data-review="201"]')
+  await expect(approval).toContainText('approved these changes')
+  await exactButton(panel, 'Filter activity').click()
+  await page.getByRole('menuitem', { name: 'Commits' }).click()
+  await expect(approval).toHaveCount(0)
+  await win.getByRole('link', { name: 'approval', exact: true }).click()
+  await expect(approval).toBeInViewport()
+  await expect(panel.getByText('The linked activity isn’t in this review.')).toHaveCount(0)
+})
+
 test('opens file and discussion links in assistant messages in the existing PR tab', async ({ page }) => {
   const hash = await diffAnchor('src/view.ts')
   const prefix = 'https://github.com/studio/sunrise/pull/42'

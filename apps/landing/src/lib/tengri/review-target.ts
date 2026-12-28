@@ -34,7 +34,7 @@ export function parsePullRequest(input: string): PullRequest | null {
 export type ReviewJump =
   | { kind: 'diff'; hash?: string; line?: number; side?: 'LEFT' | 'RIGHT' }
   | { kind: 'checks' }
-  | { kind: 'thread' | 'comment'; id: number }
+  | { kind: 'thread' | 'comment' | 'review'; id: number }
 export type ReviewLink = PullRequest & { jump?: ReviewJump }
 
 export function parseReviewLink(input: string): ReviewLink | null {
@@ -42,8 +42,10 @@ export function parseReviewLink(input: string): ReviewLink | null {
   if (!pr) return null
   const [page, fragment = ''] = input.trim().split('#')
   const comment = /^(discussion_r|issuecomment-|pullrequestreview-)(\d{1,15})$/.exec(fragment)
-  if (comment)
-    return { ...pr, jump: { kind: comment[1] === 'discussion_r' ? 'thread' : 'comment', id: Number(comment[2]) } }
+  if (comment) {
+    const kind = comment[1] === 'discussion_r' ? 'thread' : comment[1] === 'pullrequestreview-' ? 'review' : 'comment'
+    return { ...pr, jump: { kind, id: Number(comment[2]) } }
+  }
   const file = /^diff-([0-9a-f]{64})(?:([RL])([1-9]\d{0,8})(?:-[LR]?\d+)?)?$/.exec(fragment)
   if (file)
     return {

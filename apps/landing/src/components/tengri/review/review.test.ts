@@ -52,6 +52,7 @@ test('deep links keep tab identity and jump to changes, checks and discussion li
   expect(parseReviewLink(url + '/checks')).toEqual({ ...pr, jump: { kind: 'checks' } })
   expect(parseReviewLink(url + '#discussion_r201')).toEqual({ ...pr, jump: { kind: 'thread', id: 201 } })
   expect(parseReviewLink(url + '#issuecomment-31')).toEqual({ ...pr, jump: { kind: 'comment', id: 31 } })
+  expect(parseReviewLink(url + '#pullrequestreview-31')).toEqual({ ...pr, jump: { kind: 'review', id: 31 } })
   expect(parseReviewLink(url + '#issuecomment-3foo')).toEqual(pr)
 })
 

@@ -158,6 +158,31 @@ test('matching CLI identity gates inbox filters, review decisions, stale head an
   await expect.poll(() => mock.calls('terminate-terminal').length).toBe(mock.calls('create-terminal').length)
 })
 
+test('a reply stays in sync in both views and clears in both after posting', async ({ page }) => {
+  const { mutations, panel, win, connect } = await connected(page)
+  await connect()
+  await panel.getByText('Keep the horizon level').click()
+  await exactButton(win, 'Expand preview').click()
+  const thread = panel.locator('[data-note="301"]:visible')
+  const reply = thread.getByRole('textbox', { name: 'Reply to this thread' })
+  await exactButton(thread, 'Reply').click()
+  await reply.fill('First draft')
+  await exactButton(panel, 'Diff').click()
+  await exactButton(thread, 'Reply').click()
+  await expect(reply).toHaveValue('First draft')
+  await reply.fill('Ready to send')
+  await exactButton(panel, 'Overview').click()
+  await expect(reply).toHaveValue('Ready to send')
+  await exactButton(thread, 'Post comment on GitHub').click()
+  await expect(exactButton(thread, 'Reply')).toBeVisible()
+  await exactButton(panel, 'Diff').click()
+  await expect(reply).toHaveValue('')
+  await expect(exactButton(thread, 'Post comment on GitHub')).toBeDisabled()
+  expect(mutations).toEqual([
+    { method: 'POST', endpoint: 'repos/studio/sunrise/pulls/42/comments/301/replies', body: { body: 'Ready to send' } },
+  ])
+})
+
 test('connecting via a public comment preserves text, never auto-posts and declines a different account', async ({
   page,
 }) => {

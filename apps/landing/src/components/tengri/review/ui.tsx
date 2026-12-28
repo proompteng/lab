@@ -27,6 +27,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type ButtonHTMLAttributes,
 } from 'react'
@@ -49,7 +50,7 @@ type ReviewActions = {
   pr: PullRequest
   overview: Overview
   client: ReviewClient
-  drafts: Map<string, string>
+  drafts: ReturnType<typeof createCommentDrafts>
   submitting: boolean
   submit: (feedback: Feedback) => Promise<boolean>
   draft: (focus?: string) => void
@@ -359,6 +360,29 @@ export function Reactions({
     </div>
   )
 }
+// One store per PR tab. Overview and Diff can each show the same reply.
+// Notify the composers without rerendering the entire patch on every key.
+export function createCommentDrafts() {
+  const values = new Map<string, string>()
+  const subscribers = new Set<() => void>()
+  return {
+    subscribe(listener: () => void) {
+      subscribers.add(listener)
+      return () => {
+        subscribers.delete(listener)
+      }
+    },
+    read(key: string) {
+      return values.get(key) ?? ''
+    },
+    write(key: string, value: string) {
+      if (value) values.set(key, value)
+      else values.delete(key)
+      for (const notify of subscribers) notify()
+    },
+  }
+}
+
 export function CommentBox({
   placeholder,
   send,
@@ -373,12 +397,9 @@ export function CommentBox({
   focus?: boolean
 }) {
   const { user, submitting, drafts } = useReview()
-  const [text, setText] = useState(() => drafts.get(draftKey) ?? '')
-  const set = (value: string) => {
-    if (value) drafts.set(draftKey, value)
-    else drafts.delete(draftKey)
-    setText(value)
-  }
+  const read = () => drafts.read(draftKey)
+  const text = useSyncExternalStore(drafts.subscribe, read, read)
+  const set = (value: string) => drafts.write(draftKey, value)
   const input = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     if (focus) input.current?.focus()

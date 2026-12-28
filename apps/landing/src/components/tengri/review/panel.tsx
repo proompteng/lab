@@ -40,6 +40,7 @@ import {
   Button,
   copyText,
   Counts,
+  createCommentDrafts,
   Dialog,
   External,
   Failure,
@@ -278,7 +279,8 @@ function PullPanel({
     client: ReturnType<typeof reviewClient>
     owner?: ReviewConnection
   }>()
-  const drafts = useRef(new Map<string, string>())
+  const [drafts] = useState(createCommentDrafts)
+  const [activityLink, setActivityLink] = useState<{ key: number; reviewId?: number }>({ key: 0 })
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [message, notice] = useState('')
@@ -368,11 +370,19 @@ function PullPanel({
         showDiff({ path: note.path, line: note.line, side: note.side ?? 'RIGHT', note: note.in_reply_to_id ?? note.id })
         return
       }
-      setSection('comments')
-      selector = note ? '[data-note="' + (note.in_reply_to_id ?? note.id) + '"]' : '[data-comment="' + jump.id + '"]'
+      // Linked approvals can have no text. Start with unfiltered activity
+      // and open the linked review even if its author is a collapsed bot.
+      const reviewId = jump.kind === 'review' ? jump.id : undefined
+      setActivityLink((previous) => ({ key: previous.key + 1, reviewId }))
+      setSection(reviewId !== undefined ? 'overview' : 'comments')
+      if (reviewId !== undefined) selector = '[data-review="' + reviewId + '"]'
+      else if (jump.kind === 'thread') selector = '[data-note="' + (note?.in_reply_to_id ?? jump.id) + '"]'
+      else selector = '[data-comment="' + jump.id + '"]'
     }
     requestAnimationFrame(() => {
-      const entry = overviewRef.current?.querySelector(selector)
+      const entry =
+        overviewRef.current?.querySelector(selector) ??
+        (jump.kind === 'review' && overviewRef.current?.querySelector('[data-thread-review="' + jump.id + '"]'))
       if (entry) entry.scrollIntoView({ block: 'center' })
       else notice('The linked activity isn’t in this review.')
     })
@@ -468,7 +478,7 @@ function PullPanel({
         overview,
         submit,
         submitting: posting || pending || !ready,
-        drafts: drafts.current,
+        drafts,
         draft,
         showDiff,
         notice,
@@ -573,6 +583,7 @@ function PullPanel({
         <ReviewOverview
           checks={checks}
           error={checksError}
+          activityLink={activityLink}
           commentsOnly={section === 'comments'}
           checksOpen={checksOpen}
           toggleChecks={() => setChecksOpen(!checksOpen)}
