@@ -15,6 +15,9 @@ import pytest
 from bayn_research.jev.compound_stack_w2 import (
     V54_CANDIDATE_SYMBOLS,
     CompoundReplayConfig,
+    _compute_compound_headroom,
+    _OpenPos,
+    _PendingEnt,
     _run_compound_loso,
     _run_compound_permutation,
     compute_adaptive_stop_collar_bps,
@@ -1443,3 +1446,309 @@ def test_compound_allow_intraday_profit_reuse_false_blocks_unsettled_gains_and_p
         if bpm == 1.0:
             assert lw_nr_bp <= eq0 + 1e-9
             assert wl_nr_bp <= eq0 + 1e-9
+
+
+def test_default_cash_mode_enforces_1x_funded_short_reserve_and_accurate_bp_utilization() -> None:
+    eq0 = 93_005.28
+    day = "2026-11-10"
+    p_s1 = _proposal(
+        proposal_id="s1",
+        session_date=day,
+        symbol="NVDA",
+        direction=-1,
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    p_s2 = _proposal(
+        proposal_id="s2",
+        session_date=day,
+        symbol="AMD",
+        direction=-1,
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    p_l1 = _proposal(
+        proposal_id="l1",
+        session_date=day,
+        symbol="AAPL",
+        direction=1,
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.5,
+        target_price=101.0,
+        prior_bar_volume=100_000.0,
+    )
+    bars = {
+        ("NVDA", day): _flat_bars(100.0, volume=100_000.0),
+        ("AMD", day): _flat_bars(100.0, volume=100_000.0),
+        ("AAPL", day): _flat_bars(100.0, volume=100_000.0),
+    }
+
+    cfg_default = CompoundReplayConfig(
+        starting_equity_usd=eq0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        max_gross_weight=1.80,
+        max_net_weight=1.00,
+        max_position_weight=1.00,
+        risk_budget_bps=100.0,
+        max_open_risk_bps=400.0,
+        buying_power_multiplier=None,
+    )
+    cfg_1x = replace(cfg_default, buying_power_multiplier=1.0)
+
+    # Single short is capped at $93,005.28 / 1.5 = $62,003.52 -> 620 shares, identical to bpm=1.0.
+    r_def_1 = replay_compound_portfolio({day: [p_s1]}, [day], bars, lambda *_: 1.0, cfg_default)
+    r_1x_1 = replay_compound_portfolio({day: [p_s1]}, [day], bars, lambda *_: 1.0, cfg_1x)
+    assert r_def_1.replay.trades[0].shares == 620
+    assert r_1x_1.replay.trades[0].shares == 620
+    assert r_def_1.peak_bp_used_usd == pytest.approx(r_1x_1.peak_bp_used_usd)
+    assert r_def_1.peak_bp_used_usd == pytest.approx(93_000.0)
+    assert r_def_1.peak_bp_utilization_pct == pytest.approx(93_000.0 / eq0 * 100.0)
+    assert r_def_1.peak_bp_utilization_pct <= 100.0
+
+    # Two concurrent shorts at the same minute cannot breach 1x funded cash (1.5x short reserve).
+    r_def_2 = replay_compound_portfolio({day: [p_s1, p_s2]}, [day], bars, lambda *_: 1.0, cfg_default)
+    r_1x_2 = replay_compound_portfolio({day: [p_s1, p_s2]}, [day], bars, lambda *_: 1.0, cfg_1x)
+    assert [t.shares for t in r_def_2.replay.trades] == [t.shares for t in r_1x_2.replay.trades] == [620]
+    assert r_def_2.peak_bp_used_usd <= eq0 + 1e-6
+    assert r_def_2.peak_bp_utilization_pct <= 100.0 + 1e-6
+
+    # Long + Short combination respects open_long + 1.5 * open_short <= spendable_eq.
+    r_ls_def = replay_compound_portfolio({day: [p_l1, p_s1]}, [day], bars, lambda *_: 1.0, cfg_default)
+    r_ls_1x = replay_compound_portfolio({day: [p_l1, p_s1]}, [day], bars, lambda *_: 1.0, cfg_1x)
+    assert r_ls_def.peak_bp_used_usd == pytest.approx(r_ls_1x.peak_bp_used_usd)
+    assert r_ls_def.peak_bp_used_usd <= eq0 + 1e-6
+    assert r_ls_def.peak_bp_utilization_pct <= 100.0 + 1e-6
+
+    # Direct headroom check: pending shorts must NOT be double-counted in bp_used.
+    open_l = [_OpenPos("AAPL", 1, "MEGACAP_TECH", 20_000.0, 100.0, 50.0, None)]
+    pend_s = [
+        _PendingEnt(p_s1, 10.5, 11, "NVDA", -1, "SEMICONDUCTORS", 100, 10_000.0, 50.0, 500.0, 50_000.0, 10_000, 1.0)
+    ]
+    _rb, n_cap, bp_used, short_collat = _compute_compound_headroom(1, open_l, pend_s, eq0, eq0, eq0, cfg_default)
+    assert short_collat == pytest.approx(15_000.0)
+    assert bp_used == pytest.approx(35_000.0)
+    assert n_cap == pytest.approx(min(eq0, eq0 * 1.80 - 30_000.0, eq0 * 1.00 - 20_000.0, eq0 - 35_000.0))
+
+    # allow_intraday_profit_reuse=False matches bpm=1.0 for short trades after a realized win.
+    p_s_win = replace(
+        p_s1, proposal_id="sw", symbol="NVDA", decision_minute=10.5, stop_price_usd=105.0, target_price_usd=80.0
+    )
+    p_s_next = replace(
+        p_s2, proposal_id="sn", symbol="AMD", decision_minute=13.5, stop_price_usd=100.5, target_price_usd=99.0
+    )
+    b_nvda = _flat_bars(100.0, volume=100_000.0)
+    b_nvda[11] = _bar(100.0, 100.1, 69.0, 70.0, volume=100_000.0)
+    bars_sw = {("NVDA", day): b_nvda, ("AMD", day): _flat_bars(100.0, volume=100_000.0)}
+    cfg_nr_def = replace(cfg_default, allow_intraday_profit_reuse=False, target_extension_multiplier=1.0)
+    cfg_nr_1x = replace(cfg_1x, allow_intraday_profit_reuse=False, target_extension_multiplier=1.0)
+    r_nr_def = replay_compound_portfolio({day: [p_s_win, p_s_next]}, [day], bars_sw, lambda *_: 1.0, cfg_nr_def)
+    r_nr_1x = replay_compound_portfolio({day: [p_s_win, p_s_next]}, [day], bars_sw, lambda *_: 1.0, cfg_nr_1x)
+    assert [t.shares for t in r_nr_def.replay.trades] == [t.shares for t in r_nr_1x.replay.trades]
+    assert r_nr_def.replay.trades[1].shares == 620
+
+
+def test_execute_due_pending_clamps_to_live_post_settlement_headroom_and_throttle() -> None:
+    eq0 = 100_000.0
+    day = "2026-11-10"
+    # Position A opens at minute 10 ($100, stop $94 -> $6/sh risk), stops out at minute 10 -> releases at 11.0.
+    p_a = _proposal(
+        proposal_id="pos_a",
+        session_date=day,
+        symbol="AAPL",
+        direction=1,
+        decision_minute=9.5,
+        entry_proxy=100.0,
+        stop_price=94.0,
+        target_price=110.0,
+        prior_bar_volume=100_000.0,
+    )
+    # Pending B is committed at 10.5 (before A settles at 11.0) for entry at minute 11.
+    p_b = _proposal(
+        proposal_id="pos_b",
+        session_date=day,
+        symbol="MSFT",
+        direction=1,
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=105.0,
+        prior_bar_volume=100_000.0,
+    )
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=eq0,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        target_extension_multiplier=1.0,
+        max_gross_weight=1.80,
+        max_net_weight=1.00,
+        max_position_weight=1.00,
+        risk_budget_bps=100.0,
+        max_open_risk_bps=400.0,
+        hard_halt_drawdown_bps=400.0,
+        buying_power_multiplier=1.0,
+    )
+
+    # Loss scenario: mult=3.0 gives A 500 sh ($50k notional, $3k risk), leaving $50k headroom for B at 10.5.
+    # A stops out at $94 on bar 10 (releases at 11.0) -> eq ~$97k, dd ~300bp, throttle ~0.25.
+    b_aapl_loss = _flat_bars(100.0, volume=100_000.0)
+    b_aapl_loss[10] = _bar(100.0, 100.0, 93.5, 94.0, volume=100_000.0)
+    b_msft = _flat_bars(100.0, volume=100_000.0)
+    mults_loss = {"pos_a": 3.0, "pos_b": 1.0}
+    res_loss = replay_compound_portfolio(
+        {day: [p_a, p_b]},
+        [day],
+        {("AAPL", day): b_aapl_loss, ("MSFT", day): b_msft},
+        lambda _d, p: mults_loss[p.proposal_id],
+        cfg,
+    )
+    assert len(res_loss.replay.trades) == 2
+    t_a, t_b = res_loss.replay.trades
+    assert t_a.exit_minute == 10 and t_a.net_pnl_usd < -2_900.0
+    # Without live clamping, B would fill at stale pre-loss 500 shares ($50k notional cap at 10.5).
+    # With live clamping: post-loss eq ~$97,000, dd ~300bp, throttle ~0.25 -> live risk budget ~$242 -> ~242 shares.
+    assert t_b.shares < 260
+    assert (
+        t_b.risk_usd
+        <= (eq0 + t_a.net_pnl_usd)
+        * (cfg.risk_budget_bps / 10_000.0)
+        * (1.0 - (eq0 - (eq0 + t_a.net_pnl_usd)) / eq0 * 10_000.0 / cfg.hard_halt_drawdown_bps)
+        + 1.0
+    )
+    assert res_loss.peak_bp_used_usd <= eq0 + t_a.net_pnl_usd + 1e-6
+
+    # Win scenario: A closes for a big win at 11.0 -> B MUST NOT upsize past its decision-time commitment.
+    b_aapl_win = _flat_bars(100.0, volume=100_000.0)
+    b_aapl_win[10] = _bar(100.0, 111.0, 99.9, 110.5, volume=100_000.0)
+    mults_win = {"pos_a": 1.0, "pos_b": 1.0}
+    res_win = replay_compound_portfolio(
+        {day: [p_a, p_b]},
+        [day],
+        {("AAPL", day): b_aapl_win, ("MSFT", day): b_msft},
+        lambda _d, p: mults_win[p.proposal_id],
+        cfg,
+    )
+    assert len(res_win.replay.trades) == 2
+    # At decision_minute 10.5, A occupied $16,600 notional (166 sh * $100) / $996 risk -> B committed 834 sh (net cap).
+    assert res_win.replay.trades[1].shares == 834
+
+
+def test_default_session_close_auto_resolves_nyse_half_days() -> None:
+    half_day = "2026-12-24"  # Christmas Eve: 09:30-13:00 ET (210 minutes)
+    bars = {("NVDA", half_day): _flat_bars(100.0, start_m=0, end_m=209, volume=100_000.0)}
+    prop = _proposal(
+        proposal_id="xmas_eve",
+        session_date=half_day,
+        symbol="NVDA",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=95.0,
+        target_price=110.0,
+        prior_bar_volume=100_000.0,
+    )
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+    )
+    # session_close_minutes_by_date intentionally omitted (None).
+    res = replay_compound_portfolio({half_day: [prop]}, [half_day], bars, lambda *_: 1.0, cfg)
+    assert res.replay.complete is True
+    assert len(res.replay.incomplete_exits) == 0
+    assert res.replay.trade_count == 1
+    assert res.replay.trades[0].exit_reason == "TIME"
+    assert res.replay.trades[0].exit_minute == 204
+
+
+def test_eval_dates_chronological_and_unique_enforced() -> None:
+    d1 = "2026-11-10"
+    d2 = "2026-11-11"
+    cfg = CompoundReplayConfig()
+    with pytest.raises(ValueError, match="duplicate"):
+        replay_compound_portfolio({}, [d1, d1], {}, lambda *_: 1.0, cfg)
+    with pytest.raises(ValueError, match="chronological"):
+        replay_compound_portfolio({}, [d2, d1], {}, lambda *_: 1.0, cfg)
+
+
+def test_permutation_order_invariant_and_forwards_gates_and_request_costs() -> None:
+    d = "2026-11-10"
+    props = [
+        _proposal(proposal_id="p1", symbol="NVDA", decision_minute=10.5, stop_price=99.5, target_price=101.0),
+        _proposal(proposal_id="p2", symbol="AMD", decision_minute=12.5, stop_price=99.5, target_price=101.0),
+        _proposal(proposal_id="p3", symbol="AAPL", decision_minute=14.5, stop_price=99.5, target_price=101.0),
+        _proposal(proposal_id="p4", symbol="MSFT", decision_minute=16.5, stop_price=99.5, target_price=101.0),
+    ]
+    b_win = _flat_bars(100.0, volume=100_000.0)
+    b_win[12] = _bar(100.0, 101.6, 99.9, 101.5, volume=100_000.0)
+    b_lose = _flat_bars(100.0, volume=100_000.0)
+    b_lose[14] = _bar(100.0, 100.1, 99.4, 99.45, volume=100_000.0)
+    bars = {
+        ("NVDA", d): b_win,
+        ("AMD", d): b_lose,
+        ("AAPL", d): _flat_bars(100.0, volume=100_000.0),
+        ("MSFT", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    mult_map = {"p1": 1.0, "p2": 0.0, "p3": 0.5, "p4": 1.2}
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        request_cost_usd=0.001,
+    )
+    reqs = {d: 25}
+
+    def gate(_sd: str, p: JevProposalRecord) -> bool:
+        return p.symbol != "MSFT"
+
+    perm_fwd = _run_compound_permutation(
+        {d: props},
+        [d],
+        bars,
+        lambda _sd, p: mult_map[p.proposal_id],
+        cfg,
+        flow_admitted=None,
+        breadth_map=None,
+        entry_gate_fn=gate,
+        request_counts_by_date=reqs,
+        n_draws=20,
+        seed=42,
+    )
+    perm_rev = _run_compound_permutation(
+        {d: list(reversed(props))},
+        [d],
+        bars,
+        lambda _sd, p: mult_map[p.proposal_id],
+        cfg,
+        flow_admitted=None,
+        breadth_map=None,
+        entry_gate_fn=gate,
+        request_counts_by_date=reqs,
+        n_draws=20,
+        seed=42,
+    )
+    assert perm_fwd == perm_rev
+    assert perm_fwd["allComplete"] is True
+
+    loso = _run_compound_loso(
+        {d: props},
+        [d],
+        bars,
+        lambda _sd, p: mult_map[p.proposal_id],
+        cfg,
+        cfg,
+        flow_admitted=None,
+        breadth_map=None,
+        entry_gate_fn=gate,
+        request_counts_by_date=reqs,
+    )
+    assert loso["allComplete"] is True
+    assert loso["symbolsTested"] == 4
