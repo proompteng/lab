@@ -202,9 +202,11 @@ the same control again. Stop the development preview with Ctrl+C.
 
 To exercise real chat rendering with local sample history, start
 `bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
-Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Choose **Preview and publish**, **Build report**, **Interactive replies** or **Review a pull request** in the inner sidebar.
+The review example opens `studio/sunrise#42` with a discussion, a failed check and a two-file diff. Use it
+to check the review UI, including unsent replies, without a live repository or a GitHub CLI session.
 Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
-The special route and the three conversations exist only in this development mode. To inspect the
+The special route and these conversations exist only in this development mode. To inspect the
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
