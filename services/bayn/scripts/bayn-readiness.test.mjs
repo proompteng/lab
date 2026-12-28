@@ -210,6 +210,24 @@ test('draining Restate pods cannot supply warm history or replace a current work
   await expect(readiness(missing)).rejects.toThrow(/current BAYN workers/)
 })
 
+function completedShadows(session, open, minutes) {
+  const close = open + minutes * 60_000
+  const at = close + 60_000
+  return {
+    results: { session, openMs: open, minutes, complete: true, comparison: { at, matched: 0, eligible: 0 } },
+    v4Receipt: {
+      date: session,
+      openAt: new Date(open).toISOString(),
+      minutes,
+      closeAt: new Date(close).toISOString(),
+      auditedAt: new Date(at).toISOString(),
+      evaluationComplete: true,
+      auditComplete: true,
+      warmedUpBeforeOpen: true,
+    },
+  }
+}
+
 function shadows() {
   const open = Date.parse('2026-12-22T14:30:00Z')
   const session = '2026-12-22'
@@ -230,8 +248,7 @@ function shadows() {
     historyHash: hash,
     latest: session,
   }
-  const results = { session, complete: true, comparison: { matched: 0, eligible: 0 } }
-  const v4Receipt = { date: session, evaluationComplete: true, auditComplete: true, warmedUpBeforeOpen: true }
+  const { v4Receipt, results } = completedShadows(session, open, 390)
   const query = async (url) => {
     if (url.includes('mimir')) return sample().query(url)
     if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
@@ -265,6 +282,18 @@ test('post-close checks accept complete zero-trade results and detect stale rece
   expect(await shadowEvidence(s)).toMatchObject({ v4: 'STALE_RECEIPT', intraday: 'INCOMPLETE' })
   s.intraday.latest = null
   expect(await shadowEvidence(s)).toMatchObject({ intraday: 'STALE_RECEIPT' })
+})
+
+test('post-close evidence must match the broker open, session length and audit window', async () => {
+  const s = shadows()
+  s.now = s.open + 11 * 3_600_000
+  s.results.openMs += 60_000
+  s.v4Receipt.closeAt = new Date(s.open + 120 * 60_000).toISOString()
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'INCOMPLETE', intraday: 'INCOMPLETE' })
+  s.results.openMs = s.open
+  s.results.minutes = 0
+  s.v4Receipt.minutes = 120
+  expect(await shadowEvidence(s)).toMatchObject({ v4: 'INCOMPLETE', intraday: 'INCOMPLETE' })
 })
 
 test('a successful V4 audit cannot conceal a session without decision evaluations', async () => {
@@ -314,6 +343,9 @@ test('late scheduled run cannot falsely report CLOSED after a trading session al
     await readiness({ ...holiday, query: makeQuery(holiday, makeAnchor('2026-12-28T14:30:00Z', dec25Now)) }),
   ).toMatchObject({ status: 'CLOSED', nextSession: '2026-12-28' })
 
+  await expect(
+    readiness({ ...holiday, query: makeQuery(holiday, makeAnchor('2026-12-29T14:30:00Z', dec25Now)) }),
+  ).rejects.toThrow(/conflicting next session/)
   await expect(readiness({ ...missed, query: makeQuery(missed, []) })).rejects.toThrow(/cannot confirm closed/)
   await expect(
     readiness({ ...missed, query: makeQuery(missed, makeAnchor('2026-12-24T14:30:00Z', dec24Now).slice(0, 1)) }),
@@ -341,7 +373,9 @@ test('Xenon history and scheduled Jev Loki queries scope to exact pod names', as
 })
 
 test('premarket workflow enables manual replay only for passed execution on a trusted revision', async () => {
-  const workflow = Bun.YAML.parse(await Bun.file('.github/workflows/bayn-premarket.yml').text())
+  const workflow = Bun.YAML.parse(
+    await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
+  )
   expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
   expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch'")
   expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
@@ -453,8 +487,7 @@ test('shadow evidence accepts complete early-close rollovers and rejects unverif
     historyHash: null,
     latest: session,
   }
-  const v4Receipt = { date: session, evaluationComplete: true, auditComplete: true, warmedUpBeforeOpen: true }
-  const results = { session, complete: true, comparison: { matched: 0, eligible: 0 } }
+  const { v4Receipt, results } = completedShadows(session, open, 210)
   const makeQuery = () => async (url) => {
     if (url.includes('mimir')) {
       return Response.json({
@@ -473,6 +506,13 @@ test('shadow evidence accepts complete early-close rollovers and rejects unverif
     return Response.json(intraday)
   }
 
+  for (const now of [open, open + 210 * 60_000]) {
+    expect(await shadowEvidence({ now, query: makeQuery() })).toMatchObject({
+      status: 'WARNING',
+      v4: 'INCOMPLETE',
+      intraday: 'INCOMPLETE',
+    })
+  }
   const afterEarlyClose = Date.parse('2026-12-24T19:41:08Z')
   expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toEqual({
     status: 'PASS',

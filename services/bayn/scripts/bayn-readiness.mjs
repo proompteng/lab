@@ -118,6 +118,7 @@ export async function readiness({ manifests, revision, now = Date.now(), schedul
       const anchored = await readSessionOpenAt(query, preopenAnchor)
       assert(anchored !== null, `cannot confirm closed exchange session for ${today}`)
       assert(ny.format(anchored) > today, `missed exchange session ${today}`)
+      assert(anchored === open, 'conflicting next session')
     }
     return { status: 'CLOSED', nextSession: session }
   }
@@ -284,15 +285,22 @@ export async function shadowEvidence({ now = Date.now(), query = fetch } = {}) {
     const verifyReceipt = async () => {
       if ((v4 ? data.latestReceipt?.date : data.latest) !== session) return 'STALE_RECEIPT'
       const result = await shadowRead(query, service, session)
+      if (result?.minutes !== 210 && result?.minutes !== 390) return 'INCOMPLETE'
+      const close = open + result.minutes * 60_000
+      const audited = v4 ? Date.parse(result.auditedAt) : result.comparison?.at
+      if (!Number.isFinite(audited) || audited < close || audited > now) return 'INCOMPLETE'
       if (v4) {
-        return result?.date === session &&
+        return result.date === session &&
+          Date.parse(result.openAt) === open &&
+          Date.parse(result.closeAt) === close &&
           result.auditComplete === true &&
           result.evaluationComplete === true &&
           result.warmedUpBeforeOpen === true
           ? 'COMPLETE'
           : 'INCOMPLETE'
       }
-      return result?.session === session &&
+      return result.session === session &&
+        result.openMs === open &&
         result.complete === true &&
         Number.isInteger(result.comparison?.eligible) &&
         result.comparison.eligible === result.comparison.matched
