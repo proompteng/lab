@@ -322,7 +322,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         episodes,
         flatToFlat,
         options?.gainQuotes,
-        clocks?.positionMarks,
+        clocks,
       ),
       v53Ct50Shadow: measureV53Ct50Shadow(
         daily.intradayAccountId,

@@ -490,6 +490,8 @@ test('measures timed and regular-close fills against separate benchmarks when a 
       intentId: document.orderedIntentIds[0],
       strategyDecisionHash: intent.decisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     }
   })
   const fills = orders.map(({ id, side, terminalAt, quantityAtoms }) => ({
@@ -502,6 +504,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     priceAtoms: id === 'entry-order' ? '271080000000' : id === 'timed-order' ? '275907588000' : '276027600000',
     feeMicros: '0',
     realizedMicros: null,
+    observedAt: date + 'T17:40:00.000123Z',
     availableAt: date + 'T17:40:00.000123Z',
   }))
   const quote = {
@@ -616,6 +619,10 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   expect(clocks.get(date)?.available.get(fills[0]!.id)).toBe(fills[0]!.availableAt)
   expect(clocks.get(date)?.positionMarks).toEqual([tick])
   expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('availableAt')
+  expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('observedAt')
+  expect(evidence.sessions[0]!.orders[0]).not.toHaveProperty('canceledObservedAt')
+  expect(evidence.sessions[0]!.orders[0]).not.toHaveProperty('intentCreatedAt')
+  expect(evidence.sessions[0]).not.toHaveProperty('exitTiming')
   expect(marketReads).toBe(2)
   expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
   expect(evidence.sessions[0]?.controller).toEqual([{ ...receipt, id: 'live-fixture:other' }])
@@ -882,6 +889,8 @@ test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and bro
               intentId,
               strategyDecisionHash: document.bindings.strategyDecisionHash,
               protectionEntryHash: null,
+              intentCreatedAt: null,
+              canceledObservedAt: null,
             },
           ])
         return Effect.succeed([])
@@ -1322,6 +1331,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: leg1IntentId,
       strategyDecisionHash: first.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg1-out',
@@ -1341,6 +1352,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: null,
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg2-in',
@@ -1360,6 +1373,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: leg2IntentId,
       strategyDecisionHash: second.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg2-out',
@@ -1379,6 +1394,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: null,
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
   ]
   const fills = [
@@ -1388,6 +1405,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg1,
       side: leg1Side,
       at: t1In,
+      observedAt: t1In,
       availableAt: t1In,
       quantityAtoms: leg1Qty,
       priceAtoms: '100000000000',
@@ -1400,6 +1418,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg1,
       side: oppositeSide(leg1Side),
       at: t1Out,
+      observedAt: t1Out,
       availableAt: t1Out,
       quantityAtoms: leg1Qty,
       priceAtoms: '102000000000',
@@ -1412,6 +1431,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg2,
       side: leg2Side,
       at: t2In,
+      observedAt: t2In,
       availableAt: t2In,
       quantityAtoms: leg2Qty,
       priceAtoms: '100000000000',
@@ -1424,6 +1444,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg2,
       side: oppositeSide(leg2Side),
       at: t2Out,
+      observedAt: t2Out,
       availableAt: t2Out,
       quantityAtoms: leg2Qty,
       priceAtoms: '98000000000',
@@ -1830,6 +1851,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: null,
       strategyDecisionHash: reversed.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: revSym,
       side: revSide,
       type: OrderType.Limit,
@@ -1849,6 +1872,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: 'ord-rev-in',
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: revSym,
       side: oppositeSide(revSide),
       type: OrderType.Limit,
@@ -1868,6 +1893,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: null,
       strategyDecisionHash: admitted.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: admSym,
       side: admSide,
       type: OrderType.Limit,
@@ -1887,6 +1914,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: 'ord-adm-in',
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: admSym,
       side: oppositeSide(admSide),
       type: OrderType.Limit,
@@ -1907,6 +1936,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: revSym,
       side: revSide,
       at: t1In,
+      observedAt: t1In,
       availableAt: t1In,
       quantityAtoms: revQty,
       priceAtoms: '100070000000',
@@ -1919,6 +1949,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: revSym,
       side: oppositeSide(revSide),
       at: t1Out,
+      observedAt: t1Out,
       availableAt: t1Out,
       quantityAtoms: revQty,
       priceAtoms: '99000000000',
@@ -1931,6 +1962,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: admSym,
       side: admSide,
       at: t2In,
+      observedAt: t2In,
       availableAt: t2In,
       quantityAtoms: admQty,
       priceAtoms: '100200000000',
@@ -1943,6 +1975,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: admSym,
       side: oppositeSide(admSide),
       at: t2Out,
+      observedAt: t2Out,
       availableAt: t2Out,
       quantityAtoms: admQty,
       priceAtoms: '101500000000',

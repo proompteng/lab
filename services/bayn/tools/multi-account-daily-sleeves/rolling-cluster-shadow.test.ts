@@ -16,6 +16,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { GainQuoteError } from './gain-quotes'
+import { measureExitTiming } from './position-gains'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -347,8 +348,98 @@ test('fails closed on recording gaps, ambiguous timing, unverified selection, op
   }
 })
 
+const releaseFixture = () => {
+  const f = fixture()
+  const parent = f.session.orders.find((o) => o.id === 'b')!
+  const child = { ...parent, parentId: parent.id, side: Sell, protective: true, status: OrderStatus.Canceled }
+  const orders = [
+    ...f.session.orders.map((o) => (o.id === 'b-exit' ? { ...o, submitStartedAt: at(49) } : o)),
+    { ...child, id: 'profit', terminalAt: at(48.515), limitMicros: '105000000' },
+    {
+      ...child,
+      id: 'stop',
+      type: OrderType.StopLimit,
+      terminalAt: at(48.51),
+      limitMicros: '98000000',
+      stopMicros: '99000000',
+    },
+  ]
+  const input = Result.getOrThrow(decodeAuditInput({ ...f.input, sessions: [{ ...f.session, orders }] }))
+  const session = input.sessions[0]!
+  const plan = {
+    entryId: 'b',
+    parentId: 'b',
+    triggerReason: 'UNAVAILABLE' as const,
+    maximumHoldDueAt: at(197.2),
+    maximumHoldExitAt: at(196.7),
+    exitRequestedAt: at(48.5),
+    ordersObservedAt: at(48.7),
+    planObservedAt: at(48.8),
+    intentCreatedAt: at(48.9),
+  }
+  const clocks = {
+    ...f.clocks,
+    // Accounting observed the first partial fill last.
+    available: new Map([
+      ['b2', at(51.5)],
+      ['b3', at(51.2)],
+    ]),
+    exitTiming: {
+      releases: new Map([['b-exit', plan]]),
+      canceledObserved: new Map([
+        ['stop', at(48.52)],
+        ['profit', at(48.53)],
+      ]),
+      fillObserved: new Map([
+        ['b2', at(50.1)],
+        ['b3', at(51.01)],
+      ]),
+    },
+  }
+  return { session, input, clocks, plan, episode: f.episodes.find((ep) => ep.entry.id === 'b')! }
+}
+
+test('release clocks require the matching bracket, bound intent and every partial fill in causal order', () => {
+  const { session, clocks, plan, episode } = releaseFixture()
+  const { orders } = session
+  const check = (patch: Partial<typeof clocks.exitTiming>, rows: readonly AuditOrder[] = orders) =>
+    measureExitTiming(
+      episode,
+      { ...session, orders: rows },
+      { ...clocks, exitTiming: { ...clocks.exitTiming, ...patch } },
+    ).status
+  expect(check({})).toBe('OBSERVED')
+  for (const override of [
+    { entryId: 'a' },
+    { parentId: 'a' },
+    { exitRequestedAt: at(48.52) },
+    { ordersObservedAt: at(48.505) },
+    { planObservedAt: at(48.95) },
+    { intentCreatedAt: at(49.01) },
+  ])
+    expect(check({ releases: new Map([['b-exit', { ...plan, ...override }]]) })).toBe('UNAVAILABLE')
+  expect(check({ canceledObserved: new Map() })).toBe('UNAVAILABLE')
+  expect(check({ fillObserved: new Map([['b3', at(51.01)]]) })).toBe('UNAVAILABLE')
+  expect(
+    check({
+      fillObserved: new Map([
+        ['b2', at(50.1)],
+        ['b3', at(50.999)],
+      ]),
+    }),
+  ).toBe('UNAVAILABLE')
+  for (const override of [{ parentId: 'a' }, { quantityAtoms: '1' }, { status: OrderStatus.Replaced }, { side: Buy }])
+    expect(
+      check(
+        {},
+        orders.map((o) => (o.id === 'stop' ? { ...o, ...override } : o)),
+      ),
+    ).toBe('UNAVAILABLE')
+  expect(check({}, [...orders, { ...orders.at(-1)!, id: 'new-stop' }])).toBe('UNAVAILABLE')
+})
+
 test('the scheduled refresh replaces the provisional result exactly once without changing the official ledger', async () => {
-  const { input, clocks, session } = fixture()
+  const { input, clocks, session } = releaseFixture()
   const entries: AuditSession['entries'] = session.entries.map((entry, i) => ({
     ...entry,
     evidenceDriftShadow: {
@@ -460,6 +551,29 @@ test('the scheduled refresh replaces the provisional result exactly once without
     peak: { grossMicros: '3000000' },
     reversal: null,
   })
+  const timing = unavailable.positions.find((p) => p.entryId === 'b')?.exitTiming
+  expect(timing).toMatchObject({
+    status: 'OBSERVED',
+    closeReason: 'PROTECTION_RELEASED',
+    triggerReason: 'UNAVAILABLE',
+    maximumHoldExitAt: at(196.7),
+    exitRequestedAt: at(48.5),
+    stopCanceledUpdateAt: at(48.51),
+    stopObservedAt: at(48.52),
+    submittedAt: at(49),
+    firstFillAt: at(50),
+    finalFillAt: at(51),
+    allFillsObservedAt: at(51.01),
+    allFillsAvailableAt: at(51.5),
+    elapsedMs: {
+      requestToStopCanceled: 600,
+      stopCanceledToSubmit: 29400,
+      submitToFirstFill: 60000,
+      stopCanceledToFinalFill: 149400,
+      finalFillToAllObserved: 600,
+      finalFillToAllAvailable: 30000,
+    },
+  })
   now = due
   expect(await handlers.refreshScorecard(ctx, { scheduledFor: due })).toEqual({
     skipped: false,
@@ -474,6 +588,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   if (gains?.status !== 'OBSERVED') throw Error('missing refreshed gains')
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
+    exitTiming: timing,
     samples: 1,
     controller: { status: 'OBSERVED', samples: 1, peak: { grossMicros: '3000000' } },
     actualGrossMicros: '4000000',
@@ -481,6 +596,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
     givebackMicros: '0',
   })
   expect(gains.positions.find((row) => row.symbol === 'SMH')).toMatchObject({
+    exitTiming: { status: 'UNAVAILABLE', reason: 'NO_BOUND_RELEASE_PLAN' },
     samples: 1,
     controller: { status: 'NO_HOLDS' },
     actualGrossMicros: '-4000000',

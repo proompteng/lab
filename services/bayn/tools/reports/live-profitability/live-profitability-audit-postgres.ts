@@ -44,6 +44,7 @@ import {
 import { entryInferenceAvailableAt } from '@/src/jev/evidence'
 import { isJevProtocolV58, isJevProtocolV59 } from '@/src/jev/protocol-features'
 import { JevResolutionStatus } from '@/src/jev/resolution'
+import { JevExitReason, jevMaximumHoldSchedule, type JevExitTargetMaterial } from '@/src/jev/exit'
 import { JevPurpose } from '@/src/jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '@/src/jev/portfolio-risk-allocator'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from '@/src/jev/protocol-schema'
@@ -111,6 +112,7 @@ const Calendar = Session.fields.calendar
 const Entry = Session.fields.entries.value
 const TimedFill = Schema.Struct({
   ...Session.fields.fills.value.fields,
+  observedAt: UtcSourceTimestampSchema,
   availableAt: Schema.NullOr(Session.fields.fills.value.fields.at),
 })
 const Id = StrictNonEmptyStringSchema
@@ -170,6 +172,8 @@ const StoredOrder = Schema.Struct({
   intentId: nullableId,
   strategyDecisionHash: nullableId,
   protectionEntryHash: nullableId,
+  intentCreatedAt: Schema.NullOr(UtcSourceTimestampSchema),
+  canceledObservedAt: Schema.NullOr(UtcSourceTimestampSchema),
   submitStartedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
   brokerAckAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
 })
@@ -1049,12 +1053,45 @@ const extractXenonSkippedEntries = (
   return results
 }
 
+// Only the final plan and first request latch are retained by the audit reader.
+// A multi-symbol latch cannot identify this leg unless management scoped it.
+const projectRelease = (target: JevExitTargetMaterial, symbol: string) => {
+  const { portfolio, protocol } = target.evidence
+  if (
+    target.reason !== JevExitReason.ProtectionReleased ||
+    target.symbols[0] !== symbol ||
+    portfolio.purpose !== JevPurpose.Manage ||
+    portfolio.exitRequestedAt === null ||
+    (portfolio.entryIntentIds.length !== 1 && portfolio.managedSymbol !== symbol)
+  )
+    return undefined
+  const plan = portfolio.exitPolicy.plans[symbol]
+  const first = portfolio.entryFills.find((f) => f.symbol === symbol)
+  if (first?.intentId === undefined || plan === undefined) return undefined
+  return {
+    entryHash: target.entryDecisionHash,
+    entryId: first.intentId,
+    parentId: first.brokerOrderId,
+    exitRequestedAt: portfolio.exitRequestedAt,
+    triggerReason: portfolio.profitExitRequested ? JevExitReason.ProfitTarget : 'UNAVAILABLE',
+    ordersObservedAt: portfolio.brokerState.ordersObservedAt,
+    planObservedAt: target.observedAt,
+    ...jevMaximumHoldSchedule(first.occurredAt, plan, protocol),
+  } as const
+}
+type ReleasePlan = NonNullable<ReturnType<typeof projectRelease>>
+
+interface ProjectedExit {
+  readonly reference: string
+  readonly release?: ReleasePlan
+}
+
 export interface ProjectedAuditDecision {
   readonly verified: boolean
   readonly calendars: readonly Calendar[]
   readonly nextOpens: readonly string[]
   readonly protocol?: string
-  readonly exits: readonly (readonly [string, string])[]
+  readonly exits: readonly (readonly [string, ProjectedExit])[]
   readonly entries: readonly (typeof Entry.Type)[]
   readonly skippedEntries: readonly AuditSkippedEntry[]
   readonly jevEvaluations: readonly AuditJevEvaluation[]
@@ -1115,16 +1152,18 @@ export const projectAuditDecisionRow = (
     ...(protocol === undefined ? {} : { protocol }),
   }
   if (row.source !== 'entry') {
-    const exits: (readonly [string, string])[] = []
+    const exits: (readonly [string, ProjectedExit])[] = []
     for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
       const intentId = document.orderedIntentIds[index]
       const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
       // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
-      if (intentId !== undefined && reference !== undefined)
-        exits.push([
-          JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
-          reference.referencePriceMicros,
-        ])
+      if (intentId === undefined || reference === undefined) continue
+      const key = JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol])
+      const release =
+        target?.schemaVersion === 'bayn.jev-exit-target.v5' && target.sessionDate === date
+          ? projectRelease(target, leg.symbol)
+          : undefined
+      exits.push([key, { reference: reference.referencePriceMicros, ...(release === undefined ? {} : { release }) }])
     }
     return { ...empty, ...base, exits }
   }
@@ -1450,7 +1489,7 @@ const readDecisions = (
       const v53ExitPlans = new Map<string, V53ExitPlan>()
       const nextOpens = new Set<string>()
       const protocols = new Set<string>()
-      const exits = new Map<string, string>()
+      const exits = new Map<string, ProjectedExit>()
       const entryBindings = new Map<string, string | null>()
       let unverifiedDecisions = 0
 
@@ -1462,7 +1501,8 @@ const readDecisions = (
         calendars.push(...projected.calendars)
         for (const nextOpen of projected.nextOpens) nextOpens.add(nextOpen)
         if (projected.protocol !== undefined) protocols.add(projected.protocol)
-        for (const [key, value] of projected.exits) exits.set(key, value)
+        for (const [key, value] of projected.exits)
+          exits.set(key, exits.has(key) ? { reference: value.reference } : value)
         for (const evaluation of projected.jevEvaluations) {
           if (seenJevEvalIds.has(evaluation.id)) continue
           seenJevEvalIds.add(evaluation.id)
@@ -1788,6 +1828,7 @@ const readSession = (
     const timedFills = yield* sql`
       SELECT f.fill_id AS id,f.broker_order_id AS "orderId",f.symbol,f.side,
         f.source_timestamp AS at,
+        to_char(e.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "observedAt",
         CASE WHEN r.recorded_at IS NOT NULL AND e.observed_at IS NOT NULL
           THEN to_char(greatest(r.recorded_at,e.observed_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
         END AS "availableAt",
@@ -1805,16 +1846,18 @@ const readSession = (
         AND f.symbol NOT LIKE '%/%'
     `.pipe(read(TimedFill))
     const available = new Map(timedFills.map((f) => [f.id, f.availableAt]))
-    const fills = timedFills.map(({ availableAt: _, ...fill }) => fill)
+    const fillObserved = new Map(timedFills.map((f) => [f.id, f.observedAt]))
+    const fills = timedFills.map(({ availableAt: _, observedAt: _observedAt, ...fill }) => fill)
 
     const storedOrders = yield* sql`
       WITH history AS MATERIALIZED (
-        SELECT o.*,e.occurred_at,e.source_sequence
+        SELECT o.*,e.occurred_at,e.observed_at,e.source_sequence
         FROM orders o JOIN broker_events e USING (event_id)
         WHERE o.account_id=${account} AND e.occurred_at<${endAt} AND o.symbol NOT LIKE '%/%'
       ), latest AS (
-        SELECT DISTINCT ON (broker_order_id) * FROM history
-        ORDER BY broker_order_id,broker_updated_at COLLATE "C" DESC,source_sequence DESC
+        SELECT DISTINCT ON (broker_order_id) *,
+          min(observed_at) OVER (PARTITION BY broker_order_id,broker_updated_at COLLATE "C",status) AS first_seen
+        FROM history ORDER BY broker_order_id,broker_updated_at COLLATE "C" DESC,source_sequence DESC
       ), first AS (
         SELECT DISTINCT ON (broker_order_id) * FROM history
         ORDER BY broker_order_id,broker_updated_at COLLATE "C",source_sequence
@@ -1829,6 +1872,9 @@ const readSession = (
           THEN o.broker_updated_at END AS "terminalAt",
         (o.parent_broker_order_id IS NOT NULL OR coalesce(m.protection->>'_tag','') IN
           ('Oco','EquityShortOco','StopLimit','EquityShortStopLimit')) AS protective,
+        to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "intentCreatedAt",
+        CASE WHEN o.status='CANCELED'
+          THEN to_char(o.first_seen AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS "canceledObservedAt",
         m.intent_id AS "intentId",m.decision_hash AS "strategyDecisionHash",
         m.protection->>'entryDecisionHash' AS "protectionEntryHash"
       FROM latest o JOIN first f USING (broker_order_id)
@@ -1845,20 +1891,38 @@ const readSession = (
         OR o.broker_order_id=ANY(${fills.map(({ orderId }) => orderId)}::text[])
     `.pipe(read(StoredOrder))
     const entriesById = new Set(entries.map(({ id }) => id))
+    const canceledObserved = new Map<string, string>()
+    const releases = new Map<string, Omit<ReleasePlan, 'entryHash'> & { intentCreatedAt: string }>()
     const orders = storedOrders.map(
-      ({ intentId, strategyDecisionHash, protectionEntryHash, submitStartedAt, brokerAckAt, ...order }) => ({
-        ...order,
-        ...(submitStartedAt === undefined || submitStartedAt === null ? {} : { submitStartedAt }),
-        ...(brokerAckAt === undefined || brokerAckAt === null ? {} : { brokerAckAt }),
-        entryId:
-          intentId !== null && entriesById.has(intentId)
-            ? intentId
-            : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
-        // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
-        exitReferenceMicros: order.protective
-          ? (order.stopMicros ?? order.limitMicros)
-          : (exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol])) ?? null),
-      }),
+      ({
+        intentId,
+        strategyDecisionHash,
+        protectionEntryHash,
+        submitStartedAt,
+        brokerAckAt,
+        intentCreatedAt,
+        canceledObservedAt,
+        ...order
+      }) => {
+        if (canceledObservedAt !== null) canceledObserved.set(order.id, canceledObservedAt)
+        const exit = exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol]))
+        if (!order.protective && exit?.release !== undefined && intentCreatedAt !== null) {
+          const { entryHash, ...plan } = exit.release
+          const entryId = entryBindings.get(JSON.stringify([entryHash, order.symbol]))
+          if (entryId === plan.entryId) releases.set(order.id, { ...plan, intentCreatedAt })
+        }
+        return {
+          ...order,
+          ...(submitStartedAt === undefined || submitStartedAt === null ? {} : { submitStartedAt }),
+          ...(brokerAckAt === undefined || brokerAckAt === null ? {} : { brokerAckAt }),
+          entryId:
+            intentId !== null && entriesById.has(intentId)
+              ? intentId
+              : (entryBindings.get(JSON.stringify([protectionEntryHash, order.symbol])) ?? null),
+          // A child's trigger or profit limit is a precommitted exit benchmark, not its execution price.
+          exitReferenceMicros: order.protective ? (order.stopMicros ?? order.limitMicros) : (exit?.reference ?? null),
+        }
+      },
     )
 
     const stopSymbols = [
@@ -1986,6 +2050,7 @@ const readSession = (
       orders,
       fills,
       available,
+      exitTiming: { releases, fillObserved, canceledObserved },
       controllerRefs,
       observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
@@ -2103,7 +2168,7 @@ export const readTimedProfitability = (
         if (initial === null) return null
         const { cut, refs } = initial
         const decisions = yield* readDecisions(sql, account, date, refs)
-        const { observations, controllerRefs, available, ...session } = yield* auditSnapshot(sql)(
+        const { observations, controllerRefs, available, exitTiming, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
         const { positionMarks, ...timing } = yield* readController(sql, date, cut, controllerRefs, session.calendar)
@@ -2122,6 +2187,7 @@ export const readTimedProfitability = (
             // Absence means no retained quotes. Null flags invalid evidence.
             ...(positionMarks?.length === 0 ? {} : { positionMarks }),
             available,
+            ...(exitTiming.releases.size > 0 && { exitTiming }),
             decisions: decisions.decisions,
             entryBindings: decisions.entryBindings,
             v53ExitPlans: decisions.v53ExitPlans,
@@ -2140,6 +2206,10 @@ export const readTimedProfitability = (
       clocks: new Map(rows.map((row) => [row.session.date, row.clocks])),
     }
   })
+
+export type AuditClocks = NonNullable<
+  ReturnType<Effect.Success<ReturnType<typeof readTimedProfitability>>['clocks']['get']>
+>
 
 // Keep the sidecar out of the immutable v3 audit evidence and qualification hashes.
 export const readProfitability = (...args: Parameters<typeof readTimedProfitability>) =>
