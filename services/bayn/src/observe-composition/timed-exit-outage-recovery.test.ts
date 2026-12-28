@@ -846,20 +846,19 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
       cycleId: f.baseCycle.identity.cycleId,
       maximumHoldExitAt: f.maximumHoldExitAt,
       maximumHoldDueAt: f.maximumHoldDueAt,
+      fillTiming: 'UNVERIFIED',
       reason: 'NO_ADMISSIBLE_CUT',
       remainingBudgetMs: Date.parse(f.maximumHoldDueAt) - Date.parse(f.maximumHoldExitAt),
     })
@@ -1015,20 +1014,19 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(deadlineMisses).toHaveLength(1)
     expect(deadlineMisses[0]?.level).toBe('Error')
     expect(deadlineMisses[0]?.annotations).toMatchObject({
       cycleId: f.baseCycle.identity.cycleId,
       reason: 'NO_ADMISSIBLE_CUT',
+      fillTiming: 'UNVERIFIED',
       deadlineOverrunMs: 1_000,
     })
     expect(recoveries).toHaveLength(1)
@@ -1167,7 +1165,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       }
 
       const windowMisses = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+        (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
       )
       expect(windowMisses).toHaveLength(1)
       expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2230,13 +2228,9 @@ describe('Jev timed-exit outage recovery and signaling', () => {
             waitReason: 'POST_MUTATION_RECONCILIATION',
           })
           expect(
-            logs.entries.filter(
-              (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
-            ),
+            logs.entries.filter((e) => e.message === 'Jev timed exit broker evidence missing in exit window'),
           ).toHaveLength(0)
-          expect(
-            logs.entries.filter((e) => e.message === 'Jev timed exit observation recovered after missed window'),
-          ).toHaveLength(0)
+          expect(logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')).toHaveLength(0)
 
           // Pass 3: broker fails with NO_ADMISSIBLE_CUT while settling cancellation
           unavailable = true
@@ -2330,14 +2324,12 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2529,14 +2521,12 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     }
 
     const windowMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
     )
     const deadlineMisses = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+      (e) => e.message === 'Jev timed exit broker evidence missing at deadline',
     )
-    const recoveries = logs.entries.filter(
-      (e) => e.message === 'Jev timed exit observation recovered after missed window',
-    )
+    const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
     expect(windowMisses).toHaveLength(1)
     expect(windowMisses[0]?.level).toBe('Warn')
     expect(windowMisses[0]?.annotations).toMatchObject({
@@ -2819,15 +2809,11 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       }
 
       expect(scans).toEqual([...ids, ...ids, ...ids, ...ids])
-      const deadlines = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
-      )
+      const deadlines = logs.entries.filter((e) => e.message === 'Jev timed exit broker evidence missing at deadline')
       const windowMisses = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+        (e) => e.message === 'Jev timed exit broker evidence missing in exit window',
       )
-      const recoveries = logs.entries.filter(
-        (e) => e.message === 'Jev timed exit observation recovered after missed window',
-      )
+      const recoveries = logs.entries.filter((e) => e.message === 'Jev timed exit observation gap ended')
       const due = unresolved ? [] : scenario === 'borrowed' ? ids.slice(1) : ids
       for (const [signals, expected] of [
         [deadlines, due],
@@ -2840,6 +2826,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       for (const id of due) {
         const index = ids.indexOf(id)
         expect(deadlines.find((e) => e.annotations['cycleId'] === id)?.annotations).toMatchObject({
+          fillTiming: 'UNVERIFIED',
           reason:
             scenario === 'outage' || scenario === 'pending' || (scenario === 'mixed pending' && index === 0)
               ? 'BROKER_OBSERVATION_PENDING'

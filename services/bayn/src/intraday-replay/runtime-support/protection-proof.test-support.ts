@@ -120,7 +120,7 @@ export const verifyProtectionReleaseProofStep = (ctx: RuntimeScenarioContext, cy
       expect(basis.frontier.observationQuotaGeneration).toBeDefined()
     const claims = yield* Effect.all(
       ['first-proof', 'duplicate-proof'].map((id) =>
-        observationStore.reserveProtectionRead(basis.command, id, 1_800, basis.retainedIntent !== undefined),
+        observationStore.reserveProtectionRead(basis.command, id, 1_800, basis.retainedIntents.length),
       ),
       { concurrency: 2 },
     )
