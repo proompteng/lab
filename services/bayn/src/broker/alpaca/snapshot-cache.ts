@@ -135,6 +135,13 @@ const unavailableOpenOrders = (message: string, reason: SnapshotFailureReason = 
     observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected),
   )
 
+const feeAuthorityUnavailable = (
+  reason: 'ActivityVersionChanged' | 'FeeWitnessVersionChanged' | 'FeeAuthorityMismatch',
+) => {
+  const message = 'Alpaca Activity SSE and fee authority have not converged'
+  return observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected)
+}
+
 interface ResolvedReplacedStopLineage {
   readonly chainParents: ReadonlyMap<string, string>
   readonly chainTips: ReadonlyMap<string, string>
@@ -722,12 +729,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     const fees = yield* readFeePages(fresh)
                     const confirmed = yield* accountActivity
                     const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                      return yield* observationUnavailable(
-                        'Alpaca Activity SSE and fee authority have not converged',
-                        undefined,
-                        BrokerPollFailureReason.SnapshotRejected,
-                      )
+                    if (confirmed.version !== cut.version)
+                      return yield* feeAuthorityUnavailable('ActivityVersionChanged')
+                    if (pendingCashFeeCount === undefined) return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                     if (pendingCashFeeCount === 0) {
                       verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
                     }
@@ -748,14 +752,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                       if (
                         confirmed.feeVersion !== witnesses.feeVersion ||
                         (capturedRetainedFeeVersion !== undefined &&
-                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
-                        pendingCashFeeCount === undefined
+                          capturedRetainedFeeVersion !== witnesses.feeVersion)
                       )
-                        return yield* observationUnavailable(
-                          'Alpaca Activity SSE and fee authority have not converged',
-                          undefined,
-                          BrokerPollFailureReason.SnapshotRejected,
-                        )
+                        return yield* feeAuthorityUnavailable('FeeWitnessVersionChanged')
+                      if (pendingCashFeeCount === undefined)
+                        return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                       capturedRetainedFeeVersion = witnesses.feeVersion
                       return { fees, pendingCashFeeCount }
                     }),

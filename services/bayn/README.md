@@ -524,6 +524,9 @@ includes unstable history; the existing broad `TIMEOUT` kind alone does not esta
 reads only allowlisted data fields from the direct typed reconciliation cause, never messages,
 accessors, payloads or recursively nested causes. Snapshot failures additionally report
 `broker.snapshot_failure_reason` on the warning and the `bayn.broker.observation.poll` span.
+`ActivityVersionChanged` means a broker event arrived during capture. `FeeWitnessVersionChanged`
+means retained fee evidence changed. `FeeAuthorityMismatch` means the current evidence cannot
+establish the pending cash fee count. All three reject the snapshot until a new capture succeeds.
 For open orders, `OpenProtectionChildTimeMismatch` means only time fields differ after the precision check.
 `OpenProtectionChildConflict` means other child terms differ. `OpenOrderHistoryRejected` covers remaining
 local completeness and lineage rejections. Fill convergence failures describe only the first rejected
