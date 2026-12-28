@@ -10,6 +10,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'tools/jev/receipt-observability-export.integration.test.ts',
   'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'tools/reports/live-profitability/overnight.integration.test.ts',
+  'tools/reports/scorecard/execution-quality-postgres.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',

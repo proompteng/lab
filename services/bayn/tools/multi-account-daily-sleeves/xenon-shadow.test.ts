@@ -215,6 +215,7 @@ const runScore = (
           windowSessions: 30,
           fillSlippage: [],
           orderChurn: [],
+          postedFees: [],
           windowFilledIntents: { overall: 0, byStrategySymbol: [] },
         },
         daily: { intradayAccountId: accountId, date, strategyProtocol },

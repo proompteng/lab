@@ -65,7 +65,17 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
   observedSessions: Count,
   firstSession: Schema.NullOr(Date),
   lastSession: Schema.NullOr(Date),
-  summary: Schema.Struct(ExecutionQualityMetrics),
+  summary: Schema.Struct({
+    ...ExecutionQualityMetrics,
+    postedFeeDebitMicros: Schema.optionalKey(Money),
+    postedCoinCostMicros: Schema.optionalKey(Money),
+    pendingPostedFeeCount: Schema.optionalKey(Schema.NullOr(Count)),
+    unverifiedFeeDateCount: Schema.optionalKey(Schema.NullOr(Count)),
+    observedFeeMicros: Schema.optionalKey(Money),
+    cryptoCashAccrualsUnverified: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    totalFeeMicros: Schema.optionalKey(Money),
+    avgTotalFeeBps: Schema.optionalKey(FiniteOrNull),
+  }),
   byStrategySymbol: Schema.Array(
     Schema.Struct({
       strategyName: Schema.NullOr(Text),
