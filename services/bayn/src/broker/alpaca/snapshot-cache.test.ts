@@ -4154,4 +4154,210 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       }),
     )
   })
+
+  test('preserves verifiedFees across generation gaps when Activity SSE sessionEvidence matches, and clears on sessionEvidence change, feeVersion change, clock regression, or failure', async () => {
+    const fees: FeeActivity[] = [
+      { accountId, activityId: 'fee-initial', date: '2026-11-13', netAmountMicros: '-10000' },
+    ]
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'streamed-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-11-13' },
+      }),
+    ).key
+    const feeCounts = new Map([[feeKey, 1]])
+    const source = fixture({ fees })
+    let sessionEvidence = 'session-1:request-1'
+    let feeVersion = 'fee-v1'
+    const read: BrokerReadShape = {
+      ...source.read,
+      fillActivities: () => Effect.die('unexpected REST fill read'),
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: `v-${feeVersion}`,
+          feeVersion,
+          sessionEvidence,
+          fills: [],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-11-13T18:00:01.000Z'))
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+        const feeReads = () => source.calls.filter((call) => call === 'fees').length
+
+        // Gen 1 populates verifiedFees bound to sessionEvidence.
+        yield* observe(1)
+        expect(feeReads()).toBe(1)
+
+        // Gen 3 (post-mutation generation gap) with unchanged sessionEvidence and feeVersion reuses verifiedFees.
+        yield* TestClock.adjust(1_000)
+        yield* observe(3)
+        expect(feeReads()).toBe(1)
+
+        // Changing sessionEvidence across a generation gap MUST force a fresh REST fee read.
+        sessionEvidence = 'session-2:request-2'
+        yield* TestClock.adjust(1_000)
+        yield* observe(5)
+        expect(feeReads()).toBe(2)
+
+        // Changing feeVersion on a continuous generation MUST clear verifiedFees and re-read REST fees.
+        feeVersion = 'fee-v2'
+        yield* TestClock.adjust(1_000)
+        yield* observe(6)
+        expect(feeReads()).toBe(3)
+
+        // Clock regression on a generation gap (previous is undefined, lastCompletedAt catches it) MUST clear verifiedFees.
+        yield* TestClock.setTime(Date.parse('2026-11-13T18:00:00.500Z'))
+        yield* observe(8)
+        expect(feeReads()).toBe(4)
+
+        // Capture failure MUST clear verifiedFees atomically.
+        source.failAccount(
+          new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic account error',
+          }),
+        )
+        expect(Result.isFailure(yield* observe(10).pipe(Effect.result))).toBe(true)
+        source.failAccount(undefined)
+        yield* TestClock.adjust(1_000)
+        yield* observe(12)
+        expect(feeReads()).toBe(5)
+      }),
+    )
+  })
+
+  test('reuses verified replaced stop predecessors across post-mutation generation gaps and clears on failure or clock regression', async () => {
+    const template = observedBrokerSnapshotFixture(accountId, '2026-12-10T16:30:00.000Z', '2026-12-10T15:30:00.28267Z')
+    const baseParent = template.snapshot.history.orders.rows[0]!.value
+    const baseFill = template.snapshot.history.fills[0]!.value
+    const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseParent
+    const profit: Order = {
+      ...openBase,
+      brokerOrderId: 'cache-profit',
+      parentBrokerOrderId: baseParent.brokerOrderId,
+      clientOrderId: 'cache-profit-client',
+      symbol: 'AAPL',
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.New,
+      limitPriceMicros: '205000000',
+      createdAt: '2026-12-10T15:30:00.28267Z',
+      submittedAt: '2026-12-10T15:30:00.28267Z',
+      updatedAt: '2026-12-10T15:30:00.28267Z',
+    }
+    const priorStop: Order = {
+      ...profit,
+      brokerOrderId: 'cache-stop-0',
+      clientOrderId: 'cache-stop-0-client',
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Replaced,
+      stopPriceMicros: '198000000',
+      limitPriceMicros: '197800000',
+      replacedAt: '2026-12-10T16:05:00.123456Z',
+      replacedBy: 'cache-stop-1',
+      updatedAt: '2026-12-10T16:05:00.123456Z',
+    }
+    const replacementStop: Order = {
+      ...profit,
+      brokerOrderId: 'cache-stop-1',
+      clientOrderId: 'cache-stop-1-client',
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.New,
+      stopPriceMicros: '200100000',
+      limitPriceMicros: '199900000',
+      replaces: 'cache-stop-0',
+      createdAt: '2026-12-10T16:05:00.123456Z',
+      submittedAt: '2026-12-10T16:05:00.123456Z',
+      updatedAt: '2026-12-10T16:05:00.123456Z',
+    }
+    const { parentBrokerOrderId: _p0, ...standalonePrior } = priorStop
+    const { parentBrokerOrderId: _p1, ...standaloneReplacement } = replacementStop
+    const { parentBrokerOrderId: _pp, ...standaloneProfit } = profit
+    const parent: Order = {
+      ...baseParent,
+      symbol: 'AAPL',
+      orderClass: OrderClass.Bracket,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.Filled,
+      legs: [profit, replacementStop],
+    }
+    const source = fixture({
+      orders: [parent],
+      openOrders: [standaloneProfit, standaloneReplacement],
+      fills: [baseFill],
+    })
+    const orderByIdCalls: string[] = []
+    const read: BrokerReadShape = {
+      ...source.read,
+      orderById: (id) =>
+        Effect.gen(function* () {
+          orderByIdCalls.push(id)
+          const observedAt = yield* currentUtcInstant
+          const value = { ...(id === priorStop.brokerOrderId ? standalonePrior : standaloneReplacement), observedAt }
+          return {
+            value,
+            evidence: {
+              requestId: `direct-${orderByIdCalls.length}`,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+            },
+          }
+        }),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-12-10T16:30:00.000Z'))
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        // Cold capture reads omitted predecessor on both sides of the bracket (2 calls).
+        yield* observe(1)
+        expect(orderByIdCalls).toEqual(['cache-stop-0', 'cache-stop-0'])
+
+        // Post-mutation generation gap reuses the verified replaced stop predecessor (0 calls).
+        yield* TestClock.adjust(1_000)
+        yield* observe(3)
+        expect(orderByIdCalls).toEqual(['cache-stop-0', 'cache-stop-0'])
+
+        // Clock regression clears verifiedReplacedStops and forces re-read on both sides (2 more calls).
+        yield* TestClock.setTime(Date.parse('2026-12-10T16:29:59.000Z'))
+        yield* observe(5)
+        expect(orderByIdCalls).toHaveLength(4)
+
+        // Capture failure clears verifiedReplacedStops and forces re-read on both sides (2 more calls).
+        source.failAccount(
+          new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic account error',
+          }),
+        )
+        expect(Result.isFailure(yield* observe(7).pipe(Effect.result))).toBe(true)
+        source.failAccount(undefined)
+        yield* TestClock.adjust(1_000)
+        yield* observe(9)
+        expect(orderByIdCalls).toHaveLength(6)
+      }),
+    )
+  })
 })

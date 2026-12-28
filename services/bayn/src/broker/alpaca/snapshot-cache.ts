@@ -644,10 +644,20 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
         readonly retainedFeeVersion?: string
       }
     | undefined
-  let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
-  const clearCache = () => {
+  let verifiedFees:
+    | {
+        readonly feeVersion: string
+        readonly sessionEvidence: string | undefined
+        readonly rows: readonly Observed<FeeActivity>[]
+      }
+    | undefined
+  let verifiedReplacedStops = new Map<string, Observed<Order>>()
+  let lastCompletedAt: string | undefined
+  const clearAllCaches = () => {
     previous = undefined
     verifiedFees = undefined
+    verifiedReplacedStops = new Map()
+    lastCompletedAt = undefined
   }
   return (
     fresh: BrokerReadShape,
@@ -657,20 +667,29 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     let capturedRetainedFeeVersion: string | undefined
     let capturedOrderPageCursors: readonly string[] | undefined
     let capturedHistoryHash: string | undefined
+    let capturedReplacedStops: readonly Observed<Order>[] | undefined
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
           capturedOrderPageCursors = undefined
           capturedHistoryHash = undefined
+          capturedReplacedStops = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
+          const clockRegressed =
+            (previous !== undefined && (previous.completedAt > startedAt || previous.completedAt > now)) ||
+            (lastCompletedAt !== undefined && (lastCompletedAt > startedAt || lastCompletedAt > now))
           const generationContinuous =
-            previous !== undefined &&
-            previous.completedAt <= startedAt &&
-            previous.completedAt <= now &&
-            ticket.generation === previous.generation + 1
-          if (!generationContinuous) clearCache()
+            !clockRegressed && previous !== undefined && ticket.generation === previous.generation + 1
+          if (clockRegressed) {
+            clearAllCaches()
+          } else if (!generationContinuous) {
+            previous = undefined
+            if (verifiedFees?.sessionEvidence === undefined) {
+              verifiedFees = undefined
+            }
+          }
           const accountActivity = fresh.accountActivity
           const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
@@ -686,8 +705,15 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                   _tag: 'Complete',
                   read: Effect.gen(function* () {
                     const cut = yield* accountActivity
-                    if (verifiedFees?.feeVersion === cut.feeVersion)
-                      return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
+                    const canReuseVerifiedFees =
+                      verifiedFees !== undefined &&
+                      verifiedFees.feeVersion === cut.feeVersion &&
+                      (generationContinuous
+                        ? verifiedFees.sessionEvidence === undefined ||
+                          cut.sessionEvidence === verifiedFees.sessionEvidence
+                        : verifiedFees.sessionEvidence !== undefined &&
+                          cut.sessionEvidence === verifiedFees.sessionEvidence)
+                    if (canReuseVerifiedFees) return { cut, fees: verifiedFees!.rows, pendingCashFeeCount: 0 }
                     if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
                     const fees = yield* readFeePages(fresh)
                     const confirmed = yield* accountActivity
@@ -699,7 +725,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                         BrokerPollFailureReason.SnapshotRejected,
                       )
                     if (pendingCashFeeCount === 0) {
-                      verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                      verifiedFees = {
+                        feeVersion: cut.feeVersion,
+                        sessionEvidence: confirmed.sessionEvidence,
+                        rows: fees,
+                      }
                     }
                     sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
                     return { cut: confirmed, ...sampledFees }
@@ -744,7 +774,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
               }
             } else {
               const cut = yield* accountActivity
-              const feeVersionChanged = verifiedFees?.feeVersion !== cut.feeVersion
+              const feeVersionChanged =
+                verifiedFees?.feeVersion !== cut.feeVersion ||
+                (verifiedFees?.sessionEvidence !== undefined && verifiedFees.sessionEvidence !== cut.sessionEvidence)
               if (feeVersionChanged || previous.latestFillId !== (cut.fills.at(-1)?.value.activityId ?? null)) {
                 previous = undefined
                 if (feeVersionChanged) verifiedFees = undefined
@@ -765,14 +797,23 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 previous?.historyHash,
                 readFeePages(fresh),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
+                verifiedReplacedStops,
+                startedAt,
               ),
               configuration: fresh.accountConfiguration,
             },
             { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
+          const {
+            orderPageCursors,
+            historyHash,
+            replacedStopPredecessors,
+            openOrders: rawOpenOrders,
+            ...capture
+          } = value.capture
           capturedOrderPageCursors = orderPageCursors
           capturedHistoryHash = historyHash
+          capturedReplacedStops = replacedStopPredecessors
           const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
@@ -797,6 +838,14 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
               if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
                 pages.orders = capturedOrderPageCursors
               }
+              if (Exit.isSuccess(exit) && capturedReplacedStops !== undefined) {
+                verifiedReplacedStops = new Map(
+                  capturedReplacedStops.map((entry) => [entry.value.brokerOrderId, entry]),
+                )
+              }
+              if (Exit.isSuccess(exit)) {
+                lastCompletedAt = exit.value.completedAt
+              }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               if (Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined) {
                 previous = {
@@ -810,7 +859,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     : { retainedFeeVersion: capturedRetainedFeeVersion }),
                 }
               } else {
-                clearCache()
+                clearAllCaches()
               }
             }),
           ),

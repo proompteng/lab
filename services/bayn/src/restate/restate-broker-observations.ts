@@ -154,10 +154,10 @@ export const brokerObservationOwnerMachine = setup({
       on: {
         RECONCILE: [
           { guard: 'hasNoPendingNotification', target: 'CaptureScheduled', actions: 'setPendingNotification' },
-          { guard: 'isNewerPendingNotification', target: 'CaptureScheduled', actions: 'recordDirtyNotification' },
+          { guard: 'isNewerPendingNotification', target: 'CaptureScheduled', actions: 'setPendingNotification' },
           { target: 'CaptureScheduled' },
         ],
-        MUTATION_REFRESH: { target: 'CaptureScheduled' },
+        MUTATION_REFRESH: { target: 'CaptureScheduled', actions: 'clearNotifications' },
         START_CAPTURE: [
           { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
           { target: 'Capturing', actions: 'resetQuotaRetries' },
@@ -212,10 +212,10 @@ export const brokerObservationOwnerMachine = setup({
       on: {
         RECONCILE: [
           { guard: 'hasNoPendingNotification', target: 'QuotaBackoff', actions: 'setPendingNotification' },
-          { guard: 'isNewerPendingNotification', target: 'QuotaBackoff', actions: 'recordDirtyNotification' },
+          { guard: 'isNewerPendingNotification', target: 'QuotaBackoff', actions: 'setPendingNotification' },
           { target: 'QuotaBackoff' },
         ],
-        MUTATION_REFRESH: { target: 'QuotaBackoff' },
+        MUTATION_REFRESH: { target: 'QuotaBackoff', actions: 'clearNotifications' },
         START_CAPTURE: [
           { guard: 'hasDirtyNotification', target: 'CapturingWithDirtyRequeue', actions: 'resetQuotaRetries' },
           { target: 'Capturing', actions: 'resetQuotaRetries' },
@@ -502,8 +502,16 @@ export const makeBaynBrokerObservations = (
         await schedule(ctx, 'capture', state, Math.max(now + coalescingDelayMs, poll.nextPollNotBeforeMs))
       }
     } else {
-      const recoveryAt = now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs)
-      await schedule(ctx, 'capture', state, Math.max(recoveryAt, poll.nextPollNotBeforeMs))
+      const dueAt =
+        poll._tag === 'QuotaWait'
+          ? poll.nextPollNotBeforeMs > now
+            ? poll.nextPollNotBeforeMs
+            : now + recoveryDelayMs
+          : Math.max(
+              now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs),
+              poll.nextPollNotBeforeMs,
+            )
+      await schedule(ctx, 'capture', state, dueAt)
     }
     return state
   }
@@ -565,17 +573,16 @@ export const makeBaynBrokerObservations = (
               type: 'RECONCILE',
               notificationId: receipt.eventId,
             })
-            if (
-              ownerAfter.context.dirtyNotificationId !== undefined &&
-              ownerAfter.context.dirtyNotificationId !== dirty?.notificationId
-            ) {
-              ctx.set(
-                dirtyRequeueKey,
-                decode(DirtyRequeueStateSchema, {
-                  notificationId: ownerAfter.context.dirtyNotificationId,
-                  sequence: (dirty?.sequence ?? 0) + 1,
-                }),
-              )
+            if (ownerAfter.context.pendingNotificationId !== current.pendingNotificationId) {
+              ctx.set(key, {
+                ...current,
+                ...(ownerAfter.context.pendingNotificationId === undefined
+                  ? {}
+                  : { pendingNotificationId: ownerAfter.context.pendingNotificationId }),
+              })
+            }
+            if (dirty !== null && ownerAfter.context.dirtyNotificationId === undefined) {
+              ctx.clear(dirtyRequeueKey)
             }
             return
           }
@@ -683,6 +690,7 @@ export const makeBaynBrokerObservations = (
           }
           ctx.set(key, state)
           ctx.clear(activityEvidenceKey)
+          ctx.clear(dirtyRequeueKey)
           const cycleId = binding.cycleId
           if (cycleId !== undefined) {
             let probe: ProtectionReleaseProbeResult | null = null

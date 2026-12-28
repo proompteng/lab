@@ -704,39 +704,31 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.reconcile(h.context, receipt)
     await h.handlers.reconcile(h.context, { eventId: 'e'.repeat(64) })
     expect(h.invalidations()).toBe(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: receipt.eventId, sequence: 1 })
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: 'e'.repeat(64), sequence: 1 })
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.timers()).toEqual([])
   })
-  test('coalesces a hundred unique queued wakeups into one quota-paced capture plus one dirty-requeue follow-up', async () => {
+  test('coalesces a hundred unique queued wakeups into a single quota-paced capture', async () => {
     const h = harness({ state: active({ nextCaptureNotBeforeMs: initialNow + 16_800 }) })
     for (let i = 0; i < 100; i++) await h.handlers.reconcile(h.context, { eventId: i.toString(16).padStart(64, '0') })
     expect(h.calls().polls).toBe(0)
     expect(h.timers()).toHaveLength(1)
     expect(h.invalidations()).toBe(1)
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
+    expect(h.durable.has('dirty-requeue')).toBe(false)
+    expect(h.state()?.pendingNotificationId).toBe((99).toString(16).padStart(64, '0'))
     expect(h.timers()[0]?.delay?.milliseconds).toBe(16_800)
     const capture = h.timers()[0]
     if (capture === undefined) throw new Error('missing coalesced capture')
     h.advance(16_800)
     await h.handlers.capture(h.context, capture.parameter)
     expect(h.calls().polls).toBe(1)
-    // Latest notification arriving behind pendingNotificationId promotes to a single follow-up capture instead of being dropped.
-    expect(h.state()).toMatchObject({
-      captureScheduled: true,
-      pendingNotificationId: (99).toString(16).padStart(64, '0'),
-    })
-    await h.handlers.capture(h.context, capture.parameter)
-    expect(h.calls().polls).toBe(1)
-    const followUp = h.timers().at(-1)
-    if (followUp === undefined || followUp.method !== 'capture') throw new Error('missing follow-up capture')
-    h.advance(100)
-    await h.handlers.capture(h.context, followUp.parameter)
-    expect(h.calls().polls).toBe(2)
     expect(h.state()?.captureScheduled).toBe(false)
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.timers().at(-1)?.method).toBe('freshness')
   })
 
-  test('reconcile arriving while pendingNotificationId is occupied records dirtyRequeue and schedules follow-up on publish', async () => {
+  test('reconcile arriving before capture starts updates pendingNotificationId without writing dirtyRequeue', async () => {
     const notif1 = '1'.repeat(64)
     const notif2 = '2'.repeat(64)
     const notif3 = '3'.repeat(64)
@@ -746,34 +738,60 @@ describe('event-driven Restate broker observation owner', () => {
     await h.handlers.reconcile(h.context, { eventId: notif3 })
     expect(h.invalidations()).toBe(1)
     expect(h.timers()).toHaveLength(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif1 })
-    expect(h.durable.get('dirty-requeue')).toEqual({ notificationId: notif3, sequence: 2 })
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif3 })
+    expect(h.durable.has('dirty-requeue')).toBe(false)
 
     const firstCapture = h.timers()[0]!
     h.advance(100)
     await h.handlers.capture(h.context, firstCapture.parameter)
     expect(h.calls().polls).toBe(1)
     expect(h.durable.has('dirty-requeue')).toBe(false)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif3 })
-    const secondCapture = h.timers().at(-1)
-    expect(secondCapture).toMatchObject({ method: 'capture', delay: { milliseconds: 100 } })
-
-    h.advance(100)
-    await h.handlers.capture(h.context, secondCapture!.parameter)
-    expect(h.calls().polls).toBe(2)
     expect(h.state()?.captureScheduled).toBe(false)
     expect(h.state()?.pendingNotificationId).toBeUndefined()
     expect(h.timers().at(-1)?.method).toBe('freshness')
 
-    // Duplicate of the same pending notification id does not trigger a dirty requeue.
-    const dup = harness({ state: active() })
-    await dup.handlers.reconcile(dup.context, { eventId: notif1 })
-    await dup.handlers.reconcile(dup.context, { eventId: notif1 })
-    expect(dup.durable.has('dirty-requeue')).toBe(false)
-    dup.advance(100)
-    await dup.handlers.capture(dup.context, dup.timers()[0]!.parameter)
-    expect(dup.calls().polls).toBe(1)
-    expect(dup.state()?.captureScheduled).toBe(false)
+    // An uncovered notification arriving after publish still invalidates and schedules a follow-up capture.
+    const notif4 = '4'.repeat(64)
+    await h.handlers.reconcile(h.context, { eventId: notif4 })
+    expect(h.invalidations()).toBe(2)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: notif4 })
+    const followUpCapture = h.timers().at(-1)
+    expect(followUpCapture).toMatchObject({ method: 'capture', delay: { milliseconds: 100 } })
+    h.advance(100)
+    await h.handlers.capture(h.context, followUpCapture!.parameter)
+    expect(h.calls().polls).toBe(2)
+    expect(h.state()?.captureScheduled).toBe(false)
+  })
+
+  test('refresh clears any stale dirty-requeue state and pre-existing pending notification', async () => {
+    const h = harness({
+      state: active({ captureScheduled: true, pendingNotificationId: '1'.repeat(64) }),
+    })
+    h.durable.set('dirty-requeue', { notificationId: '2'.repeat(64), sequence: 1 })
+    await h.handlers.refresh(h.context, { sourceRevision })
+    expect(h.durable.has('dirty-requeue')).toBe(false)
+    expect(h.state()?.pendingNotificationId).toBeUndefined()
+    expect(h.state()?.captureScheduled).toBe(true)
+    expect(h.timers()).toHaveLength(1)
+  })
+
+  test('QuotaWait schedules at the exact future durable deadline and falls back to recoveryDelayMs when elapsed', async () => {
+    const future = harness({
+      state: active({ captureScheduled: true }),
+      quotaDeadline: initialNow + 544,
+    })
+    await future.handlers.capture(future.context, tick(active()))
+    expect(future.calls().polls).toBe(0)
+    expect(future.timers()).toHaveLength(1)
+    expect(future.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 544 } })
+
+    const elapsed = harness({
+      state: active({ captureScheduled: true }),
+      runtime: { poll: async () => pollResult({ _tag: 'QuotaWait', nextPollNotBeforeMs: initialNow }) },
+    })
+    await elapsed.handlers.capture(elapsed.context, tick(active()))
+    expect(elapsed.timers()).toHaveLength(1)
+    expect(elapsed.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 1_000 } })
   })
 
   test('activation bounds QuotaWait retries, releases exclusive lock, and schedules delayed capture', async () => {
@@ -1391,7 +1409,7 @@ describe('event-driven Restate broker observation owner', () => {
       { snapshotHash: 'c'.repeat(64), eventId: uncoveredEventId },
     ])
     expect(h.invalidations()).toBe(1)
-    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: uncoveredEventId })
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: '5'.repeat(64) })
     expect(h.state()?.lastSnapshotHash).toBeUndefined()
     expect(h.durable.has('activity-evidence')).toBe(false)
     expect(h.timers().at(-1)).toMatchObject({ method: 'capture', delay: { milliseconds: 14_000 } })
