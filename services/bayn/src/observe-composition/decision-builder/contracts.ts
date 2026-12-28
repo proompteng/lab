@@ -30,6 +30,7 @@ import type { EntryQuoteFreshness, Policy } from '../../risk'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
 import type { ShadowDecisionError } from '../../shadow-decision'
 import type { ExecutionMarketDataBinding } from '../../shadow-decision-contract'
+import type { PersistedExecutionMarketDataRows } from '../../shadow-decision-contract/types'
 import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
 import { strategyTradingProtocol, type StrategyRuntime } from '../../strategy'
 import type { ProtectedEntryTarget, RuntimeStrategyDecision } from '../../strategy/runtime-decision'
@@ -278,7 +279,7 @@ export type CompiledObserveStrategyDecision = {
   readonly decision: RuntimeStrategyDecision
   readonly decisionSnapshotBars?: readonly IntradayBar[]
   readonly decisionMarketDataRows?: PersistedIntradaySnapshotRows
-  readonly executionMarketDataRows?: PersistedIntradaySnapshotRows
+  readonly executionMarketDataRows?: PersistedExecutionMarketDataRows
   /** Signal date remains bound separately to the execution date. */
   readonly signalDate: TargetPlannerInput['signalDate']
   readonly priceMicros: Readonly<Record<string, string>>

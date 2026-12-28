@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import { Result } from 'effect'
+import { memoize } from 'effect/Function'
 import fc from 'fast-check'
 import { initialTransition, transition, type EventFrom, type SnapshotFrom } from 'xstate'
 
@@ -38,7 +39,7 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { inspectPreparedMutation } from '@/src/observe-composition/mutation-lifecycle'
 import { quantityFromDecimal, quantityScale } from '@/src/quantity'
 
-import { checkFiniteModel, modelKey } from './check-finite-model'
+import { checkFiniteModel } from './check-finite-model'
 import { account, activeAuthority, at, brokerProbes, hash, mutationAuthorities } from './submission-model-fixtures'
 
 const submit = MutationOperation.Submit
@@ -119,7 +120,9 @@ const candidates: readonly Intent[] = [
   { ...initialIntent, quantityAtoms: '1000000000000000', notionalLimitMicros: '100000000000000' },
   ...['-1', '0', 'NaN', 'Infinity', '1e999'].map((quantityAtoms) => ({ ...initialIntent, quantityAtoms })),
 ]
-const requests = candidates.map((intent) => orderRequestBody(intent))
+const requestHashes = candidates.map((intent) =>
+  Result.map(orderRequestBody(intent), (body) => Result.getOrThrow(canonicalHashV1Result(body))),
+)
 
 type Connection = SnapshotFrom<typeof brokerConnectionMachine>
 type Cache = SnapshotFrom<typeof brokerStateCacheMachine>
@@ -176,6 +179,18 @@ const intentFact = (s: State, intent: Intent) => ({
   generationStrategyName: strategy.name,
 })
 
+// The model composes immutable snapshots. Reuse pure decisions only for identical inputs.
+const unreserved = { latest: undefined }
+const inspectSubmit = memoize(({ latest }: { readonly latest: MutationEvent | undefined }) =>
+  inspectPreparedMutation({ type: 'DISPATCH', action: 'SUBMIT', intentId, existing: latest }),
+)
+const probe = memoize((connection: Connection) =>
+  memoize(
+    (event: EventFrom<typeof brokerConnectionMachine>) => transition(brokerConnectionMachine, connection, event)[0],
+  ),
+)
+const invalidate = memoize((cache: Cache) => transition(brokerStateCacheMachine, cache, { type: 'INVALIDATE' })[0])
+
 const settle = (s: State, type: MutationEventType, events: readonly IntentEvent[]): State => {
   const { reservation } = s
   if (reservation === undefined || !allowsOutcomeEvent(reservation.latest.eventType, type)) return s
@@ -189,7 +204,7 @@ const settle = (s: State, type: MutationEventType, events: readonly IntentEvent[
     ...s,
     intent,
     reservation: { ...reservation, latest: { ...reservation.latest, eventType: type } },
-    cache: transition(brokerStateCacheMachine, s.cache, { type: 'INVALIDATE' })[0],
+    cache: invalidate(s.cache),
   }
 }
 
@@ -199,13 +214,11 @@ const settle = (s: State, type: MutationEventType, events: readonly IntentEvent[
 const step = (s: State, event: Event): State => {
   switch (event.type) {
     case 'PROBE': {
-      const [connection] = transition(brokerConnectionMachine, s.connection, event)
+      const connection = probe(s.connection)(event)
       return {
         ...s,
         connection,
-        cache: connection.matches('Usable')
-          ? s.cache
-          : transition(brokerStateCacheMachine, s.cache, { type: 'INVALIDATE' })[0],
+        cache: connection.matches('Usable') ? s.cache : invalidate(s.cache),
       }
     }
     case 'AUTHORITY':
@@ -231,17 +244,17 @@ const step = (s: State, event: Event): State => {
       }
     case 'RESERVE': {
       const intent = candidates[event.candidate]!
-      const request = requests[event.candidate]!
-      if (Result.isFailure(request)) return s
-      const existing = s.reservation?.latest
-      const disposition = inspectPreparedMutation({ type: 'DISPATCH', action: 'SUBMIT', intentId, existing })
+      const requestHash = requestHashes[event.candidate]!
+      if (Result.isFailure(requestHash)) return s
+      const reservation = s.reservation ?? unreserved
+      const disposition = inspectSubmit(reservation)
       const input = {
         intentId,
-        requestHash: Result.getOrThrow(canonicalHashV1Result(request.success)),
+        requestHash: requestHash.success,
         consistencyDelayMs: 1_000,
         occurredAt: sendAt,
       }
-      const replay = decideMutationStartReplay(submit, input, existing)
+      const replay = decideMutationStartReplay(submit, input, reservation.latest)
       if (disposition !== 'StartSubmit' || Result.isFailure(replay) || replay.success._tag === 'ReplayMutation')
         return s
       const authority = decideMutationAuthority(submit, s.authority)
@@ -325,12 +338,13 @@ const step = (s: State, event: Event): State => {
 }
 
 test('order routing: fixed-point safety and recovery over composed lifecycles', () => {
+  let edges = 0
   const size = checkFiniteModel({
     seeds: [initial],
     key: (s) => {
       // Cut IDs, authority rows and candidate indices identify the immutable fixtures.
       const { evidence } = s.cache.context
-      return modelKey([
+      return JSON.stringify([
         s.connection.value,
         s.cache.value,
         'cached' in evidence
@@ -345,10 +359,14 @@ test('order routing: fixed-point safety and recovery over composed lifecycles', 
       ])
     },
     events: () => eventAlphabet,
-    step,
+    step: (state, event) => {
+      edges++
+      return step(state, event)
+    },
     recovered: (s) => s.reservation === undefined || s.intent === IntentState.Terminal,
   })
-  assert(size > 100)
+  assert.equal(size, 12_000)
+  assert.equal(edges, 360_000)
 }, 15_000)
 
 const healthyRoute: readonly Event[] = [

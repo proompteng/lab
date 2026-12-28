@@ -620,6 +620,14 @@ beforeAll(async () => {
     },
     publishApp(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.agentId === 'agent-timeout') {
+        callback(serviceError(grpc.status.DEADLINE_EXCEEDED, 'Publication file transfer cancelled'), null)
+        return
+      }
+      if (call.request.agentId === 'agent-lost-reply') {
+        callback(serviceError(grpc.status.UNAVAILABLE, 'internal error details'), null)
+        return
+      }
       callback(null, {
         appKey: 'a'.repeat(64),
         name: 'Bay',
@@ -706,9 +714,9 @@ beforeAll(async () => {
       call.write({
         part: 'CODEX_HISTORY_PART_ITEMS',
         rawJson: JSON.stringify({
-          olderCursor: generated && !call.request.cursor ? 'image-window' : null,
+          olderCursor: generated && !call.request.imageItem && !call.request.cursor ? 'image-window' : null,
           data:
-            generated && call.request.cursor === 'image-window'
+            generated && (call.request.imageItem || call.request.cursor === 'image-window')
               ? [
                   {
                     turnId: 'turn-1',
@@ -1575,6 +1583,30 @@ describe('Tengri gRPC BFF transport', () => {
     expect(receivedRequest).toEqual(remove)
   })
 
+  test('distinguishes a cancelled file transfer from a lost publish reply', async () => {
+    const publish = (agentId: string) =>
+      client.publishApp(
+        identity,
+        {
+          action: 'publish-app',
+          agentId,
+          registrationId: 'thread-1',
+          port: 5173,
+          revision: 'b'.repeat(64),
+          expectedVersion: '',
+        },
+        new AbortController().signal,
+      )
+    await expectFailure(publish('agent-timeout'), {
+      status: 504,
+      message: 'Saving the app files timed out. Refresh and try publishing again.',
+    })
+    await expectFailure(publish('agent-lost-reply'), {
+      status: 503,
+      message: 'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+    })
+  })
+
   test('reads a saved build page without selecting a chat or preview', async () => {
     const agentId = 'agent-test'
     const saved = { cursor: 'b'.repeat(64) + '-5173' }
@@ -1810,7 +1842,7 @@ describe('Tengri gRPC BFF transport', () => {
 
   test('preserves the atomic event cursor returned with a resumed thread snapshot', async () => {
     const thread = await restoredThread('thread-test')
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '', imageItem: null })
     expect(thread).toEqual({
       id: 'thread-test',
       rawJson: '{"thread":{"id":"thread-test","historyMode":"paginated","turns":[]}}',
@@ -1827,13 +1859,31 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
+  test('requests only the selected image and rechecks its turn, item, and exact saved path', async () => {
+    const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
+    const signal = new AbortController().signal
+    const imageItem = { turnId: 'turn-1', itemId: 'exec-cat' }
+    const read = (id: typeof imageItem, source = path) =>
+      client.readCodexGeneratedImage(identity, 'agent-test', source, signal, id)
+    expect((await read(imageItem)).mediaType).toBe('image/png')
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: '', imageItem })
+    await expectFailure(read({ ...imageItem, itemId: 'other' }), { status: 404 })
+    await expectFailure(read({ ...imageItem, turnId: 'turn-2' }), { status: 404 })
+    await expectFailure(read(imageItem, path.replace('exec-cat', 'other')), { status: 404 })
+  })
+
   test('finds generated image bytes in an older authorized history window', async () => {
     const { readCodexGeneratedImage } = client
     const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
     const image = await readCodexGeneratedImage(identity, 'agent-test', path, new AbortController().signal)
     expect(image.mediaType).toBe('image/png')
     expect(image.content.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: 'image-window' })
+    expect(receivedRequest).toEqual({
+      agentId: 'agent-test',
+      threadId: 'thread-generated',
+      cursor: 'image-window',
+      imageItem: null,
+    })
     await expectFailure(
       readCodexGeneratedImage(identity, 'agent-test', path.replace('exec-cat', 'other'), new AbortController().signal),
       { status: 404 },

@@ -9,7 +9,6 @@ import {
   hasCompositeEntryProtocol,
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
-  isJevProtocolV57,
   isJevProtocolV58,
   isJevProtocolV59,
   isXenonProtocol,
@@ -37,9 +36,11 @@ import {
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
+  isTradeAnchoredEntryPolicyV2,
+  type Trailing5sTradeBucket,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
-import { trailing5sTradeBucketForSymbol } from './trading-signals'
+import { prior1mBarVolumeWholeShares, trailing5sTradeBucketForSymbol } from './trading-signals'
 import {
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
@@ -777,6 +778,7 @@ export const compileJevEntry = (
         symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity))
     const useRiskParity = usesEquityFunding
     const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
+    const pricingBuckets: Record<string, Trailing5sTradeBucket | null> = {}
 
     const baseQuotePrices = isIntradayAlpha
       ? yield* Result.gen(function* () {
@@ -876,16 +878,13 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const v57Active = isJevProtocolV57(protocol) || isJevProtocolV59(protocol)
-        const prior1mVolumeShares =
-          v57Active && Number.isFinite(bar.volume) && bar.volume > 0 ? BigInt(Math.floor(bar.volume)).toString() : '0'
-        const trailing5sTradeBucket = v57Active
-          ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol)
-          : undefined
+        const policy = tradeAnchoredEntryPolicyForProtocol(protocol)
+        const useV2 = isTradeAnchoredEntryPolicyV2(policy)
+        const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol) : undefined
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
-              policy: tradeAnchoredEntryPolicyForProtocol(protocol),
+              policy,
               observation: {
                 symbol,
                 side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
@@ -903,7 +902,7 @@ export const compileJevEntry = (
                   ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
                 },
                 completedBarClosePriceMicros: barCloseMicros.toString(),
-                ...(v57Active ? { prior1mVolumeShares } : {}),
+                ...(useV2 ? { prior1mVolumeShares: prior1mBarVolumeWholeShares(bar.volume) } : {}),
                 ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
                 stopPriceMicros: plan.levels.stopPriceMicros,
                 takeProfitPriceMicros: plan.levels.profitLimitPriceMicros,
@@ -923,6 +922,7 @@ export const compileJevEntry = (
           )
         }
         tradeAnchoredDecisions[symbol] = anchored
+        if (useV2) pricingBuckets[symbol] = trailing5sTradeBucket ?? null
         if (short) {
           bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
           if (BigInt(askPriceMicros[symbol]!) < BigInt(anchored.entryLimitPriceMicros)) {
@@ -1232,7 +1232,10 @@ export const compileJevEntry = (
       ...(dedicated
         ? {
             decisionMarketData: yield* executionMarketDataBinding(decisionSnapshot),
-            executionMarketDataRows: yield* persistIntradayRecordRows(pricingSnapshot),
+            executionMarketDataRows: {
+              ...(yield* persistIntradayRecordRows(pricingSnapshot)),
+              ...(Object.keys(pricingBuckets).length === 0 ? {} : { trailing5sTradeBuckets: pricingBuckets }),
+            },
           }
         : {}),
       executionMarketData: yield* executionMarketDataBinding(pricingSnapshot),
