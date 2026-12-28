@@ -372,6 +372,13 @@ Confirm the current Restate registration's label selector before comparing worke
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
 - `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+  The rule stops evaluating the deadline at the open. A resolution then does not prove a replay passed.
+  Compare the scheduled workflow start and completion times with the session. A successful synthetic Jev
+  probe alone cannot establish a successful premarket replay.
+  If `TorghutWSForwarderNotReady` also fires, inspect `torghut_ws_readyz_gate_status` and
+  `torghut_ws_readyz_error_class` for the affected channel. While this critical email alert fires,
+  Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
+  `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
   Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
   Jev probe sends one synthetic request through the existing restricted proxy and may start through 08:42 and finish
   by 08:44, so the premarket check stays at 08:45 or later. Check `bayn-jev-rehearsal` logs for the revision, outcome
@@ -414,6 +421,8 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+  This alert and `BaynCycleFailed` retain firing for five minutes after their expressions clear.
+  Compare the projection time with the last successful controller pass and the broker's observation time.
 - `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
   When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
   without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
@@ -437,6 +446,13 @@ Confirm the current Restate registration's label selector before comparing worke
   Resolve the underlying authority, reconciliation, mutation, or durable-cycle state through its existing writer contract. When
   `cycle.reason=LAST_CYCLE_BLOCKED`, branch on the exact persisted `cycle.last.terminalReason`; never clear the alert
   by editing monitoring state.
+  For `MULTIPLE_UNFINISHED_CYCLES`, check `broker.readAvailable`, `cycle.concurrentCyclesVerified`,
+  protection for every open position and reconciliation covering the latest mutation. An incomplete broker
+  snapshot can prevent verification. Correlate `bayn_alpaca_read_attempts_total{operation="orders",outcome="header_timeout"}`
+  with `bayn_broker_observation_captures_total{operation="orders",outcome="capture_failed"}` and controller
+  failures with `brokerObservationFailure=NO_ADMISSIBLE_CUT`. A recovered retry alone does not prove a missed cycle.
+  `cycle.execution.fillCount` covers one cycle. Use the session's broker fills and `cycle.execution.positionCount`
+  to distinguish an empty entry attempt from a flat account.
   The rule evaluates every 15 seconds, requires one minute of failed-condition observations, aggregates across
   replicas, and retains firing for five minutes after the expression clears. Projection age, scrape timing and
   replica differences can extend the observed interval; email grouping can delay both firing and resolution messages.

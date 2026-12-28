@@ -12,7 +12,7 @@ interface MimirRule {
   readonly expr: string
   readonly for: string
   readonly keep_firing_for?: string
-  readonly annotations: { readonly summary: string; readonly description: string }
+  readonly annotations: { readonly summary: string; readonly description: string; readonly email_title?: string }
 }
 
 interface MimirRuleGroup {
@@ -33,6 +33,13 @@ const baynRuleGroups = (): readonly MimirRuleGroup[] => {
 
 const baynRules = (): readonly MimirRule[] => {
   return baynRuleGroups().flatMap(({ rules }) => rules.filter((rule) => typeof rule.alert === 'string'))
+}
+
+const alertmanagerConfig = () => {
+  const secret = YAML.parse(
+    readRepoFile('argocd/applications/observability/observability-alertmanager-email-externalsecret.yaml'),
+  )
+  return YAML.parse(secret.spec.target.template.data['alertmanager_fallback_config.yaml'])
 }
 
 describe('Bayn cycle operations alert contract', () => {
@@ -577,6 +584,42 @@ describe('Bayn cycle operations alert contract', () => {
     expect([...rules.map(({ expr }) => expr), ...dashboardExpressions].join('\n')).not.toMatch(
       /cycle_id|account_id|decision_hash|mutation_id|client_order_id/,
     )
+  })
+
+  test('distinguishes a notification hold or an elapsed premarket deadline from a trading stop', () => {
+    const rules = new Map(baynRules().map((rule) => [rule.alert, rule]))
+    for (const name of ['BaynCycleFailed', 'BaynRuntimeDegraded']) {
+      const rule = rules.get(name)
+      expect(rule?.keep_firing_for).toBe('5m')
+      expect(rule?.annotations.email_title).toContain('5 min hold')
+      expect(rule?.annotations.description).toContain('broker')
+    }
+    const replay = rules.get('BaynPremarketReplayMissing')
+    expect(replay?.annotations.email_title).toContain('deadline')
+    expect(replay?.annotations.description.replaceAll(/\s+/g, ' ')).toContain('also clears at the open')
+    const config = alertmanagerConfig()
+    const email = config.receivers.find(({ name }: { name: string }) => name === 'critical-email').email_configs[0]
+    expect(email.headers.subject).toContain('with index .CommonAnnotations "email_title"')
+    expect(email.headers.subject).toContain('{{ end }}{{ .CommonLabels.alertname }}')
+  })
+
+  test('only the matching Torghut feed outage can inhibit its duplicate deployment email', () => {
+    const config = alertmanagerConfig()
+    expect(config.inhibit_rules).toContainEqual({
+      source_matchers: [
+        'alertname = "TorghutWSForwarderNotReady"',
+        'namespace = "bayn"',
+        'service = "torghut-ws"',
+        'severity = "critical"',
+        'notify = "email"',
+      ],
+      target_matchers: [
+        'alertname = "KafkaDependentDeploymentUnavailable"',
+        'deployment = "torghut-ws"',
+        'service = "kafka-dependent"',
+      ],
+      equal: ['namespace'],
+    })
   })
 
   test('routes every bounded alert through one source-of-truth recovery contract', () => {
