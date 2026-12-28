@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && $1 != --session ]]; then
-  echo 'Usage: test-market-data-replay.sh [--session]' >&2
-  exit 2
+session_group=''
+if (( $# > 0 )); then
+  if [[ $1 != --session ]] || (( $# > 2 )); then
+    echo 'Usage: test-market-data-replay.sh [--session [all|late|short]]' >&2
+    exit 2
+  fi
+  session_group=${2-all}
+  case "$session_group" in
+    all|late|short) ;;
+    *)
+      echo 'Usage: test-market-data-replay.sh [--session [all|late|short]]' >&2
+      exit 2
+      ;;
+  esac
 fi
+
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 source services/bayn/scripts/integration-fixtures.sh
+
 export BAYN_TEST_KAFKA_USERNAME="bayn-fixture-${run_id}"
 export BAYN_TEST_KAFKA_PASSWORD
 BAYN_TEST_KAFKA_PASSWORD=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')
@@ -50,10 +63,10 @@ done
 ((attempt <= 60)) || { echo 'Kafka startup timed out' >&2; exit 1; }
 
 ln -s "$root/services/bayn/node_modules" "$directory/node_modules"
-if [[ ${1:-} == --session ]]; then
+if [[ -n "$session_group" ]]; then
   start_postgres
   export BAYN_REPLAY_DIR="$directory"
-  bash "$root/services/bayn/scripts/test-session.sh"
+  bash "$root/services/bayn/scripts/test-session.sh" "$session_group"
   exit
 fi
 

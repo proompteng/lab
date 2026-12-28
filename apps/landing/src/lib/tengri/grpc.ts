@@ -70,6 +70,7 @@ const PROTO_RELATIVE_PATH = 'proompteng/runtime/v1/microvm.proto'
 const NO_PRESERVED_SCALAR_DEFAULTS = new Set<string>()
 const WATCH_FILES_PRESERVED_SCALAR_DEFAULTS = new Set(['afterSequence'])
 const POWER_SETTINGS_PRESERVED_SCALAR_DEFAULTS = new Set(['idleTimeoutMinutes'])
+const CODEX_PRESERVED_SCALAR_DEFAULTS = new Set(['fastMode'])
 
 type RawRecord = Record<string, unknown>
 type RawAgent = RawRecord & {
@@ -750,7 +751,14 @@ export async function createCodexThread(
   agentId: string,
   options: TengriCodexOptions = {},
 ): Promise<TengriCodexThread> {
-  const response = await unary<RawRecord>('createCodexThread', { agentId, ...options }, identity)
+  const response = await unary<RawRecord>(
+    'createCodexThread',
+    { agentId, ...options },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    undefined,
+    CODEX_PRESERVED_SCALAR_DEFAULTS,
+  )
   return normalizeCodexThread(response)
 }
 
@@ -847,6 +855,9 @@ export async function sendCodexTurn(
         images: images.map((image) => ({ mediaType: image.mediaType, content: Buffer.from(image.data, 'base64') })),
       },
       identity,
+      TENGRI_UNARY_TIMEOUT_MS,
+      undefined,
+      CODEX_PRESERVED_SCALAR_DEFAULTS,
     ),
   )
 }

@@ -102,7 +102,8 @@ const requireOwner = (ctx: V4ShadowSharedContext) => {
 
 const armTick = async (ctx: Context, due: number) => {
   const now = await ctx.date.now()
-  const at = Math.max(now, due)
+  const previous = await ctx.get<number>('next')
+  const at = Math.max(now, due, previous === null ? now : previous + 1)
   ctx.set('next', at)
   ctx.genericSend({
     service: v4ShadowService,
@@ -110,7 +111,7 @@ const armTick = async (ctx: Context, due: number) => {
     key: v4ShadowKey,
     parameter: at,
     inputSerde: alarmSerde,
-    delay: at - now,
+    delay: Math.max(0, at - now),
     idempotencyKey: 'v4-shadow-' + at,
   })
   return at
@@ -291,6 +292,7 @@ export const v4ShadowHandlers = (
         }
         // Clean up active working state and roll to next trading session
         ctx.clear(panelKey(day.session))
+        ctx.clear(baselineKey(day.session))
         ctx.clear('pending')
         ctx.clear('window')
         window = null
@@ -377,6 +379,7 @@ export const v4ShadowHandlers = (
         ctx.set(panelKey(day.session), pack({} satisfies Panel))
       }
 
+      stage = 'warmup'
       const loadedJournal = await ctx.get<V4ShadowJournal>(journalKey(day.session))
       if (loadedJournal === null) {
         throw new RangeError('Missing v4 shadow session journal after warmup')
@@ -419,6 +422,11 @@ export const v4ShadowHandlers = (
       }
       const nextDueMs = v4DueTimeForMinute(day, nextMinute)
       now = await ctx.date.now()
+      if (now >= closeTime(day)) {
+        ctx.clear('fault')
+        await armTick(ctx, closeTime(day) + postCloseAuditDelayMs)
+        return
+      }
       if (now < nextDueMs) {
         ctx.clear('fault')
         await armTick(ctx, nextDueMs)
@@ -443,7 +451,7 @@ export const v4ShadowHandlers = (
       )
       const cov = countPanelCoverage(batch)
       if (cov.empty) {
-        throw new Error(
+        throw new RangeError(
           `Empty IEX 1Min bar batch for ${day.session} minutes ${journal.lastMinute + 1}..${targetMinute}`,
         )
       }
@@ -536,6 +544,7 @@ export const v4ShadowHandlers = (
         await armTick(ctx, v4DueTimeForMinute(day, followingMinute))
       }
     } catch (error) {
+      if (!(error instanceof restate.TerminalError || error instanceof RangeError)) throw error
       const detail = error instanceof Error ? error.message : String(error)
       const at = await ctx.date.now()
       ctx.set('fault', { at, stage, detail } satisfies V4Fault)
@@ -617,7 +626,10 @@ export const makeV4Shadow = (
   return restate.object({
     name: v4ShadowService,
     handlers: {
-      ensureScheduled: (ctx: restate.ObjectContext) => handlers.ensureScheduled(ctx),
+      ensureScheduled: restate.handlers.object.exclusive(
+        { idempotencyRetention: 0, journalRetention: 0 },
+        (ctx: restate.ObjectContext) => handlers.ensureScheduled(ctx),
+      ),
       tick: (ctx: restate.ObjectContext, scheduled: number) => handlers.tick(ctx, scheduled),
       status: restate.handlers.object.shared((ctx: restate.ObjectSharedContext) => handlers.status(ctx)),
       results: restate.handlers.object.shared(

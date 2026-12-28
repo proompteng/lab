@@ -1171,11 +1171,11 @@ describePostgres('Durable per-account broker observations', () => {
           activeSourceRevision: revision,
         })
       } else if (blocker === 'cursor mismatch') {
-        expect(
-          Result.isFailure(
-            yield* store.recordActivityHeartbeat(activityHeartbeat(activityCursor(9))).pipe(Effect.result),
-          ),
-        ).toBe(true)
+        const mismatch = activityHeartbeat(activityCursor(9))
+        expect(yield* store.recordActivityHeartbeat(mismatch)).toEqual({
+          _tag: 'HeartbeatConflict',
+          eventId: mismatch.eventId,
+        })
       } else {
         expect(
           accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(heartbeat)).fillFeeComplete,
@@ -1185,6 +1185,158 @@ describePostgres('Durable per-account broker observations', () => {
       expect(Result.isFailure(yield* store.readAccountActivity.pipe(Effect.result))).toBe(true)
     }),
   )
+
+  test('rejects pre-catchup, stale, and poisoned heartbeats terminally without retrying or mutating healthy state and recovers after restart', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const identityHash = activitySession.identityHash
+      const invokeHeartbeat = (heartbeat: BrokerActivityHeartbeat) => {
+        let attempts = 0
+        const deliveries: unknown[] = []
+        const obj = makeBaynBrokerActivities(
+          {
+            controllerKey: identityHash,
+            sourceRevision: revision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) => Result.succeed(candidate as BrokerActivityHeartbeat),
+            cursor: () => runtime.runPromise(store.readActivityCursor),
+            record: () => Promise.reject(new Error('unexpected record')),
+            completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+            heartbeat: (_signal, ev) => runtime.runPromise(store.recordActivityHeartbeat(ev)),
+          },
+        )
+        const handlers = (
+          obj as unknown as {
+            object: { heartbeat: (ctx: ObjectContext, candidate: unknown) => Promise<unknown> }
+          }
+        ).object
+        const ctx = {
+          key: identityHash,
+          request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+          run: async (name: string, action: () => Promise<unknown>) => {
+            if (name === 'retain broker activity heartbeat') attempts += 1
+            return action()
+          },
+          genericSend: (delivery: unknown) => deliveries.push(delivery),
+        } as unknown as ObjectContext
+        return Effect.tryPromise(() => handlers.heartbeat(ctx, heartbeat)).pipe(
+          Effect.result,
+          Effect.map((outcome) => ({ outcome, attempts, deliveries })),
+        )
+      }
+      const heartbeatFor = (cursor: string | null, sessionId: string, requestId: string): BrokerActivityHeartbeat => {
+        const base = activityHeartbeat(cursor)
+        return {
+          ...base,
+          session: { ...base.session, sessionId, requestId },
+          eventId: sha256(
+            `${base.session.identityHash}\nactivity-heartbeat\n${sessionId}\n${cursor ?? 'empty'}\n${base.receivedAt}`,
+          ),
+        }
+      }
+
+      // Case A1: absent cursor row
+      const absentHb = heartbeatFor(null, 'session-0', 'request-0')
+      const absent = yield* invokeHeartbeat(absentHb)
+      expect(absent.attempts).toBe(1)
+      expect(absent.deliveries).toEqual([])
+      expect(Result.isFailure(absent.outcome)).toBe(true)
+      if (Result.isFailure(absent.outcome)) {
+        expect(absent.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(
+        yield* sql`SELECT count(*)::integer AS count FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([{ count: 0 }])
+
+      // Case A2: UNPROVEN after first activity before catchup
+      const e1 = activityEvent(1, 1, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(e1, projectBrokerActivity(e1)))
+      const unprovenHb = heartbeatFor(e1.sourceEventId, 'session-1', 'request-1')
+      const unproven = yield* invokeHeartbeat(unprovenHb)
+      expect(unproven.attempts).toBe(1)
+      expect(unproven.deliveries).toEqual([])
+      expect(Result.isFailure(unproven.outcome)).toBe(true)
+      if (Result.isFailure(unproven.outcome)) {
+        expect(unproven.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(
+        yield* sql`SELECT coverage_status, session_id, request_id, heartbeat_at FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([{ coverage_status: 'UNPROVEN', session_id: null, request_id: null, heartbeat_at: null }])
+
+      // Catchup E1, activate S1, advance to E2 on S2, publish broker observation cut
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(activityCatchup([e1])))
+      const s1Hb = heartbeatFor(e1.sourceEventId, 'session-1', 'request-1')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s1Hb)).activated).toBe(true)
+
+      const e2 = activityEvent(2, 2, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(e2, projectBrokerActivity(e2)))
+      const s2Hb = heartbeatFor(e2.sourceEventId, 'session-2', 'request-2')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s2Hb)).activated).toBe(true)
+
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
+      const [obsBefore] = yield* sql<{ generation: number; available: boolean }>`
+        SELECT generation, available FROM broker_observations WHERE account_id = ${accountId}`
+      const [cursorBefore] = yield* sql`
+        SELECT last_source_event_id, session_id, request_id, heartbeat_at, fill_fee_complete, coverage_status
+        FROM broker_activity_cursors WHERE account_id = ${accountId}`
+
+      // Case B: delayed stale heartbeat (S1, E1) does not disturb S2 or broker observations
+      const stale = yield* invokeHeartbeat(heartbeatFor(e1.sourceEventId, 'session-1', 'request-1'))
+      expect(stale.attempts).toBe(1)
+      expect(stale.deliveries).toEqual([])
+      expect(Result.isFailure(stale.outcome)).toBe(true)
+      if (Result.isFailure(stale.outcome)) {
+        expect(stale.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(yield* sql`SELECT generation, available FROM broker_observations WHERE account_id = ${accountId}`).toEqual(
+        [obsBefore],
+      )
+      expect(
+        yield* sql`SELECT last_source_event_id, session_id, request_id, heartbeat_at, fill_fee_complete, coverage_status
+          FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([cursorBefore])
+      expect((yield* store.readAccountActivity).fills).toHaveLength(2)
+
+      // Case C: poisoned coverage rejects queued heartbeat terminally, then restart recovery restores readiness
+      const validCatchup = activityCatchup([e1, e2])
+      expect(
+        (yield* store.recordActivityCatchup({ ...validCatchup, eventId: 'f'.repeat(64), prefixHash: 'f'.repeat(64) }))
+          ._tag,
+      ).toBe('CoverageConflict')
+      const poisoned = yield* invokeHeartbeat(heartbeatFor(e2.sourceEventId, 'session-2', 'request-2'))
+      expect(poisoned.attempts).toBe(1)
+      expect(poisoned.deliveries).toEqual([])
+      expect(Result.isFailure(poisoned.outcome)).toBe(true)
+      if (Result.isFailure(poisoned.outcome)) {
+        expect(poisoned.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+
+      const recoveryCursor = accepted<BrokerActivityCursorState>(yield* store.readActivityCursor)
+      expect(recoveryCursor.caughtUp).toBe(false)
+      expect(recoveryCursor.cursor).toBe(e2.sourceEventId)
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(validCatchup))
+      const s3Hb = heartbeatFor(e2.sourceEventId, 'session-3', 'request-3')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s3Hb)).activated).toBe(true)
+      expect((yield* store.readAccountActivity).fills).toHaveLength(2)
+    }))
 
   test('retains authenticated source equivocation, poisons readiness once and preserves the original event', async () =>
     run(function* (sql, store) {

@@ -1981,6 +1981,7 @@ spec:
         - uses: git-clone
           config:
             repoURL: ${{ vars.gitRepo }}
+            blobless: true
             author:
               name: Kargo
               email: kargo@proompteng.ai
