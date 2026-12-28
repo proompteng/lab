@@ -248,6 +248,7 @@ export const MarketEvidence = Schema.Struct({
     Schema.Struct({
       symbol: SymbolSchema,
       at: UtcSourceTimestampSchema,
+      ingestedAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
       feed: Feed,
       bidMicros: Price,
       askMicros: Price,
@@ -276,6 +277,10 @@ export const MarketEvidence = Schema.Struct({
     }),
   ),
 })
+
+export const quoteArrival = (quote?: typeof MarketEvidence.fields.quotes.value.Type) =>
+  quote?.ingestedAt != null && atOrBefore(quote.at, quote.ingestedAt) ? quote.ingestedAt : null
+
 const Controller = Schema.Struct({
   id: Id,
   at: At,

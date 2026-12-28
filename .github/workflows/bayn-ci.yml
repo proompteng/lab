@@ -61,8 +61,12 @@ jobs:
       - uses: actions/checkout@v5
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && inputs.base_sha != '')
         with:
+          # Diff the full Git history. Only the local action and planner run from disk.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/affected-inputs/
+            /packages/scripts/src/ci/
 
       - name: Detect Bayn release inputs
         id: filter

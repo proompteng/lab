@@ -24,6 +24,7 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  quoteArrival,
   isJevAuditSleeve,
   type AuditInput,
   type AuditSession as Session,
@@ -374,23 +375,30 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         filled === 0n &&
         orders.length > 0 &&
         orders.every((order) => {
+          const submit = order.submitStartedAt
           if (
+            submit == null ||
             order.limitMicros === null ||
             order.terminalAt === null ||
+            before(order.terminalAt, submit) ||
             (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
           )
             return false
-          // Count only an observed outside-collar quote at submission, not every canceled or expired entry.
-          const outsideAtSubmit = (quotes.get(order.symbol) ?? [])
-            .filter(
-              ({ at, feed }) =>
-                feed === 'iex' &&
-                atOrBefore(at, order.openedAt) &&
-                intradayAgeNanos(order.openedAt, at) <= millisecondsAsNanos(1_000),
-            )
-            .at(-1)
-          const price = outsideAtSubmit === undefined ? null : oppositePrice(order, outsideAtSubmit)
-          return price !== null && pastLimit(order, price)
+          // Require every retained quote at the latest available event time to agree the limit was missed.
+          const book = quotes.get(order.symbol) ?? []
+          let latest: string | undefined
+          for (let i = book.length - 1; i >= 0; i--) {
+            const quote = book[i]!
+            if (latest !== undefined && before(quote.at, latest)) break
+            if (before(submit, quote.at) || quote.feed !== 'iex') continue
+            if (intradayAgeNanos(submit, quote.at) > millisecondsAsNanos(1_000)) break
+            const arrival = quoteArrival(quote)
+            if (arrival === null || before(submit, arrival)) continue
+            const price = oppositePrice(order, quote)
+            if (price === null || !pastLimit(order, price)) return false
+            latest = quote.at
+          }
+          return latest !== undefined
         })
       const postSubmitSkipReason: EntrySkipReason | undefined =
         filled === 0n && orders.length > 0
