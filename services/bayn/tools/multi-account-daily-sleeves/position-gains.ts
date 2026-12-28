@@ -1,6 +1,6 @@
 import { Effect } from 'effect'
 import type { JevPositionMark } from '@/src/cycle/runner/pass-observation'
-import { OrderSide } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { ceilDivSigned } from '@/src/fixed-point'
 import { intradayInstantNanos as ns, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { quantityScale } from '@/src/quantity'
@@ -12,10 +12,11 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
 import { gainMaxAgeMs, gainTickMs, readGainQuotes, type GainQuote } from './gain-quotes'
+import type { AuditClocks } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import type { PaperAudit } from './settled-paper'
 
 const policy = {
-  id: 'xenon-mature-giveback.v2',
+  id: 'xenon-mature-giveback.v3',
   basis: 'IEX_FULL_SIZE_GROSS_MARKS_BEFORE_FIRST_EXIT_FILL',
   grantsLiveCapitalAuthority: false,
   gainTickMs,
@@ -24,7 +25,7 @@ const policy = {
   minimumHoldMinutes: 75,
   givebackBpsOfPeak: 5_000,
   delaysSeconds: [3, 6, 12, 30, 60],
-  delayedMarkBasis: 'IEX_VISIBLE_AND_STILL_DISPLAYED',
+  delayedMarkBasis: 'FIRST_VISIBLE_IEX_QUOTE_IF_STILL_DISPLAYED',
   toleranceSeconds: 9,
 } as const
 const tickNs = millisecondsAsNanos(gainTickMs)
@@ -42,17 +43,27 @@ export const replayPositionGains = (
   quotes: readonly GainQuote[],
   holds?: readonly JevPositionMark[] | null,
   brokerMarks: AuditSession['positionMarks'] = [],
+  timing?: { readonly triggerObservedAt?: string; readonly exitRequestedAt: string },
 ) => {
   const lastEntry = entered.at(-1)
   const firstExit = exited[0]
   if (lastEntry === undefined || firstExit === undefined) return null
   const start = ns(lastEntry.at)
   const end = ns(firstExit.at)
+  if (
+    timing !== undefined &&
+    (!isUtcSourceTimestamp(timing.exitRequestedAt) ||
+      (timing.triggerObservedAt !== undefined && !isUtcSourceTimestamp(timing.triggerObservedAt)))
+  )
+    return null
+  const request = timing === undefined ? null : ns(timing.exitRequestedAt)
+  const cutoff = timing?.triggerObservedAt === undefined ? request : ns(timing.triggerObservedAt)
   const qty = quantity(entered)
   const cost = tradedNotionalMicros(entered)
   const fills = [...entered, ...exited]
   if (
     start >= end ||
+    (request !== null && (request > end || cutoff === null || cutoff < start || cutoff > request)) ||
     qty <= 0n ||
     cost <= 0n ||
     qty > BigInt(entry.quantityAtoms) ||
@@ -70,6 +81,25 @@ export const replayPositionGains = (
   const actual = sign * (tradedNotionalMicros(exited) - cost)
   const giveback = (best: bigint | null) =>
     best === null ? null : best > 0n && best > actual ? (best - actual).toString() : '0'
+
+  // This hindsight comparison is separate from the received quotes that can trigger a decision.
+  const confirmedWindow = (from: bigint, until: bigint) => {
+    let peak: Mark | null = null
+    let confirmedSamples = 0
+    for (const q of quotes) {
+      if (!q.stillDisplayed) continue
+      const tick = ns(q.tickAt)
+      if (tick < from || tick >= until) continue
+      confirmedSamples++
+      const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
+      if (peak === null || gross > BigInt(peak.grossMicros)) peak = { ...q, grossMicros: gross.toString() }
+    }
+    return {
+      confirmedSamples,
+      peak,
+      peakLessActualMicros: peak === null ? null : (BigInt(peak.grossMicros) - actual).toString(),
+    }
+  }
 
   // Broker marks explain account P&L. They lack displayed size and are never trigger or exit prices.
   const broker = () => {
@@ -102,8 +132,9 @@ export const replayPositionGains = (
   const delayed = (triggerAt: bigint, delaySeconds: number) => {
     const earliest = triggerAt + millisecondsAsNanos(delaySeconds * 1_000)
     const latest = earliest + millisecondsAsNanos(policy.toleranceSeconds * 1_000)
-    const q = quotes.find((row) => row.stillDisplayed && ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
-    if (q === undefined)
+    // Pick by receipt time first. An unseen withdrawal cannot steer us toward a later quote.
+    const q = quotes.find((row) => ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
+    if (q === undefined || !q.stillDisplayed)
       return { delaySeconds, mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null }
     const value = (BigInt(q.priceMicros) * qty) / quantityScale
     const gross = sign * (value - cost)
@@ -156,6 +187,7 @@ export const replayPositionGains = (
       const best = BigInt(peak.grossMicros)
       if (
         breach === null &&
+        (cutoff === null || tick < cutoff) &&
         tick - start >= minHoldNs &&
         best * bps >= cost * BigInt(policy.armBps) &&
         (best - gross) * bps >= best * BigInt(policy.givebackBpsOfPeak)
@@ -217,10 +249,120 @@ export const replayPositionGains = (
     actualGrossMicros: actual.toString(),
     possibleTicks: Number((end - 1n) / tickNs - start / tickNs),
     confirmedSamples: quotes.filter((q) => q.stillDisplayed).length,
+    exitWindows:
+      cutoff === null || timing === undefined
+        ? null
+        : {
+            boundary: timing.triggerObservedAt === undefined ? 'EXIT_REQUESTED' : 'TRIGGER_OBSERVED',
+            splitAt: timing.triggerObservedAt ?? timing.exitRequestedAt,
+            beforeExit: confirmedWindow(start, cutoff),
+            duringExit: confirmedWindow(cutoff, end),
+          },
     ...archive,
     controller: observed(),
     broker: broker(),
   }
+}
+
+// Measure the original bracket only. Replacements, native fills and multi-order
+// closes cannot inherit a neighboring exit's request or cancellation clocks.
+export const measureExitTiming = (
+  { entry, entered, exited }: ClosedEpisode,
+  { orders, asOf }: Pick<AuditSession, 'orders' | 'asOf'>,
+  clocks?: Pick<AuditClocks, 'exitTiming' | 'available'>,
+) => {
+  const unavailable = (reason: string) => ({ status: 'UNAVAILABLE', reason }) as const
+  const parent = entered[0]?.orderId
+  const first = exited[0]
+  const last = exited.at(-1)
+  if (
+    parent === undefined ||
+    first === undefined ||
+    last === undefined ||
+    entered.some((f) => f.orderId !== parent) ||
+    exited.some((f) => f.orderId !== first.orderId)
+  )
+    return unavailable('UNMATCHED_ORDERS')
+  const close = orders.find((o) => o.id === first.orderId)
+  if (close?.protective === true) return unavailable('NATIVE_PROTECTION_FILL')
+  const timing = clocks?.exitTiming
+  const release = timing?.releases.get(first.orderId)
+  if (timing === undefined || release?.entryId !== entry.id || release.parentId !== parent)
+    return unavailable('NO_BOUND_RELEASE_PLAN')
+  const { entryId: _entry, parentId: _parent, ...plan } = release
+  const protection = orders.filter((o) => o.protective && (o.entryId === entry.id || o.parentId === parent))
+  const stop = protection.find((o) => o.type === OrderType.StopLimit)
+  const profit = protection.find((o) => o.type === OrderType.Limit)
+  const qty = quantity(entered).toString()
+  if (
+    close?.status !== OrderStatus.Filled ||
+    close.parentId !== null ||
+    close.symbol !== entry.symbol ||
+    close.side !== first.side ||
+    close.quantityAtoms !== qty ||
+    protection.length !== 2 ||
+    stop?.terminalAt == null ||
+    profit?.terminalAt == null ||
+    protection.some(
+      (o) =>
+        o.entryId !== entry.id ||
+        o.parentId !== parent ||
+        o.status !== OrderStatus.Canceled ||
+        o.symbol !== entry.symbol ||
+        o.side !== first.side ||
+        o.quantityAtoms !== qty,
+    )
+  )
+    return unavailable('UNMATCHED_BRACKET')
+  const stopObservedAt = timing.canceledObserved.get(stop.id)
+  const profitObservedAt = timing.canceledObserved.get(profit.id)
+  const submittedAt = close.submitStartedAt
+  if (submittedAt == null || stopObservedAt === undefined || profitObservedAt === undefined)
+    return unavailable('MISSING_ORDER_CLOCK')
+  const ordered = (...times: string[]) => times.every((t, i) => i === 0 || ns(t) >= ns(times[i - 1]!))
+  if (
+    ![stop.terminalAt, profit.terminalAt].every((at) =>
+      ordered(entered.at(-1)!.at, plan.exitRequestedAt, at, plan.ordersObservedAt),
+    ) ||
+    !ordered(plan.ordersObservedAt, plan.planObservedAt, plan.intentCreatedAt, submittedAt, first.at, last.at) ||
+    !ordered(stop.terminalAt, stopObservedAt, asOf) ||
+    !ordered(profit.terminalAt, profitObservedAt, asOf)
+  )
+    return unavailable('INCONSISTENT_ORDER_CLOCKS')
+  // Notification, ledger posting and broker execution can arrive in different orders.
+  let allFillsObservedAt = last.at
+  let allFillsAvailableAt = last.at
+  for (const fill of exited) {
+    const observed = timing.fillObserved.get(fill.id)
+    const available = clocks?.available.get(fill.id)
+    if (observed === undefined || available == null || !ordered(fill.at, observed, available, asOf))
+      return unavailable('MISSING_OR_INCONSISTENT_FILL_CLOCKS')
+    if (ns(observed) > ns(allFillsObservedAt)) allFillsObservedAt = observed
+    if (ns(available) > ns(allFillsAvailableAt)) allFillsAvailableAt = available
+  }
+  const elapsed = (from: string, to: string) => Number(ns(to) - ns(from)) / 1e6
+  return {
+    status: 'OBSERVED',
+    closeReason: 'PROTECTION_RELEASED',
+    ...plan,
+    stopCanceledUpdateAt: stop.terminalAt,
+    stopObservedAt,
+    profitCanceledUpdateAt: profit.terminalAt,
+    profitObservedAt,
+    submittedAt,
+    firstFillAt: first.at,
+    finalFillAt: last.at,
+    allFillsObservedAt,
+    allFillsAvailableAt,
+    elapsedMs: {
+      requestToStopCanceled: elapsed(plan.exitRequestedAt, stop.terminalAt),
+      stopCanceledToSubmit: elapsed(stop.terminalAt, submittedAt),
+      submitToFirstFill: elapsed(submittedAt, first.at),
+      stopCanceledToFinalFill: elapsed(stop.terminalAt, last.at),
+      finalFillToAllObserved: elapsed(last.at, allFillsObservedAt),
+      finalFillToAllAvailable: elapsed(last.at, allFillsAvailableAt),
+    },
+  } as const
 }
 
 export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGains')(function* (
@@ -230,7 +372,7 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   episodes: readonly ClosedEpisode[],
   flatToFlat: boolean,
   read: typeof readGainQuotes = readGainQuotes,
-  marks?: readonly JevPositionMark[] | null,
+  clocks?: Pick<AuditClocks, 'positionMarks' | 'exitTiming' | 'available'>,
 ) {
   if (strategyProtocol === null || !xenonV59Protocols.includes(strategyProtocol)) return undefined
   const identity = { policy, sessionDate: session.date, strategyProtocol }
@@ -266,6 +408,7 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
     return unavailable('UNMATCHED_FILL_EPISODE')
   if (episodes.length === 0) return { ...identity, status: 'NO_FILLS', positions: [] } as const
   const result = yield* Effect.result(read(episodes))
+  const marks = clocks?.positionMarks
   const holds = new Map<string, JevPositionMark[]>()
   let invalid = marks === null
   for (const mark of marks ?? []) {
@@ -283,14 +426,16 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   }
   const positions = []
   for (const ep of episodes) {
+    const exitTiming = measureExitTiming(ep, session, clocks)
     const row = replayPositionGains(
       ep,
       grouped.get(ep.entry.id) ?? [],
       invalid ? null : holds.get(ep.entry.id),
       session.positionMarks,
+      exitTiming.status === 'OBSERVED' ? exitTiming : undefined,
     )
     if (row === null) return unavailable('INVALID_EPISODE')
-    positions.push(row)
+    positions.push({ ...row, exitTiming })
   }
   if (result._tag === 'Failure') return { ...unavailable(result.failure.reason), positions } as const
   const missing = positions.filter((row) => row.peak === null).length

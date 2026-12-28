@@ -150,7 +150,7 @@ const hold = (second: number, priceMicros: number) => {
   return { ...q, symbol: 'NVDA', side: OrderSide.Buy, observedAt: tickAt }
 }
 
-test('keeps actual HOLD peaks on their own clock and checks both books only for delayed marks', () => {
+test('keeps HOLD peaks causal and never skips a withdrawn quote in favor of the next mark', () => {
   const holds = [
     hold(6, 150000000),
     hold(8.5, 101000000),
@@ -174,7 +174,7 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
     reversal: {
       trigger: { tickAt: at(4509) },
       delayedMarks: [
-        { mark: { tickAt: at(4515) } },
+        { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
         { mark: { tickAt: at(4515) } },
         { mark: null },
         { mark: null },
@@ -191,7 +191,7 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
       reversal: {
         trigger: { tickAt: at(4506.5) },
         delayedMarks: [
-          { mark: { tickAt: at(4515) } },
+          { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
           { mark: { tickAt: at(4515) } },
           { mark: null },
           { mark: null },
@@ -203,6 +203,70 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
   expect(replayPositionGains(position(), [], holds)?.controller).toMatchObject({
     status: 'OBSERVED',
     peak: { grossMicros: '2000000' },
+  })
+})
+
+test('separates confirmed opportunities strictly before the request from prices reached during exit', () => {
+  const rows = [
+    mark(9, 101000000),
+    { ...mark(12, 109000000), stillDisplayed: false },
+    mark(15, 101000000),
+    mark(4506, 100200000),
+    mark(4512, 103000000),
+  ]
+  const atRequest = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: at(4506) })
+  expect(atRequest).toMatchObject({
+    peak: { grossMicros: '18000000' },
+    reversal: null,
+    exitWindows: {
+      beforeExit: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(9), grossMicros: '2000000' },
+        peakLessActualMicros: '3000000',
+      },
+      duringExit: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(4512), grossMicros: '6000000' },
+        peakLessActualMicros: '7000000',
+      },
+    },
+  })
+  const justAfter = at(4506).replace('.000Z', '.000000001Z')
+  const later = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: justAfter })
+  expect(later?.exitWindows?.beforeExit.confirmedSamples).toBe(3)
+  expect(later?.reversal?.trigger.tickAt).toBe(at(4506))
+  expect(later?.exitWindows?.boundary).toBe('EXIT_REQUESTED')
+  const observed = replayPositionGains(position(), rows, undefined, [], {
+    triggerObservedAt: at(4506),
+    exitRequestedAt: justAfter,
+  })
+  expect(observed?.exitWindows).toMatchObject({
+    boundary: 'TRIGGER_OBSERVED',
+    splitAt: at(4506),
+    beforeExit: { confirmedSamples: 2 },
+    duringExit: { confirmedSamples: 2 },
+  })
+  expect(observed?.reversal).toBeNull()
+  for (const triggerObservedAt of [at(5), at(4509), 'invalid'])
+    expect(
+      replayPositionGains(position(), rows, undefined, [], { triggerObservedAt, exitRequestedAt: justAfter }),
+    ).toBeNull()
+  expect(replayPositionGains(position(), rows)?.exitWindows).toBeNull()
+  for (const invalid of ['invalid', at(5), at(5701)])
+    expect(replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: invalid })).toBeNull()
+})
+
+test('preserves better fills, missing depth and short-side sign without fabricating an earlier price', () => {
+  const p = position(false)
+  const rows = [mark(9, 101000000), { ...mark(15, 98000000), stillDisplayed: false }]
+  const result = replayPositionGains(p, rows, undefined, [], { exitRequestedAt: at(10) })
+  expect(result?.exitWindows).toMatchObject({
+    beforeExit: {
+      confirmedSamples: 1,
+      peak: { grossMicros: '-2000000' },
+      peakLessActualMicros: '-1000000',
+    },
+    duringExit: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
   })
 })
 

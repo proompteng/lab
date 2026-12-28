@@ -120,10 +120,23 @@ mark explains the account display. It has no depth and cannot trigger a reversal
 eligible position independently, including when another position determines the next wake. An absent observation
 stays missing. The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
 by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
+
+For a verified original bracket release, `exitTiming` separates the exit request, canceled children, submission,
+first and final fills, observation and ledger availability. The request starts when Bayn records its cancellation
+command. The submit clock records an attempt. It cannot establish when a replacement was working at the broker.
+An unsupported close or missing evidence leaves a reason. The final close plan alone cannot identify a prior
+phase or maximum-hold trigger. A matching controller pass can supply the original decision and cancellation
+acknowledgement. `exitWindows.boundary` identifies the split. It uses `TRIGGER_OBSERVED` when the first trigger
+is verified and `EXIT_REQUESTED` when only the command is verified. `beforeExit` covers confirmed quotes strictly
+before the split. `duringExit` runs from that time until the first fill, exclusive.
+A negative `peakLessActualMicros` means the actual gross close beat the
+best observed gross mark in that window. Missing marks stay null.
+
 The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
-75 minutes. It records later marks at 3, 6, 12, 30 and 60 seconds with up to 9 seconds of slack. A delayed
-mark requires both the received price and sufficient exchange depth at that price or better. Exchange events
-that arrived later can disqualify a delayed mark but cannot change a decision. The review includes estimates
+75 minutes. It stops forming new triggers at the verified split. It checks later marks at 3, 6, 12, 30 and
+60 seconds with up to 9 seconds of slack. It selects the first received full-size quote in each window.
+If exchange depth had already disappeared at that price, the estimate stays null. A late update cannot select
+a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
 
