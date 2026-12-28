@@ -23,7 +23,7 @@ import {
 } from './xenon-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
-import { paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
+import { isClosedWeekdayGap, paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
 import { paperFillQuotes } from './intraday-shadow/quotes'
 
 import type { OpeningCapture } from './opening-capture'
@@ -167,6 +167,77 @@ export const compareFills = (session: AuditSession) =>
     }),
   )
 
+// A holiday has no regular close. Preserve the missing EOD evidence and
+// verify only the cash movement, never a trading or shadow observation.
+const closedDayReceipt = (
+  receipts: DailyReceipts,
+  session: AuditSession,
+  report: ReturnType<typeof analyzeProfitability>['sessions'][number],
+  fees: string | undefined,
+  overnight: Effect.Success<ReturnType<typeof readPaperDay>>['overnightCash'],
+) => {
+  const capture = receipts.openingCapture
+  if (
+    capture?.status !== 'CLOSED' ||
+    capture.sessionDate !== session.date ||
+    !/^[a-f0-9]{64}$/.test(capture.calendarHash) ||
+    !isClosedWeekdayGap(session.date, capture.previousSession, capture.nextSession) ||
+    session.calendar !== null ||
+    session.expectedSession !== null ||
+    receipts.v4Shadow != null
+  )
+    return undefined
+
+  const cut = session.reconciliation
+  const start = Date.parse(session.dayStartAt)
+  const end = Date.parse(session.asOf)
+  // The overnight audit covers a full New York weekday. Its last in-day
+  // reconciliation must cover the entire regular trading window.
+  if (
+    end - start !== 86_400_000 ||
+    cut === null ||
+    !cut.exact ||
+    !cut.coversActivity ||
+    cut.positionCount !== 0 ||
+    cut.positions.length !== 0 ||
+    cut.positionsAt === null ||
+    Date.parse(cut.positionsAt) < start + 16 * 3_600_000 ||
+    cut.positionsAt > cut.at ||
+    cut.at >= session.asOf ||
+    session.entries.length !== 0 ||
+    session.orders.length !== 0 ||
+    session.fills.length !== 0 ||
+    (session.skippedEntries?.length ?? 0) !== 0 ||
+    (session.jevEvaluations?.length ?? 0) !== 0 ||
+    session.openingPositions.length !== 0 ||
+    report.positions.length !== 0 ||
+    report.alerts.length !== 0 ||
+    session.missingFillEvents !== 0 ||
+    session.unverifiedDecisions !== 0
+  )
+    return undefined
+
+  if (
+    session.pendingFees !== 0 ||
+    session.postedFeeDebitMicros !== '0' ||
+    report.metrics.directFeesMicros !== '0' ||
+    report.metrics.netRealizedMicros !== '0' ||
+    session.openingEquityMicros === null ||
+    overnight === null ||
+    Date.parse(overnight.reconciledAt) < end ||
+    fees === undefined ||
+    !/^\d+$/.test(fees) ||
+    BigInt(session.openingEquityMicros) - BigInt(fees) !== BigInt(overnight.cashMicros)
+  )
+    return undefined
+  return {
+    previousSession: capture.previousSession,
+    nextSession: capture.nextSession,
+    calendarHash: capture.calendarHash,
+    priorSessionPostedFeeDebitMicros: fees,
+  }
+}
+
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
   {
@@ -178,6 +249,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     quoteCuts,
     openingObserve,
     rollingXenonCostShadow,
+    closedDayFees,
   }: Effect.Success<ReturnType<typeof readPaperDay>>,
   options?: ScorePaperDayOptions,
 ) {
@@ -222,6 +294,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       ? buildXenonShadowDay({
           accountId: daily.intradayAccountId,
           strategyProtocol: daily.strategyProtocol,
+          nextOpen: clocks?.nextOpen ?? null,
           analyzed: analyzedSession,
           parity: xenonParity,
           shadowComparison: 'shadowComparison' in scorecard ? (scorecard.shadowComparison ?? null) : null,
@@ -249,6 +322,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     },
     { concurrency: 2 },
   )
+  const closedDay = closedDayReceipt(receipts, session, analyzedSession, closedDayFees, overnightCash)
   const rollingClusterShadow = measureRollingClusterShadow({
     strategyProtocol: daily.strategyProtocol,
     session,
@@ -280,6 +354,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       tradedNotionalMicros,
     })),
     sip,
+    ...(closedDay === undefined ? {} : { closedDay }),
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
     ...(openingObserve === undefined ? {} : { openingObserve }),
     ...(rollingXenonCostShadow === undefined ? {} : { rollingXenonCostShadow }),
