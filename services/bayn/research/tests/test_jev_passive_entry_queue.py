@@ -1102,7 +1102,7 @@ def test_borrow_and_request_cost_deduction_and_limit_overrides() -> None:
         quotes,
         {},
         bars,
-        {TEST_DATE: 390, idle_date: 390},
+        {TEST_DATE: 390, idle_date: 210},
         None,
         cfg,
         env_noborrow,
@@ -1114,7 +1114,7 @@ def test_borrow_and_request_cost_deduction_and_limit_overrides() -> None:
         quotes,
         {},
         bars,
-        {TEST_DATE: 390, idle_date: 390},
+        {TEST_DATE: 390, idle_date: 210},
         None,
         cfg,
         env_cost,
@@ -1127,7 +1127,7 @@ def test_borrow_and_request_cost_deduction_and_limit_overrides() -> None:
         quotes,
         {},
         bars,
-        {TEST_DATE: 390, idle_date: 390},
+        {TEST_DATE: 390, idle_date: 210},
         None,
         cfg,
         env_noborrow,
@@ -1139,7 +1139,7 @@ def test_borrow_and_request_cost_deduction_and_limit_overrides() -> None:
         quotes,
         {},
         bars,
-        {TEST_DATE: 390, idle_date: 390},
+        {TEST_DATE: 390, idle_date: 210},
         None,
         cfg,
         env_cost,
@@ -1536,12 +1536,15 @@ def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> 
     env = PortfolioEnvelopeConfig(request_cost_usd=0.001)
     cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH")
 
+    closes = {TEST_DATE: 390, idle_date: 210}
     with pytest.raises(ValueError, match="required"):
-        replay_passive_queue_portfolio("none", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date=None)
+        replay_passive_queue_portfolio(
+            "none", dates, {}, {}, {}, {}, closes, None, cfg, env, request_counts_by_date=None
+        )
 
     with pytest.raises(ValueError, match="missing"):
         replay_passive_queue_portfolio(
-            "miss_idle", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: 10}
+            "miss_idle", dates, {}, {}, {}, {}, closes, None, cfg, env, request_counts_by_date={TEST_DATE: 10}
         )
 
     with pytest.raises(ValueError, match="missing"):
@@ -1552,7 +1555,7 @@ def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> 
             {},
             {},
             {},
-            {},
+            closes,
             None,
             cfg,
             env,
@@ -1561,16 +1564,26 @@ def test_configured_request_cost_fails_closed_on_missing_or_invalid_counts() -> 
 
     with pytest.raises(ValueError, match="non-negative integer"):
         replay_passive_queue_portfolio(
-            "neg", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: -1, idle_date: 0}
+            "neg", dates, {}, {}, {}, {}, closes, None, cfg, env, request_counts_by_date={TEST_DATE: -1, idle_date: 0}
         )
 
     with pytest.raises(ValueError, match="non-negative integer"):
         replay_passive_queue_portfolio(
-            "bool", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: True, idle_date: 0}
+            "bool",
+            dates,
+            {},
+            {},
+            {},
+            {},
+            closes,
+            None,
+            cfg,
+            env,
+            request_counts_by_date={TEST_DATE: True, idle_date: 0},
         )
 
     s = replay_passive_queue_portfolio(
-        "ok", dates, {}, {}, {}, {}, {}, None, cfg, env, request_counts_by_date={TEST_DATE: 10, idle_date: 0}
+        "ok", dates, {}, {}, {}, {}, closes, None, cfg, env, request_counts_by_date={TEST_DATE: 10, idle_date: 0}
     )
     assert s.daily_pnls == pytest.approx([-0.01, 0.0])
 
@@ -1618,7 +1631,7 @@ def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposal
         }
 
         # Feeding raw loader output directly into replay fails closed on unobserved 2026-11-27.
-        with pytest.raises(ValueError, match="2026-11-27"):
+        with pytest.raises(ValueError, match=r"request_counts_by_date.*2026-11-27"):
             replay_passive_queue_portfolio(
                 "raw_missing",
                 dates,
@@ -1626,7 +1639,7 @@ def test_load_jev_request_counts_by_date_distinguishes_request_ids_from_proposal
                 {},
                 {},
                 {},
-                {},
+                {"2026-11-17": 390, "2026-11-18": 390, "2026-11-27": 210},
                 None,
                 PassiveEntryConfig(mode="IOC_1SHOT_TOUCH"),
                 PortfolioEnvelopeConfig(request_cost_usd=0.001),
@@ -2181,14 +2194,24 @@ def test_request_cost_accounted_once_across_all_session_outcomes_and_rejects_non
     counts = {d: (i + 1) * 10 for i, d in enumerate(dates)}
     # d0: active trade; d1: idle; d2: side-filter idle (verified via side_filter=-1 below);
     # d3: halted; d4: all rejected (missing quotes).
-    p_d0 = _prop("d0", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
-    p_d2 = _prop("d2", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
+    p_d0 = replace(
+        _prop("d0", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0), session_date=dates[0]
+    )
+    p_d2 = replace(
+        _prop("d2", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0), session_date=dates[2]
+    )
     p_d3_halt = replace(
         _prop("d3h", symbol="AAPL", direction=1, entry_px=100.0, stop_px=90.0, target_px=150.0, entry_min=31),
+        session_date=dates[3],
         prior_bar_volume=100_000.0,
     )
-    p_d3_after = _prop("d3a", symbol="MSFT", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0, entry_min=34)
-    p_d4_miss = _prop("d4m", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0)
+    p_d3_after = replace(
+        _prop("d3a", symbol="MSFT", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0, entry_min=34),
+        session_date=dates[3],
+    )
+    p_d4_miss = replace(
+        _prop("d4m", symbol="AAPL", direction=1, entry_px=100.0, stop_px=99.0, target_px=102.0), session_date=dates[4]
+    )
     admitted = {
         dates[0]: [(ms_by_d[dates[0]] - 1_000, p_d0, 1.0)],
         dates[1]: [],
@@ -2587,3 +2610,74 @@ def test_funded_allocation_causality_perturbation() -> None:
         "world_b", [TEST_DATE], pair, q_wide, {}, bars, {TEST_DATE: 390}, None, cfg_wtq, env
     )
     assert s_b.fill_attempts == 1 and s_b.filled_orders == 0
+
+
+def test_passive_queue_callers_enforce_calendar_and_proposal_date_integrity() -> None:
+    d_half = "2026-12-24"
+    d_full = "2026-12-23"
+    d_holiday = "2026-12-25"
+    p_half = replace(_prop("hp", symbol="NVDA"), session_date=d_half)
+    p_mismatch = replace(_prop("mm", symbol="NVDA"), session_date=d_half)
+    cfg = PassiveEntryConfig(mode="IOC_1SHOT_TOUCH")
+    env = PortfolioEnvelopeConfig(use_breadth_flip_exit=False)
+    items_half = [(d_half, p_half, _session_open_epoch_ms(d_half) + 30 * 60_000)]
+    items_mismatch = [(d_full, p_mismatch, _session_open_epoch_ms(d_full) + 30 * 60_000)]
+
+    # replay_passive_queue_portfolio rejects duplicate, out-of-order, partial, empty, holiday, over-close, and mismatch.
+    with pytest.raises(ValueError, match="duplicate"):
+        replay_passive_queue_portfolio("dup", [d_full, d_full], {}, {}, {}, {}, {d_full: 390}, None, cfg, env)
+    with pytest.raises(ValueError, match="chronological"):
+        replay_passive_queue_portfolio(
+            "rev", [d_half, d_full], {}, {}, {}, {}, {d_full: 390, d_half: 210}, None, cfg, env
+        )
+    for bad_map in ({}, {d_full: 390}, {d_half: 390}):
+        with pytest.raises(ValueError):
+            replay_passive_queue_portfolio("bad", [d_half], {}, {}, {}, {}, bad_map, None, cfg, env)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        replay_passive_queue_portfolio("hol", [d_holiday], {}, {}, {}, {}, {d_holiday: 390}, None, cfg, env)
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        replay_passive_queue_portfolio(
+            "mm",
+            [d_full],
+            {d_full: [(_session_open_epoch_ms(d_full) + 30 * 60_000, p_mismatch, 1.0)]},
+            {},
+            {},
+            {},
+            {d_full: 390},
+            None,
+            cfg,
+            env,
+        )
+
+    # evaluate_adverse_selection_cohort rejects partial/empty/holiday/over-close and proposal date mismatch.
+    for bad_map in ({}, {d_full: 390}, {d_half: 390}):
+        with pytest.raises(ValueError):
+            evaluate_adverse_selection_cohort("bad", items_half, {}, {}, {}, bad_map, cfg)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        evaluate_adverse_selection_cohort(
+            "hol",
+            [(d_holiday, replace(p_half, session_date=d_holiday), _session_open_epoch_ms(d_holiday) + 30 * 60_000)],
+            {},
+            {},
+            {},
+            {d_holiday: 390},
+            cfg,
+        )
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        evaluate_adverse_selection_cohort("mm", items_mismatch, {}, {}, {}, {d_full: 390}, cfg)
+
+    # evaluate_undisplaced_matched_comparison rejects partial/empty/holiday/over-close and proposal date mismatch.
+    for bad_map in ({}, {d_full: 390}, {d_half: 390}):
+        with pytest.raises(ValueError):
+            evaluate_undisplaced_matched_comparison("bad", items_half, {}, {}, {}, bad_map)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        evaluate_undisplaced_matched_comparison(
+            "hol",
+            [(d_holiday, replace(p_half, session_date=d_holiday), _session_open_epoch_ms(d_holiday) + 30 * 60_000)],
+            {},
+            {},
+            {},
+            {d_holiday: 390},
+        )
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        evaluate_undisplaced_matched_comparison("mm", items_mismatch, {}, {}, {}, {d_full: 390})

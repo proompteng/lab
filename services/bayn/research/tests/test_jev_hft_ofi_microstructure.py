@@ -7,6 +7,9 @@ import gzip
 import json
 from pathlib import Path
 
+import pytest
+
+from bayn_research.jev.compound_stack_w2 import resolve_session_close_minutes, validate_session_close_minutes
 from bayn_research.jev.hft_ofi_microstructure import (
     INSUFFICIENT_QUOTES,
     INVALID_POLICY,
@@ -406,3 +409,16 @@ def test_standalone_synthetic_smoke_and_metrics_schema(tmp_path: Path) -> None:
     assert "Verdict: NO_PROMOTION" in failing_proof
     assert "17/17 LOSO deltas strictly positive" not in json.dumps(failing_metrics["keyFindings"])
     assert "MIXED/FAILED" in json.dumps(failing_metrics["keyFindings"])
+
+
+def test_hft_calendar_helpers_reject_holidays_and_partial_close_maps() -> None:
+    d_half = "2026-12-24"
+    d_full = "2026-12-23"
+    d_holiday = "2026-12-25"
+    assert resolve_session_close_minutes([d_full, d_half]) == {d_full: 390, d_half: 210}
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        resolve_session_close_minutes([d_full, d_holiday])
+    with pytest.raises(ValueError, match="missing explicit close minute"):
+        validate_session_close_minutes([d_full, d_half], {d_full: 390})
+    with pytest.raises(ValueError, match="must be in \\(5, 210\\]"):
+        validate_session_close_minutes([d_half], {d_half: 390})

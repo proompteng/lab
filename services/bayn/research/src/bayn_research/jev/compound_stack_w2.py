@@ -22,10 +22,11 @@ import gzip
 import hashlib
 import json
 import math
+import shlex
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -376,6 +377,32 @@ def passes_v54_structural(
     )
 
 
+def _validate_proposal_timing(
+    proposal: JevProposalRecord,
+    expected_session_date: str | None = None,
+) -> None:
+    if expected_session_date is not None and proposal.session_date != expected_session_date:
+        raise ValueError(
+            f"Proposal {proposal.proposal_id!r} has session_date={proposal.session_date!r} "
+            f"inside bucket {expected_session_date!r}"
+        )
+    if not math.isfinite(proposal.decision_minute) or proposal.decision_minute < 0.0:
+        raise ValueError(
+            f"Proposal {proposal.proposal_id!r} has invalid decision_minute={proposal.decision_minute!r}; "
+            "must be finite and non-negative"
+        )
+    min_entry_minute = math.floor(proposal.decision_minute) + 1
+    if (
+        isinstance(proposal.entry_minute, bool)
+        or not isinstance(proposal.entry_minute, int)
+        or proposal.entry_minute < min_entry_minute
+    ):
+        raise ValueError(
+            f"Proposal {proposal.proposal_id!r} has invalid entry_minute={proposal.entry_minute!r}; "
+            f"must be an integer >= {min_entry_minute}"
+        )
+
+
 def filter_v54_proposals(
     all_proposals: Mapping[str, Sequence[JevProposalRecord]],
     dates: Sequence[str],
@@ -384,15 +411,17 @@ def filter_v54_proposals(
     morning_cutoff_minutes: float = 150.0,
 ) -> dict[str, list[JevProposalRecord]]:
     """Apply v54 W4 structural + Stage-2 confirmation gates across ``dates``."""
-    return {
-        d: [
-            p
-            for p in all_proposals.get(d, ())
-            if passes_v54_structural(p, morning_cutoff_minutes=morning_cutoff_minutes)
-            and p.passes_v53_confirmation(confirmation_floor)
-        ]
-        for d in dates
-    }
+    filtered: dict[str, list[JevProposalRecord]] = {}
+    for d in dates:
+        kept: list[JevProposalRecord] = []
+        for p in all_proposals.get(d, ()):
+            _validate_proposal_timing(p, expected_session_date=d)
+            if passes_v54_structural(p, morning_cutoff_minutes=morning_cutoff_minutes) and p.passes_v53_confirmation(
+                confirmation_floor
+            ):
+                kept.append(p)
+        filtered[d] = kept
+    return filtered
 
 
 def evaluate_flow_exhaustion_gate(
@@ -468,6 +497,7 @@ def precompute_flow_exhaustion(
     lookup: dict[tuple[str, str], bool] = {}
     for d in dates:
         for p in proposals_by_date.get(d, ()):
+            _validate_proposal_timing(p, expected_session_date=d)
             admitted, _ext, _reason = evaluate_flow_exhaustion_gate(
                 p,
                 rth_bars,
@@ -505,18 +535,64 @@ def _get_exchange_calendar(calendar_name: str = "XNYS") -> Any:
 
 @lru_cache(maxsize=1024)
 def _resolve_session_close_minute(session_date: str, calendar_name: str = "XNYS") -> int:
+    if not isinstance(session_date, str) or len(session_date) != 10:
+        raise ValueError(f"Invalid ISO session_date {session_date!r}; expected YYYY-MM-DD")
+    try:
+        parsed = date.fromisoformat(session_date)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO session_date {session_date!r}; expected YYYY-MM-DD") from exc
+    if parsed.isoformat() != session_date:
+        raise ValueError(f"Non-canonical ISO session_date {session_date!r}; expected {parsed.isoformat()!r}")
     cal = _get_exchange_calendar(calendar_name)
-    if cal.is_session(session_date):
-        mins = int((cal.session_close(session_date) - cal.session_open(session_date)).total_seconds() // 60)
-        if mins <= 0:
-            raise ValueError(f"Non-positive session length {mins} for {session_date}")
-        return mins
-    return 390
+    if not cal.is_session(session_date):
+        raise ValueError(f"{session_date!r} is not a scheduled {calendar_name} trading session")
+    mins = int((cal.session_close(session_date) - cal.session_open(session_date)).total_seconds() // 60)
+    if mins <= 0:
+        raise ValueError(f"Non-positive session length {mins} for {session_date}")
+    return mins
 
 
 def resolve_session_close_minutes(dates: Sequence[str], calendar_name: str = "XNYS") -> dict[str, int]:
     """Derive authoritative regular-session length (minutes from open) from the exchange calendar."""
     return {d: _resolve_session_close_minute(d, calendar_name) for d in dates}
+
+
+def validate_session_close_minutes(
+    dates: Sequence[str],
+    session_close_minutes_by_date: Mapping[str, int] | None,
+    calendar_name: str = "XNYS",
+) -> dict[str, int]:
+    """Validate scheduled trading sessions and any caller-supplied close-minute map.
+
+    Always verifies every date against the authoritative exchange calendar (rejecting
+    holidays, weekends, and malformed dates). When ``session_close_minutes_by_date`` is
+    provided, requires an explicit integer close minute in ``(5, scheduled_close]`` for
+    every date so partial/empty calendars never fall back to 390 and cannot invent
+    post-close hours.
+    """
+    unique_dates = list(dict.fromkeys(dates))
+    scheduled = resolve_session_close_minutes(unique_dates, calendar_name=calendar_name)
+    if session_close_minutes_by_date is None:
+        return scheduled
+    missing = [d for d in unique_dates if d not in session_close_minutes_by_date]
+    if missing:
+        raise ValueError(
+            f"session_close_minutes_by_date missing explicit close minute for session date(s) {missing}; "
+            "missing calendar entries cannot default to 390"
+        )
+    validated: dict[str, int] = {}
+    for d in unique_dates:
+        raw_cm = session_close_minutes_by_date[d]
+        if isinstance(raw_cm, bool) or not isinstance(raw_cm, int):
+            raise ValueError(f"session_close_minutes_by_date[{d!r}] must be an integer, got {raw_cm!r}")
+        sched_cm = scheduled[d]
+        if raw_cm <= 5 or raw_cm > sched_cm:
+            raise ValueError(
+                f"session_close_minutes_by_date[{d!r}]={raw_cm} must be in (5, {sched_cm}] "
+                f"for scheduled {calendar_name} session"
+            )
+        validated[d] = raw_cm
+    return validated
 
 
 def precompute_causal_breadth(
@@ -844,21 +920,45 @@ class CompoundReplayConfig:
     normalize_positive_risk_multiplier: bool = False
 
     def __post_init__(self) -> None:
-        if self.starting_equity_usd <= 0.0:
-            raise ValueError("starting_equity_usd must be positive")
+        if not math.isfinite(self.starting_equity_usd) or self.starting_equity_usd <= 0.0:
+            raise ValueError("starting_equity_usd must be finite and positive")
         if not math.isfinite(self.min_plan_target_bps) or self.min_plan_target_bps < 0.0:
             raise ValueError("min_plan_target_bps must be finite and non-negative")
-        if self.slippage_bps_per_side < 0.0:
-            raise ValueError("slippage_bps_per_side must be non-negative")
+        if not math.isfinite(self.slippage_bps_per_side) or self.slippage_bps_per_side < 0.0:
+            raise ValueError("slippage_bps_per_side must be finite and non-negative")
+        if (
+            isinstance(self.entry_delay_bars, bool)
+            or not isinstance(self.entry_delay_bars, int)
+            or self.entry_delay_bars < 0
+        ):
+            raise ValueError("entry_delay_bars must be a non-negative integer")
+        if (
+            isinstance(self.max_holding_minutes, bool)
+            or not isinstance(self.max_holding_minutes, int)
+            or self.max_holding_minutes <= 0
+        ):
+            raise ValueError("max_holding_minutes must be a positive integer")
+        if (
+            isinstance(self.flatten_minute, bool)
+            or not isinstance(self.flatten_minute, int)
+            or self.flatten_minute <= 0
+        ):
+            raise ValueError("flatten_minute must be a positive integer")
+        if not math.isfinite(self.post_stop_cooldown_minutes) or self.post_stop_cooldown_minutes < 0.0:
+            raise ValueError("post_stop_cooldown_minutes must be finite and non-negative")
         if self.exit_mode not in ("v54_be20_45m", "unchoked_session", "close_trail_uncapped"):
             raise ValueError(f"Unsupported exit_mode: {self.exit_mode!r}")
-        if self.timed_exit_bonus_bps < 0.0:
-            raise ValueError("timed_exit_bonus_bps must be non-negative")
-        if self.buying_power_multiplier is not None and self.buying_power_multiplier <= 0.0:
-            raise ValueError("buying_power_multiplier must be positive when set")
-        if self.short_collateral_ratio <= 1.0:
-            raise ValueError("short_collateral_ratio must be > 1.0")
-        if not (0.0 < self.max_participation_rate <= 1.0):
+        if self.incomplete_exit_policy not in ("raise", "mark_incomplete"):
+            raise ValueError(f"Unsupported incomplete_exit_policy: {self.incomplete_exit_policy!r}")
+        if not math.isfinite(self.timed_exit_bonus_bps) or self.timed_exit_bonus_bps < 0.0:
+            raise ValueError("timed_exit_bonus_bps must be finite and non-negative")
+        if self.buying_power_multiplier is not None and (
+            not math.isfinite(self.buying_power_multiplier) or self.buying_power_multiplier <= 0.0
+        ):
+            raise ValueError("buying_power_multiplier must be finite and positive when set")
+        if not math.isfinite(self.short_collateral_ratio) or self.short_collateral_ratio <= 1.0:
+            raise ValueError("short_collateral_ratio must be finite and > 1.0")
+        if not math.isfinite(self.max_participation_rate) or not (0.0 < self.max_participation_rate <= 1.0):
             raise ValueError("max_participation_rate must lie in (0, 1]")
         if self.early_inflection_setup_noul_ceiling is not None and not (
             math.isfinite(self.early_inflection_setup_noul_ceiling)
@@ -903,12 +1003,31 @@ def simulate_compound_outcome(
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
     fixed_collar_bps: float = 20.0,
     target_shares: int = 1,
-    session_close_minute: int = 390,
+    session_close_minute: int | None = None,
 ) -> tuple[CompoundTradeOutcome | None, str | None]:
     """Strictly causal next-bar-open fill and exit simulator for all W2 ladder rungs."""
+    _validate_proposal_timing(proposal)
+    scheduled_close = _resolve_session_close_minute(proposal.session_date)
+    if session_close_minute is None:
+        resolved_close = scheduled_close
+    else:
+        if isinstance(session_close_minute, bool) or not isinstance(session_close_minute, int):
+            raise ValueError(f"session_close_minute must be an integer, got {session_close_minute!r}")
+        if session_close_minute <= 5 or session_close_minute > scheduled_close:
+            raise ValueError(
+                f"session_close_minute={session_close_minute} must be in (5, {scheduled_close}] "
+                f"for scheduled XNYS session {proposal.session_date!r}"
+            )
+        resolved_close = session_close_minute
+
+    effective_flatten_min = min(cfg.flatten_minute, resolved_close - 5)
+    effective_max_session_min = max(effective_flatten_min, resolved_close - 1)
+    m_ent = proposal.entry_minute
+    if m_ent >= effective_flatten_min:
+        return None, "PAST_FLATTEN_CUTOFF"
+
     if bars is None:
         return None, "MISSING_ENTRY_BAR"
-    m_ent = proposal.entry_minute
     entry_bar = bars.get(m_ent)
     if entry_bar is None:
         return None, "MISSING_ENTRY_BAR"
@@ -948,8 +1067,6 @@ def simulate_compound_outcome(
         if (d_sign == 1 and fill_in >= ext_tgt) or (d_sign == -1 and fill_in <= ext_tgt):
             return None, "ALREADY_PAST_TARGET"
 
-    effective_flatten_min = min(cfg.flatten_minute, session_close_minute - 5)
-    effective_max_session_min = max(effective_flatten_min, session_close_minute - 1)
     max_hold = cfg.max_holding_minutes if cfg.exit_mode == "v54_be20_45m" else effective_flatten_min
     end_min = min(m_ent + max_hold, effective_flatten_min)
 
@@ -1238,7 +1355,6 @@ def _compute_compound_headroom(
     open_positions: Sequence[_OpenPos],
     pending_entries: Sequence[_PendingEnt],
     eq: float,
-    cash: float,
     day_peak: float,
     cfg: CompoundReplayConfig,
     *,
@@ -1259,9 +1375,7 @@ def _compute_compound_headroom(
 
     # Unified funding accounting: buying_power_multiplier=None enforces 1.0x funded cash
     # with full short_collateral_ratio (1.5x) short reserve (matching passive_entry_queue.py
-    # and live entry-capacity.ts / mutation-authority/evaluation.ts); `cash` is retained in
-    # the signature for caller compatibility.
-    del cash
+    # and live entry-capacity.ts / mutation-authority/evaluation.ts).
     eff_bp_mult = cfg.buying_power_multiplier if cfg.buying_power_multiplier is not None else 1.0
     open_long = sum(p.notional_usd for p in open_positions if p.direction == 1)
     pending_long = sum(pe.notional_usd for pe in pending_entries if pe.direction == 1)
@@ -1293,7 +1407,6 @@ def _settle_open(
     cur_t: float,
     open_positions: list[_OpenPos],
     eq: float,
-    cash: float,
     day_peak: float,
     halted: bool,
     day_pnl: float,
@@ -1301,8 +1414,7 @@ def _settle_open(
     hard_halt_drawdown_bps: float,
     *,
     realized_losses: float = 0.0,
-    allow_intraday_profit_reuse: bool = True,
-) -> tuple[list[_OpenPos], float, float, float, bool, float, float]:
+) -> tuple[list[_OpenPos], float, float, bool, float, float]:
     closing = [p for p in open_positions if p.release_minute <= cur_t]
     remaining = [p for p in open_positions if p.release_minute > cur_t]
     for pos in sorted(closing, key=lambda x: x.release_minute):
@@ -1311,11 +1423,6 @@ def _settle_open(
             continue
         if trade.net_pnl_usd < 0.0:
             realized_losses += trade.net_pnl_usd
-        cash_delta = trade.net_pnl_usd if allow_intraday_profit_reuse else min(0.0, trade.net_pnl_usd)
-        if trade.direction == 1:
-            cash += trade.notional_usd + cash_delta
-        else:
-            cash += -trade.notional_usd + cash_delta
         eq += trade.net_pnl_usd
         day_pnl += trade.net_pnl_usd
         if eq > day_peak:
@@ -1324,7 +1431,7 @@ def _settle_open(
             halted = True
         if trade.is_stop:
             last_stop_complete_min[(trade.symbol, trade.direction)] = pos.release_minute
-    return remaining, eq, cash, day_peak, halted, day_pnl, realized_losses
+    return remaining, eq, day_peak, halted, day_pnl, realized_losses
 
 
 _OutcomeCache = dict[
@@ -1364,11 +1471,7 @@ def replay_compound_portfolio(
             raise ValueError(f"eval_dates must be in chronological order ({prev_date!r} precedes {d!r})")
         seen_dates.add(d)
         prev_date = d
-    resolved_close_minutes = (
-        session_close_minutes_by_date
-        if session_close_minutes_by_date is not None
-        else resolve_session_close_minutes(eval_dates)
-    )
+    resolved_close_minutes = validate_session_close_minutes(eval_dates, session_close_minutes_by_date)
     resolved_request_counts = _resolve_request_counts_by_date(eval_dates, request_counts_by_date, cfg.request_cost_usd)
     daily_pnl: dict[str, float] = {}
     day_trade_counts: dict[str, int] = dict.fromkeys(eval_dates, 0)
@@ -1403,7 +1506,6 @@ def replay_compound_portfolio(
 
     for session_date in eval_dates:
         eq = cfg.starting_equity_usd
-        cash = cfg.starting_equity_usd
         day_peak = cfg.starting_equity_usd
         realized_losses = 0.0
         halted = False
@@ -1414,6 +1516,7 @@ def replay_compound_portfolio(
 
         by_t: dict[float, list[JevProposalRecord]] = defaultdict(list)
         for p in proposals_by_date.get(session_date, ()):
+            _validate_proposal_timing(p, expected_session_date=session_date)
             if exclude_symbol is not None and p.symbol == exclude_symbol:
                 continue
             if only_direction is not None and p.direction != only_direction:
@@ -1428,7 +1531,7 @@ def replay_compound_portfolio(
             _sd: str = session_date,
             _last_stop: dict[tuple[str, int], float] = last_stop_complete_min,
         ) -> None:
-            nonlocal open_positions, pending_entries, eq, cash, day_peak, realized_losses, halted, day_net
+            nonlocal open_positions, pending_entries, eq, day_peak, realized_losses, halted, day_net
             nonlocal timed_exit_count, passive_filled_timed_exits, stop_exit_count
             nonlocal fixed_collar_breaches, adaptive_collar_breaches
             while True:
@@ -1436,18 +1539,16 @@ def replay_compound_portfolio(
                 if not due:
                     break
                 next_exec_t = min(pe.entry_minute for pe in due)
-                open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
+                open_positions, eq, day_peak, halted, day_net, realized_losses = _settle_open(
                     float(next_exec_t),
                     open_positions,
                     eq,
-                    cash,
                     day_peak,
                     halted,
                     day_net,
                     _last_stop,
                     cfg.hard_halt_drawdown_bps,
                     realized_losses=realized_losses,
-                    allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
                 )
                 batch = [pe for pe in pending_entries if pe.entry_minute == next_exec_t]
                 pending_entries = [pe for pe in pending_entries if pe.entry_minute != next_exec_t]
@@ -1460,7 +1561,6 @@ def replay_compound_portfolio(
                         open_positions,
                         (),
                         eq,
-                        cash,
                         day_peak,
                         cfg,
                         risk_multiplier=pe.multiplier,
@@ -1500,7 +1600,7 @@ def replay_compound_portfolio(
                         skip_counts["EXEC_NO_CAPACITY"] += 1
                         continue
 
-                    close_minute = resolved_close_minutes.get(_sd, 390)
+                    close_minute = resolved_close_minutes[_sd]
                     cache_key = (
                         pe.proposal,
                         pe.entry_minute,
@@ -1549,7 +1649,6 @@ def replay_compound_portfolio(
                         skip_counts["INCOMPLETE_EXIT"] += 1
                         if cfg.incomplete_exit_policy == "raise":
                             raise ValueError(f"Incomplete exit for {pe.symbol} on {_sd} entry_m={pe.entry_minute}")
-                        cash += -notional_in if pe.direction == 1 else notional_in
                         incomplete_exits.append(
                             IncompleteExit(
                                 session_date=_sd,
@@ -1591,7 +1690,6 @@ def replay_compound_portfolio(
                         else 0.0
                     )
                     net_pnl = gross_pnl - fees - borrow
-                    cash += -notional_in if pe.direction == 1 else notional_in
 
                     if outcome.exit_reason in TIMED_EXIT_REASONS:
                         timed_exit_count += 1
@@ -1645,18 +1743,16 @@ def replay_compound_portfolio(
             cur_t = decision_times[t_idx]
             t_idx += 1
             _execute_due_pending(cur_t)
-            open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
+            open_positions, eq, day_peak, halted, day_net, realized_losses = _settle_open(
                 cur_t,
                 open_positions,
                 eq,
-                cash,
                 day_peak,
                 halted,
                 day_net,
                 last_stop_complete_min,
                 cfg.hard_halt_drawdown_bps,
                 realized_losses=realized_losses,
-                allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
             )
             if halted:
                 skip_counts["DAY_HALTED"] += 1
@@ -1692,7 +1788,7 @@ def replay_compound_portfolio(
                     skip_counts["POST_STOP_COOLDOWN"] += 1
                     continue
                 delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
-                sess_close_m = resolved_close_minutes.get(session_date, 390)
+                sess_close_m = resolved_close_minutes[session_date]
                 if delayed_entry_m >= min(cfg.flatten_minute, sess_close_m - 5):
                     skip_counts["PAST_FLATTEN_CUTOFF"] += 1
                     continue
@@ -1750,7 +1846,6 @@ def replay_compound_portfolio(
                     open_positions,
                     pending_entries,
                     eq,
-                    cash,
                     day_peak,
                     cfg,
                     risk_multiplier=mult,
@@ -1802,18 +1897,16 @@ def replay_compound_portfolio(
                 )
 
         _execute_due_pending(math.inf)
-        open_positions, eq, cash, day_peak, halted, day_net, realized_losses = _settle_open(
+        open_positions, eq, day_peak, halted, day_net, realized_losses = _settle_open(
             math.inf,
             open_positions,
             eq,
-            cash,
             day_peak,
             halted,
             day_net,
             last_stop_complete_min,
             cfg.hard_halt_drawdown_bps,
             realized_losses=realized_losses,
-            allow_intraday_profit_reuse=cfg.allow_intraday_profit_reuse,
         )
         for pos in open_positions:
             if pos.trade is not None:
@@ -2296,15 +2389,18 @@ def run_w2_fullstack_study(
 
     ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
     live_state = ledger.get("liveProductionState", {})
-    resolved_equity_usd = (
-        float(equity_usd) if equity_usd is not None else float(live_state.get("account1EquityUsd", DEFAULT_EQUITY_USD))
-    )
-    buying_power_usd = (
-        resolved_equity_usd * 4.0
+    raw_ledger_equity = live_state.get("account1EquityUsd")
+    raw_ledger_bp = live_state.get("account1BuyingPowerUsd")
+    ledger_equity_usd: float | None = float(raw_ledger_equity) if raw_ledger_equity is not None else None
+    ledger_buying_power_usd: float | None = float(raw_ledger_bp) if raw_ledger_bp is not None else None
+    equity_override_applied = equity_usd is not None
+    simulated_equity_usd = (
+        float(equity_usd)
         if equity_usd is not None
-        else float(live_state.get("account1BuyingPowerUsd", resolved_equity_usd * 4.0))
+        else (ledger_equity_usd if ledger_equity_usd is not None else DEFAULT_EQUITY_USD)
     )
-    equity_usd = resolved_equity_usd
+    simulated_regt_bp_usd = simulated_equity_usd * 4.0
+    equity_usd = simulated_equity_usd
     reconciled_baseline = ledger.get("reconciledBaseline", {})
 
     bars_rel = "live-ch/iex_1m_bars_20260824_20261218.tsv.gz"
@@ -2737,6 +2833,36 @@ def run_w2_fullstack_study(
     else:
         verdict = "NO_PROMOTION"
 
+    repro_args: list[str] = [
+        "--bundle-dir",
+        shlex.quote(str(bundle_dir)),
+        "--proof-out",
+        "/tmp/jev-proof.txt",
+        "--metrics-out",
+        "/tmp/jev-metrics.json",
+        "--branch",
+        shlex.quote(branch),
+        "--permutations",
+        str(n_permutations),
+        "--bootstrap",
+        str(n_bootstrap),
+        "--seed",
+        str(seed),
+    ]
+    if not verify_manifest:
+        repro_args.append("--skip-manifest-check")
+    if warmup_sessions != 5:
+        repro_args.extend(["--warmup-sessions", str(warmup_sessions)])
+    if confirmation_floor != 0.70:
+        repro_args.extend(["--confirmation-floor", str(confirmation_floor)])
+    if equity_override_applied:
+        repro_args.extend(["--equity-usd", str(simulated_equity_usd)])
+    if not allow_intraday_profit_reuse:
+        repro_args.append("--no-intraday-profit-reuse")
+    repro_cmd_single_line = (
+        "cd services/bayn/research && uv run python -m bayn_research.jev.compound_stack_w2 " + " ".join(repro_args)
+    )
+
     last_cal_model = cal_only_fit.models_by_date[oos_dates[-1]]
     v55_blueprint: dict[str, Any] = {
         "schemaVersion": "bayn.jev.protocol.v55.blueprint.v1",
@@ -2846,7 +2972,11 @@ def run_w2_fullstack_study(
             "fullLadderCscvPboS8": cscv_full_s8["pbo"],
         },
         "expectedPerformanceV7RegT3xDisclosed": {
-            "buyingPowerUsd": round(buying_power_usd, 2),
+            "simulatedEquityUsd": round(simulated_equity_usd, 2),
+            "simulatedRegT4xBuyingPowerUsd": round(simulated_regt_bp_usd, 2),
+            "ledgerAccount1BuyingPowerUsd": (
+                round(ledger_buying_power_usd, 2) if ledger_buying_power_usd is not None else None
+            ),
             "dailyUsd2bp": leveraged_scaling["3.0x"]["2"]["meanDailyUsd"],
             "dailyUsd3bp": leveraged_scaling["3.0x"]["3"]["meanDailyUsd"],
             "dailyUsd5bp": leveraged_scaling["3.0x"]["5"]["meanDailyUsd"],
@@ -2909,8 +3039,13 @@ def run_w2_fullstack_study(
             "wave2LedgerSha256": ledger_sha,
             "oosSessions": len(oos_dates),
             "oosDateRange": f"{oos_dates[0]}..{oos_dates[-1]}",
-            "account1EquityUsd": equity_usd,
-            "account1BuyingPowerUsd": buying_power_usd,
+            "ledgerAccount1EquityUsd": ledger_equity_usd,
+            "ledgerAccount1BuyingPowerUsd": ledger_buying_power_usd,
+            "simulatedEquityUsd": simulated_equity_usd,
+            "simulatedRegT4xBuyingPowerUsd": round(simulated_regt_bp_usd, 2),
+            "equityOverrideApplied": equity_override_applied,
+            "allowIntradayProfitReuse": allow_intraday_profit_reuse,
+            "reproduceCommand": repro_cmd_single_line,
             "calOnlyOosBrier": round(cal_only_fit.cal_brier, 4) if cal_only_fit.cal_brier is not None else None,
             "calOnlyOosLogLoss": round(cal_only_fit.cal_logloss, 4) if cal_only_fit.cal_logloss is not None else None,
             "calOnlyOosEce": round(cal_only_fit.cal_ece, 4) if cal_only_fit.cal_ece is not None else None,
@@ -2992,7 +3127,13 @@ def run_w2_fullstack_study(
                 f"full-ladder(S=8)={_fmt_opt(cscv_full_s8['pbo'])}."
             ),
             (
-                f"Disclosed Reg-T 4x scaling ({best_v6_arm} @2bp, Account #1 BP ${buying_power_usd:,.2f}): "
+                f"Disclosed Reg-T 4x scaling ({best_v6_arm} @2bp, simulated 4x BP ${simulated_regt_bp_usd:,.2f}"
+                + (
+                    f", ledger Account #1 BP ${ledger_buying_power_usd:,.2f}"
+                    if ledger_buying_power_usd is not None
+                    else ""
+                )
+                + "): "
                 + " | ".join(
                     f"{g}=${leveraged_scaling[g]['2']['meanDailyUsd']:+.2f}/d "
                     f"(Sh {leveraged_scaling[g]['2']['sharpe']:+.2f}, "
@@ -3026,7 +3167,19 @@ def run_w2_fullstack_study(
         f"Bundle Dir       : {bundle_dir}",
         f"MANIFEST SHA-256 : {manifest_sha or '(skipped)'}",
         f"W2 Ledger SHA-256: {ledger_sha or '(skipped)'}",
-        f"Account #1 Equity: ${equity_usd:,.2f} | Buying Power: ${buying_power_usd:,.2f} (4x Reg-T)",
+        "Ledger Account #1: "
+        + (f"Equity=${ledger_equity_usd:,.2f}" if ledger_equity_usd is not None else "Equity=(absent)")
+        + " | "
+        + (
+            f"Buying Power=${ledger_buying_power_usd:,.2f}"
+            if ledger_buying_power_usd is not None
+            else "Buying Power=(absent)"
+        ),
+        f"Simulated Replay : Equity=${simulated_equity_usd:,.2f} "
+        f"({'override' if equity_override_applied else 'from ledger'}) | "
+        f"1x Cash BP=${simulated_equity_usd:,.2f} | "
+        f"4x Reg-T BP=${simulated_regt_bp_usd:,.2f} | "
+        f"Intraday Profit Reuse={'enabled' if allow_intraday_profit_reuse else 'disabled'}",
         f"OOS Window       : {len(oos_dates)} sessions ({oos_dates[0]} .. {oos_dates[-1]}), warmup={warmup_sessions}",
         f"Selected Exit    : {best_exit_arm} ({best_exit_mode}) vs runner-up {alt_exit_arm} ({alt_exit_mode})",
         f"Selected v55 Arm : {best_v6_arm}",
@@ -3034,9 +3187,7 @@ def run_w2_fullstack_study(
         "(more conservative control than #17456 Python BE20 arming; S1/S1b/S2..S5 disable BE20).",
         "",
         "Reproduce Command:",
-        "  cd services/bayn/research && uv run python -m bayn_research.jev.compound_stack_w2 \\",
-        f"    --bundle-dir {bundle_dir} --proof-out /tmp/jev-proof.txt --metrics-out /tmp/jev-metrics.json \\",
-        f"    --branch {branch} --permutations {n_permutations} --bootstrap {n_bootstrap} --seed {seed}",
+        f"  {repro_cmd_single_line}",
         "",
         "--- 1. ADDITIVE COMPOSITION LADDER (v6 $180k ENVELOPE, REAL FEES + 150% SHORT COLLAT + 25% VOL CAP) ---",
     ]
@@ -3092,7 +3243,15 @@ def run_w2_fullstack_study(
             f"+3.73bp=${ps['bonus_3.73bp']['meanDailyUsd']:+.2f}/d"
         )
 
-    lines.extend(["", f"--- 5. DISCLOSED S6_v7 Reg-T 4x SCALING ({best_v6_arm}, BP=${buying_power_usd:,.2f}) ---"])
+    lines.extend(
+        [
+            "",
+            (
+                f"--- 5. DISCLOSED S6_v7 Reg-T 4x SCALING ({best_v6_arm}, "
+                f"simulated 4x BP=${simulated_regt_bp_usd:,.2f}) ---"
+            ),
+        ]
+    )
     for g_key in ("2.5x", "3.0x", "3.5x"):
         for bp_key in ("2", "3", "5"):
             sr = leveraged_scaling[g_key][bp_key]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import shlex
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,12 +27,16 @@ from bayn_research.jev.compound_stack_w2 import (
     load_1m_quote_spreads,
     load_jev_request_counts_by_date,
     load_sip_1m_bars,
+    main,
     passes_v54_structural,
     precompute_causal_breadth,
+    precompute_flow_exhaustion,
     replay_compound_portfolio,
+    resolve_session_close_minutes,
     run_w2_fullstack_study,
     simulate_compound_outcome,
     simulate_passive_first_timed_exit,
+    validate_session_close_minutes,
 )
 from bayn_research.jev.jev_metalabel_calibration import (
     FittedMetaLabelModel,
@@ -1533,7 +1538,7 @@ def test_default_cash_mode_enforces_1x_funded_short_reserve_and_accurate_bp_util
     pend_s = [
         _PendingEnt(p_s1, 10.5, 11, "NVDA", -1, "SEMICONDUCTORS", 100, 10_000.0, 50.0, 500.0, 50_000.0, 10_000, 1.0)
     ]
-    _rb, n_cap, bp_used, short_collat = _compute_compound_headroom(1, open_l, pend_s, eq0, eq0, eq0, cfg_default)
+    _rb, n_cap, bp_used, short_collat = _compute_compound_headroom(1, open_l, pend_s, eq0, eq0, cfg_default)
     assert short_collat == pytest.approx(15_000.0)
     assert bp_used == pytest.approx(35_000.0)
     assert n_cap == pytest.approx(min(eq0, eq0 * 1.80 - 30_000.0, eq0 * 1.00 - 20_000.0, eq0 - 35_000.0))
@@ -1543,7 +1548,13 @@ def test_default_cash_mode_enforces_1x_funded_short_reserve_and_accurate_bp_util
         p_s1, proposal_id="sw", symbol="NVDA", decision_minute=10.5, stop_price_usd=105.0, target_price_usd=80.0
     )
     p_s_next = replace(
-        p_s2, proposal_id="sn", symbol="AMD", decision_minute=13.5, stop_price_usd=100.5, target_price_usd=99.0
+        p_s2,
+        proposal_id="sn",
+        symbol="AMD",
+        decision_minute=13.5,
+        entry_minute=14,
+        stop_price_usd=100.5,
+        target_price_usd=99.0,
     )
     b_nvda = _flat_bars(100.0, volume=100_000.0)
     b_nvda[11] = _bar(100.0, 100.1, 69.0, 70.0, volume=100_000.0)
@@ -1752,3 +1763,336 @@ def test_permutation_order_invariant_and_forwards_gates_and_request_costs() -> N
     )
     assert loso["allComplete"] is True
     assert loso["symbolsTested"] == 4
+
+
+def test_time_integrity_calendar_proposal_date_and_config_guards() -> None:
+    d_half = "2026-12-24"
+    d_full = "2026-12-23"
+    d_holiday = "2026-12-25"
+    d_weekend = "2026-12-26"
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=93_005.28,
+        slippage_bps_per_side=0.0,
+        exit_mode="unchoked_session",
+        max_holding_minutes=385,
+        allow_intraday_profit_reuse=False,
+    )
+
+    def _run_case(
+        when: str = d_half,
+        supplied: dict[str, int] | None = None,
+        minute: float = 10.5,
+        until: int = 209,
+        propday: str | None = None,
+        swing: bool = False,
+        config: CompoundReplayConfig = cfg,
+    ):
+        prop = _proposal(
+            proposal_id="xmas_eve",
+            session_date=propday or when,
+            symbol="NVDA",
+            decision_minute=minute,
+            entry_proxy=100.0,
+            stop_price=95.0,
+            target_price=110.0,
+            prior_bar_volume=100_000.0,
+        )
+        series = _flat_bars(100.0, start_m=0, end_m=until, volume=100_000.0)
+        if swing:
+            series[220] = _bar(100.0, 120.0, 100.0, 115.0, 100_000.0)
+        return replay_compound_portfolio(
+            {when: [prop]},
+            [when],
+            {("NVDA", when): series},
+            lambda *_: 1.0,
+            config,
+            session_close_minutes_by_date=supplied,
+        )
+
+    # Valid half-day cases ignore post-close bars and agree between auto and explicit close=210.
+    for r in (
+        _run_case(),
+        _run_case(supplied={d_half: 210}),
+        _run_case(until=389, swing=True),
+    ):
+        assert r.replay.complete is True
+        assert r.replay.trade_count == 1
+        assert len(r.replay.incomplete_exits) == 0
+        t = r.replay.trades[0]
+        assert (t.symbol, t.session_date, t.entry_minute, t.exit_minute, t.shares) == (
+            "NVDA",
+            d_half,
+            11,
+            204,
+            186,
+        )
+        assert t.net_pnl_usd == pytest.approx(-0.384276)
+
+    # Late entry on half-day with auto calendar skips with PAST_FLATTEN_CUTOFF.
+    late_def = _run_case(minute=214.5, until=389, swing=True)
+    assert late_def.replay.complete is True
+    assert late_def.replay.trade_count == 0
+    assert late_def.replay.skip_counts == {"PAST_FLATTEN_CUTOFF": 1}
+
+    # Partial/empty calendars must fail closed instead of inventing 390 minutes.
+    for _label, kwargs in (
+        ("partial_half", dict(supplied={d_full: 390})),
+        ("empty_half", dict(supplied={})),
+        ("partial_after_half_close", dict(supplied={d_full: 390}, until=389, swing=True)),
+        ("late_entry_empty", dict(minute=214.5, until=389, swing=True, supplied={})),
+    ):
+        with pytest.raises(ValueError, match="missing explicit close minute"):
+            _run_case(**kwargs)  # type: ignore[arg-type]
+
+    # Over-scheduled, too-short, or non-int close minutes must fail closed.
+    for bad_cm in (390, 5, 0, -1, True):
+        with pytest.raises(ValueError):
+            _run_case(supplied={d_half: bad_cm})  # type: ignore[dict-item]
+
+    # Holidays, weekends, and malformed/non-canonical dates fail closed even if supplied.
+    for bad_d in (d_holiday, d_weekend, "2026-13-40", "2026-12-4", "not-a-date"):
+        with pytest.raises(ValueError):
+            resolve_session_close_minutes([bad_d])
+        with pytest.raises(ValueError):
+            validate_session_close_minutes([bad_d], {bad_d: 390})
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        _run_case(when=d_holiday, until=389, swing=True)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        _run_case(when=d_holiday, until=389, swing=True, supplied={d_holiday: 390})
+
+    # Mismatched proposal session_date fails closed across replay (even when excluded), filter, and flow precompute.
+    with pytest.raises(ValueError, match="session_date='2026-12-24' inside bucket '2026-12-23'"):
+        _run_case(when=d_full, until=389, swing=True, propday=d_half)
+    mismatch_prop = _proposal(proposal_id="mm", session_date=d_half, symbol="NVDA")
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        replay_compound_portfolio({d_full: [mismatch_prop]}, [d_full], {}, lambda *_: 1.0, cfg, exclude_symbol="NVDA")
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        filter_v54_proposals({d_full: [mismatch_prop]}, [d_full])
+    with pytest.raises(ValueError, match="inside bucket '2026-12-23'"):
+        precompute_flow_exhaustion({d_full: [mismatch_prop]}, {}, [d_full])
+
+    # Config guards reject negative/bool/invalid delay, holding, flatten, cooldown, and policy values.
+    for kwargs in (
+        dict(entry_delay_bars=-3),
+        dict(entry_delay_bars=True),
+        dict(max_holding_minutes=0),
+        dict(max_holding_minutes=False),
+        dict(flatten_minute=0),
+        dict(flatten_minute=True),
+        dict(post_stop_cooldown_minutes=-1.0),
+        dict(post_stop_cooldown_minutes=float("nan")),
+        dict(starting_equity_usd=float("inf")),
+        dict(slippage_bps_per_side=float("nan")),
+        dict(timed_exit_bonus_bps=float("inf")),
+        dict(buying_power_multiplier=float("nan")),
+        dict(short_collateral_ratio=float("inf")),
+        dict(max_participation_rate=float("nan")),
+        dict(incomplete_exit_policy="drop"),
+    ):
+        with pytest.raises(ValueError):
+            CompoundReplayConfig(**kwargs)  # type: ignore[arg-type]
+
+    # Direct simulate_compound_outcome honors half-day close, rejects holiday/over-close/lookahead, and skips late.
+    p_half = _proposal(
+        proposal_id="dir_half",
+        session_date=d_half,
+        symbol="NVDA",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=95.0,
+        target_price=110.0,
+    )
+    bars_half_swing = _flat_bars(100.0, start_m=0, end_m=389, volume=100_000.0)
+    bars_half_swing[220] = _bar(100.0, 120.0, 100.0, 115.0, 100_000.0)
+    out_half, skip_half = simulate_compound_outcome(p_half, bars_half_swing, cfg)
+    assert skip_half is None and out_half is not None and out_half.exit_minute == 204
+    with pytest.raises(ValueError, match="must be in \\(5, 210\\]"):
+        simulate_compound_outcome(p_half, bars_half_swing, cfg, session_close_minute=390)
+    p_hol = replace(p_half, session_date=d_holiday)
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        simulate_compound_outcome(p_hol, bars_half_swing, cfg)
+    with pytest.raises(ValueError, match="entry_minute"):
+        simulate_compound_outcome(replace(p_half, entry_minute=10), bars_half_swing, cfg)
+    p_late = _proposal(
+        proposal_id="dir_late",
+        session_date=d_half,
+        symbol="NVDA",
+        decision_minute=214.5,
+        entry_proxy=100.0,
+        stop_price=95.0,
+        target_price=110.0,
+    )
+    out_late, skip_late = simulate_compound_outcome(p_late, bars_half_swing, cfg)
+    assert out_late is None and skip_late == "PAST_FLATTEN_CUTOFF"
+
+
+def test_study_cli_equity_and_reuse_overrides_reproduce_and_label_ledger_vs_simulated(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    (bundle / "live-ch").mkdir(parents=True)
+    (bundle / "live-pg").mkdir(parents=True)
+    (bundle / "wave2-compounding-ledger.json").write_text(
+        json.dumps(
+            {
+                "liveProductionState": {"account1EquityUsd": 92905.77, "account1BuyingPowerUsd": 371623.08},
+                "reconciledBaseline": {"all68SessionsPaperNetUsd": -7151.61},
+            }
+        ),
+        encoding="utf-8",
+    )
+    syms = sorted(V54_CANDIDATE_SYMBOLS)[:12]
+    dates = (
+        [f"2026-11-{day:02d}" for day in range(2, 7)]
+        + [f"2026-11-{day:02d}" for day in range(9, 14)]
+        + [f"2026-11-{day:02d}" for day in range(16, 21)]
+    )
+    bar_path = bundle / "live-ch" / "iex_1m_bars_20260824_20261218.tsv.gz"
+    rec_path = bundle / "live-pg" / "jev_completed_receipts.tsv.gz"
+    with gzip.open(bar_path, "wt", encoding="utf-8") as bf, gzip.open(rec_path, "wt", encoding="utf-8") as rf:
+        bf.write(
+            "universe_id\tfeed\tmarket_session\tsymbol\tts_utc\topen\thigh\tlow\tclose\tvolume\tvwap\ttrade_count\n"
+        )
+        rf.write(
+            "request_id\tcycle_id\tsymbol\tobserved_at\tbid_micros\task_micros\tcapital_micros\t"
+            "disposition_status\tjev_status\tjev_model\tjev_started_at\tjev_completed_at\t"
+            "jev_answers_json\tproposals_json\n"
+        )
+        for d_idx, d in enumerate(dates):
+            base_ny = datetime.fromisoformat(f"{d}T09:30:00").replace(tzinfo=NY_TZ)
+            for s_idx, sym in enumerate(syms):
+                px = 100.0
+                drift = 0.04 if (d_idx + s_idx) % 2 == 0 else -0.02
+                for m in range(0, 390):
+                    if m not in (0, *range(1, 25), 55, 56, 384, 385, 386, 387):
+                        continue
+                    c = max(90.0, px + drift)
+                    ts_utc = (base_ny + timedelta(minutes=m)).astimezone(UTC).isoformat().replace("+00:00", "Z")
+                    bf.write(
+                        f"torghut-core-equity-v3\tiex\tregular\t{sym}\t{ts_utc}\t"
+                        f"{px:.2f}\t{max(px, c) + 0.05:.2f}\t{min(px, c) - 0.05:.2f}\t{c:.2f}\t10000\t{c:.2f}\t20\n"
+                    )
+                    px = c
+            for s_idx in range(4):
+                sym = syms[s_idx]
+                comp_utc = (
+                    (base_ny + timedelta(minutes=12, seconds=30)).astimezone(UTC).isoformat().replace("+00:00", "Z")
+                )
+                is_win = (d_idx + s_idx) % 2 == 0
+                answers = {
+                    "equity_support_recovery_confirmed": {"noul": 0.85 if is_win else 0.71, "type": "noul"},
+                    "equity_support_recovery_stop_invalidates": {"noul": 0.82 if is_win else 0.71, "type": "noul"},
+                }
+                proposals = [
+                    {
+                        "proposalId": f"{d}-{sym}-{s_idx}",
+                        "positionSide": "LONG",
+                        "source": {"setup": "SUPPORT_RECOVERY"},
+                        "stopPriceMicros": "99500000",
+                        "profitLimitPriceMicros": "100800000" if is_win else "100600000",
+                    }
+                ]
+                rf.write(
+                    f"r-{d}-{s_idx}\tc-{d}-{s_idx}\t{sym}\t{comp_utc}\t99990000\t100010000\t92905770000\t"
+                    f"READY\tRECEIVED\tjev-1.14.0\t{comp_utc}\t{comp_utc}\t"
+                    f"{json.dumps(answers)}\t{json.dumps(proposals)}\n"
+                )
+
+    proof_ov = tmp_path / "proof_ov.txt"
+    metrics_ov = tmp_path / "metrics_ov.json"
+    rc = main(
+        [
+            "--bundle-dir",
+            str(bundle),
+            "--proof-out",
+            str(proof_ov),
+            "--metrics-out",
+            str(metrics_ov),
+            "--skip-manifest-check",
+            "--warmup-sessions",
+            "4",
+            "--permutations",
+            "10",
+            "--bootstrap",
+            "100",
+            "--seed",
+            "42",
+            "--equity-usd",
+            "93005.28",
+            "--no-intraday-profit-reuse",
+        ]
+    )
+    assert rc == 0
+    m_ov = json.loads(metrics_ov.read_text(encoding="utf-8"))
+    p_ov = proof_ov.read_text(encoding="utf-8")
+
+    ri = m_ov["reliabilityImpact"]
+    assert ri["ledgerAccount1EquityUsd"] == pytest.approx(92905.77)
+    assert ri["ledgerAccount1BuyingPowerUsd"] == pytest.approx(371623.08)
+    assert ri["simulatedEquityUsd"] == pytest.approx(93005.28)
+    assert ri["simulatedRegT4xBuyingPowerUsd"] == pytest.approx(372021.12)
+    assert ri["equityOverrideApplied"] is True
+    assert ri["allowIntradayProfitReuse"] is False
+    assert "account1EquityUsd" not in ri
+    assert "account1BuyingPowerUsd" not in ri
+
+    v7 = m_ov["v55Blueprint"]["expectedPerformanceV7RegT3xDisclosed"]
+    assert v7["simulatedEquityUsd"] == pytest.approx(93005.28)
+    assert v7["simulatedRegT4xBuyingPowerUsd"] == pytest.approx(372021.12)
+    assert v7["ledgerAccount1BuyingPowerUsd"] == pytest.approx(371623.08)
+    assert "buyingPowerUsd" not in v7
+
+    assert "Ledger Account #1: Equity=$92,905.77 | Buying Power=$371,623.08" in p_ov
+    assert (
+        "Simulated Replay : Equity=$93,005.28 (override) | 1x Cash BP=$93,005.28 | "
+        "4x Reg-T BP=$372,021.12 | Intraday Profit Reuse=disabled"
+    ) in p_ov
+    assert "simulated 4x BP=$372,021.12" in p_ov
+
+    repro_cmd = ri["reproduceCommand"]
+    assert "--equity-usd 93005.28" in repro_cmd
+    assert "--no-intraday-profit-reuse" in repro_cmd
+    assert "--skip-manifest-check" in repro_cmd
+    assert "--warmup-sessions 4" in repro_cmd
+    assert repro_cmd in p_ov
+
+    # Re-parse the emitted Reproduce Command and re-run CLI into new output paths.
+    tokens = shlex.split(repro_cmd.split("compound_stack_w2 ", 1)[1])
+    proof_re = tmp_path / "proof_re.txt"
+    metrics_re = tmp_path / "metrics_re.json"
+    tokens[tokens.index("--proof-out") + 1] = str(proof_re)
+    tokens[tokens.index("--metrics-out") + 1] = str(metrics_re)
+    assert main(tokens) == 0
+    assert json.loads(metrics_re.read_text(encoding="utf-8")) == m_ov
+
+    # Default run (no overrides) preserves ledger equity, enables reuse, and omits override flags.
+    proof_def = tmp_path / "proof_def.txt"
+    metrics_def = tmp_path / "metrics_def.json"
+    assert (
+        main(
+            [
+                "--bundle-dir",
+                str(bundle),
+                "--proof-out",
+                str(proof_def),
+                "--metrics-out",
+                str(metrics_def),
+                "--skip-manifest-check",
+                "--warmup-sessions",
+                "4",
+                "--permutations",
+                "10",
+                "--bootstrap",
+                "100",
+                "--seed",
+                "42",
+            ]
+        )
+        == 0
+    )
+    m_def = json.loads(metrics_def.read_text(encoding="utf-8"))
+    ri_def = m_def["reliabilityImpact"]
+    assert ri_def["equityOverrideApplied"] is False
+    assert ri_def["allowIntradayProfitReuse"] is True
+    assert ri_def["simulatedEquityUsd"] == pytest.approx(92905.77)
+    assert ri_def["ledgerAccount1EquityUsd"] == pytest.approx(92905.77)
+    assert "--equity-usd" not in ri_def["reproduceCommand"]
+    assert "--no-intraday-profit-reuse" not in ri_def["reproduceCommand"]
