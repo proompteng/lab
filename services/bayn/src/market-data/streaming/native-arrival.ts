@@ -130,6 +130,10 @@ export interface NativeArrivalChunkBounds {
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const minGzipChunkSize = 64 * 1024
 
+// Compress regular 256 KiB batches more densely. Oversized records need the fast path to
+// drain the bounded staging queue during a burst.
+const gzipLevel = (bytes: number) => (bytes <= 512 * 1024 ? 5 : 1)
+
 // Node's default 16 KiB zlib chunkSize splits a single 256 KiB chunk into 3-12 sequential libuv
 // round-trips through the main event loop; sizing chunkSize to the chunk completes compression
 // in one libuv turn while staying bounded by maxChunkUncompressedBytes.
@@ -189,7 +193,7 @@ export const makeNativeArrivalChunk = (
     const { first, last } = yield* validateChunkRecords(records)
     const utf8 = Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''), 'utf8')
     const compressed = yield* Result.try({
-      try: () => gzipSync(utf8, { level: 1 }),
+      try: () => gzipSync(utf8, { level: gzipLevel(utf8.byteLength) }),
       catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause }),
     })
     return yield* finalizeNativeArrivalChunk(
@@ -224,7 +228,8 @@ export const compressEncodedNativeArrivalPayloadAsync = (
     yield* Effect.fromResult(validateChunkBounds(bounds, uncompressedBytes))
     const recordsHash = sha256(utf8)
     const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
-      gzip(utf8, { level: 1, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
+      const level = gzipLevel(uncompressedBytes)
+      gzip(utf8, { level, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
         if (cause !== null)
           resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
         else resume(Effect.succeed(result))

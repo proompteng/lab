@@ -1070,9 +1070,19 @@ def replay_arm_1m(
     hft_drifts: list[float] = []
 
     use_hft = q_panels is not None and t_panels is not None
+    history_length = max(pol.atr_lookback_sessions, pol.dvol_lookback_sessions)
+    incomplete_through = -1
 
-    for sess in sessions:
+    for index, sess in enumerate(sessions):
         is_scored = sess.date in scored_set
+        # A whole missing symbol changes rankings through the ATR and dollar-volume windows.
+        # Keep advancing history on unscored dates, but exclude affected returns from evidence.
+        missing_candidate = any(not sess.bars_by_sym.get(symbol) for symbol in sym_names)
+        if missing_candidate:
+            incomplete_through = index + history_length
+        session_incomplete = index <= incomplete_through
+        if is_scored and session_incomplete:
+            rejections["missing-candidate-session" if missing_candidate else "missing-candidate-history"] += 1
         open_ms = _session_open_utc_ms(sess.date) if use_hft else 0
         total_m = sess.total_minutes
         flatten_m = max(1, total_m - pol.hard_flat_before_close_minutes)
@@ -1110,7 +1120,6 @@ def replay_arm_1m(
         session_leaders: Counter[str] = Counter()
         open_pos: dict[str, dict[str, Any]] = {}
         stopped_sides: set[tuple[str, str]] = set()
-        session_incomplete = False
         day_g = 0.0
         day_t = 0.0
         day_f = 0.0

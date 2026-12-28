@@ -42,6 +42,7 @@ import {
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { quantityScale } from '@/src/quantity'
 import type { Panel } from '@/src/strategy/deterministic-intraday-core/model'
+import { intradayExecutionModel } from '@/src/strategy/intraday-market'
 import type { XenonHistorySnapshot } from '@/src/strategy/xenon-intraday-core/signals'
 import { roundUnsignedHalfUp } from '@/src/unsigned-round-half-up'
 import type { AuditFill, AuditSession } from '@/tools/reports/live-profitability/evidence'
@@ -79,10 +80,10 @@ export {
   xenonV59WinnerHoldChallengerId,
 }
 
-const policyRule = {
-  version: 'bayn.xenon.shadow.v2',
-  controlCohort: jevPrograms.JEV_V58.cohort,
-  controlProtocol: jevPrograms.JEV_V58.strategyProtocol,
+// v3 starts a fresh track for causal fills, resized opening hedges and session-level fees.
+export const xenonShadowPolicy = {
+  version: 'bayn.xenon.shadow.v3',
+  regulatoryFees: intradayExecutionModel.fees,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
   parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
   liveSleeveId: xenonLiveSleeveId,
@@ -90,7 +91,8 @@ const policyRule = {
   returnBoundMicros: '50000',
 } as const
 
-export const xenonShadowPolicy = { ...policyRule, hash: digest(policyRule) } as const
+const policyHash = (controlProtocol: string | null) => digest({ ...xenonShadowPolicy, controlProtocol })
+const protocolByPolicy = new Map(xenonStrategyProtocols.map((protocol) => [policyHash(protocol), protocol]))
 
 export const xenonShadowCompoundingConfig: ShadowAdvisorConfig = {
   initialWealthMicros: '100000000000',
@@ -166,26 +168,10 @@ export const collectXenonShadowChallengers = (
   ]
 }
 
-/**
- * Keeps the 4-arm causal suite strictly paired across accumulated track dates.
- * When a track contains pre-rollout legacy 2-arm observations alongside 4-arm
- * observations, exclude the 4 suite IDs on dates missing any arm (so legacy
- * causal-control/winner-hold PnL cannot leak into only half the experiment) and
- * coerce mixed-completeness suite dates to INCOMPLETE across all 4 arms.
- * Independent challengers (e.g., approved default, reentry) keep full history.
- */
+// Compare the four causal arms on the same dates. Approved and reentry are independent.
 const filterPairedV59SuiteChallengers = (
   observations: readonly XenonShadowTrackObservation[],
 ): readonly ShadowChallengerReceiptLike[] => {
-  const hasFourArmSuite = observations.some((obs) =>
-    obs.challengers.some(
-      (c) =>
-        c.challengerId === xenonV59P2SingleLegChallengerId ||
-        c.challengerId === xenonV59P2SingleLegWinnerHoldChallengerId,
-    ),
-  )
-  if (!hasFourArmSuite) return observations.flatMap((obs) => obs.challengers)
-
   return observations.flatMap((obs) => {
     const suiteReceipts = obs.challengers.filter((c) => v59CausalSuiteChallengerIds.has(c.challengerId))
     const suiteIdsOnDay = new Set(suiteReceipts.map((c) => c.challengerId))
@@ -230,6 +216,7 @@ export interface XenonShadowDay {
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly sessionDate: string
+  readonly nextOpen: string | null
   readonly accountHash: string
   readonly policy: string
   readonly liveSession: LiveSessionSummaryForComparison
@@ -243,7 +230,9 @@ export interface XenonShadowDay {
 }
 
 export interface XenonShadowTrackObservation {
+  readonly policy: string
   readonly sessionDate: string
+  readonly nextOpen: string | null
   readonly liveSession: LiveSessionSummaryForComparison
   readonly parity: XenonParityShadowReceipt | null
   readonly challengers: readonly ShadowChallengerReceiptLike[]
@@ -263,6 +252,7 @@ export interface XenonShadowReport {
   readonly mode: 'shadow'
   readonly grantsLiveCapitalAuthority: false
   readonly session: string
+  readonly nextOpen: string | null
   readonly frozenAt: string
   readonly revision: string
   readonly policy: string
@@ -645,6 +635,8 @@ export const measureXenonParity = <E, R>(
 
 export const buildXenonShadowDay = (input: {
   readonly accountId: string
+  readonly strategyProtocol: string | null
+  readonly nextOpen: string | null
   readonly analyzed: AnalyzedAuditSession
   readonly parity: XenonParityMeasurement
   readonly shadowComparison: ProspectiveShadowComparisonReceipt | null
@@ -689,8 +681,9 @@ export const buildXenonShadowDay = (input: {
     mode: 'shadow' as const,
     grantsLiveCapitalAuthority: false as const,
     sessionDate: input.analyzed.date,
+    nextOpen: input.nextOpen,
     accountHash: sha256(input.accountId),
-    policy: xenonShadowPolicy.hash,
+    policy: policyHash(input.strategyProtocol),
     liveSession,
     liveBridge,
     parity: input.parity,
@@ -708,10 +701,15 @@ export const learnXenonShadow = (
   frozenAt: string,
   revision: string,
 ): { readonly track: XenonShadowTrack; readonly report: XenonShadowReport } | null => {
-  if (day.policy !== xenonShadowPolicy.hash) return null
+  const protocol = protocolByPolicy.get(day.policy)
+  const { contentHash, ...material } = day
+  if (protocol === undefined || day.liveBridge.sessionDate !== day.sessionDate || digest(material) !== contentHash)
+    return null
+  const isV59 = xenonV59Protocols.includes(protocol)
+  const rolling = rollingXenonProgram(protocol) !== undefined
   if (prior !== null) {
     if (
-      prior.policy !== xenonShadowPolicy.hash ||
+      prior.policy !== day.policy ||
       prior.accountHash !== day.accountHash ||
       prior.lastFrozenAt >= frozenAt ||
       prior.historyHash !== digest(prior.observations)
@@ -728,7 +726,9 @@ export const learnXenonShadow = (
     ...day.extraChallengers,
   ]
   const observationMaterial = {
+    policy: day.policy,
     sessionDate: day.sessionDate,
+    nextOpen: day.nextOpen,
     liveSession: day.liveSession,
     parity: day.parity.status === 'ok' ? day.parity.parity : null,
     challengers,
@@ -738,6 +738,22 @@ export const learnXenonShadow = (
     ...(prior?.observations ?? []),
     { ...observationMaterial, contentHash: digest(observationMaterial) },
   ]
+  for (const row of observations) {
+    if (
+      row.policy !== day.policy ||
+      row.liveSession.date !== row.sessionDate ||
+      (row.shadowSession !== null && row.shadowSession.sessionDate !== row.sessionDate) ||
+      row.challengers.some((c) => c.sessionDate !== row.sessionDate)
+    )
+      return null
+    if (
+      row.parity !== null &&
+      (row.parity.sessionDate !== row.sessionDate ||
+        row.parity.protocolSchemaVersion !== (isV59 ? 'bayn.jev.protocol.v59' : 'bayn.jev.protocol.v58') ||
+        row.parity.rollingEntries !== rolling)
+    )
+      return null
+  }
   const historyHash = digest(observations)
 
   const allLiveSessions = observations.map((row) => row.liveSession)
@@ -745,12 +761,28 @@ export const learnXenonShadow = (
   const allParityReceipts = observations.flatMap((row) => (row.parity === null ? [] : [row.parity]))
   const comparisonResult = compareLiveVsShadowChallengers(allLiveSessions, allChallengers)
   if (Result.isFailure(comparisonResult)) return null
-  const hasV59Receipts = allParityReceipts.some(
-    (receipt) => receipt.protocolSchemaVersion === 'bayn.jev.protocol.v59' || receipt.v59ApprovalParity !== null,
-  )
   let v59PairedSummary: XenonV59PairedEvidenceSummary | null = null
-  if (hasV59Receipts) {
-    const summaryResult = summarizeXenonV59PairedEvidence(allParityReceipts)
+  if (isV59) {
+    const unavailableSessionDates: string[] = []
+    let unverifiedAfter = ''
+    for (const [index, row] of observations.entries()) {
+      if (row.parity === null) unavailableSessionDates.push(row.sessionDate)
+      const priorDay = observations[index - 1]
+      if (priorDay === undefined) continue
+      // Failed or skipped settlements have no row. Count only the missed open
+      // proven by the previous decision calendar, never guessed weekdays.
+      const expected = priorDay.nextOpen?.slice(0, 10)
+      if (expected === row.sessionDate) continue
+      if (expected !== undefined && priorDay.sessionDate < expected && expected < row.sessionDate) {
+        unavailableSessionDates.push(expected)
+      } else {
+        unverifiedAfter = priorDay.sessionDate
+      }
+    }
+    const summaryResult = summarizeXenonV59PairedEvidence(allParityReceipts, {
+      unavailableSessionDates,
+      unverifiedAfter,
+    })
     if (Result.isFailure(summaryResult)) return null
     v59PairedSummary = summaryResult.success
   }
@@ -803,7 +835,7 @@ export const learnXenonShadow = (
         }
 
   const track: XenonShadowTrack = {
-    policy: xenonShadowPolicy.hash,
+    policy: day.policy,
     accountHash: day.accountHash,
     lastFrozenAt: frozenAt,
     historyHash,
@@ -813,9 +845,10 @@ export const learnXenonShadow = (
     mode: 'shadow',
     grantsLiveCapitalAuthority: false,
     session: day.sessionDate,
+    nextOpen: day.nextOpen,
     frozenAt,
     revision,
-    policy: xenonShadowPolicy.hash,
+    policy: day.policy,
     historyHash,
     sessionsObserved: observations.length,
     dayParity: day.parity,

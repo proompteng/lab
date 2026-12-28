@@ -5,10 +5,15 @@ import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
 import { jevEntryQuoteMaximumAgeMs } from '../jev/decision'
+import { jevProtectiveQuoteIsFresh } from '../jev/exit'
 import { usesTimedAlphaFilter, usesXenonExecutionParityV2, usesXenonJevSystemOneFilter } from '../jev/protocol-features'
 import { isMegaCapShortLiquidityTierSymbol } from '../jev/short-liquidity-gate'
-import { TradeAnchoredEntrySide, evaluateTradeAnchoredEntryPrice } from '../jev/trade-anchored-entry'
-import { jevEntryQuoteExclusion } from '../jev/trading-signals'
+import {
+  TradeAnchoredEntrySide,
+  evaluateTradeAnchoredEntryPrice,
+  isTradeAnchoredEntryPolicyV2,
+} from '../jev/trade-anchored-entry'
+import { jevEntryQuoteExclusion, prior1mBarVolumeWholeShares } from '../jev/trading-signals'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from '../jev/v47-equity-policy'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { decodeIntradayBarRows, decodeIntradayTradeRows } from '../market-data/intraday/rows'
@@ -112,6 +117,15 @@ export const quoteBoundLiquidationSnapshotIssues = (
         },
       ]
     }
+    if (!jevProtectiveQuoteIsFresh(quote, binding.observedAt, binding.maximumQuoteAgeMs)) {
+      return [
+        ...timingIssues,
+        {
+          path: ['decisionMarketDataRows', 'quotes'],
+          issue: `quote-bound liquidation archive quote for ${symbol} is outside the freshness window`,
+        },
+      ]
+    }
     const converted = Result.all({
       bid: priceNumberToMicros(quote.bidPrice, `bid price for ${symbol}`, 'DOWN'),
       ask: priceNumberToMicros(quote.askPrice, `ask price for ${symbol}`, 'UP'),
@@ -156,6 +170,8 @@ export const streamingPricingEvidenceIssues = (
   )
     return []
   const rows = document.executionMarketDataRows
+  const buckets = rows?.trailing5sTradeBuckets
+  let expectedBucketCount = 0
   const snapshot =
     reconstructedSnapshot ?? (rows === undefined ? undefined : reconstructBoundIntradaySnapshot(binding, rows))
   if (snapshot === undefined)
@@ -211,6 +227,11 @@ export const streamingPricingEvidenceIssues = (
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined)
       return [{ path: ['executionMarketDataRows'], issue: `missing executable quote for ${symbol}` }]
+    const maximumQuoteAgeMs = entryQuoteAgeLimit(document, quote.eventAt, binding.maximumQuoteAgeMs)
+    if (!jevProtectiveQuoteIsFresh(quote, binding.observedAt, maximumQuoteAgeMs))
+      return [
+        { path: ['executionMarketDataRows'], issue: `streaming quote for ${symbol} is outside the freshness window` },
+      ]
     const values = Result.all({
       bid: priceNumberToMicros(quote.bidPrice, 'streaming bid', 'DOWN'),
       ask: priceNumberToMicros(quote.askPrice, 'streaming ask', 'UP'),
@@ -273,10 +294,26 @@ export const streamingPricingEvidenceIssues = (
               return yield* Result.fail(new JevContractError({ message: `Missing completed bar close for ${symbol}` }))
             const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
             const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
+            const policy = tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol)
+            const useV2 = isTradeAnchoredEntryPolicyV2(policy)
+            const bucket = buckets?.[symbol]
+            if (useV2 && buckets !== undefined) {
+              expectedBucketCount++
+              if (
+                bucket === undefined ||
+                (bucket !== null &&
+                  (bucket.tradeCount < 1 ||
+                    BigInt(bucket.lowPriceMicros) > BigInt(bucket.closePriceMicros) ||
+                    BigInt(bucket.closePriceMicros) > BigInt(bucket.highPriceMicros)))
+              )
+                return yield* Result.fail(
+                  new JevContractError({ message: `Invalid execution trade range for ${symbol}` }),
+                )
+            }
             const anchored = yield* Result.try({
               try: () =>
                 evaluateTradeAnchoredEntryPrice({
-                  policy: tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol),
+                  policy,
                   observation: {
                     symbol,
                     side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
@@ -294,6 +331,8 @@ export const streamingPricingEvidenceIssues = (
                       ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
                     },
                     completedBarClosePriceMicros: barCloseMicros.toString(),
+                    ...(useV2 ? { prior1mVolumeShares: prior1mBarVolumeWholeShares(bar.volume) } : {}),
+                    ...(bucket === undefined || bucket === null ? {} : { trailing5sTradeBucket: bucket }),
                     stopPriceMicros: plan.levels.stopPriceMicros,
                     takeProfitPriceMicros: plan.levels.profitLimitPriceMicros,
                   },
@@ -425,6 +464,8 @@ export const streamingPricingEvidenceIssues = (
         ]
     }
   }
+  if (buckets !== undefined && (expectedBucketCount === 0 || Object.keys(buckets).length !== expectedBucketCount))
+    return [{ path: ['executionMarketDataRows'], issue: 'trade ranges must cover exactly the wide V2 entries' }]
   return []
 }
 

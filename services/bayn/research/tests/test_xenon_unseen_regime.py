@@ -35,6 +35,7 @@ from bayn_research.jev.xenon_unseen_regime import (
     _spearman_corr,
     _v57_book_at_minute,
     build_metrics_payload,
+    build_xenon_sessions_from_rth_bars,
     evaluate_promotion_verdict,
     simulate_xenon_sessions,
     verify_xenon_study_vaults,
@@ -813,3 +814,27 @@ def test_shared_halt_includes_v57_settlements_at_release_boundary() -> None:
     assert res_with_loss.daily_pnl[target_d] == pytest.approx(
         sum(t.net_pnl_usd for t in res_with_loss.trades if t.session_date == target_d)
     )
+
+
+def test_build_xenon_sessions_from_rth_bars_validates_calendar_closes() -> None:
+    d_half = "2026-12-24"
+    d_full = "2026-12-23"
+    d_holiday = "2026-12-25"
+    bar = MinuteBar(open=100.0, high=100.1, low=99.9, close=100.0, volume=1_000.0, vwap=100.0)
+    rth_half = {("NVDA", d_half): {0: bar}}
+
+    sessions = build_xenon_sessions_from_rth_bars(rth_half, {d_half: 210})
+    assert [(s.date, s.total_minutes) for s in sessions] == [(d_half, 210)]
+
+    # A shorter supplied session must not let later prices enter next-day history.
+    shortened = build_xenon_sessions_from_rth_bars(
+        {("NVDA", d_full): {0: bar, 209: bar, 210: replace(bar, close=999)}}, {d_full: 210}
+    )
+    assert set(shortened[0].bars_by_sym["NVDA"]) == {0, 209}
+
+    for bad_map in ({}, {d_full: 390}, {d_half: 390}):
+        with pytest.raises(ValueError):
+            build_xenon_sessions_from_rth_bars(rth_half, bad_map)
+
+    with pytest.raises(ValueError, match="not a scheduled XNYS trading session"):
+        build_xenon_sessions_from_rth_bars({("NVDA", d_holiday): {0: bar}}, {d_holiday: 390})

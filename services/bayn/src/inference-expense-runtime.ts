@@ -2,7 +2,7 @@ import { makeResearchStore, projectResearchExpenses } from './research-inference
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import * as PgConnection from '@effect/sql-pg/PgConnection'
-import { Cause, Clock, Duration, Effect, Queue, Schedule, Schema } from 'effect'
+import { Cause, Clock, Deferred, Duration, Effect, Exit, Queue, Schedule, Schema } from 'effect'
 import { Statement } from 'effect/sql'
 
 import type { LoadedRuntimeConfig } from './config/model'
@@ -154,8 +154,22 @@ export const withInferenceExpenseOwner = <A, E, R>(
   projection: string,
   pass: (sql: PgClient.PgClient) => Effect.Effect<A, E, R>,
 ) =>
-  Effect.scoped(
-    Effect.gen(function* () {
+  Effect.gen(function* () {
+    const lost = yield* Deferred.make<never, string>()
+    const connect = postgres.stream
+    let first = true
+    const stream =
+      connect &&
+      (() => {
+        const socket = connect()
+        // Only the first socket owns the lock. The driver also opens short-lived sockets for query cancellation.
+        if (first) {
+          first = false
+          socket.once('close', () => Deferred.doneUnsafe(lost, Exit.fail('PostgreSQL ownership socket closed')))
+        }
+        return socket
+      })
+    return yield* Effect.gen(function* () {
       const deadline = postgres.connectTimeout
       if (deadline === undefined)
         return yield* new InferenceCostError({ message: 'Inference expense ownership requires a PostgreSQL deadline' })
@@ -173,20 +187,22 @@ export const withInferenceExpenseOwner = <A, E, R>(
       // Ledger requests can outlast that inactivity budget; keep this same session alive without a transaction.
       const keepAlive = Effect.sleep(Duration.toMillis(deadline) / 2).pipe(
         Effect.andThen(sql`SELECT 1`),
+        Effect.forever,
+        Effect.raceFirst(Deferred.await(lost)),
         Effect.mapError(
           (cause) => new InferenceCostError({ message: 'Inference expense ownership session was lost', cause }),
         ),
-        Effect.forever,
       )
       return yield* Effect.raceFirst(pass(sql), keepAlive)
     }).pipe(
       // A physical session owns this advisory lock, including when its acquisition response is lost.
       // Closing it releases ownership on every exit; no pooled session or transaction spans ledger I/O.
       // @effect-diagnostics-next-line strictEffectProvide:off -- each projection pass owns its PostgreSQL session
-      Effect.provide(PgClient.layerFrom(PgClient.makeClient(postgres))),
+      Effect.provide(PgClient.layerFrom(PgClient.makeClient({ ...postgres, stream }))),
       Effect.provideService(Statement.SpanPropagationEnabled, true),
-    ),
-  )
+      Effect.scoped,
+    )
+  })
 
 export const startInferenceExpenseProjection = (config: LoadedRuntimeConfig) =>
   Effect.gen(function* () {

@@ -16,6 +16,6 @@ allprojects {
     }
 }
 EOF
-  exec ./gradlew --no-daemon -I "$BAYN_REPLAY_DIR/replay.gradle" :websockets:replayClasspath :technical-analysis-flink:replayClasspath
+  exec ./gradlew --no-daemon --build-cache -I "$BAYN_REPLAY_DIR/replay.gradle" :websockets:replayClasspath :technical-analysis-flink:replayClasspath
 fi
 exec bun services/bayn/src/testing/replay-market-feed.mjs

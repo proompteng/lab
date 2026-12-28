@@ -3,10 +3,16 @@ export const MAX_CODEX_IMAGE_BYTES = 4 * 1024 * 1024
 export const MAX_CODEX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024
 export const CODEX_IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const
 export type TengriCodexImage = { mediaType: (typeof CODEX_IMAGE_MEDIA_TYPES)[number]; data: string }
+export type CodexImageItem = { turnId: string; itemId: string }
+
+export function codexImageItem(turnId: unknown, itemId: unknown): CodexImageItem | undefined {
+  const valid = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(id)
+  return valid(turnId) && valid(itemId) ? { turnId, itemId } : undefined
+}
 
 export type CodexImageGeneration =
   | { status: 'generating' }
-  | { status: 'completed'; path: string }
+  | { status: 'completed'; path: string; imageItem?: CodexImageItem }
   | { status: 'failed'; message: string }
   | { status: 'unavailable' }
 
@@ -24,7 +30,10 @@ export function parseCodexGeneratedImagePath(value: string): { threadId: string;
   return match ? { threadId: match[1], path } : null
 }
 
-export function codexGeneratedImageState(item: Record<string, unknown>): CodexImageGeneration | undefined {
+export function codexGeneratedImageState(
+  item: Record<string, unknown>,
+  turnId?: string,
+): CodexImageGeneration | undefined {
   if (item.type !== 'imageGeneration') return undefined
   if (item.status === 'failed') {
     const failure = item.failure
@@ -37,9 +46,9 @@ export function codexGeneratedImageState(item: Record<string, unknown>): CodexIm
   if (item.status === 'in_progress' || item.status === 'inProgress') return { status: 'generating' }
   if (item.status !== 'completed') return { status: 'unavailable' }
   const path = typeof item.savedPath === 'string' ? item.savedPath : ''
-  return isWorkspaceImagePath(path) || parseCodexGeneratedImagePath(path)
-    ? { status: 'completed', path }
-    : { status: 'unavailable' }
+  if (isWorkspaceImagePath(path)) return { status: 'completed', path }
+  if (!parseCodexGeneratedImagePath(path)) return { status: 'unavailable' }
+  return { status: 'completed', path, imageItem: codexImageItem(turnId, item.id) }
 }
 
 export function codexImageMatchesMediaType(mediaType: string, bytes: Uint8Array): boolean {
