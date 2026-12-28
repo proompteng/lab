@@ -131,6 +131,10 @@ is verified and `EXIT_REQUESTED` when only the command is verified. `beforeExit`
 before the split. `duringExit` runs from that time until the first fill, exclusive.
 A negative `peakLessActualMicros` means the actual gross close beat the
 best observed gross mark in that window. Missing marks stay null.
+In each window, `sampledFloors` shows the highest minimum gross across consecutive confirmed samples
+spanning 3, 15 and 30 seconds. A 15-second span requires six full-size observations. A missing or
+withdrawn quote breaks the run. Ties keep the earliest run. A null `best` means no complete run.
+The archive cannot establish continuous depth between samples or guarantee a fill.
 
 The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
 75 minutes. It stops forming new triggers at the verified split. It checks later marks at 3, 6, 12, 30 and

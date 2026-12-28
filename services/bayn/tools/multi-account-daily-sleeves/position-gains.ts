@@ -16,11 +16,12 @@ import type { AuditClocks } from '@/tools/reports/live-profitability/live-profit
 import type { PaperAudit } from './settled-paper'
 
 const policy = {
-  id: 'xenon-mature-giveback.v3',
+  id: 'xenon-mature-giveback.v4',
   basis: 'IEX_FULL_SIZE_GROSS_MARKS_BEFORE_FIRST_EXIT_FILL',
   grantsLiveCapitalAuthority: false,
   gainTickMs,
   gainMaxAgeMs,
+  sampledFloorSpansSeconds: [3, 15, 30],
   armBps: 30,
   minimumHoldMinutes: 75,
   givebackBpsOfPeak: 5_000,
@@ -85,17 +86,34 @@ export const replayPositionGains = (
   // This hindsight comparison is separate from the received quotes that can trigger a decision.
   const confirmedWindow = (from: bigint, until: bigint) => {
     let peak: Mark | null = null
-    let confirmedSamples = 0
+    const samples: { tick: bigint; at: string; gross: bigint }[] = []
     for (const q of quotes) {
       if (!q.stillDisplayed) continue
       const tick = ns(q.tickAt)
       if (tick < from || tick >= until) continue
-      confirmedSamples++
       const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
+      samples.push({ tick, at: q.tickAt, gross })
       if (peak === null || gross > BigInt(peak.grossMicros)) peak = { ...q, grossMicros: gross.toString() }
     }
+    const sampledFloors = policy.sampledFloorSpansSeconds.map((spanSeconds) => {
+      const span = millisecondsAsNanos(spanSeconds * 1_000)
+      const steps = Number(span / tickNs)
+      let best: { from: string; through: string; grossMicros: string } | null = null
+      for (let i = steps; i < samples.length; i++) {
+        const first = samples[i - steps]!
+        const last = samples[i]!
+        // Ticks are strictly increasing and grid-aligned. Any missing or withdrawn tick breaks the run.
+        if (last.tick - first.tick !== span) continue
+        let floor = first.gross
+        for (let j = i - steps + 1; j <= i; j++) if (samples[j]!.gross < floor) floor = samples[j]!.gross
+        if (best === null || floor > BigInt(best.grossMicros))
+          best = { from: first.at, through: last.at, grossMicros: floor.toString() }
+      }
+      return { spanSeconds, best }
+    })
     return {
-      confirmedSamples,
+      confirmedSamples: samples.length,
+      sampledFloors,
       peak,
       peakLessActualMicros: peak === null ? null : (BigInt(peak.grossMicros) - actual).toString(),
     }
