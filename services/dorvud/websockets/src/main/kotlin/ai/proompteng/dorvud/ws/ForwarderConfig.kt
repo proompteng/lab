@@ -87,6 +87,7 @@ data class ForwarderConfig(
   val marketDataChannelFreshnessWarmupMs: Long = 120_000,
   val marketDataReadIdleTimeoutMs: Long = 180_000,
   val latestMarketData: LatestMarketDataConfig? = null,
+  val aranzalIexRelay: Boolean = false,
 ) {
   companion object {
     fun fromEnv(env: Map<String, String>? = null): ForwarderConfig {
@@ -504,6 +505,7 @@ data class ForwarderConfig(
         healthPort = mergedEnv["HEALTH_PORT"]?.toIntOrNull() ?: 8080,
         metricsPort = mergedEnv["METRICS_PORT"]?.toIntOrNull() ?: 9090,
         healthNotReadyKillAfterMs = healthNotReadyKillAfterMs,
+        aranzalIexRelay = mergedEnv["ARANZAL_IEX_RELAY"]?.toBooleanStrict() ?: false,
         marketDataChannelFreshnessMaxMs = marketDataChannelFreshnessMaxMs,
         marketDataChannelFreshnessWarmupMs = marketDataChannelFreshnessWarmupMs,
         marketDataReadIdleTimeoutMs = marketDataReadIdleTimeoutMs.coerceAtLeast(30_000),

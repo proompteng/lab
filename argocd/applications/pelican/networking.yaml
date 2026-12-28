@@ -94,6 +94,10 @@ spec:
       port: 11000
       targetPort: 11000
       protocol: UDP
+    - name: factorio
+      port: 34197
+      targetPort: 34197
+      protocol: UDP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

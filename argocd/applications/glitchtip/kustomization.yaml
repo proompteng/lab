@@ -6,7 +6,6 @@ resources:
   - app-secret.yaml
   - email-externalsecret.yaml
   - tailscale-ingress.yaml
-  - server-upgrade-backup.yaml
   - auto-ontology-db-networkpolicy.yaml
   - glitchtip-audit-ro-db-sealedsecret.yaml
   - glitchtip-audit-views-job.yaml

@@ -67,6 +67,29 @@ spec:
         - protocol: TCP
           port: 57800
     - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - ipBlock:
+            cidr: 100.100.244.181/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # Tailscale HTTPS ingresses (*.ide-newton.ts.net) for OAuth 2.1 CIMD metadata fetch
+    - to:
+        - ipBlock:
+            cidr: 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:

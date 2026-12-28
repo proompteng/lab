@@ -29,7 +29,12 @@ import {
   type Intent,
   type Position,
 } from '../execution/contracts'
-import { MutationStore, type ExpiredEntryCancellationAdmission, type MutationEvent } from '../execution/mutations/model'
+import {
+  MutationEventType,
+  MutationStore,
+  type ExpiredEntryCancellationAdmission,
+  type MutationEvent,
+} from '../execution/mutations/model'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import {
   jevBrokerEvidenceFreshUntilMs,
@@ -1204,12 +1209,25 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             pendingIntentFound = true
             continue
           }
+          const reconciledTerminalObservation =
+            observation.reason === 'terminal' &&
+            observation.order !== undefined &&
+            latest !== undefined &&
+            latest.eventType === MutationEventType.SubmitAccepted &&
+            latest.brokerOrderId === observation.order.brokerOrderId &&
+            facts.reconciliation.brokerState.reconciliation.status === ReconciliationStatus.Exact &&
+            facts.reconciliation.report.reconciliation.status === ReconciliationStatus.Exact &&
+            facts.reconciliation.report.metrics.accountingExact &&
+            facts.reconciliation.brokerState.unknownOrderCount === 0 &&
+            facts.reconciliation.riskContext.unknownMutationCount === 0 &&
+            facts.reconciliation.brokerState.reconciliation.reconciledAt >= latest.occurredAt
           return latest !== undefined && mutationRecoveryIsDue(latest, facts.evaluatedAt)
             ? {
                 _tag: 'Execute',
                 action: 'RECOVER_SUBMIT',
                 intentId: prepared.intent.intentId,
                 observedAt: facts.evaluatedAt,
+                ...(reconciledTerminalObservation ? { reconciledTerminalObservation: true as const } : {}),
               }
             : {
                 _tag: 'Wait',

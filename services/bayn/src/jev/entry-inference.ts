@@ -182,13 +182,12 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           message: 'Entry inference claim is outside its original evidence window',
         }),
       )
-    const chart = yield* makeNativeChartEvidence(prepared.input.chartSource)
     if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
       const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
       return {
         claim,
         prepared,
-        chart,
+        chart: null,
         visualRequest: null,
         visualClaim: null,
         xenonPrepared,
@@ -201,6 +200,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         },
       }
     }
+    const chart = yield* makeNativeChartEvidence(prepared.input.chartSource)
     const visualRequest = yield* makeInitialChartStageRequest({
       chart,
       protocol: prepared.input.protocol,

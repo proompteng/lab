@@ -21,6 +21,12 @@ spec:
               app.kubernetes.io/name: openresearch
         - namespaceSelector:
             matchLabels:
+              kubernetes.io/metadata.name: opencode
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opencode
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: jangar
           podSelector:
             matchLabels:

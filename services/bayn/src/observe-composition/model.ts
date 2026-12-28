@@ -139,6 +139,7 @@ export type PostMutationReconciliation = {
   /** Only ordinary durable cancel intents support lookup-only confirmation before reconciliation. */
   readonly cancellationConfirmationIntentId?: string | undefined
   readonly protectionReleaseCycleId?: string
+  readonly brokerRefreshRequired?: false
 }
 
 export type BoundExecutionCycleOutcome = BoundMutationCycleOutcome | PostMutationReconciliation

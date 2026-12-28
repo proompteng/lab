@@ -22,84 +22,68 @@ export function WindowControls({
     <div
       role="group"
       aria-label="Window controls"
-      className="group/controls pointer-events-auto relative z-30 flex translate-x-px items-center"
+      className="tengri-window-controls pointer-events-auto relative z-30 flex translate-x-px items-center"
+      data-active={active}
     >
-      <WindowControlButton active={active} kind="close" label={`Close ${title}`} onClick={onClose}>
-        <span className="relative size-2 opacity-0 before:absolute before:inset-x-0 before:top-1/2 before:h-0.5 before:-translate-y-1/2 before:rotate-45 before:rounded-full before:bg-current after:absolute after:inset-x-0 after:top-1/2 after:h-0.5 after:-translate-y-1/2 after:-rotate-45 after:rounded-full after:bg-current group-hover/controls:opacity-100 group-focus-visible:opacity-100" />
+      <WindowControlButton kind="close" label={`Close ${title}`} onClick={onClose}>
+        <path d="M4.5 4.5l5 5m0-5-5 5" />
       </WindowControlButton>
-      <WindowControlButton active={active} kind="minimize" label={`Minimize ${title}`} onClick={onMinimize}>
-        <span className="h-0.5 w-2 rounded-full bg-current opacity-0 group-hover/controls:opacity-100 group-focus-visible:opacity-100" />
+      <WindowControlButton kind="minimize" label={`Minimize ${title}`} onClick={onMinimize}>
+        <path d="M3.75 7h6.5" />
       </WindowControlButton>
       <WindowControlButton
-        active={active}
         kind="maximize"
         label={`${maximized ? 'Restore' : 'Maximize'} ${title}`}
         onClick={onToggleMaximize}
       >
-        <span
-          className={cn(
-            'relative opacity-0 before:absolute before:bg-current before:[clip-path:polygon(0_0,100%_0,0_100%)] after:absolute after:bg-current after:[clip-path:polygon(100%_0,100%_100%,0_100%)] group-hover/controls:opacity-100 group-focus-visible:opacity-100',
+        <path
+          fill="currentColor"
+          stroke="none"
+          d={
             maximized
-              ? 'size-[7px] before:right-0 before:bottom-0 before:size-[3px] after:top-0 after:left-0 after:size-[3px]'
-              : 'size-1.5 before:top-0 before:left-0 before:size-[5px] before:rounded-tl-[0.75px] after:right-0 after:bottom-0 after:size-[5px] after:rounded-br-[0.75px]',
-          )}
+              ? 'M6.25 2.75v3.5h-3.5zM7.75 11.25v-3.5h3.5z'
+              : 'M4 9V4.75Q4 4 4.75 4H9zM10 5v4.25q0 .75-.75.75H5z'
+          }
         />
       </WindowControlButton>
     </div>
   )
 }
 
-const controlAppearance = {
-  close: {
-    active: 'bg-[#ff5c60]',
-    inactive: 'bg-zinc-500/65 group-hover/controls:bg-[#ff5c60]',
-    position: 'translate-x-0.5',
-  },
-  minimize: {
-    active: 'bg-[#fac800]',
-    inactive: 'bg-zinc-500/65 group-hover/controls:bg-[#fac800]',
-    position: 'translate-x-px',
-  },
-  maximize: {
-    active: 'bg-[#35c759]',
-    inactive: 'bg-zinc-500/65 group-hover/controls:bg-[#35c759]',
-    position: '',
-  },
+// The lights sit 23px apart inside non-overlapping 24px buttons.
+const lightPosition = {
+  close: 'translate-x-0.5',
+  minimize: 'translate-x-px',
+  maximize: '',
 }
 
 function WindowControlButton({
-  active,
   children,
   kind,
   label,
   onClick,
 }: {
-  active: boolean
   children: ReactNode
-  kind: keyof typeof controlAppearance
+  kind: keyof typeof lightPosition
   label: string
   onClick: (() => void) | undefined
 }) {
-  const disabled = !onClick
-  const appearance = controlAppearance[kind]
   return (
     <button
       type="button"
       aria-label={label}
-      disabled={disabled}
-      className="group grid h-6 w-6 shrink-0 cursor-default place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+      disabled={!onClick}
+      data-control={kind}
+      className="grid size-6 shrink-0 cursor-default place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-white/70"
       onPointerDown={(event) => event.stopPropagation()}
       onClick={onClick}
     >
-      <span
-        aria-hidden="true"
-        className={cn(
-          'grid size-3.5 place-items-center rounded-full text-black/40',
-          appearance.position,
-          disabled ? 'bg-white/16' : [active ? appearance.active : appearance.inactive, 'group-active:brightness-90'],
-        )}
-      >
-        {disabled ? null : children}
+      <span aria-hidden="true" className={cn('size-3.5 rounded-full', lightPosition[kind])}>
+        {onClick ? (
+          <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round">
+            {children}
+          </svg>
+        ) : null}
       </span>
     </button>
   )

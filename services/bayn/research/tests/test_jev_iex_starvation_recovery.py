@@ -14,7 +14,6 @@ from bayn_research.jev.iex_starvation_recovery import (
     ShortLiquidityGateV2Observation,
     TradeAnchoredEntryPolicyV2,
     TradeAnchoredEntryV2Observation,
-    _replay_short_liquidity_gated_portfolio,
     audit_live_fill_slippage_and_bid_depth,
     audit_morning_rth_starvation_matrix,
     audit_sip_3yr_breadth_and_roi,
@@ -535,24 +534,24 @@ def test_gated_replay_parity_and_exact_planned_shares() -> None:
         buying_power_multiplier=4.0,
     )
     ref = replay_compound_portfolio({d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg)
-    mir = _replay_short_liquidity_gated_portfolio(
-        {d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg, short_liquidity_gate_fn=None
-    )
-    assert mir.replay.total_pnl_usd == ref.replay.total_pnl_usd
-    assert mir.replay.trade_count == ref.replay.trade_count
-    assert mir.replay.daily_pnl == ref.replay.daily_pnl
-
     seen_shares: list[int] = []
 
     def _capture_gate(_d: str, _p: JevProposalRecord, planned_sh: int, _notl: float) -> bool:
         seen_shares.append(planned_sh)
         return planned_sh <= 25
 
-    gated = _replay_short_liquidity_gated_portfolio(
+    gated = replay_compound_portfolio(
         {d: [prop]}, [d], bars, lambda _d, _p: 1.0, cfg, short_liquidity_gate_fn=_capture_gate
     )
     assert seen_shares == [25]
-    assert gated.replay.trade_count == ref.replay.trade_count
+    assert gated.replay.trade_count == ref.replay.trade_count == 1
+    assert gated.replay.total_pnl_usd == ref.replay.total_pnl_usd
+    assert gated.replay.daily_pnl == ref.replay.daily_pnl
+    denied = replay_compound_portfolio(
+        {d: [prop]}, [d], bars, lambda *_: 1.0, cfg, short_liquidity_gate_fn=lambda *_: False
+    )
+    assert denied.replay.trade_count == 0
+    assert denied.replay.skip_counts["SHORT_LIQUIDITY_GATE"] == 1
 
 
 def test_tight_quote_native_passthrough_and_zero_size_rejection() -> None:
@@ -743,9 +742,7 @@ def test_entry_gate_fn_filters_both_long_and_short_proposals() -> None:
         seen_ids.append(p.proposal_id)
         return False
 
-    res = _replay_short_liquidity_gated_portfolio(
-        {d: [p_long, p_short]}, [d], bars, lambda _d, _p: 1.0, cfg, entry_gate_fn=_deny_all
-    )
+    res = replay_compound_portfolio({d: [p_long, p_short]}, [d], bars, lambda _d, _p: 1.0, cfg, entry_gate_fn=_deny_all)
     assert set(seen_ids) == {"p_long", "p_short"}
     assert res.replay.trade_count == 0
     assert res.replay.skip_counts["TRADE_ANCHORED_ENTRY_V2"] == 2

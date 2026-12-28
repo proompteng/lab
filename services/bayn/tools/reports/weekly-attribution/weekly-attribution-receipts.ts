@@ -164,6 +164,8 @@ const ShadowChallengerComparisonRowSchema = Schema.Struct({
   cumulativeLiveNetMicros: Micros,
   cumulativeChallengerNetMicros: Micros,
   cumulativeExcessNetMicros: Micros,
+  netExcludingBestThreeMicros: Money,
+  excessExcludingBestThreeMicros: Money,
   meanDailyExcessBps: FiniteOrNull,
   entryFillRateDelta: FiniteOrNull,
   entryVsSignalSlippageDeltaBps: FiniteOrNull,
@@ -176,7 +178,7 @@ const ShadowChallengerComparisonRowSchema = Schema.Struct({
   status: Schema.Literals(['PROMOTED_SIGNAL', 'DECAYED', 'CONTINUE', 'INSUFFICIENT_DATA']),
 })
 const ShadowComparisonScorecardSummary = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v1'),
+  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v2'),
   mode: Schema.Literal('shadow'),
   grantsLiveCapitalAuthority: Schema.Literal(false),
   cohortId: Text,

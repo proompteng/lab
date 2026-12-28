@@ -1,9 +1,10 @@
-import { createIntrospectionTools } from './introspection'
+import type { AgentsShellConfig, Integration } from '../config'
+import type { EffectTool } from '../mcp-adapter'
+import { createRuntimeTools, createTargetTools, createTrajectoryTools, createOntologyTools } from './introspection'
 import { createAgentRunTools } from './agent-runs'
 import { createBmcTools } from './bmc'
 import { createFileTools } from './file'
 import { createGitTools } from './git'
-import { createGuideTools } from './guide'
 import { createInfrastructureTools } from './infrastructure'
 import { createKubectlTools } from './kubectl'
 import { createMemoryTools } from './memory'
@@ -12,18 +13,23 @@ import { createPaperlessTools } from '../paperless'
 import { createRepoSessionTools } from './repo-session'
 import { createShellTools } from './shell'
 
-export const createAgentsShellTools = () => [
+const integrations: Record<Integration, () => EffectTool[]> = {
+  memory: createMemoryTools,
+  kubernetes: () => [...createKubectlTools(), ...createTargetTools()],
+  infrastructure: createInfrastructureTools,
+  bmc: createBmcTools,
+  paperless: createPaperlessTools,
+  'agent-runs': createAgentRunTools,
+  diagnostics: createTrajectoryTools,
+  ontology: createOntologyTools,
+}
+
+export const createAgentsShellTools = (config: AgentsShellConfig) => [
   ...createRepoSessionTools(),
   ...createFileTools(),
   ...createPatchTools(),
-  ...createGuideTools(),
-  ...createIntrospectionTools(),
-  ...createMemoryTools(),
+  ...createRuntimeTools(),
   ...createShellTools(),
   ...createGitTools(),
-  ...createKubectlTools(),
-  ...createInfrastructureTools(),
-  ...createBmcTools(),
-  ...createPaperlessTools(),
-  ...createAgentRunTools(),
+  ...Array.from(config.integrations).flatMap((group) => integrations[group]()),
 ]
