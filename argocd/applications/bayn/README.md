@@ -24,9 +24,9 @@ The existing research worker hosts `BaynJevRehearsal/daily`. It uses the same pr
 weekday 08:40 New York slot. Only a future slot can be armed. The read-only `status` handler returns the build,
 the next slot and the last receipt. Readiness checks that receipt independently of execution and replay.
 
-For the cutover, keep `BAYN_JEV_REHEARSAL_ENABLED` off until the old CronJob is absent and no Jobs are active.
-Enable it only on `bayn-research` through GitOps. During rollback disable the worker's probe first, verify it has
-drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
+Only `bayn-research` sets `BAYN_JEV_REHEARSAL_ENABLED=true`. Check `POST /BaynJevRehearsal/daily/status`
+on Restate ingress for the next scheduled time. During rollback disable the probe through GitOps first,
+verify it has drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
 
 ## Intraday shadow worker and scorecard
 
