@@ -413,3 +413,16 @@ test.each([
     expect(rendered).toBe(`sha-${revision.slice(0, 12)}`)
   }
 })
+
+test('uses blobless git-clone without sparse checkout while preserving full copy into kargo/bayn', () => {
+  const clone = steps.find((step: { uses: string }) => step.uses === 'git-clone')
+  expect(clone?.config?.blobless).toBe(true)
+  for (const checkout of clone?.config?.checkout ?? []) {
+    expect(checkout.sparse).toBeUndefined()
+  }
+  const copy = steps.find((step: { uses: string }) => step.uses === 'copy')
+  expect(copy?.config).toEqual({
+    inPath: '${{ vars.srcPath }}',
+    outPath: '${{ vars.outPath }}',
+  })
+})
