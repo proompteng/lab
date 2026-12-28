@@ -893,10 +893,13 @@ chart(brokerObservationOwnerMachine, {
   ],
   check: (before, event, after) => {
     assert(after.context.quotaWaitRetries <= after.context.maximumQuotaWaitRetries)
-    if (before.matches('CapturingWithDirtyRequeue') && event.type === 'POLL_PUBLISHED') {
-      assert(after.matches('CaptureScheduled'))
-      assert.equal(after.context.pendingNotificationId, before.context.dirtyNotificationId)
-      assert.equal(after.context.dirtyNotificationId, undefined)
+    if (before.matches('Capturing') && event.type === 'POLL_PUBLISHED') {
+      assert(after.matches('Idle'))
+      assert.equal(after.context.pendingNotificationId, undefined)
+    }
+    if (event.type === 'RECONCILE' && !before.matches('Capturing')) {
+      assert(after.matches('CaptureScheduled') || after.matches('QuotaBackoff'))
+      assert.equal(after.context.pendingNotificationId, before.context.pendingNotificationId ?? event.notificationId)
     }
   },
 })

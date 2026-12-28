@@ -722,32 +722,18 @@ stateDiagram-v2
     Idle --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
     Idle --> Capturing: START_ACTIVATE / resetQuotaRetries
     CaptureScheduled --> CaptureScheduled: RECONCILE [hasNoPendingNotification] / setPendingNotification
-    CaptureScheduled --> CaptureScheduled: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
     CaptureScheduled --> CaptureScheduled: RECONCILE
-    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH
-    CaptureScheduled --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    CaptureScheduled --> CaptureScheduled: MUTATION_REFRESH / clearNotifications
     CaptureScheduled --> Capturing: START_CAPTURE / resetQuotaRetries
-    CaptureScheduled --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
     CaptureScheduled --> Capturing: START_ACTIVATE / resetQuotaRetries
-    Capturing --> CapturingWithDirtyRequeue: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
-    Capturing --> Capturing: RECONCILE
     Capturing --> Capturing: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
     Capturing --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
     Capturing --> Idle: POLL_PUBLISHED / clearNotifications
     Capturing --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE [isNewerDirtyNotification] / recordDirtyNotification
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: RECONCILE
-    CapturingWithDirtyRequeue --> CapturingWithDirtyRequeue: QUOTA_WAIT [canRetryQuotaWaitInline] / incrementQuotaWaitRetries
-    CapturingWithDirtyRequeue --> QuotaBackoff: QUOTA_WAIT / resetQuotaRetries
-    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_PUBLISHED / promoteDirtyToPending
-    CapturingWithDirtyRequeue --> CaptureScheduled: POLL_UNAVAILABLE / resetQuotaRetries
     QuotaBackoff --> QuotaBackoff: RECONCILE [hasNoPendingNotification] / setPendingNotification
-    QuotaBackoff --> QuotaBackoff: RECONCILE [isNewerPendingNotification] / recordDirtyNotification
     QuotaBackoff --> QuotaBackoff: RECONCILE
-    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH
-    QuotaBackoff --> CapturingWithDirtyRequeue: START_CAPTURE [hasDirtyNotification] / resetQuotaRetries
+    QuotaBackoff --> QuotaBackoff: MUTATION_REFRESH / clearNotifications
     QuotaBackoff --> Capturing: START_CAPTURE / resetQuotaRetries
-    QuotaBackoff --> CapturingWithDirtyRequeue: START_ACTIVATE [hasDirtyNotification] / resetQuotaRetries
     QuotaBackoff --> Capturing: START_ACTIVATE / resetQuotaRetries
 ```
 
