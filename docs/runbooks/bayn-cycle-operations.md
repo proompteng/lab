@@ -75,6 +75,12 @@ a separate broker read for each held stop absent from the open list. Reserve hea
 four plus two per retained group. The 1.8 second timeout and quota reserve still apply. Incomplete evidence
 requires full broker reconciliation.
 
+Recovery revisits the earliest requested protection release first within the session. If that position
+still has shares, keep the other brackets intact for scheduled phase closes, rebalances and early maximum
+hold exits. The original release can retry. Protective stops, hard holding deadlines and mandatory liquidation
+can still proceed. Reanchoring a stop does not start this sequence. Check remaining broker quantity before
+interpreting an unfinished cycle as exposure. Accounting can finish after the last share sells.
+
 For migration, confirm no live close or stored proof depends on the former singular retained bracket field.
 Records without a retained position keep their original shape. Once a close has recorded a list of retained
 brackets, do not roll back its reader while the close is active. Reconcile the close on a revision that reads

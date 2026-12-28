@@ -572,6 +572,15 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
           ELSE 2
         END ASC,
         cycle.execution_session_date ASC,
+        -- Recovery returns after one actionable cycle. Revisit the first protection
+        -- release before starting another one, even across retries and restarts.
+        CASE WHEN cycle.has_mutation_work THEN (
+          SELECT min(command.requested_at)
+          FROM intents owner
+          JOIN native_protection_cancel_commands command USING (account_id, intent_id)
+          WHERE owner.account_id = cycle.account_id AND owner.cycle_id = cycle.cycle_id
+            AND NOT command.reanchor
+        ) END ASC NULLS LAST,
         cycle.entry_attempt_ordinal ASC,
         cycle.cycle_id ASC
     `.pipe(Effect.flatMap(decodeStoredCycles))
