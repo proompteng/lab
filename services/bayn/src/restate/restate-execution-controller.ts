@@ -98,12 +98,15 @@ export const executionControllerBoundedRetryDelayMs = (
   defaultDelayMs: number,
   nextDueAt: string | undefined,
   nowMs: number,
+  attemptStartedAtMs?: number,
 ): number => {
   if (nextDueAt === undefined) return defaultDelayMs
   const dueMs = Date.parse(nextDueAt)
   if (!Number.isFinite(dueMs)) return defaultDelayMs
   const remainingMs = dueMs - nowMs
-  if (remainingMs <= 0) return defaultDelayMs
+  // A failed attempt that began before the deadline has not checked the obligation when due.
+  // A successor starting at or after it has, so a persistent outage resumes normal backoff.
+  if (remainingMs <= 0) return attemptStartedAtMs !== undefined && attemptStartedAtMs < dueMs ? 1 : defaultDelayMs
   return Math.min(defaultDelayMs, Math.max(1, Math.ceil(remainingMs)))
 }
 export const executionControllerDeploymentCompletionPollIntervalMs = 5_000
@@ -565,6 +568,7 @@ const writeDurableRuntimeLog = (
 
 interface ExecutionAdvanceFailureDiagnostic {
   readonly issuedAt?: string
+  readonly attemptStartedAtMs?: number
   readonly failureCauseCategory?: string
   readonly failureCauseOperation?: string
   readonly failureCauseTag?: string
@@ -579,6 +583,7 @@ const FailureLabelSchema = Schema.NonEmptyString.check(Schema.isMaxLength(80))
 const ExecutionAdvanceFailureDiagnosticSchema = Schema.fromJsonString(
   Schema.Struct({
     issuedAt: Schema.optionalKey(UtcInstantSchema),
+    attemptStartedAtMs: Schema.optionalKey(Schema.Finite),
     failureCauseCategory: Schema.optionalKey(FailureLabelSchema),
     failureCauseOperation: Schema.optionalKey(FailureLabelSchema),
     failureCauseTag: Schema.optionalKey(FailureLabelSchema),
@@ -722,11 +727,15 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
 }
 
 /** Retain the attempt's receipt timestamp and bounded diagnostics across the durable failure boundary. */
-const executionAdvanceRunFailure = (cause: unknown, issuedAt: string): restate.TerminalError => {
+const executionAdvanceRunFailure = (
+  cause: unknown,
+  issuedAt: string,
+  attemptStartedAtMs?: number,
+): restate.TerminalError => {
   const failure = executionAdvanceFailureDiagnostic(cause)
   return new restate.TerminalError(failure.failureMessage, {
     errorCode: cause instanceof restate.TerminalError ? cause.code : 500,
-    metadata: { [executionAdvanceFailureMetadataKey]: JSON.stringify({ ...failure, issuedAt }) },
+    metadata: { [executionAdvanceFailureMetadataKey]: JSON.stringify({ ...failure, issuedAt, attemptStartedAtMs }) },
   })
 }
 
@@ -1262,9 +1271,11 @@ export const makeBaynExecutionController = (
             stepResult = await ctx.run(
               'advance Bayn execution once',
               async () => {
-                // Time is receipt provenance only; the native driver owns all live execution deadlines. Capture it
-                // with the already-durable advance instead of waiting for a separate journaled clock round trip.
-                const issuedAt = tick.issuedAt ?? new Date(clock.currentTimeMillisUnsafe()).toISOString()
+                // issuedAt belongs to the whole retry chain. Keep this attempt's start in its failure
+                // journal so replays can distinguish a crossed deadline without another clock call.
+                const attemptStartedAtMs = state?.nextDueAt === undefined ? undefined : clock.currentTimeMillisUnsafe()
+                const issuedAt =
+                  tick.issuedAt ?? new Date(attemptStartedAtMs ?? clock.currentTimeMillisUnsafe()).toISOString()
                 try {
                   const release = state?.lastProtectionRelease
                   const protectionRelease =
@@ -1280,7 +1291,7 @@ export const makeBaynExecutionController = (
                     ctx.request().attemptCompletedSignal,
                   )
                 } catch (cause) {
-                  throw executionAdvanceRunFailure(cause, issuedAt)
+                  throw executionAdvanceRunFailure(cause, issuedAt, attemptStartedAtMs)
                 }
               },
               executionControllerAdvanceRunOptions,
@@ -1329,6 +1340,7 @@ export const makeBaynExecutionController = (
                       defaultRetryDelayMs,
                       state.nextDueAt,
                       clock.currentTimeMillisUnsafe(),
+                      failure.attemptStartedAtMs,
                     )
                   : defaultRetryDelayMs
               scheduleTick(
@@ -1373,14 +1385,6 @@ export const makeBaynExecutionController = (
             // preserves the wire contract while the invocation-bound hash gives each later window a durable key.
             const nextRecoveryWindow = nextExecutionControllerRecoveryWindow(currentRecoveryWindow)
             const retryWindowHash = sha256(`${ctx.request().id}:${nextRecoveryWindow}`)
-            // Transport timing uses the live clock (matching completionDelay): Restate excludes invoke_time from send
-            // replay equality, while a still-pending earlier domain deadline must not be stretched to 30s when
-            // retiring deadlineTick for single-owner recovery. Once nextDueAt has passed, use the full 30s backoff.
-            const recoveryDelayMs = executionControllerBoundedRetryDelayMs(
-              executionControllerRecoveryTickDelayMs,
-              state.nextDueAt,
-              clock.currentTimeMillisUnsafe(),
-            )
             const existingRecoveryWaiting = await ctx.get(recoveryWaitingStateKey)
             if (existingRecoveryWaiting !== null && existingRecoveryWaiting.retryWindowHash !== retryWindowHash) {
               if (existingRecoveryWaiting.invocationId !== ctx.request().id) {
@@ -1388,6 +1392,13 @@ export const makeBaynExecutionController = (
               }
               ctx.clear(recoveryWaitingStateKey)
             }
+            // Sample transport time after the last awaited read, as for successful successors.
+            const recoveryDelayMs = executionControllerBoundedRetryDelayMs(
+              executionControllerRecoveryTickDelayMs,
+              state.nextDueAt,
+              clock.currentTimeMillisUnsafe(),
+              failure.attemptStartedAtMs,
+            )
             const recoveryHandle = scheduleTick(
               ctx,
               state,

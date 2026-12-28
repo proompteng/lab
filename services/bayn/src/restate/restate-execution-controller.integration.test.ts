@@ -1009,7 +1009,9 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
       sourceRevision: config.sourceRevision,
     }
     let dueAtMs = 0
-    let healthyAtMs = Number.POSITIVE_INFINITY
+    // Restate may round retry timers to the next second. Fail exactly one window regardless
+    // of where the five-second interval starts relative to those timer boundaries.
+    let failuresRemaining = executionControllerAdvanceMaximumAttempts(false)
     const recoveryWindows: Array<Readonly<Record<string, string | number | boolean>>> = []
     const attempts: Array<{ readonly sequence: number; readonly atMs: number; readonly succeeded: boolean }> = []
     const controller = alwaysReplay(
@@ -1019,7 +1021,6 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
           const completedAt = new Date(nowMs).toISOString()
           if (command.sequence === 0) {
             dueAtMs = nowMs + 5_000
-            healthyAtMs = dueAtMs - 136
             attempts.push({ sequence: 0, atMs: nowMs, succeeded: true })
             return {
               completedAt,
@@ -1038,7 +1039,8 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
               },
             }
           }
-          if (nowMs < healthyAtMs) {
+          if (failuresRemaining > 0) {
+            failuresRemaining--
             attempts.push({ sequence: command.sequence, atMs: nowMs, succeeded: false })
             throw new Error('Injected early-wake dependency failure')
           }
@@ -1153,6 +1155,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
           )
           const succeeded = attempts.find((a) => a.sequence === 1 && a.succeeded)
           expect(succeeded).toBeDefined()
+          expect(succeeded!.atMs).toBeGreaterThanOrEqual(dueAtMs)
           expect(succeeded!.atMs - dueAtMs).toBeLessThan(2_000)
         }),
       ),
