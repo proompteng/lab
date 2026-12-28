@@ -125,12 +125,15 @@ For a verified original bracket release, `exitTiming` separates the exit request
 first and final fills, observation and ledger availability. The request starts when Bayn records its cancellation
 command. The submit clock records an attempt. It cannot establish when a replacement was working at the broker.
 An unsupported close or missing evidence leaves a reason. The final close plan alone cannot identify a prior
-phase or maximum-hold trigger. `exitWindows` separates confirmed quotes strictly before that request from those
-at or after it and before the first fill. A negative `peakLessActualMicros` means the actual gross sale beat the
+phase or maximum-hold trigger. A matching controller pass can supply the original decision and cancellation
+acknowledgement. `exitWindows.boundary` identifies the split. It uses `TRIGGER_OBSERVED` when the first trigger
+is verified and `EXIT_REQUESTED` when only the command is verified. `beforeExit` covers confirmed quotes strictly
+before the split. `duringExit` runs from that time until the first fill, exclusive.
+A negative `peakLessActualMicros` means the actual gross close beat the
 best observed gross mark in that window. Missing marks stay null.
 
 The reversal study looks for a gain of at least 30 basis points followed by a loss of half that gain at or after
-75 minutes. It stops forming new triggers at a verified request. It checks later marks at 3, 6, 12, 30 and
+75 minutes. It stops forming new triggers at the verified split. It checks later marks at 3, 6, 12, 30 and
 60 seconds with up to 9 seconds of slack. It selects the first received full-size quote in each window.
 If exchange depth had already disappeared at that price, the estimate stays null. A late update cannot select
 a later quote or change a decision. The review includes estimates

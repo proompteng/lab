@@ -43,21 +43,27 @@ export const replayPositionGains = (
   quotes: readonly GainQuote[],
   holds?: readonly JevPositionMark[] | null,
   brokerMarks: AuditSession['positionMarks'] = [],
-  exitRequestedAt?: string,
+  timing?: { readonly triggerObservedAt?: string; readonly exitRequestedAt: string },
 ) => {
   const lastEntry = entered.at(-1)
   const firstExit = exited[0]
   if (lastEntry === undefined || firstExit === undefined) return null
   const start = ns(lastEntry.at)
   const end = ns(firstExit.at)
-  if (exitRequestedAt !== undefined && !isUtcSourceTimestamp(exitRequestedAt)) return null
-  const request = exitRequestedAt === undefined ? null : ns(exitRequestedAt)
+  if (
+    timing !== undefined &&
+    (!isUtcSourceTimestamp(timing.exitRequestedAt) ||
+      (timing.triggerObservedAt !== undefined && !isUtcSourceTimestamp(timing.triggerObservedAt)))
+  )
+    return null
+  const request = timing === undefined ? null : ns(timing.exitRequestedAt)
+  const cutoff = timing?.triggerObservedAt === undefined ? request : ns(timing.triggerObservedAt)
   const qty = quantity(entered)
   const cost = tradedNotionalMicros(entered)
   const fills = [...entered, ...exited]
   if (
     start >= end ||
-    (request !== null && (request < start || request > end)) ||
+    (request !== null && (request > end || cutoff === null || cutoff < start || cutoff > request)) ||
     qty <= 0n ||
     cost <= 0n ||
     qty > BigInt(entry.quantityAtoms) ||
@@ -181,7 +187,7 @@ export const replayPositionGains = (
       const best = BigInt(peak.grossMicros)
       if (
         breach === null &&
-        (request === null || tick < request) &&
+        (cutoff === null || tick < cutoff) &&
         tick - start >= minHoldNs &&
         best * bps >= cost * BigInt(policy.armBps) &&
         (best - gross) * bps >= best * BigInt(policy.givebackBpsOfPeak)
@@ -244,11 +250,13 @@ export const replayPositionGains = (
     possibleTicks: Number((end - 1n) / tickNs - start / tickNs),
     confirmedSamples: quotes.filter((q) => q.stillDisplayed).length,
     exitWindows:
-      request === null
+      cutoff === null || timing === undefined
         ? null
         : {
-            beforeRequest: confirmedWindow(start, request),
-            requestToFirstFill: confirmedWindow(request, end),
+            boundary: timing.triggerObservedAt === undefined ? 'EXIT_REQUESTED' : 'TRIGGER_OBSERVED',
+            splitAt: timing.triggerObservedAt ?? timing.exitRequestedAt,
+            beforeExit: confirmedWindow(start, cutoff),
+            duringExit: confirmedWindow(cutoff, end),
           },
     ...archive,
     controller: observed(),
@@ -424,7 +432,7 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
       grouped.get(ep.entry.id) ?? [],
       invalid ? null : holds.get(ep.entry.id),
       session.positionMarks,
-      exitTiming.status === 'OBSERVED' ? exitTiming.exitRequestedAt : undefined,
+      exitTiming.status === 'OBSERVED' ? exitTiming : undefined,
     )
     if (row === null) return unavailable('INVALID_EPISODE')
     positions.push({ ...row, exitTiming })

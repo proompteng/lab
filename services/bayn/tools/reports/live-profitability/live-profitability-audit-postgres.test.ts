@@ -9,7 +9,8 @@ import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
 import { provideTestLayer } from '@/src/effect-test-support'
 import { retryableOperationalError } from '@/src/errors'
-import { OrderSide, OrderStatus, TerminalOutcome, type Position } from '@/src/execution/contracts'
+import { JevExitReason } from '@/src/jev/exit'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome, type Position } from '@/src/execution/contracts'
 import {
   candidateJevProtocolV51Document,
   candidateJevProtocolV52Document,
@@ -38,6 +39,7 @@ import { analyzeProfitability } from '@/tools/reports/live-profitability/live-pr
 import { decodeAuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import {
   auditDecisionWorkerCount,
+  bindReleaseOrigins,
   projectAuditDecisionRow,
   readProfitability,
   readTimedProfitability,
@@ -580,6 +582,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
               inWindow: observation.id !== String(controllerPage + 1),
               id: observation.id === String(controllerPage) ? 'live-fixture:other' : receipt.id,
               // The late copy on the second page supersedes the malformed receipt.
+              originEvidence: null,
               positionEvidence:
                 observation.id === String(controllerPage)
                   ? { result: 'SUCCESS', observedAt: receipt.at, positionMarks: [tick] }
@@ -672,6 +675,7 @@ const readQuietSession = (
               at: row.at ?? null,
               expectedSession: row.expectedSession ?? null,
               positionEvidence: row.positionEvidence ?? null,
+              originEvidence: null,
               inWindow: row.at !== undefined,
               noAdmissibleCut: false,
               closeMarketDataUnavailable: false,
@@ -686,6 +690,117 @@ const readQuietSession = (
   )
   return readTimedProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
 }
+
+test('binds the first exit trigger only to its exact verified release and canceled child', () => {
+  const start = '2026-12-28T05:00:00.000Z'
+  const origin = {
+    strategyProtocolHash: 'b'.repeat(64),
+    entryDecisionHash: 'c'.repeat(64),
+    entryId: 'a'.repeat(64),
+    parentId: 'parent',
+    brokerOrderId: 'leg',
+    symbol: 'SMH',
+    reason: JevExitReason.XenonPhaseClose,
+    observedAt: '2026-12-28T20:00:00.298Z',
+    requestedAt: '2026-12-28T20:00:00.475Z',
+    acceptedAt: '2026-12-28T20:00:01.178Z',
+  }
+  const pass = {
+    result: 'SUCCESS',
+    outcome: 'RECOVERED',
+    recoveryAction: 'WAITING',
+    waitReason: 'POST_MUTATION_RECONCILIATION',
+    observedAt: origin.acceptedAt,
+    protectionReleaseCycleId: 'e'.repeat(64),
+    protectionExitOrigin: origin,
+  }
+  const plan = {
+    entryId: origin.entryId,
+    parentId: origin.parentId,
+    exitRequestedAt: origin.requestedAt,
+    triggerReason: 'UNAVAILABLE',
+    ordersObservedAt: '2026-12-28T20:01:49.892Z',
+    planObservedAt: '2026-12-28T20:01:56.771Z',
+    maximumHoldDueAt: '2026-12-28T20:03:10.000Z',
+    intentCreatedAt: '2026-12-28T20:01:58.000Z',
+  } as const
+  const releases = new Map([
+    [
+      'close',
+      {
+        ...plan,
+        cycleId: pass.protectionReleaseCycleId,
+        entryHash: origin.entryDecisionHash,
+        symbol: origin.symbol,
+        strategyProtocolHash: origin.strategyProtocolHash,
+      },
+    ],
+  ])
+  const child = {
+    id: origin.brokerOrderId,
+    entryId: origin.entryId,
+    parentId: origin.parentId,
+    symbol: origin.symbol,
+    side: OrderSide.Sell,
+    status: OrderStatus.Canceled,
+    type: OrderType.Limit,
+    quantityAtoms: '1000000000',
+    limitMicros: '123000000',
+    stopMicros: null,
+    exitReferenceMicros: null,
+    openedAt: '2026-12-28T19:30:00.000Z',
+    terminalAt: '2026-12-28T20:00:00.676Z',
+    protective: true,
+  }
+  const fill = {
+    id: 'fill',
+    orderId: origin.parentId,
+    symbol: origin.symbol,
+    side: OrderSide.Buy,
+    at: child.openedAt,
+    quantityAtoms: child.quantityAtoms,
+    priceAtoms: '121000000000',
+    feeMicros: '0',
+    realizedMicros: null,
+  }
+  const read = (passes: unknown[], orders = [child], fills = [fill], at = origin.acceptedAt) =>
+    bindReleaseOrigins(
+      releases,
+      passes.map((originEvidence) => ({ at, originEvidence })),
+      start,
+      orders,
+      fills,
+    ).get('close')
+  const matched = {
+    ...plan,
+    triggerReason: origin.reason,
+    triggerObservedAt: origin.observedAt,
+    cancelAcceptedAt: origin.acceptedAt,
+  }
+  expect(read([pass, pass])).toEqual(matched)
+  expect(read([])).toEqual(plan)
+  expect(read([pass], [], [fill])).toEqual(plan)
+  expect(read([pass], [{ ...child, terminalAt: origin.observedAt }])).toEqual(plan)
+  expect(read([pass], [child], [{ ...fill, at: '2026-12-28T20:00:00.298000001Z' }])).toEqual(plan)
+  expect(read([pass], [child], [fill], origin.requestedAt)).toEqual(plan)
+  expect(read([{ ...pass, protectionReleaseCycleId: 'd'.repeat(64) }])).toEqual(plan)
+  const change = (patch: object) => ({ ...pass, protectionExitOrigin: { ...origin, ...patch } })
+  expect(read([pass, change({ entryId: 'd'.repeat(64) })])).toEqual(matched)
+  expect(read([pass, change({ reason: JevExitReason.MaximumHold }), pass])).toEqual(plan)
+  for (const patch of [
+    { strategyProtocolHash: 'e'.repeat(64) },
+    { entryDecisionHash: 'f'.repeat(64) },
+    { entryId: '1'.repeat(64) },
+    { symbol: 'QQQ' },
+    { brokerOrderId: 'other' },
+    { parentId: 'other' },
+    { requestedAt: origin.observedAt },
+    { observedAt: '2026-12-28T04:59:59.999Z' },
+    { reason: JevExitReason.ProfitTarget },
+    { unexpected: true },
+  ])
+    expect(read([change(patch)])).toEqual(plan)
+})
 
 test('retained Jev marks use the existing controller page and cannot affect the sealed audit', async () => {
   const date = '2026-12-10'

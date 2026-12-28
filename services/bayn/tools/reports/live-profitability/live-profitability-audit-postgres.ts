@@ -9,6 +9,8 @@ import { isSqlError } from 'effect/sql/SqlError'
 import { BrokerEnvironment } from '@/src/broker/identity'
 import {
   JevPositionMarkSchema,
+  JevProtectionExitOriginSchema,
+  RetainedAutonomousCyclePassObservationSchema,
   JevPositionMarksSchema,
   type JevPositionMark,
 } from '@/src/cycle/runner/pass-observation'
@@ -96,6 +98,8 @@ import {
   EntrySkipReason,
   jevAuditSleeve,
   type AuditJevEvaluation,
+  type AuditFill,
+  type AuditOrder,
   type AuditSkippedEntry,
   type EntryEvidenceDriftShadow,
 } from '@/tools/reports/live-profitability/evidence'
@@ -164,6 +168,7 @@ const ControllerRow = Schema.Struct({
   at: Schema.NullOr(ControllerPass.fields.at),
   observation: ControllerRef,
   positionEvidence: Schema.Unknown,
+  originEvidence: Schema.Unknown,
   expectedSession: Session.fields.expectedSession,
   inWindow: Schema.Boolean,
 })
@@ -1053,9 +1058,8 @@ const extractXenonSkippedEntries = (
   return results
 }
 
-// Only the final plan and first request latch are retained by the audit reader.
 // A multi-symbol latch cannot identify this leg unless management scoped it.
-const projectRelease = (target: JevExitTargetMaterial, symbol: string) => {
+const projectRelease = (target: JevExitTargetMaterial, symbol: string, strategyProtocolHash: string) => {
   const { portfolio, protocol } = target.evidence
   if (
     target.reason !== JevExitReason.ProtectionReleased ||
@@ -1069,6 +1073,9 @@ const projectRelease = (target: JevExitTargetMaterial, symbol: string) => {
   const first = portfolio.entryFills.find((f) => f.symbol === symbol)
   if (first?.intentId === undefined || plan === undefined) return undefined
   return {
+    cycleId: target.cycleId,
+    strategyProtocolHash,
+    symbol,
     entryHash: target.entryDecisionHash,
     entryId: first.intentId,
     parentId: first.brokerOrderId,
@@ -1160,8 +1167,10 @@ export const projectAuditDecisionRow = (
       if (intentId === undefined || reference === undefined) continue
       const key = JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol])
       const release =
-        target?.schemaVersion === 'bayn.jev-exit-target.v5' && target.sessionDate === date
-          ? projectRelease(target, leg.symbol)
+        target?.schemaVersion === 'bayn.jev-exit-target.v5' &&
+        target.sessionDate === date &&
+        target.cycleId === document.bindings.cycleId
+          ? projectRelease(target, leg.symbol, document.bindings.strategyProtocolHash)
           : undefined
       exits.push([key, { reference: reference.referencePriceMicros, ...(release === undefined ? {} : { release }) }])
     }
@@ -1607,6 +1616,86 @@ const readPositionMarks = (
   )
 }
 
+type OriginEvidence = { readonly at: string; readonly originEvidence: unknown }
+type BoundRelease = ReleasePlan & { readonly intentCreatedAt: string }
+type TimedRelease = Omit<
+  BoundRelease,
+  'cycleId' | 'entryHash' | 'strategyProtocolHash' | 'symbol' | 'triggerReason'
+> & {
+  readonly triggerReason: JevExitReason | 'UNAVAILABLE'
+  readonly triggerObservedAt?: string
+  readonly cancelAcceptedAt?: string
+}
+
+const decodeOriginPass = Schema.decodeUnknownResult(RetainedAutonomousCyclePassObservationSchema, strictParseOptions)
+const sameOrigin = Schema.toEquivalence(JevProtectionExitOriginSchema)
+
+// The verified close contains only the request latch. Never reconstruct its original
+// trigger from a schedule or from a sibling's cancellation.
+export const bindReleaseOrigins = (
+  releases: ReadonlyMap<string, BoundRelease>,
+  passes: Iterable<OriginEvidence>,
+  startAt: string,
+  orders: readonly AuditOrder[],
+  fills: readonly AuditFill[],
+) => {
+  const origins = new Map<string, { cycleId: string; origin: typeof JevProtectionExitOriginSchema.Type } | null>()
+  for (const { at, originEvidence } of passes) {
+    const decoded = decodeOriginPass(originEvidence)
+    if (Result.isFailure(decoded)) continue
+    const pass = decoded.success
+    if (
+      pass.result !== 'SUCCESS' ||
+      pass.protectionReleaseCycleId === undefined ||
+      pass.protectionExitOrigin === undefined ||
+      pass.observedAt > at ||
+      pass.protectionExitOrigin.observedAt < startAt
+    )
+      continue
+    const { protectionReleaseCycleId: cycleId, protectionExitOrigin: origin } = pass
+    const previous = origins.get(origin.entryId)
+    if (previous === undefined) origins.set(origin.entryId, { cycleId, origin })
+    else if (previous !== null && (previous.cycleId !== cycleId || !sameOrigin(previous.origin, origin)))
+      origins.set(origin.entryId, null)
+  }
+  const timed = new Map<string, TimedRelease>()
+  for (const [close, { cycleId, entryHash, strategyProtocolHash, symbol, ...plan }] of releases) {
+    timed.set(close, plan)
+    const candidate = origins.get(plan.entryId)
+    if (candidate?.cycleId !== cycleId) continue
+    const { origin } = candidate
+    const child = orders.find((o) => o.id === origin.brokerOrderId)
+    const entered = fills.filter((f) => f.orderId === plan.parentId)
+    if (
+      origin.strategyProtocolHash !== strategyProtocolHash ||
+      origin.entryDecisionHash !== entryHash ||
+      origin.symbol !== symbol ||
+      origin.parentId !== plan.parentId ||
+      origin.requestedAt !== plan.exitRequestedAt ||
+      origin.acceptedAt > plan.planObservedAt ||
+      (origin.reason === JevExitReason.ProfitTarget) !== (plan.triggerReason === JevExitReason.ProfitTarget) ||
+      child?.protective !== true ||
+      child.status !== OrderStatus.Canceled ||
+      child.entryId !== plan.entryId ||
+      child.parentId !== plan.parentId ||
+      child.symbol !== symbol ||
+      child.terminalAt === null ||
+      before(child.terminalAt, origin.requestedAt) ||
+      before(plan.ordersObservedAt, child.terminalAt) ||
+      entered.length === 0 ||
+      entered.some((f) => f.symbol !== symbol || before(origin.observedAt, f.at))
+    )
+      continue
+    timed.set(close, {
+      ...plan,
+      triggerReason: origin.reason,
+      triggerObservedAt: origin.observedAt,
+      cancelAcceptedAt: origin.acceptedAt,
+    })
+  }
+  return timed
+}
+
 const readController = (
   sql: PgClient.PgClient,
   date: string,
@@ -1616,6 +1705,7 @@ const readController = (
 ) =>
   Effect.gen(function* () {
     const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    const origins = new Map<string, OriginEvidence>()
     const marked = new Map<string, { readonly at: string; readonly positionEvidence: unknown }>()
     let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
@@ -1640,13 +1730,27 @@ const readController = (
             CASE WHEN last_pass->'positionMarks' IS NOT NULL THEN jsonb_build_object(
               'result',last_pass->'result','observedAt',last_pass->'observedAt','positionMarks',last_pass->'positionMarks'
             ) END AS "positionEvidence",
+            CASE WHEN last_pass->'protectionExitOrigin' IS NOT NULL THEN jsonb_build_object(
+              'result',last_pass->'result','observedAt',last_pass->'observedAt','outcome',last_pass->'outcome',
+              'recoveryAction',last_pass->'recoveryAction','waitReason',last_pass->'waitReason',
+              'protectionReleaseCycleId',last_pass->'protectionReleaseCycleId','protectionExitOrigin',last_pass->'protectionExitOrigin'
+            ) END AS "originEvidence",
             coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
             coalesce(last_pass->>'waitReason'='CLOSE_MARKET_DATA_UNAVAILABLE',false) AS "closeMarketDataUnavailable",
             coalesce(last_pass->>'waitReason'='CLOSE_WINDOW_EXPIRED',false) AS "closeWindowExpired"
           FROM projected ORDER BY observation_id
         `.pipe(read(ControllerRow)),
       )
-      for (const { observation, id, at, inWindow, positionEvidence, expectedSession: schedule, ...pass } of rows) {
+      for (const {
+        observation,
+        id,
+        at,
+        inWindow,
+        positionEvidence,
+        originEvidence,
+        expectedSession: schedule,
+        ...pass
+      } of rows) {
         if (expected.get(observation.id) !== observation.version)
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
@@ -1665,6 +1769,8 @@ const readController = (
         passes.set(id, inWindow ? { at, ...pass } : null)
         if (inWindow && positionEvidence !== null) marked.set(id, { at, positionEvidence })
         else marked.delete(id)
+        if (inWindow && originEvidence !== null) origins.set(id, { at, originEvidence })
+        else origins.delete(id)
       }
       if (expected.size > 0)
         return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
@@ -1673,6 +1779,7 @@ const readController = (
       expectedSession,
       controller: [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }])),
       positionMarks: readPositionMarks(marked.values(), startAt.toISOString()),
+      origins: origins.values(),
     }
   })
 
@@ -1892,7 +1999,7 @@ const readSession = (
     `.pipe(read(StoredOrder))
     const entriesById = new Set(entries.map(({ id }) => id))
     const canceledObserved = new Map<string, string>()
-    const releases = new Map<string, Omit<ReleasePlan, 'entryHash'> & { intentCreatedAt: string }>()
+    const releases = new Map<string, BoundRelease>()
     const orders = storedOrders.map(
       ({
         intentId,
@@ -1907,8 +2014,8 @@ const readSession = (
         if (canceledObservedAt !== null) canceledObserved.set(order.id, canceledObservedAt)
         const exit = exits.get(JSON.stringify([strategyDecisionHash, intentId, order.symbol]))
         if (!order.protective && exit?.release !== undefined && intentCreatedAt !== null) {
-          const { entryHash, ...plan } = exit.release
-          const entryId = entryBindings.get(JSON.stringify([entryHash, order.symbol]))
+          const plan = exit.release
+          const entryId = entryBindings.get(JSON.stringify([plan.entryHash, order.symbol]))
           if (entryId === plan.entryId) releases.set(order.id, { ...plan, intentCreatedAt })
         }
         return {
@@ -2171,7 +2278,13 @@ export const readTimedProfitability = (
         const { observations, controllerRefs, available, exitTiming, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
-        const { positionMarks, ...timing } = yield* readController(sql, date, cut, controllerRefs, session.calendar)
+        const { positionMarks, origins, ...timing } = yield* readController(
+          sql,
+          date,
+          cut,
+          controllerRefs,
+          session.calendar,
+        )
         const marketSymbols = [
           ...new Set([
             'QQQ',
@@ -2187,7 +2300,18 @@ export const readTimedProfitability = (
             // Absence means no retained quotes. Null flags invalid evidence.
             ...(positionMarks?.length === 0 ? {} : { positionMarks }),
             available,
-            ...(exitTiming.releases.size > 0 && { exitTiming }),
+            ...(exitTiming.releases.size > 0 && {
+              exitTiming: {
+                ...exitTiming,
+                releases: bindReleaseOrigins(
+                  exitTiming.releases,
+                  origins,
+                  cut.startAt.toISOString(),
+                  session.orders,
+                  session.fills,
+                ),
+              },
+            }),
             decisions: decisions.decisions,
             entryBindings: decisions.entryBindings,
             v53ExitPlans: decisions.v53ExitPlans,

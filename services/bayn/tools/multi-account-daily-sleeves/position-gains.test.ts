@@ -214,17 +214,17 @@ test('separates confirmed opportunities strictly before the request from prices 
     mark(4506, 100200000),
     mark(4512, 103000000),
   ]
-  const atRequest = replayPositionGains(position(), rows, undefined, [], at(4506))
+  const atRequest = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: at(4506) })
   expect(atRequest).toMatchObject({
     peak: { grossMicros: '18000000' },
     reversal: null,
     exitWindows: {
-      beforeRequest: {
+      beforeExit: {
         confirmedSamples: 2,
         peak: { tickAt: at(9), grossMicros: '2000000' },
         peakLessActualMicros: '3000000',
       },
-      requestToFirstFill: {
+      duringExit: {
         confirmedSamples: 2,
         peak: { tickAt: at(4512), grossMicros: '6000000' },
         peakLessActualMicros: '7000000',
@@ -232,25 +232,41 @@ test('separates confirmed opportunities strictly before the request from prices 
     },
   })
   const justAfter = at(4506).replace('.000Z', '.000000001Z')
-  const later = replayPositionGains(position(), rows, undefined, [], justAfter)
-  expect(later?.exitWindows?.beforeRequest.confirmedSamples).toBe(3)
+  const later = replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: justAfter })
+  expect(later?.exitWindows?.beforeExit.confirmedSamples).toBe(3)
   expect(later?.reversal?.trigger.tickAt).toBe(at(4506))
+  expect(later?.exitWindows?.boundary).toBe('EXIT_REQUESTED')
+  const observed = replayPositionGains(position(), rows, undefined, [], {
+    triggerObservedAt: at(4506),
+    exitRequestedAt: justAfter,
+  })
+  expect(observed?.exitWindows).toMatchObject({
+    boundary: 'TRIGGER_OBSERVED',
+    splitAt: at(4506),
+    beforeExit: { confirmedSamples: 2 },
+    duringExit: { confirmedSamples: 2 },
+  })
+  expect(observed?.reversal).toBeNull()
+  for (const triggerObservedAt of [at(5), at(4509), 'invalid'])
+    expect(
+      replayPositionGains(position(), rows, undefined, [], { triggerObservedAt, exitRequestedAt: justAfter }),
+    ).toBeNull()
   expect(replayPositionGains(position(), rows)?.exitWindows).toBeNull()
   for (const invalid of ['invalid', at(5), at(5701)])
-    expect(replayPositionGains(position(), rows, undefined, [], invalid)).toBeNull()
+    expect(replayPositionGains(position(), rows, undefined, [], { exitRequestedAt: invalid })).toBeNull()
 })
 
 test('preserves better fills, missing depth and short-side sign without fabricating an earlier price', () => {
   const p = position(false)
   const rows = [mark(9, 101000000), { ...mark(15, 98000000), stillDisplayed: false }]
-  const result = replayPositionGains(p, rows, undefined, [], at(10))
+  const result = replayPositionGains(p, rows, undefined, [], { exitRequestedAt: at(10) })
   expect(result?.exitWindows).toMatchObject({
-    beforeRequest: {
+    beforeExit: {
       confirmedSamples: 1,
       peak: { grossMicros: '-2000000' },
       peakLessActualMicros: '-1000000',
     },
-    requestToFirstFill: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
+    duringExit: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
   })
 })
 

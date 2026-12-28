@@ -590,8 +590,10 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
     exitTiming: timing,
     exitWindows: {
-      beforeRequest: { confirmedSamples: 1, peak: { grossMicros: '2000000' }, peakLessActualMicros: '-2000000' },
-      requestToFirstFill: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
+      boundary: 'EXIT_REQUESTED',
+      splitAt: at(48.5),
+      beforeExit: { confirmedSamples: 1, peak: { grossMicros: '2000000' }, peakLessActualMicros: '-2000000' },
+      duringExit: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
     },
     samples: 1,
     controller: { status: 'OBSERVED', samples: 1, peak: { grossMicros: '3000000' } },
