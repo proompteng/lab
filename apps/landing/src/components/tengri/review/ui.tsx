@@ -366,7 +366,7 @@ export function createCommentDrafts() {
   const values = new Map<string, string>()
   const subscribers = new Set<() => void>()
   return {
-    subscribe(listener: () => void) {
+    subscribe: (listener: () => void) => {
       subscribers.add(listener)
       return () => {
         subscribers.delete(listener)
