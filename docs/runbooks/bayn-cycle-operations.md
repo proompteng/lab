@@ -86,6 +86,25 @@ Records without a retained position keep their original shape. Once a close has 
 brackets, do not roll back its reader while the close is active. Reconcile the close on a revision that reads
 the proof first.
 
+### Investigate a released stop
+
+`BaynReleasedStopGap` warns on the first fresh evaluation above 15 seconds. Check open orders, positions and fills
+at the broker immediately. Do not submit a second close based on an alert. In
+`bayn_cycle_released_stop_gap_seconds`, inspect both evidence series across all active cycles.
+
+- `awaiting` measures the oldest open gap after a stop cancellation. The remaining shares come from fills.
+  A pending order alone cannot confirm coverage. A pending OCO stop needs its own working parent, and both
+  must cover the remaining quantity. Verify the broker feed because delayed observations can overstate this age.
+- `confirmed` measures the longest gap that ended in the last two minutes with a matching NEW order.
+  Each cancellation and restoration has its own interval. A second release cannot erase the first.
+  A completed gap can outlive the position in the alert so a 30-second scrape can capture it.
+
+Match the account, cycle, symbol and closing side. Include standalone stops and bracket or OCO children.
+Compare residual shares at each replacement's broker timestamp with its unfilled quantity. A later fill
+cannot retroactively qualify an undersized order. Check the final fills separately. A flat book or adequate
+working coverage ends the awaiting signal. The alert resolves when neither series exceeds 15 seconds.
+Missing telemetry cannot establish recovery.
+
 ### Expired entry recovery during a reconciliation outage
 
 An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled

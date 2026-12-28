@@ -66,6 +66,15 @@ test('retired legacy PVC manifests are removed after verified cold archival', ()
   }
 })
 
+test('the research worker alone owns the weekday Jev rehearsal', () => {
+  const flag = 'BAYN_JEV_REHEARSAL_ENABLED'
+  expect(research.spec.template.spec.containers[0].env.filter(({ name }) => name === flag)).toEqual([
+    { name: flag, value: 'true' },
+  ])
+  expect(kustomization.resources.filter((file) => readManifest(file).includes(flag))).toEqual(['research-worker.yaml'])
+  expect(kustomization.resources).not.toContain('jev-rehearsal.yaml')
+})
+
 test('intraday shadow worker and scorecard run on Restate without legacy CronJobs, manifests, or storage mounts', () => {
   expect(kustomization.resources).toContain('intraday-shadow-worker.yaml')
   expect(kustomization.resources).toContain('intraday-shadow-networkpolicy.yaml')
