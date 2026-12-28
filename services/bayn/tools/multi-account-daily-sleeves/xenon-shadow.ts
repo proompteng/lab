@@ -80,9 +80,9 @@ export {
   xenonV59WinnerHoldChallengerId,
 }
 
-// v4 starts a fresh track because delayed entry marks change exit timing and later opportunities.
+// v5 locks the first approval and requires an observed execution open for every entry.
 export const xenonShadowPolicy = {
-  version: 'bayn.xenon.shadow.v4',
+  version: 'bayn.xenon.shadow.v5',
   regulatoryFees: intradayExecutionModel.fees,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
   parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
@@ -399,29 +399,23 @@ export const extractXenonV59JevEvaluations = (
   session: Pick<AuditSession, 'jevEvaluations'>,
   calendar?: { readonly openMs: number; readonly totalMinutes: 210 | 390 } | null,
 ): readonly XenonV59JevEvaluationObservation[] =>
-  (session.jevEvaluations ?? []).map((ev) => {
-    const decidedMs = Date.parse(ev.decidedAt)
-    const barCloseMs = ev.barCloseAt !== undefined ? Date.parse(ev.barCloseAt) : Number.NaN
-    const decisionDelayMs = Number.isFinite(decidedMs) && Number.isFinite(barCloseMs) ? decidedMs - barCloseMs : null
-    return {
-      id: ev.id,
-      decisionStatus: ev.decisionStatus,
-      symbol: ev.symbol,
-      side: ev.side === OrderSide.Buy ? 'LONG' : 'SHORT',
-      tag: ev.xenonTag,
-      admissionMode: ev.admissionMode,
-      usable: ev.usable,
-      activeAdmitted: ev.activeAdmitted,
-      activeReason: ev.activeReason,
-      convictionAdmitted: ev.convictionAdmitted,
-      convictionReason: ev.convictionReason,
-      basketDroppedReason: ev.basketDroppedReason,
-      signalMinute: signalMinuteFromBarClose(ev.barCloseAt, calendar),
-      barCloseAt: ev.barCloseAt ?? null,
-      decidedAt: ev.decidedAt,
-      decisionDelayMs,
-    }
-  })
+  (session.jevEvaluations ?? []).map((ev) => ({
+    id: ev.id,
+    decisionStatus: ev.decisionStatus,
+    symbol: ev.symbol,
+    side: ev.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+    tag: ev.xenonTag,
+    admissionMode: ev.admissionMode,
+    usable: ev.usable,
+    activeAdmitted: ev.activeAdmitted,
+    activeReason: ev.activeReason,
+    convictionAdmitted: ev.convictionAdmitted,
+    convictionReason: ev.convictionReason,
+    basketDroppedReason: ev.basketDroppedReason,
+    signalMinute: signalMinuteFromBarClose(ev.barCloseAt, calendar),
+    barCloseAt: ev.barCloseAt ?? null,
+    decidedAt: ev.decidedAt,
+  }))
 
 export const toLiveSessionSummaryForComparison = (analyzed: AnalyzedAuditSession): LiveSessionSummaryForComparison => ({
   date: analyzed.date,
