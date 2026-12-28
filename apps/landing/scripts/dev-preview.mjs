@@ -91,13 +91,17 @@ async function fixture(req, res, path) {
       res.once('close', () => clearInterval(timer))
       return
     }
-  } else if (req.method === 'POST' && (path === '/api/tengri' || path === '/api/tengri/connections')) {
+  } else if (
+    req.method === 'POST' &&
+    (path === '/api/tengri' || path === '/api/tengri/connections' || (examples && path === '/api/tengri/reviews'))
+  ) {
     let body = ''
     for await (const chunk of req) {
       if (body.length + chunk.length > 65536) return json(res, { error: unavailable }, 413)
       body += chunk
     }
     const data = JSON.parse(body)
+    if (path === '/api/tengri/reviews') return json(res, examples.sampleReview(data))
     if (path === '/api/tengri/connections') {
       if (data.kind === 'reconcile') return json(res, { connections: [], recoveryGeneration: '1' })
       return json(res, { error: unavailable }, 403)
