@@ -21,7 +21,9 @@ recent MFA for sensitive changes. The browser fixture starts from the shipped br
 passkeys and verifies its upgrade, ordinary SSO without a new challenge, and fresh step-up.
 
 The dedicated `tengri` login theme extends Keycloak's built-in theme. Its shared layout covers passkey setup,
-verification and errors with the landing app's Geist font, pear mark, dark wallpaper, window and blue actions.
+verification and errors with the desktop's Geist font, cherry mark, wallpaper, glass window and blue actions.
+Use fresh asset paths when replacing long-lived cached styles or images. The manifest test compares the login
+wallpaper with the copy in the landing app.
 Assets are served by Keycloak with no external font or image requests. The template retains Keycloak 26.7.4's
 session checking, import map and one-click link protection. Its registration module uses Keycloak 26.7.4's
 WebAuthn implementation with a unique automatic authenticator label without calling `window.prompt()`, which embedded
@@ -48,8 +50,8 @@ The browser fixture adds a platform credential to an existing USB-key account an
 phone viewport with the USB authenticator removed. A real phone and 1Password provider still require manual proof.
 These upstream assets retain their [Apache 2.0 license](theme/LICENSE.txt).
 The unchanged wallpaper is attributed in the [landing asset README](../../../../apps/landing/public/tengri/README.md).
-Geist retains its [SIL Open Font License](theme/login/resources/fonts/OFL.txt), and the pear retains the
-[Pictogrammers notice](theme/login/resources/img/pictogrammers-LICENSE.txt) under Apache 2.0.
+Geist retains its [SIL Open Font License](theme/login/resources/fonts/OFL.txt). The account icon retains the
+[Lucide license](theme/login/resources/img/lucide-LICENSE.txt).
 The browser fixture checks desktop and 320px setup, verification and error layouts, font loading, reduced motion,
 keyboard activation and WCAG A/AA rules. It also covers multiple saved credentials and a pending prompt recovered by
 reload. Set `TENGRI_IDENTITY_SCREENSHOTS` to a directory to retain the screenshots.
