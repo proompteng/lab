@@ -14,6 +14,8 @@ import {
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
   xenonV59ApprovedToShadowChallengerReceipt,
+  xenonV59AllocEdgeCashHurdledChallengerId,
+  xenonV59AllocEdgePureChallengerId,
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
@@ -1997,6 +1999,8 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
     expect(suite.strongRollingChallenger.challengerId).toBe(xenonV59StrongRollingChallengerId)
     expect(suite.strongRollingWinnerProtectChallenger.challengerId).toBe(xenonV59StrongRollingWinnerProtectChallengerId)
     expect(suite.retireRollingWinnerProtectChallenger.challengerId).toBe(xenonV59RetireRollingWinnerProtectChallengerId)
+    expect(suite.allocEdgePureChallenger.challengerId).toBe(xenonV59AllocEdgePureChallengerId)
+    expect(suite.allocEdgeCashHurdledChallenger.challengerId).toBe(xenonV59AllocEdgeCashHurdledChallengerId)
     expect(suite.retireRollingWinnerProtectLegs.filter((l) => l.tag.startsWith('P2_'))).toHaveLength(0)
     expect(suite.retireRollingBlockedWindows).toBeGreaterThan(0)
     expect(suite.strongRollingNetDeltaMicros).toBe(
@@ -2008,6 +2012,15 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
     expect(suite.retireRollingWinnerProtectNetDeltaMicros).toBe(
       (BigInt(suite.retireRollingWinnerProtectNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
     )
+    expect(suite.allocEdgePureNetDeltaMicros).toBe(
+      (BigInt(suite.allocEdgePureNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
+    )
+    expect(suite.allocEdgeCashHurdledNetDeltaMicros).toBe(
+      (BigInt(suite.allocEdgeCashHurdledNetPnlMicros!) - BigInt(suite.controlNetPnlMicros!)).toString(),
+    )
+    expect(suite.allocEdgePurePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(suite.allocEdgeCashHurdledPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(suite.allocEdgeCashHurdledPolicyHash).not.toBe(suite.allocEdgePurePolicyHash)
 
     for (const c of [
       suite.matchedControlChallenger,
@@ -2017,6 +2030,8 @@ describe('simulateXenonV59CausalShadowSuite and P2 single-leg concentration', ()
       suite.strongRollingChallenger,
       suite.strongRollingWinnerProtectChallenger,
       suite.retireRollingWinnerProtectChallenger,
+      suite.allocEdgePureChallenger,
+      suite.allocEdgeCashHurdledChallenger,
     ]) {
       expect(c.status === 'MEASURED' || c.status === 'NO_FILLS').toBe(true)
       expect(c.grantsLiveCapitalAuthority).toBe(false)

@@ -23,6 +23,8 @@ import {
   simulateXenonV59CausalShadowSuite,
   summarizeXenonV59PairedEvidence,
   xenonParityToShadowChallengerReceipt,
+  xenonV59AllocEdgeCashHurdledChallengerId,
+  xenonV59AllocEdgePureChallengerId,
   xenonV59ApprovedToShadowChallengerReceipt,
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
@@ -78,6 +80,8 @@ export const xenonLiveSleeveId = 'xenon-v2d-live' as const
 export const xenonParityChallengerId = 'xenon-v2d-theoretical-parity' as const
 export const xenonV59ApprovedChallengerId = 'xenon-v59-jev-approved-parity' as const
 export {
+  xenonV59AllocEdgeCashHurdledChallengerId,
+  xenonV59AllocEdgePureChallengerId,
   xenonV59CausalControlChallengerId,
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
@@ -89,10 +93,10 @@ export {
   xenonV59WinnerProtectChallengerId,
 }
 
-// v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms
-// and decouples signal bars (IEX 1m) from execution/mark bars (post-embargo SIP 1m).
+// v7 adds correlation- and cost-aware AllocEdge marginal allocation shadow arms
+// while keeping signal bars (IEX 1m) decoupled from execution/mark bars (post-embargo SIP 1m).
 export const xenonShadowPolicy = {
-  version: 'bayn.xenon.shadow.v6',
+  version: 'bayn.xenon.shadow.v7',
   signalBarFeed: 'iex' as const,
   executionBarFeed: 'sip' as const,
   regulatoryFees: intradayExecutionModel.fees,
@@ -155,6 +159,8 @@ export type XenonParityMeasurement =
       readonly v59StrongRollingChallenger?: XenonShadowChallengerReceipt
       readonly v59StrongRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59RetireRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
+      readonly v59AllocEdgePureChallenger?: XenonShadowChallengerReceipt
+      readonly v59AllocEdgeCashHurdledChallenger?: XenonShadowChallengerReceipt
       readonly v59ReentryGatedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
@@ -169,6 +175,11 @@ const v59CausalSuiteChallengerIds = new Set<string>([
 const v59StrongRollingPairChallengerIds = new Set<string>([
   xenonV59StrongRollingChallengerId,
   xenonV59StrongRollingWinnerProtectChallengerId,
+])
+
+const v59AllocEdgePairChallengerIds = new Set<string>([
+  xenonV59AllocEdgePureChallengerId,
+  xenonV59AllocEdgeCashHurdledChallengerId,
 ])
 
 /**
@@ -193,6 +204,8 @@ export const collectXenonShadowChallengers = (
     ...(parity.v59RetireRollingWinnerProtectChallenger !== undefined
       ? [parity.v59RetireRollingWinnerProtectChallenger]
       : []),
+    ...(parity.v59AllocEdgePureChallenger !== undefined ? [parity.v59AllocEdgePureChallenger] : []),
+    ...(parity.v59AllocEdgeCashHurdledChallenger !== undefined ? [parity.v59AllocEdgeCashHurdledChallenger] : []),
     ...(parity.v59ReentryGatedChallenger !== undefined ? [parity.v59ReentryGatedChallenger] : []),
   ]
 }
@@ -223,7 +236,10 @@ const filterPairedV59SuiteChallengers = (
   observations: readonly XenonShadowTrackObservation[],
 ): readonly ShadowChallengerReceiptLike[] =>
   observations.flatMap((obs) =>
-    pairGroup(pairGroup(obs.challengers, v59CausalSuiteChallengerIds), v59StrongRollingPairChallengerIds),
+    pairGroup(
+      pairGroup(pairGroup(obs.challengers, v59CausalSuiteChallengerIds), v59StrongRollingPairChallengerIds),
+      v59AllocEdgePairChallengerIds,
+    ),
   )
 
 export type XenonShadowSessionOutcome =
@@ -684,6 +700,8 @@ export const measureXenonParity = <E, R>(
         v59StrongRollingChallenger: suiteResult.success.strongRollingChallenger,
         v59StrongRollingWinnerProtectChallenger: suiteResult.success.strongRollingWinnerProtectChallenger,
         v59RetireRollingWinnerProtectChallenger: suiteResult.success.retireRollingWinnerProtectChallenger,
+        v59AllocEdgePureChallenger: suiteResult.success.allocEdgePureChallenger,
+        v59AllocEdgeCashHurdledChallenger: suiteResult.success.allocEdgeCashHurdledChallenger,
         v59ReentryGatedChallenger: v59ReentryResult.success,
       }
     }

@@ -555,7 +555,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
         expect(measured.scheduleComparison?.gatedRolling.grantsLiveCapitalAuthority).toBe(false)
       }
       if ('shadowComparison' in result.scorecard && result.scorecard.shadowComparison !== undefined) {
-        expect(result.scorecard.shadowComparison.challengers).toHaveLength(10)
+        expect(result.scorecard.shadowComparison.challengers).toHaveLength(12)
         for (const row of result.scorecard.shadowComparison.challengers) {
           expect(row.matchedSessions).toBe(0)
           expect(row.incompleteSessions).toBe(1)
@@ -576,7 +576,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(incompleteLearned).not.toBeNull()
       policies.add(incompleteLearned!.track.policy)
       expect(incompleteLearned!.report.compounding.status).toBe('blocked')
-      expect(incompleteLearned!.report.shadowComparison.challengers).toHaveLength(10)
+      expect(incompleteLearned!.report.shadowComparison.challengers).toHaveLength(12)
       for (const row of incompleteLearned!.report.shadowComparison.challengers) {
         expect(row.matchedSessions).toBe(0)
         expect(row.incompleteSessions).toBe(1)
@@ -784,6 +784,14 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(scored.xenonShadowDay.parity.v59RetireRollingWinnerProtectChallenger?.grantsLiveCapitalAuthority).toBe(
         false,
       )
+      expect(scored.xenonShadowDay.parity.v59AllocEdgePureChallenger?.challengerId).toBe(
+        'xenon-v59-jev-alloc-edge-pure-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59AllocEdgePureChallenger?.grantsLiveCapitalAuthority).toBe(false)
+      expect(scored.xenonShadowDay.parity.v59AllocEdgeCashHurdledChallenger?.challengerId).toBe(
+        'xenon-v59-jev-alloc-edge-cash-shadow',
+      )
+      expect(scored.xenonShadowDay.parity.v59AllocEdgeCashHurdledChallenger?.grantsLiveCapitalAuthority).toBe(false)
       expect(scored.xenonShadowDay.parity.v59ReentryGatedChallenger?.challengerId).toBe(
         'xenon-v59-jev-reentry-gated-parity',
       )
@@ -793,6 +801,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
     if ('shadowComparison' in scored.scorecard && scored.scorecard.shadowComparison !== undefined) {
       // Only Jev-gated challengers enter scorecard.shadowComparison on v59 sessions (no no-Jev baseline).
       expect(scored.scorecard.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
+        'xenon-v59-jev-alloc-edge-cash-shadow',
+        'xenon-v59-jev-alloc-edge-pure-shadow',
         'xenon-v59-jev-approved-causal-control',
         'xenon-v59-jev-approved-parity',
         'xenon-v59-jev-p2-single-leg-shadow',
@@ -814,6 +824,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(learned!.report.v59PairedSummary!.pairedMeasuredSessions).toBe(1)
     expect(learned!.report.v59PairedSummary!.verdict).toBe('INSUFFICIENT_PAIRED_EVIDENCE')
     expect(learned!.report.shadowComparison.challengers.map((c) => c.challengerId)).toEqual([
+      'xenon-v59-jev-alloc-edge-cash-shadow',
+      'xenon-v59-jev-alloc-edge-pure-shadow',
       'xenon-v59-jev-approved-causal-control',
       'xenon-v59-jev-approved-parity',
       'xenon-v59-jev-p2-single-leg-shadow',
@@ -894,6 +906,10 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(allVetoedScore.xenonShadowDay.parity.v59StrongRollingWinnerProtectChallenger?.netPnlMicros).toBe('0')
       expect(allVetoedScore.xenonShadowDay.parity.v59RetireRollingWinnerProtectChallenger?.status).toBe('NO_FILLS')
       expect(allVetoedScore.xenonShadowDay.parity.v59RetireRollingWinnerProtectChallenger?.netPnlMicros).toBe('0')
+      expect(allVetoedScore.xenonShadowDay.parity.v59AllocEdgePureChallenger?.status).toBe('NO_FILLS')
+      expect(allVetoedScore.xenonShadowDay.parity.v59AllocEdgePureChallenger?.netPnlMicros).toBe('0')
+      expect(allVetoedScore.xenonShadowDay.parity.v59AllocEdgeCashHurdledChallenger?.status).toBe('NO_FILLS')
+      expect(allVetoedScore.xenonShadowDay.parity.v59AllocEdgeCashHurdledChallenger?.netPnlMicros).toBe('0')
       expect(allVetoedScore.xenonShadowDay.parity.v59ReentryGatedChallenger?.status).toBe('NO_FILLS')
       expect(allVetoedScore.xenonShadowDay.parity.v59ReentryGatedChallenger?.netPnlMicros).toBe('0')
     }
@@ -906,6 +922,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
     )
     expect(pairedTwoDay).not.toBeNull()
     const suiteIds = new Set([
+      'xenon-v59-jev-alloc-edge-cash-shadow',
+      'xenon-v59-jev-alloc-edge-pure-shadow',
       'xenon-v59-jev-approved-causal-control',
       'xenon-v59-jev-p2-single-leg-shadow',
       'xenon-v59-jev-winner-hold-shadow',
@@ -915,7 +933,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
       'xenon-v59-jev-retire-rolling-winner-protect-shadow',
     ])
     const suiteRows = pairedTwoDay!.report.shadowComparison.challengers.filter((c) => suiteIds.has(c.challengerId))
-    expect(suiteRows).toHaveLength(7)
+    expect(suiteRows).toHaveLength(9)
     for (const row of suiteRows) {
       expect(row.matchedSessions).toBe(suiteRows[0]!.matchedSessions)
       expect(row.incompleteSessions).toBe(suiteRows[0]!.incompleteSessions)
@@ -1152,6 +1170,8 @@ describe('xenon-shadow daily sleeves wiring', () => {
         p.v59StrongRollingChallenger,
         p.v59StrongRollingWinnerProtectChallenger,
         p.v59RetireRollingWinnerProtectChallenger,
+        p.v59AllocEdgePureChallenger,
+        p.v59AllocEdgeCashHurdledChallenger,
         p.v59ReentryGatedChallenger,
       ]) {
         expect(c?.status === 'MEASURED' || c?.status === 'NO_FILLS').toBe(true)
