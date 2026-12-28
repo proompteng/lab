@@ -121,6 +121,16 @@ eligible position independently, including when another position determines the 
 stays missing. The archive samples every three seconds between the last entry and first exit fill. Quotes must have arrived
 by the sample and be at most two seconds old. Compare `samples` with `possibleTicks` before interpreting peaks.
 
+`positionGains.jointExposure` starts a separate window whenever the set of held positions changes.
+It measures two or more fully entered positions strictly between fills. `partialFillTicks` counts skipped
+ticks inside partial entries or exits. Each window shows long and short entry notional and the gross
+gain or loss at simultaneous received IEX bids for longs and asks for shorts. `synchronizedTicks` requires
+a fresh quote for every leg at the same grid time. `allLosingTicks` counts when each leg was underwater.
+Shallow prices can measure exposure. Only `fullSizeTicks` had enough displayed shares across all legs,
+and `confirmedTicks` also passed the retrospective exchange check. Neither check changes the risk path.
+Peak and trough stay null without a simultaneous mark. Drawdown needs two marks and measures the largest
+decline from an earlier mark. Gaps can hide larger moves. These marks give no fill or hedge credit.
+
 For a verified original bracket release, `exitTiming` separates the exit request, canceled children, submission,
 first and final fills, observation and ledger availability. The request starts when Bayn records its cancellation
 command. The submit clock records an attempt. It cannot establish when a replacement was working at the broker.

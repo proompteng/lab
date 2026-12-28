@@ -16,7 +16,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { jevPrograms, morningV59 } from '@/tools/reports/scorecard/jev-cohort'
 import { GainQuoteError } from './gain-quotes'
-import { measureExitTiming } from './position-gains'
+import { measureExitTiming, measurePositionGains } from './position-gains'
 import { scorePaperDay } from './paper-results'
 import { makeBaynDailySleevesHandlers } from './restate-daily-sleeves'
 import { measureRollingClusterShadow } from './rolling-cluster-shadow'
@@ -185,6 +185,71 @@ const fixture = (scenario: 'empty' | 'index-first' | 'semi-first' | 'opening-fil
     overnightCash: empty ? { ...overnightCash, cashMicros: '100000000000' } : overnightCash,
   }
 }
+
+test('measures joint downside only from simultaneous, fully entered holdings and never credits thin marks as exits', async () => {
+  const { session, audit, episodes } = fixture()
+  const mark = (entryId: string, minute: number, price: number, displayedShares = 2, stillDisplayed = true) => ({
+    entryId,
+    tickAt: at(minute),
+    eventAt: at(minute),
+    ingestedAt: at(minute),
+    priceMicros: String(price * 1_000_000),
+    displayedShares,
+    stillDisplayed,
+  })
+  const rows = [
+    mark('a', 48.2, 200),
+    mark('b', 48.25, 98),
+    mark('a', 48.25, 99),
+    mark('a', 48.3, 98),
+    mark('b', 48.3, 103, 1, false),
+    mark('a', 48.35, 120),
+    mark('b', 48.4, 80),
+    mark('a', 48.45, 104, 2, false),
+    mark('b', 48.45, 97),
+    mark('b', 49, 1),
+  ]
+  const read = (quotes: typeof rows) =>
+    Effect.runPromise(
+      measurePositionGains(strategyProtocol, session, audit, episodes, true, () => Effect.succeed(quotes)).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die('unexpected network')),
+        ),
+      ),
+    )
+  const result = await read(rows)
+  expect(result).toMatchObject({
+    status: 'OBSERVED',
+    jointExposure: {
+      windows: [
+        {
+          entryIds: ['a', 'b'],
+          possibleTicks: 15,
+          synchronizedTicks: 3,
+          fullSizeTicks: 2,
+          confirmedTicks: 1,
+          longEntryMicros: '200000000',
+          shortEntryMicros: '200000000',
+          allLosingTicks: 1,
+          peak: { at: at(48.3), grossMicros: '10000000', fullSize: false },
+          trough: { at: at(48.45), grossMicros: '-14000000', fullSize: true, confirmed: false },
+          maxDrawdown: { from: at(48.3), through: at(48.45), lossMicros: '24000000' },
+        },
+      ],
+    },
+  })
+  if (result?.status !== 'OBSERVED') throw Error('missing position report')
+  expect(result.positions.find((row) => row.entryId === 'b')?.samples).toBe(4)
+  const missing = await read(rows.filter((q) => q.entryId === 'a'))
+  expect(missing).toMatchObject({
+    status: 'INCOMPLETE',
+    jointExposure: {
+      status: 'NO_SYNCHRONIZED_MARKS',
+      windows: [{ synchronizedTicks: 0, peak: null, trough: null, maxDrawdown: null }],
+    },
+  })
+})
 
 test('without Rolling keeps the opening profit, its direct fees and all posted fees without requiring quotes', () => {
   const f = fixture('opening-fill')
@@ -586,6 +651,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   const gains = (await read())?.positionGains
   expect(gains).toMatchObject({ status: 'OBSERVED', policy: { grantsLiveCapitalAuthority: false }, missing: 0 })
   if (gains?.status !== 'OBSERVED') throw Error('missing refreshed gains')
+  expect(gains.jointExposure.status).toBe('NO_SYNCHRONIZED_MARKS')
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
     exitTiming: timing,

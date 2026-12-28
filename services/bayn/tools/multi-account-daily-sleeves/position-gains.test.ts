@@ -3,7 +3,7 @@ import { OrderSide } from '@/src/execution/contracts'
 import type { AuditFill } from '@/tools/reports/live-profitability/evidence'
 import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import type { GainQuote } from './gain-quotes'
-import { replayPositionGains } from './position-gains'
+import { measureJointExposure, replayPositionGains } from './position-gains'
 
 const at = (seconds: number) => new Date(Date.parse('2026-12-28T15:00:00Z') + seconds * 1000).toISOString()
 const position = (long = true): ClosedEpisode => {
@@ -348,5 +348,28 @@ test('broker marks explain displayed gains separately from visible and executabl
   ).toMatchObject({
     peak: { grossMicros: '4000000' },
     givebackMicros: '5000000',
+  })
+})
+
+test('excludes partial inventory, distinguishes no overlap, and never counts the same book twice', () => {
+  const first = position()
+  const second = {
+    ...first,
+    entry: { ...first.entry, id: 'two', symbol: 'QQQ' },
+    entered: first.entered.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+    exited: first.exited.map((fill) => ({ ...fill, symbol: 'QQQ' })),
+  }
+  const quotes = new Map([
+    ['one', [mark(9, 99000000)]],
+    ['two', [{ ...mark(9, 98000000), entryId: 'two' }]],
+  ])
+  expect(measureJointExposure([first], quotes).status).toBe('NO_OVERLAP')
+  expect(measureJointExposure([second, first], quotes)).toMatchObject({
+    partialFillTicks: 1,
+    windows: [{ after: at(6), before: at(5700), synchronizedTicks: 1, maxDrawdown: null }],
+  })
+  expect(measureJointExposure([first, { ...second, entry: { ...second.entry, symbol: 'NVDA' } }], quotes)).toEqual({
+    status: 'UNAVAILABLE',
+    reason: 'OVERLAPPING_SYMBOL',
   })
 })
