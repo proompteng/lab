@@ -626,6 +626,29 @@ test('renders deterministic JSON and Markdown and includes a hash-matched daily 
   )
 })
 
+test('decodes scorecard execution quality summary with posted broker fee totals', () => {
+  const input = fixture()
+  const scorecard = Result.getOrThrow(
+    buildScorecard({
+      intraday: [input.audit],
+      executionQuality: {
+        windowSessions: 30,
+        fillSlippage: [],
+        orderChurn: [],
+        postedFees: [{ sessionDate: '2026-12-07', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 }],
+      },
+    }),
+  )
+  const decoded = Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(scorecard)
+  expect(decoded.executionQuality?.summary).toMatchObject({
+    postedFeeDebitMicros: '2390000',
+    pendingPostedFeeCount: 0,
+    totalFeeMicros: '2390000',
+  })
+  const report = Result.getOrThrow(buildWeeklyAttributionReport({ ...input, scorecard: decoded }))
+  expect(report.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 5 })
+})
+
 test('projects only verified aggregate rules and rejects an invalid provenance commit', () => {
   const input = fixture()
   const report = Result.getOrThrow(buildWeeklyAttributionReport(input))

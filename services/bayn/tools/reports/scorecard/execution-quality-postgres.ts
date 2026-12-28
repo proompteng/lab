@@ -14,6 +14,7 @@ import {
 import {
   ExecutionQualityFillSlippageRow,
   ExecutionQualityOrderChurnRow,
+  ExecutionQualityPostedFeeRow,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 export const executionQualityWindowSessions = 30
@@ -96,6 +97,9 @@ export const readExecutionQuality = (
                 UNION
                 SELECT session_date FROM public.execution_order_churn_daily
                 WHERE session_date <= ${asOfDate}::date
+                UNION
+                SELECT fee_date AS session_date FROM public.broker_fee_accounting
+                WHERE fee_date <= ${asOfDate}::date
               ) AS observed
               ORDER BY "sessionDate" DESC
               LIMIT ${windowSessions}
@@ -110,6 +114,10 @@ export const readExecutionQuality = (
                 SELECT session_date FROM public.execution_order_churn_daily
                 WHERE session_date <= ${asOfDate}::date
                   AND account_id = ${accountId}
+                UNION
+                SELECT fee_date AS session_date FROM public.broker_fee_accounting
+                WHERE fee_date <= ${asOfDate}::date
+                  AND account_id = ${accountId}
               ) AS observed
               ORDER BY "sessionDate" DESC
               LIMIT ${windowSessions}
@@ -122,6 +130,7 @@ export const readExecutionQuality = (
           windowSessions,
           fillSlippage: [],
           orderChurn: [],
+          postedFees: [],
           windowFilledIntents: {
             overall: 0,
             byStrategySymbol: [],
@@ -304,6 +313,37 @@ export const readExecutionQuality = (
             `
       ).pipe(decodeRows(WindowFilledIntentRow))
 
+      const postedFees = yield* (
+        accountId === undefined
+          ? sql`
+              SELECT
+                to_char(f.fee_date, 'YYYY-MM-DD') AS "sessionDate",
+                coalesce(
+                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)) FILTER (WHERE f.posted_at IS NOT NULL),
+                  0
+                )::numeric(39, 0)::text AS "postedFeeDebitMicros",
+                count(*) FILTER (WHERE f.posted_at IS NULL)::integer AS "pendingFeeCount"
+              FROM public.broker_fee_accounting AS f
+              WHERE f.fee_date = ANY(${recentDates}::date[])
+              GROUP BY f.fee_date
+              ORDER BY f.fee_date ASC
+            `
+          : sql`
+              SELECT
+                to_char(f.fee_date, 'YYYY-MM-DD') AS "sessionDate",
+                coalesce(
+                  sum(-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)) FILTER (WHERE f.posted_at IS NOT NULL),
+                  0
+                )::numeric(39, 0)::text AS "postedFeeDebitMicros",
+                count(*) FILTER (WHERE f.posted_at IS NULL)::integer AS "pendingFeeCount"
+              FROM public.broker_fee_accounting AS f
+              WHERE f.account_id = ${accountId}
+                AND f.fee_date = ANY(${recentDates}::date[])
+              GROUP BY f.fee_date
+              ORDER BY f.fee_date ASC
+            `
+      ).pipe(decodeRows(ExecutionQualityPostedFeeRow))
+
       const overallFilledIntents = windowFilledIntentRows.find((row) => row.isOverall)?.filledIntents ?? 0
       const byStrategySymbolFilledIntents = windowFilledIntentRows.flatMap((row) =>
         row.isOverall || row.symbol === null
@@ -315,6 +355,7 @@ export const readExecutionQuality = (
         windowSessions,
         fillSlippage,
         orderChurn,
+        postedFees,
         windowFilledIntents: {
           overall: overallFilledIntents,
           byStrategySymbol: byStrategySymbolFilledIntents,

@@ -680,6 +680,10 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       partialFillRate: null,
       ordersPerFilledIntent: null,
       replaceChurnRatio: null,
+      postedFeeDebitMicros: null,
+      pendingPostedFeeCount: null,
+      totalFeeMicros: null,
+      avgTotalFeeBps: null,
     },
     byStrategySymbol: [],
   })
@@ -1033,6 +1037,132 @@ test('deduplicates multi-session filled intents using windowFilledIntents and av
               { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
             ],
           },
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('includes session-level posted broker fees in execution quality totals and markdown even when fills.fee_micros is zero', () => {
+  const fillSlippage = [
+    {
+      sessionDate: '2026-12-23',
+      symbol: 'NVDA',
+      side: OrderSide.Buy,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 19,
+      totalNotionalMicros: '229771500000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 19,
+      limitPriceImprovementBps: 0.5,
+      limitPriceImprovementMicros: 11_488_575,
+      limitBenchmarkNotionalMicros: 229_771_500_000,
+      referenceBenchmarkFillCount: 19,
+      referenceSlippageBps: 0.2,
+      referenceSlippageMicros: 4_595_430,
+      referenceBenchmarkNotionalMicros: 229_771_500_000,
+      fillFeeBps: 0,
+    },
+    {
+      sessionDate: '2026-12-24',
+      symbol: 'QQQ',
+      side: OrderSide.Sell,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+      fillCount: 9,
+      totalNotionalMicros: '167549970000',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 9,
+      limitPriceImprovementBps: 0,
+      limitPriceImprovementMicros: 0,
+      limitBenchmarkNotionalMicros: 167_549_970_000,
+      referenceBenchmarkFillCount: 9,
+      referenceSlippageBps: 0.1,
+      referenceSlippageMicros: 1_675_499.7,
+      referenceBenchmarkNotionalMicros: 167_549_970_000,
+      fillFeeBps: 0,
+    },
+  ]
+  const postedFees = [
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 0 },
+  ]
+  const result = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [], postedFees },
+  })
+  const reversed = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage,
+      orderChurn: [],
+      postedFees: postedFees.toReversed(),
+    },
+  })
+  expect(Result.getOrThrow(renderScorecardJson(reversed))).toBe(Result.getOrThrow(renderScorecardJson(result)))
+  expect(result.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: '4120000',
+    pendingPostedFeeCount: 0,
+    totalFeeMicros: '4120000',
+  })
+  expect(result.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
+  expect(renderScorecardMarkdown(result)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12)')
+
+  const combined = score({
+    intraday: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [{ ...fillSlippage[0], totalFillFeeMicros: '1000000', fillFeeBps: 0.04352 }],
+      orderChurn: [],
+      postedFees: [
+        { sessionDate: '2026-12-23', postedFeeDebitMicros: '2500000', pendingFeeCount: 2 },
+        { sessionDate: '2026-12-25', postedFeeDebitMicros: '-500000', pendingFeeCount: 0 },
+      ],
+    },
+  })
+  expect(combined.executionQuality).toMatchObject({
+    observedSessions: 2,
+    firstSession: '2026-12-23',
+    lastSession: '2026-12-25',
+    summary: {
+      totalFillFeeMicros: '1000000',
+      postedFeeDebitMicros: '2000000',
+      pendingPostedFeeCount: 2,
+      totalFeeMicros: '3000000',
+    },
+  })
+  expect(renderScorecardMarkdown(combined)).toContain('(direct $1.00, posted $2.00, 2 pending)')
+
+  const legacy = score({
+    intraday: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn: [] },
+  })
+  expect(legacy.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: null,
+    pendingPostedFeeCount: null,
+    totalFeeMicros: null,
+    avgTotalFeeBps: null,
+  })
+  expect(renderScorecardMarkdown(legacy)).toContain('avg direct fill fee 0.0000 bp (posted fees unread)')
+
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: [],
+          postedFees: [
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '1730000', pendingFeeCount: 0 },
+          ],
         },
       }),
     ),

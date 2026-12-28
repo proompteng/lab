@@ -1,0 +1,172 @@
+import { expect, test } from 'bun:test'
+import { Effect, Result } from 'effect'
+
+import { OrderSide } from '@/src/execution/contracts'
+import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
+import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
+import { buildScorecard, renderScorecardMarkdown } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+
+const fillSlippageRows = [
+  {
+    sessionDate: '2026-12-23',
+    symbol: 'NVDA',
+    side: OrderSide.Buy,
+    strategyName: 'jev',
+    strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+    fillCount: 19,
+    totalNotionalMicros: '229771500000',
+    totalFillFeeMicros: '0',
+    limitBenchmarkFillCount: 19,
+    limitPriceImprovementBps: 0.5,
+    limitPriceImprovementMicros: 11_488_575,
+    limitBenchmarkNotionalMicros: 229_771_500_000,
+    referenceBenchmarkFillCount: 19,
+    referenceSlippageBps: 0.25,
+    referenceSlippageMicros: 5_744_287.5,
+    referenceBenchmarkNotionalMicros: 229_771_500_000,
+    fillFeeBps: 0,
+  },
+  {
+    sessionDate: '2026-12-24',
+    symbol: 'QQQ',
+    side: OrderSide.Sell,
+    strategyName: 'jev',
+    strategyParameterSchemaVersion: 'bayn.jev.protocol.v59',
+    fillCount: 9,
+    totalNotionalMicros: '167549970000',
+    totalFillFeeMicros: '0',
+    limitBenchmarkFillCount: 9,
+    limitPriceImprovementBps: 0,
+    limitPriceImprovementMicros: 0,
+    limitBenchmarkNotionalMicros: 167_549_970_000,
+    referenceBenchmarkFillCount: 9,
+    referenceSlippageBps: 0.1,
+    referenceSlippageMicros: 1_675_499.7,
+    referenceBenchmarkNotionalMicros: 167_549_970_000,
+    fillFeeBps: 0,
+  },
+]
+
+test('readExecutionQuality reads account-scoped posted broker fees from broker_fee_accounting and feeds buildScorecard', async () => {
+  const queries: Array<{ readonly text: string; readonly values: readonly unknown[] }> = []
+  const accountId = '11111111-1234-4234-8123-000000000001'
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const text = parts.join('?')
+        queries.push({ text, values })
+        if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
+        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+          expect(text).toContain('FROM public.broker_fee_accounting')
+          expect(values).toEqual(['2026-12-24', accountId, '2026-12-24', accountId, '2026-12-24', accountId, 30])
+          return Effect.succeed([{ sessionDate: '2026-12-24' }, { sessionDate: '2026-12-23' }])
+        }
+        if (text.includes('FROM public.execution_fill_slippage_daily AS s')) {
+          expect(values).toEqual([accountId, ['2026-12-24', '2026-12-23']])
+          return Effect.succeed(fillSlippageRows)
+        }
+        if (text.includes('FROM public.execution_order_churn_daily AS c')) {
+          expect(values).toEqual([accountId, ['2026-12-24', '2026-12-23']])
+          return Effect.succeed([])
+        }
+        if (text.includes('AS "isOverall"')) {
+          return Effect.succeed([{ isOverall: true, strategyName: null, symbol: null, filledIntents: 0 }])
+        }
+        if (text.includes('FROM public.broker_fee_accounting AS f')) {
+          expect(text).toContain('-f.net_amount_micros + coalesce(f.coin_cost_basis_micros, 0)')
+          expect(text).toContain('FILTER (WHERE f.posted_at IS NOT NULL)')
+          expect(text).toContain('FILTER (WHERE f.posted_at IS NULL)')
+          expect(values).toEqual([accountId, ['2026-12-24', '2026-12-23']])
+          return Effect.succeed([
+            { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
+            { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1 },
+          ])
+        }
+        return Effect.die(`Unexpected query: ${text}`)
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+
+  const executionQuality = await Effect.runPromise(readExecutionQuality(sql, '2026-12-24', accountId))
+  expect(queries.some((q) => q.text.includes("SET LOCAL statement_timeout = '25s'"))).toBe(true)
+  expect(queries.some((q) => q.text.includes("SET LOCAL lock_timeout = '2s'"))).toBe(true)
+  expect(executionQuality.postedFees).toEqual([
+    { sessionDate: '2026-12-23', postedFeeDebitMicros: '2390000', pendingFeeCount: 0 },
+    { sessionDate: '2026-12-24', postedFeeDebitMicros: '1730000', pendingFeeCount: 1 },
+  ])
+
+  const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality }))
+  expect(scorecard.executionQuality?.summary).toMatchObject({
+    totalFillFeeMicros: '0',
+    avgFillFeeBps: 0,
+    postedFeeDebitMicros: '4120000',
+    pendingPostedFeeCount: 1,
+    totalFeeMicros: '4120000',
+  })
+  expect(scorecard.executionQuality?.summary.avgTotalFeeBps).toBeCloseTo((10_000 * 4_120_000) / 397_321_470_000, 10)
+  expect(renderScorecardMarkdown(scorecard)).toContain('avg fee 0.1037 bp (direct $0.00, posted $4.12, 1 pending)')
+})
+
+test('readExecutionQuality supports unscoped reads, empty windows, and fee-settlement-only dates', async () => {
+  const emptySql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const text = parts.join('?')
+        if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
+        if (text.includes('AS "sessionDate"') && text.includes('UNION')) return Effect.succeed([])
+        return Effect.die(`Unexpected query: ${text}`)
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const empty = await Effect.runPromise(readExecutionQuality(emptySql, '2026-12-24'))
+  expect(empty).toEqual({
+    windowSessions: 30,
+    fillSlippage: [],
+    orderChurn: [],
+    postedFees: [],
+    windowFilledIntents: { overall: 0, byStrategySymbol: [] },
+  })
+
+  const feeOnlySql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const text = parts.join('?')
+        if (text.includes('SET TRANSACTION') || text.includes('SET LOCAL')) return Effect.succeed([])
+        if (text.includes('AS "sessionDate"') && text.includes('UNION')) {
+          expect(text).not.toContain('account_id')
+          expect(values).toEqual(['2026-10-23', '2026-10-23', '2026-10-23', 30])
+          return Effect.succeed([{ sessionDate: '2026-10-23' }])
+        }
+        if (text.includes('FROM public.execution_fill_slippage_daily AS s')) return Effect.succeed([])
+        if (text.includes('FROM public.execution_order_churn_daily AS c')) return Effect.succeed([])
+        if (text.includes('AS "isOverall"')) return Effect.succeed([])
+        if (text.includes('FROM public.broker_fee_accounting AS f')) {
+          expect(text).not.toContain('account_id')
+          expect(values).toEqual([['2026-10-23']])
+          return Effect.succeed([{ sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0 }])
+        }
+        return Effect.die(`Unexpected query: ${text}`)
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const feeOnly = await Effect.runPromise(readExecutionQuality(feeOnlySql, '2026-10-23'))
+  expect(feeOnly.postedFees).toEqual([
+    { sessionDate: '2026-10-23', postedFeeDebitMicros: '218220000', pendingFeeCount: 0 },
+  ])
+  const scorecard = Result.getOrThrow(buildScorecard({ intraday: [], executionQuality: feeOnly }))
+  expect(scorecard.executionQuality).toMatchObject({
+    observedSessions: 1,
+    firstSession: '2026-10-23',
+    lastSession: '2026-10-23',
+    summary: {
+      totalNotionalMicros: '0',
+      postedFeeDebitMicros: '218220000',
+      pendingPostedFeeCount: 0,
+      totalFeeMicros: '218220000',
+      avgTotalFeeBps: null,
+    },
+  })
+})

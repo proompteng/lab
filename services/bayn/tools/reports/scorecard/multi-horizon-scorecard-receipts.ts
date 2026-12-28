@@ -566,11 +566,28 @@ export const ExecutionQualityWindowFilledIntents = Schema.Struct({
 })
 export type ExecutionQualityWindowFilledIntents = typeof ExecutionQualityWindowFilledIntents.Type
 
+export const ExecutionQualityPostedFeeRow = Schema.Struct({
+  sessionDate: Date,
+  postedFeeDebitMicros: Micros,
+  pendingFeeCount: Count,
+})
+export type ExecutionQualityPostedFeeRow = typeof ExecutionQualityPostedFeeRow.Type
+
+const uniqueSessionDates = (rows: readonly { readonly sessionDate: string }[]) =>
+  new Set(rows.map(({ sessionDate }) => sessionDate)).size === rows.length
+
 export const ExecutionQualityInput = Schema.Struct({
   windowSessions: Count,
   fillSlippage: Schema.Array(ExecutionQualityFillSlippageRow),
   orderChurn: Schema.Array(ExecutionQualityOrderChurnRow),
   windowFilledIntents: Schema.optionalKey(ExecutionQualityWindowFilledIntents),
+  postedFees: Schema.optionalKey(
+    Schema.Array(ExecutionQualityPostedFeeRow).check(
+      Schema.makeFilter(uniqueSessionDates, {
+        expected: 'unique sessionDate posted fee rows',
+      }),
+    ),
+  ),
 })
 export type ExecutionQualityInput = typeof ExecutionQualityInput.Type
 

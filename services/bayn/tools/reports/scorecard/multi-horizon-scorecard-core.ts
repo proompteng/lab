@@ -384,6 +384,7 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
     ...new Set([
       ...input.fillSlippage.map((row) => row.sessionDate),
       ...input.orderChurn.map((row) => row.sessionDate),
+      ...(input.postedFees ?? []).map((row) => row.sessionDate),
     ]),
   ].sort()
   const allowSingleSessionFallback = observedDates.length <= 1
@@ -440,17 +441,38 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
         allowSingleSessionFallback,
       ),
     }))
+  const baseSummary = aggregateExecutionQualityGroup(
+    input.fillSlippage,
+    input.orderChurn,
+    input.windowFilledIntents?.overall ?? null,
+    allowSingleSessionFallback,
+  )
+  let postedFeeDebitMicros: string | null = null
+  let pendingPostedFeeCount: number | null = null
+  let totalFeeMicros: string | null = null
+  let avgTotalFeeBps: number | null = null
+  if (input.postedFees !== undefined) {
+    const postedFeeDebit = input.postedFees.reduce((sum, row) => sum + BigInt(row.postedFeeDebitMicros), 0n)
+    const pendingCount = input.postedFees.reduce((sum, row) => sum + row.pendingFeeCount, 0)
+    const totalFee = BigInt(baseSummary.totalFillFeeMicros) + postedFeeDebit
+    const totalNotional = BigInt(baseSummary.totalNotionalMicros)
+    postedFeeDebitMicros = postedFeeDebit.toString()
+    pendingPostedFeeCount = pendingCount
+    totalFeeMicros = totalFee.toString()
+    avgTotalFeeBps = totalNotional > 0n ? (10_000 * Number(totalFee)) / Number(totalNotional) : null
+  }
   return {
     windowSessions: input.windowSessions,
     observedSessions: observedDates.length,
     firstSession: observedDates.at(0) ?? null,
     lastSession: observedDates.at(-1) ?? null,
-    summary: aggregateExecutionQualityGroup(
-      input.fillSlippage,
-      input.orderChurn,
-      input.windowFilledIntents?.overall ?? null,
-      allowSingleSessionFallback,
-    ),
+    summary: {
+      ...baseSummary,
+      postedFeeDebitMicros,
+      pendingPostedFeeCount,
+      totalFeeMicros,
+      avgTotalFeeBps,
+    },
     byStrategySymbol,
   }
 }
@@ -936,7 +958,11 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     executionQuality === null
       ? []
       : [
-          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, avg fee ${bp(executionQuality.summary.avgFillFeeBps)} bp, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
+          `- Execution quality (${executionQuality.observedSessions}/${executionQuality.windowSessions} sessions): ${executionQuality.summary.fillCount} fills, notional ${dollars(executionQuality.summary.totalNotionalMicros)}, avg limit improvement ${bp(executionQuality.summary.avgLimitPriceImprovementBps)} bp, avg ref slippage ${bp(executionQuality.summary.avgReferenceSlippageBps)} bp, ${
+            executionQuality.summary.totalFeeMicros !== null
+              ? `avg fee ${bp(executionQuality.summary.avgTotalFeeBps)} bp (direct ${dollars(executionQuality.summary.totalFillFeeMicros)}, posted ${dollars(executionQuality.summary.postedFeeDebitMicros)}${(executionQuality.summary.pendingPostedFeeCount ?? 0) > 0 ? `, ${executionQuality.summary.pendingPostedFeeCount} pending` : ''})`
+              : `avg direct fill fee ${bp(executionQuality.summary.avgFillFeeBps)} bp (posted fees unread)`
+          }, cancel ratio ${pct(executionQuality.summary.cancelRatio)}, orders/filled intent ${ratio(executionQuality.summary.ordersPerFilledIntent)}.`,
         ]
   const xenonDiagLines =
     'xenonDiagnostics' in scorecard && scorecard.xenonDiagnostics !== undefined
