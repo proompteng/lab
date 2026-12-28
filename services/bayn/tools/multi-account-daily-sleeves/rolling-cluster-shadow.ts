@@ -2,7 +2,10 @@ import { OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from '@/src/jev/portfolio-risk-allocator'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { before, type AuditSession } from '@/tools/reports/live-profitability/evidence'
-import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import {
+  tradedNotionalMicros,
+  type ClosedEpisode,
+} from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { rollingXenonProgram } from '@/tools/reports/scorecard/jev-cohort'
 import { paperSettlementFailure, type PaperAudit } from './settled-paper'
 
@@ -22,7 +25,7 @@ interface Input {
   readonly overnightCash: { readonly cashMicros: string } | null
 }
 
-// Hold the recorded path fixed after selection. A repeat cannot free budget, promote a runner-up
+// Hold the recorded path fixed after selection. An omitted intent cannot free budget, promote a runner-up
 // or reprice a later fill. Only its closed episode and directly linked fees leave the ledger.
 export const measureRollingClusterShadow = ({
   strategyProtocol,
@@ -121,6 +124,7 @@ export const measureRollingClusterShadow = ({
 
   let pairedDelta = 0n
   let firstOnlyDelta = 0n
+  let withoutRollingDelta = 0n
   const last = new Map<PortfolioRiskCluster, string>()
   const intents = []
   for (const { entry, createdAt, cluster } of selected.sort((a, b) =>
@@ -178,6 +182,7 @@ export const measureRollingClusterShadow = ({
     const directFees = fills.reduce((n, f) => n + BigInt(f.feeMicros), 0n)
     const skipped = previous !== undefined
     const avoided = directFees - gross
+    withoutRollingDelta += avoided
     if (skipped) pairedDelta += avoided
     if (intents.length > 0) firstOnlyDelta += avoided
     intents.push({
@@ -188,6 +193,7 @@ export const measureRollingClusterShadow = ({
       outcome,
       skipped,
       filledQuantityAtoms: entry.filledQuantityAtoms,
+      entryNotionalMicros: tradedNotionalMicros(episode?.entered ?? []).toString(),
       realizedMicros: gross.toString(),
       directFeesMicros: directFees.toString(),
     })
@@ -202,6 +208,7 @@ export const measureRollingClusterShadow = ({
   return {
     ...identity,
     ...measured(pairedDelta),
+    withoutRolling: measured(withoutRollingDelta),
     firstIntentOnly:
       first !== undefined && second !== undefined && !before(first.createdAt, second.createdAt)
         ? unpriced('AMBIGUOUS_INTENT_ORDER')

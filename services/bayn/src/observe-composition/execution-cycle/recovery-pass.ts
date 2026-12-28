@@ -309,6 +309,7 @@ export const runRecoveryFirstCyclePass = (
     readonly cycle?: AutonomousCycle | undefined
     readonly cycles?: readonly AutonomousCycle[]
   },
+  observeTimedWait?: (wait: RecoveryFirstWaitingCycleResult) => void,
 ): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
     const initialCycles =
@@ -325,6 +326,11 @@ export const runRecoveryFirstCyclePass = (
     const concurrentRecovery = supportsConcurrentDisjointPositions(input.strategy) && boundCycles.length > 1
     let scheduler = startMultiCycleScheduler()
     const waitingById = new Map<string, RecoveryFirstWaitingCycleResult>()
+    // A selected wait can borrow another cycle's wake. Record each deadline using its own broker evidence.
+    const trackWait = (wait: RecoveryFirstWaitingCycleResult) => {
+      if (wait.maximumHoldDueAt !== undefined || wait.waitReason === 'BROKER_OBSERVATION_PENDING')
+        observeTimedWait?.(wait)
+    }
 
     for (const [index, boundCycle] of boundCycles.entries()) {
       const resultId = `bound:${index}:${boundCycle.identity.cycleId}`
@@ -346,6 +352,7 @@ export const runRecoveryFirstCyclePass = (
           return boundResult
         }
         if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {
+          trackWait(boundResult)
           waitingById.set(resultId, boundResult)
           scheduler = stepMultiCycleScheduler(scheduler, {
             type: 'BOUND_WAITING',
@@ -358,6 +365,7 @@ export const runRecoveryFirstCyclePass = (
         scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
         return boundResult
       }
+      trackWait(boundResult)
       waitingById.set(resultId, boundResult)
       const holdWakeAt = maximumHoldWakeAt(boundResult)
       scheduler = stepMultiCycleScheduler(scheduler, {
@@ -452,6 +460,7 @@ export const runRecoveryFirstCyclePass = (
           return earliestHeld
         }
         if (result.outcome === 'RECOVERED' && result.action === 'WAITING') {
+          trackWait(result)
           return mergeEarliestHeldTiming(result, earliestHeld)
         }
         return result

@@ -52,8 +52,11 @@ if [[ "$session_group" == all || "$session_group" == late ]]; then
   scenario late 300 210
 fi
 if [[ "$session_group" == all || "$session_group" == short ]]; then
-  scenario first 0 30
-  scenario open 1 30
-  scenario veto 1 30
-  scenario missing 1 30
+  # A cold Flink source can take 30 seconds to acquire its Kafka partitions.
+  # Start earlier without moving the final bar or the 2.2-second decision cut.
+  warmup=45
+  scenario first 0 "$warmup"
+  scenario open 1 "$warmup"
+  scenario veto 1 "$warmup"
+  scenario missing 1 "$warmup"
 fi

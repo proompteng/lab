@@ -51,6 +51,11 @@ type codexUnsentRequestError struct{ error }
 
 func (err *codexUnsentRequestError) Unwrap() error { return err.error }
 
+type codexPendingRequest struct {
+	method string
+	reply  chan codexPendingResult
+}
+
 type codexPendingResult struct {
 	result        json.RawMessage
 	err           json.RawMessage
@@ -127,7 +132,7 @@ type codexSupervisor struct {
 	activeTurns     map[string]string
 	workChangedAt   time.Time
 	workUnknown     bool
-	pending         map[string]chan codexPendingResult
+	pending         map[string]codexPendingRequest
 	approvals       map[string]codexApproval
 	activeLoginID   string
 	activeLogin     json.RawMessage
@@ -154,7 +159,7 @@ func newCodexSupervisor(binary, cwd string) *codexSupervisor {
 		workRequests:    make(map[string]struct{}),
 		activeTurns:     make(map[string]string),
 		workChangedAt:   time.Now(),
-		pending:         make(map[string]chan codexPendingResult),
+		pending:         make(map[string]codexPendingRequest),
 		approvals:       make(map[string]codexApproval),
 		subscriptions:   make(map[uint64]codexSubscription),
 		shutdown:        make(chan struct{}),
@@ -331,7 +336,7 @@ func (supervisor *codexSupervisor) close() {
 	supervisor.generation.failure = errors.New("Codex app-server is shutting down")
 	closeSignal(supervisor.generation.ready)
 	pending := supervisor.pending
-	supervisor.pending = make(map[string]chan codexPendingResult)
+	supervisor.pending = make(map[string]codexPendingRequest)
 	for id, subscription := range supervisor.subscriptions {
 		delete(supervisor.subscriptions, id)
 		close(subscription.channel)
@@ -339,8 +344,8 @@ func (supervisor *codexSupervisor) close() {
 	supervisor.approvals = make(map[string]codexApproval)
 	supervisor.mu.Unlock()
 	shutdownError := errors.New("Codex app-server is shutting down")
-	for _, response := range pending {
-		response <- codexPendingResult{localErr: shutdownError}
+	for _, request := range pending {
+		request.reply <- codexPendingResult{localErr: shutdownError}
 	}
 	if command != nil && command.Process != nil {
 		killProcessGroup(command)
@@ -517,6 +522,9 @@ func (supervisor *codexSupervisor) request(
 	waitReady bool,
 	generation *codexProcessGeneration,
 ) (codexCallResult, error) {
+	if method == "thread/items/list" {
+		return supervisor.requestHistoryPage(ctx, params, waitReady, generation)
+	}
 	return supervisor.requestWithLateReply(ctx, method, params, waitReady, generation, nil)
 }
 
@@ -557,7 +565,7 @@ func (supervisor *codexSupervisor) requestWithLateReply(
 		supervisor.workRequests[key] = struct{}{}
 		supervisor.workChangedAt = time.Now()
 	}
-	supervisor.pending[key] = response
+	supervisor.pending[key] = codexPendingRequest{method: method, reply: response}
 	stdin := supervisor.stdin
 	supervisor.mu.Unlock()
 	if stdin == nil {
@@ -654,8 +662,10 @@ func (supervisor *codexSupervisor) readMessagesWithLimit(
 	for {
 		line, size, oversized, readErr := readBoundedCodexLine(buffered, lineLimit)
 		if oversized {
-			supervisor.markWorkUnknown(generation)
-			supervisor.publish("tengri/eventOmitted", "", codexOversizedProtocolMessage(size))
+			if !supervisor.rejectLargeHistoryPage(generation, line) {
+				supervisor.markWorkUnknown(generation)
+				supervisor.publish("tengri/eventOmitted", "", codexOversizedProtocolMessage(size))
+			}
 		} else if len(bytes.TrimSpace(line)) > 0 {
 			var message codexRPCMessage
 			if json.Unmarshal(line, &message) == nil {
@@ -687,7 +697,8 @@ func readBoundedCodexLine(reader *bufio.Reader, limit int) ([]byte, int, bool, e
 		size += len(fragment)
 		if !oversized {
 			if len(line)+len(fragment) > limit {
-				line = nil
+				// Keep only the bounded prefix to identify a solicited reply.
+				line = append(line, fragment[:limit-len(line)]...)
 				oversized = true
 			} else {
 				line = append(line, fragment...)
@@ -724,8 +735,8 @@ func (supervisor *codexSupervisor) resolveResponse(message codexRPCMessage) {
 	delete(supervisor.pending, key)
 	eventSequence := supervisor.sequence
 	supervisor.mu.Unlock()
-	if pending != nil {
-		pending <- codexPendingResult{result: message.Result, err: message.Error, eventSequence: eventSequence}
+	if pending.reply != nil {
+		pending.reply <- codexPendingResult{result: message.Result, err: message.Error, eventSequence: eventSequence}
 	}
 }
 
@@ -1575,7 +1586,7 @@ func (supervisor *codexSupervisor) failProcess(err error) {
 	closeSignal(supervisor.generation.ready)
 	supervisor.generation = newCodexProcessGeneration()
 	pending := supervisor.pending
-	supervisor.pending = make(map[string]chan codexPendingResult)
+	supervisor.pending = make(map[string]codexPendingRequest)
 	supervisor.approvals = make(map[string]codexApproval)
 	supervisor.workRequests = make(map[string]struct{})
 	supervisor.activeTurns = make(map[string]string)
@@ -1585,8 +1596,8 @@ func (supervisor *codexSupervisor) failProcess(err error) {
 	supervisor.loginOperation = nil
 	supervisor.loginCompleted = nil
 	supervisor.mu.Unlock()
-	for _, channel := range pending {
-		channel <- codexPendingResult{localErr: err}
+	for _, request := range pending {
+		request.reply <- codexPendingResult{localErr: err}
 	}
 }
 

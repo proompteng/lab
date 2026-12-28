@@ -74,7 +74,7 @@ export const CodexEventCard = memo(function CodexEventCard({
     return (
       <article aria-label="Generated image" className="min-w-0 text-copy-14 text-zinc-300">
         {imageGeneration.status === 'completed' ? (
-          <WorkspaceImage src={imageGeneration.path} alt="Generated image" />
+          <WorkspaceImage src={imageGeneration.path} imageItem={imageGeneration.imageItem} alt="Generated image" />
         ) : imageGeneration.status === 'generating' ? (
           <span role="status" className="inline-flex items-center gap-2 py-3">
             <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
