@@ -640,14 +640,7 @@ const insertRiskDecision = (sql: PgClient.PgClient, decision: RiskDecision) =>
       ${decision.expiresAt}
     )
     ON CONFLICT DO NOTHING
-    RETURNING
-      decision_id,
-      input_hash,
-      policy_hash AS decision_policy_hash,
-      outcome,
-      reason_codes,
-      to_char(decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS decided_at,
-      to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
+    RETURNING decision_id
   `,
     ),
     Effect.mapError((cause) => classifyIntentCause('commit', cause)),
@@ -670,31 +663,7 @@ const transitionIntent = (sql: PgClient.PgClient, intent: Intent, decision: Risk
         ELSE ${decision.decidedAt}::timestamptz
       END
     WHERE intent_id = ${intent.intentId} AND state = ${intent.state}
-    RETURNING
-      schema_version,
-      intent_id,
-      risk_decision_id,
-      authority_generation_hash,
-      strategy_name,
-      cycle_id,
-      decision_hash,
-      policy_hash,
-      account_id,
-      client_order_id,
-      symbol,
-      side,
-      order_type,
-      time_in_force,
-      quantity_atoms::text,
-      notional_limit_micros::text,
-      limit_price_micros::text,
-      protection,
-      replan_generation_hash,
-      state,
-      terminal_outcome,
-      state_version::integer,
-      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
-      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at
+    RETURNING intent_id
   `.pipe(
     Effect.mapError((cause) => {
       const expired = expiredRiskClockRejection(cause, {
@@ -775,26 +744,18 @@ const persistDecision = (
 ): Effect.Effect<IntentReceipt, IntentStoreError> =>
   Effect.gen(function* () {
     const decisionRows = yield* insertRiskDecision(sql, prepared.decision)
-    yield* Effect.fromResult(
-      decideRiskCommit(
-        decisionRows.map((row) => ({ decision_id: (row as Record<string, unknown>)['decision_id'] })),
-        prepared.decision.decisionId,
-      ),
-    ).pipe(Effect.mapError(writeDispositionError))
+    yield* Effect.fromResult(decideRiskCommit(decisionRows, prepared.decision.decisionId)).pipe(
+      Effect.mapError(writeDispositionError),
+    )
     const transitionRows = yield* transitionIntent(sql, prepared.intent, prepared.decision)
-    yield* Effect.fromResult(
-      decideIntentTransition(
-        transitionRows.map((row) => ({ intent_id: (row as Record<string, unknown>)['intent_id'] })),
-        prepared.intent.intentId,
-      ),
-    ).pipe(Effect.mapError(writeDispositionError))
-    const [combined] = yield* decodeStoredEffect('commit', [
-      { ...(transitionRows[0] as Record<string, unknown>), ...(decisionRows[0] as Record<string, unknown>) },
-    ])
-    if (combined === undefined) {
+    yield* Effect.fromResult(decideIntentTransition(transitionRows, prepared.intent.intentId)).pipe(
+      Effect.mapError(writeDispositionError),
+    )
+    const stored = yield* readById(sql, 'commit', prepared.intent.intentId)
+    if (Option.isNone(stored)) {
       return yield* storeError('invariant', 'commit', 'committed intent cannot be read back')
     }
-    const verified = yield* Effect.fromResult(classifyExistingCommit([combined], prepared)).pipe(
+    const verified = yield* Effect.fromResult(classifyExistingCommit([stored.value], prepared)).pipe(
       Effect.mapError(existingCommitError),
     )
     if (verified._tag !== 'ExactReplay') {

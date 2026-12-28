@@ -414,14 +414,14 @@ describeJevBatchPostgres((postgres) => {
             s.includes("LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'"),
           ),
         ).toEqual([])
-        // Receipts and resolutions commit in a single CTE round-trip.
-        expect(statements.filter((s) => s.includes('WITH inserted_receipts AS'))).toHaveLength(1)
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_receipts'))).toHaveLength(1)
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_resolutions'))).toHaveLength(1)
         expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
       }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
 
-  test('tuple-version guard fails closed when jev_batch_plans or observation rows are shadowed or tampered', async () => {
+  test('warm reads reject changed plan and observation payloads', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -435,9 +435,7 @@ describeJevBatchPostgres((postgres) => {
         if (claimed === null) throw new Error('Expected durable claim')
         const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource)
         expect(evaluated.result).not.toBeNull()
-        // Warm read succeeds via tuple-version guard.
         expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
-        // Mutating public.jev_batch_plans payload breaks both tuple-version and SHA-256 guards.
         const [origPlan] = yield* sql<{ payload: unknown }>`
           SELECT payload FROM jev_batch_plans WHERE batch_id = ${plan.batchId}`
         yield* sql`ALTER TABLE jev_batch_plans DISABLE TRIGGER jev_batch_plans_immutable`
@@ -450,7 +448,6 @@ describeJevBatchPostgres((postgres) => {
         yield* sql`ALTER TABLE jev_batch_plans ENABLE TRIGGER jev_batch_plans_immutable`
         // Restoring original payload recovers cleanly on the next read.
         expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
-        // Mutating public.intraday_candidate_observations payload breaks the observation tuple-version guard.
         const [origObs] = yield* sql<{ payload: unknown }>`
           SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`
         yield* sql`ALTER TABLE intraday_candidate_observations DISABLE TRIGGER intraday_candidate_observations_immutable`
@@ -465,7 +462,7 @@ describeJevBatchPostgres((postgres) => {
     )
   })
 
-  test('plan seal fails closed when jev_batch_plans.payload changes between claim and complete', async () => {
+  test('a plan changed between claim and completion cannot commit', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient

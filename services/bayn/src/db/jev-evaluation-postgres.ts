@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Effect, Layer, Option, Schema } from 'effect'
+import { Array as Arr, Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
 import { canonicalJsonEqualV1 } from '../hash'
@@ -19,61 +19,52 @@ const persistError = (cause: unknown) =>
     cause,
   })
 
-const hasAllRequestIds = (rows: unknown, expectedIds: readonly string[]): boolean => {
+export const hasAllInsertedRequestIds = (rows: unknown, expectedRequestIds: readonly string[]): boolean => {
   const decoded = Schema.decodeUnknownResult(InsertedRequestIds, strictParseOptions)(rows)
-  if (decoded._tag === 'Failure' || decoded.success.length !== expectedIds.length) return false
-  const inserted = new Set(decoded.success.map((row) => row.request_id))
-  return inserted.size === expectedIds.length && expectedIds.every((id) => inserted.has(id))
+  if (Result.isFailure(decoded) || decoded.success.length !== expectedRequestIds.length) return false
+  const insertedIds = new Set(decoded.success.map((row) => row.request_id))
+  return insertedIds.size === expectedRequestIds.length && expectedRequestIds.every((id) => insertedIds.has(id))
 }
 
+// RETURNING reflects BEFORE INSERT triggers. Count only exact rows as fresh.
+// A conflict or omitted row needs a new statement snapshot under READ COMMITTED.
 export const insertJevEvaluationReceipts = (
   sql: PgClient.PgClient,
   entries: Arr.NonEmptyReadonlyArray<JevEvaluationRecord>,
 ) =>
-  sql`INSERT INTO jev_evaluation_receipts ${sql.insert(
-    Arr.map(entries, ({ request, receipt }) => ({
-      request_id: request.requestId,
-      receipt_hash: receipt.receiptHash,
-      payload: sql.json(receipt),
-    })),
-  )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id`
+  sql`WITH submitted AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      entries.map(({ request, receipt }) => ({
+        request_id: request.requestId,
+        receipt_hash: receipt.receiptHash,
+        payload: receipt,
+      })),
+    )}::jsonb) AS expected(request_id text, receipt_hash text, payload jsonb)
+  ), inserted AS (
+    INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+    SELECT request_id, receipt_hash, payload FROM submitted
+    ON CONFLICT (request_id) DO NOTHING RETURNING request_id, receipt_hash, payload
+  )
+  SELECT request_id FROM inserted JOIN submitted USING (request_id, receipt_hash, payload)`
 
 export const insertJevEvaluationResolutions = (
   sql: PgClient.PgClient,
   resolutions: Arr.NonEmptyReadonlyArray<JevResolution>,
 ) =>
-  sql`INSERT INTO jev_evaluation_resolutions ${sql.insert(
-    Arr.map(resolutions, (resolution) => ({
-      request_id: resolution.requestId,
-      resolution_hash: resolution.resolutionHash,
-      payload: sql.json(resolution),
-    })),
-  )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id`
-
-export const insertJevEvaluationReceiptsAndResolutions = (
-  sql: PgClient.PgClient,
-  entries: Arr.NonEmptyReadonlyArray<JevEvaluationRecord & { readonly resolution: JevResolution }>,
-) =>
-  sql`WITH inserted_receipts AS (
-    INSERT INTO jev_evaluation_receipts ${sql.insert(
-      Arr.map(entries, ({ request, receipt }) => ({
-        request_id: request.requestId,
-        receipt_hash: receipt.receiptHash,
-        payload: sql.json(receipt),
-      })),
-    )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id
-  ), inserted_resolutions AS (
-    INSERT INTO jev_evaluation_resolutions ${sql.insert(
-      Arr.map(entries, ({ resolution }) => ({
+  sql`WITH submitted AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      resolutions.map((resolution) => ({
         request_id: resolution.requestId,
         resolution_hash: resolution.resolutionHash,
-        payload: sql.json(resolution),
+        payload: resolution,
       })),
-    )} ON CONFLICT (request_id) DO NOTHING RETURNING request_id
+    )}::jsonb) AS expected(request_id text, resolution_hash text, payload jsonb)
+  ), inserted AS (
+    INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+    SELECT request_id, resolution_hash, payload FROM submitted
+    ON CONFLICT (request_id) DO NOTHING RETURNING request_id, resolution_hash, payload
   )
-  SELECT
-    COALESCE((SELECT array_agg(request_id) FROM inserted_receipts), ARRAY[]::text[]) AS inserted_receipts,
-    COALESCE((SELECT array_agg(request_id) FROM inserted_resolutions), ARRAY[]::text[]) AS inserted_resolutions`
+  SELECT request_id FROM inserted JOIN submitted USING (request_id, resolution_hash, payload)`
 
 /** Writes in the caller's transaction so final receipts and their batch share one commit. */
 export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: readonly JevEvaluationRecord[]) =>
@@ -123,7 +114,7 @@ export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: read
     }
     const { evidence } = yield* readJevEvaluationEvidence(sql, ids)
     const insertedReceipts = yield* insertJevEvaluationReceipts(sql, entries)
-    if (!hasAllRequestIds(insertedReceipts, ids)) {
+    if (!hasAllInsertedRequestIds(insertedReceipts, ids)) {
       yield* Schema.decodeUnknownEffect(
         Matches,
         strictParseOptions,

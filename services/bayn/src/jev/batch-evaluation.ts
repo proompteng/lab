@@ -42,20 +42,14 @@ export const retainedJevBatchPreparation = (evidence: JevBatchEvidence) => batch
 const ClaimedJevSourceTypeId: unique symbol = Symbol('ClaimedJevSource')
 export type ClaimedJevSource = { readonly [ClaimedJevSourceTypeId]: true }
 
-const claimedSourceSlot = createInternalSlot<{
-  readonly plan: JevBatchPlan
-  readonly seal: string
-  readonly planSeal?: string
-}>('bayn.jev.claimedSource')
+const claimedSourceSlot = createInternalSlot<{ readonly plan: JevBatchPlan; readonly seal: string }>(
+  'bayn.jev.claimedSource',
+)
 const verifiedCompletionSlot = createInternalSlot<JevBatchPlan>('bayn.jev.verifiedCompletion')
 
-export const makeClaimedJevSource = (plan: JevBatchPlan, seal: string, planSeal?: string): ClaimedJevSource => {
+export const makeClaimedJevSource = (plan: JevBatchPlan, seal: string): ClaimedJevSource => {
   const source: ClaimedJevSource = { [ClaimedJevSourceTypeId]: true }
-  claimedSourceSlot.attach(source, {
-    plan: freezeEvidence(plan),
-    seal,
-    ...(planSeal === undefined ? {} : { planSeal }),
-  })
+  claimedSourceSlot.attach(source, { plan: freezeEvidence(plan), seal })
   return Object.freeze(source)
 }
 

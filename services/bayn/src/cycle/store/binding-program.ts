@@ -8,7 +8,6 @@ import type { CycleDecisionDocument } from '../../shadow-decision-contract'
 import { CycleState } from '../model'
 import { decideDecisionBinding, type DecisionBindingDecision } from './decisions'
 import {
-  exactlyOneCycle,
   failCycleStore,
   liftCycleDecision,
   runCycleStore,
@@ -20,7 +19,7 @@ import {
 } from './model'
 import type { CycleMutationPrimitives } from './mutations'
 import { getCombinedDecisionPersister, type CycleQueries } from './queries'
-import { decodeDecisionInput, decodeDecisionInputDigestRows, decodeStoredCycles } from './rows'
+import { decodeDecisionInput, decodeDecisionInputDigestRows } from './rows'
 
 export interface CycleBindingPrograms {
   readonly bindDecision: CycleStoreShape['bindDecision']
@@ -31,115 +30,77 @@ export const makeCycleBindingPrograms = (
   queries: CycleQueries,
   mutations: CycleMutationPrimitives,
 ): CycleBindingPrograms => {
-  const persistIntradaySnapshotReferences = (
-    table: 'streaming_snapshot_references' | 'simulated_snapshot_references',
-    references: readonly (StreamingVerifiedSnapshotReference | SimulatedSnapshotReference)[],
+  const persistIntradaySnapshotReference = (
+    reference: StreamingVerifiedSnapshotReference | SimulatedSnapshotReference,
   ): Effect.Effect<void, CycleStoreInternalError> =>
     Effect.gen(function* () {
-      if (references.length === 0) return
-      const payload = references.map((reference) => ({
-        snapshot_id: reference.manifest.snapshotId,
-        schema_version: reference.schemaVersion,
-        content_hash: reference.manifest.contentHash,
-        observed_at: reference.manifest.observedAt,
-        manifest: reference.manifest,
-      }))
-      const matchRows = yield* sql<{ snapshot_id: string; inserted: boolean; matches: boolean }>`
+      const manifest = reference.manifest
+      const table =
+        reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
+          ? 'simulated_snapshot_references'
+          : 'streaming_snapshot_references'
+      const [match] = yield* sql<{ inserted: boolean; matches: boolean }>`
         WITH candidate AS MATERIALIZED (
-          SELECT snapshot_id, schema_version, content_hash, observed_at, manifest
-          FROM jsonb_to_recordset(${sql.json(payload)}::jsonb) AS candidate(
-            snapshot_id text,
-            schema_version text,
-            content_hash text,
-            observed_at text,
-            manifest jsonb
-          )
+          SELECT ${sql.json(manifest)}::jsonb AS manifest
         ), inserted AS (
           INSERT INTO ${sql(table)} (
             snapshot_id, schema_version, content_hash, observed_at, manifest
           )
           SELECT
-            candidate.snapshot_id, candidate.schema_version, candidate.content_hash,
-            candidate.observed_at::timestamptz, candidate.manifest
+            ${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
+            ${manifest.observedAt}::timestamptz, candidate.manifest
           FROM candidate
           ON CONFLICT (snapshot_id) DO NOTHING
           RETURNING snapshot_id
         )
         SELECT
-          candidate.snapshot_id,
-          EXISTS (SELECT 1 FROM inserted WHERE inserted.snapshot_id = candidate.snapshot_id) AS inserted,
+          EXISTS (SELECT 1 FROM inserted WHERE snapshot_id = ${manifest.snapshotId}) AS inserted,
           EXISTS (
             SELECT 1
             FROM ${sql(table)} AS reference
-            WHERE reference.snapshot_id = candidate.snapshot_id
-              AND reference.schema_version = candidate.schema_version
-              AND reference.content_hash = candidate.content_hash
-              AND reference.observed_at = candidate.observed_at::timestamptz
-              AND reference.manifest = candidate.manifest
-          ) AS matches
-        FROM candidate
-      `
-      const unmatched = matchRows.filter((row) => row.inserted !== true && row.matches !== true)
-      if (matchRows.length === payload.length && unmatched.length === 0) return
-      const unmatchedIds = new Set(unmatched.map((row) => row.snapshot_id))
-      const recheckRefs =
-        matchRows.length !== payload.length
-          ? references
-          : references.filter((ref) => unmatchedIds.has(ref.manifest.snapshotId))
-      for (const reference of recheckRefs) {
-        const manifest = reference.manifest
-        // Under READ COMMITTED, ON CONFLICT DO NOTHING can wait for a concurrent insert to commit
-        // and return no row while the sibling SELECT still sees the pre-commit statement snapshot.
-        // Re-check with a fresh statement snapshot before rejecting as divergent.
-        const [recheck] = yield* sql<{ matches: boolean }>`
-          SELECT EXISTS (
-            SELECT 1
-            FROM ${sql(table)} AS reference
+            CROSS JOIN candidate
             WHERE reference.snapshot_id = ${manifest.snapshotId}
               AND reference.schema_version = ${reference.schemaVersion}
               AND reference.content_hash = ${manifest.contentHash}
               AND reference.observed_at = ${manifest.observedAt}::timestamptz
-              AND reference.manifest = ${sql.json(manifest)}::jsonb
+              AND reference.manifest = candidate.manifest
           ) AS matches
-        `
-        if (recheck?.matches !== true) {
-          return yield* failCycleStore(
-            'bind-decision',
-            'conflict',
-            'stored intraday snapshot reference diverged from the verified market manifest',
-          )
-        }
+      `
+      if (match?.inserted === true || match?.matches === true) return
+      // Under READ COMMITTED, ON CONFLICT DO NOTHING can wait for a concurrent insert to commit
+      // and return no row while the sibling SELECT still sees the pre-commit statement snapshot.
+      // Re-check with a fresh statement snapshot before rejecting as divergent.
+      const [recheck] = yield* sql<{ matches: boolean }>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM ${sql(table)} AS reference
+          WHERE reference.snapshot_id = ${manifest.snapshotId}
+            AND reference.schema_version = ${reference.schemaVersion}
+            AND reference.content_hash = ${manifest.contentHash}
+            AND reference.observed_at = ${manifest.observedAt}::timestamptz
+            AND reference.manifest = ${sql.json(manifest)}::jsonb
+        ) AS matches
+      `
+      if (recheck?.matches !== true) {
+        return yield* failCycleStore(
+          'bind-decision',
+          'conflict',
+          'stored intraday snapshot reference diverged from the verified market manifest',
+        )
       }
     })
 
   const persistDecisionEvidence = (
     evidence: CycleDecisionBindingEvidence | undefined,
   ): Effect.Effect<void, CycleStoreInternalError> =>
-    Effect.gen(function* () {
-      const streaming = evidence?.streamingSnapshotReferences ?? []
-      const simulated = evidence?.simulatedSnapshotReferences ?? []
-      if (streaming.length > 0) {
-        const deduped = [...new Map(streaming.map((ref) => [ref.manifest.snapshotId, ref])).values()]
-        if (deduped.length === streaming.length) {
-          yield* persistIntradaySnapshotReferences('streaming_snapshot_references', streaming)
-        } else {
-          // If the same snapshotId appears twice in one batch, verify both independently so divergent duplicates still reject.
-          yield* persistIntradaySnapshotReferences('streaming_snapshot_references', deduped)
-          const extras = streaming.filter((ref) => deduped.indexOf(ref) === -1)
-          if (extras.length > 0) yield* persistIntradaySnapshotReferences('streaming_snapshot_references', extras)
-        }
-      }
-      if (simulated.length > 0) {
-        const deduped = [...new Map(simulated.map((ref) => [ref.manifest.snapshotId, ref])).values()]
-        if (deduped.length === simulated.length) {
-          yield* persistIntradaySnapshotReferences('simulated_snapshot_references', simulated)
-        } else {
-          yield* persistIntradaySnapshotReferences('simulated_snapshot_references', deduped)
-          const extras = simulated.filter((ref) => deduped.indexOf(ref) === -1)
-          if (extras.length > 0) yield* persistIntradaySnapshotReferences('simulated_snapshot_references', extras)
-        }
-      }
-    })
+    Effect.forEach(
+      [...(evidence?.streamingSnapshotReferences ?? []), ...(evidence?.simulatedSnapshotReferences ?? [])],
+      persistIntradaySnapshotReference,
+      {
+        concurrency: 1,
+        discard: true,
+      },
+    )
 
   const rejectDecisionEvidence = (
     document: CycleDecisionDocument,
@@ -186,7 +147,7 @@ export const makeCycleBindingPrograms = (
     },
   ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
     Effect.gen(function* () {
-      const updatedRows = yield* sql<Record<string, unknown>>`
+      yield* sql<Record<string, unknown>>`
         UPDATE autonomous_cycles
         SET
           snapshot_id = ${decision.document.bindings.snapshotId},
@@ -204,30 +165,9 @@ export const makeCycleBindingPrograms = (
               AND snapshot_id IS NULL
             )
           )
-        RETURNING
-          cycle_id, schema_version, identity_schema_version, strategy_name,
-          qualification_run_id, strategy_protocol_hash, account_id, entry_attempt_ordinal,
-          signal_session_date::text AS signal_session_date, signal_calendar_version,
-          execution_policy_schema_version, execution_policy_hash,
-          strategy_execution_model_hash, submission_window_ms, submission_cutoff_before_open_ms,
-          submission_cutoff_after_open_ms, warmup_after_open_ms, submission_cutoff_before_close_ms,
-          window_schema_version, execution_calendar_schema_version,
-          execution_calendar_source, execution_calendar_hash,
-          execution_session_date::text AS execution_session_date,
-          signal_close_at, publication_deadline_at, submission_open_at,
-          execution_open_at, execution_close_at, submission_cutoff_at, state, snapshot_id,
-          decision_hash, terminal_reason, state_version, created_at, updated_at, terminal_at
-      `
-      if (updatedRows.length === 0) {
-        return yield* failCycleStore(
-          'bind-decision',
-          'conflict',
-          'cycle changed concurrently before the conditional update',
-        )
-      }
-      const cycle = yield* decodeStoredCycles(updatedRows).pipe(
-        Effect.flatMap((rows) => exactlyOneCycle('bind-decision', rows)),
-      )
+        RETURNING cycle_id
+      `.pipe(Effect.flatMap((rows) => mutations.requireApplied('bind-decision', rows)))
+      const cycle = yield* mutations.readLocked('bind-decision', decision.cycle.identity.cycleId)
       // This is the encoded input digest (or null when fast-path insert skipped PG sha256)
       // and inserted tuple version, not a claim that the transaction committed or a trigger
       // preserved the row. Every read must still match the live tuple/digest and refresh its
