@@ -4051,6 +4051,33 @@ data:
                 of profitable opportunities. Inspect original input, inference, admission and submission
                 deadlines and source revisions. Missing telemetry is unknown, not a successful outcome.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynReleasedStopGap
+            expr: |
+              max by (job, namespace, service) (
+                (bayn_cycle_released_stop_gap_seconds{job="bayn",namespace="bayn",service="bayn"} > 15)
+                and on(job, namespace, service, instance)
+                (bayn_cycle_observation_available{job="bayn",namespace="bayn",service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (up{job="bayn",namespace="bayn",service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} < 90)
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} >= -5)
+              )
+            for: 0s
+            labels:
+              severity: warning
+              team: trading
+              service: bayn
+              notify: email
+            annotations:
+              summary: Bayn waited over 15 seconds for a replacement after a stop cancellation
+              email_title: Bayn stop replacement delay (active or recent)
+              description: |
+                Check residual shares and live orders immediately. In bayn_cycle_released_stop_gap_seconds,
+                awaiting means fills show exposure without confirmed replacement and broker events may be late.
+                Confirmed measures a broker-timed gap ending in the last two minutes. Check both before acting.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynCycleStalled
             expr: |
               max by (job, namespace, service) (
