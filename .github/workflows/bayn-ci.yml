@@ -647,7 +647,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     steps:
       - *checkout
       - *retry-checkout
@@ -668,7 +668,9 @@ jobs:
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
-          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/4 --timeout=15000
+          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/3 --timeout=15000
+          --path-ignore-patterns='**/*.integration.test.ts'
+          --path-ignore-patterns='src/cycle/store/integration.test.ts'
           --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results

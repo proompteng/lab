@@ -351,7 +351,7 @@ test.each(['failure', 'defect', 'interrupt'] as const)(
   },
 )
 
-test.each([
+test.concurrent.each([
   ['broker-transport-node-test-support', 'broker transport node passed'],
   ['broker-transport-coverage-node-test-support', 'broker transport coverage passed'],
 ])(

@@ -1,5 +1,5 @@
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
-import { Result, Schema } from 'effect'
+import { Result } from 'effect'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { BrokerIdentity } from '../broker/identity'
@@ -7,10 +7,9 @@ import { allowsOutcomeEvent } from '../execution/mutations/decisions'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import { canonicalHashV1Result } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
-import { strictParseOptions } from '../schemas'
-import { IntradayAlphaTargetSchema } from '../strategy/intraday-alpha/decision'
+import { verifyIntradayAlphaTargetWithAuthenticatedObservation } from '../strategy/intraday-alpha/decision'
 import { reproduceIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
-import { earliestAlphaObservationWitness } from './alpha-observation-witness'
+import { earliestVerifiedAlphaObservationWitness } from './alpha-observation-witness'
 import { measureControllerLatency, nearestRank95 } from './controller-latency'
 import { controllerBuildMatchesRegistration, sourceFitsRegisteredSession } from './decision-work'
 import { SystemAssessmentError } from './economics'
@@ -138,10 +137,10 @@ export const measureAlphaDecisionLatency = (
         violations.push(`ALPHA_OBSERVATION_SCOPE_OR_CONTENT_MISMATCH:${observationHash}`)
         continue
       }
-      const witness = yield* earliestAlphaObservationWitness(
-        { ...cut, alphaObservations: [retained], durableObservations: alphaWitnesses.get(observationHash) ?? [] },
-        observationHash,
-      )
+      const witness =
+        reproduced.success.contentHash !== observationHash || observation.observedAt > cut.asOf
+          ? null
+          : yield* earliestVerifiedAlphaObservationWitness(cut, retained, alphaWitnesses.get(observationHash) ?? [])
       const endTimes: string[] = []
       if (witness === null) missing.push(`MISSING_DURABLE_ALPHA_OBSERVATION:${observationHash}`)
       else endTimes.push(witness.witnessedAt)
@@ -161,7 +160,11 @@ export const measureAlphaDecisionLatency = (
         return isIntradayAlphaTarget(target) ? [{ pass, target }] : []
       })
       for (const { pass, target } of abstentions) {
-        const decoded = Schema.decodeUnknownResult(IntradayAlphaTargetSchema, strictParseOptions)(target)
+        const decoded = verifyIntradayAlphaTargetWithAuthenticatedObservation(
+          target,
+          observationHash,
+          reproduced.success,
+        )
         if (
           Result.isFailure(decoded) ||
           (yield* canonicalHashV1Result(target.evidence.observation)) !== observationHash ||
@@ -196,7 +199,9 @@ export const measureAlphaDecisionLatency = (
           !isIntradayAlphaTarget(target) ||
           (yield* canonicalHashV1Result(target.policy)) !== binding.strategy.parameterHash ||
           (yield* canonicalHashV1Result(target.evidence.observation)) !== observationHash ||
-          Result.isFailure(Schema.decodeUnknownResult(IntradayAlphaTargetSchema, strictParseOptions)(target)) ||
+          Result.isFailure(
+            verifyIntradayAlphaTargetWithAuthenticatedObservation(target, observationHash, reproduced.success),
+          ) ||
           document.createdAt < target.decidedAt ||
           document.createdAt > cut.asOf
         )
