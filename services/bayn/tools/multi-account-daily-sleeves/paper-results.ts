@@ -10,6 +10,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { tryReadSipShadowParityReport } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 import { measureReentries } from './reentry'
+import { measureRollingClusterShadow } from './rolling-cluster-shadow'
 import { measurePressure } from './pressure'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import {
@@ -248,6 +249,15 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     },
     { concurrency: 2 },
   )
+  const rollingClusterShadow = measureRollingClusterShadow({
+    strategyProtocol: daily.strategyProtocol,
+    session,
+    audit: analyzedSession,
+    episodes,
+    clocks,
+    flatToFlat,
+    overnightCash,
+  })
   const intraday = {
     date,
     asOf,
@@ -273,6 +283,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
     ...(openingObserve === undefined ? {} : { openingObserve }),
     ...(rollingXenonCostShadow === undefined ? {} : { rollingXenonCostShadow }),
+    ...(rollingClusterShadow === undefined ? {} : { rollingClusterShadow }),
     ...(xenonShadowDay === null
       ? {}
       : {
