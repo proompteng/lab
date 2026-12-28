@@ -30,12 +30,20 @@ trap 'exit 143' TERM INT
 postgres_image=postgres:18-alpine
 restate_image='docker.restate.dev/restatedev/restate:1.8.1@sha256:cd5ee1abb1b3f91e813e327a024779280938aaff991ccdc5b241a3a3a4bddce1'
 pull_fixture_image() {
-  local image=$1 attempt remaining deadline=$((SECONDS + 180))
-  if docker image inspect "$image" >/dev/null 2>&1; then return; fi
+  local image=$1 attempt remaining status deadline=$((SECONDS + 180))
+  # A stalled inspect (5s), two 54s pulls with 2s kill grace and 2s/4s backoff
+  # still leave 57s. Give the last pull any time saved on earlier attempts.
+  if timeout --kill-after=2s 3s docker image inspect "$image" >/dev/null 2>&1; then return; fi
   for attempt in 1 2 3; do
-    remaining=$((deadline - SECONDS))
+    remaining=$((deadline - SECONDS - 3)) # 2s kill grace and 1s for SECONDS rounding
     if ((remaining <= 0)); then break; fi
-    if timeout "${remaining}s" docker pull "$image" >/dev/null; then return; fi
+    if ((attempt < 3 && remaining > 54)); then remaining=54; fi
+    if timeout --kill-after=2s "${remaining}s" docker pull "$image" >/dev/null; then
+      return
+    else
+      status=$?
+    fi
+    printf 'Fixture pull %d/3 failed (exit %d, limit %ds): %s\n' "$attempt" "$status" "$remaining" "$image" >&2
     if ((attempt < 3 && SECONDS + attempt * 2 < deadline)); then sleep "$((attempt * 2))"; fi
   done
   printf 'Unable to pull pinned fixture image %s\n' "$image" >&2
@@ -44,7 +52,7 @@ pull_fixture_image() {
 start_restate() {
   local name=$1
   pull_fixture_image "$restate_image"
-  docker run --detach --name "$name" --memory 2g --cpus 2 --pids-limit 512 \
+  docker run --pull=never --detach --name "$name" --memory 2g --cpus 2 --pids-limit 512 \
     --label "bayn-test-fixture=$run_id" \
     --tmpfs /restate-data:rw,size=512m --env RESTATE_BASE_DIR=/restate-data --env DO_NOT_TRACK=1 \
     --publish 127.0.0.1::8080 --publish 127.0.0.1::9070 \
@@ -62,7 +70,7 @@ start_restate() {
 }
 start_postgres() {
   pull_fixture_image "$postgres_image"
-  docker run --detach --name "$postgres_name" --memory 512m --cpus 1 --pids-limit 128 \
+  docker run --pull=never --detach --name "$postgres_name" --memory 512m --cpus 1 --pids-limit 128 \
     --label "bayn-test-fixture=$run_id" \
     --tmpfs /var/lib/postgresql:rw,size=512m \
     --env POSTGRES_USER=bayn --env POSTGRES_PASSWORD=bayn --env POSTGRES_DB=bayn_streaming_test \
