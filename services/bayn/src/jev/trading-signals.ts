@@ -61,7 +61,12 @@ import {
   type PreparedJevBatchPlan,
 } from './batch'
 import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
-import { isOwnedJevObservation, reproduceJevCandidateObservation, type OwnedJevObservation } from './observation'
+import {
+  isOwnedJevObservation,
+  reproduceDecodedJevCandidateObservation,
+  reproduceJevCandidateObservation,
+  type OwnedJevObservation,
+} from './observation'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import {
   hasPostStopCooldownProtocol,
@@ -266,7 +271,7 @@ export const jevEntryQuoteExclusion = (
     return null
   })
 
-const prior1mBarVolumeWholeShares = (volume: number | undefined): string =>
+export const prior1mBarVolumeWholeShares = (volume: number | undefined): string =>
   volume !== undefined && Number.isFinite(volume) && volume > 0 ? BigInt(Math.floor(volume)).toString() : '0'
 
 export const trailing5sTradeBucketForSymbol = (
@@ -1372,6 +1377,21 @@ export const prepareJevTradingSignalBatch = (
     }
     preparedBatchFlag.mark(batch)
     return Object.freeze(batch)
+  })
+
+export const reproduceDecodedJevTradingSignalBatchEvidence = (
+  inputObservation: Parameters<typeof reproduceDecodedJevCandidateObservation>[0],
+  plan: JevBatchPlan,
+) =>
+  Result.gen(function* () {
+    const { batchId, ...material } = plan
+    if ((yield* canonicalHashV1Result(material)) !== batchId)
+      return yield* unavailable('Stored Jev batch identity differs')
+    const observation = yield* reproduceDecodedJevCandidateObservation(inputObservation)
+    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
+    if (preparedPlan.plan.batchId !== batchId)
+      return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
+    return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>

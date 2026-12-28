@@ -16,7 +16,7 @@ import remarkGfm from 'remark-gfm'
 import { ArrowUp, FileText, Folder, Pin, PinOff, RotateCw, X } from 'lucide-react'
 import type { TengriFileEntry, TengriFileList } from '@/lib/tengri/types'
 import { remarkWorkspaceImageBudget } from './markdown-image-budget'
-import { isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
+import { type CodexImageItem, isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH, finderCanPreviewText } from './finder-model'
 import {
@@ -619,11 +619,13 @@ export function WorkspaceFileLink({
 export function WorkspaceImage({
   src,
   alt,
+  imageItem,
   basePath,
   onZoom,
 }: {
   src?: string
   alt?: string
+  imageItem?: CodexImageItem
   basePath?: string
   onZoom?: (trigger: HTMLButtonElement) => void
 }) {
@@ -636,6 +638,10 @@ export function WorkspaceImage({
   if (!agentId || !path || (!generated && !isWorkspaceImagePath(path)))
     return <span>[Image{alt ? `: ${alt}` : ''}]</span>
   const query = new URLSearchParams({ agentId, path })
+  if (generated && imageItem) {
+    query.set('turnId', imageItem.turnId)
+    query.set('itemId', imageItem.itemId)
+  }
   if (attempt) query.set('attempt', String(attempt))
   const url = `/api/tengri/${generated ? 'generated-images' : 'attachments'}?${query}`
   if (failedSource === url)

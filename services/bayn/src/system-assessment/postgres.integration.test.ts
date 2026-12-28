@@ -1465,6 +1465,106 @@ postgres('PostgreSQL prospective system qualification', () => {
     expect(await runtime.runPromise(readPersistedSystemAssessment(historical.assessmentHash))).toEqual(historical)
   })
 
+  test.each([
+    [JevAcceptanceVersion.RetainedV2, 167, 20, retainedJevProtocolV40Document],
+    [JevAcceptanceVersion.RetainedV3, 168, 20, retainedJevProtocolV40Document],
+    [JevAcceptanceVersion.RetainedV4, 169, 4, retainedJevProtocolV44Document],
+    [JevAcceptanceVersion.RetainedV5, 181, 4, retainedJevProtocolV44Document],
+  ] as const)(
+    'readPersistedSystemAssessment preserves immutable %s receipt with inference cut 1ms before close',
+    async (version, priorMigration, sessionCount, protocolDocument) => {
+      await restorePriorAdmission(priorMigration)
+      const base = retainedRegistration(sessionCount, version, protocolDocument)
+      const oldFirst = base.calendar.sessions[0]
+      if (oldFirst === undefined) throw new Error('Missing first session')
+      const nowMs = Date.parse(databaseObservedAt ?? '')
+      const startMs =
+        new Date(nowMs + 400).toISOString().slice(0, 10) !== new Date(nowMs + 500).toISOString().slice(0, 10)
+          ? nowMs + 1500
+          : nowMs + 400
+      const openAt = new Date(startMs).toISOString()
+      const closeAt = new Date(startMs + 100).toISOString()
+      const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(openAt.slice(0, 10))
+      const retained = withRegistrationCommitments({
+        ...base,
+        costAllocationPlans: base.costAllocationPlans.map((plan) => ({
+          ...plan,
+          serviceStartDate: plan.serviceStartDate === oldFirst.sessionDate ? sessionDate : plan.serviceStartDate,
+          serviceEndDateExclusive:
+            plan.serviceEndDateExclusive === oldFirst.sessionDate ? sessionDate : plan.serviceEndDateExclusive,
+          weights: plan.weights.map((entry) =>
+            entry.sessionDate === oldFirst.sessionDate ? { ...entry, sessionDate } : entry,
+          ),
+        })),
+        calendar: {
+          ...base.calendar,
+          sessions: base.calendar.sessions.map((s, i) => (i === 0 ? { sessionDate, openAt, closeAt } : s)),
+        },
+      })
+      const retainedHash = testHash(retained)
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          yield* sql`INSERT INTO system_qualification_registrations
+          (registration_hash, program, attempt_index, prior_attempt_hash, registered_at, first_open_at, last_close_at, payload_text)
+          VALUES (${retainedHash}, ${retained.program}, 1, ${retained.priorAttemptHash}, ${retained.registeredAt},
+            ${retained.calendar.sessions[0]?.openAt}, ${retained.calendar.sessions.at(-1)?.closeAt},
+            ${Result.getOrThrow(canonicalJsonV1Result(retained))})`
+        }),
+      )
+      await Bun.sleep(Math.max(0, Date.parse(closeAt) - Date.now() + 100))
+      const asOf = await runtime.runPromise(databaseNow)
+      const savedCut = await runtime.runPromise(
+        persistSystemSourceCut({
+          ...emptySourceCutFixture().cut,
+          registrationHash: retainedHash,
+          asOf,
+          runtimeConfigurationHash: retained.obligations.runtimeConfigurationHash,
+        }),
+      )
+      const f = assessmentFixture(retained)
+      f.verifiedSources.add(savedCut.sourceCutHash)
+      const firstSession = f.input.policies.find((p) => p.policy === JevResearchPolicy.Candidate)?.sessions[0]
+      if (firstSession === undefined) throw new Error('Missing retained session')
+      const preClose = new Date(Date.parse(closeAt) - 1).toISOString()
+      const inferenceEvidence = { ...(firstSession.inferenceEvidence as Record<string, unknown>), asOf: preClose }
+      f.verifiedSources.add(testHash(inferenceEvidence))
+      const historicalInput = {
+        ...f.input,
+        asOf,
+        sourceCutHash: savedCut.sourceCutHash,
+        policies: f.input.policies.map((p) =>
+          p.policy !== JevResearchPolicy.Candidate
+            ? p
+            : { ...p, sessions: p.sessions.map((s, i) => (i === 0 ? { ...s, inferenceEvidence } : s)) },
+        ),
+        reliability: { ...f.input.reliability, asOf, completions: [] },
+        safety: { ...f.input.safety, asOf },
+      }
+      const original = Result.getOrThrow(evaluateSystemAssessment(historicalInput, f.verifiedSources, version))
+      expect(original.verdict).toBe(QualificationVerdict.Rejected)
+      expect(
+        original.policies.find((p) => p.policy === JevResearchPolicy.Candidate)?.sessions[0]?.missing,
+      ).not.toContain('SESSION_NOT_CLOSED')
+      expect(original.violations).not.toContain(
+        `${JevResearchPolicy.Candidate}:${sessionDate}:INFERENCE_SCOPE_MISMATCH`,
+      )
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const { assessmentHash, ...material } = original
+          yield* sql`INSERT INTO system_assessment_receipts
+          (assessment_hash, registration_hash, source_cut_hash, as_of, verdict, input_text, assessment_text)
+          VALUES (${assessmentHash}, ${retainedHash}, ${savedCut.sourceCutHash}, ${asOf}, ${original.verdict},
+            ${Result.getOrThrow(canonicalJsonV1Result(historicalInput))},
+            ${Result.getOrThrow(canonicalJsonV1Result(material))})`
+        }),
+      )
+      await runtime.runPromise(postgresMigrations)
+      expect(await runtime.runPromise(readPersistedSystemAssessment(original.assessmentHash))).toEqual(original)
+    },
+  )
+
   test.each(['REGULAR_SESSION', 'NATIVE'] as const)(
     'the PostgreSQL qualification predicate checks the %s report and rejects substituted claims',
     async (hours) => {

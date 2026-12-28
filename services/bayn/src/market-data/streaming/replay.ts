@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../../hash'
+import { canonicalCollectionHashesV1Result, canonicalHashV1Result } from '../../hash'
 import { strictParseOptions } from '../../schemas'
 import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday/model'
 import { decodeIntradayBarRows, decodeIntradayQuoteRows, decodeIntradayTradeRows } from '../intraday/rows'
@@ -190,6 +190,10 @@ const restoreRecordedProjection = (
     )
     if (byCoordinate.size !== values.length || records.length !== values.length)
       return yield* Result.fail(fail('Recorded rows and receipts must have exactly one matching source coordinate'))
+    // Share the encoder across the cut. Receipt order can differ from archive order, so look up each record by coordinate.
+    const { itemHashes } = yield* canonicalCollectionHashesV1Result(values).pipe(
+      Result.mapError((cause) => fail('Recorded raw value is not canonical', cause)),
+    )
     let projection = {
       ...emptyStreamingProjection(epoch, universe.topics.technicalFeatures, universe.topics.webullBars),
       availabilityMode: simulation === undefined ? ('observed' as const) : ('simulated' as const),
@@ -227,10 +231,7 @@ const restoreRecordedProjection = (
         if (value === undefined || receiptKeys.has(key))
           return yield* Result.fail(fail('Recorded source receipt is missing or duplicated'))
         receiptKeys.add(key)
-        const contentHash = yield* canonicalHashV1Result(value).pipe(
-          Result.mapError((cause) => fail('Recorded raw value is not canonical', cause)),
-        )
-        if (contentHash !== raw.contentHash)
+        if (itemHashes.get(value) !== raw.contentHash)
           return yield* Result.fail(fail('Recorded raw content differs from its receipt'))
         projection = incorporateRecordedMarketValue(projection, value, universe, raw.availableAtMs)
       } else {

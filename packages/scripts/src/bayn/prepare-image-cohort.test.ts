@@ -1,10 +1,7 @@
-import { expect, spyOn, test } from 'bun:test'
+import { afterAll, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-
-import { __private as oci } from '../shared/oci'
-import { writeBaynImageCohortOutputs } from './prepare-image-cohort'
 
 const source = '1'.repeat(40)
 const timestamp = '2026-11-21T10:00:00+00:00'
@@ -23,17 +20,48 @@ type Registry = {
   tags: Record<string, string>
   configs: Record<string, unknown>
   indexDigests: Record<string, string>
-  indexes: Record<string, unknown>
   checkout: string
   failIndex?: string
   corruptPinnedIndex?: string
+  pinnedAnnotationMutation?: { image: string; key: string }
   pinnedDescriptorMutation?: { image: string; kind: 'extra' | 'missing' | 'duplicate' }
 }
 
+const tools = mkdtempSync(join(tmpdir(), 'bayn-cohort-tools-'))
+afterAll(() => rmSync(tools, { recursive: true, force: true }))
+const executable = `#!/bin/bash
+set -eu
+cd "$REGISTRY_DIR"
+tool=\${0##*/}
+printf '%s %s\\n' "$tool" "$*" >> "./calls"
+if [ -n "\${CHECK_PARALLEL:-}" ]; then
+  case "$tool $*" in
+    "crane digest "*-amd64|"crane digest "*-arm64) peers=6 ;;
+    "regctl index create "*) peers=3 ;;
+    *) peers=0 ;;
+  esac
+  if [ "$peers" -gt 0 ]; then
+    : > "./$peers.$$"
+    # Wait for every sibling to start before any of them can finish.
+    ready() { [ "$#" -eq "$peers" ]; }
+    attempts=0
+    until ready "./$peers".*; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -lt 100 ] || exit 42
+      /bin/sleep 0.01
+    done
+  fi
+fi
+if [ "$tool" = regctl ]; then set -- "$1" "$2" "$3"; fi
+key="$tool $*"
+IFS= read -r response < "\${key//\\//_}"
+printf '%s\\n' "$response"
+`
+for (const tool of ['git', 'crane', 'regctl']) writeFileSync(join(tools, tool), executable, { mode: 0o700 })
+
 const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<string, string> = {}) => {
   const directory = mkdtempSync(join(tmpdir(), 'bayn-cohort-preparation-'))
-  const commands: string[][] = []
-  const registry: Registry = { tags: {}, configs: {}, indexDigests: {}, indexes: {}, checkout: source }
+  const registry: Registry = { tags: {}, configs: {}, indexDigests: {}, checkout: source }
   for (const [member, name] of names.entries()) {
     registry.indexDigests[image(name)] = indexDigest(member)
     for (const [arch, architecture] of architectures.entries()) {
@@ -43,80 +71,67 @@ const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<
   }
   mutate(registry)
 
-  const response = (value: unknown) => ({
-    exitCode: value === undefined ? 1 : 0,
-    stdout: Buffer.from(typeof value === 'string' ? value : (JSON.stringify(value) ?? '')),
-    stderr: Buffer.alloc(0),
-  })
-  let unexpected: string[] | undefined
-  const spawn = ((command: string[]) => {
-    commands.push(command)
-    const [tool, action, reference] = command
-    if (tool === 'git' && action === 'rev-parse') return response(registry.checkout)
-    if (tool === 'git' && action === 'show') return response(timestamp)
-    if (tool === 'crane' && action === 'digest') return response(registry.tags[reference])
-    if (tool === 'crane' && action === 'config') return response(registry.configs[reference])
-    if (tool === 'crane' && action === 'manifest') return response(registry.indexes[reference])
-    if (tool === 'regctl' && action === 'index' && reference === 'create') {
-      const [, , , tag, ...args] = command
-      const repository = tag.slice(0, tag.lastIndexOf(':'))
-      if (registry.failIndex === repository) return response(undefined)
-      const manifest = {
-        schemaVersion: 2,
-        mediaType: 'application/vnd.oci.image.index.v1+json',
-        manifests: [] as { digest: string; platform?: { os: string; architecture: string } }[],
-        annotations: {} as Record<string, string>,
-      }
-      for (let index = 0; index < args.length; index += 2) {
-        const [option, value] = args.slice(index, index + 2)
-        if (option === '--digest') {
-          const { os, architecture } = registry.configs[`${repository}@${value}`] as ReturnType<typeof config>
-          manifest.manifests.push({ digest: value, platform: { os, architecture } })
-        } else if (option === '--annotation') {
-          const position = value.indexOf('=')
-          manifest.annotations[value.slice(0, position)] = value.slice(position + 1)
-        } else {
-          unexpected = command
-          return response(undefined)
-        }
-      }
-      const digest = registry.indexDigests[repository]
-      registry.tags[tag] = digest
-      registry.indexes[tag] = manifest
-      const pinned = structuredClone(manifest)
-      if (registry.corruptPinnedIndex === repository) pinned.manifests[0].digest = `sha256:${'f'.repeat(64)}`
-      if (registry.pinnedDescriptorMutation?.image === repository) {
-        switch (registry.pinnedDescriptorMutation.kind) {
-          case 'extra':
-            pinned.manifests.push({ digest: `sha256:${'f'.repeat(64)}` })
-            break
-          case 'missing':
-            pinned.manifests.pop()
-            break
-          case 'duplicate':
-            pinned.manifests[1] = pinned.manifests[0]
-            break
-        }
-      }
-      registry.indexes[`${repository}@${digest}`] = pinned
-      return response('')
+  // Exercise the actual preparation and OCI CLIs. PATH exposes only these disposable executables.
+  const replies = new Map<string, unknown>([
+    ['git rev-parse HEAD', registry.checkout],
+    ['git show -s --format=%cI HEAD', timestamp],
+  ])
+  for (const [ref, value] of Object.entries(registry.tags)) replies.set(`crane digest ${ref}`, value)
+  for (const [ref, value] of Object.entries(registry.configs)) replies.set(`crane config ${ref}`, value)
+  for (const [member, name] of names.entries()) {
+    const repository = image(name)
+    const tag = `${repository}:sha-${source}`
+    const digest = registry.indexDigests[repository]
+    const manifest = {
+      manifests: architectures.map((architecture, arch) => ({
+        digest: childDigest(member, arch),
+        platform: { os: 'linux', architecture },
+      })),
+      annotations: {
+        'ai.proompteng.github-actions-build-conclusion': 'success',
+        'ai.proompteng.github-actions-run-id': '123456',
+        'org.opencontainers.image.revision': source,
+        'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
+      },
     }
-    unexpected = command
-    return response(undefined)
-  }) as typeof Bun.spawnSync
+    if (registry.failIndex !== repository) replies.set(`regctl index create ${tag}`, 'ok')
+    replies.set(`crane digest ${tag}`, digest)
+    replies.set(`crane manifest ${tag}`, manifest)
+    const pinned: { manifests: unknown[]; annotations: Record<string, string> } = structuredClone(manifest)
+    if (registry.pinnedAnnotationMutation?.image === repository)
+      pinned.annotations[registry.pinnedAnnotationMutation.key] = 'mismatched'
+    if (registry.corruptPinnedIndex === repository)
+      pinned.manifests[0] = { ...manifest.manifests[0], digest: `sha256:${'f'.repeat(64)}` }
+    if (registry.pinnedDescriptorMutation?.image === repository) {
+      switch (registry.pinnedDescriptorMutation.kind) {
+        case 'extra':
+          pinned.manifests.push({ digest: `sha256:${'f'.repeat(64)}` })
+          break
+        case 'missing':
+          pinned.manifests.pop()
+          break
+        case 'duplicate':
+          pinned.manifests[1] = pinned.manifests[0]
+          break
+      }
+    }
+    replies.set(`crane manifest ${repository}@${digest}`, pinned)
+  }
 
-  // Keep the real index helper and output file. Fake only the external command boundary.
-  const spawnMock = spyOn(Bun, 'spawnSync').mockImplementation(spawn)
-  const which = spyOn(Bun, 'which').mockImplementation((tool) =>
-    tool === 'crane' || tool === 'regctl' ? `/fixture/${tool}` : null,
-  )
-  oci.setSpawnSync(spawn)
   try {
+    for (const [command, reply] of replies) {
+      writeFileSync(
+        join(directory, command.replaceAll('/', '_')),
+        `${typeof reply === 'string' ? reply : JSON.stringify(reply)}\n`,
+      )
+    }
     const output = join(directory, 'outputs')
     writeFileSync(output, 'existing_output=retained\n')
-    let stderr = ''
-    try {
-      writeBaynImageCohortOutputs({
+    writeFileSync(join(directory, 'calls'), '')
+    const result = Bun.spawnSync([process.execPath, new URL('./prepare-image-cohort.ts', import.meta.url).pathname], {
+      env: {
+        PATH: tools,
+        REGISTRY_DIR: directory,
         GITHUB_REPOSITORY: 'proompteng/lab',
         GITHUB_REF: 'refs/heads/main',
         GITHUB_EVENT_NAME: 'push',
@@ -127,17 +142,19 @@ const run = (mutate: (registry: Registry) => void = () => {}, overrides: Record<
         RESEARCH_BUILD_RESULT: 'success',
         BROKER_FEED_BUILD_RESULT: 'success',
         ...overrides,
-      })
-    } catch (error) {
-      if (!(error instanceof Error)) throw error
-      stderr = error.message
+      },
+    })
+    const commands = readFileSync(join(directory, 'calls'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => line.split(' '))
+    return {
+      exitCode: result.exitCode,
+      stderr: result.stderr.toString(),
+      commands,
+      output: readFileSync(output, 'utf8'),
     }
-    if (unexpected) throw new Error(`Unexpected fixture command: ${unexpected.join(' ')}`)
-    return { exitCode: stderr ? 1 : 0, stderr, commands, output: readFileSync(output, 'utf8') }
   } finally {
-    spawnMock.mockRestore()
-    which.mockRestore()
-    oci.setSpawnSync()
     rmSync(directory, { recursive: true, force: true })
   }
 }
@@ -153,7 +170,7 @@ test('the CLI refuses to prepare a cohort without GITHUB_OUTPUT', () => {
 test.each(['push', 'workflow_dispatch'])(
   'preflights all six images and emits the three deferred indexes for %s',
   (event) => {
-    const result = run(undefined, { GITHUB_EVENT_NAME: event })
+    const result = run(undefined, { GITHUB_EVENT_NAME: event, CHECK_PARALLEL: 'true' })
     expect(result.exitCode, result.stderr).toBe(0)
     expect(result.output).toBe(
       `existing_output=retained\nbayn_digest=${indexDigest(0)}\nresearch_digest=${indexDigest(1)}\nbroker_feed_digest=${indexDigest(2)}\n`,
@@ -167,7 +184,7 @@ test.each(['push', 'workflow_dispatch'])(
     const writes = result.commands.filter(([command]) => command === 'regctl')
     expect(writes).toHaveLength(3)
     for (const [member, name] of names.entries()) {
-      expect(writes[member]).toEqual([
+      expect(writes).toContainEqual([
         'regctl',
         'index',
         'create',
@@ -310,6 +327,21 @@ test.each([...names])('binds %s child proof to the immutable returned index inst
   })
   expect(result.exitCode).not.toBe(0)
   expect(result.stderr).toContain('Prepared index does not contain the verified platform digests')
+  expect(result.output).toBe('existing_output=retained\n')
+  expect(result.commands.every((command) => !command.includes('tag') && !command.includes('copy'))).toBe(true)
+})
+
+test.each([
+  'org.opencontainers.image.source',
+  'org.opencontainers.image.revision',
+  'ai.proompteng.github-actions-run-id',
+  'ai.proompteng.github-actions-build-conclusion',
+])('rejects a mismatched %s on the pinned index even when the mutable tag is correct', (key) => {
+  const result = run((state) => {
+    state.pinnedAnnotationMutation = { image: image('bayn-research'), key }
+  })
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr).toContain('Prepared index has incorrect build provenance')
   expect(result.output).toBe('existing_output=retained\n')
   expect(result.commands.every((command) => !command.includes('tag') && !command.includes('copy'))).toBe(true)
 })

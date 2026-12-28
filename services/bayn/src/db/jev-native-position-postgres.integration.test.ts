@@ -1267,7 +1267,7 @@ const seedProtectionReleaseReadback = (options?: {
               ),
       }),
     )
-    if (basis === undefined) throw new Error('Expected protection release basis')
+    if (basis === undefined) return yield* Effect.fail('NoProtectionReleaseBasis' as const)
     const claimId = 'release-read-claim-1'
     const paidAt = yield* obsStore.reserveProtectionRead(
       basis.command,
@@ -2747,6 +2747,24 @@ describeNativeJevPostgres((postgres) => {
           60_000,
         ).pipe(Effect.result)
         expect(Result.isFailure(badOpen)).toBe(true)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('keeps the full capture budget when a retained bracket is already partially filled', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const result = yield* seedProtectionReleaseReadback({
+          concurrent: true,
+          heldStop: true,
+          partialProfitAtoms: '1000000000',
+        }).pipe(Effect.result)
+        expect(Result.isFailure(result) && result.failure).toBe('NoProtectionReleaseBasis')
+        const sql = yield* PgClient.PgClient
+        const [row] = yield* sql`SELECT protection_read_expires_at IS NOT NULL AS unused,
+          (SELECT count(*)::integer FROM protection_release_read_claims) AS claims
+          FROM broker_observations WHERE account_id = ${replayAccountId}`
+        expect(row).toEqual({ unused: true, claims: 0 })
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })

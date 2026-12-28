@@ -452,7 +452,7 @@ export function codexEventFileChanges(event: TengriCodexEvent) {
 }
 
 export function codexEventImageGeneration(event: TengriCodexEvent) {
-  return codexGeneratedImageState(record(record(parseRawEvent(event.rawJson).params).item))
+  return codexGeneratedImageState(record(record(parseRawEvent(event.rawJson).params).item), event.turnId)
 }
 
 function codexItemActivityTitle(item: Record<string, unknown>): string | undefined {
@@ -790,7 +790,7 @@ export function codexTranscriptFromThread(
           if (appPreview) transcriptItem.appPreview = appPreview
           if (item.type === 'fileChange') transcriptItem.fileChanges = structuredChanges(item.changes)
           if (previewCommand(item)) transcriptItem.previewCommand = true
-          const imageGeneration = codexGeneratedImageState(item)
+          const imageGeneration = codexGeneratedImageState(item, string(turn.id))
           if (imageGeneration) transcriptItem.imageGeneration = imageGeneration
           if (Object.hasOwn(itemEventSequences, transcriptItem.id)) {
             transcriptItem.eventSequence = itemEventSequences[transcriptItem.id]

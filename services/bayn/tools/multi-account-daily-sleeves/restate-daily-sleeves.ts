@@ -4,6 +4,7 @@ import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 
 import { historyDigest, summarizeCapture, type OpeningHistory, type OpeningCapture } from './opening-capture'
 import type { DailyReceipts, IntradayResult } from './paper-results'
+import { paperSettlementFailure } from './settled-paper'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
 import {
@@ -174,6 +175,7 @@ interface ScorecardRefresh {
   readonly dueAt: string
   readonly completedAt: string | null
   readonly error: string | null
+  readonly outcome?: 'closed_day'
 }
 
 const v4SessionInputSerde = restate.serde.json.schema<{ session: string }>({
@@ -311,24 +313,7 @@ const armScorecardRefresh = async (ctx: restate.ObjectContext) => {
 
 const refreshFailure = (record: ScorecardRecord, sessionDate: string) => {
   if (!record.ok || record.intraday?.date !== sessionDate) return record.error ?? 'Missing or misdated intraday result'
-  const { evidence, overnightCash, netRealizedMicros } = record.intraday
-  if (evidence.pendingFees > 0) return 'Cash fees are still pending'
-  if (overnightCash === null) return 'Missing fresh overnight broker cash'
-  if (
-    !evidence.eodEvidence ||
-    evidence.reconciliationExact !== true ||
-    !record.intraday.flatToFlat ||
-    evidence.unresolvedOrders !== 0 ||
-    evidence.unresolvedFills !== 0 ||
-    evidence.unverifiedDecisions !== 0 ||
-    evidence.missingFillEvents !== 0 ||
-    evidence.openingEquityMicros === null ||
-    netRealizedMicros === null
-  )
-    return 'Incomplete intraday ledger'
-  return BigInt(evidence.openingEquityMicros) + BigInt(netRealizedMicros) === BigInt(overnightCash.cashMicros)
-    ? null
-    : 'Overnight broker cash does not match intraday net'
+  return paperSettlementFailure(record.intraday)
 }
 
 type PressureStatus =
@@ -438,15 +423,15 @@ const settleV4Shadow = async (
   }
 }
 
-type XenonShadowStatus =
-  | XenonShadowReport
-  | {
-      readonly mode: 'shadow'
-      readonly grantsLiveCapitalAuthority: false
-      readonly session: string
-      readonly blocked: 'evidence' | 'continuity'
-    }
-const xenonShadowTrackKey = 'xenonShadow:' + xenonShadowPolicy.hash
+const blockedXenonShadow = (session: string, blocked: 'evidence' | 'continuity' | 'settlement') =>
+  ({ mode: 'shadow', grantsLiveCapitalAuthority: false, session, blocked }) as const
+type XenonShadowStatus = XenonShadowReport | ReturnType<typeof blockedXenonShadow>
+const latestXenonShadowKey = 'latestXenonShadow:' + xenonShadowPolicy.version
+const storeXenonStatus = (ctx: restate.ObjectContext, policy: string, status: XenonShadowStatus) => {
+  ctx.set(latestXenonShadowKey, status)
+  ctx.set('xenonShadow:' + policy + ':' + status.session, status)
+}
+
 const settleXenonShadow = async (
   ctx: restate.ObjectContext,
   record: ScorecardRecord,
@@ -456,6 +441,7 @@ const settleXenonShadow = async (
   const intraday = record.intraday
   const day = record.xenonShadowDay
   if (intraday == null || day == null) return
+  const xenonShadowTrackKey = 'xenonShadow:' + day.policy
   try {
     const complete =
       day.sessionDate === intraday.date &&
@@ -477,23 +463,13 @@ const settleXenonShadow = async (
     }
     const result = complete ? learnXenonShadow(stored, day, frozenAt, revision) : null
     if (result !== null) ctx.set(xenonShadowTrackKey, result.track)
-    const status: XenonShadowStatus = result?.report ?? {
-      mode: 'shadow',
-      grantsLiveCapitalAuthority: false,
-      session: intraday.date,
-      blocked: complete ? 'continuity' : 'evidence',
-    }
-    ctx.set('latestXenonShadow', status)
-    ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
+    storeXenonStatus(
+      ctx,
+      day.policy,
+      result?.report ?? blockedXenonShadow(intraday.date, complete ? 'continuity' : 'evidence'),
+    )
   } catch {
-    const status: XenonShadowStatus = {
-      mode: 'shadow',
-      grantsLiveCapitalAuthority: false,
-      session: intraday.date,
-      blocked: 'evidence',
-    }
-    ctx.set('latestXenonShadow', status)
-    ctx.set(xenonShadowTrackKey + ':' + intraday.date, status)
+    storeXenonStatus(ctx, day.policy, blockedXenonShadow(intraday.date, 'evidence'))
   }
 }
 
@@ -560,7 +536,8 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
             async (): Promise<OpeningCapture> => {
               try {
                 const history = await runtime.readOpeningHistory(sessionDate, signal)
-                if (history === null) return { ...source, status: 'CLOSED' }
+                if (history === null) return { ...source, status: 'READ_FAILED' }
+                if (history.status === 'CLOSED') return { ...source, ...history }
                 if (history.prior.some((bar) => bar.ingested < at || bar.ingested >= open))
                   return { ...source, status: 'LATE' }
                 return { ...source, status: 'READY', history, historyHash: historyDigest(history) }
@@ -637,7 +614,10 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<XenonShadowStatus | null> => {
       if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
         return null
-      return ctx.get<XenonShadowStatus>(xenonShadowTrackKey + ':' + input.session)
+      // The dated day identifies the policy that produced its report, including archived generations.
+      const day = await ctx.get<XenonShadowDay>('xenonShadowDay:' + input.session)
+      if (day?.sessionDate !== input.session) return null
+      return ctx.get<XenonShadowStatus>('xenonShadow:' + day.policy + ':' + input.session)
     },
   ),
   xenonShadowDayResult: restate.handlers.object.shared(
@@ -692,10 +672,16 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const record = await ctx.run('refresh-scorecard', () => runtime.runScorecard(receipts, signal), {
       maxRetryAttempts: 1,
     })
-    const error = refreshFailure(record, sessionDate)
+    const closed =
+      record.ok &&
+      record.intraday?.date === sessionDate &&
+      record.intraday.closedDay != null &&
+      receipts.openingCapture?.status === 'CLOSED' &&
+      record.intraday.closedDay.calendarHash === receipts.openingCapture.calendarHash
+    const error = closed ? null : refreshFailure(record, sessionDate)
     const finished = await ctx.date.now()
-    if (error === null) {
-      storeScorecard(ctx, sessionDate, record)
+    if (error === null) storeScorecard(ctx, sessionDate, record)
+    if (error === null && !closed) {
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
       await settleV4Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
@@ -709,8 +695,16 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
         ...refresh,
         completedAt: new Date(finished).toISOString(),
         error,
+        ...(closed ? { outcome: 'closed_day' } : {}),
       } satisfies ScorecardRefresh)
+      if (error !== null) {
+        // Keep the provisional day, but never leave an older verdict as the latest settled result.
+        const day = await ctx.get<XenonShadowDay>('xenonShadowDay:' + sessionDate)
+        if (day?.sessionDate === sessionDate)
+          storeXenonStatus(ctx, day.policy, blockedXenonShadow(sessionDate, 'settlement'))
+      }
     }
+    if (closed) return { skipped: false, sessionDate, error: null, outcome: 'closed_day' as const }
     return { skipped: false, sessionDate, error }
   },
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
@@ -755,7 +749,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
       v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
-      xenonShadow: await ctx.get<XenonShadowStatus>('latestXenonShadow'),
+      xenonShadow: await ctx.get<XenonShadowStatus>(latestXenonShadowKey),
     }),
   ),
 })

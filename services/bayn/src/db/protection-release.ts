@@ -546,9 +546,14 @@ export const readProtectionReleaseBasis = (
       const otherWorking = book.orders.filter(
         (order) => order.symbol === otherPosition.symbol && isWorkingOrderStatus(order.status),
       )
-      const otherIntentIds = new Set(otherWorking.map((order) => order.intentId))
-      const [otherId] = otherIntentIds
-      if (otherWorking.length === 0 || otherIntentIds.size !== 1 || otherId === undefined) return undefined
+      // Only two unfilled sibling legs can pass the broker proof. Avoid reserving six reads for a known miss.
+      const otherId = otherWorking[0]?.intentId
+      if (
+        otherWorking.length !== 2 ||
+        otherId === undefined ||
+        otherWorking.some((order) => order.intentId !== otherId || order.status === OrderStatus.PartiallyFilled)
+      )
+        return undefined
       const other = yield* intents.read(otherId)
       if (
         Option.isNone(other) ||

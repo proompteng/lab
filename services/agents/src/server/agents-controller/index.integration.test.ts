@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { parse } from 'yaml'
 
 const metricsMocks = vi.hoisted(() => ({
   clearAgentsControllerGauges: vi.fn(),
@@ -1301,6 +1303,33 @@ describe('agents controller reconcileAgentRun', () => {
         process.env.AGENTS_AGENTRUN_IMMUTABILITY_ENFORCED = previousEnforcement
       }
     }
+  })
+
+  it('counts Ultra toward shared limits and admits it when a slot opens', async () => {
+    const values = parse(
+      readFileSync(new URL('../../../../../argocd/applications/agents/values.yaml', import.meta.url), 'utf8'),
+    )
+    const limits = values.controller.concurrency
+    const uncappedAgents = new Set<string>(limits.uncappedAgents)
+    const config = { ...defaultConcurrency, ...limits, uncappedAgents }
+    const runs = new AgentRunIndex(uncappedAgents)
+    const spec = { ...defaultRunSpec(), agentRef: { name: 'agy-ultra' } }
+    const candidate = buildAgentRun({ spec })
+    for (let i = 0; i < limits.perAgent; i++) {
+      runs.update('agents', 'active-' + i, buildAgentRun({ spec, status: { phase: 'Running' } }))
+    }
+    expect(runs.admission('agents', 'run-1', 'agy-ultra', '')).toMatchObject({
+      runningAgent: limits.perAgent,
+      runningNamespace: limits.perAgent,
+      runningCluster: limits.perAgent,
+    })
+    const { kube, jobStatuses } = buildWorkflowKube()
+    await __test.reconcileAgentRun(kube as never, candidate, 'agents', [], runs, config)
+    expect(findCondition(getLastStatus(kube), 'Blocked')).toMatchObject({ status: 'True', reason: 'ConcurrencyLimit' })
+    expect(jobStatuses.size).toBe(0)
+    runs.update('agents', 'active-0', null)
+    await __test.reconcileAgentRun(kube as never, candidate, 'agents', [], runs, config)
+    expect(jobStatuses.size).toBe(1)
   })
 
   it('starts an exempt agent alongside capped runs while all active-run limits are saturated', async () => {
