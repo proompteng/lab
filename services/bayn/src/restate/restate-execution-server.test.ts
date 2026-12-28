@@ -2,7 +2,8 @@ import { decodeRestateRequestIdentityKeys } from './restate-identity'
 import { connect, createServer as createHttp2Server, type ClientHttp2Session } from 'node:http2'
 
 import { describe, expect, test } from 'bun:test'
-import { ConfigProvider, Effect, Fiber, Redacted, Result } from 'effect'
+import { Clock, ConfigProvider, Deferred, type Duration, Effect, Exit, Fiber, Redacted, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { restateServicePrefixConfig } from './execution-service-names'
 import { acquireRestateHttp2Server } from './restate-http2-server'
@@ -172,6 +173,49 @@ test('parseMarketChangedAck and marketHintPacingDelayMs enforce bounded phase-al
   expect(marketHintPacingDelayMs({ wake: 'deferred', marketEligibleAt: eligiblePast }, nowMs)).toBe(0)
 })
 
+const withLiveTimeout = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  duration: Duration.Input,
+  label: string,
+): Effect.Effect<A, E, R> =>
+  Effect.raceFirst(
+    effect,
+    TestClock.withLive(
+      Effect.sleep(duration).pipe(
+        Effect.andThen(Effect.die(new Error(`timed out waiting for ${label} after ${String(duration)}`))),
+      ),
+    ),
+  )
+
+const makeCallGate = () => {
+  const waiters: Array<{ target: number; deferred: Deferred.Deferred<void> }> = []
+  return {
+    notify: (count: number) => {
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        const waiter = waiters[i]!
+        if (count >= waiter.target) {
+          waiters.splice(i, 1)
+          Deferred.doneUnsafe(waiter.deferred, Exit.void)
+        }
+      }
+    },
+    waitForCount: (target: number, currentCount: () => number, label: string) =>
+      Effect.suspend(() => {
+        if (currentCount() >= target) return Effect.void
+        const waiter = { target, deferred: Deferred.makeUnsafe<void>() }
+        waiters.push(waiter)
+        return withLiveTimeout(Deferred.await(waiter.deferred), '2 seconds', label).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              const index = waiters.indexOf(waiter)
+              if (index !== -1) waiters.splice(index, 1)
+            }),
+          ),
+        )
+      }),
+  }
+}
+
 test('makeMarketChangePublisher paces deferred and suppressed Data hints outside the acceptance timeout', async () => {
   const producerId = '11111111-1111-4111-8111-111111111111'
   const makeEvent = (sequence: number, reason: MarketChangeReason) => ({
@@ -183,22 +227,28 @@ test('makeMarketChangePublisher paces deferred and suppressed Data hints outside
     reason,
     eventId: marketChangedEventId(producerId, sequence),
   })
+  const baseNowMs = Date.parse('2026-12-18T14:38:01.000Z')
   let mode: 'deferred' | 'suppressed' | 'forwarded' = 'suppressed'
   let eligibleAtMs = 0
   const calls: Array<{ sequence: number; reason: MarketChangeReason; at: number }> = []
+  const callGate = makeCallGate()
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        yield* TestClock.setTime(baseNowMs)
+        const clock = yield* Clock.Clock
         const receiver = yield* Effect.acquireRelease(
           Effect.sync(() =>
             Bun.serve({
               port: 0,
               fetch: async (request) => {
                 const body = (await request.json()) as { sequence: number; reason: MarketChangeReason }
-                calls.push({ sequence: body.sequence, reason: body.reason, at: Date.now() })
+                const nowMs = clock.currentTimeMillisUnsafe()
+                calls.push({ sequence: body.sequence, reason: body.reason, at: nowMs })
+                callGate.notify(calls.length)
                 if (body.reason !== MarketChangeReason.Data) return Response.json({ wake: 'forwarded' })
                 if (mode === 'suppressed') return Response.json({ wake: 'suppressed' })
-                if (mode === 'deferred' && Date.now() < eligibleAtMs) {
+                if (mode === 'deferred' && nowMs < eligibleAtMs) {
                   return Response.json({
                     wake: 'deferred',
                     marketEligibleAt: new Date(eligibleAtMs).toISOString(),
@@ -214,55 +264,76 @@ test('makeMarketChangePublisher paces deferred and suppressed Data hints outside
         const token = Redacted.make('fixture-token')
         const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
 
-        // Suppressed Data hint returns immediately well inside operationTimeoutMs=1000.
-        const t0 = Date.now()
-        yield* publish(makeEvent(1, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
-        expect(Date.now() - t0).toBeLessThan(150)
+        // Suppressed Data hint returns immediately while the TestClock stays frozen.
+        yield* withLiveTimeout(publish(makeEvent(1, MarketChangeReason.Data)), '2 seconds', 'suppressed publish #1')
+        expect(clock.currentTimeMillisUnsafe()).toBe(baseNowMs)
         // Burst during suppression is paced with zero extra HTTP calls.
-        yield* publish(makeEvent(2, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        yield* withLiveTimeout(publish(makeEvent(2, MarketChangeReason.Data)), '2 seconds', 'paced burst #2')
         expect(calls).toHaveLength(1)
 
         // Recovery hint bypasses suppression immediately and clears pacing.
-        yield* publish(makeEvent(3, MarketChangeReason.Recovery)).pipe(Effect.timeout('200 millis'))
+        yield* withLiveTimeout(publish(makeEvent(3, MarketChangeReason.Recovery)), '2 seconds', 'recovery bypass #3')
         expect(calls).toHaveLength(2)
         expect(calls[1]).toMatchObject({ sequence: 3, reason: MarketChangeReason.Recovery })
 
         // Deferred Data hint returns immediately and flushes the latest conflated event at marketEligibleAt.
         mode = 'deferred'
-        eligibleAtMs = Date.now() + 70
-        const tDeferred = Date.now()
-        yield* publish(makeEvent(4, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
-        expect(Date.now() - tDeferred).toBeLessThan(50)
-        yield* publish(makeEvent(5, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
+        eligibleAtMs = baseNowMs + 70
+        yield* withLiveTimeout(publish(makeEvent(4, MarketChangeReason.Data)), '2 seconds', 'deferred publish #4')
+        expect(clock.currentTimeMillisUnsafe()).toBe(baseNowMs)
         expect(calls).toHaveLength(3)
-        // Wait for the background deferred flush to deliver sequence 5 at or after eligibleAtMs.
-        yield* Effect.sleep('120 millis')
-        expect(calls.length).toBeGreaterThanOrEqual(4)
-        const last = calls.at(-1)!
-        expect(last.sequence).toBe(5)
-        expect(last.at).toBeGreaterThanOrEqual(eligibleAtMs - 5)
+        yield* withLiveTimeout(publish(makeEvent(5, MarketChangeReason.Data)), '2 seconds', 'deferred conflated #5')
+        expect(calls).toHaveLength(3)
+        // 1ms before marketEligibleAt, pacing must still coalesce new Data hints without sending.
+        yield* TestClock.adjust('69 millis')
+        yield* withLiveTimeout(
+          publish(makeEvent(6, MarketChangeReason.Data)),
+          '2 seconds',
+          'deferred conflated #6 before eligibleAtMs',
+        )
+        expect(calls).toHaveLength(3)
+        // At exact marketEligibleAt, the background flush delivers sequence 6.
+        yield* TestClock.adjust('1 millis')
+        yield* callGate.waitForCount(4, () => calls.length, 'deferred background flush')
+        expect(calls).toHaveLength(4)
+        expect(calls[3]).toEqual({ sequence: 6, reason: MarketChangeReason.Data, at: eligibleAtMs })
 
         // Direct publishMarketChange never sleeps even on suppressed responses.
         mode = 'suppressed'
-        const tDirect = Date.now()
-        yield* publishMarketChange(receiver.url.origin, cfg, makeEvent(6, MarketChangeReason.Data), token).pipe(
-          Effect.timeout('200 millis'),
+        const beforeDirect = clock.currentTimeMillisUnsafe()
+        yield* withLiveTimeout(
+          publishMarketChange(receiver.url.origin, cfg, makeEvent(7, MarketChangeReason.Data), token),
+          '2 seconds',
+          'direct publishMarketChange',
         )
-        expect(Date.now() - tDirect).toBeLessThan(150)
+        expect(clock.currentTimeMillisUnsafe()).toBe(beforeDirect)
 
         // Hints arriving during cached suppression are retained and flushed once pacing expires
         // if suppression clears mid-window.
         const freshPublish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
         const beforeSuppressed = calls.length
-        yield* freshPublish(makeEvent(7, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
-        yield* freshPublish(makeEvent(8, MarketChangeReason.Data)).pipe(Effect.timeout('200 millis'))
-        expect(calls.length).toBe(beforeSuppressed + 1)
+        const suppressedAtMs = clock.currentTimeMillisUnsafe()
+        yield* withLiveTimeout(freshPublish(makeEvent(8, MarketChangeReason.Data)), '2 seconds', 'suppressed window #8')
+        yield* withLiveTimeout(freshPublish(makeEvent(9, MarketChangeReason.Data)), '2 seconds', 'suppressed window #9')
+        expect(calls).toHaveLength(beforeSuppressed + 1)
         mode = 'forwarded'
-        yield* Effect.sleep(`${marketHintSuppressedPaceMs + 150} millis`)
-        expect(calls.length).toBe(beforeSuppressed + 2)
-        expect(calls.at(-1)?.sequence).toBe(8)
+        yield* TestClock.adjust(`${marketHintSuppressedPaceMs - 1} millis`)
+        yield* withLiveTimeout(
+          freshPublish(makeEvent(10, MarketChangeReason.Data)),
+          '2 seconds',
+          'suppressed window #10 before expiry',
+        )
+        expect(calls).toHaveLength(beforeSuppressed + 1)
+        yield* TestClock.adjust('1 millis')
+        yield* callGate.waitForCount(beforeSuppressed + 2, () => calls.length, 'suppressed expiry flush')
+        expect(calls).toHaveLength(beforeSuppressed + 2)
+        expect(calls.at(-1)).toEqual({
+          sequence: 10,
+          reason: MarketChangeReason.Data,
+          at: suppressedAtMs + marketHintSuppressedPaceMs,
+        })
       }),
-    ),
+    ).pipe(Effect.provide(TestClock.layer())),
   )
 })
 
@@ -335,27 +406,35 @@ test('sync retryable Data error arms background retry while permanent 400 error 
     reason,
     eventId: marketChangedEventId(producerId, sequence),
   })
-  const calls: Array<{ sequence: number; status: number }> = []
+  const baseNowMs = Date.parse('2026-12-18T14:38:01.000Z')
+  const calls: Array<{ sequence: number; status: number; at: number }> = []
+  const callGate = makeCallGate()
   let failSeq1Once = true
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        yield* TestClock.setTime(baseNowMs)
+        const clock = yield* Clock.Clock
         const receiver = yield* Effect.acquireRelease(
           Effect.sync(() =>
             Bun.serve({
               port: 0,
               fetch: async (request) => {
                 const body = (await request.json()) as { sequence: number }
+                const nowMs = clock.currentTimeMillisUnsafe()
                 if (body.sequence === 1 && failSeq1Once) {
                   failSeq1Once = false
-                  calls.push({ sequence: body.sequence, status: 503 })
+                  calls.push({ sequence: body.sequence, status: 503, at: nowMs })
+                  callGate.notify(calls.length)
                   return new Response('temporary outage', { status: 503 })
                 }
                 if (body.sequence === 2) {
-                  calls.push({ sequence: body.sequence, status: 400 })
+                  calls.push({ sequence: body.sequence, status: 400, at: nowMs })
+                  callGate.notify(calls.length)
                   return new Response('bad request', { status: 400 })
                 }
-                calls.push({ sequence: body.sequence, status: 200 })
+                calls.push({ sequence: body.sequence, status: 200, at: nowMs })
+                callGate.notify(calls.length)
                 return Response.json({ wake: 'forwarded' })
               },
             }),
@@ -366,25 +445,34 @@ test('sync retryable Data error arms background retry while permanent 400 error 
         const token = Redacted.make('fixture-token')
         const publish = yield* makeMarketChangePublisher(receiver.url.origin, cfg, token)
 
-        const retryableResult = yield* Effect.result(publish(makeEvent(1, MarketChangeReason.Data)))
+        const retryableResult = yield* Effect.result(
+          withLiveTimeout(publish(makeEvent(1, MarketChangeReason.Data)), '2 seconds', 'retryable publish #1'),
+        )
         expect(Result.isFailure(retryableResult)).toBe(true)
-        // Background pacer must retry sequence 1 automatically after marketHintDeferredMaxPaceMs.
-        yield* Effect.sleep(`${marketHintDeferredMaxPaceMs + 150} millis`)
+        yield* TestClock.adjust(`${marketHintDeferredMaxPaceMs - 1} millis`)
+        expect(calls).toEqual([{ sequence: 1, status: 503, at: baseNowMs }])
+        // Background pacer must retry sequence 1 automatically at marketHintDeferredMaxPaceMs.
+        yield* TestClock.adjust('1 millis')
+        yield* callGate.waitForCount(2, () => calls.length, 'retryable background retry')
         expect(calls).toEqual([
-          { sequence: 1, status: 503 },
-          { sequence: 1, status: 200 },
+          { sequence: 1, status: 503, at: baseNowMs },
+          { sequence: 1, status: 200, at: baseNowMs + marketHintDeferredMaxPaceMs },
         ])
 
-        const permanentResult = yield* Effect.result(publish(makeEvent(2, MarketChangeReason.Data)))
+        const permanentResult = yield* Effect.result(
+          withLiveTimeout(publish(makeEvent(2, MarketChangeReason.Data)), '2 seconds', 'permanent publish #2'),
+        )
         expect(Result.isFailure(permanentResult)).toBe(true)
-        yield* Effect.sleep(`${marketHintDeferredMaxPaceMs + 100} millis`)
+        yield* TestClock.adjust(`${marketHintDeferredMaxPaceMs + 100} millis`)
+        yield* withLiveTimeout(publish(makeEvent(3, MarketChangeReason.Data)), '2 seconds', 'post-permanent publish #3')
         expect(calls).toEqual([
-          { sequence: 1, status: 503 },
-          { sequence: 1, status: 200 },
-          { sequence: 2, status: 400 },
+          { sequence: 1, status: 503, at: baseNowMs },
+          { sequence: 1, status: 200, at: baseNowMs + marketHintDeferredMaxPaceMs },
+          { sequence: 2, status: 400, at: baseNowMs + marketHintDeferredMaxPaceMs },
+          { sequence: 3, status: 200, at: baseNowMs + marketHintDeferredMaxPaceMs * 2 + 100 },
         ])
       }),
-    ),
+    ).pipe(Effect.provide(TestClock.layer())),
   )
 })
 
