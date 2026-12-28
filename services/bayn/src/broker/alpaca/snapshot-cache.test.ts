@@ -3276,6 +3276,37 @@ test('retains order pagination hints through pending fees and session replacemen
       const rows = next.snapshot.history.orders.rows
       expect(rows.map((row) => row.value.brokerOrderId)).toEqual(orders.map((order) => order.brokerOrderId))
       expect(Result.isSuccess(decodeObservedBrokerSnapshot(next))).toBe(true)
+
+      // A transport failure follows three validated pages after a second head shift.
+      orders.unshift({
+        ...inserted,
+        brokerOrderId: 'latest-head',
+        clientOrderId: 'latest-head-client',
+        submittedAt: '2026-11-12T18:00:02.000Z',
+      })
+      let requests = 0
+      const unavailable = new BrokerReadError({
+        operation: 'orders',
+        kind: BrokerReadErrorKind.Transport,
+        retryable: true,
+        message: 'fourth page unavailable',
+      })
+      const failure = yield* runCapture(6, nextCapture, {
+        ...replacement,
+        orders: (query) =>
+          query?.status === OrderCollection.All && ++requests === 4 ? Effect.fail(unavailable) : read.orders(query),
+      }).pipe(Effect.result)
+      expect(failure).toMatchObject({ _tag: 'Failure', failure: unavailable })
+
+      const restart = yield* makeBrokerObservationCapture(pages)
+      const resumedAt = yield* Clock.currentTimeMillis
+      allOrdersCalls = 0
+      const complete = yield* runCapture(7, restart, replacement)
+      const fresh = complete.snapshot.history.orders.rows
+      expect(fresh.map((row) => row.value.brokerOrderId)).toEqual(orders.map((row) => row.brokerOrderId))
+      expect(fresh.every((row) => Date.parse(row.evidence.observedAt) >= resumedAt)).toBe(true)
+      expect(allOrdersCalls).toBe(8)
+      expect(Date.parse(complete.completedAt) - resumedAt).toBe(150)
     }),
   )
 })

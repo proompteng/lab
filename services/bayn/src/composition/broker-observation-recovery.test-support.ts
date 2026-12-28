@@ -96,7 +96,7 @@ await mock.module('../broker/alpaca/session', () => ({
 }))
 await mock.module('../broker/alpaca/snapshot-cache', () => ({
   ...actualCapture,
-  makeBrokerObservationCapture: () =>
+  makeBrokerObservationCapture: (pages: ReturnType<typeof actualCapture.makeBrokerPageHints>) =>
     Effect.succeed(() =>
       Effect.gen(function* () {
         captures++
@@ -127,6 +127,10 @@ await mock.module('../broker/alpaca/snapshot-cache', () => ({
           return yield* mode === 'mixed'
             ? Effect.failCause(Cause.combine(Cause.fail(observationUnavailable('retryable read')), Cause.fail(failure)))
             : Effect.fail(failure)
+        }
+        if (mode === 'transport') {
+          if (pages.orders[0] !== '2026-11-01T12:00:00.040722800Z') throw new Error('missing prior order boundary')
+          pages.orders = ['2026-11-09T14:20:00.000Z']
         }
         return observedBrokerSnapshotFixture('test-account', startedAt)
       }).pipe(Effect.ensuring(Effect.sync(() => finalized++))),
@@ -160,13 +164,17 @@ const result = await Effect.runPromise(
           : yield* Effect.gen(function* () {
               yield* TestClock.adjust(60_000)
               return yield* Effect.promise(() =>
-                runtime.poll(new AbortController().signal, { captureId: 'second-capture' }),
+                runtime.poll(new AbortController().signal, {
+                  captureId: 'second-capture',
+                  ...(mode === 'transport' ? { orderPageHints: ['2026-11-01T12:00:00.040722800Z'] } : {}),
+                }),
               )
             })
       const metrics = yield* PrometheusMetrics.format()
       return {
         first: Exit.isSuccess(failed) ? failed.value.poll._tag : 'Failed',
         recovered: secondRun?.poll._tag,
+        hints: secondRun?.poll._tag === 'Published' ? secondRun.poll.orderPageHints : undefined,
         acquisitions,
         disposedAfterFirst,
         captures,
