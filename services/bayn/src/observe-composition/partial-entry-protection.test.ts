@@ -1284,7 +1284,12 @@ describe('partial-entry recovery, protection and bracket evidence end-to-end', (
       updatedAt: t2,
     }
     const terminalRecords = recordsFor(terminalEntry)
-    const flatOcoReconciliation = exactReconciliation(f.reconciliation, t2, [], siblingZeroFillOrders)
+    const flatOcoReconciliation = exactReconciliation(
+      f.reconciliation,
+      t2,
+      normalized.positions.positions.map((e) => ({ ...e.position, observedAt: t2 })),
+      siblingZeroFillOrders,
+    )
     const resumeOco = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(t2))

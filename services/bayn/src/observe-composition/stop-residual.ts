@@ -1,4 +1,4 @@
-import { Effect, Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
 import { validateRecovery, cancellationIdentity } from '../execution/coordinator-decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { AutonomousCycle } from '../cycle/model'
@@ -10,9 +10,11 @@ import {
   OrderStatus,
   OrderType,
   ReconciliationStatus,
+  isOcoProtection,
   type Intent,
   type Order,
 } from '../execution/contracts'
+import { IntentStore } from '../execution/intents/domain'
 import type { ReconciliationPassResult } from '../reconciler'
 import { executionDecisionPlannerInput } from '../shadow-decision-contract'
 import { TargetPlanStatus } from '../target-planner/index'
@@ -33,9 +35,9 @@ export const terminalOrder = (status: OrderStatus) =>
     status,
   )
 
-export const isPartialTarget = (order: Order) =>
+export const isPartialTarget = (order: Order, ocoParent = false) =>
   order.orderType === OrderType.Limit &&
-  order.parentBrokerOrderId !== undefined &&
+  (order.parentBrokerOrderId !== undefined || ocoParent) &&
   order.intentId !== undefined &&
   BigInt(order.filledQuantityAtoms) > 0n &&
   BigInt(order.filledQuantityAtoms) < BigInt(order.quantityAtoms ?? '0')
@@ -97,6 +99,16 @@ export const resumeResidualClose = (request: {
     }
     const { document } = closure
     const state = facts.brokerState
+    const ocoParentExit =
+      exit.orderType === OrderType.Limit && exit.parentBrokerOrderId === undefined && exit.intentId !== undefined
+        ? Option.match(
+            yield* (yield* IntentStore).read(exit.intentId).pipe(Effect.orElseSucceed(() => Option.none())),
+            {
+              onNone: () => false,
+              onSome: (stored) => isOcoProtection(stored.intent.protection),
+            },
+          )
+        : false
     if (
       closure.cycleId !== cycle.identity.cycleId ||
       closure.entryDecisionHash !== cycle.bindings.decisionHash ||
@@ -116,7 +128,7 @@ export const resumeResidualClose = (request: {
       state.unknownOrderCount !== 0 ||
       state.reconciliation.status !== facts.report.reconciliation.status ||
       !terminalOrder(exit.status) ||
-      (exit.orderType !== OrderType.StopLimit && !isPartialTarget(exit)) ||
+      (exit.orderType !== OrderType.StopLimit && !isPartialTarget(exit, ocoParentExit)) ||
       BigInt(exit.filledQuantityAtoms) <= 0n
     )
       return wait
