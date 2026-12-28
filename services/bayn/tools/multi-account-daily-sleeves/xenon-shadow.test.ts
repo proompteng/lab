@@ -24,6 +24,7 @@ import {
   learnXenonShadow,
   toLiveSessionSummaryForComparison,
   xenonShadowCompoundingConfig,
+  xenonShadowPolicy,
 } from './xenon-shadow'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
@@ -379,6 +380,17 @@ describe('xenon-shadow daily sleeves wiring', () => {
 
     const d1 = (await runScore(monday, makeXenonAuditInput(monday), reader)).xenonShadowDay!
     const d2 = (await runScore(tuesday, makeXenonAuditInput(tuesday), reader)).xenonShadowDay!
+    const priorPolicy = Result.getOrThrow(
+      canonicalHashV1Result({
+        ...xenonShadowPolicy,
+        version: 'bayn.xenon.shadow.v4',
+        controlProtocol: v58Protocol,
+      }),
+    )
+    const { contentHash: _hash, ...oldDay } = { ...d1, policy: priorPolicy }
+    const archived = { ...oldDay, contentHash: Result.getOrThrow(canonicalHashV1Result(oldDay)) }
+    expect(d1.policy).not.toBe(priorPolicy)
+    expect(learnXenonShadow(null, archived, '2026-12-22T10:20:00.000Z', 'a'.repeat(40))).toBeNull()
     const step1 = learnXenonShadow(null, d1, '2026-12-22T10:20:00.000Z', 'a'.repeat(40))
     expect(step1).not.toBeNull()
     expect(step1!.report.sessionsObserved).toBe(1)
@@ -1059,6 +1071,22 @@ describe('xenon-shadow daily sleeves wiring', () => {
     const parity = delayed.xenonShadowDay!.parity
     if (parity.status !== 'ok') throw new Error('Missing parity evidence')
     expect(parity.v59ApprovedChallenger?.status).toBe('MEASURED')
+    const precise = evals.map((ev) => ({
+      ...ev,
+      decidedAt: ev.barCloseAt.replace('.000Z', '.000000001Z'),
+    }))
+    const exact = await runScore(
+      day,
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: precise }),
+      reader,
+      v59Protocol,
+    )
+    const track = exact.xenonShadowDay!.parity
+    if (track.status !== 'ok') throw new Error('Missing precise parity evidence')
+    expect(track.v59ApprovedChallenger?.status).toBe('MEASURED')
+    expect(track.parity.v59ApprovalParity!.v59GatedTrajectoryLegs).toEqual(
+      parity.parity.v59ApprovalParity!.v59GatedTrajectoryLegs,
+    )
     // The m150 trade exits at m301 in the causal arms. A fresh m315 signal lacks an evaluation.
     expect(parity.v59CausalControlChallenger?.status).toBe('INCOMPLETE')
     expect(parity.v59CausalControlChallenger?.netPnlMicros).toBeNull()
