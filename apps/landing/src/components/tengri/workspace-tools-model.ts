@@ -1,10 +1,12 @@
 import { parseAppAddress, type AppPreviewTarget } from '@/lib/tengri/app-preview'
+import { parseReviewLink, type PullRequest } from '@/lib/tengri/review-target'
 
-export type WorkspaceTab = 'start' | 'app' | 'terminal' | 'chat' | 'page' | 'files' | 'browser'
-export type SideTool = Exclude<WorkspaceTab, 'start' | 'app'>
+export type WorkspaceTab = 'start' | 'app' | 'terminal' | 'chat' | 'page' | 'files' | 'browser' | 'review'
+export type SideTool = Exclude<WorkspaceTab, 'start' | 'app' | 'review'>
 export type BrowserNavigation = { id: string; url: string }
 
 type Destination =
+  | { kind: 'review'; pr: PullRequest }
   | { kind: 'app'; target: AppPreviewTarget }
   | { kind: 'browser'; url: string }
   | { kind: 'file'; query: string }
@@ -24,6 +26,8 @@ export function workspaceDestination(input: string): Destination {
     return invalid
   const target = parseAppAddress(value)
   if (target) return { kind: 'app', target }
+  const pr = parseReviewLink(value)
+  if (pr) return { kind: 'review', pr }
   if (/^(\d+([/?#]|$)|localhost([:/?#]|$)|127\.|\/\/)/i.test(value)) return invalid
   if (
     /^https?:\/\//i.test(value) ||

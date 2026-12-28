@@ -35,7 +35,7 @@ import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import {
   auditDecisionWorkerCount,
   projectAuditDecisionRow,
@@ -801,6 +801,7 @@ test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and bro
   expect(evidence.sessions[0]?.entries[0]).toMatchObject({
     id: intentId,
     sleeve: 'JEV_V58',
+    riskExpiresAt: document.deltaRisk[0]!.evaluation.decision.expiresAt,
     decidedAt: target.decidedAt,
     ...(expectedTag === undefined ? {} : { xenonTag: expectedTag }),
   })
@@ -1221,6 +1222,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       stopMicros: null,
       exitReferenceMicros: null,
       entryId: null,
+      submitStartedAt: t1In,
       openedAt: t1In,
       terminalAt: t1In,
       protective: false,
@@ -1390,6 +1392,14 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
 
   const report = analyzeProfitability(decoded)
   const decodedReceipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const entries = decodedReceipt.sessions[0]!.entries
+  expect(entries.find((entry) => entry.id === leg1IntentId)?.riskRemainingAtSubmitStartMs).toBe(
+    Date.parse(first.committed.deltaRisk[0]!.evaluation.decision.expiresAt) - Date.parse(t1In),
+  )
+  // The second order opened and filled, but has no submit-start evidence.
+  const decodedSecond = entries.find((entry) => entry.id === leg2IntentId)
+  expect(decodedSecond).toBeDefined()
+  expect(decodedSecond).not.toHaveProperty('riskRemainingAtSubmitStartMs')
   expect(decodedReceipt.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toEqual({
     basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
     policyHash: v59P2SingleLegSelectionPolicyHash,
@@ -2078,7 +2088,11 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
   const { calendar, sessionDate: date } = streamingFixtureRequest()
   const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === date)!.openAt)
 
-  const makeDoc = async (kind: 'planned' | 'veto' | 'pure-no-trade' | 'corrupt', minute: number, seedHex: string) => {
+  const makeDoc = async (
+    kind: 'planned' | 'veto' | 'pure-no-trade' | 'corrupt' | 'source-gap',
+    minute: number,
+    seedHex: string,
+  ) => {
     const proto = candidateJevProtocolV59Document
     const origin = originatingXenonDecisionMinute(minute, 2, proto) ?? minute
     const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
@@ -2108,7 +2122,20 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
               close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
             })),
           }
-        : { ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })) },
+        : {
+            ...raw,
+            bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })),
+            quotes:
+              kind === 'source-gap'
+                ? raw.quotes
+                    .filter(({ symbol }) => !['AAPL', 'INTC', 'QQQ', 'AMD'].includes(symbol))
+                    .map((quote) =>
+                      quote.symbol === 'NVDA'
+                        ? { ...quote, eventAt: new Date(Date.parse(observedAt) - 60_000).toISOString() }
+                        : quote,
+                    )
+                : raw.quotes,
+          },
       query,
     )
     const { xenonHistory, equityShortEligibility } = v59SessionFixture(
@@ -2259,15 +2286,28 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
     await makeDoc('veto', 2, '2'),
     await makeDoc('pure-no-trade', 5, '3'),
     await makeDoc('corrupt', 6, '4'),
+    await makeDoc('source-gap', 1, '5'),
+    await makeDoc('source-gap', 3, '6'),
   ]
   const account = built[0]!.account
   const rows = built.map((item) => item.row)
   const refs = rows.map(({ document_json: _json, ...ref }) => ref)
   const inline = rows.map((row) => projectAuditDecisionRow(row, account, date))
+  const [sourceGap, lastTick] = inline.slice(-2)
+  expect(sourceGap).toMatchObject({ verified: true, entries: [], jevEvaluations: [] })
+  expect(sourceGap!.skippedEntries).toHaveLength(4)
+  expect(Object.fromEntries(sourceGap!.skippedEntries.map(({ symbol, reason }) => [symbol, reason]))).toEqual({
+    AAPL: EntrySkipReason.SourceNotReady,
+    NVDA: EntrySkipReason.SourceStale,
+    INTC: EntrySkipReason.SourceNotReady,
+    QQQ: EntrySkipReason.SourceNotReady,
+  })
+  // The final grace tick cannot start a new pair, even with a complete quote feed.
+  expect(lastTick).toMatchObject({ verified: true, entries: [], jevEvaluations: [], skippedEntries: [] })
 
   const sql = postgresQueryFixture(
     Object.assign(
-      (parts: TemplateStringsArray) => {
+      (parts: TemplateStringsArray, entryKeys?: unknown) => {
         const q = parts.join('?').trimStart()
         if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (q.startsWith('WITH bounds'))
@@ -2275,7 +2315,8 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
             { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
           ])
         if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
-        if (q.includes('AS document_json')) return Effect.succeed(rows)
+        if (q.includes('AS document_json') && Array.isArray(entryKeys))
+          return Effect.succeed(rows.filter(({ key }) => entryKeys.includes(key)))
         if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         return Effect.succeed([])
       },

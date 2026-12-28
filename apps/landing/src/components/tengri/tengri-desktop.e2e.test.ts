@@ -1179,7 +1179,10 @@ for (const failure of [
 }
 
 test('cancels a pending model catalog retry when the chat window closes', async ({ page }) => {
-  await page.clock.install()
+  // Keep the one-second retry pending even if dispatching the close click
+  // takes longer on a busy browser. Advance beyond its deadline after close.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const options: MockOptions = {
     codexModelsError: { status: 503, error: 'Tengri control plane is unavailable' },
   }
@@ -1187,6 +1190,7 @@ test('cancels a pending model catalog retry when the chat window closes', async 
   await page.goto('/')
   const tengri = desktopWindow(page, 'Tengri')
   await expect(tengri.getByRole('alert')).toContainText('Tengri control plane is unavailable')
+  expect(mock.calls('codex-models')).toHaveLength(1)
   await exactButton(tengri, 'Close Tengri').click()
   await expect(tengri).toHaveCount(0)
   options.codexModelsError = undefined
