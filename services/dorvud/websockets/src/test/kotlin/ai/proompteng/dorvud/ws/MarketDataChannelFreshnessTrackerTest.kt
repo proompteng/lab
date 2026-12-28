@@ -623,4 +623,46 @@ class MarketDataChannelFreshnessTrackerTest {
     now += 60_001
     assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
   }
+
+  @Test
+  fun `IEX quote evidence stops at the open and needs completed current deliveries`() {
+    val open = Instant.parse("2026-12-28T14:30:00Z").toEpochMilli()
+    val quote = Instant.ofEpochMilli(open - 200_000)
+    var now = quote.toEpochMilli()
+    val tracker =
+      MarketDataChannelFreshnessTracker(
+        listOf("quotes", "bars"),
+        180_000,
+        0,
+        { now },
+        AlpacaMarketType.EQUITY,
+        equityFeed = EquityFeed.Iex,
+      )
+    tracker.recordSubscription(listOf("AAPL"))
+    tracker.recordProviderEvent("quotes", "AAPL")
+    val sequence = tracker.recordSerializedEvent("quotes", "AAPL")
+    tracker.recordKafkaSuccess("quotes", "AAPL", sequence, quote)
+    assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty())
+    now = open - 1
+    tracker.recordProviderEvent("bars", "AAPL")
+    tracker.recordKafkaSuccess("bars", "AAPL", tracker.recordSerializedEvent("bars", "AAPL"))
+    val proof = IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to quote))
+    tracker.recordQuoteCheck(proof)
+    assertTrue(tracker.ready())
+    now = open
+    assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty())
+    assertFalse(tracker.ready())
+    now = Instant.parse("2026-12-28T21:01:00Z").toEpochMilli()
+    tracker.recordProviderEvent("bars", "AAPL")
+    tracker.recordKafkaSuccess("bars", "AAPL", tracker.recordSerializedEvent("bars", "AAPL"))
+    tracker.recordQuoteCheck(proof.copy(checkedAtMs = now, expiresAtMs = now + 10_000))
+    assertTrue(tracker.ready())
+    tracker.recordDeliveryFailure("quotes", "AAPL")
+    assertFalse(tracker.ready())
+    tracker.clearSubscription()
+    tracker.recordSubscription(listOf("AAPL"))
+    tracker.recordKafkaSuccess("quotes", "AAPL", sequence, quote)
+    now += 181_000
+    assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty())
+  }
 }

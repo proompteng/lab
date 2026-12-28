@@ -1420,7 +1420,11 @@ describe('execution program close-only query deduplication', () => {
       writerFence: { check: Effect.void, transaction: (effect) => effect },
       riskPolicy,
       readFinalExecutionRiskContext: () =>
-        Effect.succeed({ dailyTradedNotionalMicros: '0', peakEquityMicros: '1000000000' }),
+        Effect.succeed({
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: '1000000000',
+          peakEquityMicros: '1000000000',
+        }),
       persistedCapitalGrants: {
         lockForSubmit: () => Effect.die('unused'),
         read: () => Effect.die('unused'),
