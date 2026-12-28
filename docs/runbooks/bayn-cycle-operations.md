@@ -52,6 +52,17 @@ Check the deployed revision and the controller's `RECOVERED` pass, then verify `
 the active kill state and current reconciliation in `GET /v1/status`. Confirm an actual usable decision or an explicit
 waiting reason in the native pass. A restored authority alone does not prove a decision, order or fill.
 
+### Verify a timed exit
+
+Jev warns when broker evidence is missing inside the exit window and logs an error if it is missing at the
+deadline. Both report `fillTiming=UNVERIFIED`. Check open orders, protection and remaining exposure immediately.
+The observation gap can end before the exit fills. `deadlineOverrunMs` measures when Bayn checked the deadline.
+
+Match the log's `cycleId` to its intents and broker fills. Reconcile the full entry quantity against all exit
+fills, including protective legs. Compare the final closing fill's `source_timestamp` with `maximumHoldDueAt`
+in UTC. An early fill can appear in a later snapshot. Treat any residual quantity or incomplete history as
+unresolved.
+
 ### Expired entry recovery during a reconciliation outage
 
 An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled
