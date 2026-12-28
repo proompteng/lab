@@ -150,7 +150,7 @@ const hold = (second: number, priceMicros: number) => {
   return { ...q, symbol: 'NVDA', side: OrderSide.Buy, observedAt: tickAt }
 }
 
-test('keeps actual HOLD peaks on their own clock and checks both books only for delayed marks', () => {
+test('keeps HOLD peaks causal and never skips a withdrawn quote in favor of the next mark', () => {
   const holds = [
     hold(6, 150000000),
     hold(8.5, 101000000),
@@ -174,7 +174,7 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
     reversal: {
       trigger: { tickAt: at(4509) },
       delayedMarks: [
-        { mark: { tickAt: at(4515) } },
+        { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
         { mark: { tickAt: at(4515) } },
         { mark: null },
         { mark: null },
@@ -191,7 +191,7 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
       reversal: {
         trigger: { tickAt: at(4506.5) },
         delayedMarks: [
-          { mark: { tickAt: at(4515) } },
+          { mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null },
           { mark: { tickAt: at(4515) } },
           { mark: null },
           { mark: null },
@@ -203,6 +203,54 @@ test('keeps actual HOLD peaks on their own clock and checks both books only for 
   expect(replayPositionGains(position(), [], holds)?.controller).toMatchObject({
     status: 'OBSERVED',
     peak: { grossMicros: '2000000' },
+  })
+})
+
+test('separates confirmed opportunities strictly before the request from prices reached during exit', () => {
+  const rows = [
+    mark(9, 101000000),
+    { ...mark(12, 109000000), stillDisplayed: false },
+    mark(15, 101000000),
+    mark(4506, 100200000),
+    mark(4512, 103000000),
+  ]
+  const atRequest = replayPositionGains(position(), rows, undefined, [], at(4506))
+  expect(atRequest).toMatchObject({
+    peak: { grossMicros: '18000000' },
+    reversal: null,
+    exitWindows: {
+      beforeRequest: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(9), grossMicros: '2000000' },
+        peakLessActualMicros: '3000000',
+      },
+      requestToFirstFill: {
+        confirmedSamples: 2,
+        peak: { tickAt: at(4512), grossMicros: '6000000' },
+        peakLessActualMicros: '7000000',
+      },
+    },
+  })
+  const justAfter = at(4506).replace('.000Z', '.000000001Z')
+  const later = replayPositionGains(position(), rows, undefined, [], justAfter)
+  expect(later?.exitWindows?.beforeRequest.confirmedSamples).toBe(3)
+  expect(later?.reversal?.trigger.tickAt).toBe(at(4506))
+  expect(replayPositionGains(position(), rows)?.exitWindows).toBeNull()
+  for (const invalid of ['invalid', at(5), at(5701)])
+    expect(replayPositionGains(position(), rows, undefined, [], invalid)).toBeNull()
+})
+
+test('preserves better fills, missing depth and short-side sign without fabricating an earlier price', () => {
+  const p = position(false)
+  const rows = [mark(9, 101000000), { ...mark(15, 98000000), stillDisplayed: false }]
+  const result = replayPositionGains(p, rows, undefined, [], at(10))
+  expect(result?.exitWindows).toMatchObject({
+    beforeRequest: {
+      confirmedSamples: 1,
+      peak: { grossMicros: '-2000000' },
+      peakLessActualMicros: '-1000000',
+    },
+    requestToFirstFill: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
   })
 })
 

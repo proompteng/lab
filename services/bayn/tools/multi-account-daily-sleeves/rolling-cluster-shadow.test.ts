@@ -589,6 +589,10 @@ test('the scheduled refresh replaces the provisional result exactly once without
   expect(gains.positions).toHaveLength(2)
   expect(gains.positions.find((row) => row.symbol === 'QQQ')).toMatchObject({
     exitTiming: timing,
+    exitWindows: {
+      beforeRequest: { confirmedSamples: 1, peak: { grossMicros: '2000000' }, peakLessActualMicros: '-2000000' },
+      requestToFirstFill: { confirmedSamples: 0, peak: null, peakLessActualMicros: null },
+    },
     samples: 1,
     controller: { status: 'OBSERVED', samples: 1, peak: { grossMicros: '3000000' } },
     actualGrossMicros: '4000000',
@@ -597,6 +601,7 @@ test('the scheduled refresh replaces the provisional result exactly once without
   })
   expect(gains.positions.find((row) => row.symbol === 'SMH')).toMatchObject({
     exitTiming: { status: 'UNAVAILABLE', reason: 'NO_BOUND_RELEASE_PLAN' },
+    exitWindows: null,
     samples: 1,
     controller: { status: 'NO_HOLDS' },
     actualGrossMicros: '-4000000',

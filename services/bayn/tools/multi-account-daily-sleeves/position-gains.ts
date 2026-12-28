@@ -16,7 +16,7 @@ import type { AuditClocks } from '@/tools/reports/live-profitability/live-profit
 import type { PaperAudit } from './settled-paper'
 
 const policy = {
-  id: 'xenon-mature-giveback.v2',
+  id: 'xenon-mature-giveback.v3',
   basis: 'IEX_FULL_SIZE_GROSS_MARKS_BEFORE_FIRST_EXIT_FILL',
   grantsLiveCapitalAuthority: false,
   gainTickMs,
@@ -25,7 +25,7 @@ const policy = {
   minimumHoldMinutes: 75,
   givebackBpsOfPeak: 5_000,
   delaysSeconds: [3, 6, 12, 30, 60],
-  delayedMarkBasis: 'IEX_VISIBLE_AND_STILL_DISPLAYED',
+  delayedMarkBasis: 'FIRST_VISIBLE_IEX_QUOTE_IF_STILL_DISPLAYED',
   toleranceSeconds: 9,
 } as const
 const tickNs = millisecondsAsNanos(gainTickMs)
@@ -43,17 +43,21 @@ export const replayPositionGains = (
   quotes: readonly GainQuote[],
   holds?: readonly JevPositionMark[] | null,
   brokerMarks: AuditSession['positionMarks'] = [],
+  exitRequestedAt?: string,
 ) => {
   const lastEntry = entered.at(-1)
   const firstExit = exited[0]
   if (lastEntry === undefined || firstExit === undefined) return null
   const start = ns(lastEntry.at)
   const end = ns(firstExit.at)
+  if (exitRequestedAt !== undefined && !isUtcSourceTimestamp(exitRequestedAt)) return null
+  const request = exitRequestedAt === undefined ? null : ns(exitRequestedAt)
   const qty = quantity(entered)
   const cost = tradedNotionalMicros(entered)
   const fills = [...entered, ...exited]
   if (
     start >= end ||
+    (request !== null && (request < start || request > end)) ||
     qty <= 0n ||
     cost <= 0n ||
     qty > BigInt(entry.quantityAtoms) ||
@@ -71,6 +75,25 @@ export const replayPositionGains = (
   const actual = sign * (tradedNotionalMicros(exited) - cost)
   const giveback = (best: bigint | null) =>
     best === null ? null : best > 0n && best > actual ? (best - actual).toString() : '0'
+
+  // This hindsight comparison is separate from the received quotes that can trigger a decision.
+  const confirmedWindow = (from: bigint, until: bigint) => {
+    let peak: Mark | null = null
+    let confirmedSamples = 0
+    for (const q of quotes) {
+      if (!q.stillDisplayed) continue
+      const tick = ns(q.tickAt)
+      if (tick < from || tick >= until) continue
+      confirmedSamples++
+      const gross = sign * ((BigInt(q.priceMicros) * qty) / quantityScale - cost)
+      if (peak === null || gross > BigInt(peak.grossMicros)) peak = { ...q, grossMicros: gross.toString() }
+    }
+    return {
+      confirmedSamples,
+      peak,
+      peakLessActualMicros: peak === null ? null : (BigInt(peak.grossMicros) - actual).toString(),
+    }
+  }
 
   // Broker marks explain account P&L. They lack displayed size and are never trigger or exit prices.
   const broker = () => {
@@ -103,8 +126,9 @@ export const replayPositionGains = (
   const delayed = (triggerAt: bigint, delaySeconds: number) => {
     const earliest = triggerAt + millisecondsAsNanos(delaySeconds * 1_000)
     const latest = earliest + millisecondsAsNanos(policy.toleranceSeconds * 1_000)
-    const q = quotes.find((row) => row.stillDisplayed && ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
-    if (q === undefined)
+    // Pick by receipt time first. An unseen withdrawal cannot steer us toward a later quote.
+    const q = quotes.find((row) => ns(row.tickAt) >= earliest && ns(row.tickAt) <= latest)
+    if (q === undefined || !q.stillDisplayed)
       return { delaySeconds, mark: null, deltaMicros: null, deltaAfter2BpsMicros: null, deltaAfter5BpsMicros: null }
     const value = (BigInt(q.priceMicros) * qty) / quantityScale
     const gross = sign * (value - cost)
@@ -157,6 +181,7 @@ export const replayPositionGains = (
       const best = BigInt(peak.grossMicros)
       if (
         breach === null &&
+        (request === null || tick < request) &&
         tick - start >= minHoldNs &&
         best * bps >= cost * BigInt(policy.armBps) &&
         (best - gross) * bps >= best * BigInt(policy.givebackBpsOfPeak)
@@ -218,6 +243,13 @@ export const replayPositionGains = (
     actualGrossMicros: actual.toString(),
     possibleTicks: Number((end - 1n) / tickNs - start / tickNs),
     confirmedSamples: quotes.filter((q) => q.stillDisplayed).length,
+    exitWindows:
+      request === null
+        ? null
+        : {
+            beforeRequest: confirmedWindow(start, request),
+            requestToFirstFill: confirmedWindow(request, end),
+          },
     ...archive,
     controller: observed(),
     broker: broker(),
@@ -386,14 +418,16 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   }
   const positions = []
   for (const ep of episodes) {
+    const exitTiming = measureExitTiming(ep, session, clocks)
     const row = replayPositionGains(
       ep,
       grouped.get(ep.entry.id) ?? [],
       invalid ? null : holds.get(ep.entry.id),
       session.positionMarks,
+      exitTiming.status === 'OBSERVED' ? exitTiming.exitRequestedAt : undefined,
     )
     if (row === null) return unavailable('INVALID_EPISODE')
-    positions.push({ ...row, exitTiming: measureExitTiming(ep, session, clocks) })
+    positions.push({ ...row, exitTiming })
   }
   if (result._tag === 'Failure') return { ...unavailable(result.failure.reason), positions } as const
   const missing = positions.filter((row) => row.peak === null).length
