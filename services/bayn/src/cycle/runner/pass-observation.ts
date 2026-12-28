@@ -1,9 +1,14 @@
 import { Schema } from 'effect'
 
+import { compareIntradayInstants } from '../../market-data/intraday/time'
 import { ExecutionBuildSchema } from '../../build'
 
 import {
   IsoDateSchema,
+  PositiveIntegerSchema,
+  PositiveMicrosSchema,
+  SymbolSchema,
+  UtcSourceTimestampSchema,
   Sha256Schema,
   StrictNonEmptyStringSchema,
   UtcDatabaseInstantSchema,
@@ -69,6 +74,33 @@ export const JevObservationReferencesSchema = Schema.Struct({
   complete: Schema.Boolean,
 })
 
+// Post-decision diagnostics only. These marks confer no trading or replay authority.
+export const JevPositionMarkSchema = Schema.Struct({
+  entryId: Sha256Schema,
+  symbol: SymbolSchema,
+  side: Schema.Literals(['BUY', 'SELL']),
+  observedAt: UtcInstantSchema,
+  eventAt: UtcSourceTimestampSchema,
+  ingestedAt: UtcSourceTimestampSchema,
+  priceMicros: PositiveMicrosSchema,
+  displayedShares: PositiveIntegerSchema,
+}).check(
+  Schema.makeFilter(
+    (mark) =>
+      compareIntradayInstants(mark.eventAt, mark.ingestedAt) <= 0 &&
+      compareIntradayInstants(mark.ingestedAt, mark.observedAt) <= 0,
+    { expected: 'a price already received at evaluation time' },
+  ),
+)
+export type JevPositionMark = typeof JevPositionMarkSchema.Type
+export const JevPositionMarksSchema = Schema.Array(JevPositionMarkSchema).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(4),
+  Schema.makeFilter((marks) => new Set(marks.map((m) => m.entryId)).size === marks.length, {
+    expected: 'one mark per held entry',
+  }),
+)
+
 export const cyclePassObservationSchemaForHold = <Hold extends { readonly evidence: { readonly observedAt: string } }>(
   positionHold: Schema.Codec<Hold>,
 ) =>
@@ -96,6 +128,7 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
       ),
       waitReason: Schema.optionalKey(CycleWaitReasonSchema),
       positionHold: Schema.optionalKey(positionHold),
+      positionMarks: Schema.optionalKey(JevPositionMarksSchema),
       protectionReleaseCycleId: Schema.optionalKey(Sha256Schema),
       entryAbstention: Schema.optionalKey(
         Schema.Union([
@@ -115,6 +148,7 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
     }).check(
       Schema.makeFilter(
         (observation) => {
+          if (observation.positionMarks?.some((mark) => mark.observedAt > observation.observedAt) === true) return false
           if (observation.closedEntryWindow !== undefined && observation.outcome !== 'WINDOW_CLOSED') return false
           if (
             observation.entryAbstention !== undefined &&
