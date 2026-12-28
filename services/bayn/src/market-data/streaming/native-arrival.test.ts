@@ -303,6 +303,8 @@ test('a valid large individual chunk still persists whole', async () => {
   const { chunks, ends, store } = memoryStore()
   const input = observation(1, Array.from({ length: 10_000 }, (_, index) => sha256(String(index))).join(''))
   const expected = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, input)]))
+  const bytes = JSON.stringify(nativeArrival(epoch, input)) + '\n'
+  expect(expected.header.compressedHash).toBe(sha256(gzipSync(bytes, { level: 1 })))
   expect(expected.compressed.byteLength).toBeGreaterThan(1_024 * 1_024)
   expect(expected.header.uncompressedBytes).toBeLessThan(4 * 1_024 * 1_024)
   const capture = await Effect.runPromise(
@@ -823,12 +825,14 @@ test('async chunk compression decodes identically to synchronous output and reje
   expect(Buffer.compare(asyncPreencoded.compressed, asyncDefault.compressed)).toBe(0)
   expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncDefault, epoch))).toEqual(records)
   expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncPreencoded, epoch))).toEqual(records)
-  expect(asyncDefault.header.recordsHash).toBe(syncChunk.header.recordsHash)
-  expect(asyncDefault.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
-  expect(asyncDefault.header.firstConsumerSequence).toBe(syncChunk.header.firstConsumerSequence)
-  expect(asyncDefault.header.lastConsumerSequence).toBe(syncChunk.header.lastConsumerSequence)
-  expect(asyncDefault.header.firstAvailableAtMs).toBe(syncChunk.header.firstAvailableAtMs)
-  expect(asyncDefault.header.lastAvailableAtMs).toBe(syncChunk.header.lastAvailableAtMs)
+  expect(asyncDefault).toEqual(syncChunk)
+
+  const bytes = Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''))
+  const compressed = gzipSync(bytes, { level: 1 })
+  const header = { ...syncChunk.header, compressedHash: sha256(compressed) }
+  const previous = { header, compressed, contentHash: Result.getOrThrow(canonicalHashV1Result(header)) }
+  expect(previous.contentHash).not.toBe(syncChunk.contentHash)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(previous, epoch))).toEqual(records)
   const mismatched = await Effect.runPromise(
     makeNativeArrivalChunkAsync(epoch, 0, null, records, ['only-one-line\n']).pipe(Effect.result),
   )
