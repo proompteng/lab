@@ -1015,9 +1015,28 @@ describe('xenon-shadow daily sleeves wiring', () => {
       makeAuditEval(`ov-${idx}-s1`, leg.symbol, leg.side, leg.tag, leg.signalMinute, 4_140),
       makeAuditEval(`ov-${idx}-s2`, leg.symbol, leg.side, leg.tag, leg.signalMinute + 1, 3_840),
     ])
+    const audit = makeXenonAuditInput(day, {
+      entries: [],
+      skippedEntries: [],
+      orders: [],
+      fills: [],
+      jevEvaluations: evals,
+    })
+    const delayed = await runScore(day, audit, reader, v59Protocol)
+    const parity = delayed.xenonShadowDay!.parity
+    if (parity.status !== 'ok') throw new Error('Missing parity evidence')
+    expect(parity.v59ApprovedChallenger?.status).toBe('MEASURED')
+    // The m150 trade exits at m301 in the causal arms. A fresh m315 signal lacks an evaluation.
+    expect(parity.v59CausalControlChallenger?.status).toBe('INCOMPLETE')
+    expect(parity.v59CausalControlChallenger?.netPnlMicros).toBeNull()
+    // With the m150 decision first approved during grace, both paths need the m315 evaluation.
+    const complete = evals.filter((ev) => ev.cycleId !== `${day}-cycle-150`)
+    for (const leg of detLegs.filter((leg) => leg.signalMinute === 150)) {
+      complete.push(makeAuditEval(`fresh-${leg.symbol}`, leg.symbol, leg.side, leg.tag, 315, 4_140))
+    }
     const scored = await runScore(
       day,
-      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: evals }),
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: complete }),
       reader,
       v59Protocol,
     )
