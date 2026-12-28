@@ -2025,14 +2025,14 @@ def test_study_cli_equity_and_reuse_overrides_reproduce_and_label_ledger_vs_simu
     p_ov = proof_ov.read_text(encoding="utf-8")
 
     ri = m_ov["reliabilityImpact"]
-    assert ri["ledgerAccount1EquityUsd"] == pytest.approx(92905.77)
-    assert ri["ledgerAccount1BuyingPowerUsd"] == pytest.approx(371623.08)
+    assert ri["account1EquityUsd"] == pytest.approx(92905.77)
+    assert ri["account1BuyingPowerUsd"] == pytest.approx(371623.08)
     assert ri["simulatedEquityUsd"] == pytest.approx(93005.28)
     assert ri["simulatedRegT4xBuyingPowerUsd"] == pytest.approx(372021.12)
     assert ri["equityOverrideApplied"] is True
     assert ri["allowIntradayProfitReuse"] is False
-    assert "account1EquityUsd" not in ri
-    assert "account1BuyingPowerUsd" not in ri
+    assert "ledgerAccount1EquityUsd" not in ri
+    assert "ledgerAccount1BuyingPowerUsd" not in ri
 
     v7 = m_ov["v55Blueprint"]["expectedPerformanceV7RegT3xDisclosed"]
     assert v7["simulatedEquityUsd"] == pytest.approx(93005.28)
@@ -2093,6 +2093,90 @@ def test_study_cli_equity_and_reuse_overrides_reproduce_and_label_ledger_vs_simu
     assert ri_def["equityOverrideApplied"] is False
     assert ri_def["allowIntradayProfitReuse"] is True
     assert ri_def["simulatedEquityUsd"] == pytest.approx(92905.77)
-    assert ri_def["ledgerAccount1EquityUsd"] == pytest.approx(92905.77)
+    assert ri_def["account1EquityUsd"] == pytest.approx(92905.77)
     assert "--equity-usd" not in ri_def["reproduceCommand"]
     assert "--no-intraday-profit-reuse" not in ri_def["reproduceCommand"]
+
+    # Toggling allow_intraday_profit_reuse at the same equity override produces distinct metrics and proof.
+    proof_tog, m_tog = run_w2_fullstack_study(
+        bundle,
+        verify_manifest=False,
+        warmup_sessions=4,
+        n_permutations=10,
+        n_bootstrap=100,
+        seed=42,
+        equity_usd=93005.28,
+        allow_intraday_profit_reuse=True,
+    )
+    assert m_tog != m_ov
+    assert proof_tog != p_ov
+    assert m_tog["reliabilityImpact"]["allowIntradayProfitReuse"] is True
+    assert "--equity-usd 93005.28" in m_tog["reliabilityImpact"]["reproduceCommand"]
+    assert "--no-intraday-profit-reuse" not in m_tog["reliabilityImpact"]["reproduceCommand"]
+
+
+def test_permutation_and_ranking_order_invariant_for_blank_ids_and_reject_ambiguous_dups() -> None:
+    d = "2026-11-10"
+    cfg = CompoundReplayConfig(
+        starting_equity_usd=93_005.28, slippage_bps_per_side=0.0, allow_intraday_profit_reuse=False
+    )
+    x = _proposal(
+        proposal_id="", symbol="NVDA", decision_minute=10.5, stop_price=99.5, target_price=101.0, setup_noul=0.9
+    )
+    y = _proposal(
+        proposal_id="", symbol="NVDA", decision_minute=10.5, stop_price=96.0, target_price=101.0, setup_noul=0.6
+    )
+    z = _proposal(
+        proposal_id="third", symbol="AMD", decision_minute=10.5, stop_price=99.5, target_price=101.0, setup_noul=0.8
+    )
+    bars = {s: _flat_bars(volume=100_000.0) for s in ((sym, d) for sym in ("NVDA", "AMD"))}
+    bars[("NVDA", d)][12] = _bar(100.0, 101.6, 99.9, 101.5, volume=100_000.0)
+    bars[("AMD", d)][13] = _bar(100.0, 100.1, 99.4, 99.45, volume=100_000.0)
+
+    def _perm(rows: list[JevProposalRecord]) -> dict[str, object]:
+        return _run_compound_permutation(
+            {d: rows},
+            [d],
+            bars,
+            lambda _d, p: 1.0 if p.setup_noul > 0.85 else 0.0,
+            cfg,
+            flow_admitted=None,
+            breadth_map=None,
+            n_draws=200,
+            seed=42,
+        )
+
+    assert _perm([x, y, z]) == _perm([z, y, x])
+
+    # NaN in a float field must remain comparable and order-invariant.
+    x_nan = replace(x, pm_range_bps=float("nan"))
+    y_nan = replace(y, pm_range_bps=float("nan"))
+    assert _perm([x_nan, y_nan, z]) == _perm([z, y_nan, x_nan])
+
+    # Indistinguishable duplicates (both aliased object and distinct copy) must raise ValueError.
+    with pytest.raises(ValueError, match="Ambiguous duplicate proposal"):
+        _perm([x, x, z])
+    with pytest.raises(ValueError, match="Ambiguous duplicate proposal"):
+        _perm([x, replace(x), z])
+
+    # Replay ranking must be strictly order-invariant on full primary-key ties with blank proposal_id.
+    t1 = replace(
+        _proposal(
+            proposal_id="",
+            symbol="NVDA",
+            decision_minute=10.5,
+            stop_price=99.5,
+            target_price=101.0,
+            setup_noul=0.80,
+            stop_noul=0.75,
+            prior_bar_volume=10_000.0,
+        ),
+        composite_rank=0.80,
+        modeled_rr=1.0,
+    )
+    t2 = replace(t1, prior_bar_volume=25_000.0)
+    tie_cfg = replace(cfg, max_concurrent_positions=1)
+    r_fwd = replay_compound_portfolio({d: [t1, t2]}, [d], bars, lambda *_: 1.0, tie_cfg)
+    r_rev = replay_compound_portfolio({d: [t2, t1]}, [d], bars, lambda *_: 1.0, tie_cfg)
+    assert r_fwd == r_rev
+    assert r_fwd.replay.trade_count == 1

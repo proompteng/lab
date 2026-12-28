@@ -25,7 +25,7 @@ import math
 import shlex
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import lru_cache
@@ -1824,7 +1824,15 @@ def replay_compound_portfolio(
                 score = eff_mult * base_score
                 # Match Jev's composite tie-break before support. Historical proposals
                 # only have stop distance as a proxy for modeled dollar loss.
-                key = (-score, -(p.composite_rank or 0.0), -p.p_min2, p.stop_bps, p.symbol, p.proposal_id)
+                key = (
+                    -score,
+                    -(p.composite_rank or 0.0),
+                    -p.p_min2,
+                    p.stop_bps,
+                    p.symbol,
+                    p.proposal_id,
+                    _proposal_sort_key(p),
+                )
                 ranked.append((key, eff_mult, p))
 
             ranked.sort(key=lambda item: item[0])
@@ -2048,8 +2056,31 @@ def _summarize_compound_result(cres: CompoundReplayResult) -> dict[str, Any]:
     }
 
 
-def _proposal_sort_key(p: JevProposalRecord) -> tuple[float, str, str, int, str]:
-    return (p.decision_minute, p.symbol, p.proposal_id, p.direction, p.setup)
+def _canonical_field_key(value: Any) -> tuple[Any, ...]:
+    if value is None:
+        return (0,)
+    if isinstance(value, bool):
+        return (1, int(value))
+    if isinstance(value, float):
+        if math.isnan(value):
+            return (2, 1, 0.0)
+        return (2, 0, 0.0 if value == 0.0 else value)
+    return (1, value)
+
+
+def _proposal_sort_key(p: JevProposalRecord) -> tuple[Any, ...]:
+    return (
+        _canonical_field_key(p.decision_minute),
+        _canonical_field_key(p.symbol),
+        _canonical_field_key(p.proposal_id),
+        _canonical_field_key(p.direction),
+        _canonical_field_key(p.setup),
+        *(
+            _canonical_field_key(getattr(p, f.name))
+            for f in fields(JevProposalRecord)
+            if f.name not in ("decision_minute", "symbol", "proposal_id", "direction", "setup")
+        ),
+    )
 
 
 def _run_compound_loso(
@@ -2155,39 +2186,37 @@ def _run_compound_permutation(
     ).replay
     obs = obs_res.total_pnl_usd
 
-    ordered_by_date: dict[str, list[JevProposalRecord]] = {
-        d: sorted(proposals_by_date.get(d, ()), key=_proposal_sort_key) for d in eval_dates
-    }
-    has_value_dups = any(len(set(ordered_by_date[d])) != len(ordered_by_date[d]) for d in eval_dates)
-    base_mults: dict[str, list[float]] = {d: [cand_mfn(d, p) for p in ordered_by_date[d]] for d in eval_dates}
+    keyed_by_date: dict[str, list[tuple[tuple[Any, ...], JevProposalRecord]]] = {}
+    for d in eval_dates:
+        keyed = sorted(((_proposal_sort_key(p), p) for p in proposals_by_date.get(d, ())), key=lambda item: item[0])
+        for i in range(1, len(keyed)):
+            if keyed[i][0] == keyed[i - 1][0]:
+                dup = keyed[i][1]
+                raise ValueError(
+                    f"Ambiguous duplicate proposal in session {d!r} "
+                    f"(symbol={dup.symbol!r}, proposal_id={dup.proposal_id!r}, "
+                    f"decision_minute={dup.decision_minute!r}); cannot assign order-invariant permutation"
+                )
+        keyed_by_date[d] = keyed
+
+    base_mults: dict[str, list[float]] = {d: [cand_mfn(d, p) for _k, p in keyed_by_date[d]] for d in eval_dates}
     rng = np.random.default_rng(seed)
     perm_totals = np.empty(n_draws, dtype=float)
     incomplete_draws = 0
     for draw in range(n_draws):
-        if has_value_dups:
-            id_lookup: dict[int, float] = {}
-            for d in eval_dates:
-                arr = base_mults[d].copy()
-                rng.shuffle(arr)
-                for p, val in zip(ordered_by_date[d], arr, strict=True):
-                    id_lookup[id(p)] = val
+        key_lookup: dict[tuple[str, tuple[Any, ...]], float] = {}
+        for d in eval_dates:
+            arr = base_mults[d].copy()
+            rng.shuffle(arr)
+            for (k, _p), val in zip(keyed_by_date[d], arr, strict=True):
+                key_lookup[(d, k)] = val
 
-            def _perm_mfn(_d: str, p: JevProposalRecord, lk: dict[int, float] = id_lookup) -> float:
-                return lk[id(p)]
-        else:
-            val_lookup: dict[tuple[str, JevProposalRecord], float] = {}
-            for d in eval_dates:
-                arr = base_mults[d].copy()
-                rng.shuffle(arr)
-                for p, val in zip(ordered_by_date[d], arr, strict=True):
-                    val_lookup[(d, p)] = val
-
-            def _perm_mfn(
-                d: str,
-                p: JevProposalRecord,
-                lk: dict[tuple[str, JevProposalRecord], float] = val_lookup,
-            ) -> float:
-                return lk[(d, p)]
+        def _perm_mfn(
+            d: str,
+            p: JevProposalRecord,
+            lk: dict[tuple[str, tuple[Any, ...]], float] = key_lookup,
+        ) -> float:
+            return lk[(d, _proposal_sort_key(p))]
 
         draw_res = replay_compound_portfolio(
             proposals_by_date,
@@ -3039,8 +3068,8 @@ def run_w2_fullstack_study(
             "wave2LedgerSha256": ledger_sha,
             "oosSessions": len(oos_dates),
             "oosDateRange": f"{oos_dates[0]}..{oos_dates[-1]}",
-            "ledgerAccount1EquityUsd": ledger_equity_usd,
-            "ledgerAccount1BuyingPowerUsd": ledger_buying_power_usd,
+            "account1EquityUsd": ledger_equity_usd,
+            "account1BuyingPowerUsd": ledger_buying_power_usd,
             "simulatedEquityUsd": simulated_equity_usd,
             "simulatedRegT4xBuyingPowerUsd": round(simulated_regt_bp_usd, 2),
             "equityOverrideApplied": equity_override_applied,
