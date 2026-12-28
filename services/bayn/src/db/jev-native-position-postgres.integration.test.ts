@@ -95,18 +95,24 @@ describeNativeJevPostgres((postgres) => {
     { reason: JevExitReason.ProfitTarget, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.ProtectiveStop, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false },
+    { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false, sibling: 'pending release' },
+    { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false, sibling: 'at hard deadline' },
+    { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false, sibling: 'reanchoring' },
+    { reason: JevExitReason.ProtectiveStop, delayMs: 0, measuredSql: false, sibling: 'pending release' },
     { reason: JevExitReason.ProfitTarget, delayMs: 500, measuredSql: false },
     { reason: JevExitReason.ProfitTarget, delayMs: 15_000, measuredSql: false },
     { reason: JevExitReason.ProfitTarget, delayMs: 50, measuredSql: true },
     { reason: JevExitReason.ProfitTarget, delayMs: 15_000, measuredSql: true },
   ])(
     'protection cancellation retains its original cause through durable recovery: %j',
-    async ({ reason, delayMs, measuredSql }) => {
+    async ({ reason, delayMs, measuredSql, sibling }) => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
           const { portfolio, managed } = yield* seedManagedPosition({
             nativeProtection: 'strategy',
-            ...(reason === JevExitReason.MaximumHold ? { heldMinutes: 44.5 } : {}),
+            ...(reason === JevExitReason.MaximumHold
+              ? { heldMinutes: sibling === 'at hard deadline' ? 45 : 44.5 }
+              : {}),
           })
           const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
           const input = {
@@ -158,6 +164,81 @@ describeNativeJevPostgres((postgres) => {
             }),
           )
           const store = yield* IntentStore
+          if (sibling !== undefined) {
+            const fence = yield* WriterFence
+            const position = portfolio.brokerState.positions[0]
+            if (position === undefined) throw new Error('Expected protected position')
+            yield* fence.transaction(
+              Effect.gen(function* () {
+                yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS SELECT * FROM public.autonomous_cycles`
+                yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS SELECT * FROM public.intents`
+                yield* sql`CREATE TEMP TABLE native_protection_cancel_commands
+                  (LIKE public.native_protection_cancel_commands INCLUDING DEFAULTS) ON COMMIT DROP`
+                const siblingId = '9'.repeat(64)
+                yield* sql`CREATE TEMP TABLE sibling ON COMMIT DROP AS SELECT * FROM intents WHERE intent_id=${intentId}`
+                yield* sql`UPDATE sibling SET intent_id=${siblingId},cycle_id=${siblingId},symbol='SMH'`
+                yield* sql`INSERT INTO intents SELECT * FROM sibling`
+                yield* sql`UPDATE autonomous_cycles SET cycle_id=${siblingId} WHERE cycle_id=${nativeInput.cycleId}`
+                yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles`
+                yield* sql`INSERT INTO native_protection_cancel_commands(intent_id,account_id,broker_order_id,requested_at,reanchor)
+                  VALUES (${siblingId},${replayAccountId},'smh-child',${observedAt},${sibling === 'reanchoring'})`
+                const admit = (quantityAtoms: string, trigger: JevExitReason = reason) => {
+                  const entry = portfolio.brokerState.orders[0]
+                  if (entry === undefined) throw new Error('Expected entry order')
+                  const partialSell = {
+                    ...entry,
+                    symbol: 'SMH',
+                    brokerOrderId: 'smh-close',
+                    clientOrderId: 'smh-close-client',
+                    intentId: '8'.repeat(64),
+                    side: OrderSide.Sell,
+                    quantityAtoms: '2000000000',
+                    filledQuantityAtoms: '1000000000',
+                    status: OrderStatus.PartiallyFilled,
+                  }
+                  const book = {
+                    ...portfolio.brokerState,
+                    orders:
+                      quantityAtoms === '1000000000'
+                        ? [...portfolio.brokerState.orders, partialSell]
+                        : portfolio.brokerState.orders,
+                    positions: [
+                      position,
+                      { ...position, symbol: 'SMH', quantityAtoms },
+                      { ...position, symbol: 'QQQ' },
+                    ],
+                  }
+                  const hash = Result.getOrThrow(reconciledStateHash(book))
+                  const reconciliation = { ...book.reconciliation, expectedHash: hash, observedHash: hash }
+                  return store.beginProtectionCancel(intentId, brokerOrderId, observedAt, {
+                    ...management.target,
+                    reason: trigger,
+                    evidence: {
+                      ...management.target.evidence,
+                      portfolio: {
+                        ...portfolio,
+                        concurrentDisjointPositions: true,
+                        brokerState: { ...book, reconciliation },
+                      },
+                    },
+                  })
+                }
+                if (sibling === 'at hard deadline') expect(management.target.evidence.maximumHoldExitAt).toBeUndefined()
+                if (reason === JevExitReason.ProtectiveStop || sibling !== 'pending release') {
+                  expect((yield* admit(position.quantityAtoms))._tag).toBe('New')
+                  return
+                }
+                expect((yield* admit(position.quantityAtoms))._tag).toBe('NotEligible')
+                expect((yield* admit('1000000000'))._tag).toBe('NotEligible')
+                expect((yield* admit('1000000000', JevExitReason.XenonPhaseClose))._tag).toBe('NotEligible')
+                expect((yield* admit('-1000000000', JevExitReason.XenonRebalance))._tag).toBe('NotEligible')
+                expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
+                expect((yield* admit('0'))._tag).toBe('New')
+                expect((yield* admit(position.quantityAtoms))._tag).toBe('PendingUnknown')
+              }),
+            )
+            return
+          }
           if (delayMs > 0) {
             const fence = yield* WriterFence
             const simulation = measuredSql

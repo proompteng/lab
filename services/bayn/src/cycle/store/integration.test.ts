@@ -627,6 +627,54 @@ describePostgres('PostgreSQL intraday cycle store', () => {
     },
   )
 
+  test('after restart, unfinished releases precede protected siblings even when the older entry is first', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* CycleStore
+        const sql = yield* PgClient.PgClient
+        for (const ordinal of [1, 2, 3]) {
+          const candidate = draft(undefined, undefined, ordinal)
+          yield* store.acquire(candidate, acquiredAt)
+          yield* store.activate(candidate.identity.cycleId, activatedAt)
+        }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS SELECT * FROM public.autonomous_cycles`
+            yield* sql`UPDATE autonomous_cycles SET snapshot_id=repeat('a',64),decision_hash=repeat('b',64)`
+            yield* sql`CREATE TEMP TABLE execution_shadow_decision_metadata ON COMMIT DROP AS
+              SELECT cycle_id, decision_hash, 'bayn.paper-cycle-decision.v2' AS schema_version, 'PAPER' AS mode,
+                'PLANNED' AS target_plan_status, jsonb_build_array(cycle_id) AS ordered_intent_ids,
+                decision_hash AS strategy_decision_hash FROM autonomous_cycles`
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS
+              SELECT account_id, cycle_id, cycle_id AS intent_id, decision_hash, 'TERMINAL' AS state,
+                'FILLED' AS terminal_outcome FROM autonomous_cycles`
+            yield* sql`CREATE TEMP TABLE mutation_events ON COMMIT DROP AS
+              SELECT intent_id, 'SUBMIT' AS operation, 'SUBMIT_ACCEPTED' AS event_type, 1 AS sequence FROM intents`
+            yield* sql`CREATE TEMP TABLE native_protection_cancel_commands
+              (LIKE public.native_protection_cancel_commands INCLUDING DEFAULTS) ON COMMIT DROP`
+            const read = () =>
+              makeCycleQueries(sql)
+                .selectUnfinishedCycles({ qualificationRunId, accountId })
+                .pipe(Effect.map((cycles) => cycles.map((cycle) => cycle.identity.entryAttemptOrdinal)))
+            const cancel = (ordinal: number, at: string, reanchor = false) => sql`
+              INSERT INTO native_protection_cancel_commands(intent_id, account_id, broker_order_id, requested_at, reanchor)
+              SELECT cycle_id, account_id, 'child', ${at}, ${reanchor} FROM autonomous_cycles
+              WHERE entry_attempt_ordinal = ${ordinal}`
+            yield* cancel(3, '2026-08-28T18:59:00Z', true)
+            expect(yield* read()).toEqual([1, 2, 3])
+            yield* cancel(2, '2026-08-28T19:00:01Z')
+            expect(yield* read()).toEqual([2, 1, 3])
+            yield* cancel(1, '2026-08-28T19:00:56Z')
+            yield* cancel(2, '2026-08-28T19:00:59Z')
+            expect(yield* read()).toEqual([2, 1, 3])
+            yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE entry_attempt_ordinal=2`
+            expect(yield* read()).toEqual([1, 3])
+          }),
+        )
+      }),
+    )
+  })
+
   test('unfinished recovery avoids historical decision payload reads', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
