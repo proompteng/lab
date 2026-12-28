@@ -112,6 +112,31 @@ function Note({ note }: { note: ReviewComment }) {
   )
 }
 
+function EarlierCode({ hunk }: { hunk: string }) {
+  // GitHub includes the hunk from its beginning up to the commented
+  // line, which can mean hundreds of lines for a newly added file.
+  const rows = hunk.replace(/\n$/, '').split('\n')
+  const earlier = rows.slice(0, -6)
+  return (
+    <div className={s.earlierCode}>
+      {earlier.length > 0 && (
+        <details>
+          <summary>Show earlier context</summary>
+          <pre className={s.oldDiff}>{earlier.join('\n')}</pre>
+        </details>
+      )}
+      <pre className={s.oldDiff}>
+        {rows.slice(-6).map((line, index) => (
+          <span key={index} data-prefix={line[0]}>
+            {line}
+            {index < Math.min(rows.length, 6) - 1 ? '\n' : ''}
+          </span>
+        ))}
+      </pre>
+    </div>
+  )
+}
+
 export function Thread({ thread, inDiff = false }: { thread: CommentThread; inDiff?: boolean }) {
   const [reply, setReply] = useState(false)
   const { submit, showDiff, draft, pr } = useReview()
@@ -133,7 +158,7 @@ export function Thread({ thread, inDiff = false }: { thread: CommentThread; inDi
           {!note.line && <small>Earlier revision</small>}
         </div>
       )}
-      {!note.line && note.diff_hunk && <pre className={s.oldDiff}>{note.diff_hunk}</pre>}
+      {!note.line && note.diff_hunk && <EarlierCode hunk={note.diff_hunk} />}
       <Note note={note} />
       {replies.map((item) => (
         <Note key={item.id} note={item} />

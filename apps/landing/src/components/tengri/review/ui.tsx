@@ -262,22 +262,40 @@ export function Markdown({ text }: { text: string }) {
         remarkPlugins={[remarkGfm]}
         skipHtml
         components={{
-          a: ({ href, children }) => {
+          a: ({ node, href, children }) => {
+            // A linked build badge already has a destination. Keep one
+            // focus target instead of nesting a second attachment link.
+            const badge = node?.children.length === 1 ? node.children[0] : null
+            const label =
+              badge?.type === 'element' && badge.tagName === 'img'
+                ? String(badge.properties.alt || 'View attachment')
+                : children
             const link = href ? URL.parse(href, githubPullUrl(pr))?.href : null
             const target = link ? parseReviewLink(link) : null
             if (target && open)
               return (
                 <button type="button" onClick={() => open(target)}>
-                  {children}
+                  {label}
                 </button>
               )
-            return <External href={link}>{children}</External>
+            return <External href={link}>{label}</External>
           },
-          img: ({ src, alt }) => (
-            <External href={typeof src === 'string' ? src : ''}>
-              {alt || 'View attachment'} <ExternalLink size={12} />
-            </External>
-          ),
+          img: ({ src, alt }) => {
+            const href = typeof src === 'string' ? src : ''
+            // Show the review priority without fetching third-party badge images.
+            const priority = /^https:\/\/img\.shields\.io\/badge\/(P[0-3])-/.exec(href)?.[1]
+            if (priority && alt === priority + ' Badge')
+              return (
+                <span className={s.priority} data-priority={priority}>
+                  {priority}
+                </span>
+              )
+            return (
+              <External href={href} className={s.attachment}>
+                {alt || 'View attachment'} <ExternalLink size={12} />
+              </External>
+            )
+          },
           input: ({ checked }) => (
             <input
               type="checkbox"

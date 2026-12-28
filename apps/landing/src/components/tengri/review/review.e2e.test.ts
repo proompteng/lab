@@ -70,6 +70,33 @@ test('Tengri settings share private review instructions with the inbox without s
   await expect(composerInput(win)).toHaveValue('Draft to keep')
 })
 
+test('an earlier revision starts at the commented code and renders priorities without a remote image', async ({
+  page,
+}) => {
+  const { panel, sample, open } = await setup(page)
+  const note = sample.comments[0]
+  note.line = null
+  note.original_line = 48
+  note.diff_hunk = '@@ -0,0 +1,48 @@\n' + '+earlier\n'.repeat(42) + '+nearby\n'.repeat(5) + '+reviewed'
+  note.body = '**<sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub>  Check this value**'
+  note.body += '\n\n[![CI](https://img.shields.io/badge/build-green)](https://github.com/studio/sunrise/actions)'
+  await open()
+  const thread = panel.locator('[data-note="301"]')
+  await expect(thread.getByRole('link', { name: 'CI', exact: true })).toHaveAttribute(
+    'href',
+    'https://github.com/studio/sunrise/actions',
+  )
+  await expect(thread.locator('a a')).toHaveCount(0)
+  await expect(thread.getByText('P2', { exact: true })).toBeVisible()
+  await expect(thread.locator('img[src*="shields.io"]')).toHaveCount(0)
+  await expect(thread.getByText('+reviewed', { exact: true })).toBeVisible()
+  const earlier = thread.locator('details pre')
+  await expect(earlier).toBeHidden()
+  await thread.getByText('Show earlier context').click()
+  await expect(earlier).toContainText('@@ -0,0 +1,48 @@')
+  await expect(earlier).toBeVisible()
+})
+
 test('a link to an approval with no summary reveals it even after filtering activity', async ({ page }) => {
   const { pane, panel, win } = await setup(
     page,

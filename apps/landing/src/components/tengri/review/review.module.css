@@ -495,6 +495,52 @@ img.avatar {
 .markdown :where(h1, h2, h3, h4):first-child {
   margin-top: 0;
 }
+.markdown .attachment {
+  display: inline;
+}
+.attachment svg {
+  display: inline;
+  vertical-align: -0.15em;
+  width: 0.9em;
+  height: 0.9em;
+}
+.priority {
+  display: inline-block;
+  border-radius: 5px;
+  background: #493918;
+  color: #ffcf64;
+  font-size: 0.83em;
+  font-weight: 600;
+  line-height: 1.45;
+  padding: 0 5px;
+  margin-right: 0.18em;
+  vertical-align: 0.07em;
+}
+.priority[data-priority='P0'],
+.priority[data-priority='P1'] {
+  background: #482626;
+  color: #ffaaa0;
+}
+.priority[data-priority='P3'] {
+  background: #243d35;
+  color: #90d1b2;
+}
+.earlierCode summary {
+  padding: 4px 11px;
+  color: var(--muted);
+  font-size: 12px;
+  background: #18181a;
+}
+.earlierCode .oldDiff {
+  border-radius: 0;
+  overflow-wrap: anywhere;
+}
+.oldDiff [data-prefix='+'] {
+  color: #a5dfaf;
+}
+.oldDiff [data-prefix='-'] {
+  color: #ffaaa0;
+}
 .markdown :where(pre),
 .oldDiff {
   max-height: 340px;
