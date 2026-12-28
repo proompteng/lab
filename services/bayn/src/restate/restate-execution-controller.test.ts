@@ -36,6 +36,7 @@ import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,
+  executionControllerBoundedRetryDelayMs,
   executionControllerBrokerReadinessMaximumCycles,
   executionControllerDeploymentCompletionMaximumAttempts,
   executionControllerDeploymentCompletionPollIntervalMs,
@@ -4166,5 +4167,293 @@ describe('native Restate execution controller', () => {
         idempotencyKey: 'bayn-execution-wake-7-13',
       }),
     ])
+  })
+
+  test('executionControllerBoundedRetryDelayMs preserves earlier pending deadlines without hot-looping stale ones', () => {
+    const nowMs = Date.parse('2026-12-28T15:00:03.100Z')
+    expect(executionControllerBoundedRetryDelayMs(30_000, undefined, nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, 'not-a-timestamp', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:05.000Z', nowMs)).toBe(1_900)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:01:00.000Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:03.100Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:02.000Z', nowMs)).toBe(30_000)
+    expect(executionControllerBoundedRetryDelayMs(30_000, '2026-12-28T15:00:03.100Z', nowMs - 0.25)).toBe(1)
+  })
+
+  test('preserves a pending JEV_POSITION_HELD protection deadline across early-wake exhaustion, preemption, replay, and stale rollover', async () => {
+    const t0 = Date.parse('2026-12-28T15:00:00.000Z')
+    const dueAtMs = t0 + 5_000
+    const dueAt = new Date(dueAtMs).toISOString()
+    const maxAttempts = executionControllerAdvanceMaximumAttempts(false)
+    let nowMs = t0
+    let healthy = false
+    let currentInvocationId = 'inv_wake_0'
+    let sendCount = 0
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 0,
+      nextSequence: 13,
+      nextDueAt: dueAt,
+      lastBrokerSnapshotHash: '0'.repeat(64),
+    })
+    const privateState = new Map<string, unknown>([['deadlineTick', 'inv_deadline']])
+    const deliveries: Delivery[] = []
+    const cancelled: string[] = []
+    const sentByKey = new Map<string, string>()
+    const context = {
+      key: controllerKey,
+      get: async (key: string) => (key === 'controller' ? state : (privateState.get(key) ?? null)),
+      set: (key: string, value: unknown) => {
+        if (key === 'controller') state = Result.getOrThrow(decodeExecutionControllerState(value))
+        else privateState.set(key, value)
+      },
+      clear: (key: string) => {
+        privateState.delete(key)
+      },
+      run: async <A>(_name: string, action: () => Promise<A>) => action(),
+      date: {
+        now: async () => nowMs,
+        toJSON: async () => new Date(nowMs).toISOString(),
+      },
+      request: () => ({ id: currentInvocationId, attemptCompletedSignal: new AbortController().signal }),
+      invocation: (id: { toString(): string }) => ({
+        cancel: () => cancelled.push(id.toString()),
+      }),
+      genericSend: (delivery: Delivery) => {
+        deliveries.push(delivery)
+        const existingId = delivery.idempotencyKey === undefined ? undefined : sentByKey.get(delivery.idempotencyKey)
+        const id = existingId ?? `inv_send_${++sendCount}`
+        if (existingId === undefined && delivery.idempotencyKey !== undefined) {
+          sentByKey.set(delivery.idempotencyKey, id)
+        }
+        return { invocationId: Promise.resolve(InvocationIdParser.fromString(id)) }
+      },
+    } as unknown as TestContext
+    const object = makeController(
+      config,
+      {
+        prepareActivation: async () => undefined,
+        projectState: async () => undefined,
+        log: async () => undefined,
+        advance: async () => {
+          if (!healthy) throw new Error('transient outage')
+          const completedAt = new Date(nowMs).toISOString()
+          return {
+            completedAt,
+            observation: {
+              result: 'SUCCESS' as const,
+              observedAt: completedAt,
+              outcome: 'RECOVERED' as const,
+              recoveryAction: 'WAITING' as const,
+              waitReason: 'JEV_POSITION_HELD' as const,
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Completed,
+              receiptHash: 'e'.repeat(64),
+              nextDelayMs: 60_000,
+            },
+          }
+        },
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => nowMs },
+    )
+    const rawObject = (
+      object as unknown as {
+        readonly object: {
+          readonly tick: (ctx: TestContext, candidate: unknown) => Promise<void>
+          readonly wake: (ctx: TestContext, candidate: unknown) => Promise<void>
+        }
+      }
+    ).object
+
+    // Early wake failing attempts 0 and 1 while deadlineTick is still armed keeps normal 1000ms / 2000ms backoff.
+    nowMs = t0 + 100
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: 0,
+    })
+    expect(deliveries[0]?.delay).toBe(1_000)
+    deliveries.length = 0
+
+    nowMs = t0 + 1_100
+    currentInvocationId = 'inv_wake_1'
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: 1,
+      issuedAt: new Date(t0 + 100).toISOString(),
+    })
+    expect(deliveries[0]?.delay).toBe(2_000)
+    deliveries.length = 0
+
+    // Exhausting attempt 2 at +3100ms cancels deadlineTick (single owner) and clamps recovery delay to 1900ms (dueAt).
+    nowMs = t0 + 3_100
+    currentInvocationId = 'inv_wake_2'
+    const exhaustedTick = {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: maxAttempts - 1,
+      issuedAt: new Date(t0 + 100).toISOString(),
+    }
+    await rawObject.tick(context, exhaustedTick)
+    expect(cancelled).toEqual(['inv_deadline'])
+    expect(privateState.get('deadlineTick')).toBeUndefined()
+    const firstRecovery = deliveries[0]!
+    expect(firstRecovery.delay).toBe(1_900)
+    const firstRecoveryWaiting = structuredClone(privateState.get('recoveryWaiting'))
+    const firstRecoveryParam = firstRecovery.parameter as { retryWindowHash: string; recoveryWindow: number }
+
+    // Replaying the exhausted invocation at a later live clock keeps idempotencyKey, parameter, and recoveryWaiting identical.
+    nowMs = t0 + 3_600
+    deliveries.length = 0
+    await rawObject.tick(context, exhaustedTick)
+    expect(deliveries[0]?.idempotencyKey).toBe(firstRecovery.idempotencyKey)
+    expect(deliveries[0]?.parameter).toEqual(firstRecovery.parameter)
+    expect(deliveries[0]?.delay).toBe(1_400)
+    expect(privateState.get('recoveryWaiting')).toEqual(firstRecoveryWaiting)
+    deliveries.length = 0
+    cancelled.length = 0
+
+    // Explicit wake preempting before dueAt retires recovery H1; retries with deadlineTick cleared clamp to dueAt.
+    nowMs = t0 + 3_500
+    const freshHash = '1'.repeat(64)
+    await rawObject.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: freshHash,
+      snapshotHash: freshHash,
+      observedAt: new Date(nowMs).toISOString(),
+    })
+    const preemptId = `inv_send_${sendCount}`
+    const preemptHash = sha256(`broker-recovery:${freshHash}`)
+    expect(cancelled).toEqual([`inv_send_${sendCount - 1}`])
+    expect(deliveries[0]?.delay).toBe(0)
+    deliveries.length = 0
+    cancelled.length = 0
+
+    nowMs = t0 + 4_500
+    currentInvocationId = preemptId
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: 1,
+      issuedAt: new Date(t0 + 100).toISOString(),
+      recoveryWindow: 1,
+      retryWindowHash: preemptHash,
+    })
+    expect(deliveries[0]?.delay).toBe(500)
+    deliveries.length = 0
+
+    // Exhausting recovery past dueAt rolls over with full 30_000ms delay (no stale deadline hot loop) and a fresh hash.
+    nowMs = dueAtMs
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: maxAttempts - 1,
+      issuedAt: new Date(t0 + 100).toISOString(),
+      recoveryWindow: 1,
+      retryWindowHash: preemptHash,
+    })
+    const secondRecovery = deliveries[0]!
+    const secondRecoveryParam = secondRecovery.parameter as { retryWindowHash: string; recoveryWindow: number }
+    expect(secondRecovery.delay).toBe(executionControllerRecoveryTickDelayMs)
+    expect(secondRecoveryParam.retryWindowHash).not.toBe(firstRecoveryParam.retryWindowHash)
+    expect(secondRecoveryParam.retryWindowHash).not.toBe(preemptHash)
+    deliveries.length = 0
+
+    // Once advance recovers, the recovery tick completes seq 13 and clears recoveryWaiting.
+    healthy = true
+    nowMs = dueAtMs + executionControllerRecoveryTickDelayMs
+    currentInvocationId = `inv_send_${sendCount}`
+    await rawObject.tick(context, secondRecovery.parameter)
+    expect(state.nextSequence).toBe(14)
+    expect(privateState.get('recoveryWaiting')).toBeUndefined()
+  })
+
+  test('preempted recovery exhausting before a 15s pending deadline schedules its rollover at the deadline', async () => {
+    const t0 = Date.parse('2026-12-28T15:00:00.000Z')
+    const dueAtMs = t0 + 15_000
+    const dueAt = new Date(dueAtMs).toISOString()
+    const maxAttempts = executionControllerAdvanceMaximumAttempts(false)
+    const preemptHash = sha256('preempt-15s')
+    let nowMs = t0 + 6_500
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 0,
+      nextSequence: 13,
+      nextDueAt: dueAt,
+    })
+    const privateState = new Map<string, unknown>([
+      [
+        'recoveryWaiting',
+        {
+          sequence: 13,
+          invocationId: 'inv_preempt',
+          retryWindowHash: preemptHash,
+          preempted: true,
+          issuedAt: new Date(t0 + 100).toISOString(),
+          recoveryWindow: 1,
+        },
+      ],
+    ])
+    const deliveries: Delivery[] = []
+    const context = {
+      key: controllerKey,
+      get: async (key: string) => (key === 'controller' ? state : (privateState.get(key) ?? null)),
+      set: (key: string, value: unknown) => {
+        if (key === 'controller') state = Result.getOrThrow(decodeExecutionControllerState(value))
+        else privateState.set(key, value)
+      },
+      clear: (key: string) => {
+        privateState.delete(key)
+      },
+      run: async <A>(_name: string, action: () => Promise<A>) => action(),
+      date: { now: async () => nowMs, toJSON: async () => new Date(nowMs).toISOString() },
+      request: () => ({ id: 'inv_preempt', attemptCompletedSignal: new AbortController().signal }),
+      invocation: () => ({ cancel: () => undefined }),
+      genericSend: (delivery: Delivery) => {
+        deliveries.push(delivery)
+        return { invocationId: Promise.resolve(InvocationIdParser.fromString('inv_h2')) }
+      },
+    } as unknown as TestContext
+    const object = makeController(
+      config,
+      {
+        prepareActivation: async () => undefined,
+        projectState: async () => undefined,
+        log: async () => undefined,
+        advance: async () => {
+          throw new Error('transient outage')
+        },
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => nowMs },
+    )
+    const rawObject = (
+      object as unknown as {
+        readonly object: {
+          readonly tick: (ctx: TestContext, candidate: unknown) => Promise<void>
+        }
+      }
+    ).object
+    await rawObject.tick(context, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 13,
+      attempt: maxAttempts - 1,
+      issuedAt: new Date(t0 + 100).toISOString(),
+      recoveryWindow: 1,
+      retryWindowHash: preemptHash,
+    })
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0]?.delay).toBe(8_500)
   })
 })

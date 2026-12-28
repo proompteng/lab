@@ -94,6 +94,18 @@ export const executionControllerCommandRetryPolicy = {
 } as const satisfies restate.RetryPolicy
 export const executionControllerInitialTickDelayMs = 0
 export const executionControllerRecoveryTickDelayMs = 30_000
+export const executionControllerBoundedRetryDelayMs = (
+  defaultDelayMs: number,
+  nextDueAt: string | undefined,
+  nowMs: number,
+): number => {
+  if (nextDueAt === undefined) return defaultDelayMs
+  const dueMs = Date.parse(nextDueAt)
+  if (!Number.isFinite(dueMs)) return defaultDelayMs
+  const remainingMs = dueMs - nowMs
+  if (remainingMs <= 0) return defaultDelayMs
+  return Math.min(defaultDelayMs, Math.max(1, Math.ceil(remainingMs)))
+}
 export const executionControllerDeploymentCompletionPollIntervalMs = 5_000
 export const executionControllerBrokerReadinessMaximumCycles = 3
 
@@ -1308,7 +1320,17 @@ export const makeBaynExecutionController = (
             })
             if (retryDecision.context.action === 'RetryAttempt' && state !== null) {
               const nextAttempt = attempt + 1
-              const retryDelayMs = Math.min(1_000 * 2 ** attempt, 30_000)
+              const defaultRetryDelayMs = Math.min(1_000 * 2 ** attempt, 30_000)
+              // Preserve an earlier pending domain deadline when no separate deadline timer remains armed
+              // (for example, while retrying inside a recovery or preempted-recovery window).
+              const retryDelayMs =
+                tick.sourceCatchUpRevision === undefined && retryDecision.context.deadlineTickId === undefined
+                  ? executionControllerBoundedRetryDelayMs(
+                      defaultRetryDelayMs,
+                      state.nextDueAt,
+                      clock.currentTimeMillisUnsafe(),
+                    )
+                  : defaultRetryDelayMs
               scheduleTick(
                 ctx,
                 state,
@@ -1351,7 +1373,14 @@ export const makeBaynExecutionController = (
             // preserves the wire contract while the invocation-bound hash gives each later window a durable key.
             const nextRecoveryWindow = nextExecutionControllerRecoveryWindow(currentRecoveryWindow)
             const retryWindowHash = sha256(`${ctx.request().id}:${nextRecoveryWindow}`)
-            const recoveryDelayMs = executionControllerRecoveryTickDelayMs
+            // Transport timing uses the live clock (matching completionDelay): Restate excludes invoke_time from send
+            // replay equality, while a still-pending earlier domain deadline must not be stretched to 30s when
+            // retiring deadlineTick for single-owner recovery. Once nextDueAt has passed, use the full 30s backoff.
+            const recoveryDelayMs = executionControllerBoundedRetryDelayMs(
+              executionControllerRecoveryTickDelayMs,
+              state.nextDueAt,
+              clock.currentTimeMillisUnsafe(),
+            )
             const existingRecoveryWaiting = await ctx.get(recoveryWaitingStateKey)
             if (existingRecoveryWaiting !== null && existingRecoveryWaiting.retryWindowHash !== retryWindowHash) {
               if (existingRecoveryWaiting.invocationId !== ctx.request().id) {
