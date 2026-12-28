@@ -90,6 +90,9 @@ export type PaginationFailureReason =
   | 'InvalidFeeHistory'
 
 export type SnapshotFailureReason =
+  | 'OpenOrderHistoryRejected'
+  | 'OpenProtectionChildTimeMismatch'
+  | 'OpenProtectionChildConflict'
   | 'HistoryChanged'
   | 'FillActivitiesPending'
   | 'FillOrderMissing'

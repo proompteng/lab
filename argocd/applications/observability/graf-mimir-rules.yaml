@@ -4129,7 +4129,19 @@ data:
               notify: email
             annotations:
               summary: Bayn execution controller is repeatedly failing a stage
-              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
+              email_title: >-
+                {{- with query `topk(1, bayn:execution_controller_stage_errors:increase3m{namespace="bayn",service="bayn-execution-controller"} >= 4)` -}}
+                {{- $stage := . | first | label "stage" -}}
+                {{- if eq $stage "bayn.reconciliation.broker-snapshot" -}}Bayn broker snapshot errors
+                {{- else if eq $stage "bayn.market-data.snapshot" -}}Bayn close quote errors
+                {{- else if eq $stage "bayn.reconciliation.persist" -}}Bayn reconciliation write errors
+                {{- else -}}Bayn cycle pass errors{{- end -}}
+                {{- else -}}Bayn controller errors{{- end -}}
+              description: >-
+                For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window.
+                {{ range query `sum by (operation, failure_reason) (increase(bayn_broker_observation_captures_total{namespace="bayn",service="bayn-execution-controller",outcome="capture_failed"}[3m])) > 0` | sortByLabel "failure_reason" }}Recent capture failure at {{ .Labels.operation }} ({{ .Labels.failure_reason }}). {{ end -}}
+                {{ with query `max(bayn_reconciliation_age_seconds{namespace="bayn",service="bayn"} > bayn_reconciliation_stale_threshold_seconds{namespace="bayn",service="bayn"})` }}A Bayn replica reports stale reconciliation. Saved position counts may be outdated. {{ end -}}
+                Check the controller trace and verify current broker positions and orders before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
               dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
           - alert: AutoOntologyDeploymentUnavailable
