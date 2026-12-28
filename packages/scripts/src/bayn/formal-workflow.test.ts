@@ -213,6 +213,8 @@ test('Mathlib cache miss runs lake exe cache get without PostgreSQL service env 
 test('schedules the critical-path verify job ahead of tla and caches Temurin by its pinned SHA-256', () => {
   const workflow = YAML.parse(readFileSync(new URL('.github/workflows/bayn-formal.yml', root), 'utf8'))
   expect(Object.keys(workflow.jobs)).toEqual(['verify', 'tla'])
+  expect(verify['runs-on']).toBe('ubuntu-latest')
+  expect(tla['runs-on']).toBe('arc-amd64')
   expect(tla.env.TEMURIN_SHA256).toMatch(/^[0-9a-f]{64}$/)
   expect(
     tla.steps
