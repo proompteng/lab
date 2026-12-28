@@ -287,12 +287,11 @@ test('contract-only changes still require successful PR checks', async () => {
 test('native replay cases run in isolated required groups without extending their job budget', () => {
   const ledger = workflow.jobs['ledger-integration']
   expect(ledger?.strategy?.matrix?.group).toEqual([
-    'runtime',
-    'backtest',
-    'latency-non-trading',
-    'latency-momentum-trading',
     'frozen-control',
-    'inference',
+    'latency-momentum-trading',
+    'latency-non-trading-and-inference',
+    'backtest',
+    'runtime',
   ])
   expect(ledger?.strategy?.['fail-fast']).toBe(false)
   expect(ledger?.['timeout-minutes']).toBe(15)
@@ -308,6 +307,9 @@ test('native replay cases run in isolated required groups without extending thei
   expect(startStores?.run).toContain('--tmpfs /var/lib/postgresql:rw,size=1g')
   expect(startStores?.run).toContain('-c listen_addresses=127.0.0.1')
   expect(startStores?.run).toContain('--addresses="127.0.0.1:${port}"')
+  expect(startStores?.run).toContain(
+    'if [[ "$LEDGER_GROUP" == runtime || "$LEDGER_GROUP" == latency-non-trading-and-inference ]]; then',
+  )
   const stopStores = ledger?.steps.find((step) => step.name === 'Stop isolated replay stores')
   expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg')
   expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second')
@@ -401,7 +403,7 @@ esac
 test('market-data fixture runs in isolated matrix groups for Bayn changes and participates in the existing release gate', () => {
   expect(replay.needs).toBe('changes')
   expect(replay.strategy?.['fail-fast']).toBe(false)
-  expect(replay.strategy?.matrix?.group).toEqual(['controller', 'session-late', 'session-short'])
+  expect(replay.strategy?.matrix?.group).toEqual(['session-short', 'session-late', 'controller'])
   expect(replay['timeout-minutes']).toBeLessThanOrEqual(15)
 
   const controllerStep = replay.steps.find(
@@ -457,7 +459,10 @@ test('market-data fixture runs in isolated matrix groups for Bayn changes and pa
     expect(required.needs).toContain(job)
     expect(gate.env?.[result]).toBe(`\${{ needs.${job}.result }}`)
   }
-  expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3, 4])
+  expect(workflow.jobs['postgres-integration']?.strategy?.matrix?.shard).toEqual([1, 2, 3])
+  for (const job of ['changes', 'shadow-worker-tests', 'gepa', 'research', 'required']) {
+    expect(workflow.jobs[job]?.['runs-on'], job).toBe('arc-amd64')
+  }
 })
 
 test.each(
