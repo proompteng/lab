@@ -1380,6 +1380,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F1_DIR_SEMI',
         barCloseAt: '2026-11-27T14:32:00.000Z',
         decidedAt: '2026-11-27T14:32:00.400Z',
+        riskExpiresAt: '2026-11-27T14:32:02.143Z',
       },
       {
         id: 'xenon-miss-1',
@@ -1393,6 +1394,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         xenonTag: 'F3_W1B_ETF',
         barCloseAt: '2026-11-27T15:00:00.000Z',
         decidedAt: '2026-11-27T15:00:00.500Z',
+        riskExpiresAt: '2026-11-27T15:00:00.649Z',
       },
     ],
     skippedEntries: [
@@ -1474,7 +1476,7 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
         exitReferenceMicros: null,
         openedAt: '2026-11-27T15:00:00.800Z',
         terminalAt: '2026-11-27T15:01:00.000Z',
-        submitStartedAt: '2026-11-27T15:00:00.650Z',
+        submitStartedAt: '2026-11-27T15:00:00.650000Z',
         brokerAckAt: '2026-11-27T15:00:00.800Z',
         protective: false,
       },
@@ -1516,6 +1518,12 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
 
   const audit = analyzeProfitability(wrap(xenonSession))
   const session = audit.sessions[0]!
+  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(audit))
+  expect(receipt.sessions[0]?.entries.map((entry) => entry.riskRemainingAtSubmitStartMs)).toEqual([1543, -1])
+  const missingStart = analyzeProfitability(
+    wrap({ ...xenonSession, orders: xenonSession.orders.map((order) => ({ ...order, submitStartedAt: null })) }),
+  )
+  expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),

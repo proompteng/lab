@@ -8,7 +8,7 @@ import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
-import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, OrderType, RiskOutcome, TerminalOutcome } from '@/src/execution/contracts'
 import { equityShortIsEligible } from '@/src/execution/equity-short'
 import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
@@ -1222,6 +1222,7 @@ export const projectAuditDecisionRow = (
       : undefined
     const decidedAt =
       isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+    const risk = document.deltaRisk[index]?.evaluation.decision
     const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
     const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
       driftShadowComparison !== undefined && driftShadowSymbol !== undefined
@@ -1251,6 +1252,9 @@ export const projectAuditDecisionRow = (
       ...(xenonTag === undefined ? {} : { xenonTag }),
       ...(barCloseAt === undefined ? {} : { barCloseAt }),
       ...(decidedAt === undefined ? {} : { decidedAt }),
+      ...(isXenonSleeve && risk?.intentId === id && risk.outcome === RiskOutcome.Approved
+        ? { riskExpiresAt: risk.expiresAt }
+        : {}),
       ...(v59Context?.p2SingleLegShadow == null
         ? {}
         : {

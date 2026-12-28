@@ -157,6 +157,7 @@ const Entry = Schema.Struct({
   p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
   p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
+  riskExpiresAt: Schema.optionalKey(At),
   evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({

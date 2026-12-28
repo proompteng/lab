@@ -801,6 +801,7 @@ test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and bro
   expect(evidence.sessions[0]?.entries[0]).toMatchObject({
     id: intentId,
     sleeve: 'JEV_V58',
+    riskExpiresAt: document.deltaRisk[0]!.evaluation.decision.expiresAt,
     decidedAt: target.decidedAt,
     ...(expectedTag === undefined ? {} : { xenonTag: expectedTag }),
   })
@@ -1221,6 +1222,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       stopMicros: null,
       exitReferenceMicros: null,
       entryId: null,
+      submitStartedAt: t1In,
       openedAt: t1In,
       terminalAt: t1In,
       protective: false,
@@ -1390,6 +1392,14 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
 
   const report = analyzeProfitability(decoded)
   const decodedReceipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const entries = decodedReceipt.sessions[0]!.entries
+  expect(entries.find((entry) => entry.id === leg1IntentId)?.riskRemainingAtSubmitStartMs).toBe(
+    Date.parse(first.committed.deltaRisk[0]!.evaluation.decision.expiresAt) - Date.parse(t1In),
+  )
+  // The second order opened and filled, but has no submit-start evidence.
+  const decodedSecond = entries.find((entry) => entry.id === leg2IntentId)
+  expect(decodedSecond).toBeDefined()
+  expect(decodedSecond).not.toHaveProperty('riskRemainingAtSubmitStartMs')
   expect(decodedReceipt.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toEqual({
     basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
     policyHash: v59P2SingleLegSelectionPolicyHash,
