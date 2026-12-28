@@ -76,7 +76,7 @@ foreach (['memory' => 4096, 'disk' => 8192, 'cpu' => 400] as $field => $required
 }
 
 $runtimeImage = 'ghcr.io/pelican-eggs/yolks:debian@sha256:f3581b726059847d7b8f3f6b060e35c226aedd8d0b66970371b279f4777ce726';
-$installerImage = 'ghcr.io/pelican-eggs/installers:debian@sha256:9c394a48db589e66796d72b058def5e9caf0df8750dc45ef221e653b2a7c3e07';
+$installerImage = 'ghcr.io/pelican-eggs/yolks:debian@sha256:f3581b726059847d7b8f3f6b060e35c226aedd8d0b66970371b279f4777ce726';
 $launcher = file_get_contents(__DIR__ . '/start.sh');
 $install = file_get_contents(__DIR__ . '/install.sh');
 if ($launcher === false || $install === false || substr_count($install, '__FACTORIO_LAUNCHER__') !== 1) {

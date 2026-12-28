@@ -63,6 +63,7 @@ export interface ReconciliationIngestion extends BrokerSnapshot {
 }
 
 export interface FinalExecutionRiskContext {
+  readonly dayStartEquityMicros: string | null
   readonly dailyTradedNotionalMicros: string
   readonly peakEquityMicros: string
 }

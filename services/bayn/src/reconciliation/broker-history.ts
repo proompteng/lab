@@ -1,4 +1,4 @@
-import { Effect, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
+import { Effect, Exit, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
@@ -263,6 +263,7 @@ export const decideFillPage = (
 
 const orderPageConcurrency = 8
 const feePageConcurrency = 5
+const orderHeadAnchorHeadroom = 80
 
 // Hints schedule requests, never supply evidence. Only consume a page if the validated
 // predecessor named its exact cursor. Stop speculative requests at the first divergence.
@@ -307,6 +308,46 @@ const readCursorPages = <A, E>(
     }
     while (cursor !== undefined) cursor = yield* advance(yield* fetch(cursor), cursor)
     return first.head
+  })
+
+// Choose an exclusive timestamp boundary with headroom below the page tail so up to
+// `orderHeadAnchorHeadroom - 1` newly submitted orders still overlap anchor[0] on page 1.
+const findOrderHeadAnchor = (
+  validated: ValidatedOrderPage,
+  normalizedTimes: readonly string[],
+  headroom = orderHeadAnchorHeadroom,
+): { readonly retainedCount: number; readonly nextCursor: string } | undefined => {
+  if (validated.complete || validated.nextCursor === undefined) return undefined
+  const limit = Math.min(validated.retainedCount, Math.max(1, validated.rows.length - headroom))
+  for (let index = limit; index > 0; index -= 1) {
+    const current = normalizedTimes[index]
+    const previous = normalizedTimes[index - 1]
+    const boundary = validated.rows[index - 1]?.value.submittedAt
+    if (current !== undefined && previous !== undefined && current !== previous && boundary !== undefined) {
+      return { retainedCount: index, nextCursor: boundary }
+    }
+  }
+  return undefined
+}
+
+const normalizeValidatedOrderTimes = (
+  rows: readonly Observed<BrokerOrder>[],
+): Result.Result<readonly string[], ReconciliationError> =>
+  Result.gen(function* () {
+    const times: string[] = []
+    for (const row of rows) {
+      const submittedAt = row.value.submittedAt
+      if (submittedAt === undefined) {
+        return yield* Result.fail(
+          paginationFailure(
+            'OrderSubmittedAtMissing',
+            `Alpaca order ${row.value.brokerOrderId} is missing submitted_at`,
+          ),
+        )
+      }
+      times.push(yield* normalizeTimestamp('order-timestamp', row.value.brokerOrderId, submittedAt))
+    }
+    return times
   })
 
 // Nested order pages can expose only the successor. Complete each history cut before hashing
@@ -362,16 +403,20 @@ const readMissingStopPredecessors = (
     )
   })
 
+interface OrderPageHints {
+  orders: readonly string[]
+}
+
 const readOrderPages = (
   read: BrokerReadShape,
   until: string,
-  cursorHints: readonly string[],
+  pages: OrderPageHints,
   prefetchHead: boolean,
+  useHeadAnchor = false,
 ): Effect.Effect<
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
-    readonly cursors: readonly string[]
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -390,21 +435,105 @@ const readOrderPages = (
     let observedAt: string | undefined
     const cursors: string[] = []
 
+    const retainValidated = (validated: ValidatedOrderPage, count: number, nextCursor: string | undefined) => {
+      observedAt = validated.observedAt
+      for (let index = 0; index < count; index += 1) {
+        const row = validated.rows[index]!
+        rows.push(row)
+        ids.add(row.value.brokerOrderId)
+      }
+      if (nextCursor !== undefined) cursors.push(nextCursor)
+      return nextCursor
+    }
+
     const applyPage = (page: ReadResult<readonly BrokerOrder[]>, cursor: string | undefined) =>
       Effect.fromResult(validateOrderPage((id) => ids.has(id), cursor, cursor, observedAt, limit, page)).pipe(
-        Effect.map((validated) => {
-          observedAt = validated.observedAt
-          for (let index = 0; index < validated.retainedCount; index += 1) {
-            const row = validated.rows[index]!
-            rows.push(row)
-            ids.add(row.value.brokerOrderId)
-          }
-          if (validated.nextCursor !== undefined) cursors.push(validated.nextCursor)
-          return validated.nextCursor
-        }),
+        Effect.map((validated) => retainValidated(validated, validated.retainedCount, validated.nextCursor)),
       )
 
-    const firstPage = yield* readCursorPages(fetchPage, applyPage, cursorHints, orderPageConcurrency, prefetchHead)
+    const hints = pages.orders
+    const applyHeadPage = (page: ReadResult<readonly BrokerOrder[]>) =>
+      Effect.gen(function* () {
+        const validated = yield* Effect.fromResult(
+          validateOrderPage((id) => ids.has(id), undefined, undefined, observedAt, limit, page),
+        )
+        if (validated.complete) {
+          return retainValidated(validated, validated.retainedCount, undefined)
+        }
+        const normalizedTimes = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
+        const anchor0 = hints[0]
+        if (anchor0 !== undefined) {
+          const normalizedAnchor0 = yield* Effect.fromResult(normalizeTimestamp('order-timestamp', 'anchor-0', anchor0))
+          if (validated.nextCursor === anchor0) {
+            return retainValidated(validated, validated.retainedCount, anchor0)
+          }
+          // Proof of completeness: Alpaca `until` is strictly exclusive (`submittedAt < anchor0`),
+          // so finding any row strictly older than `anchor0` on page 1 guarantees every order with
+          // `submittedAt >= anchor0` (including all siblings at `anchor0`) was enumerated on page 1.
+          const spliceIndex = normalizedTimes.findIndex((time) => time < normalizedAnchor0)
+          if (spliceIndex > 0) {
+            return retainValidated(validated, spliceIndex, anchor0)
+          }
+        }
+        const headAnchor = useHeadAnchor ? findOrderHeadAnchor(validated, normalizedTimes) : undefined
+        if (headAnchor !== undefined) {
+          return retainValidated(validated, headAnchor.retainedCount, headAnchor.nextCursor)
+        }
+        return retainValidated(validated, validated.retainedCount, validated.nextCursor)
+      })
+
+    // An interrupted scan may have discovered a shifted head. Keep only the request boundaries
+    // from validated pages, preserving a longer previous chain if its prefix still matches.
+    const firstPage = yield* Effect.gen(function* () {
+      const start = (cursor: string | undefined) =>
+        fetchPage(cursor).pipe(Effect.forkScoped({ startImmediately: true }))
+      const consume = (
+        batchHints: readonly string[],
+        cursor: string | undefined,
+        prefetched: readonly Fiber.Fiber<ReadResult<readonly BrokerOrder[]>, BrokerReadError>[],
+      ) =>
+        Effect.gen(function* () {
+          let next = cursor
+          for (const [index, pageFiber] of prefetched.entries()) {
+            if (next === undefined || next !== batchHints[index]) break
+            next = yield* applyPage(yield* Fiber.join(pageFiber), next)
+          }
+          return next
+        })
+      const lookahead = prefetchHead ? hints.slice(0, orderPageConcurrency - 1) : []
+      const first = yield* lookahead.length === 0
+        ? Effect.gen(function* () {
+            const head = yield* fetchPage(undefined)
+            return { head, next: yield* applyHeadPage(head) }
+          })
+        : Effect.scoped(
+            Effect.gen(function* () {
+              const headFiber = yield* start(undefined)
+              const prefetched = yield* Effect.forEach(lookahead, start)
+              const head = yield* Fiber.join(headFiber)
+              return { head, next: yield* consume(lookahead, yield* applyHeadPage(head), prefetched) }
+            }),
+          )
+      let cursor = first.next
+      for (
+        let offset = lookahead.length;
+        cursor !== undefined && cursor === hints[offset];
+        offset += orderPageConcurrency
+      ) {
+        const batch = hints.slice(offset, offset + orderPageConcurrency)
+        cursor = yield* Effect.scoped(
+          Effect.flatMap(Effect.forEach(batch, start), (prefetched) => consume(batch, cursor, prefetched)),
+        )
+      }
+      while (cursor !== undefined) cursor = yield* applyPage(yield* fetchPage(cursor), cursor)
+      return first.head
+    }).pipe(
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (Exit.isSuccess(exit) || cursors.some((cursor, i) => cursor !== hints[i])) pages.orders = cursors
+        }),
+      ),
+    )
     for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
@@ -412,7 +541,6 @@ const readOrderPages = (
     return {
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
-      cursors,
     }
   })
 
@@ -529,13 +657,14 @@ const readHistory = (
   read: BrokerReadShape,
   until: string,
   paperActivities: ReadPaperActivities | undefined,
-  orderCursorHints: readonly string[],
+  pages: OrderPageHints,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
   prefetchOrderHead = false,
+  useOrderHeadAnchor = false,
 ) =>
   Effect.all(
     {
-      orders: readOrderPages(read, until, orderCursorHints, prefetchOrderHead),
+      orders: readOrderPages(read, until, pages, prefetchOrderHead, useOrderHeadAnchor),
       activities:
         paperActivities === undefined
           ? Effect.all({ fills: readFillPages(read, until), fees: readFees }, { concurrency: 2 }).pipe(
@@ -570,7 +699,6 @@ const readHistory = (
       recentOrders: orders.recentOrders,
       recentFills: fills.recentFills,
       pendingCashFeeCount,
-      orderPageCursors: orders.cursors,
     })),
   )
 
@@ -679,7 +807,6 @@ interface BrokerSnapshotCapture {
   readonly recentOrders: ReadResult<readonly BrokerOrder[]>
   readonly recentFills: ReadResult<FillActivityPage>
   readonly pendingCashFeeCount: number
-  readonly orderPageCursors: readonly string[]
   readonly historyHash: string
 }
 
@@ -688,7 +815,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
-  orderCursorHints?: readonly string[],
+  pageHints?: OrderPageHints,
   previousHistoryHash?: string,
   readFees?: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
 ): Effect.Effect<BrokerSnapshotCapture, BrokerReadError | ReconciliationError>
@@ -697,7 +824,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities: ReadPaperActivities | undefined,
-  orderCursorHints: readonly string[] | undefined,
+  pageHints: OrderPageHints | undefined,
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
@@ -710,7 +837,7 @@ export function readBrokerSnapshotOnce(
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
-  orderCursorHints: readonly string[] = [],
+  pageHints?: OrderPageHints,
   previousHistoryHash?: string,
   readFees: Effect.Effect<
     readonly Observed<FeeActivity>[],
@@ -721,16 +848,21 @@ export function readBrokerSnapshotOnce(
   return Effect.gen(function* () {
     const beforeUntil = yield* now
     let before: BrokerHistory
-    let afterCursorHints: readonly string[]
+    const pages = pageHints ?? { orders: [] }
     let beforeHash: string | undefined
     if (previous !== undefined) {
       before = previous
-      afterCursorHints = orderCursorHints
       beforeHash = previousHistoryHash
     } else {
-      const beforeRead = yield* readHistory(read, beforeUntil, paperActivities, orderCursorHints, readFees)
-      before = beforeRead.history
-      afterCursorHints = beforeRead.orderPageCursors
+      before = (yield* readHistory(
+        read,
+        beforeUntil,
+        paperActivities,
+        pages,
+        readFees,
+        pages.orders.length > 0,
+        pageHints !== undefined,
+      )).history
     }
     const { account, positions, ...extra } =
       readOpenOrders === undefined
@@ -742,7 +874,7 @@ export function readBrokerSnapshotOnce(
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
-    const after = yield* readHistory(read, afterUntil, paperActivities, afterCursorHints, readFees, true)
+    const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true, pageHints !== undefined)
     const { history, historyHash } = yield* Effect.fromResult(
       decideStableHistoryWithHash(before, after.history, beforeHash),
     )
@@ -753,7 +885,6 @@ export function readBrokerSnapshotOnce(
       recentOrders: after.recentOrders,
       recentFills: after.recentFills,
       pendingCashFeeCount: after.pendingCashFeeCount,
-      orderPageCursors: after.orderPageCursors,
       historyHash,
       ...extra,
     }

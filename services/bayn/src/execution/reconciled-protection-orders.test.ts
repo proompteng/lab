@@ -166,6 +166,29 @@ describe('reconciled protection order reuse', () => {
     },
   )
 
+  test.each([false, true])(
+    'a partial bracket parent with dormant exits still blocks a fresh submission (short=%s)',
+    async (short) => {
+      const partial = changeGroup(fixture([short]), (group) => {
+        const quantityAtoms = '2000000000'
+        const { filledAt: _filledAt, ...parent } = group.parent.value
+        const legs = (parent.legs ?? []).map((child) => ({ ...child, quantityAtoms, status: BrokerOrderStatus.Held }))
+        return {
+          ...group,
+          quantityAtoms,
+          parent: {
+            ...group.parent,
+            value: { ...parent, quantityAtoms, status: BrokerOrderStatus.PartiallyFilled, legs },
+          },
+        }
+      })
+      const cache = makeBrokerStateCache(partial.brokerState.account.accountId, '1'.repeat(64))
+      await Effect.runPromise(cache.record(partial))
+      const denied = await Effect.runPromise(Effect.flip(cache.take(partial.report.reconciliation.reconciledAt, 1000)))
+      expect(denied.reason).toBe('pending-orders')
+    },
+  )
+
   test('missing original proof, a duplicate group, or an unbound active order cannot use the cache', () => {
     const result = fixture()
     const active = result.brokerState.orders.find((order) => order.status === OrderStatus.New)

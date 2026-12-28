@@ -1,10 +1,24 @@
 import { OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from '@/src/jev/portfolio-risk-allocator'
+import { usesXenonVetoes } from '@/src/jev/protocol-schema'
+import type { V59RejectionReason } from '@/src/jev/v59-xenon-features'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { before, type AuditSession } from '@/tools/reports/live-profitability/evidence'
-import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import {
+  tradedNotionalMicros,
+  type ClosedEpisode,
+} from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { rollingXenonProgram } from '@/tools/reports/scorecard/jev-cohort'
 import { paperSettlementFailure, type PaperAudit } from './settled-paper'
+
+// Only economic rejections are evidence for dropping a leg that already passed the active vetoes.
+const convictionRejections = new Set<string>([
+  'BIMODAL_SCORE_RISK',
+  'THESIS_UNSUPPORTED',
+  'BOTH_CORE_UNCERTAIN',
+  'COMPOSITE_BELOW_FLOOR',
+  'MIDDLE_BAND_UNCERTAIN',
+] satisfies V59RejectionReason[])
 
 interface Input {
   readonly strategyProtocol: string | null
@@ -22,7 +36,7 @@ interface Input {
   readonly overnightCash: { readonly cashMicros: string } | null
 }
 
-// Hold the recorded path fixed after selection. A repeat cannot free budget, promote a runner-up
+// Hold the recorded path fixed after selection. An omitted intent cannot free budget, promote a runner-up
 // or reprice a later fill. Only its closed episode and directly linked fees leave the ledger.
 export const measureRollingClusterShadow = ({
   strategyProtocol,
@@ -63,6 +77,7 @@ export const measureRollingClusterShadow = ({
 
   // The durable intent binding distinguishes the selected leg from other admitted legs at the same cut.
   const orders = new Map(session.orders.map((order) => [order.id, order]))
+  const vetoOnly = usesXenonVetoes(program.protocol)
   const selected = []
   for (const entry of rolling) {
     const createdAt = clocks.decisions.get(entry.id)
@@ -104,7 +119,15 @@ export const measureRollingClusterShadow = ({
       approval.decidedAt !== entry.decidedAt
     )
       return unavailable('UNVERIFIED_JEV_SELECTION')
-    selected.push({ entry, createdAt, cluster })
+    const convictionAdmitted =
+      vetoOnly &&
+      approval.admissionMode === 'VETO_ONLY' &&
+      (approval.convictionAdmitted
+        ? approval.convictionReason === null
+        : convictionRejections.has(approval.convictionReason ?? ''))
+        ? approval.convictionAdmitted
+        : null
+    selected.push({ entry, createdAt, cluster, convictionAdmitted })
   }
 
   const closed = new Map(episodes.map((ep) => [ep.entry.id, ep]))
@@ -121,9 +144,11 @@ export const measureRollingClusterShadow = ({
 
   let pairedDelta = 0n
   let firstOnlyDelta = 0n
+  let withoutRollingDelta = 0n
+  let convictionDelta = 0n
   const last = new Map<PortfolioRiskCluster, string>()
   const intents = []
-  for (const { entry, createdAt, cluster } of selected.sort((a, b) =>
+  for (const { entry, createdAt, cluster, convictionAdmitted } of selected.sort((a, b) =>
     compareIntradayInstants(a.createdAt, b.createdAt),
   )) {
     const previous = last.get(cluster)
@@ -178,6 +203,8 @@ export const measureRollingClusterShadow = ({
     const directFees = fills.reduce((n, f) => n + BigInt(f.feeMicros), 0n)
     const skipped = previous !== undefined
     const avoided = directFees - gross
+    withoutRollingDelta += avoided
+    if (convictionAdmitted === false) convictionDelta += avoided
     if (skipped) pairedDelta += avoided
     if (intents.length > 0) firstOnlyDelta += avoided
     intents.push({
@@ -187,7 +214,9 @@ export const measureRollingClusterShadow = ({
       cluster,
       outcome,
       skipped,
+      convictionAdmitted,
       filledQuantityAtoms: entry.filledQuantityAtoms,
+      entryNotionalMicros: tradedNotionalMicros(episode?.entered ?? []).toString(),
       realizedMicros: gross.toString(),
       directFeesMicros: directFees.toString(),
     })
@@ -202,6 +231,12 @@ export const measureRollingClusterShadow = ({
   return {
     ...identity,
     ...measured(pairedDelta),
+    withoutRolling: measured(withoutRollingDelta),
+    // An independent filter on the same selected P2 intents. Keep unfilled attempts and opening trades.
+    convictionOnly:
+      vetoOnly && intents.every((i) => i.convictionAdmitted !== null)
+        ? measured(convictionDelta)
+        : unpriced('UNVERIFIED_VETO_TO_CONVICTION_COMPARISON'),
     firstIntentOnly:
       first !== undefined && second !== undefined && !before(first.createdAt, second.createdAt)
         ? unpriced('AMBIGUOUS_INTENT_ORDER')

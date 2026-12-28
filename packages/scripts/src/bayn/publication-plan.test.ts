@@ -55,22 +55,35 @@ const lockfile = (unrelatedVersion: string, baynIntegrity = 'bayn-client-integri
     },
   })
 
-test('one pending Bayn release can be replaced without cancelling an active publisher', () => {
-  expect(workflow.concurrency.queue).toBeUndefined()
-  expect(workflow.concurrency['cancel-in-progress']).toBe(false)
-  const group = workflow.concurrency.group.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+test('phase-scoped concurrency cancels superseded pre-publish work without cancelling an active publisher', () => {
+  expect(workflow.concurrency).toBeUndefined()
   const sha = 'a'.repeat(40)
-  const resolveGroup = (event_name: string, ref: string, expected_main_sha?: string) =>
-    runInNewContext(group, {
-      github: { workflow: 'bayn-build-push', ref, event_name, sha, run_id: 42 },
-      inputs: { expected_main_sha },
-      format: (template: string, ...values: unknown[]) =>
-        template.replace(/\{(\d+)\}/g, (_, index: string) => String(values[Number(index)])),
-    })
-  expect(resolveGroup('push', 'refs/heads/main')).toBe('bayn-build-push-main')
-  expect(resolveGroup('workflow_dispatch', 'refs/heads/main', sha)).toBe('bayn-build-push-main')
-  expect(resolveGroup('workflow_dispatch', 'refs/heads/main', 'wrong')).not.toBe('bayn-build-push-main')
-  expect(resolveGroup('workflow_dispatch', 'refs/heads/feature', sha)).not.toBe('bayn-build-push-main')
+  const expectedPhases = [
+    ['changes', 'plan', true],
+    ['validation', 'validation', true],
+    ['broker-feed-validation', 'broker-feed-validation', true],
+    ['image', 'image', true],
+    ['research-image', 'research-image', true],
+    ['broker-feed-image', 'broker-feed-image', true],
+    ['publish-cohort', 'publish', false],
+  ] as const
+  for (const [jobName, phase, cancelInProgress] of expectedPhases) {
+    const job = workflow.jobs[jobName]
+    expect(job.concurrency?.['cancel-in-progress'], jobName).toBe(cancelInProgress)
+    const group = String(job.concurrency?.group ?? '').replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    const resolveGroup = (event_name: string, ref: string, expected_main_sha?: string) =>
+      runInNewContext(group, {
+        github: { workflow: 'bayn-build-push', ref, event_name, sha, run_id: 42 },
+        inputs: { expected_main_sha },
+        format: (template: string, ...values: unknown[]) =>
+          template.replace(/\{(\d+)\}/g, (_, index: string) => String(values[Number(index)])),
+      })
+    expect(resolveGroup('push', 'refs/heads/main'), jobName).toBe(`bayn-build-push-${phase}-main`)
+    expect(resolveGroup('workflow_dispatch', 'refs/heads/main', sha), jobName).toBe(`bayn-build-push-${phase}-main`)
+    expect(resolveGroup('workflow_dispatch', 'refs/heads/main', 'wrong'), jobName).toBe('bayn-build-push-rejected-42')
+    expect(resolveGroup('workflow_dispatch', 'refs/heads/feature', sha), jobName).toBe('bayn-build-push-rejected-42')
+  }
+  expect(workflow.jobs.changes['runs-on']).toBe('arc-amd64')
 })
 
 test('one image decision starts applicable validations and all platform preparations in parallel', () => {

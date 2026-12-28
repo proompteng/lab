@@ -47,12 +47,18 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { createBoundedLruMap } from '../lru'
 import { isFrozenEvidence } from '../immutable-evidence'
-import { readJevEvaluationEvidence, type VerifiedJevEvaluationExpectation } from './jev-evaluation-read'
+import {
+  getVerifiedObservationTuple,
+  readJevEvaluationEvidence,
+  setVerifiedObservationTuple,
+  type VerifiedJevEvaluationExpectation,
+} from './jev-evaluation-read'
 import { recordReproducedJevObservation } from './candidate-observation-postgres'
 
 const StoredRow = Schema.Struct({
   plan: Schema.NullOr(Schema.Unknown),
   plan_pg_sha256: Sha256Schema,
+  plan_tuple_version: Schema.String,
   plan_matches: Schema.Boolean,
   result: Schema.NullOr(Schema.Unknown),
 })
@@ -88,9 +94,12 @@ const jevTerminalBatchSettlementScanPages = 4
 export const makeJevBatchStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   let lastAdmitted: PreparedJevBatch | undefined
-  // Pure byte-seal caches keyed by immutable batchId / contentHash. Every read still
-  // recomputes the SHA-256 over the live PostgreSQL row and falls back to full decode on miss/mismatch.
-  const verifiedPlans = createBoundedLruMap<string, { readonly plan: JevBatchPlan; readonly pgSha256: string }>(8)
+  // Pure byte-seal + MVCC tuple caches keyed by immutable batchId / contentHash. Every read
+  // falls back to live SHA-256 and full decode whenever a tuple version changes or misses.
+  const verifiedPlans = createBoundedLruMap<
+    string,
+    { readonly plan: JevBatchPlan; readonly pgSha256: string; readonly tupleVersion: string }
+  >(8)
   const verifiedObservationSeals = createBoundedLruMap<string, string>(8)
   const attachPreparation = (evidence: JevBatchEvidence) =>
     lastAdmitted === undefined ? evidence : retainJevBatchPreparation(evidence, lastAdmitted)
@@ -111,6 +120,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
       const batchId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
       const cachedPlan = verifiedPlans.get(batchId)
       const knownPlanDigest = cachedPlan?.pgSha256 ?? null
+      const knownPlanTupleVersion = cachedPlan?.tupleVersion ?? null
       const rows = yield* Schema.decodeUnknownEffect(
         Schema.Array(StoredRow),
         strictParseOptions,
@@ -118,7 +128,14 @@ export const makeJevBatchStore = Effect.gen(function* () {
         yield* sql`
         WITH digested AS MATERIALIZED (
           SELECT plan.batch_id, plan.payload,
-            encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS pg_sha256
+            (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
+            CASE
+              WHEN ${knownPlanDigest}::text IS NOT NULL
+                AND ${knownPlanTupleVersion}::text IS NOT NULL
+                AND (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) = ${knownPlanTupleVersion}::text
+              THEN ${knownPlanDigest}::text
+              ELSE encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex')
+            END AS pg_sha256
           FROM jev_batch_plans AS plan
           WHERE plan.batch_id = ${batchId}
         )
@@ -129,6 +146,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
             ELSE plan.payload
           END AS plan,
           plan.pg_sha256 AS plan_pg_sha256,
+          plan.plan_tuple_version,
           (${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text) AS plan_matches,
           result.payload AS result
         FROM digested AS plan
@@ -145,11 +163,24 @@ export const makeJevBatchStore = Effect.gen(function* () {
         cachedPlan.pgSha256 === row.plan_pg_sha256
       ) {
         plan = cachedPlan.plan
+        if (cachedPlan.tupleVersion !== row.plan_tuple_version) {
+          verifiedPlans.set(batchId, {
+            plan,
+            pgSha256: row.plan_pg_sha256,
+            tupleVersion: row.plan_tuple_version,
+          })
+        }
       } else {
         if (row.plan === null) return yield* persistError('Stored Jev batch plan payload is missing')
         plan = yield* Effect.fromResult(decodeJevBatchPlan(row.plan))
         if (plan.batchId !== batchId) return yield* persistError('Stored Jev batch identity differs')
-        if (isFrozenEvidence(plan)) verifiedPlans.set(batchId, { plan, pgSha256: row.plan_pg_sha256 })
+        if (isFrozenEvidence(plan)) {
+          verifiedPlans.set(batchId, {
+            plan,
+            pgSha256: row.plan_pg_sha256,
+            tupleVersion: row.plan_tuple_version,
+          })
+        }
       }
       if (row.result === null) return attachPreparation({ plan, result: null })
       const result = yield* Effect.fromResult(decodeJevBatchResult(plan, row.result))
@@ -213,17 +244,42 @@ export const makeJevBatchStore = Effect.gen(function* () {
         'bayn.jev.observed_at': plan.observedAt,
         'bayn.jev.expires_at': plan.expiresAt,
       })
+      const cachedObservationTuple = getVerifiedObservationTuple(sql, plan.observationHash)
+      const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
       const [precheck] = yield* Schema.decodeUnknownEffect(
         Schema.Tuple([
-          Schema.Struct({ observation_payload: Schema.NullOr(Schema.Unknown), batch_exists: Schema.Boolean }),
+          Schema.Struct({
+            observation_payload: Schema.NullOr(Schema.Unknown),
+            observation_tuple_matches: Schema.Boolean,
+            batch_exists: Schema.Boolean,
+          }),
         ]),
         strictParseOptions,
       )(
         yield* sql`SELECT
-          (SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}) AS observation_payload,
+          (
+            SELECT CASE
+              WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
+                AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
+              THEN NULL
+              ELSE observation.payload
+            END
+            FROM intraday_candidate_observations AS observation
+            WHERE observation.content_hash = ${plan.observationHash}
+          ) AS observation_payload,
+          COALESCE(
+            (
+              SELECT (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
+              FROM intraday_candidate_observations AS observation
+              WHERE ${pinnedObservationTupleVersion}::text IS NOT NULL
+                AND observation.content_hash = ${plan.observationHash}
+            ),
+            false
+          ) AS observation_tuple_matches,
           EXISTS (SELECT 1 FROM jev_batch_plans WHERE batch_id = ${plan.batchId}) AS batch_exists`,
       )
       if (
+        !precheck.observation_tuple_matches &&
         precheck.observation_payload !== null &&
         (yield* Effect.fromResult(canonicalHashV1Result(precheck.observation_payload))) !== source.verified.contentHash
       )
@@ -276,6 +332,9 @@ export const makeJevBatchStore = Effect.gen(function* () {
         if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
       }
       let committedObservationPgSha256: string | undefined
+      let committedObservationTupleVersion: string | undefined
+      let committedPlanTupleVersion: string | undefined
+      let committedPlanPgSha256: string | undefined
       const tx = yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
@@ -393,7 +452,15 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   return yield* persistError('Deferred inference reference conflicts with recorded source')
               }
               const [admittedWork] = yield* Schema.decodeUnknownEffect(
-                Schema.Tuple([Schema.Struct({ notified: Schema.Unknown, observation_pg_sha256: Sha256Schema })]),
+                Schema.Tuple([
+                  Schema.Struct({
+                    notified: Schema.Unknown,
+                    observation_pg_sha256: Sha256Schema,
+                    observation_tuple_version: Schema.String,
+                    plan_tuple_version: Schema.String,
+                    plan_pg_sha256: Sha256Schema,
+                  }),
+                ]),
                 strictParseOptions,
               )(
                 yield* sql`WITH admitted AS (
@@ -408,10 +475,18 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   RETURNING batch_id, source_sha256
                 )
                 SELECT pg_notify(${jevInferenceWorkChannel}, '') AS notified,
-                  encode(source_sha256, 'hex') AS observation_pg_sha256
-                FROM admitted`,
+                  encode(admitted.source_sha256, 'hex') AS observation_pg_sha256,
+                  (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) AS observation_tuple_version,
+                  (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
+                  encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS plan_pg_sha256
+                FROM admitted
+                JOIN jev_batch_plans AS plan USING (batch_id)
+                JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash`,
               )
               committedObservationPgSha256 = admittedWork.observation_pg_sha256
+              committedObservationTupleVersion = admittedWork.observation_tuple_version
+              committedPlanTupleVersion = admittedWork.plan_tuple_version
+              committedPlanPgSha256 = admittedWork.plan_pg_sha256
               return { inserted: true, result: null, dispatches: null }
             }
             return { inserted: true, result: null, dispatches }
@@ -420,6 +495,24 @@ export const makeJevBatchStore = Effect.gen(function* () {
       )
       if (committedObservationPgSha256 !== undefined) {
         verifiedObservationSeals.set(plan.observationHash, committedObservationPgSha256)
+        if (committedObservationTupleVersion !== undefined) {
+          setVerifiedObservationTuple(
+            sql,
+            {
+              contentHash: plan.observationHash,
+              tupleVersion: committedObservationTupleVersion,
+              pgSha256: committedObservationPgSha256,
+            },
+            plan.cycleId,
+          )
+        }
+      }
+      if (committedPlanTupleVersion !== undefined && committedPlanPgSha256 !== undefined && isFrozenEvidence(plan)) {
+        verifiedPlans.set(plan.batchId, {
+          plan,
+          pgSha256: committedPlanPgSha256,
+          tupleVersion: committedPlanTupleVersion,
+        })
       }
       if (tx.inserted) {
         lastAdmitted = batch
@@ -737,58 +830,112 @@ export const makeJevBatchStore = Effect.gen(function* () {
       return yield* sql.withTransaction(
         Effect.gen(function* () {
           // Take the batch lock before its request locks, as the independent receipt writer does.
-          // Everything compared here is immutable. The subsequent writes use a fresh snapshot after locking.
-          yield* sql`WITH locked_plan AS MATERIALIZED (
-            SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash, plan.payload,
-              source.manifest
-            FROM jev_batch_plans plan
-            JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
-            CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
-              "authorityGenerationHash" text, "observedAt" text, manifest jsonb
-            )
-            WHERE plan.batch_id=${plan.batchId}
-              AND plan.payload=${sql.json(plan)} AND plan.observation_hash=${plan.observationHash}
-              AND plan.cycle_id=${plan.cycleId} AND plan.authority_generation_hash=${plan.authorityGenerationHash}
-              AND observation.cycle_id=plan.cycle_id AND observation.observed_at=${plan.observedAt}::timestamptz
-              AND ${
-                source === undefined
-                  ? sql`observation.payload=${sql.json(observation)}`
-                  : sql`EXISTS (
-                    SELECT 1 FROM jev_inference_work work WHERE work.batch_id=plan.batch_id
-                      AND work.claimed_at IS NOT NULL
-                      AND work.source_sha256=decode(${source.seal},'hex')
-                      AND sha256(convert_to(observation.payload::text, 'UTF8'))=work.source_sha256
-                  )`
+          // When claim() pinned both MVCC tuple versions and verified observation bindings, skip
+          // detoasting/re-hashing unmodified tuples; any tuple mismatch falls back to the full SQL check.
+          const pins = source?.pins
+          const verifyLock = Effect.gen(function* () {
+            if (source !== undefined && pins !== undefined && pins.observationBindingsVerified) {
+              const expectedRequests = entries.map((entry) => ({ payload: entry.request }))
+              const [fast] = yield* Schema.decodeUnknownEffect(
+                Schema.Tuple([Schema.Struct({ tuple_matched: Schema.Boolean, matches: Schema.Boolean })]),
+                strictParseOptions,
+              )(
+                yield* sql`WITH locked_plan AS MATERIALIZED (
+                  SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash
+                  FROM jev_batch_plans plan
+                  JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
+                  WHERE plan.batch_id=${plan.batchId}
+                    AND plan.observation_hash=${plan.observationHash}
+                    AND plan.cycle_id=${plan.cycleId}
+                    AND plan.authority_generation_hash=${plan.authorityGenerationHash}
+                    AND observation.cycle_id=plan.cycle_id
+                    AND observation.observed_at=${plan.observedAt}::timestamptz
+                    AND (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text)=${pins.planTupleVersion}::text
+                    AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text)=${pins.observationTupleVersion}::text
+                    AND EXISTS (
+                      SELECT 1 FROM jev_inference_work work WHERE work.batch_id=plan.batch_id
+                        AND work.claimed_at IS NOT NULL
+                        AND work.source_sha256=decode(${source.seal},'hex')
+                    )
+                  FOR UPDATE OF plan
+                ), requested AS MATERIALIZED (
+                  SELECT r.payload->>'requestId' AS request_id, r.payload, plan.cycle_id,
+                    plan.authority_generation_hash
+                  FROM locked_plan plan
+                  CROSS JOIN LATERAL jsonb_to_recordset(${sql.json(expectedRequests)}::jsonb) AS r(payload jsonb)
+                ), locked_requests AS MATERIALIZED (
+                  SELECT request.request_id FROM requested
+                  JOIN jev_evaluation_requests request ON request.request_id=requested.request_id
+                    AND request.payload=requested.payload AND request.cycle_id=requested.cycle_id
+                    AND request.authority_generation_hash=requested.authority_generation_hash
+                  ORDER BY request.request_id COLLATE "C" FOR UPDATE OF request
+                )
+                SELECT EXISTS (SELECT 1 FROM locked_plan) AS tuple_matched,
+                  (SELECT count(*) FROM locked_requests)=${entries.length}
+                  AND NOT EXISTS (
+                    SELECT 1 FROM locked_requests
+                    JOIN jev_evaluation_receipts receipt USING (request_id)
+                    LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)
+                    WHERE resolution.request_id IS NULL
+                  ) AS matches`,
+              )
+              if (fast.tuple_matched) {
+                if (!fast.matches) return yield* persistError('Claimed batch request locks failed verification')
+                return
               }
-              AND source."authorityGenerationHash"=plan.authority_generation_hash
-              AND source."observedAt"=${plan.observedAt}
-              AND source.manifest->>'observedAt'=${plan.observedAt}
-              AND source.manifest->>'snapshotId'=${plan.snapshotId}
-            FOR UPDATE OF plan
-          ), requested AS MATERIALIZED (
-            SELECT candidate->>'symbol' AS symbol, candidate->'request' AS payload, plan.cycle_id,
-              plan.authority_generation_hash, plan.manifest
-            FROM locked_plan plan CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('plan.payload', InferenceWorkPayloadPaths.candidates)}) candidate
-            WHERE candidate->>'status'=${JevCandidatePlanStatus.Requested}
-          ), locked_requests AS MATERIALIZED (
-            SELECT request.request_id FROM requested
-            JOIN jev_evaluation_requests request ON request.request_id=requested.payload->>'requestId'
-              AND request.payload=requested.payload AND request.cycle_id=requested.cycle_id
-              AND request.authority_generation_hash=requested.authority_generation_hash
-            WHERE (requested.manifest->'candidateSymbols') ? requested.symbol
-              AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(requested.manifest->'candidateExclusions') excluded
-                WHERE excluded->>'symbol'=requested.symbol)
-            ORDER BY request.request_id COLLATE "C" FOR UPDATE OF request
-          )
-          SELECT EXISTS (SELECT 1 FROM locked_plan)
-            AND (SELECT count(*) FROM locked_requests)=${entries.length}
-            AND NOT EXISTS (
-              SELECT 1 FROM locked_requests
-              JOIN jev_evaluation_receipts receipt USING (request_id)
-              LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)
-              WHERE resolution.request_id IS NULL
-            ) AS matches`.pipe(
-            Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)),
+            }
+            yield* sql`WITH locked_plan AS MATERIALIZED (
+              SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash, plan.payload,
+                source.manifest
+              FROM jev_batch_plans plan
+              JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
+              CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
+                "authorityGenerationHash" text, "observedAt" text, manifest jsonb
+              )
+              WHERE plan.batch_id=${plan.batchId}
+                AND plan.payload=${sql.json(plan)} AND plan.observation_hash=${plan.observationHash}
+                AND plan.cycle_id=${plan.cycleId} AND plan.authority_generation_hash=${plan.authorityGenerationHash}
+                AND observation.cycle_id=plan.cycle_id AND observation.observed_at=${plan.observedAt}::timestamptz
+                AND ${
+                  source === undefined
+                    ? sql`observation.payload=${sql.json(observation)}`
+                    : sql`EXISTS (
+                      SELECT 1 FROM jev_inference_work work WHERE work.batch_id=plan.batch_id
+                        AND work.claimed_at IS NOT NULL
+                        AND work.source_sha256=decode(${source.seal},'hex')
+                        AND sha256(convert_to(observation.payload::text, 'UTF8'))=work.source_sha256
+                    )`
+                }
+                AND source."authorityGenerationHash"=plan.authority_generation_hash
+                AND source."observedAt"=${plan.observedAt}
+                AND source.manifest->>'observedAt'=${plan.observedAt}
+                AND source.manifest->>'snapshotId'=${plan.snapshotId}
+              FOR UPDATE OF plan
+            ), requested AS MATERIALIZED (
+              SELECT candidate->>'symbol' AS symbol, candidate->'request' AS payload, plan.cycle_id,
+                plan.authority_generation_hash, plan.manifest
+              FROM locked_plan plan CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('plan.payload', InferenceWorkPayloadPaths.candidates)}) candidate
+              WHERE candidate->>'status'=${JevCandidatePlanStatus.Requested}
+            ), locked_requests AS MATERIALIZED (
+              SELECT request.request_id FROM requested
+              JOIN jev_evaluation_requests request ON request.request_id=requested.payload->>'requestId'
+                AND request.payload=requested.payload AND request.cycle_id=requested.cycle_id
+                AND request.authority_generation_hash=requested.authority_generation_hash
+              WHERE (requested.manifest->'candidateSymbols') ? requested.symbol
+                AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(requested.manifest->'candidateExclusions') excluded
+                  WHERE excluded->>'symbol'=requested.symbol)
+              ORDER BY request.request_id COLLATE "C" FOR UPDATE OF request
+            )
+            SELECT EXISTS (SELECT 1 FROM locked_plan)
+              AND (SELECT count(*) FROM locked_requests)=${entries.length}
+              AND NOT EXISTS (
+                SELECT 1 FROM locked_requests
+                JOIN jev_evaluation_receipts receipt USING (request_id)
+                LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)
+                WHERE resolution.request_id IS NULL
+              ) AS matches`.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)))
+          })
+          yield* verifyLock.pipe(
             withObservedStage('bayn.jev.batch-completion.phase', {
               dependency: 'postgresql',
               operation: 'lock',

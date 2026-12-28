@@ -83,15 +83,18 @@
    or on a high-density display, clipping the sample to the bar itself can
    leave readable text from other windows along its lower and right edges. */
 .tengri-titlebar,
-[data-chat-layout] > .tengri-rail {
+[data-chat-layout] > .tengri-rail,
+.tengri-rail[aria-modal='true'] {
   isolation: isolate;
   overflow: clip;
 }
-[data-chat-layout] > .tengri-rail {
+[data-chat-layout] > .tengri-rail,
+.tengri-rail[aria-modal='true'] {
   backdrop-filter: none;
 }
 .tengri-titlebar::before,
 [data-chat-layout] > .tengri-rail::before,
+.tengri-rail[aria-modal='true']::before,
 .tengri-dock-glass::before {
   content: '';
   position: absolute;

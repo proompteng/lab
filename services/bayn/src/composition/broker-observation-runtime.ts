@@ -54,6 +54,7 @@ import {
   readProtectionReleaseBasis,
   readProtectionReleaseReference,
   recordProtectionReleaseProof,
+  rejectProtectionProbe,
 } from '../db/protection-release'
 import { PostgresClientLive } from '../db/postgres-client'
 import { IntentStoreLive } from '../execution/intents/postgres'
@@ -62,6 +63,7 @@ import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
 import {
   coalescingDelayMs,
+  maximumOrderPageHints,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
 } from '../restate/restate-broker-observations'
@@ -130,12 +132,56 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
   const cause = diagnosticData(failure, 'cause')
   if (!isNativeError(cause) || Object.getPrototypeOf(cause) !== ReconciliationError.prototype) return {}
   const detail = diagnosticData(cause, 'failure')
-  if (diagnosticData(detail, '_tag') !== 'Snapshot') return {}
+  const tag = diagnosticData(detail, '_tag')
+  if (tag === 'Pagination') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'OrderPageTooLarge',
+        'OrderSubmittedAtMissing',
+        'OrderHistoryNotDescending',
+        'OrderTimestampCursorDidNotAdvance',
+        'DuplicateOrder',
+        'OrderCursorDidNotAdvance',
+        'FillPageTooLarge',
+        'DuplicateFill',
+        'FillCursorDidNotAdvance',
+        'InvalidFeeHistory',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag === 'Validation') {
+    const reason = diagnosticData(detail, 'reason')
+    if (
+      typeof reason === 'string' &&
+      [
+        'DuplicateIntentClientOrderId',
+        'DuplicateBrokerClientOrderId',
+        'UnexpectedOrderEvent',
+        'FillOrderMissing',
+        'UnexpectedAccountEvent',
+      ].includes(reason)
+    ) {
+      return { 'broker.snapshot_failure_reason': reason }
+    }
+    return {}
+  }
+  if (tag !== 'Snapshot') return {}
   const reason = diagnosticData(detail, 'reason')
   if (
     typeof reason !== 'string' ||
     ![
       'HistoryChanged',
+      'ActivityVersionChanged',
+      'FeeWitnessVersionChanged',
+      'FeeAuthorityMismatch',
+      'OpenOrderHistoryRejected',
+      'OpenProtectionChildTimeMismatch',
+      'OpenProtectionChildConflict',
       'FillActivitiesPending',
       'FillOrderMissing',
       'AccountBaselineMissing',
@@ -642,16 +688,18 @@ export const acquireBrokerObservationRuntime = (
               if (basis === undefined) return undefined
               const now = yield* Clock.currentTimeMillis
               const elapsed = now - Date.parse(basis.acceptedAt)
-              if (elapsed < 0 || elapsed >= config.maxAgeMs || now >= Date.parse(basis.trigger.commitDeadlineAt))
-                return undefined
+              if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
+              if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
+              if (now >= Date.parse(basis.trigger.commitDeadlineAt))
+                return yield* rejectProtectionProbe('commit-deadline')
               const persistence = yield* store
               const paidAtMs = yield* persistence.reserveProtectionRead(
                 basis.command,
                 claimId,
                 maximumReadMs,
-                basis.retainedIntent !== undefined,
+                basis.retainedIntents.length,
               )
-              if (paidAtMs === undefined) return undefined
+              if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
               const brokerBackoff = yield* Ref.make(0)
               const readback = Effect.gen(function* () {
                 const http = yield* HttpClient.HttpClient
@@ -705,23 +753,26 @@ export const acquireBrokerObservationRuntime = (
           const poll = Effect.gen(function* () {
             // The durable claim must precede HTTP and remain outside completed-work error recovery.
             const persistence = yield* store
-            // A new PAPER feed can confirm an already complete cursor after ownership changes. Give it
-            // one heartbeat before spending quota on full fill history. Never hold a claim while waiting.
+            // A healthy predecessor gives the new PAPER feed time to reconnect before its first
+            // heartbeat. Recheck freshness while waiting and never hold a claim or spend broker quota.
             if (reservation.handoff === true && sandboxActivity !== undefined) {
               const started = yield* Clock.currentTimeMillis
-              const deadline = started + Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
-              while (yield* persistence.activityHandoffPending) {
+              const heartbeatMs = Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
+              let status = yield* persistence.activityHandoffStatus
+              while (status === 'AwaitHeartbeat' || status === 'AwaitReconnect') {
                 const now = yield* Clock.currentTimeMillis
                 if (now < started)
                   return yield* observationUnavailable('Broker clock regressed during activity handoff')
+                const deadline = started + (status === 'AwaitReconnect' ? 2 * heartbeatMs : heartbeatMs)
                 const remaining = deadline - now
                 if (remaining <= 0) break
                 yield* Effect.sleep(Math.min(1_000, remaining))
+                status = yield* persistence.activityHandoffStatus
               }
-              yield* Effect.annotateCurrentSpan(
-                'broker.activity_handoff_wait_ms',
-                (yield* Clock.currentTimeMillis) - started,
-              )
+              yield* Effect.annotateCurrentSpan({
+                'broker.activity_handoff_wait_ms': (yield* Clock.currentTimeMillis) - started,
+                'broker.activity_handoff_status': status,
+              })
             }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
@@ -805,6 +856,12 @@ export const acquireBrokerObservationRuntime = (
                   captureClock = yield* Clock.Clock
                   captureWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
                   captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
+                  if (pages.orders.length === 0 && reservation.orderPageHints !== undefined) {
+                    pages.orders = reservation.orderPageHints
+                    yield* Effect.annotateCurrentSpan('broker.order_page.restored_hints', pages.orders.length).pipe(
+                      Effect.ignoreCause,
+                    )
+                  }
                   let sessionVerified = false
                   const capture = Effect.gen(function* () {
                     const broker = yield* Ref.get(brokerRuntimes)
@@ -906,6 +963,7 @@ export const acquireBrokerObservationRuntime = (
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
                     const diagnostics = brokerPollFailureAnnotations(failure)
+                    yield* Effect.annotateCurrentSpan(diagnostics).pipe(Effect.ignoreCause)
                     yield* Effect.logWarning('Broker observation poll failed').pipe(
                       Effect.annotateLogs({
                         'broker.operation': failure.operation,
@@ -968,6 +1026,7 @@ export const acquireBrokerObservationRuntime = (
                     _tag: 'Published',
                     snapshotHash,
                     observedAt: snapshot.observedAt,
+                    orderPageHints: pages.orders.slice(0, maximumOrderPageHints),
                     ...(activityEvidence === undefined ? {} : { activityEvidence }),
                     nextPollNotBeforeMs,
                   } as const

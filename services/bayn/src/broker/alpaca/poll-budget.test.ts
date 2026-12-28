@@ -5,7 +5,7 @@ import { TestClock } from 'effect/testing'
 
 import { UtcInstantSchema } from '../../schemas'
 import { utcInstantFromEpochMillis } from '../../time'
-import { brokerReadBackoffUntil, makeBrokerObservationBudget } from './poll-budget'
+import { brokerReadBackoffUntil, makeBrokerObservationBudget, protectionReleaseReadCount } from './poll-budget'
 
 const url = 'https://paper-api.alpaca.markets/v2/account'
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())))
@@ -26,11 +26,17 @@ const transport = (
 }
 
 describe('broker observation HTTP budget', () => {
+  test('charges every retained root and held stop without admitting a fifth position', () => {
+    expect([0, 1, 2, 3].map(protectionReleaseReadCount)).toEqual([4, 6, 8, 10])
+    for (const count of [-1, 0.5, 4, Number.NaN]) expect(() => protectionReleaseReadCount(count)).toThrow(RangeError)
+  })
   test.each([
-    { remaining: 57, allowed: true },
+    { remaining: 61, allowed: true },
+    { remaining: 60, allowed: false },
+    { remaining: 57, allowed: false },
     { remaining: 56, allowed: false },
   ])(
-    'reserves up to six protective reads while charging unattested responses ($remaining)',
+    'reserves up to ten protective reads while charging unattested responses ($remaining)',
     async ({ remaining, allowed }) =>
       run(
         Effect.gen(function* () {

@@ -72,26 +72,28 @@ export const makeTimedExitTracker = Effect.gen(function* () {
         const event: TimedExitTrackEvent = observedAt >= track.maximumHoldDueAt ? 'deadline-miss' : 'window-miss'
         const transition = transitionTimedExitPhase(track.phase, event)
         if (transition.emission === 'deadline-miss') {
-          yield* Effect.logError('Jev timed exit hard deadline missed due to unavailable broker observation').pipe(
+          yield* Effect.logError('Jev timed exit broker evidence missing at deadline').pipe(
             Effect.annotateLogs({
               service: 'bayn',
               cycleId: track.cycleId,
               maximumHoldExitAt: track.maximumHoldExitAt,
               maximumHoldDueAt: track.maximumHoldDueAt,
               observedAt,
+              fillTiming: 'UNVERIFIED',
               deadlineOverrunMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldDueAt)),
               reason,
             }),
           )
           yield* upsert({ ...track, phase: transition.phase })
         } else if (transition.emission === 'window-miss') {
-          yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
+          yield* Effect.logWarning('Jev timed exit broker evidence missing in exit window').pipe(
             Effect.annotateLogs({
               service: 'bayn',
               cycleId: track.cycleId,
               maximumHoldExitAt: track.maximumHoldExitAt,
               maximumHoldDueAt: track.maximumHoldDueAt,
               observedAt,
+              fillTiming: 'UNVERIFIED',
               windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
               remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
               reason,
@@ -119,7 +121,7 @@ export const makeTimedExitTracker = Effect.gen(function* () {
     Effect.gen(function* () {
       const tracks = yield* Ref.get(timedExitTracks)
       const emitTimedExitRecovery = (track: TimedExitWindowTrack) =>
-        Effect.logInfo('Jev timed exit observation recovered after missed window').pipe(
+        Effect.logInfo('Jev timed exit observation gap ended').pipe(
           Effect.annotateLogs({
             service: 'bayn',
             cycleId: track.cycleId,
@@ -130,12 +132,22 @@ export const makeTimedExitTracker = Effect.gen(function* () {
             recoveredAfterDeadline: observedAt >= track.maximumHoldDueAt,
           }),
         )
-      if (
-        !isPostMutationReconciliation(result) &&
-        result.outcome === 'RECOVERED' &&
-        result.action === 'WAITING' &&
-        result.maximumHoldDueAt !== undefined
-      ) {
+      const waiting =
+        !isPostMutationReconciliation(result) && result.outcome === 'RECOVERED' && result.action === 'WAITING'
+      if (waiting && result.maximumHoldDueAt === undefined) {
+        // A terminal refresh can lose the broker view without repeating the original deadline.
+        if (result.waitReason === 'BROKER_OBSERVATION_PENDING') {
+          return yield* logObservationMiss(observedAt, result.waitReason, result.cycle.identity.cycleId)
+        }
+        if (
+          result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION' ||
+          result.waitReason === 'PROTECTION_AWAITING_RECONCILIATION' ||
+          result.waitReason === 'CLOSE_RECONCILIATION_PENDING' ||
+          result.waitReason === 'COMPLETION_EVIDENCE_PENDING'
+        )
+          return
+      }
+      if (waiting && result.maximumHoldDueAt !== undefined) {
         const maximumHoldExitAt = result.maximumHoldExitAt ?? result.maximumHoldDueAt
         const maximumHoldCycleId = result.maximumHoldCycleId ?? result.cycle.identity.cycleId
         const previousTrack = tracks.get(maximumHoldCycleId)
@@ -150,7 +162,9 @@ export const makeTimedExitTracker = Effect.gen(function* () {
           phase: sameWindow ? previousTrack.phase : 'Watching',
         }
         yield* upsert(nextTrack)
-        if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
+        if (result.waitReason === 'BROKER_OBSERVATION_PENDING') {
+          yield* logObservationMiss(observedAt, result.waitReason, maximumHoldCycleId)
+        } else if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           yield* logObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE', maximumHoldCycleId)
         } else if (sameWindow) {
           const transition = transitionTimedExitPhase(nextTrack.phase, 'observe-healthy')

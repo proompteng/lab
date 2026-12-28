@@ -250,11 +250,17 @@ storeTest(
         expect(verified.insertedRecords).toBe(0)
         expect(verified.verifiedRecords).toBe(captured.records)
         yield* sql.asCommand(sql`SYSTEM FLUSH LOGS`)
-        const reads = yield* sql`SELECT toString(sum(read_rows)) AS rows FROM system.query_log
+        const reads = yield* sql`SELECT toString(sum(read_rows)) AS rows,
+          toString(sumIf(result_rows, has(columns, 'signal.historical_market_records_v1.payload'))) AS payloads
+          FROM system.query_log
           WHERE query_id = ${queryId} AND type = 'QueryFinish' AND query_kind = 'Select'`.pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ rows: Schema.String })))),
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ rows: Schema.String, payloads: Schema.String }))),
+          ),
         )
         expect(reads).toHaveLength(1)
+        // A no-op publish must still verify every payload after the initial read.
+        expect(Number(reads[0]?.payloads)).toBe(captured.records * 2)
         expect(Number(reads[0]?.rows)).toBeGreaterThan(0)
         expect(Number(reads[0]?.rows)).toBeLessThan(captured.records * 10)
         const restored = `${directory}/restored`

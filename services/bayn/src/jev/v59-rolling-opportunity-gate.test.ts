@@ -5,6 +5,10 @@ import {
   V59_ROLLING_OPPORTUNITY_GATE_SCHEMA_VERSION,
   defaultV59RollingOpportunityGatePolicy,
   evaluateV59RollingOpportunityGate,
+  retireRollingV59OpportunityGatePolicy,
+  retireRollingV59OpportunityGatePolicyHash,
+  strongRollingV59OpportunityGatePolicy,
+  strongRollingV59OpportunityGatePolicyHash,
   v59RollingOpportunityGatePolicyHash,
 } from './v59-rolling-opportunity-gate'
 
@@ -122,5 +126,93 @@ describe('v59RollingOpportunityGate', () => {
       requiredAbsRqBps: 10,
       grantsLiveCapitalAuthority: false,
     })
+  })
+
+  test('exports strong-rolling and retire-rolling policies with distinct canonical hashes', () => {
+    expect(strongRollingV59OpportunityGatePolicy).toEqual({
+      maxP2BasketsPerSession: 1,
+      minVolNormalizedSignalRatio: 0.25,
+      minAbsRqBps: 30,
+      maxSignalMinute: 240,
+    })
+    expect(retireRollingV59OpportunityGatePolicy).toEqual({
+      maxP2BasketsPerSession: 0,
+      minVolNormalizedSignalRatio: 0,
+    })
+    const defaultHash = Result.getOrThrow(v59RollingOpportunityGatePolicyHash())
+    expect(strongRollingV59OpportunityGatePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(retireRollingV59OpportunityGatePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(strongRollingV59OpportunityGatePolicyHash).not.toBe(defaultHash)
+    expect(retireRollingV59OpportunityGatePolicyHash).not.toBe(defaultHash)
+    expect(strongRollingV59OpportunityGatePolicyHash).not.toBe(retireRollingV59OpportunityGatePolicyHash)
+  })
+
+  test('enforces minAbsRqBps floor, ATR multiple dominance, maxSignalMinute cutoff, and retire-rolling cap', () => {
+    // Low ATR (100bp): 0.25 * 100 = 25bp < 30bp floor -> floor of 30bp binds.
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: 29.99, benchmarkAtr10Bps: 100, signalMinute: 180 },
+        strongRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: false, reason: 'WEAK_VOL_NORMALIZED_SIGNAL', requiredAbsRqBps: 30 })
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: -30, benchmarkAtr10Bps: 100, signalMinute: 240 },
+        strongRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: true, reason: null, requiredAbsRqBps: 30 })
+
+    // High ATR (200bp): 0.25 * 200 = 50bp > 30bp floor -> ATR multiple binds.
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: 49.9, benchmarkAtr10Bps: 200, signalMinute: 180 },
+        strongRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: false, reason: 'WEAK_VOL_NORMALIZED_SIGNAL', requiredAbsRqBps: 50 })
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: 50, benchmarkAtr10Bps: 200, signalMinute: 180 },
+        strongRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: true, reason: null, requiredAbsRqBps: 50 })
+
+    // Late window (> 240) and missing/invalid signalMinute fail closed.
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: 80, benchmarkAtr10Bps: 100, signalMinute: 241 },
+        strongRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: false, reason: 'LATE_ROLLING_WINDOW' })
+    for (const badMinute of [undefined, null, -1, 120.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        evaluateV59RollingOpportunityGate(
+          { completedP2Baskets: 0, rqBps: 80, benchmarkAtr10Bps: 100, signalMinute: badMinute },
+          strongRollingV59OpportunityGatePolicy,
+        ),
+      ).toMatchObject({ admitted: false, reason: 'MISSING_SIGNAL_MINUTE' })
+    }
+
+    // Retire-rolling blocks even strong early signals.
+    expect(
+      evaluateV59RollingOpportunityGate(
+        { completedP2Baskets: 0, rqBps: 150, benchmarkAtr10Bps: 100, signalMinute: 120 },
+        retireRollingV59OpportunityGatePolicy,
+      ),
+    ).toMatchObject({ admitted: false, reason: 'P2_SESSION_CAP_REACHED' })
+
+    // Invalid optional policy fields fail closed.
+    for (const badPolicy of [
+      { ...strongRollingV59OpportunityGatePolicy, minAbsRqBps: -1 },
+      { ...strongRollingV59OpportunityGatePolicy, minAbsRqBps: Number.NaN },
+      { ...strongRollingV59OpportunityGatePolicy, maxSignalMinute: -1 },
+      { ...strongRollingV59OpportunityGatePolicy, maxSignalMinute: 240.5 },
+    ]) {
+      expect(
+        evaluateV59RollingOpportunityGate(
+          { completedP2Baskets: 0, rqBps: 80, benchmarkAtr10Bps: 100, signalMinute: 180 },
+          badPolicy,
+        ),
+      ).toMatchObject({ admitted: false, reason: 'INVALID_POLICY' })
+    }
   })
 })

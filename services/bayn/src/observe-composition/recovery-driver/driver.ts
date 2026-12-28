@@ -51,6 +51,7 @@ import {
   type RecoveryFirstCycleDriver,
   type RecoveryFirstCyclePassResult,
   type RecoveryFirstRuntime,
+  type RecoveryFirstWaitingCycleResult,
 } from '../model'
 import {
   confirmAcceptedCancellation,
@@ -78,6 +79,7 @@ import {
   type MutationReconciliationCadenceState,
   type RecoveryFirstDecisionBuilder,
 } from './reconciliation-cache'
+import { retainPositionMarks } from './position-marks'
 import { makeTimedExitTracker } from './timed-exit-tracker'
 
 /** Projection health is checked after the pass; a later failure owns its continuation timing. */
@@ -249,10 +251,20 @@ export const makeRecoveryFirstCycleDriverEffect = (
         ),
         Effect.flatMap(selectDeadline),
       )
-    const completeCycleAdvance = (result: RecoveryFirstCyclePassResult) =>
+    const completeCycleAdvance = (
+      result: RecoveryFirstCyclePassResult,
+      timedWaits: readonly RecoveryFirstWaitingCycleResult[] = [],
+    ) =>
       Effect.gen(function* () {
         const observedAt = yield* currentUtcInstant
-        yield* timedExitTracker.observePassResult(result, observedAt)
+        // Report raw waits once, outside the timed pass. A borrowed wake is not an observation of the lending cycle.
+        for (const wait of timedWaits) yield* timedExitTracker.observePassResult(wait, observedAt)
+        const observed = timedWaits.some(
+          (wait) =>
+            wait === result ||
+            ('maximumHoldCycleId' in result && result.maximumHoldCycleId === wait.cycle.identity.cycleId),
+        )
+        if (!observed) yield* timedExitTracker.observePassResult(result, observedAt)
         if (isPostMutationReconciliation(result)) {
           yield* Ref.set(
             cancellationContinuation,
@@ -269,18 +281,27 @@ export const makeRecoveryFirstCycleDriverEffect = (
           )
           return {
             result: deferPostMutationReconciliation(result),
+            origin: result.protectionExitOrigin,
             nextDelayMs:
               result.brokerRefreshRequired === false
                 ? Math.max(1, Math.min(input.reconciliationIntervalMs, result.delayMs))
                 : recoveryFirstCycleNextDelayMs({ ...input, postMutationDelayMs: result.delayMs }),
           }
         }
-        return { result }
+        return { result, origin: undefined }
       }).pipe(
-        Effect.flatMap(({ result, nextDelayMs }) =>
+        Effect.flatMap(({ result, nextDelayMs, origin }) =>
           observeMutationCycleResult(startup, cadence, result).pipe(
             Effect.map((observation) => ({
-              observation,
+              observation: retainPositionMarks(
+                origin !== undefined &&
+                  observation.result === 'SUCCESS' &&
+                  observation.protectionReleaseCycleId !== undefined &&
+                  origin.acceptedAt <= observation.observedAt
+                  ? { ...observation, protectionExitOrigin: origin }
+                  : observation,
+                timedWaits,
+              ),
               result,
               ...(nextDelayMs === undefined ? {} : { nextDelayMs }),
             })),
@@ -326,6 +347,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
           buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }
+        const timedWaits: RecoveryFirstWaitingCycleResult[] = []
         const result = yield* runMutationPassWithinTimeout(
           runRecoveryFirstCyclePass(
             input,
@@ -335,11 +357,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
             capability,
             preflight,
             unfinished,
+            (wait) => timedWaits.push(wait),
           ),
           cyclePassTimeoutMs,
         )
-        return result
-      }).pipe(Effect.matchEffect({ onFailure: observeCycleFailure, onSuccess: completeCycleAdvance }))
+        return { result, timedWaits }
+      }).pipe(
+        Effect.matchEffect({
+          onFailure: observeCycleFailure,
+          onSuccess: ({ result, timedWaits }) => completeCycleAdvance(result, timedWaits),
+        }),
+      )
     const reconciliationPreflight = (requirePreflight: boolean) =>
       reconcileMutationBeforeExternallyDrivenAdvance(
         input,
@@ -419,6 +447,25 @@ export const makeRecoveryFirstCycleDriverEffect = (
         if (Result.isFailure(accelerated)) return yield* observeCycleFailure(accelerated.failure)
         if (accelerated.success?._tag === 'PostMutationReconciliation')
           return yield* completeCycleAdvance(accelerated.success)
+        if (
+          accelerated.success?._tag === 'Wait' &&
+          accelerated.success.waitReason === 'CLOSE_QUOTE_PENDING' &&
+          releaseCycle !== undefined
+        ) {
+          const waitResult: CycleRunResult = {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+            observedAt: accelerated.success.observedAt,
+            cycle: releaseCycle,
+          }
+          const advanced = yield* completeCycleAdvance(waitResult)
+          return capability._tag !== 'Mutation' ||
+            input.intradayMarketData === undefined ||
+            advanced.observation.result === 'FAILURE'
+            ? advanced
+            : yield* checkAdvancedMarketProjection(advanced, input.intradayMarketData.check, observeCycleFailure)
+        }
       }
       for (const candidate of unfinished?.cycles ?? []) {
         const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability).pipe(

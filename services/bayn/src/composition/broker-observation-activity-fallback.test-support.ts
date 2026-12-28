@@ -15,21 +15,24 @@ import { ValkeyCache } from '../valkey-cache'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { brokerObservationPostgresFixture } from './broker-observation-postgres.test-support'
 
-const mode = process.argv[2] ?? 'predecessor-revision'
+const modes = process.argv[2] === '--batch' ? process.argv.slice(3) : [process.argv[2] ?? 'predecessor-revision']
 const accountId = 'test-account'
 const activeRevision = 'b'.repeat(40)
 const predecessorRevision = 'a'.repeat(40)
 const feeKey = '["FEE","2026-12-08","-20000","0"]'
 const capturedAt = '2026-12-09T03:28:50.000Z'
 
-const handoff = mode.startsWith('handoff-')
-const firstCursor = Promise.withResolvers<void>()
-let claimAtMs: number | undefined
-let cursorReadsAfterClaim = 0
-let restFillCalls = 0
-let publications = 0
-let publishedPendingCashFeeCount: number | null = null
-let settlements = 0
+let state = {
+  mode: 'predecessor-revision',
+  handoff: false,
+  firstCursor: Promise.withResolvers<void>(),
+  claimAtMs: undefined as number | undefined,
+  cursorReadsAfterClaim: 0,
+  restFillCalls: 0,
+  publications: 0,
+  publishedPendingCashFeeCount: null as number | null,
+  settlements: 0,
+}
 
 const makeEvidence = (requestId: string) => ({
   requestId,
@@ -49,7 +52,7 @@ const read: BrokerReadShape = {
   orderByClientId: () => Effect.die('unexpected orderByClientId'),
   fillActivities: () =>
     Effect.sync(() => {
-      restFillCalls++
+      state.restFillCalls++
       return { value: { items: [] }, evidence: makeEvidence('fills') }
     }),
   feeActivities: () => Effect.succeed({ value: { items: [] }, evidence: makeEvidence('fees') }),
@@ -58,40 +61,47 @@ const read: BrokerReadShape = {
 
 const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
   Effect.gen(function* () {
+    const s = state
     const query = strings.join('')
     if (query.includes('RETURNING broker_observations.generation')) {
-      claimAtMs = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
+      s.claimAtMs = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
       const startedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
       return [{ status: 'RESERVED', generation: 1, startedAt, nextPollNotBeforeMs: Number(values.at(-2)) }]
     }
     if (query.includes('FROM broker_activity_cursors')) {
-      firstCursor.resolve()
-      if (claimAtMs !== undefined) cursorReadsAfterClaim += 1
-      if (mode === 'handoff-absent') return []
+      s.firstCursor.resolve()
+      if (s.claimAtMs !== undefined) s.cursorReadsAfterClaim += 1
+      if (s.mode === 'handoff-absent') return []
       const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
-      const arrived = mode === 'handoff-arrives' && elapsed >= 12_000
-      const reconnectedMidCapture = mode === 'handoff-session-changed' && cursorReadsAfterClaim >= 2
-      if (mode === 'db-failure') return yield* Effect.fail(new Error('injected activity cursor query failure'))
+      const arrived =
+        (s.mode === 'handoff-arrives' && elapsed >= 12_000) ||
+        (s.mode === 'handoff-reconnect' && elapsed >= 27_873) ||
+        (s.mode === 'handoff-lost-after-claim' && elapsed >= 17_411)
+      const reconnectedMidCapture = s.mode === 'handoff-session-changed' && s.cursorReadsAfterClaim >= 2
+      if (s.mode === 'db-failure') return yield* Effect.fail(new Error('injected activity cursor query failure'))
       return [
         {
           cursor: '00000000000000000000000002',
           sourceRevision:
-            mode === 'ready' ||
-            mode === 'handoff-ready' ||
-            mode === 'handoff-session-changed' ||
+            s.mode === 'ready' ||
+            s.mode === 'handoff-ready' ||
+            s.mode === 'handoff-session-changed' ||
             arrived ||
-            mode === 'handoff-stale'
+            s.mode === 'handoff-stale'
               ? activeRevision
               : predecessorRevision,
-          caughtUp: mode !== 'handoff-incomplete',
+          caughtUp: s.mode !== 'handoff-incomplete',
           replayFromId: '00000000000000000000000000',
           replayUntilId: '00000000000000000000000002',
           bootstrapEventCount: 2n,
           bootstrapPrefixHash: '1'.repeat(64),
           rangeRequestHash: '2'.repeat(64),
-          completionHash: '3'.repeat(64),
-          fillFeeComplete: mode !== 'handoff-missing-fees',
-          fresh: mode !== 'handoff-stale',
+          completionHash: s.mode === 'handoff-unverified' ? null : '3'.repeat(64),
+          fillFeeComplete: s.mode !== 'handoff-missing-fees',
+          fresh:
+            s.mode !== 'handoff-stale' &&
+            !(s.mode === 'handoff-expires' && elapsed >= 22_000) &&
+            !(s.mode === 'handoff-lost-after-claim' && s.claimAtMs !== undefined),
           sessionId: reconnectedMidCapture ? 'reconnected-activity-session' : 'activity-session',
           requestId: reconnectedMidCapture ? 'reconnected-activity-request' : 'activity-request',
         },
@@ -105,11 +115,11 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       ]
     }
     if (query.includes('WITH failed AS')) {
-      settlements++
+      s.settlements++
       return []
     }
     if (query.includes('WITH published AS')) {
-      publications++
+      s.publications++
       return [{ account_id: accountId }]
     }
     return []
@@ -133,43 +143,63 @@ await mock.module('../broker/alpaca/session', () => ({
     Layer.succeed(actualSession.BrokerSession, { read } as unknown as actualSession.BrokerSession['Service']),
 }))
 
-const cache = valkeyFixture()
 const { acquireBrokerObservationRuntime } = await import('./broker-observation-runtime')
-const result = await Effect.runPromise(
-  Effect.scoped(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(capturedAt))
-      const { runtime } = yield* acquireBrokerObservationRuntime({
-        config: {
-          operationTimeoutMs: 30_000,
-          alpaca: { environment: BrokerEnvironment.Sandbox, expectedAccountId: accountId },
-          build: { sourceRevision: activeRevision },
-        },
-      } as unknown as ApplicationPlan)
-      const pending = yield* Effect.promise(() =>
-        runtime.poll(new AbortController().signal, { captureId: 'activity-fallback-capture', handoff }),
-      ).pipe(Effect.forkChild({ startImmediately: true }))
-      if (handoff) {
-        yield* Effect.promise(() => firstCursor.promise)
-        yield* TestClock.adjust(15_000)
-      }
-      const outcome = yield* Fiber.join(pending)
-      for (const [key, entry] of cache.values) {
-        if (key.startsWith('bayn:broker:snapshot:')) {
-          const parsed = JSON.parse(entry.value) as { pendingCashFeeCount?: number }
-          publishedPendingCashFeeCount = parsed.pendingCashFeeCount ?? null
+const results: Record<string, unknown> = {}
+for (const mode of modes) {
+  state = {
+    mode,
+    handoff: mode.startsWith('handoff-'),
+    firstCursor: Promise.withResolvers<void>(),
+    claimAtMs: undefined,
+    cursorReadsAfterClaim: 0,
+    restFillCalls: 0,
+    publications: 0,
+    publishedPendingCashFeeCount: null,
+    settlements: 0,
+  }
+  const s = state
+  const cache = valkeyFixture()
+  const result = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(capturedAt))
+        const { runtime } = yield* acquireBrokerObservationRuntime({
+          config: {
+            operationTimeoutMs: s.mode === 'handoff-short-timeout' ? 8_000 : 30_000,
+            alpaca: { environment: BrokerEnvironment.Sandbox, expectedAccountId: accountId },
+            build: { sourceRevision: activeRevision },
+          },
+        } as unknown as ApplicationPlan)
+        const pending = yield* Effect.promise(() =>
+          runtime.poll(new AbortController().signal, { captureId: 'activity-fallback-capture', handoff: s.handoff }),
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        if (s.handoff) {
+          yield* Effect.promise(() => s.firstCursor.promise)
+          yield* TestClock.adjust(30_000)
         }
-      }
-      return {
-        claimAtMs,
-        pollTag: outcome.poll._tag,
-        activityEvidence: outcome.poll._tag === 'Published' ? (outcome.poll.activityEvidence ?? null) : null,
-        restFillCalls,
-        publications,
-        publishedPendingCashFeeCount,
-        settlements,
-      }
-    }),
-  ).pipe(Effect.provideService(ValkeyCache, cache.cache), Effect.provide(TestClock.layer())),
-)
-process.stdout.write(`ACTIVITY_FALLBACK_RESULT=${JSON.stringify(result)}\n`)
+        const outcome = yield* Fiber.join(pending)
+        for (const [key, entry] of cache.values) {
+          if (key.startsWith('bayn:broker:snapshot:')) {
+            const parsed = JSON.parse(entry.value) as { pendingCashFeeCount?: number }
+            s.publishedPendingCashFeeCount = parsed.pendingCashFeeCount ?? null
+          }
+        }
+        return {
+          claimAtMs: s.claimAtMs,
+          pollTag: outcome.poll._tag,
+          activityEvidence: outcome.poll._tag === 'Published' ? (outcome.poll.activityEvidence ?? null) : null,
+          restFillCalls: s.restFillCalls,
+          publications: s.publications,
+          publishedPendingCashFeeCount: s.publishedPendingCashFeeCount,
+          settlements: s.settlements,
+        }
+      }),
+    ).pipe(Effect.provideService(ValkeyCache, cache.cache), Effect.provide(TestClock.layer())),
+  )
+  results[mode] = result
+}
+if (process.argv[2] === '--batch') {
+  process.stdout.write(`ACTIVITY_FALLBACK_BATCH=${JSON.stringify(results)}\n`)
+} else {
+  process.stdout.write(`ACTIVITY_FALLBACK_RESULT=${JSON.stringify(results[modes[0]!])}\n`)
+}

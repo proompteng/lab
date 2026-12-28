@@ -48,6 +48,7 @@ import {
 const FinalExecutionRiskContextRow = Schema.Tuple([
   Schema.Struct({
     daily_traded_notional_micros: UnsignedMicrosSchema,
+    day_start_equity_micros: Schema.NullOr(SignedMicrosSchema),
     peak_equity_micros: Schema.NullOr(SignedMicrosSchema),
   }),
 ])
@@ -163,7 +164,7 @@ export const readFinalExecutionRiskContext = (
   sql: PgClient.PgClient,
   accountId: string,
   observedAt: string,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
   runStore(
     'risk-context',
@@ -180,7 +181,10 @@ export const readFinalExecutionRiskContext = (
             AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
         ), '0') AS daily_traded_notional_micros,
         (
-          ${peakEquityQuery(sql, accountId, observedAt, replayOpeningPeakMicros)}
+          ${firstSessionEquityQuery(sql, accountId, observedAt, replayOpening?.firstSession)}
+        ) AS day_start_equity_micros,
+        (
+          ${peakEquityQuery(sql, accountId, observedAt, replayOpening?.peakEquityMicros)}
         ) AS peak_equity_micros
         FROM boundary
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
@@ -193,6 +197,7 @@ export const readFinalExecutionRiskContext = (
       }
       return {
         dailyTradedNotionalMicros: row.daily_traded_notional_micros,
+        dayStartEquityMicros: row.day_start_equity_micros,
         peakEquityMicros: row.peak_equity_micros,
       }
     }),

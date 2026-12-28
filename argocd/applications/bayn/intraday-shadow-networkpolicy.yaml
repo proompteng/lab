@@ -49,6 +49,17 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
+              kubernetes.io/metadata.name: torghut
+          podSelector:
+            matchLabels:
+              clickhouse.altinity.com/chi: torghut-clickhouse
+              clickhouse.altinity.com/cluster: default
+      ports:
+        - port: 8123
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: restate
           podSelector:
             matchLabels:

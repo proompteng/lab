@@ -9,7 +9,8 @@ import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
 import { provideTestLayer } from '@/src/effect-test-support'
 import { retryableOperationalError } from '@/src/errors'
-import { OrderSide, OrderStatus, TerminalOutcome, type Position } from '@/src/execution/contracts'
+import { JevExitReason } from '@/src/jev/exit'
+import { OrderSide, OrderStatus, OrderType, TerminalOutcome, type Position } from '@/src/execution/contracts'
 import {
   candidateJevProtocolV51Document,
   candidateJevProtocolV52Document,
@@ -35,14 +36,19 @@ import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
 import {
   auditDecisionWorkerCount,
+  bindReleaseOrigins,
   projectAuditDecisionRow,
   readProfitability,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
+
+const isSnapshotSetup = (statement: string) =>
+  statement === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY' ||
+  statement.startsWith('SELECT pg_catalog.set_config(')
 
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
   const date = '2026-11-27'
@@ -56,7 +62,7 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
           expect(values).toEqual(['paper-account', BrokerEnvironment.Sandbox])
           return Effect.succeed([{ key: 'paper-fixture' }])
         }
-        if (statement.startsWith('SET ') || statement.startsWith('WITH bounds')) return Effect.succeed([])
+        if (isSnapshotSetup(statement) || statement.startsWith('WITH bounds')) return Effect.succeed([])
         return Effect.die('Unexpected sandbox audit query')
       },
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
@@ -64,6 +70,12 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
   )
   const result = await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox))
   expect(queries[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+  const timeouts = queries.filter((statement) => statement.includes('timeout'))
+  expect(timeouts).toHaveLength(2)
+  for (const statement of timeouts) {
+    expect(statement).toContain("pg_catalog.set_config('statement_timeout', '25s', true)")
+    expect(statement).toContain("pg_catalog.set_config('lock_timeout', '2s', true)")
+  }
   expect(queries.some((query) => query.includes('live_capital_grants'))).toBe(false)
   expect(result.sessions).toEqual([])
 })
@@ -82,7 +94,7 @@ test.each([
       (parts: TemplateStringsArray) =>
         Effect.gen(function* () {
           const query = parts.join('?').trimStart()
-          if (query.startsWith('SET ')) return []
+          if (isSnapshotSetup(query)) return []
           if (query.includes('FROM authority_generations')) {
             bindings++
             return [{ key: 'paper-fixture' }]
@@ -126,7 +138,7 @@ test('rejects a late commit that adds a decision before the original session cut
     Object.assign(
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
@@ -480,6 +492,8 @@ test('measures timed and regular-close fills against separate benchmarks when a 
       intentId: document.orderedIntentIds[0],
       strategyDecisionHash: intent.decisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     }
   })
   const fills = orders.map(({ id, side, terminalAt, quantityAtoms }) => ({
@@ -492,11 +506,13 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     priceAtoms: id === 'entry-order' ? '271080000000' : id === 'timed-order' ? '275907588000' : '276027600000',
     feeMicros: '0',
     realizedMicros: null,
+    observedAt: date + 'T17:40:00.000123Z',
     availableAt: date + 'T17:40:00.000123Z',
   }))
   const quote = {
     symbol,
     at: `${date}T15:02:02.000000001Z`,
+    ingestedAt: `${date}T15:02:02.000000002Z`,
     feed: 'iex' as const,
     bidMicros: '271080000',
     askMicros: '271090000',
@@ -505,7 +521,21 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   }
   const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
   let marketReads = 0
-  const controllerRefs = Array.from({ length: 513 }, (_, index) => ({ id: String(index + 1), version: '1' }))
+  const tick = {
+    entryId: entry.orderedIntentIds[0],
+    symbol,
+    side: 'BUY' as const,
+    observedAt: `${date}T15:02:01.999Z`,
+    eventAt: `${date}T15:02:01.998000001Z`,
+    ingestedAt: `${date}T15:02:01.998000002Z`,
+    priceMicros: '271080000',
+    displayedShares: 100,
+  }
+  const controllerPage = 2048
+  const controllerRefs = Array.from({ length: controllerPage + 1 }, (_, index) => ({
+    id: String(index + 1),
+    version: '1',
+  }))
   const receipt = {
     id: 'live-fixture:receipt',
     at: `${date}T15:02:02.000Z`,
@@ -517,7 +547,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     Object.assign(
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([])
         if (statement.includes('FROM live_capital_grants')) return Effect.succeed([{ key: 'live-fixture' }])
         if (statement.startsWith('WITH bounds'))
@@ -542,17 +572,22 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (statement.startsWith('WITH projected')) {
           const ids = values.find((value) => Array.isArray(value))
           if (!Array.isArray(ids)) return Effect.die('Expected a bounded controller batch')
-          expect(ids.length).toBe(ids[0] === '1' ? 512 : 1)
+          const page = ids[0] === '1' ? controllerRefs.slice(0, controllerPage) : controllerRefs.slice(controllerPage)
+          expect(ids).toEqual(page.map(({ id }) => id))
           return Effect.succeed(
-            controllerRefs
-              .filter(({ id }) => ids.includes(id))
-              .map((observation) => ({
-                ...receipt,
-                observation,
-                expectedSession: null,
-                inWindow: observation.id !== '513',
-                id: observation.id === '512' ? 'live-fixture:other' : receipt.id,
-              })),
+            page.map((observation) => ({
+              ...receipt,
+              observation,
+              expectedSession: null,
+              inWindow: observation.id !== String(controllerPage + 1),
+              id: observation.id === String(controllerPage) ? 'live-fixture:other' : receipt.id,
+              // The late copy on the second page supersedes the malformed receipt.
+              originEvidence: null,
+              positionEvidence:
+                observation.id === String(controllerPage)
+                  ? { result: 'SUCCESS', observedAt: receipt.at, positionMarks: [tick] }
+                  : { result: 'SUCCESS', observedAt: receipt.at, positionMarks: null },
+            })),
           )
         }
         if (statement.includes('SELECT o.content_hash AS key'))
@@ -561,7 +596,9 @@ test('measures timed and regular-close fills against separate benchmarks when a 
           return Effect.succeed([{ count: Array.isArray(values[0]) ? values[0].length : 0 }])
         if (statement.includes("'{rows,quotes}'")) {
           expect(values[0]).toEqual(marketReads++ === 0 ? observations.slice(0, 16) : observations.slice(16))
-          return Effect.succeed([quote])
+          expect(statement).toContain(`raw->>'ingested_at' AS "ingestedAt"`)
+          // A later archive copy of the same quote cannot move its first availability.
+          return Effect.succeed([marketReads === 1 ? quote : { ...quote, ingestedAt: `${date}T15:02:02.000000003Z` }])
         }
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
@@ -583,7 +620,12 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   )
   const evidence = Result.getOrThrow(decodeAuditInput(input))
   expect(clocks.get(date)?.available.get(fills[0]!.id)).toBe(fills[0]!.availableAt)
+  expect(clocks.get(date)?.positionMarks).toEqual([tick])
   expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('availableAt')
+  expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('observedAt')
+  expect(evidence.sessions[0]!.orders[0]).not.toHaveProperty('canceledObservedAt')
+  expect(evidence.sessions[0]!.orders[0]).not.toHaveProperty('intentCreatedAt')
+  expect(evidence.sessions[0]).not.toHaveProperty('exitTiming')
   expect(marketReads).toBe(2)
   expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
   expect(evidence.sessions[0]?.controller).toEqual([{ ...receipt, id: 'live-fixture:other' }])
@@ -599,14 +641,17 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   })
 })
 
-const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
+const readQuietSession = (
+  queries: string[],
+  rows: readonly { expectedSession?: unknown; id?: string; at?: string; positionEvidence?: unknown }[],
+) => {
   const date = '2026-12-10'
   const sql = postgresQueryFixture(
     Object.assign(
       (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
         queries.push(statement)
-        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (isSnapshotSetup(statement)) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([
@@ -619,17 +664,19 @@ const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         if (statement.startsWith('WITH retained')) {
           expect(values[3]).toEqual(['paper-fixture'])
-          return Effect.succeed(schedules.map((_, i) => ({ id: String(i), version: '1' })))
+          return Effect.succeed(rows.map((_, i) => ({ id: String(i), version: '1' })))
         }
         if (statement.startsWith('WITH projected')) {
           expect(values[0]).toBe(date)
           return Effect.succeed(
-            schedules.map((expectedSession, i) => ({
+            rows.map((row, i) => ({
               observation: { id: String(i), version: '1' },
-              id: null,
-              at: null,
-              expectedSession,
-              inWindow: false,
+              id: row.id ?? null,
+              at: row.at ?? null,
+              expectedSession: row.expectedSession ?? null,
+              positionEvidence: row.positionEvidence ?? null,
+              originEvidence: null,
+              inWindow: row.at !== undefined,
               noAdmissibleCut: false,
               closeMarketDataUnavailable: false,
               closeWindowExpired: false,
@@ -641,8 +688,172 @@ const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
     ),
   )
-  return readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
+  return readTimedProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
 }
+
+test('binds the first exit trigger only to its exact verified release and canceled child', () => {
+  const start = '2026-12-28T05:00:00.000Z'
+  const origin = {
+    strategyProtocolHash: 'b'.repeat(64),
+    entryDecisionHash: 'c'.repeat(64),
+    entryId: 'a'.repeat(64),
+    parentId: 'parent',
+    brokerOrderId: 'leg',
+    symbol: 'SMH',
+    reason: JevExitReason.XenonPhaseClose,
+    observedAt: '2026-12-28T20:00:00.298Z',
+    requestedAt: '2026-12-28T20:00:00.475Z',
+    acceptedAt: '2026-12-28T20:00:01.178Z',
+  }
+  const pass = {
+    result: 'SUCCESS',
+    outcome: 'RECOVERED',
+    recoveryAction: 'WAITING',
+    waitReason: 'POST_MUTATION_RECONCILIATION',
+    observedAt: origin.acceptedAt,
+    protectionReleaseCycleId: 'e'.repeat(64),
+    protectionExitOrigin: origin,
+  }
+  const plan = {
+    entryId: origin.entryId,
+    parentId: origin.parentId,
+    exitRequestedAt: origin.requestedAt,
+    triggerReason: 'UNAVAILABLE',
+    ordersObservedAt: '2026-12-28T20:01:49.892Z',
+    planObservedAt: '2026-12-28T20:01:56.771Z',
+    maximumHoldDueAt: '2026-12-28T20:03:10.000Z',
+    intentCreatedAt: '2026-12-28T20:01:58.000Z',
+  } as const
+  const releases = new Map([
+    [
+      'close',
+      {
+        ...plan,
+        cycleId: pass.protectionReleaseCycleId,
+        entryHash: origin.entryDecisionHash,
+        symbol: origin.symbol,
+        strategyProtocolHash: origin.strategyProtocolHash,
+      },
+    ],
+  ])
+  const child = {
+    id: origin.brokerOrderId,
+    entryId: origin.entryId,
+    parentId: origin.parentId,
+    symbol: origin.symbol,
+    side: OrderSide.Sell,
+    status: OrderStatus.Canceled,
+    type: OrderType.Limit,
+    quantityAtoms: '1000000000',
+    limitMicros: '123000000',
+    stopMicros: null,
+    exitReferenceMicros: null,
+    openedAt: '2026-12-28T19:30:00.000Z',
+    terminalAt: '2026-12-28T20:00:00.676Z',
+    protective: true,
+  }
+  const fill = {
+    id: 'fill',
+    orderId: origin.parentId,
+    symbol: origin.symbol,
+    side: OrderSide.Buy,
+    at: child.openedAt,
+    quantityAtoms: child.quantityAtoms,
+    priceAtoms: '121000000000',
+    feeMicros: '0',
+    realizedMicros: null,
+  }
+  const read = (passes: unknown[], orders = [child], fills = [fill], at = origin.acceptedAt) =>
+    bindReleaseOrigins(
+      releases,
+      passes.map((originEvidence) => ({ at, originEvidence })),
+      start,
+      orders,
+      fills,
+    ).get('close')
+  const matched = {
+    ...plan,
+    triggerReason: origin.reason,
+    triggerObservedAt: origin.observedAt,
+    cancelAcceptedAt: origin.acceptedAt,
+  }
+  expect(read([pass, pass])).toEqual(matched)
+  expect(read([])).toEqual(plan)
+  expect(read([pass], [], [fill])).toEqual(plan)
+  expect(read([pass], [{ ...child, terminalAt: origin.observedAt }])).toEqual(plan)
+  expect(read([pass], [child], [{ ...fill, at: '2026-12-28T20:00:00.298000001Z' }])).toEqual(plan)
+  expect(read([pass], [child], [fill], origin.requestedAt)).toEqual(plan)
+  expect(read([{ ...pass, protectionReleaseCycleId: 'd'.repeat(64) }])).toEqual(plan)
+  const change = (patch: object) => ({ ...pass, protectionExitOrigin: { ...origin, ...patch } })
+  expect(read([pass, change({ entryId: 'd'.repeat(64) })])).toEqual(matched)
+  expect(read([pass, change({ reason: JevExitReason.MaximumHold }), pass])).toEqual(plan)
+  for (const patch of [
+    { strategyProtocolHash: 'e'.repeat(64) },
+    { entryDecisionHash: 'f'.repeat(64) },
+    { entryId: '1'.repeat(64) },
+    { symbol: 'QQQ' },
+    { brokerOrderId: 'other' },
+    { parentId: 'other' },
+    { requestedAt: origin.observedAt },
+    { observedAt: '2026-12-28T04:59:59.999Z' },
+    { reason: JevExitReason.ProfitTarget },
+    { unexpected: true },
+  ])
+    expect(read([change(patch)])).toEqual(plan)
+})
+
+test('retained Jev marks use the existing controller page and cannot affect the sealed audit', async () => {
+  const date = '2026-12-10'
+  const at = `${date}T15:01:01.000Z`
+  const observedAt = `${date}T15:01:00.999Z`
+  const tick = {
+    entryId: 'a'.repeat(64),
+    symbol: 'AAPL',
+    side: 'BUY' as const,
+    observedAt,
+    eventAt: `${date}T15:01:00.998000001Z`,
+    ingestedAt: `${date}T15:01:00.998000002Z`,
+    priceMicros: '100000000',
+    displayedShares: 10,
+  }
+  const sibling = { ...tick, entryId: 'b'.repeat(64), symbol: 'MSFT', side: 'SELL' as const }
+  const pass = { result: 'SUCCESS', observedAt: at, positionMarks: [tick, sibling] }
+  const read = async (first: unknown, second: unknown) => {
+    const queries: string[] = []
+    const { input, clocks } = await Effect.runPromise(
+      readQuietSession(queries, [
+        { id: 'paper-fixture:1', at, positionEvidence: first },
+        { id: 'paper-fixture:2', at, positionEvidence: second },
+      ]),
+    )
+    expect(queries.filter((q) => q.startsWith('WITH projected'))).toHaveLength(1)
+    return { input: Result.getOrThrow(decodeAuditInput(input)), marks: clocks.get(date)?.positionMarks }
+  }
+  const missing = await read(null, null)
+  expect(missing.marks).toBeUndefined()
+  const later = { ...tick, observedAt: at }
+  expect(await read(pass, { ...pass, positionMarks: [tick] })).toEqual({
+    input: missing.input,
+    marks: [tick, sibling],
+  })
+  expect(await read({ ...pass, positionMarks: [later] }, pass)).toEqual({
+    input: missing.input,
+    marks: [tick, sibling, later],
+  })
+  for (const invalid of [
+    { ...pass, result: 'FAILURE' },
+    { ...pass, observedAt: `${date}T15:01:01.001Z` },
+    { ...pass, observedAt: `${date}T15:01:00.998Z` },
+    { ...pass, positionMarks: null },
+    { ...pass, positionMarks: [] },
+    { ...pass, positionMarks: [tick, tick] },
+    { ...pass, positionMarks: [{ ...tick, priceMicros: '100000001' }] },
+    { ...pass, positionMarks: [{ ...tick, displayedShares: 0 }] },
+    { ...pass, positionMarks: [{ ...tick, ingestedAt: `${date}T15:01:00.999000001Z` }] },
+    { ...pass, positionMarks: [{ ...tick, eventAt: `${date}T04:59:59.999999999Z` }] },
+  ])
+    expect(await read(pass, invalid)).toEqual({ input: missing.input, marks: null })
+})
 
 test('a prior schedule alone can expose a silent session and conflicting schedules fail the audit', async () => {
   const expectedSession = {
@@ -651,11 +862,15 @@ test('a prior schedule alone can expose a silent session and conflicting schedul
     firstObservationAt: '2026-12-10T14:31:02.000Z',
     submissionCutoffAt: '2026-12-10T20:55:00.000Z',
   }
-  const evidence = Result.getOrThrow(decodeAuditInput(await Effect.runPromise(readQuietSession([], [expectedSession]))))
+  const evidence = Result.getOrThrow(
+    decodeAuditInput((await Effect.runPromise(readQuietSession([], [{ expectedSession }]))).input),
+  )
   expect(evidence.sessions[0]).toMatchObject({ calendar: null, expectedSession, controller: [] })
   expect(analyzeProfitability(evidence).sessions[0]?.alerts).toContain('NO_SESSION_CONTROLLER_PASSES')
   const conflict = { ...expectedSession, submissionCutoffAt: '2026-12-10T17:55:00.000Z' }
-  const error = await Effect.runPromise(Effect.flip(readQuietSession([], [expectedSession, conflict])))
+  const error = await Effect.runPromise(
+    Effect.flip(readQuietSession([], [{ expectedSession }, { expectedSession: conflict }])),
+  )
   expect(error).toMatchObject({ _tag: 'AuditScopeError', message: 'Conflicting controller schedules for 2026-12-10' })
 })
 
@@ -789,6 +1004,8 @@ test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and bro
               intentId,
               strategyDecisionHash: document.bindings.strategyDecisionHash,
               protectionEntryHash: null,
+              intentCreatedAt: null,
+              canceledObservedAt: null,
             },
           ])
         return Effect.succeed([])
@@ -801,6 +1018,7 @@ test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and bro
   expect(evidence.sessions[0]?.entries[0]).toMatchObject({
     id: intentId,
     sleeve: 'JEV_V58',
+    riskExpiresAt: document.deltaRisk[0]!.evaluation.decision.expiresAt,
     decidedAt: target.decidedAt,
     ...(expectedTag === undefined ? {} : { xenonTag: expectedTag }),
   })
@@ -1221,12 +1439,15 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       stopMicros: null,
       exitReferenceMicros: null,
       entryId: null,
+      submitStartedAt: t1In,
       openedAt: t1In,
       terminalAt: t1In,
       protective: false,
       intentId: leg1IntentId,
       strategyDecisionHash: first.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg1-out',
@@ -1246,6 +1467,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: null,
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg2-in',
@@ -1265,6 +1488,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: leg2IntentId,
       strategyDecisionHash: second.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
     {
       id: 'ord-leg2-out',
@@ -1284,6 +1509,8 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       intentId: null,
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
     },
   ]
   const fills = [
@@ -1293,6 +1520,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg1,
       side: leg1Side,
       at: t1In,
+      observedAt: t1In,
       availableAt: t1In,
       quantityAtoms: leg1Qty,
       priceAtoms: '100000000000',
@@ -1305,6 +1533,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg1,
       side: oppositeSide(leg1Side),
       at: t1Out,
+      observedAt: t1Out,
       availableAt: t1Out,
       quantityAtoms: leg1Qty,
       priceAtoms: '102000000000',
@@ -1317,6 +1546,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg2,
       side: leg2Side,
       at: t2In,
+      observedAt: t2In,
       availableAt: t2In,
       quantityAtoms: leg2Qty,
       priceAtoms: '100000000000',
@@ -1329,6 +1559,7 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
       symbol: leg2,
       side: oppositeSide(leg2Side),
       at: t2Out,
+      observedAt: t2Out,
       availableAt: t2Out,
       quantityAtoms: leg2Qty,
       priceAtoms: '98000000000',
@@ -1390,6 +1621,14 @@ test('replays sequential JEV_V59 decisions through live-profitability audit and 
 
   const report = analyzeProfitability(decoded)
   const decodedReceipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const entries = decodedReceipt.sessions[0]!.entries
+  expect(entries.find((entry) => entry.id === leg1IntentId)?.riskRemainingAtSubmitStartMs).toBe(
+    Date.parse(first.committed.deltaRisk[0]!.evaluation.decision.expiresAt) - Date.parse(t1In),
+  )
+  // The second order opened and filled, but has no submit-start evidence.
+  const decodedSecond = entries.find((entry) => entry.id === leg2IntentId)
+  expect(decodedSecond).toBeDefined()
+  expect(decodedSecond).not.toHaveProperty('riskRemainingAtSubmitStartMs')
   expect(decodedReceipt.sessions[0]!.xenonAttribution?.p2SingleLegShadow).toEqual({
     basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY',
     policyHash: v59P2SingleLegSelectionPolicyHash,
@@ -1727,6 +1966,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: null,
       strategyDecisionHash: reversed.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: revSym,
       side: revSide,
       type: OrderType.Limit,
@@ -1746,6 +1987,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: 'ord-rev-in',
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: revSym,
       side: oppositeSide(revSide),
       type: OrderType.Limit,
@@ -1765,6 +2008,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: null,
       strategyDecisionHash: admitted.committed.bindings.strategyDecisionHash,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: admSym,
       side: admSide,
       type: OrderType.Limit,
@@ -1784,6 +2029,8 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       parentId: 'ord-adm-in',
       strategyDecisionHash: null,
       protectionEntryHash: null,
+      intentCreatedAt: null,
+      canceledObservedAt: null,
       symbol: admSym,
       side: oppositeSide(admSide),
       type: OrderType.Limit,
@@ -1804,6 +2051,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: revSym,
       side: revSide,
       at: t1In,
+      observedAt: t1In,
       availableAt: t1In,
       quantityAtoms: revQty,
       priceAtoms: '100070000000',
@@ -1816,6 +2064,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: revSym,
       side: oppositeSide(revSide),
       at: t1Out,
+      observedAt: t1Out,
       availableAt: t1Out,
       quantityAtoms: revQty,
       priceAtoms: '99000000000',
@@ -1828,6 +2077,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: admSym,
       side: admSide,
       at: t2In,
+      observedAt: t2In,
       availableAt: t2In,
       quantityAtoms: admQty,
       priceAtoms: '100200000000',
@@ -1840,6 +2090,7 @@ test('evaluates compareJevEntryWithEvidenceShadow on retained JEV_V59 P2 grace-w
       symbol: admSym,
       side: oppositeSide(admSide),
       at: t2Out,
+      observedAt: t2Out,
       availableAt: t2Out,
       quantityAtoms: admQty,
       priceAtoms: '101500000000',
@@ -2078,7 +2329,11 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
   const { calendar, sessionDate: date } = streamingFixtureRequest()
   const openMs = Date.parse(regularEquitySessions(calendar).find((entry) => entry.date === date)!.openAt)
 
-  const makeDoc = async (kind: 'planned' | 'veto' | 'pure-no-trade' | 'corrupt', minute: number, seedHex: string) => {
+  const makeDoc = async (
+    kind: 'planned' | 'veto' | 'pure-no-trade' | 'corrupt' | 'source-gap',
+    minute: number,
+    seedHex: string,
+  ) => {
     const proto = candidateJevProtocolV59Document
     const origin = originatingXenonDecisionMinute(minute, 2, proto) ?? minute
     const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
@@ -2108,7 +2363,20 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
               close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
             })),
           }
-        : { ...raw, bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })) },
+        : {
+            ...raw,
+            bars: raw.bars.map((bar) => ({ ...bar, close: 100.2, volume: 5000 })),
+            quotes:
+              kind === 'source-gap'
+                ? raw.quotes
+                    .filter(({ symbol }) => !['AAPL', 'INTC', 'QQQ', 'AMD'].includes(symbol))
+                    .map((quote) =>
+                      quote.symbol === 'NVDA'
+                        ? { ...quote, eventAt: new Date(Date.parse(observedAt) - 60_000).toISOString() }
+                        : quote,
+                    )
+                : raw.quotes,
+          },
       query,
     )
     const { xenonHistory, equityShortEligibility } = v59SessionFixture(
@@ -2259,15 +2527,28 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
     await makeDoc('veto', 2, '2'),
     await makeDoc('pure-no-trade', 5, '3'),
     await makeDoc('corrupt', 6, '4'),
+    await makeDoc('source-gap', 1, '5'),
+    await makeDoc('source-gap', 3, '6'),
   ]
   const account = built[0]!.account
   const rows = built.map((item) => item.row)
   const refs = rows.map(({ document_json: _json, ...ref }) => ref)
   const inline = rows.map((row) => projectAuditDecisionRow(row, account, date))
+  const [sourceGap, lastTick] = inline.slice(-2)
+  expect(sourceGap).toMatchObject({ verified: true, entries: [], jevEvaluations: [] })
+  expect(sourceGap!.skippedEntries).toHaveLength(4)
+  expect(Object.fromEntries(sourceGap!.skippedEntries.map(({ symbol, reason }) => [symbol, reason]))).toEqual({
+    AAPL: EntrySkipReason.SourceNotReady,
+    NVDA: EntrySkipReason.SourceStale,
+    INTC: EntrySkipReason.SourceNotReady,
+    QQQ: EntrySkipReason.SourceNotReady,
+  })
+  // The final grace tick cannot start a new pair, even with a complete quote feed.
+  expect(lastTick).toMatchObject({ verified: true, entries: [], jevEvaluations: [], skippedEntries: [] })
 
   const sql = postgresQueryFixture(
     Object.assign(
-      (parts: TemplateStringsArray) => {
+      (parts: TemplateStringsArray, entryKeys?: unknown) => {
         const q = parts.join('?').trimStart()
         if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
         if (q.startsWith('WITH bounds'))
@@ -2275,7 +2556,8 @@ test('worker-pool readDecisions matches inline projectAuditDecisionRow across mi
             { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
           ])
         if (q.startsWith('WITH cycles')) return Effect.succeed(refs)
-        if (q.includes('AS document_json')) return Effect.succeed(rows)
+        if (q.includes('AS document_json') && Array.isArray(entryKeys))
+          return Effect.succeed(rows.filter(({ key }) => entryKeys.includes(key)))
         if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         return Effect.succeed([])
       },

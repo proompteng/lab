@@ -1050,12 +1050,11 @@ chart(marketHintPacerMachine, {
           nowMs,
         })),
       ),
-      ...bools.map((retryable) => ({
+      ...(['Permanent', 'Retryable', 'SourceMismatch'] as const).map((failure) => ({
         type: 'DATA_FAILED' as const,
         generation,
         event: pacerDataEvent,
-        retryable,
-        retryDelayMs: 250,
+        failure,
         nowMs,
       })),
     ]),
@@ -1072,6 +1071,16 @@ chart(marketHintPacerMachine, {
     if (before.matches('Idle') && (event.type === 'DATA_ACK' || event.type === 'DATA_FAILED')) {
       assert(after.matches('Idle'))
       assert.equal(after.context.wakeAtMs, 0)
+    }
+    if (before.matches('Sending') && event.type === 'DATA_FAILED' && event.generation === before.context.generation) {
+      if (event.failure === 'Permanent') {
+        assert(after.matches('Idle'))
+      } else {
+        const displaced = before.context.registration === 'Displaced' && event.failure === 'SourceMismatch'
+        assert(after.matches('PacedWaiting'))
+        assert.equal(after.context.wakeAtMs - event.nowMs, displaced ? 2_000 : 250)
+        assert.deepEqual(after.context.pendingEvent, event.event)
+      }
     }
   },
 })

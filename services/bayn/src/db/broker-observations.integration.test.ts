@@ -1694,7 +1694,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       // Owner activation flips broker_observations.source_revision to successor without waiting on the feed.
       yield* successor.activate(0)
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitReconnect')
 
       // Immediately after owner activation, successor cursor succeeds, inclusive ingest replays cleanly, and
       // heartbeat completes handoff while predecessor cursor and writes fail closed with RetiredRevision.
@@ -1723,7 +1723,7 @@ describePostgres('Durable per-account broker observations', () => {
         session: successorEvent.session,
       }
       yield* Effect.promise(() => successorActivities.heartbeat(makeCtx(), successorHeartbeat))
-      expect(yield* successor.activityHandoffPending).toBe(false)
+      expect(yield* successor.activityHandoffStatus).toBe('Ready')
       expect(yield* predecessor.readActivityCursor).toEqual({
         _tag: 'RetiredRevision',
         activeSourceRevision: successorRevision,
@@ -1863,7 +1863,7 @@ describePostgres('Durable per-account broker observations', () => {
       // Before Wave 1 broker-feed sends a heartbeat for the successor revision, full activity cut is unavailable,
       // but retained active fee witnesses still preserve feeTwo (-0.02) and feeCorrection (-0.05), excluding reversed feeOne.
       expect(Result.isFailure(yield* successor.readAccountActivity.pipe(Effect.result))).toBe(true)
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitReconnect')
       const rolloverState = yield* successor.readAccountActivityState
       expect(rolloverState._tag).toBe('RetainedFeesOnly')
       if (rolloverState._tag !== 'RetainedFeesOnly') throw new Error('expected RetainedFeesOnly during rollover')
@@ -1884,7 +1884,7 @@ describePostgres('Durable per-account broker observations', () => {
         },
       }
       accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(successorHeartbeat))
-      expect(yield* successor.activityHandoffPending).toBe(false)
+      expect(yield* successor.activityHandoffStatus).toBe('Ready')
       const readyState = yield* successor.readAccountActivityState
       expect(readyState._tag).toBe('Ready')
       if (readyState._tag !== 'Ready') throw new Error('expected Ready after successor heartbeat')
@@ -1895,7 +1895,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* sql`UPDATE broker_activity_cursors
         SET heartbeat_at = clock_timestamp() - interval '60 seconds'
         WHERE account_id = ${accountId}`
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitHeartbeat')
       const staleState = yield* successor.readAccountActivityState
       expect(staleState).toEqual(rolloverState)
     }))
@@ -3950,7 +3950,7 @@ describePostgres('Durable per-account broker observations', () => {
         probeProtection: async () => undefined,
         poll: async (_signal: AbortSignal, reservation: { readonly captureId: string; readonly handoff?: boolean }) => {
           if (reservation.handoff === true) {
-            expect(await runEffect(successor.activityHandoffPending)).toBe(true)
+            expect(await runEffect(successor.activityHandoffStatus)).toBe('AwaitReconnect')
             for (const notif of queuedNotifications) {
               await obsHandlers.notify(
                 makeCtx(obsDurable, `notify-${notif.eventId.slice(0, 4)}`) as unknown as ObjectSharedContext,
@@ -3962,7 +3962,7 @@ describePostgres('Durable per-account broker observations', () => {
             }
             if (mode === 'ready-handoff') {
               await runEffect(sendHeartbeatOnce())
-              expect(await runEffect(successor.activityHandoffPending)).toBe(false)
+              expect(await runEffect(successor.activityHandoffStatus)).toBe('Ready')
             }
           }
           const startedAtMs = Date.now()
@@ -4661,7 +4661,7 @@ describePostgres('Durable per-account broker observations', () => {
             project: () => Promise.reject(new Error('unexpected project')),
             invalidate: () => runEffect(store.invalidate),
             probeProtection: async (_signal, _cycleId, claimId) => {
-              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, false))
+              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, 0))
               if (paidAtMs === undefined) return undefined
               observedPaidAtMs = paidAtMs
               await runEffect(store.settleProtectionRead(claimId, paidAtMs))

@@ -31,7 +31,14 @@ export const researchCommand = (args: readonly string[]) =>
         message: 'Retired editor and factor inference cannot be submitted; use the current typed Jev editor contract',
       })
     const runId = yield* Effect.fromResult(hashResearch(run))
-    if (args[0] === '--validate') return yield* print(JSON.stringify({ runId, qualification: 'UNQUALIFIED' }))
+    if (args[0] === '--validate')
+      return yield* print(
+        JSON.stringify({
+          runId,
+          costCoverage: run.costBasis === null ? 'UNKNOWN' : 'ALLOCATED_ESTIMATE',
+          qualification: 'UNQUALIFIED',
+        }),
+      )
     const output = args[3]
     if (output === undefined) return yield* new ResearchError({ message: researchCommandUsage })
     const receipt = yield* submitResearch(
@@ -46,6 +53,7 @@ export const researchCommand = (args: readonly string[]) =>
         outcome: receipt.outcome,
         receiptHash: receipt.receiptHash,
         costPicoUsd: receipt.costPicoUsd,
+        costCoverage: receipt.costPicoUsd === null ? 'UNKNOWN' : 'ALLOCATED_ESTIMATE',
         qualification: receipt.qualification,
       }),
     )

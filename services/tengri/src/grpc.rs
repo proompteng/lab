@@ -851,7 +851,7 @@ impl MicroVmControlPlane for ControlPlane {
         let value = self
             .guest(&principal, &request.agent_id, "")
             .await?
-            .codex_call("account/read", json!({"refreshToken": true}))
+            .codex_account()
             .await
             .map_err(map_guest_error)?;
         let authenticated = value
