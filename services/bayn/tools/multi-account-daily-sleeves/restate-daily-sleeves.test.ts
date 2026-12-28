@@ -1168,7 +1168,7 @@ describe('reporting worker recovery guards', () => {
     expect(mock.state.get('intraday:2026-12-21')).toMatchObject({ netRealizedMicros: '2000000' })
   })
 
-  test('pre-upgrade state without latestScorecardSessionDate still blocks late Friday runScheduled', async () => {
+  test('a newer successful or failed report blocks a delayed earlier session', async () => {
     const monScheduledArrival = '2026-12-21T17:01:00.000Z'
     const friSlot = '2026-12-19T01:20:00.000Z'
     const handlers = makeBaynDailySleevesHandlers({
@@ -1179,7 +1179,7 @@ describe('reporting worker recovery guards', () => {
       },
     })
 
-    // Case A: latestScorecard has scorecard.sessions[*].date (no intraday, no latestScorecardSessionDate, no lastScheduledRun).
+    // A manual report has run, but there is no scheduled receipt yet.
     const structured = createMockContext(Date.parse(monScheduledArrival), {
       latestScorecard: {
         ok: true,
@@ -1197,7 +1197,7 @@ describe('reporting worker recovery guards', () => {
     expect(structured.runCalls).toHaveLength(0)
     expect(structured.state.has('lastScheduledRun')).toBe(false)
 
-    // Case B: failed manual runSession without structured date falls back to lastRunAt/ranAt trading date.
+    // A failed manual report still owns its run date.
     const failedManual = createMockContext(Date.parse(monScheduledArrival), {
       lastRunAt: '2026-12-21T17:00:00.000Z',
       latestScorecard: { ok: false, ranAt: '2026-12-21T17:00:00.000Z', error: 'standby unavailable' },

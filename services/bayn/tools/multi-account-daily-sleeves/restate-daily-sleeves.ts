@@ -216,62 +216,13 @@ const scorecardReceipts = async (ctx: restate.ObjectContext, sessionDate: string
   }
 }
 
-const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/
-const isIsoDate = (value: unknown): value is string => typeof value === 'string' && isoDatePattern.test(value)
+const isSupersededByNewerSession = async (ctx: restate.ObjectContext, sessionDate: string): Promise<boolean> => {
+  const savedDate = await ctx.get<string>(stateKeys.latestScorecardSessionDate)
+  if (savedDate !== null) return sessionDate < savedDate
 
-const scorecardSessionDate = (record: ScorecardRecord | null): string | null => {
-  if (record === null) return null
-  if (isIsoDate(record.intraday?.date)) return record.intraday.date
-  if (record.scorecard !== null && typeof record.scorecard === 'object' && 'sessions' in record.scorecard) {
-    const sessions = (record.scorecard as { readonly sessions?: unknown }).sessions
-    if (Array.isArray(sessions)) {
-      let maxDate: string | null = null
-      for (const entry of sessions) {
-        if (entry !== null && typeof entry === 'object' && 'date' in entry) {
-          const date = (entry as { readonly date?: unknown }).date
-          if (isIsoDate(date) && (maxDate === null || date > maxDate)) maxDate = date
-        }
-      }
-      if (maxDate !== null) return maxDate
-    }
-  }
-  if (isIsoDate(record.xenonShadowDay?.sessionDate)) return record.xenonShadowDay.sessionDate
-  if (isIsoDate(record.v4ShadowDay?.date)) return record.v4ShadowDay.date
-  if (isIsoDate(record.reentryDay?.date)) return record.reentryDay.date
-  if (record.pressureDay != null && 'open' in record.pressureDay) {
-    const openDate = record.pressureDay.open.slice(0, 10)
-    if (isIsoDate(openDate)) return openDate
-  }
-  return null
-}
-
-const isSupersededByNewerSession = async (
-  ctx: restate.ObjectContext,
-  sessionDate: string,
-  scheduledMs?: number,
-): Promise<boolean> => {
-  const [storedDate, latestScorecard] = await Promise.all([
-    ctx.get<string>(stateKeys.latestScorecardSessionDate),
-    ctx.get<ScorecardRecord>(stateKeys.latestScorecard),
-  ])
-  const recordDate = scorecardSessionDate(latestScorecard)
-  const latestDate =
-    latestScorecard === null
-      ? null
-      : isIsoDate(storedDate) && recordDate !== null
-        ? storedDate > recordDate
-          ? storedDate
-          : recordDate
-        : (recordDate ?? (isIsoDate(storedDate) ? storedDate : null))
-  if (latestDate !== null) return sessionDate < latestDate
-  if (scheduledMs === undefined) return false
-  // Pre-upgrade fallback when latestScorecard had no structured date and no latestScorecardSessionDate.
-  for (const timestamp of [await ctx.get<string>(stateKeys.lastRunAt), latestScorecard?.ranAt ?? null]) {
-    if (timestamp === null) continue
-    const ms = Date.parse(timestamp)
-    if (Number.isFinite(ms) && ms > scheduledMs && accountTradingDate(timestamp) > sessionDate) return true
-  }
-  return false
+  // A successful report owns its intraday session. Only undated failures need the run clock.
+  const latest = await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)
+  return latest !== null && sessionDate < (latest.intraday?.date ?? accountTradingDate(latest.ranAt))
 }
 
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
@@ -784,7 +735,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       lastScheduledRun === input.scheduledFor ||
       (Number.isFinite(lastMs) && scheduledMs <= lastMs) ||
       now >= nextAfterScheduledMs ||
-      (await isSupersededByNewerSession(ctx, sessionDate, scheduledMs))
+      (await isSupersededByNewerSession(ctx, sessionDate))
     ) {
       return { skipped: true, scheduledFor: input.scheduledFor, next }
     }
