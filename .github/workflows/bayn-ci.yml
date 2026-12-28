@@ -467,6 +467,10 @@ jobs:
       BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
     steps:
       - uses: actions/checkout@v5
+        # Let checkout retry a stalled Git HTTP fetch inside the existing job budget.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -593,6 +597,10 @@ jobs:
       BAYN_LEDGER_CONTAINER_PREFIX: bayn-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:
       - uses: actions/checkout@v5
+        # Let checkout retry a stalled Git HTTP fetch inside the existing job budget.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
