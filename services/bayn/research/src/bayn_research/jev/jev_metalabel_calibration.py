@@ -43,6 +43,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
+from bayn_research.jev.exchange_sessions import resolve_session_close_minute
+
 NY_TZ = ZoneInfo("America/New_York")
 BPS_SCALE = 10_000.0
 BPS_SCALE_DEC = Decimal("10000")
@@ -372,6 +374,7 @@ def load_iex_bars(
 ]:
     """Load and deduplicate IEX 1m bars (regular + pre-market), preferring ``v3`` over ``v2``.
 
+    Clips regular bars to the XNYS session before deriving previous closes and cumulative VWAP.
     Enforces unconditional ``META < 2022-06-09`` masking and requires an authoritative
     ``09:30 ET`` opening bar (minute 0) for every retained regular-session ``(symbol, date)``.
     """
@@ -401,7 +404,7 @@ def load_iex_bars(
                 vwap=float(vwap_raw) if vwap_raw else close_px,
             )
             key = (symbol, session_date, minute)
-            if ms == "regular" and 0 <= minute < 390:
+            if ms == "regular" and 0 <= minute < resolve_session_close_minute(session_date):
                 prev = raw_rth.get(key)
                 if prev is None or u_rank > prev[0]:
                     raw_rth[key] = (u_rank, bar)
@@ -443,10 +446,7 @@ def load_iex_bars(
             continue
         pv = 0.0
         vv = 0.0
-        for m in range(390):
-            bar = bars.get(m)
-            if bar is None:
-                continue
+        for m, bar in sorted(bars.items()):
             if bar.volume > 0.0:
                 pv += bar.vwap * bar.volume
                 vv += bar.volume
