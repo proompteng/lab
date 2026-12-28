@@ -101,13 +101,10 @@ export const resumeResidualClose = (request: {
     const state = facts.brokerState
     const ocoParentExit =
       exit.orderType === OrderType.Limit && exit.parentBrokerOrderId === undefined && exit.intentId !== undefined
-        ? Option.match(
-            yield* (yield* IntentStore).read(exit.intentId).pipe(Effect.orElseSucceed(() => Option.none())),
-            {
-              onNone: () => false,
-              onSome: (stored) => isOcoProtection(stored.intent.protection),
-            },
-          )
+        ? Option.match(yield* (yield* IntentStore).read(exit.intentId), {
+            onNone: () => false,
+            onSome: (stored) => isOcoProtection(stored.intent.protection),
+          })
         : false
     if (
       closure.cycleId !== cycle.identity.cycleId ||

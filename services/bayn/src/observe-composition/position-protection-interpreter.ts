@@ -27,7 +27,7 @@ import {
   isStopProtection,
   type Order,
 } from '../execution/contracts'
-import { IntentStore, planExecutionIntent } from '../execution/intents/domain'
+import { IntentStore, planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
 import { MutationStore } from '../execution/mutations/model'
 import {
   decidePositionProtection,
@@ -117,6 +117,103 @@ const canReconcileExit = (
       ? inventory <= remaining
       : order.status === OrderStatus.PartiallyFilled && inventory === remaining
   })
+}
+
+const hasExactReplacementProtection = (input: {
+  readonly state: ReconciliationPassResult['brokerState']
+  readonly exits: readonly Order[]
+  readonly disposals: readonly Order[]
+  readonly protective: readonly StoredIntent[]
+  readonly symbol: string
+  readonly exitSide: OrderSide
+  readonly inventory: bigint
+  readonly now: number
+  readonly maxAgeMs: number
+}): boolean => {
+  const { state, exits, disposals, protective, symbol, exitSide, inventory, now, maxAgeMs } = input
+  if (disposals.length === 0 || inventory <= 0n) return false
+  const active = exits.filter((order) => !terminal(order.status))
+  if (active.length === 0) return false
+  if (!freshExitEvidence(state, [...disposals, ...active], now, maxAgeMs)) return false
+  const ownerIntentId = active[0]?.intentId
+  if (ownerIntentId === undefined || active.some((order) => order.intentId !== ownerIntentId)) return false
+  const owner = protective.find((record) => record.intent.intentId === ownerIntentId)
+  if (
+    owner === undefined ||
+    owner.intent.state !== IntentState.Acknowledged ||
+    owner.intent.protection === undefined ||
+    isBracketProtection(owner.intent.protection) ||
+    owner.intent.accountId !== state.account.accountId ||
+    owner.intent.symbol !== symbol ||
+    owner.intent.side !== exitSide
+  ) {
+    return false
+  }
+  const ownerQuantityAtoms = BigInt(owner.intent.quantityAtoms)
+  const ownerCreatedAtMs = Date.parse(owner.intent.createdAt)
+  if (ownerQuantityAtoms <= 0n || !Number.isFinite(ownerCreatedAtMs)) return false
+  for (const disposal of disposals) {
+    if (!terminal(disposal.status) || disposal.intentId === undefined || disposal.intentId === ownerIntentId) {
+      return false
+    }
+    const disposalRecord = protective.find((record) => record.intent.intentId === disposal.intentId)
+    if (disposalRecord === undefined || disposalRecord.intent.state !== IntentState.Terminal) return false
+    const disposalCreatedAtMs = Date.parse(disposalRecord.intent.createdAt)
+    if (!Number.isFinite(disposalCreatedAtMs) || ownerCreatedAtMs < disposalCreatedAtMs) return false
+    const remaining = BigInt(disposal.quantityAtoms ?? '0') - BigInt(disposal.filledQuantityAtoms)
+    if (remaining <= 0n || inventory > remaining || ownerQuantityAtoms > remaining) return false
+  }
+  if (
+    active.some(
+      (order) =>
+        order.accountId !== owner.intent.accountId ||
+        order.symbol !== symbol ||
+        order.side !== exitSide ||
+        BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms) !== inventory,
+    )
+  ) {
+    return false
+  }
+  if (isOcoProtection(owner.intent.protection)) {
+    if (active.length > 2) return false
+    const activeLimits = active.filter((order) => order.orderType === OrderType.Limit)
+    const activeStops = active.filter((order) => order.orderType === OrderType.StopLimit)
+    if (
+      activeLimits.length > 1 ||
+      activeStops.length > 1 ||
+      activeLimits.length + activeStops.length !== active.length
+    ) {
+      return false
+    }
+    const [activeLimit] = activeLimits
+    const [activeStop] = activeStops
+    if (
+      activeLimit !== undefined &&
+      (activeLimit.parentBrokerOrderId !== undefined || activeLimit.clientOrderId !== owner.intent.clientOrderId)
+    ) {
+      return false
+    }
+    if (activeStop !== undefined && activeStop.parentBrokerOrderId === undefined) return false
+    if (
+      activeLimit !== undefined &&
+      activeStop !== undefined &&
+      activeStop.parentBrokerOrderId !== activeLimit.brokerOrderId
+    ) {
+      return false
+    }
+    return true
+  }
+  if (isStopProtection(owner.intent.protection)) {
+    const [activeStop] = active
+    return (
+      active.length === 1 &&
+      activeStop !== undefined &&
+      activeStop.orderType === OrderType.StopLimit &&
+      activeStop.parentBrokerOrderId === undefined &&
+      activeStop.clientOrderId === owner.intent.clientOrderId
+    )
+  }
+  return false
 }
 
 type ProtectionAdvance =
@@ -500,10 +597,24 @@ export const advancePositionProtection = (request: {
       const priorExit = consumed[0]
       const inventory = short ? -quantityAtoms : quantityAtoms
       const workingPartial = consumed.some((o) => !terminal(o.status))
+      const replacementProtected =
+        consumed.length > 0 &&
+        hasExactReplacementProtection({
+          state,
+          exits,
+          disposals: consumed,
+          protective,
+          symbol,
+          exitSide,
+          inventory,
+          now: Date.parse(observedAt),
+          maxAgeMs: policy.maxBrokerStateAgeMs,
+        })
       if (
         request.closeDue &&
         request.committedClosure !== undefined &&
         priorExit !== undefined &&
+        !replacementProtected &&
         (exits.some((o) => !terminal(o.status)) ||
           reconciliation.riskContext.unknownMutationCount > 0 ||
           state.reconciliation.status !== 'EXACT') &&
@@ -548,6 +659,7 @@ export const advancePositionProtection = (request: {
       if (
         consumed.length > 0 &&
         (quantityAtoms !== 0n || workingPartial) &&
+        !replacementProtected &&
         !canReconcileExit(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
       ) {
         pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })

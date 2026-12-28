@@ -34,8 +34,9 @@ import {
   type Order,
   type Position,
 } from '../execution/contracts'
+import { CycleRunnerError } from '../cycle/runner/model'
 import { ExecutionFailure, cancel as coordinatorCancel, recover as coordinatorRecover } from '../execution/coordinator'
-import { IntentStore, planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
+import { IntentStore, IntentStoreError, planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
 import { legacyCycleClosureSchemaVersion, legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { MutationEventType, MutationStore, type MutationEvent } from '../execution/mutations/model'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
@@ -1895,5 +1896,1431 @@ describe('protective exit and flat-at-close recovery', () => {
     const closeDuePendingCancel = await run(BrokerOrderStatus.PendingCancel, true)
     expect(closeDuePendingCancel._tag).toBe('PostMutationReconciliation')
     expect(cancelCalls).toEqual([`${ocoIntent.intentId}:${openProfit.brokerOrderId}`])
+  })
+
+  test('OCO partial-fill lifecycle: rearm -> hold -> closeDue cancel (long/short/chained/stop) -> Ready', async () => {
+    const runLifecycle = async (params: { readonly symbol: 'NFLX' | 'INTC'; readonly short: boolean }) => {
+      const entryAtoms = 100n * quantityScale
+      const filledProfitAtoms = 40n * quantityScale
+      const residualAtoms = 60n * quantityScale
+      const fx = await buildJevV7OcoFixture({
+        symbol: params.symbol,
+        short: params.short,
+        totalShares: 100,
+        partialShares: entryAtoms,
+      })
+      const t1 = fx.baseAt
+      const t2 = utcInstantFromEpochMillis(Date.parse(t1) + 10_000)
+      const t3 = utcInstantFromEpochMillis(Date.parse(t2) + 10_000)
+      const exitSide = params.short ? OrderSide.Buy : OrderSide.Sell
+      const brokerExitSide = params.short ? BrokerOrderSide.Buy : BrokerOrderSide.Sell
+      const terminalEntry: StoredIntent = {
+        intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+        decision: fx.entryDecision as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const oco1Intent = fx.makeOcoIntent(
+        entryAtoms,
+        IntentState.Terminal,
+        `${params.symbol.toLowerCase()}-oco-life-1`,
+        '5'.repeat(64),
+        t1,
+      )
+      const oco1Record: StoredIntent = {
+        intent: { ...oco1Intent, terminalOutcome: TerminalOutcome.Canceled },
+        decision: { ...fx.entryDecision, intentId: oco1Intent.intentId, expiresAt: t1 } as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const oco2Intent = fx.makeOcoIntent(
+        residualAtoms,
+        IntentState.Acknowledged,
+        `${params.symbol.toLowerCase()}-oco-life-2`,
+        '6'.repeat(64),
+        t2,
+      )
+      const oco2Record: StoredIntent = {
+        intent: oco2Intent,
+        decision: { ...fx.entryDecision, intentId: oco2Intent.intentId, expiresAt: t3 } as never,
+        stateVersion: 2,
+        updatedAt: t2,
+      }
+      const oco1Profit: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: `${params.symbol.toLowerCase()}-oco1-tp`,
+        clientOrderId: oco1Intent.clientOrderId,
+        intentId: oco1Intent.intentId,
+        symbol: params.symbol,
+        side: exitSide,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: entryAtoms.toString(),
+        filledQuantityAtoms: filledProfitAtoms.toString(),
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: t2,
+      }
+      const oco1Stop: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: `${params.symbol.toLowerCase()}-oco1-sl`,
+        clientOrderId: `${oco1Intent.clientOrderId}-sl`,
+        intentId: oco1Intent.intentId,
+        parentBrokerOrderId: oco1Profit.brokerOrderId,
+        symbol: params.symbol,
+        side: exitSide,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: entryAtoms.toString(),
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: t2,
+      }
+      const oco2Profit: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: `${params.symbol.toLowerCase()}-oco2-tp`,
+        clientOrderId: oco2Intent.clientOrderId,
+        intentId: oco2Intent.intentId,
+        symbol: params.symbol,
+        side: exitSide,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: residualAtoms.toString(),
+        filledQuantityAtoms: '0',
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: t2,
+      }
+      const oco2Stop: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: `${params.symbol.toLowerCase()}-oco2-sl`,
+        clientOrderId: `${oco2Intent.clientOrderId}-sl`,
+        intentId: oco2Intent.intentId,
+        parentBrokerOrderId: oco2Profit.brokerOrderId,
+        symbol: params.symbol,
+        side: exitSide,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: residualAtoms.toString(),
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status: OrderStatus.Pending,
+        observedAt: t2,
+      }
+      const rawOco2: BrokerOrder = {
+        accountId: fx.accountId,
+        assetId: '30000000-0000-4000-8000-000000000002',
+        brokerOrderId: oco2Profit.brokerOrderId,
+        clientOrderId: oco2Profit.clientOrderId,
+        symbol: params.symbol,
+        assetClass: AssetClass.UsEquity,
+        side: brokerExitSide,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.OneCancelsOther,
+        timeInForce: BrokerTimeInForce.Day,
+        quantityAtoms: residualAtoms.toString(),
+        filledQuantityAtoms: '0',
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status: BrokerOrderStatus.New,
+        extendedHours: false,
+        createdAt: t2,
+        updatedAt: t2,
+        observedAt: t2,
+        legs: [
+          {
+            accountId: fx.accountId,
+            assetId: '30000000-0000-4000-8000-000000000002',
+            brokerOrderId: oco2Stop.brokerOrderId,
+            clientOrderId: oco2Stop.clientOrderId,
+            parentBrokerOrderId: oco2Profit.brokerOrderId,
+            symbol: params.symbol,
+            assetClass: AssetClass.UsEquity,
+            side: brokerExitSide,
+            orderType: BrokerOrderType.StopLimit,
+            orderClass: OrderClass.Simple,
+            timeInForce: BrokerTimeInForce.Day,
+            quantityAtoms: residualAtoms.toString(),
+            filledQuantityAtoms: '0',
+            stopPriceMicros: fx.plan.levels.stopPriceMicros,
+            limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+            status: BrokerOrderStatus.Held,
+            extendedHours: false,
+            createdAt: t2,
+            updatedAt: t2,
+            observedAt: t2,
+          },
+        ],
+      }
+      const makeOco2Group = (rawParent: BrokerOrder) => [
+        {
+          intentId: oco2Intent.intentId,
+          symbol: params.symbol,
+          quantityAtoms: residualAtoms.toString(),
+          protection: oco2Intent.protection!,
+          parent: {
+            value: rawParent,
+            evidence: {
+              requestId: 'raw-oco2-req',
+              status: 200,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(rawParent)),
+              observedAt: rawParent.observedAt,
+            },
+          },
+        },
+      ]
+      const cancelCalls: string[] = []
+      const runObs = (opts: {
+        readonly at: string
+        readonly recon: ReconciliationPassResult
+        readonly protective: readonly StoredIntent[]
+        readonly closeDue: boolean
+      }) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(opts.at))
+            return yield* advancePositionProtection({
+              input: {
+                accountId: fx.accountId,
+                authorityGenerationHash: fx.generationHash,
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 30_000,
+                strategy: fixtureRuntime,
+                intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+              },
+              cycle: fx.cycle,
+              document: fx.document,
+              protocol: fx.native.protocol,
+              policy: fx.policy,
+              reconciliation: opts.recon,
+              capability: {
+                _tag: 'Mutation',
+                executionProgram: {
+                  cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                    Effect.sync(() => {
+                      cancelCalls.push(`${intentId}:${brokerOrderId}`)
+                      return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                    }),
+                } as never,
+              },
+              closeDue: opts.closeDue,
+              closeExpiresAt: fx.cycle.window.executionCloseAt,
+            })
+          }).pipe(
+            withFixtureIntentStore({
+              read: () => Effect.succeed(Option.some(terminalEntry)),
+              protectionForCycle: () => Effect.succeed(opts.protective),
+              commitClosing: () => Effect.die('must not commit duplicate protection while oco2 is active'),
+            }),
+            withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+            Effect.provideService(JevPositionStore, {
+              read: () =>
+                Effect.succeed(
+                  fx.makePortfolio(
+                    fx.makeRecon(
+                      opts.at,
+                      [fx.makePosition(opts.at, residualAtoms)],
+                      [fx.makeEntryOrder(opts.at, OrderStatus.Filled, entryAtoms), oco1Profit, oco1Stop],
+                    ),
+                    entryAtoms,
+                    filledProfitAtoms,
+                  ),
+                ),
+            }),
+            Effect.provide(TestClock.layer()),
+          ),
+        )
+
+      const armedRecon = fx.makeRecon(
+        t2,
+        [fx.makePosition(t2, residualAtoms)],
+        [fx.makeEntryOrder(t2, OrderStatus.Filled, entryAtoms), oco1Profit, oco1Stop, oco2Profit, oco2Stop],
+        makeOco2Group(rawOco2),
+      )
+      // 1. Post-rearm hold (closeDue: false) must report JEV_POSITION_HELD, not deadlock.
+      expect(
+        await runObs({
+          at: t2,
+          recon: armedRecon,
+          protective: [terminalEntry, oco1Record, oco2Record],
+          closeDue: false,
+        }),
+      ).toEqual({
+        _tag: 'Step',
+        step: expect.objectContaining({ _tag: 'Wait', observedAt: t2, waitReason: 'JEV_POSITION_HELD' }),
+      })
+      expect(cancelCalls).toEqual([])
+
+      // 2. Mandatory liquidation (closeDue: true) must cancel oco2 instead of deadlocking.
+      const closeCancel = await runObs({
+        at: t2,
+        recon: armedRecon,
+        protective: [terminalEntry, oco1Record, oco2Record],
+        closeDue: true,
+      })
+      expect(closeCancel._tag).toBe('PostMutationReconciliation')
+      expect(cancelCalls).toEqual([`${oco2Intent.intentId}:${oco2Profit.brokerOrderId}`])
+
+      // 3. Post-cancel settlement (oco2 Terminal, both legs Canceled 0/60, exact inventory 60) returns Ready.
+      const oco2Terminal: StoredIntent = {
+        ...oco2Record,
+        intent: { ...oco2Intent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+        stateVersion: 4,
+        updatedAt: t3,
+      }
+      const settledRecon = fx.makeRecon(
+        t3,
+        [fx.makePosition(t3, residualAtoms)],
+        [
+          fx.makeEntryOrder(t3, OrderStatus.Filled, entryAtoms),
+          { ...oco1Profit, observedAt: t3 },
+          { ...oco1Stop, observedAt: t3 },
+          { ...oco2Profit, status: OrderStatus.Canceled, observedAt: t3 },
+          { ...oco2Stop, status: OrderStatus.Canceled, observedAt: t3 },
+        ],
+      )
+      expect(
+        await runObs({
+          at: t3,
+          recon: settledRecon,
+          protective: [terminalEntry, oco1Record, oco2Terminal],
+          closeDue: true,
+        }),
+      ).toEqual({ _tag: 'Ready' })
+    }
+
+    await runLifecycle({ symbol: 'NFLX', short: false })
+    await runLifecycle({ symbol: 'INTC', short: true })
+
+    // Chained partial fills: 100 -> 60 -> 40 with exact 40-share oco3 active.
+    {
+      const qty100 = 100n * quantityScale
+      const fill40 = 40n * quantityScale
+      const qty60 = 60n * quantityScale
+      const fill20 = 20n * quantityScale
+      const qty40 = 40n * quantityScale
+      const fx = await buildJevV7OcoFixture({ symbol: 'NFLX', short: false, totalShares: 100, partialShares: qty100 })
+      const t1 = fx.baseAt
+      const t2 = utcInstantFromEpochMillis(Date.parse(t1) + 5_000)
+      const t3 = utcInstantFromEpochMillis(Date.parse(t2) + 5_000)
+      const terminalEntry: StoredIntent = {
+        intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+        decision: fx.entryDecision as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const oco1 = fx.makeOcoIntent(qty100, IntentState.Terminal, 'nflx-chain-1', '1'.repeat(64), t1)
+      const oco2 = fx.makeOcoIntent(qty60, IntentState.Terminal, 'nflx-chain-2', '2'.repeat(64), t2)
+      const oco3 = fx.makeOcoIntent(qty40, IntentState.Acknowledged, 'nflx-chain-3', '3'.repeat(64), t3)
+      const oco1Rec: StoredIntent = {
+        intent: { ...oco1, terminalOutcome: TerminalOutcome.Canceled },
+        decision: { ...fx.entryDecision, intentId: oco1.intentId, expiresAt: t1 } as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const oco2Rec: StoredIntent = {
+        intent: { ...oco2, terminalOutcome: TerminalOutcome.Canceled },
+        decision: { ...fx.entryDecision, intentId: oco2.intentId, expiresAt: t2 } as never,
+        stateVersion: 4,
+        updatedAt: t2,
+      }
+      const oco3Rec: StoredIntent = {
+        intent: oco3,
+        decision: { ...fx.entryDecision, intentId: oco3.intentId, expiresAt: t3 } as never,
+        stateVersion: 2,
+        updatedAt: t3,
+      }
+      const mkLimit = (intent: Intent, id: string, filled: bigint, status: OrderStatus, at: string): Order => ({
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: id,
+        clientOrderId: intent.clientOrderId,
+        intentId: intent.intentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: intent.quantityAtoms,
+        filledQuantityAtoms: filled.toString(),
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status,
+        observedAt: at,
+      })
+      const mkStop = (intent: Intent, id: string, parentId: string, status: OrderStatus, at: string): Order => ({
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: id,
+        clientOrderId: `${intent.clientOrderId}-sl`,
+        intentId: intent.intentId,
+        parentBrokerOrderId: parentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: intent.quantityAtoms,
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status,
+        observedAt: at,
+      })
+      const chainOrders: Order[] = [
+        fx.makeEntryOrder(t3, OrderStatus.Filled, qty100),
+        mkLimit(oco1, 'ch1-tp', fill40, OrderStatus.Canceled, t3),
+        mkStop(oco1, 'ch1-sl', 'ch1-tp', OrderStatus.Canceled, t3),
+        mkLimit(oco2, 'ch2-tp', fill20, OrderStatus.Canceled, t3),
+        mkStop(oco2, 'ch2-sl', 'ch2-tp', OrderStatus.Canceled, t3),
+        mkLimit(oco3, 'ch3-tp', 0n, OrderStatus.New, t3),
+        mkStop(oco3, 'ch3-sl', 'ch3-tp', OrderStatus.Pending, t3),
+      ]
+      const chainRecon = fx.makeRecon(t3, [fx.makePosition(t3, qty40)], chainOrders)
+      const cancelCalls: string[] = []
+      const runChain = (closeDue: boolean) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(t3))
+            return yield* advancePositionProtection({
+              input: {
+                accountId: fx.accountId,
+                authorityGenerationHash: fx.generationHash,
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 30_000,
+                strategy: fixtureRuntime,
+                intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+              },
+              cycle: fx.cycle,
+              document: fx.document,
+              protocol: fx.native.protocol,
+              policy: fx.policy,
+              reconciliation: chainRecon,
+              capability: {
+                _tag: 'Mutation',
+                executionProgram: {
+                  cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                    Effect.sync(() => {
+                      cancelCalls.push(`${intentId}:${brokerOrderId}`)
+                      return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                    }),
+                } as never,
+              },
+              closeDue,
+              closeExpiresAt: fx.cycle.window.executionCloseAt,
+            })
+          }).pipe(
+            withFixtureIntentStore({
+              read: () => Effect.succeed(Option.some(terminalEntry)),
+              protectionForCycle: () => Effect.succeed([terminalEntry, oco1Rec, oco2Rec, oco3Rec]),
+              commitClosing: () => Effect.die('must not commit duplicate protection while oco3 is active'),
+            }),
+            withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+            Effect.provideService(JevPositionStore, {
+              read: () =>
+                Effect.succeed(
+                  fx.makePortfolio(
+                    fx.makeRecon(
+                      t3,
+                      [fx.makePosition(t3, qty40)],
+                      [
+                        fx.makeEntryOrder(t3, OrderStatus.Filled, qty100),
+                        mkLimit(oco1, 'ch1-tp', fill40, OrderStatus.Canceled, t3),
+                        mkStop(oco1, 'ch1-sl', 'ch1-tp', OrderStatus.Canceled, t3),
+                        mkLimit(oco2, 'ch2-tp', fill20, OrderStatus.Canceled, t3),
+                        mkStop(oco2, 'ch2-sl', 'ch2-tp', OrderStatus.Canceled, t3),
+                      ],
+                    ),
+                    qty100,
+                    fill40 + fill20,
+                  ),
+                ),
+            }),
+            Effect.provide(TestClock.layer()),
+          ),
+        )
+      expect(await runChain(false)).toEqual({
+        _tag: 'Step',
+        step: expect.objectContaining({ _tag: 'Wait', observedAt: t3, waitReason: 'JEV_POSITION_HELD' }),
+      })
+      const chainClose = await runChain(true)
+      expect(chainClose._tag).toBe('PostMutationReconciliation')
+      expect(cancelCalls).toEqual([`${oco3.intentId}:ch3-tp`])
+    }
+
+    // Standalone StopLimit replacement after OCO partial fill cancels cleanly on closeDue: true.
+    {
+      const qty100 = 100n * quantityScale
+      const fill40 = 40n * quantityScale
+      const qty60 = 60n * quantityScale
+      const fx = await buildJevV7OcoFixture({ symbol: 'NFLX', short: false, totalShares: 100, partialShares: qty100 })
+      const t1 = fx.baseAt
+      const t2 = utcInstantFromEpochMillis(Date.parse(t1) + 5_000)
+      const terminalEntry: StoredIntent = {
+        intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+        decision: fx.entryDecision as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const oco1 = fx.makeOcoIntent(qty100, IntentState.Terminal, 'nflx-oco-to-stop-1', '7'.repeat(64), t1)
+      const oco1Rec: StoredIntent = {
+        intent: { ...oco1, terminalOutcome: TerminalOutcome.Canceled },
+        decision: { ...fx.entryDecision, intentId: oco1.intentId, expiresAt: t1 } as never,
+        stateVersion: 4,
+        updatedAt: t1,
+      }
+      const { terminalOutcome: _dropOco1Outcome, ...oco1NoOutcome } = oco1
+      const stop2: Intent = {
+        ...oco1NoOutcome,
+        intentId: '8'.repeat(64),
+        clientOrderId: 'nflx-standalone-stop-2',
+        orderType: OrderType.StopLimit,
+        quantityAtoms: qty60.toString(),
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        notionalLimitMicros: ((qty60 * BigInt(fx.plan.levels.stopLimitPriceMicros)) / quantityScale).toString(),
+        state: IntentState.Acknowledged,
+        createdAt: t2,
+        protection: {
+          _tag: 'StopLimit',
+          stopPriceMicros: fx.plan.levels.stopPriceMicros,
+          entryDecisionHash: fx.document.contentHash,
+        },
+      }
+      const stop2Rec: StoredIntent = {
+        intent: stop2,
+        decision: { ...fx.entryDecision, intentId: stop2.intentId, expiresAt: t2 } as never,
+        stateVersion: 2,
+        updatedAt: t2,
+      }
+      const oco1Profit: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: 'sts-oco1-tp',
+        clientOrderId: oco1.clientOrderId,
+        intentId: oco1.intentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qty100.toString(),
+        filledQuantityAtoms: fill40.toString(),
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: t2,
+      }
+      const oco1Stop: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: 'sts-oco1-sl',
+        clientOrderId: `${oco1.clientOrderId}-sl`,
+        intentId: oco1.intentId,
+        parentBrokerOrderId: oco1Profit.brokerOrderId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qty100.toString(),
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: t2,
+      }
+      const stop2Order: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: 'sts-stop2',
+        clientOrderId: stop2.clientOrderId,
+        intentId: stop2.intentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qty60.toString(),
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: t2,
+      }
+      const stopRecon = fx.makeRecon(
+        t2,
+        [fx.makePosition(t2, qty60)],
+        [fx.makeEntryOrder(t2, OrderStatus.Filled, qty100), oco1Profit, oco1Stop, stop2Order],
+      )
+      const cancelCalls: string[] = []
+      const res = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t2))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+            },
+            cycle: fx.cycle,
+            document: fx.document,
+            protocol: fx.native.protocol,
+            policy: fx.policy,
+            reconciliation: stopRecon,
+            capability: {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                  Effect.sync(() => {
+                    cancelCalls.push(`${intentId}:${brokerOrderId}`)
+                    return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                  }),
+              } as never,
+            },
+            closeDue: true,
+            closeExpiresAt: fx.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: () => Effect.succeed(Option.some(terminalEntry)),
+            protectionForCycle: () => Effect.succeed([terminalEntry, oco1Rec, stop2Rec]),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: unexpected }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(res._tag).toBe('PostMutationReconciliation')
+      expect(cancelCalls).toEqual([`${stop2.intentId}:${stop2Order.brokerOrderId}`])
+    }
+  })
+
+  test('OCO replacement protection bypasses unrelated committedClosure on closeDue and cancels newer OCO', async () => {
+    const raw = await nativeAlphaDecisionFixture({ accountId: 'prot-rec-oco-closure-acct' })
+    const cycle = {
+      ...raw.cycle,
+      bindings: {
+        ...raw.cycle.bindings,
+        decisionHash: raw.document.contentHash,
+        snapshotId: raw.document.bindings.snapshotId,
+      },
+    }
+    const allPrepared = await Effect.runPromise(
+      readPreparedExecutionIntents(raw.document).pipe(
+        withFixtureIntentStore({ read: () => Effect.succeed(Option.none()) }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+      ),
+    )
+    const entryA = allPrepared.find((item) => isBracketProtection(item.intent.protection))!
+    const t1 = utcInstantFromEpochMillis(Date.parse(cycle.window.executionCloseAt) - 120_000)
+    const t2 = utcInstantFromEpochMillis(Date.parse(t1) + 10_000)
+    const shortA = entryA.intent.side === OrderSide.Sell
+    const exitSideA = shortA ? OrderSide.Buy : OrderSide.Sell
+    const totalA = BigInt(entryA.intent.quantityAtoms)
+    const filledProfitA = quantityScale
+    const residualA = totalA - filledProfitA
+    const protA = entryA.intent.protection!
+    if (!isBracketProtection(protA)) throw new Error('Expected bracket protection')
+
+    const oco1: Intent = {
+      ...entryA.intent,
+      intentId: 'a'.repeat(64),
+      clientOrderId: 'oco1-with-closure',
+      side: exitSideA,
+      orderType: OrderType.Limit,
+      limitPriceMicros: protA.profitLimitPriceMicros,
+      notionalLimitMicros: ((totalA * BigInt(protA.profitLimitPriceMicros)) / quantityScale).toString(),
+      state: IntentState.Terminal,
+      terminalOutcome: TerminalOutcome.Canceled,
+      createdAt: t1,
+      protection: {
+        _tag: shortA ? 'EquityShortOco' : 'Oco',
+        stopPriceMicros: protA.stopPriceMicros,
+        stopLimitPriceMicros: protA.stopLimitPriceMicros,
+        profitLimitPriceMicros: protA.profitLimitPriceMicros,
+        entryDecisionHash: raw.document.contentHash,
+      },
+    }
+    const { terminalOutcome: _dropClsOutcome, ...oco1NoOutcome } = oco1
+    const oco2: Intent = {
+      ...oco1NoOutcome,
+      intentId: 'b'.repeat(64),
+      clientOrderId: 'oco2-with-closure',
+      quantityAtoms: residualA.toString(),
+      notionalLimitMicros: ((residualA * BigInt(protA.profitLimitPriceMicros)) / quantityScale).toString(),
+      state: IntentState.Acknowledged,
+      createdAt: t2,
+    }
+    const oco1Profit: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: cycle.identity.accountId,
+      brokerOrderId: 'cls-oco1-tp',
+      clientOrderId: oco1.clientOrderId,
+      intentId: oco1.intentId,
+      symbol: oco1.symbol,
+      side: exitSideA,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: totalA.toString(),
+      filledQuantityAtoms: filledProfitA.toString(),
+      limitPriceMicros: protA.profitLimitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: t2,
+    }
+    const oco1Stop: Order = {
+      ...oco1Profit,
+      brokerOrderId: 'cls-oco1-sl',
+      clientOrderId: `${oco1.clientOrderId}-sl`,
+      parentBrokerOrderId: oco1Profit.brokerOrderId,
+      orderType: OrderType.StopLimit,
+      filledQuantityAtoms: '0',
+      stopPriceMicros: protA.stopPriceMicros,
+      limitPriceMicros: protA.stopLimitPriceMicros,
+    }
+    const oco2Profit: Order = {
+      ...oco1Profit,
+      brokerOrderId: 'cls-oco2-tp',
+      clientOrderId: oco2.clientOrderId,
+      intentId: oco2.intentId,
+      quantityAtoms: residualA.toString(),
+      filledQuantityAtoms: '0',
+      status: OrderStatus.New,
+    }
+    const oco2Stop: Order = {
+      ...oco1Stop,
+      brokerOrderId: 'cls-oco2-sl',
+      clientOrderId: `${oco2.clientOrderId}-sl`,
+      intentId: oco2.intentId,
+      parentBrokerOrderId: oco2Profit.brokerOrderId,
+      quantityAtoms: residualA.toString(),
+      filledQuantityAtoms: '0',
+      status: OrderStatus.Pending,
+    }
+    const plannedTargetPlan = raw.document.targetPlan
+    if (plannedTargetPlan.status !== TargetPlanStatus.Planned) throw new Error('Expected Planned')
+    const closure = Result.getOrThrow(
+      makeExecutionCycleClosure({
+        schemaVersion: legacyCycleClosureSchemaVersion,
+        cycleId: cycle.identity.cycleId,
+        entryDecisionHash: raw.document.contentHash,
+        document: {
+          ...raw.document,
+          createdAt: t1,
+          submissionCutoffAt: cycle.window.executionCloseAt,
+          expiresAt: cycle.window.executionCloseAt,
+        },
+        createdAt: t1,
+        expiresAt: cycle.window.executionCloseAt,
+      }),
+    )
+    const signedPos = shortA ? -residualA : residualA
+    const pos: Position = {
+      schemaVersion: 'bayn.position.v2',
+      accountId: cycle.identity.accountId,
+      symbol: oco1.symbol,
+      quantityAtoms: signedPos.toString(),
+      averageEntryPriceMicros: entryA.intent.limitPriceMicros,
+      costBasisMicros: ((signedPos * BigInt(entryA.intent.limitPriceMicros)) / quantityScale).toString(),
+      marketPriceMicros: entryA.intent.limitPriceMicros,
+      marketValueMicros: ((signedPos * BigInt(entryA.intent.limitPriceMicros)) / quantityScale).toString(),
+      unrealizedPnlMicros: '0',
+      observedAt: t2,
+    }
+    const account = { ...raw.reconciliation.brokerState.account, observedAt: t2 }
+    const orders = [oco1Profit, oco1Stop, oco2Profit, oco2Stop].toSorted((l, r) =>
+      l.brokerOrderId.localeCompare(r.brokerOrderId),
+    )
+    const stateHash = Result.getOrThrow(
+      reconciledStateHash({
+        account,
+        positions: [pos],
+        positionsObservedAt: t2,
+        orders,
+        ordersObservedAt: t2,
+        accountingHash: raw.reconciliation.brokerState.accountingHash,
+      }),
+    )
+    const recon: ReconciliationPassResult = {
+      ...raw.reconciliation,
+      brokerState: {
+        ...raw.reconciliation.brokerState,
+        account,
+        positions: [pos],
+        orders,
+        positionsObservedAt: t2,
+        ordersObservedAt: t2,
+        unknownOrderCount: 0,
+        reconciliation: {
+          ...raw.reconciliation.brokerState.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: t2,
+          status: ReconciliationStatus.Exact,
+          discrepancies: [],
+        },
+      },
+      report: {
+        ...raw.reconciliation.report,
+        reconciliation: {
+          ...raw.reconciliation.report.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: t2,
+          status: ReconciliationStatus.Exact,
+          discrepancies: [],
+        },
+        metrics: { ...raw.reconciliation.report.metrics, accountingExact: true },
+      },
+      riskContext: { ...raw.reconciliation.riskContext, unknownMutationCount: 0 },
+    }
+    const terminalEntryRecord: StoredIntent = {
+      intent: { ...entryA.intent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: entryA.riskBinding.evaluation.decision as never,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const oco1Rec: StoredIntent = { intent: oco1, stateVersion: 4, updatedAt: t1 }
+    const oco2Rec: StoredIntent = { intent: oco2, stateVersion: 2, updatedAt: t2 }
+    const cancelCalls: string[] = []
+    const res = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t2))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: cycle.identity.accountId,
+            authorityGenerationHash: raw.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+          },
+          cycle,
+          document: {
+            ...raw.document,
+            orderedIntentIds: [entryA.intent.intentId],
+            targetPlan: {
+              ...plannedTargetPlan,
+              targets: [entryA.target],
+              intentTargets: [entryA.targetIntent],
+            },
+            deltaRisk: [entryA.riskBinding],
+          },
+          protocol: raw.document.strategyDecision as never,
+          policy: raw.riskPolicy,
+          reconciliation: recon,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                Effect.sync(() => {
+                  cancelCalls.push(`${intentId}:${brokerOrderId}`)
+                  return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                }),
+            } as never,
+          },
+          closeDue: true,
+          closeExpiresAt: cycle.window.executionCloseAt,
+          committedClosure: Effect.succeed(closure),
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(terminalEntryRecord)),
+          protectionForCycle: () => Effect.succeed([terminalEntryRecord, oco1Rec, oco2Rec]),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(res._tag).toBe('PostMutationReconciliation')
+    expect(cancelCalls).toEqual([`${oco2.intentId}:${oco2Profit.brokerOrderId}`])
+  })
+
+  test('lag and contradictory evidence remain blocked even when replacement OCO is open', async () => {
+    const entryAtoms = 100n * quantityScale
+    const filledProfitAtoms = 40n * quantityScale
+    const residualAtoms = 60n * quantityScale
+    const fx = await buildJevV7OcoFixture({
+      symbol: 'NFLX',
+      short: false,
+      totalShares: 100,
+      partialShares: entryAtoms,
+    })
+    const t1 = fx.baseAt
+    const t2 = utcInstantFromEpochMillis(Date.parse(t1) + 10_000)
+    const staleAt = utcInstantFromEpochMillis(Date.parse(t2) - fx.policy.maxBrokerStateAgeMs - 1_000)
+    const terminalEntry: StoredIntent = {
+      intent: { ...fx.entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: fx.entryDecision as never,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const baseOco1 = fx.makeOcoIntent(entryAtoms, IntentState.Terminal, 'nflx-ctr-oco-1', '1'.repeat(64), t1)
+    const baseOco2 = fx.makeOcoIntent(residualAtoms, IntentState.Acknowledged, 'nflx-ctr-oco-2', '2'.repeat(64), t2)
+    const oco3 = fx.makeOcoIntent(residualAtoms, IntentState.Acknowledged, 'nflx-ctr-oco-3', '3'.repeat(64), t2)
+    const baseOco1Rec: StoredIntent = {
+      intent: { ...baseOco1, terminalOutcome: TerminalOutcome.Canceled },
+      decision: { ...fx.entryDecision, intentId: baseOco1.intentId, expiresAt: t1 } as never,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const baseOco2Rec: StoredIntent = {
+      intent: baseOco2,
+      decision: { ...fx.entryDecision, intentId: baseOco2.intentId, expiresAt: t2 } as never,
+      stateVersion: 2,
+      updatedAt: t2,
+    }
+    const oco3Rec: StoredIntent = {
+      intent: oco3,
+      decision: { ...fx.entryDecision, intentId: oco3.intentId, expiresAt: t2 } as never,
+      stateVersion: 2,
+      updatedAt: t2,
+    }
+    const oco1Profit: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: fx.accountId,
+      brokerOrderId: 'ctr-oco1-tp',
+      clientOrderId: baseOco1.clientOrderId,
+      intentId: baseOco1.intentId,
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: entryAtoms.toString(),
+      filledQuantityAtoms: filledProfitAtoms.toString(),
+      limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: t2,
+    }
+    const oco1Stop: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: fx.accountId,
+      brokerOrderId: 'ctr-oco1-sl',
+      clientOrderId: `${baseOco1.clientOrderId}-sl`,
+      intentId: baseOco1.intentId,
+      parentBrokerOrderId: oco1Profit.brokerOrderId,
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: entryAtoms.toString(),
+      filledQuantityAtoms: '0',
+      stopPriceMicros: fx.plan.levels.stopPriceMicros,
+      limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: t2,
+    }
+    const makeOco2Orders = (qty: bigint, at = t2, stopParentId = 'ctr-oco2-tp'): [Order, Order] => {
+      const p: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: 'ctr-oco2-tp',
+        clientOrderId: baseOco2.clientOrderId,
+        intentId: baseOco2.intentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qty.toString(),
+        filledQuantityAtoms: '0',
+        limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: at,
+      }
+      const s: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId: fx.accountId,
+        brokerOrderId: 'ctr-oco2-sl',
+        clientOrderId: `${baseOco2.clientOrderId}-sl`,
+        intentId: baseOco2.intentId,
+        parentBrokerOrderId: stopParentId,
+        symbol: 'NFLX',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: qty.toString(),
+        filledQuantityAtoms: '0',
+        stopPriceMicros: fx.plan.levels.stopPriceMicros,
+        limitPriceMicros: fx.plan.levels.stopLimitPriceMicros,
+        status: OrderStatus.Pending,
+        observedAt: at,
+      }
+      return [p, s]
+    }
+    const unownedOpenExit: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: fx.accountId,
+      brokerOrderId: 'ctr-unowned-exit',
+      clientOrderId: 'ctr-unowned-exit',
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: residualAtoms.toString(),
+      filledQuantityAtoms: '0',
+      limitPriceMicros: fx.plan.levels.profitLimitPriceMicros,
+      status: OrderStatus.New,
+      observedAt: t2,
+    }
+    const [oco2Profit, oco2Stop] = makeOco2Orders(residualAtoms)
+    const entryOrder = fx.makeEntryOrder(t2, OrderStatus.Filled, entryAtoms)
+    const baseOrders = [entryOrder, oco1Profit, oco1Stop, oco2Profit, oco2Stop]
+    const baseRecon = fx.makeRecon(t2, [fx.makePosition(t2, residualAtoms)], baseOrders)
+
+    const cases: readonly {
+      readonly label: string
+      readonly closeDue: boolean
+      readonly recon: ReconciliationPassResult
+      readonly protective: readonly StoredIntent[]
+      readonly submitForOco1?: MutationEvent
+    }[] = [
+      {
+        label: 'position lag 100 > 60',
+        closeDue: true,
+        recon: fx.makeRecon(t2, [fx.makePosition(t2, entryAtoms)], baseOrders),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'position lag 80 > 60',
+        closeDue: true,
+        recon: fx.makeRecon(t2, [fx.makePosition(t2, 80n * quantityScale)], baseOrders),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'replacement qty 100 > 60',
+        closeDue: true,
+        recon: fx.makeRecon(
+          t2,
+          [fx.makePosition(t2, residualAtoms)],
+          [entryOrder, oco1Profit, oco1Stop, ...makeOco2Orders(entryAtoms)],
+        ),
+        protective: [
+          terminalEntry,
+          baseOco1Rec,
+          { ...baseOco2Rec, intent: { ...baseOco2, quantityAtoms: entryAtoms.toString() } },
+        ],
+      },
+      {
+        label: 'replacement qty 40 < inventory 60',
+        closeDue: true,
+        recon: fx.makeRecon(
+          t2,
+          [fx.makePosition(t2, residualAtoms)],
+          [entryOrder, oco1Profit, oco1Stop, ...makeOco2Orders(40n * quantityScale)],
+        ),
+        protective: [
+          terminalEntry,
+          baseOco1Rec,
+          { ...baseOco2Rec, intent: { ...baseOco2, quantityAtoms: (40n * quantityScale).toString() } },
+        ],
+      },
+      {
+        label: 'unowned active exit alongside oco1 and oco2',
+        closeDue: true,
+        recon: fx.makeRecon(t2, [fx.makePosition(t2, residualAtoms)], [...baseOrders, unownedOpenExit]),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'overlapping open protection intents oco2 and oco3',
+        closeDue: true,
+        recon: fx.makeRecon(
+          t2,
+          [fx.makePosition(t2, residualAtoms)],
+          [
+            ...baseOrders,
+            {
+              ...oco2Profit,
+              brokerOrderId: 'ctr-oco3-tp',
+              clientOrderId: oco3.clientOrderId,
+              intentId: oco3.intentId,
+            },
+          ],
+        ),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec, oco3Rec],
+      },
+      {
+        label: 'stale observedAt on oco2 orders',
+        closeDue: true,
+        recon: fx.makeRecon(
+          t2,
+          [fx.makePosition(t2, residualAtoms)],
+          [entryOrder, oco1Profit, oco1Stop, ...makeOco2Orders(residualAtoms, staleAt)],
+        ),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'oco2 Terminal in IntentStore while open on broker',
+        closeDue: true,
+        recon: baseRecon,
+        protective: [
+          terminalEntry,
+          baseOco1Rec,
+          {
+            ...baseOco2Rec,
+            intent: { ...baseOco2, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+          },
+        ],
+      },
+      {
+        label: 'oco1 Acknowledged (not Terminal) while oco2 is open',
+        closeDue: true,
+        recon: baseRecon,
+        protective: [
+          terminalEntry,
+          {
+            ...baseOco1Rec,
+            intent: (() => {
+              const { terminalOutcome: _drop, ...rest } = baseOco1
+              return { ...rest, state: IntentState.Acknowledged }
+            })(),
+          },
+          baseOco2Rec,
+        ],
+      },
+      {
+        label: 'oco2 createdAt earlier than oco1 createdAt',
+        closeDue: true,
+        recon: baseRecon,
+        protective: [
+          terminalEntry,
+          baseOco1Rec,
+          {
+            ...baseOco2Rec,
+            intent: { ...baseOco2, createdAt: utcInstantFromEpochMillis(Date.parse(t1) - 1_000) },
+          },
+        ],
+      },
+      {
+        label: 'mismatched oco2Stop parentBrokerOrderId',
+        closeDue: true,
+        recon: fx.makeRecon(
+          t2,
+          [fx.makePosition(t2, residualAtoms)],
+          [entryOrder, oco1Profit, oco1Stop, ...makeOco2Orders(residualAtoms, t2, 'wrong-parent-id')],
+        ),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'reversed position inventory < 0 while oco2 open',
+        closeDue: true,
+        recon: fx.makeRecon(t2, [fx.makePosition(t2, -10n * quantityScale)], baseOrders),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'inexact accounting on closeDue while oco2 open',
+        closeDue: true,
+        recon: {
+          ...baseRecon,
+          report: {
+            ...baseRecon.report,
+            metrics: { ...baseRecon.report.metrics, accountingExact: false },
+          },
+        },
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'reconciliation Discrepancy on closeDue while oco2 open',
+        closeDue: true,
+        recon: {
+          ...baseRecon,
+          brokerState: {
+            ...baseRecon.brokerState,
+            reconciliation: { ...baseRecon.brokerState.reconciliation, status: ReconciliationStatus.Discrepancy },
+          },
+        },
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'unknownOrderCount > 0 on closeDue while oco2 open',
+        closeDue: true,
+        recon: {
+          ...baseRecon,
+          brokerState: { ...baseRecon.brokerState, unknownOrderCount: 1 },
+        },
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+      {
+        label: 'missing historical oco1Stop sibling while oco2 open',
+        closeDue: true,
+        recon: fx.makeRecon(t2, [fx.makePosition(t2, residualAtoms)], [entryOrder, oco1Profit, oco2Profit, oco2Stop]),
+        protective: [terminalEntry, baseOco1Rec, baseOco2Rec],
+      },
+    ]
+
+    for (const scenario of cases) {
+      let mutated = false
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t2))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: fx.accountId,
+              authorityGenerationHash: fx.generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+              intradayMarketData: fx.makeMarketData(fx.entryMid - 0.01, fx.entryMid + 0.01),
+            },
+            cycle: fx.cycle,
+            document: fx.document,
+            protocol: fx.native.protocol,
+            policy: fx.policy,
+            reconciliation: scenario.recon,
+            capability: {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: () =>
+                  Effect.sync(() => {
+                    mutated = true
+                    return { _tag: 'Accepted' as const, phase: 'Fresh' as const, receipt: {} as never }
+                  }),
+              } as never,
+            },
+            closeDue: scenario.closeDue,
+            closeExpiresAt: fx.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: () => Effect.succeed(Option.some(terminalEntry)),
+            protectionForCycle: () => Effect.succeed(scenario.protective),
+            commitClosing: () =>
+              Effect.sync(() => {
+                mutated = true
+                return undefined as never
+              }),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                id === baseOco1.intentId && op === MutationOperation.Submit ? scenario.submitForOco1 : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.succeed(fx.makePortfolio(scenario.recon, entryAtoms, filledProfitAtoms)),
+          }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(mutated, scenario.label).toBe(false)
+      expect(result, scenario.label).toEqual({
+        _tag: 'Step',
+        step: {
+          _tag: 'Wait',
+          observedAt: t2,
+          waitReason: 'PROTECTION_AWAITING_RECONCILIATION',
+        },
+      })
+    }
+  })
+
+  test('resumeResidualClose propagates IntentStore errors instead of swallowing them as awaiting reconciliation', async () => {
+    const raw = await nativeAlphaDecisionFixture({ accountId: 'prot-rec-store-err-acct' })
+    const cycle = {
+      ...raw.cycle,
+      bindings: {
+        ...raw.cycle.bindings,
+        decisionHash: raw.document.contentHash,
+        snapshotId: raw.document.bindings.snapshotId,
+      },
+    }
+    const allPrepared = await Effect.runPromise(
+      readPreparedExecutionIntents(raw.document).pipe(
+        withFixtureIntentStore({ read: () => Effect.succeed(Option.none()) }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+      ),
+    )
+    const entryA = allPrepared.find((item) => isBracketProtection(item.intent.protection))!
+    const t1 = utcInstantFromEpochMillis(Date.parse(cycle.window.executionCloseAt) - 60_000)
+    const shortA = entryA.intent.side === OrderSide.Sell
+    const exitSideA = shortA ? OrderSide.Buy : OrderSide.Sell
+    const totalA = BigInt(entryA.intent.quantityAtoms)
+    const filledProfitA = quantityScale
+    const residualA = totalA - filledProfitA
+    const protA = entryA.intent.protection!
+    if (!isBracketProtection(protA)) throw new Error('Expected bracket protection')
+
+    const ocoIntent: Intent = {
+      ...entryA.intent,
+      intentId: 'd'.repeat(64),
+      clientOrderId: 'oco-store-err-intent',
+      side: exitSideA,
+      orderType: OrderType.Limit,
+      limitPriceMicros: protA.profitLimitPriceMicros,
+      notionalLimitMicros: ((totalA * BigInt(protA.profitLimitPriceMicros)) / quantityScale).toString(),
+      state: IntentState.Terminal,
+      terminalOutcome: TerminalOutcome.Canceled,
+      protection: {
+        _tag: shortA ? 'EquityShortOco' : 'Oco',
+        stopPriceMicros: protA.stopPriceMicros,
+        stopLimitPriceMicros: protA.stopLimitPriceMicros,
+        profitLimitPriceMicros: protA.profitLimitPriceMicros,
+        entryDecisionHash: raw.document.contentHash,
+      },
+    }
+    const partialOcoParent: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId: cycle.identity.accountId,
+      brokerOrderId: 'oco-store-err-tp',
+      clientOrderId: ocoIntent.clientOrderId,
+      intentId: ocoIntent.intentId,
+      symbol: ocoIntent.symbol,
+      side: exitSideA,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: totalA.toString(),
+      filledQuantityAtoms: filledProfitA.toString(),
+      limitPriceMicros: protA.profitLimitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: t1,
+    }
+    const canceledOcoStop: Order = {
+      ...partialOcoParent,
+      brokerOrderId: 'oco-store-err-sl',
+      clientOrderId: `${ocoIntent.clientOrderId}-sl`,
+      parentBrokerOrderId: partialOcoParent.brokerOrderId,
+      orderType: OrderType.StopLimit,
+      filledQuantityAtoms: '0',
+      stopPriceMicros: protA.stopPriceMicros,
+      limitPriceMicros: protA.stopLimitPriceMicros,
+    }
+    const plannedTargetPlan = raw.document.targetPlan
+    if (plannedTargetPlan.status !== TargetPlanStatus.Planned) throw new Error('Expected Planned')
+    const closure = Result.getOrThrow(
+      makeExecutionCycleClosure({
+        schemaVersion: legacyCycleClosureSchemaVersion,
+        cycleId: cycle.identity.cycleId,
+        entryDecisionHash: raw.document.contentHash,
+        document: {
+          ...raw.document,
+          createdAt: t1,
+          submissionCutoffAt: cycle.window.executionCloseAt,
+          expiresAt: cycle.window.executionCloseAt,
+        },
+        createdAt: t1,
+        expiresAt: cycle.window.executionCloseAt,
+      }),
+    )
+    const signedPos = shortA ? -residualA : residualA
+    const pos: Position = {
+      schemaVersion: 'bayn.position.v2',
+      accountId: cycle.identity.accountId,
+      symbol: ocoIntent.symbol,
+      quantityAtoms: signedPos.toString(),
+      averageEntryPriceMicros: entryA.intent.limitPriceMicros,
+      costBasisMicros: ((signedPos * BigInt(entryA.intent.limitPriceMicros)) / quantityScale).toString(),
+      marketPriceMicros: entryA.intent.limitPriceMicros,
+      marketValueMicros: ((signedPos * BigInt(entryA.intent.limitPriceMicros)) / quantityScale).toString(),
+      unrealizedPnlMicros: '0',
+      observedAt: t1,
+    }
+    const account = { ...raw.reconciliation.brokerState.account, observedAt: t1 }
+    const orders = [partialOcoParent, canceledOcoStop].toSorted((l, r) =>
+      l.brokerOrderId.localeCompare(r.brokerOrderId),
+    )
+    const stateHash = Result.getOrThrow(
+      reconciledStateHash({
+        account,
+        positions: [pos],
+        positionsObservedAt: t1,
+        orders,
+        ordersObservedAt: t1,
+        accountingHash: raw.reconciliation.brokerState.accountingHash,
+      }),
+    )
+    const recon: ReconciliationPassResult = {
+      ...raw.reconciliation,
+      brokerState: {
+        ...raw.reconciliation.brokerState,
+        account,
+        positions: [pos],
+        orders,
+        positionsObservedAt: t1,
+        ordersObservedAt: t1,
+        unknownOrderCount: 0,
+        reconciliation: {
+          ...raw.reconciliation.brokerState.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: t1,
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [],
+        },
+      },
+      report: {
+        ...raw.reconciliation.report,
+        reconciliation: {
+          ...raw.reconciliation.report.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: t1,
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [],
+        },
+        metrics: { ...raw.reconciliation.report.metrics, accountingExact: true },
+      },
+      riskContext: { ...raw.reconciliation.riskContext, unknownMutationCount: 1 },
+    }
+    const terminalEntryRecord: StoredIntent = {
+      intent: { ...entryA.intent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: entryA.riskBinding.evaluation.decision as never,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const ocoRecord: StoredIntent = { intent: ocoIntent, stateVersion: 4, updatedAt: t1 }
+    const storeFailure = new IntentStoreError({
+      failure: 'query',
+      operation: 'read',
+      message: 'simulated db timeout',
+    })
+    const res = await Effect.runPromise(
+      Effect.result(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t1))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: cycle.identity.accountId,
+              authorityGenerationHash: raw.document.bindings.authorityGenerationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: fixtureRuntime,
+            },
+            cycle,
+            document: {
+              ...raw.document,
+              orderedIntentIds: [entryA.intent.intentId],
+              targetPlan: {
+                ...plannedTargetPlan,
+                targets: [entryA.target],
+                intentTargets: [entryA.targetIntent],
+              },
+              deltaRisk: [entryA.riskBinding],
+            },
+            protocol: raw.document.strategyDecision as never,
+            policy: raw.riskPolicy,
+            reconciliation: recon,
+            capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+            closeDue: true,
+            closeExpiresAt: cycle.window.executionCloseAt,
+            committedClosure: Effect.succeed(closure),
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: (id) =>
+              id === ocoIntent.intentId ? Effect.fail(storeFailure) : Effect.succeed(Option.some(terminalEntryRecord)),
+            protectionForCycle: () => Effect.succeed([terminalEntryRecord, ocoRecord]),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: unexpected }),
+          Effect.provide(TestClock.layer()),
+        ),
+      ),
+    )
+    expect(Result.isFailure(res)).toBe(true)
+    if (Result.isFailure(res)) {
+      expect(res.failure).toBeInstanceOf(CycleRunnerError)
+      expect(res.failure.failure).toBe('operational')
+      expect(res.failure.cause).toBeInstanceOf(IntentStoreError)
+    }
   })
 })
