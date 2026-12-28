@@ -1513,6 +1513,17 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-1
   }
 
   describe('agy-cli subscription quota reset recovery', () => {
+    const writeNativeState = async (homeDir: string, conversationId: string, transcriptEntries: unknown[]) => {
+      const cliHome = join(homeDir, '.gemini', 'antigravity-cli')
+      await mkdir(join(cliHome, 'conversations'), { recursive: true })
+      await mkdir(join(cliHome, 'brain', conversationId, '.system_generated', 'logs'), { recursive: true })
+      await writeFile(join(cliHome, 'conversations', `${conversationId}.db`), 'SQLite format 3\0mock-db-state')
+      await writeFile(
+        join(cliHome, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+        `${transcriptEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      )
+    }
+
     it('parses only explicit finite resets <= 60m and validates conversation IDs strictly', () => {
       expect(parseAgySubscriptionQuotaReset(quotaError('53m57s'))).toEqual({
         resetMs: (53 * 60 + 57) * 1000,
@@ -1719,17 +1730,16 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
           waitMs: expectedWaitMs,
         }),
       )
-      expect(events).toContainEqual(
-        expect.objectContaining({
-          type: 'quota_reset_continuation_started',
+      expect(events.filter((event) => event?.type === 'quota_reset_continuation_started')).toMatchObject([
+        {
           threadId: 'conv-ultra-53m57s',
           previousTurnId: 'turn-1',
           turnId: 'turn-2',
           attempt: 1,
           waitedMs: expectedWaitMs,
           steeringDirectives: 0,
-        }),
-      )
+        },
+      ])
       expect(JSON.parse(await readFile(f.resultPath, 'utf8'))).toMatchObject({
         threadId: 'conv-ultra-53m57s',
         responseText: 'Completed after reset',
@@ -1747,6 +1757,68 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
           }),
         }),
       })
+    })
+
+    it.each([
+      {
+        error: quotaError('5m'),
+        queued: 'quota_reset_wait_queued',
+        started: 'quota_reset_continuation_started',
+      },
+      {
+        error: 'NOT_FOUND (code 404): Requested entity was not found.',
+        queued: 'transient_error_recovery_queued',
+        started: 'transient_error_recovery_started',
+      },
+    ])('withholds $started when native reconciliation refuses the next turn', async ({ error, queued, started }) => {
+      const id = 'conv-quota-native'
+      const step = { conversation_id: id, step_index: 11, tool_name: 'schedule' }
+      const f = await createQuotaFixture(
+        'agents-agy-quota-native-',
+        `import { appendFileSync } from 'node:fs'
+appendFileSync(process.env.INVOCATIONS_PATH, '1\\n')
+console.log(${JSON.stringify(agyInit(id))})
+console.log(${JSON.stringify(agyToolStep({ ...step, state: 'ACTIVE' }))})
+console.log(${JSON.stringify(agyToolStep({ ...step, state: 'DONE' }))})
+console.log(${JSON.stringify(agyResult({ conversation_id: id, status: 'ERROR', error }))})
+process.exit(1)`,
+      )
+      // Transient retries also inspect native state before waiting.
+      await writeNativeState(f.homeDir, id, [{ step_index: 0, type: 'GENERIC', status: 'DONE' }])
+      const leaveTaskRunning = () =>
+        writeNativeState(f.homeDir, id, [
+          {
+            step_index: step.step_index,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            content: `Tool is running as a background task with task id: ${id}/task-11`,
+          },
+        ])
+      const checkpointStore = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-quota', workspaceUid: 'ws-quota', attemptGeneration: 1 }
+      await expect(
+        runAgyCliAdapter(
+          f.spec,
+          { binaryPath: f.fakeAgyPath, model: 'gemini-4-neon', adcAuth: false },
+          {
+            waitForQuotaReset: leaveTaskRunning,
+            transientRetryBackoffMs: 10,
+            waitForTransientRetry: leaveTaskRunning,
+            recovery: { checkpointStore, fence },
+            uploadArtifacts: async (artifacts) => artifacts,
+            env: { PATH: process.env.PATH, HOME: f.homeDir, INVOCATIONS_PATH: f.invocationsPath },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'unresolved_tool_calls' })
+      expect((await checkpointStore.load(fence))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
+      })
+      expect(await f.readInvocations()).toHaveLength(1)
+      const events = await f.readEvents()
+      expect(events).toContainEqual(expect.objectContaining({ type: queued }))
+      expect(events).not.toContainEqual(expect.objectContaining({ type: started }))
+      expect(events).not.toContainEqual(expect.objectContaining({ type: 'turn_started', turnId: 'turn-2' }))
     })
 
     it('allows recovery when an existing valid owned adapter.threadId is confirmed by matching terminal result', async () => {
@@ -1860,13 +1932,13 @@ while (true) await Bun.sleep(20)`
       expect(await f.readStatus()).toMatchObject({ status: 'cancelled', exitCode: 130, threadId: 'conv-abort' })
     })
 
-    it('never retries a second subscription-quota failure after one bounded recovery', async () => {
+    it.each([true, false])('caps quota recovery at one retry with resume init=%s', async (resumeInit) => {
       const f = await createQuotaFixture(
         'agents-agy-quota-second-',
         `import { appendFileSync } from 'node:fs'
 const isResume = process.argv.includes('--resume')
 appendFileSync(process.env.INVOCATIONS_PATH, JSON.stringify({ isResume }) + '\\n')
-console.log(${JSON.stringify(agyInit('conv-twice'))})
+if (!isResume || ${resumeInit}) console.log(${JSON.stringify(agyInit('conv-twice'))})
 console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-twice', status: 'ERROR', error: isResume ? ${JSON.stringify(quotaError('53m28s'))} : ${JSON.stringify(quotaError('53m57s'))} } }))
 process.exit(1)`,
       )
@@ -1885,7 +1957,10 @@ process.exit(1)`,
 
       expect(waitSpy).toHaveBeenCalledTimes(1)
       expect(await f.readInvocations()).toEqual([{ isResume: false }, { isResume: true }])
-      expect(await f.readEvents()).toContainEqual(
+      const events = await f.readEvents()
+      const starts = events.filter((event) => event?.type === 'quota_reset_continuation_started')
+      expect(starts).toHaveLength(resumeInit ? 1 : 0)
+      expect(events).toContainEqual(
         expect.objectContaining({
           type: 'quota_reset_wait_skipped',
           threadId: 'conv-twice',
@@ -2279,17 +2354,6 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-exit3-quota', st
     })
 
     describe('mid-session NOT_FOUND (404) & checkout failure recovery', () => {
-      const writeNativeState = async (homeDir: string, conversationId: string, transcriptEntries: unknown[]) => {
-        const cliHome = join(homeDir, '.gemini', 'antigravity-cli')
-        await mkdir(join(cliHome, 'conversations'), { recursive: true })
-        await mkdir(join(cliHome, 'brain', conversationId, '.system_generated', 'logs'), { recursive: true })
-        await writeFile(join(cliHome, 'conversations', `${conversationId}.db`), 'SQLite format 3\0mock-db-state')
-        await writeFile(
-          join(cliHome, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
-          `${transcriptEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
-        )
-      }
-
       it('parses structured AGY_ERROR lines and detects mid-session NOT_FOUND 404 accurately', () => {
         const parsed = parseAgyCliStructuredError(
           'AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false,"error_id":"8652ab07-78"}',
@@ -2397,14 +2461,15 @@ console.log(${JSON.stringify(agyResult({ conversation_id: convId, status: 'SUCCE
               errorId: 'err-78',
             }),
           )
-          expect(events).toContainEqual(
-            expect.objectContaining({
-              type: 'transient_error_recovery_started',
+          expect(events.filter((event) => event?.type === 'transient_error_recovery_started')).toMatchObject([
+            {
               errorKind: 'not_found_404',
               threadId: convId,
               attempt: 1,
-            }),
-          )
+              previousTurnId: 'turn-1',
+              turnId: 'turn-2',
+            },
+          ])
           const loaded = await checkpointStore.load(fence)
           expect(loaded?.checkpoint.status).toBe('completed')
           expect(loaded?.checkpoint.conversationId).toBe(convId)
