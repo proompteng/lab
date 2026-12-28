@@ -1,4 +1,4 @@
-import { TerminalOutcome } from '@/src/execution/contracts'
+import { OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from '@/src/jev/portfolio-risk-allocator'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import { before, type AuditSession } from '@/tools/reports/live-profitability/evidence'
@@ -144,12 +144,27 @@ export const measureRollingClusterShadow = ({
         episode.entered.some((f) => before(f.at, createdAt) || !entry.orderIds.includes(f.orderId)) ||
         episode.exited.some((f) => {
           const order = orders.get(f.orderId)
-          return (
+          if (
             order === undefined ||
             order.symbol !== entry.symbol ||
             order.side === entry.side ||
-            (order.entryId !== null && order.entryId !== entry.id) ||
-            (order.parentId !== null && !entry.orderIds.includes(order.parentId))
+            (order.entryId !== null && order.entryId !== entry.id)
+          )
+            return true
+          if (order.parentId === null || entry.orderIds.includes(order.parentId)) return false
+          // A standalone OCO stop names the protective profit limit as its parent.
+          const parent = orders.get(order.parentId)
+          return (
+            !order.protective ||
+            order.type !== OrderType.StopLimit ||
+            order.entryId !== entry.id ||
+            parent === undefined ||
+            !parent.protective ||
+            parent.type !== OrderType.Limit ||
+            parent.parentId !== null ||
+            parent.entryId !== entry.id ||
+            parent.symbol !== order.symbol ||
+            parent.side !== order.side
           )
         }) ||
         episode.exited.reduce((n, f) => n + BigInt(f.quantityAtoms), 0n) !== BigInt(entry.filledQuantityAtoms) ||
