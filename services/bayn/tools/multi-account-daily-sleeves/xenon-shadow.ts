@@ -29,7 +29,11 @@ import {
   xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59ReentryGatedChallengerId,
   xenonV59ReentryGatedToShadowChallengerReceipt,
+  xenonV59RetireRollingWinnerProtectChallengerId,
+  xenonV59StrongRollingChallengerId,
+  xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
+  xenonV59WinnerProtectChallengerId,
   type XenonLiveLegObservation,
   type XenonLiveSkipObservation,
   type XenonMinuteBar,
@@ -77,12 +81,16 @@ export {
   xenonV59P2SingleLegChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
   xenonV59ReentryGatedChallengerId,
+  xenonV59RetireRollingWinnerProtectChallengerId,
+  xenonV59StrongRollingChallengerId,
+  xenonV59StrongRollingWinnerProtectChallengerId,
   xenonV59WinnerHoldChallengerId,
+  xenonV59WinnerProtectChallengerId,
 }
 
-// v5 locks the first approval and requires an observed execution open for every entry.
+// v6 adds empirically backed strong-rolling and mature-giveback-protected shadow arms.
 export const xenonShadowPolicy = {
-  version: 'bayn.xenon.shadow.v5',
+  version: 'bayn.xenon.shadow.v6',
   regulatoryFees: intradayExecutionModel.fees,
   paritySlippageBps: XENON_PARITY_SLIPPAGE_BPS,
   parityFeeBpsPerSide: XENON_PARITY_FEE_BPS_PER_SIDE,
@@ -138,7 +146,11 @@ export type XenonParityMeasurement =
       readonly v59CausalControlChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegChallenger?: XenonShadowChallengerReceipt
       readonly v59WinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59WinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59P2SingleLegWinnerHoldChallenger?: XenonShadowChallengerReceipt
+      readonly v59StrongRollingChallenger?: XenonShadowChallengerReceipt
+      readonly v59StrongRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
+      readonly v59RetireRollingWinnerProtectChallenger?: XenonShadowChallengerReceipt
       readonly v59ReentryGatedChallenger?: XenonShadowChallengerReceipt
     }
   | { readonly status: 'unavailable'; readonly reason: string }
@@ -148,6 +160,11 @@ const v59CausalSuiteChallengerIds = new Set<string>([
   xenonV59P2SingleLegChallengerId,
   xenonV59WinnerHoldChallengerId,
   xenonV59P2SingleLegWinnerHoldChallengerId,
+])
+
+const v59StrongRollingPairChallengerIds = new Set<string>([
+  xenonV59StrongRollingChallengerId,
+  xenonV59StrongRollingWinnerProtectChallengerId,
 ])
 
 /**
@@ -163,32 +180,47 @@ export const collectXenonShadowChallengers = (
     ...(parity.v59CausalControlChallenger !== undefined ? [parity.v59CausalControlChallenger] : []),
     ...(parity.v59P2SingleLegChallenger !== undefined ? [parity.v59P2SingleLegChallenger] : []),
     ...(parity.v59WinnerHoldChallenger !== undefined ? [parity.v59WinnerHoldChallenger] : []),
+    ...(parity.v59WinnerProtectChallenger !== undefined ? [parity.v59WinnerProtectChallenger] : []),
     ...(parity.v59P2SingleLegWinnerHoldChallenger !== undefined ? [parity.v59P2SingleLegWinnerHoldChallenger] : []),
+    ...(parity.v59StrongRollingChallenger !== undefined ? [parity.v59StrongRollingChallenger] : []),
+    ...(parity.v59StrongRollingWinnerProtectChallenger !== undefined
+      ? [parity.v59StrongRollingWinnerProtectChallenger]
+      : []),
+    ...(parity.v59RetireRollingWinnerProtectChallenger !== undefined
+      ? [parity.v59RetireRollingWinnerProtectChallenger]
+      : []),
     ...(parity.v59ReentryGatedChallenger !== undefined ? [parity.v59ReentryGatedChallenger] : []),
   ]
 }
 
-// Compare the four causal arms on the same dates. Approved and reentry are independent.
-const filterPairedV59SuiteChallengers = (
-  observations: readonly XenonShadowTrackObservation[],
+// Pair the four legacy causal arms separately from the two strong-rolling arms so a
+// counterfactual path-divergence gap on strongRolling* cannot void the legacy suite.
+const pairGroup = (
+  challengers: readonly ShadowChallengerReceiptLike[],
+  groupIds: ReadonlySet<string>,
 ): readonly ShadowChallengerReceiptLike[] => {
-  return observations.flatMap((obs) => {
-    const suiteReceipts = obs.challengers.filter((c) => v59CausalSuiteChallengerIds.has(c.challengerId))
-    const suiteIdsOnDay = new Set(suiteReceipts.map((c) => c.challengerId))
-    if (suiteIdsOnDay.size < v59CausalSuiteChallengerIds.size) {
-      return obs.challengers.filter((c) => !v59CausalSuiteChallengerIds.has(c.challengerId))
+  const groupReceipts = challengers.filter((c) => groupIds.has(c.challengerId))
+  const idsOnDay = new Set(groupReceipts.map((c) => c.challengerId))
+  if (idsOnDay.size < groupIds.size) {
+    return challengers.filter((c) => !groupIds.has(c.challengerId))
+  }
+  const anyIncomplete = groupReceipts.some((c) => c.status === 'INCOMPLETE' || c.netPnlMicros === null)
+  const anySettled = groupReceipts.some((c) => c.status !== 'INCOMPLETE' && c.netPnlMicros !== null)
+  if (!anyIncomplete || !anySettled) return challengers
+  return challengers.map((c) => {
+    if (!groupIds.has(c.challengerId) || c.status === 'INCOMPLETE' || c.netPnlMicros === null) {
+      return c
     }
-    const anyIncomplete = suiteReceipts.some((c) => c.status === 'INCOMPLETE' || c.netPnlMicros === null)
-    const anySettled = suiteReceipts.some((c) => c.status !== 'INCOMPLETE' && c.netPnlMicros !== null)
-    if (!anyIncomplete || !anySettled) return obs.challengers
-    return obs.challengers.map((c) => {
-      if (!v59CausalSuiteChallengerIds.has(c.challengerId) || c.status === 'INCOMPLETE' || c.netPnlMicros === null) {
-        return c
-      }
-      return { ...c, status: 'INCOMPLETE' as const, grossPnlMicros: null, netPnlMicros: null }
-    })
+    return { ...c, status: 'INCOMPLETE' as const, grossPnlMicros: null, netPnlMicros: null }
   })
 }
+
+const filterPairedV59SuiteChallengers = (
+  observations: readonly XenonShadowTrackObservation[],
+): readonly ShadowChallengerReceiptLike[] =>
+  observations.flatMap((obs) =>
+    pairGroup(pairGroup(obs.challengers, v59CausalSuiteChallengerIds), v59StrongRollingPairChallengerIds),
+  )
 
 export type XenonShadowSessionOutcome =
   | { readonly status: 'ready'; readonly session: ShadowSession }
@@ -618,7 +650,11 @@ export const measureXenonParity = <E, R>(
         v59CausalControlChallenger: suiteResult.success.matchedControlChallenger,
         v59P2SingleLegChallenger: suiteResult.success.p2SingleLegChallenger,
         v59WinnerHoldChallenger: suiteResult.success.winnerHoldChallenger,
+        v59WinnerProtectChallenger: suiteResult.success.winnerProtectChallenger,
         v59P2SingleLegWinnerHoldChallenger: suiteResult.success.p2SingleLegWinnerHoldChallenger,
+        v59StrongRollingChallenger: suiteResult.success.strongRollingChallenger,
+        v59StrongRollingWinnerProtectChallenger: suiteResult.success.strongRollingWinnerProtectChallenger,
+        v59RetireRollingWinnerProtectChallenger: suiteResult.success.retireRollingWinnerProtectChallenger,
         v59ReentryGatedChallenger: v59ReentryResult.success,
       }
     }
