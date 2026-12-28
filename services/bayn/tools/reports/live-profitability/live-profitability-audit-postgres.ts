@@ -1,5 +1,9 @@
+import { existsSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import type { PgClient } from '@effect/sql-pg'
-import { Data, Effect, Result, Schema } from 'effect'
+import { Data, Effect, Fiber, Queue, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { equityClockSession } from '@/src/equity-hours'
@@ -21,7 +25,11 @@ import {
   JevSourceExclusion,
   usablePreparedJevBatchInferences,
 } from '@/src/jev/batch'
-import { decideJevEntryWithPostInferencePolicy } from '@/src/jev/decision'
+import {
+  decideJevEntryWithPostInferencePolicy,
+  decideJevEntryWithPostInferencePolicyFromSource,
+  type VerifiedJevDecisionEvidence,
+} from '@/src/jev/decision'
 import { entryCapacity } from '@/src/jev/entry-capacity'
 import {
   compositeReversalDriftShadowCandidate,
@@ -57,7 +65,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
 import {
-  decodeRegisteredJevExecutionDecisionDocument,
+  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence,
   isSnapshotExecutionMarketDataBinding,
   reconstructBoundIntradaySnapshot,
 } from '@/src/shadow-decision-contract'
@@ -125,9 +133,12 @@ const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_jso
   if (isXenonV59(document)) {
     const program = jevProgramForHash(document.bindings.strategyProtocolHash)
     if (program === undefined) return undefined
-    return Result.getOrUndefined(decodeRegisteredJevExecutionDecisionDocument(document, program.protocol))
+    const verified = decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(document, program.protocol)
+    return Result.isSuccess(verified) ? verified.success : undefined
   }
-  return verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]?.document
+  const verified = verifyPerformanceDecisions([{ cycle_id, decision_hash, created_at, document }]).verifiedRows[0]
+    ?.document
+  return verified === undefined ? undefined : { document: verified, verifiedJevEvidence: undefined }
 }
 
 const ControllerRef = Schema.Struct({ id: Id, version: Id })
@@ -300,7 +311,7 @@ interface V59DecisionAuditContext {
 const isP2MidTag = (tag: string | undefined): boolean => tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
 
 export const evaluateRetainedEntryEvidenceDriftShadow = (
-  document: NonNullable<ReturnType<typeof verifyAuditDecision>>,
+  document: NonNullable<ReturnType<typeof verifyAuditDecision>>['document'],
 ): JevEntryEvidenceShadowComparison | undefined => {
   if (!document.dispatchable || !('strategyDecision' in document)) {
     return undefined
@@ -367,8 +378,16 @@ const extractXenonV59DecisionAudit = (
   },
   dispatchable: boolean,
   targetPlanStatus: string,
+  verifiedJevEvidence?: VerifiedJevDecisionEvidence,
 ): V59DecisionAuditContext | null => {
-  const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
+  const reproduced =
+    verifiedJevEvidence !== undefined
+      ? Result.succeed({
+          observation: verifiedJevEvidence.observation,
+          plan: verifiedJevEvidence.plan,
+          preparedPlan: verifiedJevEvidence.preparedPlan,
+        })
+      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
   if (Result.isFailure(reproduced)) return null
   const { observation, plan, preparedPlan } = reproduced.success
   const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
@@ -389,44 +408,50 @@ const extractXenonV59DecisionAudit = (
     ? fullOrders.filter((order) => filledSet.has(order.symbol) || featureContextBySymbol.has(order.symbol))
     : fullOrders
 
-  const decodedResult =
-    target.evidence.batchResult === undefined
-      ? null
-      : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
-  const usableInferences =
-    decodedResult !== null && Result.isSuccess(decodedResult)
-      ? usablePreparedJevBatchInferences(
-          preparedPlan,
-          decodedResult.success,
-          Date.parse(target.decidedAt),
-          JevBatchPlanVersion.V8,
-        )
-      : null
   const inferenceBySymbol = new Map<string, Result.Result.Success<ReturnType<typeof entryInferenceAvailableAt>>>()
-  if (usableInferences !== null && Result.isSuccess(usableInferences)) {
-    for (const entry of usableInferences.success) {
+  if (verifiedJevEvidence !== undefined) {
+    for (const entry of verifiedJevEvidence.inferences) {
       inferenceBySymbol.set(entry.symbol, entry.inference)
     }
-  } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
-    const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
-    if (Result.isSuccess(verifiedBatch)) {
-      const decidedAtMs = Date.parse(target.decidedAt)
-      for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
-        const planned = plan.candidates[index]
-        if (
-          planned?.status !== JevCandidatePlanStatus.Requested ||
-          candidate.status !== JevCandidateResultStatus.Resolved ||
-          candidate.resolution.status !== JevResolutionStatus.Recorded ||
-          candidate.receipt === null
-        )
-          continue
-        const inf = entryInferenceAvailableAt(
-          planned.request,
-          candidate.receipt,
-          decidedAtMs,
-          'bayn.entry-inference-input.v8',
-        )
-        if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+  } else {
+    const decodedResult =
+      target.evidence.batchResult === undefined
+        ? null
+        : Schema.decodeUnknownResult(JevBatchResultSchema, strictParseOptions)(target.evidence.batchResult)
+    const usableInferences =
+      decodedResult !== null && Result.isSuccess(decodedResult)
+        ? usablePreparedJevBatchInferences(
+            preparedPlan,
+            decodedResult.success,
+            Date.parse(target.decidedAt),
+            JevBatchPlanVersion.V8,
+          )
+        : null
+    if (usableInferences !== null && Result.isSuccess(usableInferences)) {
+      for (const entry of usableInferences.success) {
+        inferenceBySymbol.set(entry.symbol, entry.inference)
+      }
+    } else if (decodedResult !== null && Result.isSuccess(decodedResult)) {
+      const verifiedBatch = decodeJevBatchResult(plan, decodedResult.success)
+      if (Result.isSuccess(verifiedBatch)) {
+        const decidedAtMs = Date.parse(target.decidedAt)
+        for (const [index, candidate] of verifiedBatch.success.candidates.entries()) {
+          const planned = plan.candidates[index]
+          if (
+            planned?.status !== JevCandidatePlanStatus.Requested ||
+            candidate.status !== JevCandidateResultStatus.Resolved ||
+            candidate.resolution.status !== JevResolutionStatus.Recorded ||
+            candidate.receipt === null
+          )
+            continue
+          const inf = entryInferenceAvailableAt(
+            planned.request,
+            candidate.receipt,
+            decidedAtMs,
+            'bayn.entry-inference-input.v8',
+          )
+          if (Result.isSuccess(inf)) inferenceBySymbol.set(candidate.symbol, inf.success)
+        }
       }
     }
   }
@@ -508,18 +533,24 @@ const extractXenonV59DecisionAudit = (
         ? filledSet.has(order.symbol) && heldDirectionBySymbol.get(order.symbol) === order.side
         : filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side),
   )
+  const needsP2SingleLegShadow =
+    activeBySymbol.size > 0 || (dispatchable && targetPlanStatus === 'PLANNED' && target.selectedSymbols.length > 0)
   const p2SingleLegShadowResult =
-    target.evidence.batchResult === undefined
+    !needsP2SingleLegShadow || target.evidence.batchResult === undefined
       ? null
-      : decideJevEntryWithPostInferencePolicy(
-          {
-            observation: target.evidence.observation,
-            batchPlan: target.evidence.batchPlan,
-            batchResult: target.evidence.batchResult,
-            decidedAt: target.decidedAt,
-          },
-          { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
-        )
+      : verifiedJevEvidence !== undefined
+        ? decideJevEntryWithPostInferencePolicyFromSource(verifiedJevEvidence, {
+            v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
+          })
+        : decideJevEntryWithPostInferencePolicy(
+            {
+              observation: target.evidence.observation,
+              batchPlan: target.evidence.batchPlan,
+              batchResult: target.evidence.batchResult,
+              decidedAt: target.decidedAt,
+            },
+            { v59P2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' },
+          )
   const p2SingleLegShadow =
     p2SingleLegShadowResult !== null && Result.isSuccess(p2SingleLegShadowResult)
       ? p2SingleLegShadowResult.success
@@ -989,240 +1020,486 @@ const extractXenonSkippedEntries = (
   return results
 }
 
+export interface ProjectedAuditDecision {
+  readonly verified: boolean
+  readonly calendars: readonly Calendar[]
+  readonly nextOpens: readonly string[]
+  readonly protocol?: string
+  readonly exits: readonly (readonly [string, string])[]
+  readonly entries: readonly (typeof Entry.Type)[]
+  readonly skippedEntries: readonly AuditSkippedEntry[]
+  readonly jevEvaluations: readonly AuditJevEvaluation[]
+  readonly entryBindings: readonly (readonly [string, string])[]
+  readonly decisions: readonly (readonly [string, string])[]
+  readonly v53ExitPlans: readonly (readonly [string, V53ExitPlan])[]
+  readonly unverifiedIntentCount: number
+}
+
+export const projectAuditDecisionRow = (
+  row: typeof DecisionRow.Type,
+  account: string,
+  date: string,
+): ProjectedAuditDecision => {
+  const empty: ProjectedAuditDecision = {
+    verified: false,
+    calendars: [],
+    nextOpens: [],
+    exits: [],
+    entries: [],
+    skippedEntries: [],
+    jevEvaluations: [],
+    entryBindings: [],
+    decisions: [],
+    v53ExitPlans: [],
+    unverifiedIntentCount: 0,
+  }
+  const verified = verifyAuditDecision(row)
+  const document = verified?.document
+  const verifiedJevEvidence = verified?.verifiedJevEvidence
+  if (
+    document?.mode !== legacyExecutionAuthorityToken ||
+    document.contentHash !== row.decision_hash ||
+    document.createdAt !== row.created_at.toISOString() ||
+    document.bindings.cycleId !== row.cycle_id ||
+    document.bindings.accountId !== account ||
+    (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
+  ) {
+    return empty
+  }
+  const calendars: Calendar[] = []
+  const nextOpens: string[] = []
+  const calendar = document.executionSession?.calendar
+  if (calendar !== undefined && !isContinuousMarket(calendar)) {
+    const sessions = regularEquitySessions(calendar)
+    const regular = sessions.find((day) => day.date === date)
+    const next = sessions.find((day) => day.date > date)
+    if (regular !== undefined && next !== undefined) nextOpens.push(next.openAt)
+    if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
+  }
+
+  const target = document.strategyDecision
+  const protocol = row.source === 'entry' ? document.bindings.strategyProtocolHash : undefined
+  const base = {
+    verified: true,
+    calendars,
+    nextOpens,
+    ...(protocol === undefined ? {} : { protocol }),
+  }
+  if (row.source !== 'entry') {
+    const exits: (readonly [string, string])[] = []
+    for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+      const intentId = document.orderedIntentIds[index]
+      const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
+      // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
+      if (intentId !== undefined && reference !== undefined)
+        exits.push([
+          JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
+          reference.referencePriceMicros,
+        ])
+    }
+    return { ...empty, ...base, exits }
+  }
+  if (target === undefined || !('sessionDate' in target) || target.sessionDate !== date) {
+    return { ...empty, ...base }
+  }
+  let sleeve: typeof Entry.fields.sleeve.Type
+  if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
+    const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
+    if (version === undefined) return { ...empty, ...base }
+    sleeve = version
+  } else {
+    if (
+      !document.dispatchable ||
+      !('phase' in target) ||
+      !auditableTargetVersions.has(target.schemaVersion) ||
+      target.phase === IntradayAlphaPhase.OutsideWindow
+    )
+      return { ...empty, ...base }
+    sleeve = target.phase
+  }
+  const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+  let v59Context: V59DecisionAuditContext | null = null
+  const jevEvaluations: AuditJevEvaluation[] = []
+  const skippedEntries: AuditSkippedEntry[] = []
+  if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+    v59Context =
+      sleeve === 'JEV_V59'
+        ? extractXenonV59DecisionAudit(
+            document.bindings.cycleId,
+            document.contentHash,
+            target,
+            document.dispatchable,
+            document.targetPlan.status,
+            verifiedJevEvidence,
+          )
+        : null
+    if (v59Context !== null) jevEvaluations.push(...v59Context.jevEvaluations)
+    const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
+    skippedEntries.push(
+      ...extractXenonSkippedEntries(
+        document.contentHash,
+        target,
+        document.targetPlan.status,
+        document.targetPlan.reason,
+        plannedSymbols,
+        sleeve,
+        v59Context,
+      ),
+    )
+  }
+  if (!document.dispatchable || document.targetPlan.intentTargets.length === 0) {
+    return { ...empty, ...base, jevEvaluations, skippedEntries }
+  }
+  const observation = target.evidence.observation
+  const end = observation.manifest['rangeEndAt']
+  const bars = decodeIntradayBarRows(observation.rows.bars)
+  const signal = new Map<string, string>()
+  if (typeof end === 'string' && Result.isSuccess(bars)) {
+    for (const raw of bars.success) {
+      if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
+      const bar = normalizeBar(raw)
+      if (Result.isFailure(bar)) continue
+      const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
+      if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
+    }
+  }
+  const driftShadowComparison =
+    target.schemaVersion === 'bayn.jev-entry-target.v7' ? evaluateRetainedEntryEvidenceDriftShadow(document) : undefined
+  const entries: (typeof Entry.Type)[] = []
+  const entryBindings: (readonly [string, string])[] = []
+  const decisions: (readonly [string, string])[] = []
+  const v53ExitPlans: (readonly [string, V53ExitPlan])[] = []
+  let unverifiedIntentCount = 0
+  for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+    const id = document.orderedIntentIds[index]
+    if (id === undefined) {
+      unverifiedIntentCount++
+      continue
+    }
+    entryBindings.push([JSON.stringify([document.contentHash, leg.symbol]), id])
+    decisions.push([id, document.createdAt])
+    const exitPlan = target.exitPolicy.plans[leg.symbol]
+    // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
+    if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
+      const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
+      v53ExitPlans.push([
+        id,
+        {
+          decisionHash: document.contentHash,
+          symbol: leg.symbol,
+          stopPriceMicros,
+          profitLimitPriceMicros,
+        },
+      ])
+    }
+    const planEntryLimitMicros =
+      exitPlan === undefined
+        ? null
+        : 'minimumEntryPriceMicros' in exitPlan.levels
+          ? exitPlan.levels.minimumEntryPriceMicros
+          : exitPlan.levels.maximumEntryPriceMicros
+    const xenonTag =
+      isXenonSleeve &&
+      exitPlan !== undefined &&
+      'setup' in exitPlan.levels.source &&
+      exitPlan.levels.source.setup === 'XENON_V2D'
+        ? exitPlan.levels.source.tag
+        : undefined
+    const barCloseAt = isXenonSleeve
+      ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
+      : undefined
+    const decidedAt =
+      isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+    const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
+    const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
+      driftShadowComparison !== undefined && driftShadowSymbol !== undefined
+        ? {
+            candidateId: driftShadowComparison.candidateId,
+            policyHash: driftShadowComparison.candidatePolicyHash,
+            comparisonHash: driftShadowComparison.contentHash,
+            admitted: driftShadowComparison.shadowOutcome === 'ADMITTED',
+            rejectionKind: driftShadowComparison.shadowRejectionKind,
+            rejectedSymbol: driftShadowComparison.shadowRejectedSymbol,
+            observationAnchorKind: driftShadowSymbol.evaluation?.observationAnchorKind ?? null,
+            pricingAnchorKind: driftShadowSymbol.evaluation?.pricingAnchorKind ?? null,
+            originatingSignalMinute: driftShadowSymbol.originatingSignalMinute,
+          }
+        : undefined
+    entries.push({
+      id,
+      sleeve,
+      symbol: leg.symbol,
+      side: leg.side,
+      quantityAtoms: leg.quantityAtoms,
+      signalMicros: signal.get(leg.symbol) ?? null,
+      referenceMicros:
+        document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
+      planEntryLimitMicros,
+      holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
+      ...(xenonTag === undefined ? {} : { xenonTag }),
+      ...(barCloseAt === undefined ? {} : { barCloseAt }),
+      ...(decidedAt === undefined ? {} : { decidedAt }),
+      ...(v59Context?.p2SingleLegShadow == null
+        ? {}
+        : {
+            p2SingleLegShadowSelected:
+              v59Context.p2SingleLegShadow.selectedSymbols.includes(leg.symbol) &&
+              (leg.side === OrderSide.Buy
+                ? (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) > 0
+                : (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) < 0),
+            ...(v59Context.p2SingleLegShadow.postInferencePolicyHash === null
+              ? {}
+              : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
+            p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
+          }),
+      ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
+    })
+  }
+  return {
+    ...base,
+    exits: [],
+    entries,
+    skippedEntries,
+    jevEvaluations,
+    entryBindings,
+    decisions,
+    v53ExitPlans,
+    unverifiedIntentCount,
+  }
+}
+
+export interface DecisionWorkerJob {
+  readonly id: number
+  readonly row: typeof DecisionRow.Type
+  readonly account: string
+  readonly date: string
+}
+
+export type DecisionWorkerReply = { readonly id: number } & (
+  | { readonly ok: true; readonly value: ProjectedAuditDecision }
+  | { readonly ok: false; readonly message: string }
+)
+
+const minWorkerRefCount = 4
+const maxDecisionWorkers = 8
+const decisionWorkerLimits = { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
+const decisionWorkerBytes = Object.values(decisionWorkerLimits).reduce((sum, size) => sum + size, 0) * 1024 ** 2
+
+export const auditDecisionWorkerCount = (rows: number, cpus: number, availableBytes: number): number => {
+  // Leave one worker's worth of headroom for the reader, including in-flight batches and structured clones.
+  const slots = Math.floor(availableBytes / decisionWorkerBytes) - 1
+  const count = Math.min(cpus, maxDecisionWorkers, rows, slots)
+  return rows >= minWorkerRefCount && count > 1 ? count : 0
+}
+
+const decisionWorkerUrl = new URL(
+  import.meta.url.endsWith('.ts')
+    ? './live-profitability-audit-decision-worker.ts'
+    : './live-profitability-audit-decision-worker.js',
+  import.meta.url,
+)
+
+const decisionWorkerPath = (() => {
+  try {
+    return fileURLToPath(decisionWorkerUrl)
+  } catch {
+    return null
+  }
+})()
+
+interface DecisionWorkerSlot {
+  readonly worker: Worker
+  unhealthy: boolean
+}
+
+const makeDecisionWorkerPool = (workerCount: number) =>
+  Effect.gen(function* () {
+    const slots: DecisionWorkerSlot[] = []
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await Promise.allSettled(
+          slots.map(async (slot) => {
+            await slot.worker.terminate()
+            slot.worker.removeAllListeners()
+          }),
+        )
+      }),
+    )
+    const available = yield* Queue.bounded<DecisionWorkerSlot>(workerCount)
+    for (let i = 0; i < workerCount; i++) {
+      const worker = yield* Effect.try({
+        try: () =>
+          new Worker(decisionWorkerUrl, {
+            name: 'bayn-audit-decision-worker',
+            env: {},
+            resourceLimits: decisionWorkerLimits,
+          }),
+        catch: (cause) =>
+          new AuditScopeError({
+            message: `Audit decision worker could not start: ${cause instanceof Error ? cause.message : String(cause)}`,
+          }),
+      })
+      const slot: DecisionWorkerSlot = { worker, unhealthy: false }
+      worker.on('error', () => {
+        slot.unhealthy = true
+      })
+      slots.push(slot)
+      yield* Queue.offer(available, slot)
+    }
+    let nextId = 0
+    const run = (row: typeof DecisionRow.Type, account: string, date: string) =>
+      Effect.acquireUseRelease(
+        Queue.take(available),
+        (slot) =>
+          Effect.callback<ProjectedAuditDecision, AuditScopeError>((resume) => {
+            if (slot.unhealthy || slot.worker.threadId === -1) {
+              resume(
+                Effect.fail(new AuditScopeError({ message: `Audit decision worker became unavailable for ${date}` })),
+              )
+              return
+            }
+            const id = ++nextId
+            let settled = false
+            const cleanup = () => {
+              slot.worker.off('message', onMessage)
+              slot.worker.off('error', onError)
+              slot.worker.off('exit', onExit)
+            }
+            const fail = (message: string) => {
+              if (settled) return
+              settled = true
+              slot.unhealthy = true
+              cleanup()
+              resume(Effect.fail(new AuditScopeError({ message })))
+            }
+            const onMessage = (reply: DecisionWorkerReply) => {
+              if (reply.id !== id || settled) return
+              settled = true
+              cleanup()
+              if (reply.ok) resume(Effect.succeed(reply.value))
+              else resume(Effect.fail(new AuditScopeError({ message: reply.message })))
+            }
+            const onError = (cause: Error) => fail(`Audit decision worker failed for ${date}: ${cause.message}`)
+            const onExit = (code: number) => fail(`Audit decision worker exited unexpectedly (${code}) for ${date}`)
+            slot.worker.on('message', onMessage)
+            slot.worker.on('error', onError)
+            slot.worker.on('exit', onExit)
+            const job: DecisionWorkerJob = { id, row, account, date }
+            try {
+              slot.worker.postMessage(job)
+            } catch (cause) {
+              fail(
+                `Audit decision worker dispatch failed for ${date}: ${cause instanceof Error ? cause.message : String(cause)}`,
+              )
+            }
+            return Effect.sync(cleanup)
+          }),
+        (slot) => Queue.offer(available, slot),
+      )
+    return { run }
+  })
+
 const readDecisions = (
   sql: PgClient.PgClient,
   account: string,
   date: string,
   refs: readonly (typeof DecisionRef.Type)[],
 ) =>
-  Effect.gen(function* () {
-    const entries: (typeof Entry.Type)[] = []
-    const skippedEntries: AuditSkippedEntry[] = []
-    const seenSkippedIds = new Set<string>()
-    const jevEvaluations: AuditJevEvaluation[] = []
-    const seenJevEvalIds = new Set<string>()
-    const calendars: Calendar[] = []
-    const decisions = new Map<string, string>()
-    const v53ExitPlans = new Map<string, V53ExitPlan>()
-    const nextOpens = new Set<string>()
-    const protocols = new Set<string>()
-    const exits = new Map<string, string>()
-    const entryBindings = new Map<string, string | null>()
-    let unverifiedDecisions = 0
-    for (let offset = 0; offset < refs.length; offset += batchSize) {
-      const batch = refs.slice(offset, offset + batchSize)
-      const rows = yield* auditSnapshot(sql)(readDecisionBatch(sql, batch))
-      const pending = new Set(batch.map(decisionIdentity))
-      for (const row of rows) {
-        if (!pending.delete(decisionIdentity(row)))
-          return yield* new AuditScopeError({ message: `Retained decision identity changed during audit for ${date}` })
-        const document = verifyAuditDecision(row)
-        if (
-          document?.mode !== legacyExecutionAuthorityToken ||
-          document.contentHash !== row.decision_hash ||
-          document.createdAt !== row.created_at.toISOString() ||
-          document.bindings.cycleId !== row.cycle_id ||
-          document.bindings.accountId !== account ||
-          (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
-        ) {
-          unverifiedDecisions++
-          continue
-        }
-        const calendar = document.executionSession?.calendar
-        if (calendar !== undefined && !isContinuousMarket(calendar)) {
-          const sessions = regularEquitySessions(calendar)
-          const regular = sessions.find((day) => day.date === date)
-          const next = sessions.find((day) => day.date > date)
-          if (regular !== undefined && next !== undefined) nextOpens.add(next.openAt)
-          if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
-        }
+  Effect.scoped(
+    Effect.gen(function* () {
+      const entries: (typeof Entry.Type)[] = []
+      const skippedEntries: AuditSkippedEntry[] = []
+      const seenSkippedIds = new Set<string>()
+      const jevEvaluations: AuditJevEvaluation[] = []
+      const seenJevEvalIds = new Set<string>()
+      const calendars: Calendar[] = []
+      const decisions = new Map<string, string>()
+      const v53ExitPlans = new Map<string, V53ExitPlan>()
+      const nextOpens = new Set<string>()
+      const protocols = new Set<string>()
+      const exits = new Map<string, string>()
+      const entryBindings = new Map<string, string | null>()
+      let unverifiedDecisions = 0
 
-        const target = document.strategyDecision
-        if (row.source === 'entry') protocols.add(document.bindings.strategyProtocolHash)
-        if (row.source !== 'entry') {
-          for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-            const intentId = document.orderedIntentIds[index]
-            const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
-            // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
-            if (intentId !== undefined && reference !== undefined)
-              exits.set(
-                JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
-                reference.referencePriceMicros,
-              )
-          }
-          continue
+      const mergeProjection = (projected: ProjectedAuditDecision) => {
+        if (!projected.verified) {
+          unverifiedDecisions++
+          return
         }
-        if (target === undefined || !('sessionDate' in target) || target.sessionDate !== date) continue
-        let sleeve: typeof Entry.fields.sleeve.Type
-        if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
-          if (version === undefined) continue
-          sleeve = version
-        } else {
-          if (
-            !document.dispatchable ||
-            !('phase' in target) ||
-            !auditableTargetVersions.has(target.schemaVersion) ||
-            target.phase === IntradayAlphaPhase.OutsideWindow
-          )
-            continue
-          sleeve = target.phase
+        calendars.push(...projected.calendars)
+        for (const nextOpen of projected.nextOpens) nextOpens.add(nextOpen)
+        if (projected.protocol !== undefined) protocols.add(projected.protocol)
+        for (const [key, value] of projected.exits) exits.set(key, value)
+        for (const evaluation of projected.jevEvaluations) {
+          if (seenJevEvalIds.has(evaluation.id)) continue
+          seenJevEvalIds.add(evaluation.id)
+          jevEvaluations.push(evaluation)
         }
-        const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
-        let v59Context: V59DecisionAuditContext | null = null
-        if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          v59Context =
-            sleeve === 'JEV_V59'
-              ? extractXenonV59DecisionAudit(
-                  document.bindings.cycleId,
-                  document.contentHash,
-                  target,
-                  document.dispatchable,
-                  document.targetPlan.status,
-                )
-              : null
-          if (v59Context !== null) {
-            for (const evaluation of v59Context.jevEvaluations) {
-              if (seenJevEvalIds.has(evaluation.id)) continue
-              seenJevEvalIds.add(evaluation.id)
-              jevEvaluations.push(evaluation)
-            }
-          }
-          const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
-          const skipped = extractXenonSkippedEntries(
-            document.contentHash,
-            target,
-            document.targetPlan.status,
-            document.targetPlan.reason,
-            plannedSymbols,
-            sleeve,
-            v59Context,
-          )
-          for (const skip of skipped) {
-            if (seenSkippedIds.has(skip.id)) continue
-            seenSkippedIds.add(skip.id)
-            skippedEntries.push(skip)
-          }
+        for (const skip of projected.skippedEntries) {
+          if (seenSkippedIds.has(skip.id)) continue
+          seenSkippedIds.add(skip.id)
+          skippedEntries.push(skip)
         }
-        if (!document.dispatchable) continue
-        const observation = target.evidence.observation
-        const end = observation.manifest['rangeEndAt']
-        const bars = decodeIntradayBarRows(observation.rows.bars)
-        const signal = new Map<string, string>()
-        if (typeof end === 'string' && Result.isSuccess(bars)) {
-          for (const raw of bars.success) {
-            if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
-            const bar = normalizeBar(raw)
-            if (Result.isFailure(bar)) continue
-            const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
-            if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
-          }
-        }
-        const driftShadowComparison =
-          target.schemaVersion === 'bayn.jev-entry-target.v7'
-            ? evaluateRetainedEntryEvidenceDriftShadow(document)
-            : undefined
-        for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-          const id = document.orderedIntentIds[index]
-          if (id === undefined) {
-            unverifiedDecisions++
-            continue
-          }
-          const key = JSON.stringify([document.contentHash, leg.symbol])
-          entryBindings.set(key, entryBindings.has(key) ? null : id)
-          decisions.set(id, document.createdAt)
-          const exitPlan = target.exitPolicy.plans[leg.symbol]
-          // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
-          if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
-            const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
-            v53ExitPlans.set(id, {
-              decisionHash: document.contentHash,
-              symbol: leg.symbol,
-              stopPriceMicros,
-              profitLimitPriceMicros,
-            })
-          }
-          const planEntryLimitMicros =
-            exitPlan === undefined
-              ? null
-              : 'minimumEntryPriceMicros' in exitPlan.levels
-                ? exitPlan.levels.minimumEntryPriceMicros
-                : exitPlan.levels.maximumEntryPriceMicros
-          const xenonTag =
-            isXenonSleeve &&
-            exitPlan !== undefined &&
-            'setup' in exitPlan.levels.source &&
-            exitPlan.levels.source.setup === 'XENON_V2D'
-              ? exitPlan.levels.source.tag
-              : undefined
-          const barCloseAt = isXenonSleeve
-            ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
-            : undefined
-          const decidedAt =
-            isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
-          const driftShadowSymbol = driftShadowComparison?.symbols.find((s) => s.symbol === leg.symbol)
-          const evidenceDriftShadow: EntryEvidenceDriftShadow | undefined =
-            driftShadowComparison !== undefined && driftShadowSymbol !== undefined
-              ? {
-                  candidateId: driftShadowComparison.candidateId,
-                  policyHash: driftShadowComparison.candidatePolicyHash,
-                  comparisonHash: driftShadowComparison.contentHash,
-                  admitted: driftShadowComparison.shadowOutcome === 'ADMITTED',
-                  rejectionKind: driftShadowComparison.shadowRejectionKind,
-                  rejectedSymbol: driftShadowComparison.shadowRejectedSymbol,
-                  observationAnchorKind: driftShadowSymbol.evaluation?.observationAnchorKind ?? null,
-                  pricingAnchorKind: driftShadowSymbol.evaluation?.pricingAnchorKind ?? null,
-                  originatingSignalMinute: driftShadowSymbol.originatingSignalMinute,
-                }
-              : undefined
-          entries.push({
-            id,
-            sleeve,
-            symbol: leg.symbol,
-            side: leg.side,
-            quantityAtoms: leg.quantityAtoms,
-            signalMicros: signal.get(leg.symbol) ?? null,
-            referenceMicros:
-              document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
-            planEntryLimitMicros,
-            holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
-            ...(xenonTag === undefined ? {} : { xenonTag }),
-            ...(barCloseAt === undefined ? {} : { barCloseAt }),
-            ...(decidedAt === undefined ? {} : { decidedAt }),
-            ...(v59Context?.p2SingleLegShadow == null
-              ? {}
-              : {
-                  p2SingleLegShadowSelected:
-                    v59Context.p2SingleLegShadow.selectedSymbols.includes(leg.symbol) &&
-                    (leg.side === OrderSide.Buy
-                      ? (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) > 0
-                      : (v59Context.p2SingleLegShadow.targetWeights[leg.symbol] ?? 0) < 0),
-                  ...(v59Context.p2SingleLegShadow.postInferencePolicyHash === null
-                    ? {}
-                    : { p2SingleLegShadowPolicyHash: v59Context.p2SingleLegShadow.postInferencePolicyHash }),
-                  p2SingleLegShadowRevisitedFilledWindow: isP2MidTag(xenonTag) && v59Context.hasFilledP2InWindow,
-                }),
-            ...(evidenceDriftShadow === undefined ? {} : { evidenceDriftShadow }),
-          })
-        }
+        unverifiedDecisions += projected.unverifiedIntentCount
+        for (const [key, id] of projected.entryBindings) entryBindings.set(key, entryBindings.has(key) ? null : id)
+        for (const [id, createdAt] of projected.decisions) decisions.set(id, createdAt)
+        for (const [id, exitPlan] of projected.v53ExitPlans) v53ExitPlans.set(id, exitPlan)
+        entries.push(...projected.entries)
       }
-      if (pending.size !== 0)
-        return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
-    }
-    return {
-      entries,
-      skippedEntries,
-      jevEvaluations,
-      calendars,
-      exits,
-      unverifiedDecisions,
-      entryBindings,
-      decisions,
-      v53ExitPlans,
-      strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
-      nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
-    }
-  })
+
+      const workerCount =
+        decisionWorkerPath !== null && existsSync(decisionWorkerPath)
+          ? auditDecisionWorkerCount(refs.length, availableParallelism(), process.availableMemory())
+          : 0
+      const pool = workerCount > 0 ? yield* makeDecisionWorkerPool(workerCount) : null
+      const maxInFlight = pool === null ? 0 : workerCount * 2
+      const inFlight: Fiber.Fiber<ProjectedAuditDecision, AuditScopeError>[] = []
+
+      const drainOldest = (count: number) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < count && inFlight.length > 0; i++) {
+            const fiber = inFlight.shift()!
+            mergeProjection(yield* Fiber.join(fiber))
+          }
+        })
+
+      for (let offset = 0; offset < refs.length; offset += batchSize) {
+        const batch = refs.slice(offset, offset + batchSize)
+        if (pool !== null && inFlight.length + batch.length > maxInFlight) {
+          yield* drainOldest(inFlight.length + batch.length - maxInFlight)
+        }
+        const rows = yield* auditSnapshot(sql)(readDecisionBatch(sql, batch))
+        const pending = new Set(batch.map(decisionIdentity))
+        for (const row of rows) {
+          if (!pending.delete(decisionIdentity(row)))
+            return yield* new AuditScopeError({
+              message: `Retained decision identity changed during audit for ${date}`,
+            })
+          if (pool !== null) {
+            inFlight.push(yield* Effect.forkScoped(pool.run(row, account, date)))
+          } else {
+            mergeProjection(projectAuditDecisionRow(row, account, date))
+          }
+        }
+        if (pending.size !== 0)
+          return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
+      }
+      if (inFlight.length > 0) yield* drainOldest(inFlight.length)
+      return {
+        entries,
+        skippedEntries,
+        jevEvaluations,
+        calendars,
+        exits,
+        unverifiedDecisions,
+        entryBindings,
+        decisions,
+        v53ExitPlans,
+        strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+        nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
+      }
+    }),
+  )
 
 const readController = (
   sql: PgClient.PgClient,

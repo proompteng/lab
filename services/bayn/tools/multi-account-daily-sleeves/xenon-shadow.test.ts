@@ -17,13 +17,7 @@ import { analyzeProfitability } from '@/tools/reports/live-profitability/live-pr
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { scorePaperDay } from './paper-results'
-import {
-  buildXenonShadowDay,
-  isXenonV58Session,
-  learnXenonShadow,
-  xenonShadowCompoundingConfig,
-  xenonShadowPolicy,
-} from './xenon-shadow'
+import { buildXenonShadowDay, isXenonV58Session, learnXenonShadow, xenonShadowCompoundingConfig } from './xenon-shadow'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
 const v58Protocol = jevPrograms.JEV_V58.strategyProtocol
@@ -221,6 +215,7 @@ const runScore = (
           windowSessions: 30,
           fillSlippage: [],
           orderChurn: [],
+          postedFees: [],
           windowFilledIntents: { overall: 0, byStrategySymbol: [] },
         },
         daily: { intradayAccountId: accountId, date, strategyProtocol },
@@ -395,6 +390,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
     const wedAudit = analyzeProfitability(makeXenonAuditInput(wednesday)).sessions[0]!
     const d3Blocked = buildXenonShadowDay({
       accountId,
+      strategyProtocol: v58Protocol,
       analyzed: wedAudit,
       parity: { status: 'unavailable', reason: 'bars:http-503' },
       shadowComparison: null,
@@ -402,7 +398,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
     const step3 = learnXenonShadow(step2!.track, d3Blocked, '2026-12-24T10:20:00.000Z', 'a'.repeat(40))
     expect(step3).not.toBeNull()
     expect(step3!.report.compounding.status).toBe('blocked')
-    expect(step3!.report.policy).toBe(xenonShadowPolicy.hash)
+    expect(step3!.report.policy).toBe(d1.policy)
     expect(Result.getOrThrow(canonicalHashV1Result(step3!.track.observations))).toBe(step3!.track.historyHash)
   })
 
@@ -459,6 +455,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
     })
     expect(isXenonV58Session(null, audit.sessions[0]!)).toBe(false)
     expect(isXenonV58Session('0'.repeat(64), audit.sessions[0]!)).toBe(false)
+    const policies = new Set<string>()
     for (const strategyProtocol of [morning, jevPrograms.JEV_V59.strategyProtocol]) {
       const result = await runScore(
         monday,
@@ -522,6 +519,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
         'd'.repeat(40),
       )
       expect(incompleteLearned).not.toBeNull()
+      policies.add(incompleteLearned!.track.policy)
       expect(incompleteLearned!.report.compounding.status).toBe('blocked')
       expect(incompleteLearned!.report.shadowComparison.challengers).toHaveLength(6)
       for (const row of incompleteLearned!.report.shadowComparison.challengers) {
@@ -532,6 +530,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
         expect(row.meanDailyExcessBps).toBeNull()
       }
     }
+    expect(policies.size).toBe(2)
   })
 
   test('recognizes JEV_V59 protocol and sleeve for daily sleeves Xenon shadow', async () => {
@@ -829,7 +828,39 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(row.cumulativeLiveNetMicros).toBe(suiteRows[0]!.cumulativeLiveNetMicros)
     }
 
-    // Legacy XenonShadowTrack containing only xenon-v59-jev-approved-parity resumes cleanly.
+    expect(pairedTwoDay!.report.v59PairedSummary?.pairedMeasuredSessions).toBe(2)
+    const { contentHash: _hash, ...second } = allVetoedScore.xenonShadowDay!
+    const first = scored.xenonShadowDay!
+    if (first.parity.status !== 'ok' || second.parity.status !== 'ok') throw new Error('Expected both parity days')
+    // Even validly hashed observations must refer to one session.
+    for (const stale of [
+      { ...second, parity: { ...second.parity, parity: first.parity.parity } },
+      { ...second, liveSession: first.liveSession },
+      { ...second, parity: { ...second.parity, v59ReentryGatedChallenger: first.parity.v59ReentryGatedChallenger! } },
+    ]) {
+      const day = { ...stale, contentHash: Result.getOrThrow(canonicalHashV1Result(stale)) }
+      expect(learnXenonShadow(null, day, '2026-12-23T10:20:00.000Z', 'c'.repeat(40))).toBeNull()
+    }
+    const unavailable = await runScore(
+      tuesday,
+      makeXenonAuditInput(tuesday, { entries: [], skippedEntries: [], orders: [], fills: [] }),
+      { ...reader, readOneMinBars: () => Effect.fail('no bars') },
+      v59Protocol,
+    )
+    const partial = learnXenonShadow(
+      learned!.track,
+      unavailable.xenonShadowDay!,
+      '2026-12-23T10:20:00.000Z',
+      'd'.repeat(40),
+    )
+    expect(partial!.report.v59PairedSummary).toMatchObject({
+      totalSessions: 2,
+      pairedMeasuredSessions: 1,
+      partialOrIncompleteSessions: 1,
+      verdict: 'INSUFFICIENT_PAIRED_EVIDENCE',
+    })
+
+    // Missing suite receipts do not invalidate a separately measured approval.
     const legacyObs = learned!.track.observations.map((obs) => {
       const { contentHash: _old, ...rest } = obs
       const material = {
@@ -852,8 +883,7 @@ describe('xenon-shadow daily sleeves wiring', () => {
     expect(resumed).not.toBeNull()
     expect(resumed!.track.observations).toHaveLength(2)
 
-    // Legacy 2-arm track ([approved, causal-control, winner-hold]) excludes pre-rollout suite dates from
-    // comparison so legacy PnL cannot enter only half the 4-arm suite, while approved/reentry keep full history.
+    // A partial suite cannot contribute to only two of its four arms.
     const twoArmIds = new Set([
       'xenon-v59-jev-approved-parity',
       'xenon-v59-jev-approved-causal-control',
@@ -893,5 +923,85 @@ describe('xenon-shadow daily sleeves wiring', () => {
       expect(row?.cumulativeLiveNetMicros).toBe(day2LiveNet)
       expect(row?.cumulativeChallengerNetMicros).toBe('0')
     }
+  })
+
+  test('scorePaperDay and learnXenonShadow resolve consistent reconciled-basket sig=1->2 re-evaluations to MEASURED across all 6 challengers', async () => {
+    const day = '2026-12-23'
+    const panel = makePanel(390)
+    const history = makeHistory()
+    const reader = {
+      readPriorHistory: () => Effect.succeed(history),
+      readOneMinBars: () => Effect.succeed(panel),
+    }
+    const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
+    const probe = await runScore(
+      day,
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: [] }),
+      reader,
+      v59Protocol,
+    )
+    expect(probe.xenonShadowDay?.parity.status).toBe('ok')
+    const detLegs =
+      probe.xenonShadowDay?.parity.status === 'ok' ? probe.xenonShadowDay.parity.parity.theoreticalLegs : []
+    expect(detLegs.length).toBeGreaterThan(0)
+    const openMs = Date.parse(at(day, '14:30'))
+    const makeAuditEval = (
+      id: string,
+      symbol: string,
+      side: 'LONG' | 'SHORT',
+      tag: string,
+      signalMinute: number,
+      delayMs: number,
+    ) => {
+      const barCloseMs = openMs + (signalMinute + 1) * 60_000
+      return {
+        id,
+        cycleId: `${day}-cycle-${signalMinute}`,
+        decisionHash: `hash-${id}`,
+        decisionStatus: 'PLANNED' as const,
+        symbol,
+        side: side === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
+        xenonTag: tag as NonNullable<AuditInput['sessions'][number]['jevEvaluations']>[number]['xenonTag'],
+        admissionMode: 'VETO_ONLY' as const,
+        usable: true,
+        activeAdmitted: true,
+        activeReason: null,
+        convictionAdmitted: false,
+        convictionReason: 'CONVICTION_FILTER',
+        basketDroppedReason: null,
+        barCloseAt: new Date(barCloseMs).toISOString(),
+        decidedAt: new Date(barCloseMs + delayMs).toISOString(),
+      }
+    }
+    const evals = detLegs.flatMap((leg, idx) => [
+      makeAuditEval(`ov-${idx}-s1`, leg.symbol, leg.side, leg.tag, leg.signalMinute, 4_140),
+      makeAuditEval(`ov-${idx}-s2`, leg.symbol, leg.side, leg.tag, leg.signalMinute + 1, 3_840),
+    ])
+    const scored = await runScore(
+      day,
+      makeXenonAuditInput(day, { entries: [], skippedEntries: [], orders: [], fills: [], jevEvaluations: evals }),
+      reader,
+      v59Protocol,
+    )
+    expect(scored.xenonShadowDay?.parity.status).toBe('ok')
+    if (scored.xenonShadowDay?.parity.status === 'ok') {
+      const p = scored.xenonShadowDay.parity
+      expect(p.parity.v59ApprovalParity?.pairedEvidenceStatus).toBe('MEASURED')
+      expect(p.parity.v59ApprovalParity?.v59GatedCoverageGaps).toEqual([])
+      for (const c of [
+        p.v59ApprovedChallenger,
+        p.v59CausalControlChallenger,
+        p.v59P2SingleLegChallenger,
+        p.v59WinnerHoldChallenger,
+        p.v59P2SingleLegWinnerHoldChallenger,
+        p.v59ReentryGatedChallenger,
+      ]) {
+        expect(c?.status).toBe('MEASURED')
+      }
+    }
+    const learned = learnXenonShadow(null, scored.xenonShadowDay!, '2026-12-24T10:20:00.000Z', 'f'.repeat(40))
+    expect(learned).not.toBeNull()
+    expect(learned!.report.v59PairedSummary?.pairedMeasuredSessions).toBe(1)
+    expect(learned!.report.v59PairedSummary?.partialOrIncompleteSessions).toBe(0)
   })
 })
