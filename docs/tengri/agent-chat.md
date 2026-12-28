@@ -157,7 +157,7 @@ its tab. Use the outer **×** to close the pane and its sessions. Hide it from t
 
 Choose **Code review** beside chat, use **+** in the right pane or click a GitHub pull request link in a
 message. Each pull request opens in its own tab. Links to a file, line, discussion or checks return to that
-location in the same tab. Use **… → Pin pull request** to keep a shortcut in the inbox.
+location in the same tab. Use **… → Pin pull request** to keep a shortcut in the sidebar and inbox.
 
 - **Overview** shows the description, activity, reviewers, checks, labels and related pull requests.
   Use the comment count to focus on discussion. Search or filter activity to find a decision or a commit.

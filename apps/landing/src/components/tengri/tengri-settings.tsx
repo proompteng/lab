@@ -208,6 +208,7 @@ function Toggle({ option, label, hint }: { option: Preference; label: string; hi
 
 function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
   const guidelineId = useId()
+  const field = useRef<HTMLTextAreaElement>(null)
   const [instructions, save, error] = useReviewPreference(storageKey({ userId: user.id, agentId }, 'instructions'))
   const [draft, setDraft] = useState<string>()
   const text = draft ?? instructions
@@ -218,6 +219,8 @@ function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
         e.preventDefault()
         save(text.trim())
         setDraft(undefined)
+        // The save button becomes disabled. Keep keyboard focus inside the dialog.
+        field.current?.focus()
       }}
     >
       <label htmlFor={guidelineId}>Review instructions</label>
@@ -227,6 +230,7 @@ function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
       </p>
       <textarea
         id={guidelineId}
+        ref={field}
         rows={7}
         maxLength={4096}
         placeholder="Focus on behavior changes, edge cases and missing tests…"
@@ -234,7 +238,14 @@ function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
         onChange={(e) => setDraft(e.target.value)}
       />
       <div>
-        <button type="button" disabled={!text} onClick={() => setDraft('')}>
+        <button
+          type="button"
+          disabled={!text}
+          onClick={() => {
+            setDraft('')
+            field.current?.focus()
+          }}
+        >
           Clear
         </button>
         <button type="submit" disabled={!error && text === instructions}>

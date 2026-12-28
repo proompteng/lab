@@ -2173,6 +2173,7 @@ function AgentChatView({
           </button>
         )}
         <WorkspacePinnedResources
+          userId={user.id}
           onOpen={() => {
             if (!sidebarWide) setSidebarOpen(false)
           }}
@@ -2765,7 +2766,7 @@ function AgentChatView({
   return (
     <>
       {settings.panel}
-      {side ? chat : <ReviewLinkContext.Provider value={preview.openReview}>{chat}</ReviewLinkContext.Provider>}
+      <ReviewLinkContext.Provider value={side ? null : preview.openReview}>{chat}</ReviewLinkContext.Provider>
     </>
   )
 }

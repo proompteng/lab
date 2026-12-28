@@ -293,7 +293,10 @@ export function feedbackCall(pr: PullRequest, pull: PullDetails, feedback: Feedb
             endpoint:
               issue +
               '/labels/' +
-              encodeURIComponent(feedback.label).replace(/[!'()*~]/g, (c) => '%' + c.charCodeAt(0).toString(16)),
+              encodeURIComponent(feedback.label).replace(
+                /[!'()*~]/g,
+                (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase(),
+              ),
           }
         : { method: 'POST', endpoint: issue + '/labels', body: { labels: [feedback.label] } }
   }

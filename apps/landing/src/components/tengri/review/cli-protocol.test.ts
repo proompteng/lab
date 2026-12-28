@@ -73,7 +73,7 @@ test('only allow explicit, typed review endpoints and methods', () => {
   }
   const examples: Feedback[] = [
     { kind: 'label', remove: false, label: 'UI' },
-    { kind: 'label', remove: true, label: "that's a label" },
+    { kind: 'label', remove: true, label: "that's a label~" },
     { kind: 'reply', body: 'Yes', id: 56 },
     { kind: 'comment', body: 'Done' },
     { kind: 'inline', body: 'Yes', side: 'RIGHT', line: 2, path: 'test.js' },
