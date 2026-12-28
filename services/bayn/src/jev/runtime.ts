@@ -90,6 +90,7 @@ import {
   type XenonWindowFill,
 } from '../observe-composition/candidate-observation'
 import { makeOwnedJevObservation } from './observation'
+import { JevObservationCheck } from './observation-diagnostics'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevInferenceWorkStore } from './inference-work'
 import {
@@ -447,7 +448,20 @@ export const loadNativeEntryObservation = <E, R>(
           snapshot,
         }),
       ),
-    ).pipe(withObservedStage('bayn.jev.observation'))
+    ).pipe(
+      // A producer may be ahead within the feed's clock-skew allowance. Jev still needs a causal cut.
+      Effect.mapError((cause) =>
+        cause instanceof JevContractError &&
+        cause.observationCheck === JevObservationCheck.Snapshot &&
+        isIntradaySnapshotPending(cause.cause)
+          ? new JevAwaitingEvidence({
+              message: cause.cause.message,
+              readiness: DecisionReadinessReason.SnapshotStale,
+            })
+          : cause,
+      ),
+      withObservedStage('bayn.jev.observation', { isPendingError: (cause) => cause instanceof JevAwaitingEvidence }),
+    )
     return {
       snapshot: source.verified.snapshot,
       observation: { payload: source.payload, contentHash: source.verified.contentHash },

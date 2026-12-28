@@ -35,6 +35,7 @@ import {
 } from '../features/contract'
 import { sha256 } from '../../hash'
 import {
+  canonicalBarMinuteKey,
   discardedRejectionsOverlap,
   observedBarsAt,
   observedQuoteAt,
@@ -61,6 +62,51 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
   return missing
 }
 
+const tickUnavailable = (
+  evictedThroughMs: number | undefined,
+  history: readonly ObservedMarketValue<unknown>[] | undefined,
+  observedAtMs: number,
+): boolean =>
+  evictedThroughMs !== undefined &&
+  (evictedThroughMs > observedAtMs ||
+    // Between an eviction and the next arrival, an absent tick is lost evidence, even for optional trades.
+    (history !== undefined && !history.some((entry) => observedWithin(entry, observedAtMs))))
+
+const hasEvictedObservation = (
+  state: StreamingProjection,
+  request: IntradaySnapshotQuery,
+  symbols: readonly string[],
+  observedAtMs: number,
+): boolean => {
+  const liquidation = request.purpose === IntradaySnapshotPurpose.Liquidation
+  const pricing = request.purpose === IntradaySnapshotPurpose.EntryPricing
+  const readsBars = !liquidation && !pricing
+  const readsTrades = request.purpose === undefined || pricing
+  const startKey = readsBars ? canonicalBarMinuteKey(request.rangeStartAt) : ''
+  const endKey = readsBars ? canonicalBarMinuteKey(request.rangeEndAt) : ''
+  for (const symbol of symbols) {
+    if (readsBars) {
+      const oldest = state.fullBarWindowStarts.get(symbol)
+      if (oldest !== undefined && oldest > startKey) return true
+      const revisions = state.minimumBarRevisionObservationMs.get(symbol)
+      if (revisions !== undefined && state.minimumObservationMs > observedAtMs) {
+        for (const [minuteKey, floor] of revisions) {
+          if (minuteKey >= startKey && minuteKey < endKey && floor > observedAtMs) return true
+        }
+      }
+      if (usesOptionalSpyBars(request, symbol)) continue
+    }
+    if (tickUnavailable(state.minimumQuoteObservationMs.get(symbol), state.quoteHistory.get(symbol), observedAtMs))
+      return true
+    if (
+      readsTrades &&
+      tickUnavailable(state.minimumTradeObservationMs.get(symbol), state.tradeHistory.get(symbol), observedAtMs)
+    )
+      return true
+  }
+  return false
+}
+
 /** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */
 export const hasObservedEntryFeature = (state: StreamingProjection, query: IntradaySnapshotQuery): boolean => {
   const verified = verifyIntradaySnapshotQuery(query)
@@ -76,7 +122,7 @@ export const hasObservedEntryFeature = (state: StreamingProjection, query: Intra
   const source = state.sources.get(request.universeId)
   const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
   if (
-    state.minimumObservationMs > observedAtMs ||
+    hasEvictedObservation(state, request, symbols, observedAtMs) ||
     inputTopics.some((topic) => discardedRejectionsOverlap(state, rangeStartMs, topic))
   )
     return false
@@ -216,10 +262,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     const source = state.sources.get(request.universeId)
     const technicalTopic = source?.topics.technicalFeatures
     const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
-    const observationEvicted =
-      request.purpose === IntradaySnapshotPurpose.Liquidation
-        ? symbols.some((symbol) => (state.minimumQuoteObservationMs.get(symbol) ?? 0) > observedAtMs)
-        : state.minimumObservationMs > observedAtMs
+    const observationEvicted = hasEvictedObservation(state, request, symbols, observedAtMs)
     if (
       observationEvicted ||
       (request.purpose === IntradaySnapshotPurpose.Liquidation ? [request.sourceTopics.quotes] : inputTopics).some(

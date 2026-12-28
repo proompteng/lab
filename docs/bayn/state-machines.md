@@ -683,7 +683,7 @@ stateDiagram-v2
     DeadlineArmed --> DeadlineArmed: TICK_DROPPED / recordNoop
     DeadlineArmed --> DeadlineArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
     DeadlineArmed --> DeadlineArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
-    DeadlineArmed --> DeadlineArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineArmed --> Idle: TICK_FAILED / recordScheduleRecoveryWindow
     DeadlineArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
     DeadlineArmed --> Idle: TICK_COMPLETED / retireAll
     RecoveryProbeArmed --> Idle: RETIRE_ALL / retireAll
@@ -704,8 +704,8 @@ stateDiagram-v2
     DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [canRetryAttempt] / recordRetryAttempt
     DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [exhaustedCatchUpClearsProbe] / dropExhaustedProbeAndClear
     DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED [isSourceCatchUp] / recordDropExhaustedProbe
-    DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
-    DeadlineAndRecoveryProbeArmed --> DeadlineAndRecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
+    DeadlineAndRecoveryProbeArmed --> Idle: TICK_FAILED [matchingRecoveryHash] / scheduleRecoveryWindowAndClear
+    DeadlineAndRecoveryProbeArmed --> RecoveryProbeArmed: TICK_FAILED / recordScheduleRecoveryWindow
     DeadlineAndRecoveryProbeArmed --> DeadlineArmed: TICK_COMPLETED [hasNextDeadline] / completeWithDeadline
     DeadlineAndRecoveryProbeArmed --> Idle: TICK_COMPLETED / retireAll
 ```

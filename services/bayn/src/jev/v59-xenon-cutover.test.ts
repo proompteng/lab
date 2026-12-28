@@ -1775,4 +1775,58 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
       },
     ])
   })
+
+  test('waits for an admissible IEX cut when a producer timestamp is ahead of the Jev observation', async () => {
+    const f = makeV59Fixture()
+    const { snapshot, query, observedAt } = f
+    const load = (cut: typeof snapshot) =>
+      Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: f.observation.payload.authorityGenerationHash,
+            protocol: f.protocol,
+            portfolio: f.portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          snapshot.manifest.rangeEndAt,
+          Effect.succeed(cut),
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected observation write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          Effect.result,
+        ),
+      )
+
+    const future = observedAt.replace('Z', '000001Z')
+    const latestBar = snapshot.bars.findLast((bar) => bar.symbol === 'AAPL')
+    if (latestBar === undefined) throw new Error('Expected an AAPL bar')
+    for (const raw of [
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: future, ingestedAt: observedAt })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, eventAt: future, ingestedAt: observedAt })) },
+      { quotes: snapshot.quotes.map((quote) => ({ ...quote, ingestedAt: future })) },
+      { trades: snapshot.trades.map((trade) => ({ ...trade, ingestedAt: future })) },
+      { bars: snapshot.bars.map((bar) => (bar === latestBar ? { ...bar, ingestedAt: future } : bar)) },
+    ]) {
+      const verified = streamingFixtureFromRaw({ ...snapshot, ...raw }, query).snapshot
+      expect(await load(verified)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', readiness: 'SNAPSHOT_STALE' },
+      })
+    }
+    const onTime = streamingFixtureFromRaw(
+      {
+        ...snapshot,
+        quotes: snapshot.quotes.map((quote) => ({ ...quote, eventAt: observedAt, ingestedAt: observedAt })),
+      },
+      query,
+    ).snapshot
+    expect(Result.isSuccess(await load(onTime))).toBe(true)
+    expect(await load({ ...snapshot })).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'JevContractError', observationCheck: 'SNAPSHOT' },
+    })
+  })
 })
